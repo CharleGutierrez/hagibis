@@ -307,7 +307,7 @@ execute_shadow_pgo_bolt_relink() {
             # ------------------------------------------------------------------
             log_info "Step 2/6: Executing canonical Masterclass live simulations & integration benchmarks..."
             export LLVM_PROFILE_FILE="$pgo_shadow_dir/profile-%p-%m.profraw"
-            export DYNATUNE_DIR="${DYNATUNE_DIR:-/media/toshiba/Lexar/dynatune}"
+            export DYNATUNE_DIR="${DYNATUNE_DIR:-/tmp/dynatune}"
 
             # A. Canonical Masterclass Live Simulation Suite
             if [ -f "${WORKSPACE_ROOT}/docs/masterclass/test_masterclass_live_simulations.py" ]; then

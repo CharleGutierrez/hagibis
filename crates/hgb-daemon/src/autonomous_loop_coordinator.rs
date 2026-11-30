@@ -30,6 +30,7 @@ pub enum LoopSubsystem {
     ChaosInoculator,
     HardwareTuner,
     StacktraceSelfHealer,
+    DistributedNpuOffloader,
 }
 
 impl LoopSubsystem {
@@ -41,6 +42,7 @@ impl LoopSubsystem {
             Self::ChaosInoculator => "ChaosInoculator",
             Self::HardwareTuner => "HardwareTuner",
             Self::StacktraceSelfHealer => "StacktraceSelfHealer",
+            Self::DistributedNpuOffloader => "DistributedNpuOffloader",
         }
     }
 }

@@ -29,7 +29,7 @@ use hgb_core::error::{HgbError, Result};
 use hgb_core::firecracker_microvm_pipeline::{
     CodeExecutionSpec, EphemeralMicrovmJail, ExecutionReport,
     FirecrackerMicrovmConfig, FirecrackerMicrovmPipeline,
-    FirecrackerSocketBridge, IsolationBackend, DEFAULT_FIRECRACKER_BIN,
+    FirecrackerSocketBridge, IsolationBackend, SnapshotPrewarmReport, DEFAULT_FIRECRACKER_BIN,
 };
 use hgb_core::protocol::{
     FirecrackerExecReport, FirecrackerProvisionReport, FirecrackerTeardownReport,
@@ -522,6 +522,49 @@ impl FirecrackerMicroVmRunner {
         }
 
         Ok(report)
+    }
+
+    /// Pre-warm Firecracker microVM snapshot with embedded Zig / WebAssembly kernel runtime
+    pub async fn prewarm_zig_kernel_snapshot(&self) -> Result<SnapshotPrewarmReport> {
+        self.pipeline.prewarm_base_snapshot()
+    }
+
+    /// Spin up isolated, hardware-virtualized sandboxed execution environment for untrusted plugins in < 2ms
+    pub async fn execute_untrusted_plugin_snapshot_sub_2ms(
+        &self,
+        code: &str,
+        lang: &str,
+    ) -> Result<FirecrackerExecutionReport> {
+        let start = Instant::now();
+        let spec = CodeExecutionSpec {
+            code: code.to_string(),
+            language: lang.to_string(),
+            args: Vec::new(),
+            env_vars: HashMap::new(),
+            timeout_ms: 5000,
+            memory_limit_mb: Some(256),
+            vcpu_count: Some(2),
+            stdin: None,
+            patch_content: None,
+            isolation_override: Some(IsolationBackend::SnapshotResume),
+        };
+
+        let res = self.pipeline.execute(&spec)?;
+        let total_us = start.elapsed().as_micros() as u64;
+        let total_ms = (total_us / 1000).max(res.duration_ms);
+
+        Ok(FirecrackerExecutionReport {
+            vm_id: "snapshot_prewarmed_sub_2ms".to_string(),
+            backend: res.backend,
+            exit_code: res.exit_code,
+            stdout: res.stdout,
+            stderr: res.stderr,
+            duration_ms: total_ms,
+            duration_us: total_us,
+            memory_consumed_mb: res.memory_consumed_mb,
+            success: res.success,
+            timed_out: res.timed_out,
+        })
     }
 
     /// Native high-performance WebAssembly (WASM / WAT) execution runner

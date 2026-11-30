@@ -14,10 +14,15 @@ pub mod binary_decompilation_transpiler;
 pub mod pgo_bolt_feedback;
 pub mod formal_verification;
 pub mod neural_symbolic_verifier;
+pub mod ast_neural_rewriter;
 
 // Re-exports
 pub use formal_verification::*;
 pub use neural_symbolic_verifier::*;
+pub use ast_neural_rewriter::{
+    AnomalyKind, AstFeatureExtractor, AstRefactoringResult, AutonomousNeuralRewriter,
+    CodebaseAstCrawler, TelemetryIncident,
+};
 pub use hot_trace_profiler::{
     ExecutionTier, FunctionTrace, HotTraceProfiler, HotTraceSnapshot, PromotionPolicy,
     TierTransition,

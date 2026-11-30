@@ -12,6 +12,7 @@ path = "src/bin/hgbd.rs"
 [dependencies]
 hgb-core = { path = "../hgb-core" }
 hgb-mesh = { path = "../hgb-mesh" }
+hgb-npu-router = { path = "../hgb-npu-router" }
 hgb-storage = { path = "../hgb-storage" }
 hgb-compiler = { path = "../hgb-compiler" }
 hgb-nextgen = { path = "../hgb-nextgen" }

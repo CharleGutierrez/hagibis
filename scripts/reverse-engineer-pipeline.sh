@@ -144,20 +144,19 @@ except Exception as e:
     if [ "$is_over" = "yes" ]; then
         log_warn "Root partition utilization (${usage_pct}%) exceeds ${ROOT_STORAGE_THRESHOLD}% safety ceiling!"
         
-        # Offload scratch to Lexar external storage if available
-        if [ -d "/media/toshiba/Lexar" ]; then
-            log_info "Offloading compilation & temporary scratch to /media/toshiba/Lexar/scratch/tmp..."
-            mkdir -p "/media/toshiba/Lexar/scratch/tmp"
-            export TMPDIR="/media/toshiba/Lexar/scratch/tmp"
-            export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/media/toshiba/Lexar/cargo-target}"
-            emit_otel_event "storage.offloaded_to_external" "OK" "{\"root_usage_pct\": $usage_pct, \"offload_target\": \"/media/toshiba/Lexar/scratch/tmp\"}"
-            log_ok "Scratch and build artifacts offloaded to external storage. Pipeline permitted to proceed."
-            return 0
-        else
-            log_err "CRITICAL: Root filesystem capacity (${usage_pct}%) exceeds ${ROOT_STORAGE_THRESHOLD}% and no external storage available to offload! Aborting pipeline."
-            emit_otel_event "storage.capacity_exceeded" "ERROR" "{\"disk_usage_pct\": $usage_pct, \"threshold\": $ROOT_STORAGE_THRESHOLD}"
-            return 1
+        # Offload scratch to fast native POSIX storage (/dev/shm or ext4 /tmp/target)
+        local fast_scratch="/dev/shm/hagibis-scratch/tmp"
+        if [ ! -d "/dev/shm" ] || [ ! -w "/dev/shm" ]; then
+            fast_scratch="/tmp/hagibis-scratch/tmp"
         fi
+        log_info "Offloading compilation & temporary scratch to native POSIX storage ($fast_scratch)..."
+        mkdir -p "$fast_scratch"
+        chmod 700 "$fast_scratch"
+        export TMPDIR="$fast_scratch"
+        export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cargo-target-hagibis}"
+        emit_otel_event "storage.offloaded_to_fast_posix" "OK" "{\"root_usage_pct\": $usage_pct, \"offload_target\": \"$fast_scratch\"}"
+        log_ok "Scratch and build artifacts directed to native POSIX storage. Pipeline permitted to proceed."
+        return 0
     fi
 
     emit_otel_event "storage.capacity_verified" "OK" "{\"disk_usage_pct\": $usage_pct, \"threshold\": $ROOT_STORAGE_THRESHOLD}"

@@ -33,6 +33,12 @@ pub enum NpuRouterError {
 
     #[error("Invalid payload: {0}")]
     InvalidPayload(String),
+
+    #[error("Hardware failure: {0}")]
+    HardwareFailure(String),
+
+    #[error("Consensus mesh error: {0}")]
+    Consensus(#[from] hgb_mesh::MeshError),
 }
 
 pub type Result<T> = std::result::Result<T, NpuRouterError>;

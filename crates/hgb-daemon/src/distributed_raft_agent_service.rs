@@ -17,6 +17,10 @@ use hgb_mesh::{
     ConsensusCoordinatorConfig, ConsensusMediatedMeshCoordinator,
     VectorShardAllocation,
 };
+use hgb_npu_router::{
+    DistributedMeshRouterConfig, DistributedNpuMeshRouter, DistributedVectorEmbeddingResult,
+    DistributedWasmAstResult, HeterogeneousHardwareProfile, ThermalPowerTelemetryProvider,
+};
 use hgb_nextgen::p2p_raft_mesh_network::{
     DistributedWorkflowPlan, DistributedWorkflowStep, MeshPeerIdentity,
     P2pRaftMeshNetwork, PeerNodeTelemetry, RaftClusterCommand, RaftRole,
@@ -49,6 +53,7 @@ pub struct DistributedRaftAgentService {
     config: DistributedRaftServiceConfig,
     mesh_network: Arc<P2pRaftMeshNetwork>,
     consensus_coordinator: Arc<ConsensusMediatedMeshCoordinator>,
+    npu_router: Arc<DistributedNpuMeshRouter>,
     is_running: Arc<RwLock<bool>>,
 }
 
@@ -68,12 +73,64 @@ impl DistributedRaftAgentService {
         };
         let consensus_coordinator = Arc::new(ConsensusMediatedMeshCoordinator::new(coordinator_config));
 
+        let npu_config = DistributedMeshRouterConfig {
+            node_id: config.node_id.clone(),
+            local_profile: HeterogeneousHardwareProfile::LocalNpu,
+            ..Default::default()
+        };
+        let npu_router = Arc::new(DistributedNpuMeshRouter::new(
+            npu_config,
+            Arc::clone(&consensus_coordinator),
+            ThermalPowerTelemetryProvider::default(),
+        ));
+
         Self {
             config,
             mesh_network,
             consensus_coordinator,
+            npu_router,
             is_running: Arc::new(RwLock::new(false)),
         }
+    }
+
+    /// Retrieve reference to underlying distributed NPU mesh router
+    pub fn npu_router(&self) -> Arc<DistributedNpuMeshRouter> {
+        self.npu_router.clone()
+    }
+
+    /// Dispatches hardware-aware vector similarity search across mesh
+    pub async fn dispatch_hardware_vector_search(
+        &self,
+        query: &[f32],
+        candidates: &[f32],
+        dim: usize,
+        top_k: usize,
+    ) -> Result<DistributedVectorEmbeddingResult> {
+        self.npu_router
+            .dispatch_vector_search(query, candidates, dim, top_k)
+            .await
+            .map_err(|e| HgbError::Execution(e.to_string()))
+    }
+
+    /// Dispatches hardware-aware Wasm AST compilation and compaction across mesh
+    pub async fn dispatch_hardware_wasm_ast(
+        &self,
+        module_name: &str,
+        ast_source: &str,
+        target_isa: &str,
+    ) -> Result<DistributedWasmAstResult> {
+        self.npu_router
+            .dispatch_wasm_ast_transformation(module_name, ast_source, target_isa)
+            .await
+            .map_err(|e| HgbError::Execution(e.to_string()))
+    }
+
+    /// Broadcasts local hardware telemetry to mesh consensus state machine
+    pub async fn broadcast_hardware_telemetry(&self) -> Result<u64> {
+        self.npu_router
+            .broadcast_hardware_telemetry()
+            .await
+            .map_err(|e| HgbError::Execution(e.to_string()))
     }
 
     /// Retrieve reference to underlying mesh network

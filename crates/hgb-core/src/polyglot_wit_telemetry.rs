@@ -695,6 +695,156 @@ impl LockFreeSpanRingBuffer {
 }
 
 // ==============================================================================
+// 6b. Shared-Memory Zero-Copy SPSC Telemetry Bridge
+// ==============================================================================
+
+/// High-throughput SPSC ring bridge mapped directly into `/dev/shm`
+pub struct ZeroCopySpanRingBridge {
+    inner: Arc<crate::spsc_ring_buffer::ZeroCopySpscRingBuffer>,
+}
+
+impl ZeroCopySpanRingBridge {
+    pub fn new(capacity: usize) -> Result<Self, crate::spsc_ring_buffer::SpscRingError> {
+        let ring = crate::spsc_ring_buffer::ZeroCopySpscRingBuffer::new_in_memory(capacity)?;
+        Ok(Self { inner: Arc::new(ring) })
+    }
+
+    pub fn open_default_shm() -> Result<Self, crate::spsc_ring_buffer::SpscRingError> {
+        let ring = crate::spsc_ring_buffer::ZeroCopySpscRingBuffer::default_shm()?;
+        Ok(Self { inner: Arc::new(ring) })
+    }
+
+    pub fn push_span(&self, span: &SpanRecord) -> Result<u64, crate::spsc_ring_buffer::SpscRingError> {
+        let mut rec = span.to_spsc_record();
+        self.inner.try_push(&mut rec)
+    }
+
+    pub fn pop_span(&self) -> Result<Option<SpanRecord>, crate::spsc_ring_buffer::SpscRingError> {
+        match self.inner.try_pop()? {
+            Some(rec) => Ok(Some(rec.to_span_record())),
+            None => Ok(None),
+        }
+    }
+
+    pub fn drain_spans(&self, max_items: usize) -> Vec<SpanRecord> {
+        self.inner
+            .drain(max_items)
+            .into_iter()
+            .map(|r| r.to_span_record())
+            .collect()
+    }
+
+    pub fn snapshot_spans(&self, limit: usize) -> Vec<SpanRecord> {
+        self.inner
+            .snapshot(limit)
+            .into_iter()
+            .map(|r| r.to_span_record())
+            .collect()
+    }
+}
+
+impl SpanRecord {
+    pub fn to_spsc_record(&self) -> crate::spsc_ring_buffer::SpscTelemetryRecord {
+        let mut rec = crate::spsc_ring_buffer::SpscTelemetryRecord::default();
+        rec.start_time_unix_nano = self.start_time_unix_nano;
+        rec.duration_ns = (self.duration_ms * 1_000_000.0) as u64;
+        rec.status_code = match self.status.code {
+            SpanStatusCode::Unset => 0,
+            SpanStatusCode::Ok => 1,
+            SpanStatusCode::Error => 2,
+        };
+        rec.span_kind = match self.kind {
+            SpanKind::Internal => 0,
+            SpanKind::Server => 1,
+            SpanKind::Client => 2,
+            SpanKind::Producer => 3,
+            SpanKind::Consumer => 4,
+            SpanKind::EdgeGateway => 5,
+            SpanKind::MicrovmHypervisor => 6,
+        };
+        rec.execution_role = match self.role {
+            ExecutionRole::BareMetalDaemon => 0,
+            ExecutionRole::EdgeWorker => 1,
+            ExecutionRole::GuestWasm => 2,
+            ExecutionRole::FirecrackerMicrovm => 3,
+            ExecutionRole::PythonSimulation => 4,
+        };
+
+        if let Ok(bytes) = hex::decode(&self.trace_id) {
+            let len = bytes.len().min(16);
+            rec.trace_id[..len].copy_from_slice(&bytes[..len]);
+        }
+        if let Ok(bytes) = hex::decode(&self.span_id) {
+            let len = bytes.len().min(8);
+            rec.span_id[..len].copy_from_slice(&bytes[..len]);
+        }
+        if let Some(ref parent) = self.parent_span_id {
+            if let Ok(bytes) = hex::decode(parent) {
+                let len = bytes.len().min(8);
+                rec.parent_span_id[..len].copy_from_slice(&bytes[..len]);
+            }
+        }
+
+        let name_bytes = self.name.as_bytes();
+        let name_len = name_bytes.len().min(63);
+        rec.name[..name_len].copy_from_slice(&name_bytes[..name_len]);
+
+        let srv_bytes = self.service_name.as_bytes();
+        let srv_len = srv_bytes.len().min(31);
+        rec.service_name[..srv_len].copy_from_slice(&srv_bytes[..srv_len]);
+
+        rec.recompute_checksum();
+        rec
+    }
+}
+
+impl crate::spsc_ring_buffer::SpscTelemetryRecord {
+    pub fn to_span_record(&self) -> SpanRecord {
+        SpanRecord {
+            trace_id: hex::encode(self.trace_id),
+            span_id: hex::encode(self.span_id),
+            parent_span_id: if self.parent_span_id.iter().all(|&b| b == 0) {
+                None
+            } else {
+                Some(hex::encode(self.parent_span_id))
+            },
+            name: self.name_as_str().to_string(),
+            service_name: self.service_as_str().to_string(),
+            role: match self.execution_role {
+                1 => ExecutionRole::EdgeWorker,
+                2 => ExecutionRole::GuestWasm,
+                3 => ExecutionRole::FirecrackerMicrovm,
+                4 => ExecutionRole::PythonSimulation,
+                _ => ExecutionRole::BareMetalDaemon,
+            },
+            kind: match self.span_kind {
+                1 => SpanKind::Server,
+                2 => SpanKind::Client,
+                3 => SpanKind::Producer,
+                4 => SpanKind::Consumer,
+                5 => SpanKind::EdgeGateway,
+                6 => SpanKind::MicrovmHypervisor,
+                _ => SpanKind::Internal,
+            },
+            start_time_unix_nano: self.start_time_unix_nano,
+            end_time_unix_nano: self.start_time_unix_nano + self.duration_ns,
+            duration_ms: self.duration_ms(),
+            status: SpanStatus {
+                code: match self.status_code {
+                    1 => SpanStatusCode::Ok,
+                    2 => SpanStatusCode::Error,
+                    _ => SpanStatusCode::Unset,
+                },
+                description: None,
+            },
+            attributes: Vec::new(),
+            events: Vec::new(),
+            links: Vec::new(),
+        }
+    }
+}
+
+// ==============================================================================
 // 7. Latency Percentiles Engine
 // ==============================================================================
 

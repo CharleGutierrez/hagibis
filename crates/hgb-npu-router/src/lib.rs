@@ -21,6 +21,7 @@ pub mod zero_copy_tensor_bridge;
 pub mod hardware_auto_quantizer;
 pub mod zero_copy_wasm_npu_pipeline;
 pub mod speculative_thermal_router;
+pub mod distributed_consensus_mesh;
 
 pub use error::{NpuRouterError, Result};
 pub use zero_copy_tensor_bridge::*;
@@ -87,6 +88,7 @@ pub use realtime_telemetry_load_balancer::{
     VectorQueryJob, VramTelemetry,
 };
 pub use speculative_thermal_router::*;
+pub use distributed_consensus_mesh::*;
 
 #[cfg(test)]
 mod integration_tests {

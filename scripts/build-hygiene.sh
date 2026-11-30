@@ -21,13 +21,13 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd || echo "/media/toshiba/Lexar/hagibis")"
+WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd || echo "/home/toshiba/hagibis")"
 
-# Target directories to inspect
+# Target directories to inspect (enforce native POSIX ext4 / NVMe / /dev/shm)
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cargo-target-hagibis}"
-EXTERNAL_TARGET_DIR="${EXTERNAL_TARGET_DIR:-/media/toshiba/Lexar/cargo-target}"
+EXTERNAL_TARGET_DIR="${EXTERNAL_TARGET_DIR:-$HOME/.cargo-target-hagibis}"
 LOCAL_TARGET_DIR="$WORKSPACE_ROOT/target"
-TMP_TARGET_DIR="/tmp/cargo-target"
+TMP_TARGET_DIR="/tmp/target"
 HOME_TARGET_DIR="$HOME/.cargo-target-hagibis"
 
 # Sccache directory & cache configuration (default to fast local NVMe/SSD)
@@ -35,8 +35,10 @@ SCCACHE_DIR="${SCCACHE_DIR:-${HOME}/.cache/sccache}"
 export SCCACHE_DIR
 export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-10G}"
 
-# Scratch directory for microVMs and containers
-LEXAR_SCRATCH_DIR="/media/toshiba/Lexar/scratch"
+# Native POSIX scratch directory for microVMs and containers (/dev/shm tmpfs or ext4 cache)
+FAST_SCRATCH_DIR="${FAST_SCRATCH_DIR:-/dev/shm/hagibis-scratch}"
+HOME_SCRATCH_DIR="${HOME}/.cache/hagibis/scratch"
+LEXAR_BACKUP_DIR="/media/toshiba/Lexar/cold-backup"
 
 # Thresholds
 DISK_ALARM_THRESHOLD_PERCENT=80
@@ -645,38 +647,53 @@ run_clean_tiered() {
 }
 
 # ------------------------------------------------------------------------------
-# 7. Prepare Scratch Space on External Lexar Drive
+# 7. Prepare Fast Scratch Space on Native POSIX ext4 / NVMe & /dev/shm
 # ------------------------------------------------------------------------------
 prepare_scratch_space() {
     if [ "$JSON_OUTPUT" != true ]; then
         echo ""
         echo -e "${BLUE}======================================================================${RESET}"
-        echo -e "${BOLD} Provisioning High-Capacity Scratch Space (${LEXAR_SCRATCH_DIR})${RESET}"
+        echo -e "${BOLD} Provisioning Fast POSIX Scratch Space (${FAST_SCRATCH_DIR})${RESET}"
         echo -e "${BLUE}======================================================================${RESET}"
     fi
 
-    if [ -d "/media/toshiba/Lexar" ]; then
-        mkdir -p "$LEXAR_SCRATCH_DIR/docker"
-        mkdir -p "$LEXAR_SCRATCH_DIR/firecracker"
-        mkdir -p "$LEXAR_SCRATCH_DIR/tmp"
-        mkdir -p "$LEXAR_SCRATCH_DIR/wasm_cache"
-        mkdir -p "$EXTERNAL_TARGET_DIR"
-        mkdir -p "$SCCACHE_DIR"
+    # 1. Native /dev/shm fast tmpfs scratch
+    if [ -d "/dev/shm" ] && [ -w "/dev/shm" ]; then
+        mkdir -p "$FAST_SCRATCH_DIR/docker"
+        mkdir -p "$FAST_SCRATCH_DIR/firecracker"
+        mkdir -p "$FAST_SCRATCH_DIR/tmp"
+        mkdir -p "$FAST_SCRATCH_DIR/wasm_cache"
+        chmod 700 "$FAST_SCRATCH_DIR"
+    fi
 
-        local probe_file="$LEXAR_SCRATCH_DIR/tmp/.write_probe"
-        touch "$probe_file" 2>/dev/null && rm -f "$probe_file"
-        
-        if [ "$JSON_OUTPUT" != true ]; then
-            echo -e "${GREEN}  ✔ Scratch directory provisioned successfully:${RESET}"
-            echo -e "    - Docker Root:       $LEXAR_SCRATCH_DIR/docker"
-            echo -e "    - Firecracker vhost: $LEXAR_SCRATCH_DIR/firecracker"
-            echo -e "    - WASM Cache:        $LEXAR_SCRATCH_DIR/wasm_cache"
-            echo -e "    - Sccache Cache:     $SCCACHE_DIR"
-            echo -e "    - External Target:   $EXTERNAL_TARGET_DIR"
-        fi
-    else
-        if [ "$JSON_OUTPUT" != true ]; then
-            echo -e "${YELLOW}  [WARN] /media/toshiba/Lexar is not currently mounted. Skipping external scratch setup.${RESET}"
+    # 2. Ext4 NVMe user cache fallback scratch
+    mkdir -p "$HOME_SCRATCH_DIR/docker"
+    mkdir -p "$HOME_SCRATCH_DIR/firecracker"
+    mkdir -p "$HOME_SCRATCH_DIR/tmp"
+    mkdir -p "$HOME_SCRATCH_DIR/wasm_cache"
+    chmod 700 "$HOME_SCRATCH_DIR"
+    mkdir -p "$SCCACHE_DIR"
+    mkdir -p "$EXTERNAL_TARGET_DIR"
+
+    # 3. Verify POSIX flock & socket semantics to eliminate VFAT lock failures
+    local test_lock="$FAST_SCRATCH_DIR/tmp/.posix_lock_test"
+    if command -v flock >/dev/null 2>&1; then
+        (
+            flock -n 200 || true
+        ) 200>"$test_lock"
+        rm -f "$test_lock" 2>/dev/null || true
+    fi
+
+    if [ "$JSON_OUTPUT" != true ]; then
+        echo -e "${GREEN}  ✔ Native POSIX scratch directory provisioned successfully:${RESET}"
+        echo -e "    - SHM RAM Scratch:   $FAST_SCRATCH_DIR"
+        echo -e "    - Ext4 Cache Root:   $HOME_SCRATCH_DIR"
+        echo -e "    - Firecracker vhost: $FAST_SCRATCH_DIR/firecracker"
+        echo -e "    - WASM Cache:        $FAST_SCRATCH_DIR/wasm_cache"
+        echo -e "    - Sccache Cache:     $SCCACHE_DIR"
+        echo -e "    - Cargo Target Dir:  $CARGO_TARGET_DIR"
+        if [ -d "/media/toshiba/Lexar" ]; then
+            echo -e "    - Cold Backup Mount: /media/toshiba/Lexar (strictly cold archive)"
         fi
     fi
 }

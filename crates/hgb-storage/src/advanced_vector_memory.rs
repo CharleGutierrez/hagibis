@@ -75,19 +75,14 @@ pub struct EpisodicVectorMemoryEngine {
 impl EpisodicVectorMemoryEngine {
     /// Initialize episodic vector memory with SQLite WAL persistence
     pub fn new<P: AsRef<Path>>(workspace_root: P) -> Result<Self, String> {
-        let hgb_dir = if let Ok(home) = std::env::var("HOME") {
-            let home_hgb = Path::new(&home).join(".hgb");
-            if home_hgb.exists() {
-                home_hgb
-            } else {
-                let ws_hgb = workspace_root.as_ref().join(".hgb");
-                let _ = fs::create_dir_all(&ws_hgb);
-                ws_hgb
-            }
+        let ws = workspace_root.as_ref();
+        let hgb_dir = if ws.ends_with(".hgb") {
+            let _ = fs::create_dir_all(ws);
+            ws.to_path_buf()
         } else {
-            let ws_hgb = workspace_root.as_ref().join(".hgb");
-            let _ = fs::create_dir_all(&ws_hgb);
-            ws_hgb
+            let sub = ws.join(".hgb");
+            let _ = fs::create_dir_all(&sub);
+            sub
         };
         let db_path = hgb_dir.join("episodic_vector_memory.db");
 
@@ -431,6 +426,7 @@ mod tests {
     #[test]
     fn test_episodic_vector_memory_lifecycle() {
         let tmp = std::env::temp_dir().join(format!("hgb_test_ep_mem_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
         let _ = fs::create_dir_all(&tmp);
 
         let engine = EpisodicVectorMemoryEngine::new(&tmp).unwrap();

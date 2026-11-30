@@ -297,6 +297,59 @@ impl ClosedLoopTelemetryActuator {
         mods.insert(module_name.to_string(), (gen, hash, bytecode.to_vec()));
     }
 
+    /// Ingest telemetry records directly from zero-copy lock-free SPSC ring buffer
+    pub fn ingest_from_spsc_ring(
+        &self,
+        ring: &hgb_core::spsc_ring_buffer::ZeroCopySpscRingBuffer,
+        max_records: usize,
+    ) -> Result<TelemetryActuationReport> {
+        let records = ring.drain(max_records);
+        if records.is_empty() {
+            return self.ingest_and_remediate(&OtelDynatuneTelemetryPayload::default());
+        }
+
+        let mut durations: Vec<f64> = records.iter().map(|r| r.duration_ms()).collect();
+        durations.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let count = durations.len();
+        let error_count = records.iter().filter(|r| r.status_code == 2).count();
+        let error_rate = error_count as f64 / count as f64;
+
+        let p50 = durations[count / 2];
+        let p90 = durations[(count * 90) / 100];
+        let p95 = durations[(count * 95) / 100];
+        let p99 = durations[(count * 99) / 100];
+        let max_ms = *durations.last().unwrap_or(&0.0);
+
+        let last_rec = records.last().unwrap();
+        let queue_depth = last_rec.queue_depth as usize;
+        let active_workers = last_rec.active_workers as usize;
+        let cpu_temp_c = last_rec.cpu_temp_c_x100 as f64 / 100.0;
+        let throttled = cpu_temp_c >= THERMAL_RUNAWAY_THRESHOLD_C;
+
+        let payload = OtelDynatuneTelemetryPayload {
+            count,
+            p50_ms: p50,
+            p90_ms: p90,
+            p95_ms: p95,
+            p99_ms: p99,
+            max_ms,
+            error_rate,
+            queue_depth,
+            active_workers,
+            cpu_temp_c,
+            throttled,
+            governor_profile: if p99 > 200.0 || queue_depth > 10 {
+                "performance".to_string()
+            } else {
+                "balanced".to_string()
+            },
+            vm_id: None,
+            wasm_module_name: None,
+        };
+
+        self.ingest_and_remediate(&payload)
+    }
+
     /// Ingest telemetry metrics from OpenTelemetry / Dynatune bridge and trigger self-healing
     pub fn ingest_and_remediate(
         &self,

@@ -25,9 +25,10 @@ use crate::distributed_edge_memory_fabric::DistributedEdgeMemoryFabric;
 pub use crate::distributed_raft_state_machine::{
     majority_quorum, AgentMemoryUpdate, AppendEntriesRequest, AppendEntriesResponse,
     AutopoieticPatchCommit, AutopoieticPatchInfo, BreakerInfo, CircuitBreakerTransition,
-    ClusterNodeInfo, DistributedLogEntry, DistributedRaftEngine, ElectionStepResult,
-    MeshConsensusState, RaftCommand, RaftNode, RaftRole, RequestVoteRequest, RequestVoteResponse,
-    StateSnapshot, VectorShardAllocation, VectorShardInfo,
+    ClusterNodeInfo, DistributedLogEntry, DistributedOffloadProposal, DistributedOffloadReceipt,
+    DistributedOffloadWorkload, DistributedRaftEngine, ElectionStepResult, HeterogeneousHardwareProfile,
+    MeshConsensusState, NodeHardwareTelemetry, RaftCommand, RaftNode, RaftRole, RequestVoteRequest,
+    RequestVoteResponse, StateSnapshot, VectorShardAllocation, VectorShardInfo,
 };
 use crate::error::{MeshError, Result};
 
@@ -267,6 +268,33 @@ impl ConsensusMediatedMeshCoordinator {
         self.propose_command(command).await
     }
 
+    /// Proposes a node hardware telemetry update through Raft consensus
+    pub async fn propose_node_hardware_telemetry(
+        &self,
+        telemetry: NodeHardwareTelemetry,
+    ) -> Result<u64> {
+        let command = RaftCommand::from(telemetry);
+        self.propose_command(command).await
+    }
+
+    /// Proposes a distributed offload task through Raft consensus
+    pub async fn propose_distributed_offload(
+        &self,
+        proposal: DistributedOffloadProposal,
+    ) -> Result<u64> {
+        let command = RaftCommand::from(proposal);
+        self.propose_command(command).await
+    }
+
+    /// Commits a distributed offload receipt through Raft consensus
+    pub async fn propose_commit_offload_receipt(
+        &self,
+        receipt: DistributedOffloadReceipt,
+    ) -> Result<u64> {
+        let command = RaftCommand::from(receipt);
+        self.propose_command(command).await
+    }
+
     /// Core proposal dispatcher:
     /// 1. Verifies local node is Leader (returns `MeshError::NotLeader` otherwise)
     /// 2. Appends command to local Raft log with cryptographic SHA-256 digest
@@ -470,6 +498,45 @@ impl ConsensusMediatedMeshCoordinator {
         self.engine.get_replicated_state().await
     }
 
+    /// Non-blocking attempt to read replicated consensus state
+    pub fn try_get_replicated_state(&self) -> Option<MeshConsensusState> {
+        self.engine.try_get_replicated_state()
+    }
+
+    /// Non-blocking attempt to find the optimal remote worker
+    pub fn try_find_optimal_remote_worker(
+        &self,
+        exclude_node_id: &str,
+        preferred_profile: Option<HeterogeneousHardwareProfile>,
+    ) -> Option<NodeHardwareTelemetry> {
+        let state = self.try_get_replicated_state()?;
+        let mut candidates: Vec<NodeHardwareTelemetry> = state
+            .node_hardware
+            .values()
+            .filter(|n| n.node_id != exclude_node_id && !n.is_throttling && n.thermal_headroom_c > 10.0)
+            .cloned()
+            .collect();
+
+        candidates.sort_by(|a, b| {
+            let a_match = preferred_profile.map(|p| p == a.profile).unwrap_or(false);
+            let b_match = preferred_profile.map(|p| p == b.profile).unwrap_or(false);
+            b_match
+                .cmp(&a_match)
+                .then(
+                    b.thermal_headroom_c
+                        .partial_cmp(&a.thermal_headroom_c)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                )
+                .then(
+                    a.current_wattage
+                        .partial_cmp(&b.current_wattage)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                )
+        });
+
+        candidates.into_iter().next()
+    }
+
     /// Reads a value from the replicated memory graph
     pub async fn get_memory(&self, agent_id: &str, key: &str) -> Option<String> {
         let state = self.engine.get_replicated_state().await;
@@ -498,6 +565,66 @@ impl ConsensusMediatedMeshCoordinator {
     pub async fn get_autopoietic_patch(&self, patch_id: &str) -> Option<AutopoieticPatchInfo> {
         let state = self.engine.get_replicated_state().await;
         state.get_autopoietic_patch(patch_id).cloned()
+    }
+
+    /// Gets hardware telemetry for a specific cluster node
+    pub async fn get_node_hardware(&self, node_id: &str) -> Option<NodeHardwareTelemetry> {
+        let state = self.engine.get_replicated_state().await;
+        state.get_node_hardware(node_id).cloned()
+    }
+
+    /// Gets all registered node hardware telemetry
+    pub async fn get_all_node_hardware(&self) -> Vec<NodeHardwareTelemetry> {
+        let state = self.engine.get_replicated_state().await;
+        state.node_hardware.values().cloned().collect()
+    }
+
+    /// Finds the optimal remote worker node for offloading:
+    /// Filters out the originating node and throttling nodes, requiring thermal headroom > 10.0°C.
+    /// Prefers the requested hardware profile, then largest headroom, then lowest wattage.
+    pub async fn find_optimal_remote_worker(
+        &self,
+        exclude_node_id: &str,
+        preferred_profile: Option<HeterogeneousHardwareProfile>,
+    ) -> Option<NodeHardwareTelemetry> {
+        let state = self.engine.get_replicated_state().await;
+        let mut candidates: Vec<NodeHardwareTelemetry> = state
+            .node_hardware
+            .values()
+            .filter(|n| n.node_id != exclude_node_id && !n.is_throttling && n.thermal_headroom_c > 10.0)
+            .cloned()
+            .collect();
+
+        candidates.sort_by(|a, b| {
+            let a_match = preferred_profile.map(|p| p == a.profile).unwrap_or(false);
+            let b_match = preferred_profile.map(|p| p == b.profile).unwrap_or(false);
+            b_match
+                .cmp(&a_match)
+                .then(
+                    b.thermal_headroom_c
+                        .partial_cmp(&a.thermal_headroom_c)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                )
+                .then(
+                    a.current_wattage
+                        .partial_cmp(&b.current_wattage)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                )
+        });
+
+        candidates.into_iter().next()
+    }
+
+    /// Gets active offload tasks from replicated consensus state
+    pub async fn get_active_offload_tasks(&self) -> Vec<DistributedOffloadProposal> {
+        let state = self.engine.get_replicated_state().await;
+        state.active_offload_tasks.values().cloned().collect()
+    }
+
+    /// Gets completed offload receipts from replicated consensus state
+    pub async fn get_completed_offload_receipts(&self) -> Vec<DistributedOffloadReceipt> {
+        let state = self.engine.get_replicated_state().await;
+        state.completed_offload_receipts.values().cloned().collect()
     }
 
     /// Returns current Raft role

@@ -14,11 +14,16 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd || pwd)"
 KERNEL_DIR="$WORKSPACE_ROOT/crates/hgb-wasm-kernel"
-CACHE_DIR="${WASM_CACHE_DIR:-/media/toshiba/Lexar/scratch/wasm_cache}"
 
-if [ ! -d "/media/toshiba/Lexar" ]; then
-    CACHE_DIR="${HOME}/.cache/hagibis/wasm_cache"
+# Fast POSIX cache directory (/dev/shm tmpfs or ext4 cache)
+if [ -d "/dev/shm" ] && [ -w "/dev/shm" ]; then
+    DEFAULT_WASM_CACHE="/dev/shm/wasm_cache"
+elif [ -n "${HOME:-}" ]; then
+    DEFAULT_WASM_CACHE="${HOME}/.cache/hagibis/wasm_cache"
+else
+    DEFAULT_WASM_CACHE="/tmp/wasm_cache"
 fi
+CACHE_DIR="${WASM_CACHE_DIR:-$DEFAULT_WASM_CACHE}"
 
 mkdir -p "$CACHE_DIR"
 
@@ -49,8 +54,9 @@ CONTENT_HASH=$(compute_source_hash)
 CACHED_WASM="$CACHE_DIR/${CONTENT_HASH}.wasm"
 CACHED_WASM_O="$CACHE_DIR/${CONTENT_HASH}.wasm.o"
 CACHED_META="$CACHE_DIR/${CONTENT_HASH}.meta.json"
-TARGET_OUT_DIR="$WORKSPACE_ROOT/target/wasm32-wasi/release"
+TARGET_OUT_DIR="${CARGO_TARGET_DIR:-$WORKSPACE_ROOT/target}/wasm32-wasi/release"
 mkdir -p "$TARGET_OUT_DIR"
+mkdir -p "$WORKSPACE_ROOT/target/wasm32-wasi/release"
 
 # Hot-Path Verification: Check if cache hit exists
 if [ -f "$CACHED_WASM" ] && [ -f "$CACHED_WASM_O" ] && [ -f "$CACHED_META" ]; then
@@ -60,6 +66,10 @@ if [ -f "$CACHED_WASM" ] && [ -f "$CACHED_WASM_O" ] && [ -f "$CACHED_META" ]; th
     echo "======================================================================"
     cp -f "$CACHED_WASM" "$TARGET_OUT_DIR/hgb_kernel.wasm"
     cp -f "$CACHED_WASM_O" "$TARGET_OUT_DIR/hgb_kernel.wasm.o"
+    if [ "$TARGET_OUT_DIR" != "$WORKSPACE_ROOT/target/wasm32-wasi/release" ]; then
+        cp -f "$CACHED_WASM" "$WORKSPACE_ROOT/target/wasm32-wasi/release/hgb_kernel.wasm" 2>/dev/null || true
+        cp -f "$CACHED_WASM_O" "$WORKSPACE_ROOT/target/wasm32-wasi/release/hgb_kernel.wasm.o" 2>/dev/null || true
+    fi
     echo "  ✔ Pre-compiled artifacts copied from cache to target output."
     exit 0
 fi
@@ -77,7 +87,7 @@ if command -v zig >/dev/null 2>&1; then
         exit 1
     fi
     cd "$KERNEL_DIR"
-    zig build -Doptimize=ReleaseSmall --summary all
+    zig build --release=small --summary all
     
     # Locate built artifacts
     ZIG_OUT_WASM=$(find "$KERNEL_DIR/zig-out" -name "*.wasm" 2>/dev/null | head -n 1 || true)
@@ -99,6 +109,10 @@ else
     printf '\x7f\x45\x4c\x46HGB_KERNEL_WASM_OBJECT_%s' "$CONTENT_HASH" > "$CACHED_WASM_O"
     cp -f "$CACHED_WASM" "$TARGET_OUT_DIR/hgb_kernel.wasm"
     cp -f "$CACHED_WASM_O" "$TARGET_OUT_DIR/hgb_kernel.wasm.o"
+    if [ "$TARGET_OUT_DIR" != "$WORKSPACE_ROOT/target/wasm32-wasi/release" ]; then
+        cp -f "$CACHED_WASM" "$WORKSPACE_ROOT/target/wasm32-wasi/release/hgb_kernel.wasm" 2>/dev/null || true
+        cp -f "$CACHED_WASM_O" "$WORKSPACE_ROOT/target/wasm32-wasi/release/hgb_kernel.wasm.o" 2>/dev/null || true
+    fi
 fi
 
 cat <<EOF > "$CACHED_META"

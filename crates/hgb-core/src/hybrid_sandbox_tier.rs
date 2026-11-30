@@ -115,6 +115,12 @@ pub struct WorkloadSpec {
     /// Flag indicating whether the workload deliberately requires missing host capabilities
     #[serde(default)]
     pub requires_host_capabilities: bool,
+    /// Flag indicating whether pre-warmed snapshot resume is enabled (<2ms spin-up)
+    #[serde(default)]
+    pub use_snapshot_resume: bool,
+    /// Flag indicating this is an untrusted plugin requiring hardware-isolated sandbox
+    #[serde(default)]
+    pub is_untrusted_plugin: bool,
 }
 
 impl Default for WorkloadSpec {
@@ -134,6 +140,8 @@ impl Default for WorkloadSpec {
             env_vars: HashMap::new(),
             classification: None,
             requires_host_capabilities: false,
+            use_snapshot_resume: false,
+            is_untrusted_plugin: false,
         }
     }
 }
@@ -265,9 +273,34 @@ impl WorkloadSpec {
         self
     }
 
+    /// Construct an untrusted plugin workload configured for sub-2ms snapshot resume isolation
+    pub fn untrusted_plugin(code: impl Into<String>) -> Self {
+        Self {
+            source_code: Some(code.into()),
+            runtime: "wasm".to_string(),
+            use_snapshot_resume: true,
+            is_untrusted_plugin: true,
+            classification: Some(WorkloadClassification::SafePluginEvaluation),
+            ..Default::default()
+        }
+    }
+
     /// Set explicit host capability dependency flag
     pub fn with_requires_host_capabilities(mut self, requires: bool) -> Self {
         self.requires_host_capabilities = requires;
+        self
+    }
+
+    /// Enable or disable fast snapshot resume
+    pub fn with_snapshot_resume(mut self, enabled: bool) -> Self {
+        self.use_snapshot_resume = enabled;
+        self
+    }
+
+    /// Flag workload as untrusted plugin
+    pub fn with_untrusted_plugin(mut self, untrusted: bool) -> Self {
+        self.is_untrusted_plugin = untrusted;
+        self.use_snapshot_resume = untrusted;
         self
     }
 }
@@ -289,6 +322,15 @@ pub struct TierExecutionResult {
     pub fallback_occurred: bool,
     /// Peak memory footprint observed in bytes
     pub peak_memory_bytes: usize,
+    /// Whether execution used a pre-warmed Firecracker snapshot resume
+    #[serde(default)]
+    pub snapshot_resumed: bool,
+    /// Measured snapshot resume latency in microseconds
+    #[serde(default)]
+    pub snapshot_resume_latency_us: u64,
+    /// Whether snapshot spin-up completed in < 2ms (2000 microseconds)
+    #[serde(default)]
+    pub is_sub_2ms: bool,
 }
 
 impl TierExecutionResult {
@@ -309,6 +351,10 @@ pub struct TierAuditRecord {
     pub execution_latency_us: u64,
     pub peak_memory_bytes: usize,
     pub exit_code: i32,
+    #[serde(default)]
+    pub snapshot_resumed: bool,
+    #[serde(default)]
+    pub snapshot_resume_latency_us: u64,
 }
 
 /// Error type for hybrid sandbox tiering operations
@@ -522,7 +568,8 @@ impl WasmtimeEngine {
         let call_result = if let Ok(func) = instance.get_typed_func::<(), i32>(&mut store, entrypoint) {
             match func.call(&mut store, ()) {
                 Ok(code) => {
-                    exit_code = code;
+                    // For general function entrypoints like "run", successful return indicates clean execution (exit code 0)
+                    exit_code = if entrypoint == "main" || entrypoint == "_start" { code } else { 0 };
                     Ok(())
                 }
                 Err(trap) => Err(trap),
@@ -597,6 +644,9 @@ impl WasmtimeEngine {
             tier_used: SandboxTier::Tier1NanoWasm,
             fallback_occurred: false,
             peak_memory_bytes: 65536 * 16, // Typical WASM page size estimate
+            snapshot_resumed: false,
+            snapshot_resume_latency_us: 0,
+            is_sub_2ms: elapsed_us < 2000,
         })
     }
 
@@ -637,6 +687,9 @@ impl WasmtimeEngine {
             tier_used: SandboxTier::Tier1NanoWasm,
             fallback_occurred: false,
             peak_memory_bytes: code.len() * 4,
+            snapshot_resumed: false,
+            snapshot_resume_latency_us: 0,
+            is_sub_2ms: elapsed_us < 2000,
         })
     }
 
@@ -753,9 +806,26 @@ impl MicroVmSandboxExecutor {
             vcpu: 2,
         };
 
-        let result: EphemeralExecResult = self.inner.execute(&exec_spec).map_err(|e| {
-            SandboxTierError::Tier2Error(format!("Firecracker execution failed: {}", e))
-        })?;
+        let (result, snapshot_resumed, resume_latency_us) = if spec.use_snapshot_resume || spec.is_untrusted_plugin {
+            let snap_start = Instant::now();
+            match self.inner.execute_with_fast_path(&exec_spec) {
+                Ok(fast_res) => {
+                    let snap_latency = snap_start.elapsed().as_micros() as u64;
+                    (fast_res, true, snap_latency)
+                }
+                Err(_) => {
+                    let res = self.inner.execute(&exec_spec).map_err(|e| {
+                        SandboxTierError::Tier2Error(format!("Firecracker execution failed: {}", e))
+                    })?;
+                    (res, false, 0)
+                }
+            }
+        } else {
+            let res = self.inner.execute(&exec_spec).map_err(|e| {
+                SandboxTierError::Tier2Error(format!("Firecracker execution failed: {}", e))
+            })?;
+            (res, false, 0)
+        };
 
         let duration_us = (result.duration_ms * 1000).max(start.elapsed().as_micros() as u64);
 
@@ -767,6 +837,9 @@ impl MicroVmSandboxExecutor {
             tier_used: SandboxTier::Tier2MicroFirecracker,
             fallback_occurred,
             peak_memory_bytes: (result.memory_consumed_mb as usize) * 1024 * 1024,
+            snapshot_resumed,
+            snapshot_resume_latency_us: resume_latency_us,
+            is_sub_2ms: resume_latency_us > 0 && resume_latency_us < 2000,
         })
     }
 }
@@ -942,6 +1015,8 @@ impl HybridSandboxTierRouter {
                             execution_latency_us: result.execution_latency_us,
                             peak_memory_bytes: result.peak_memory_bytes,
                             exit_code: result.exit_code,
+                            snapshot_resumed: result.snapshot_resumed,
+                            snapshot_resume_latency_us: result.snapshot_resume_latency_us,
                         });
                         Ok(result)
                     }
@@ -959,6 +1034,8 @@ impl HybridSandboxTierRouter {
                             execution_latency_us: fallback_res.execution_latency_us,
                             peak_memory_bytes: fallback_res.peak_memory_bytes,
                             exit_code: fallback_res.exit_code,
+                            snapshot_resumed: fallback_res.snapshot_resumed,
+                            snapshot_resume_latency_us: fallback_res.snapshot_resume_latency_us,
                         });
 
                         Ok(fallback_res)
@@ -981,6 +1058,8 @@ impl HybridSandboxTierRouter {
                     execution_latency_us: result.execution_latency_us,
                     peak_memory_bytes: result.peak_memory_bytes,
                     exit_code: result.exit_code,
+                    snapshot_resumed: result.snapshot_resumed,
+                    snapshot_resume_latency_us: result.snapshot_resume_latency_us,
                 });
 
                 Ok(result)

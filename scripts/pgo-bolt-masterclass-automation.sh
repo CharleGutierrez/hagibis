@@ -29,9 +29,9 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-WORKSPACE_ROOT="${WORKSPACE_ROOT:-$(cd "$SCRIPT_DIR/../../../../.." 2>/dev/null && pwd || echo "/media/toshiba/Lexar/hagibis")}"
-if [ ! -d "$WORKSPACE_ROOT/crates" ] && [ -d "/media/toshiba/Lexar/hagibis/crates" ]; then
-    WORKSPACE_ROOT="/media/toshiba/Lexar/hagibis"
+WORKSPACE_ROOT="${WORKSPACE_ROOT:-$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd || echo "/home/toshiba/hagibis")}"
+if [ ! -d "$WORKSPACE_ROOT/crates" ] && [ -d "/home/toshiba/hagibis/crates" ]; then
+    WORKSPACE_ROOT="/home/toshiba/hagibis"
 fi
 
 cd "$WORKSPACE_ROOT"

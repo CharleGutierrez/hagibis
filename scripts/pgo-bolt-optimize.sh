@@ -121,9 +121,9 @@ ci_group_end() {
     fi
 }
 
-TARGET_DIR="${CARGO_TARGET_DIR:-/media/toshiba/Lexar/cargo-target}"
+TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cargo-target-hagibis}"
 if [ ! -d "$TARGET_DIR" ]; then
-    mkdir -p "$TARGET_DIR" 2>/dev/null || TARGET_DIR="target"
+    mkdir -p "$TARGET_DIR" 2>/dev/null || TARGET_DIR="/tmp/target"
 fi
 RELEASE_DIR="$TARGET_DIR/release"
 mkdir -p "$RELEASE_DIR"
@@ -230,7 +230,7 @@ optimize_binary() {
                 echo "• [Phase 2/4] Executing realistic production profiling workloads..."
                 LLVM_PROFILE_FILE="$PGO_PROFDATA_DIR/profile-%p-%m.profraw"
                 export LLVM_PROFILE_FILE
-                export DYNATUNE_DIR="${DYNATUNE_DIR:-/media/toshiba/Lexar/dynatune}"
+                export DYNATUNE_DIR="${DYNATUNE_DIR:-/tmp/dynatune}"
 
                 echo "  • Executing representative Masterclass live simulation suite..."
                 if [ -f "$WORKSPACE_ROOT/docs/masterclass/test_masterclass_live_simulations.py" ]; then

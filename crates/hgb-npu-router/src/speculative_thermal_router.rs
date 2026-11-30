@@ -37,11 +37,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+pub use hgb_mesh::{
+    ConsensusMediatedMeshCoordinator, DistributedOffloadProposal, DistributedOffloadReceipt,
+    DistributedOffloadWorkload, HeterogeneousHardwareProfile, NodeHardwareTelemetry,
+};
 
 // ============================================================================
 // 1. CONSTANTS & SYSTEM CONFIGURATION
@@ -159,6 +164,9 @@ pub struct LiveThermalPowerTelemetry {
     pub active_governor: String,
     pub timestamp: DateTime<Utc>,
     pub is_synthetic: bool,
+    pub current_wattage: f32,
+    pub thermal_headroom_c: f32,
+    pub local_profile: HeterogeneousHardwareProfile,
 }
 
 impl Default for LiveThermalPowerTelemetry {
@@ -189,6 +197,9 @@ impl Default for LiveThermalPowerTelemetry {
             active_governor: "performance".to_string(),
             timestamp: Utc::now(),
             is_synthetic: true,
+            current_wattage: 18.5,
+            thermal_headroom_c: 58.0,
+            local_profile: HeterogeneousHardwareProfile::LocalNpu,
         }
     }
 }
@@ -421,6 +432,9 @@ impl ThermalPowerTelemetryProvider {
             PowerProfile::AcPerformance
         };
 
+        let thermal_headroom_c = (100.0f32 - peak_temp_c).max(0.0);
+        let current_wattage = read_sysfs_wattage(root);
+
         Some(LiveThermalPowerTelemetry {
             peak_temp_c,
             avg_temp_c,
@@ -432,8 +446,27 @@ impl ThermalPowerTelemetryProvider {
             active_governor,
             timestamp: Utc::now(),
             is_synthetic: false,
+            current_wattage,
+            thermal_headroom_c,
+            local_profile: HeterogeneousHardwareProfile::LocalNpu,
         })
     }
+}
+
+fn read_sysfs_wattage(root: &Path) -> f32 {
+    let rapl = root.join("class/powercap/intel-rapl:0/constraint_0_power_limit_uw");
+    if let Ok(val) = fs::read_to_string(rapl) {
+        if let Ok(uw) = val.trim().parse::<f32>() {
+            return uw / 1_000_000.0;
+        }
+    }
+    let power_now = root.join("class/power_supply/BAT0/power_now");
+    if let Ok(val) = fs::read_to_string(power_now) {
+        if let Ok(uw) = val.trim().parse::<f32>() {
+            return uw / 1_000_000.0;
+        }
+    }
+    28.0
 }
 
 // ============================================================================
@@ -449,6 +482,10 @@ pub enum SpeculativeBackendTarget {
     Avx512SimdCpu,
     /// Local GPU compute shader (Vulkan DRI / TensorRT)
     GpuComputeShader,
+    /// Remote edge worker node negotiated across hgb-mesh consensus
+    RemoteEdgeNode,
+    /// Apple Neural Engine accelerator (CoreML / ANE)
+    AppleNeuralEngine,
     /// Deferred queue waiting for thermal cooldown window
     DeferredBatchQueue,
 }
@@ -459,6 +496,8 @@ impl SpeculativeBackendTarget {
             Self::LocalNpu => "LocalNpu",
             Self::Avx512SimdCpu => "Avx512SimdCpu",
             Self::GpuComputeShader => "GpuComputeShader",
+            Self::RemoteEdgeNode => "RemoteEdgeNode",
+            Self::AppleNeuralEngine => "AppleNeuralEngine",
             Self::DeferredBatchQueue => "DeferredBatchQueue",
         }
     }
@@ -466,10 +505,39 @@ impl SpeculativeBackendTarget {
     /// Base energy efficiency score (Ops per nanoJoule)
     pub fn base_energy_efficiency(&self) -> f32 {
         match self {
+            Self::AppleNeuralEngine => 16.0,
             Self::LocalNpu => 14.5,
+            Self::RemoteEdgeNode => 12.0,
             Self::GpuComputeShader => 8.2,
             Self::Avx512SimdCpu => 4.5,
             Self::DeferredBatchQueue => 0.0,
+        }
+    }
+}
+
+impl From<HeterogeneousHardwareProfile> for SpeculativeBackendTarget {
+    fn from(profile: HeterogeneousHardwareProfile) -> Self {
+        match profile {
+            HeterogeneousHardwareProfile::LocalNpu => Self::LocalNpu,
+            HeterogeneousHardwareProfile::Avx512SimdCpu => Self::Avx512SimdCpu,
+            HeterogeneousHardwareProfile::GpuComputeShader => Self::GpuComputeShader,
+            HeterogeneousHardwareProfile::RemoteEdgeNode => Self::RemoteEdgeNode,
+            HeterogeneousHardwareProfile::AppleNeuralEngine => Self::AppleNeuralEngine,
+        }
+    }
+}
+
+impl TryFrom<SpeculativeBackendTarget> for HeterogeneousHardwareProfile {
+    type Error = &'static str;
+
+    fn try_from(target: SpeculativeBackendTarget) -> std::result::Result<Self, Self::Error> {
+        match target {
+            SpeculativeBackendTarget::LocalNpu => Ok(HeterogeneousHardwareProfile::LocalNpu),
+            SpeculativeBackendTarget::Avx512SimdCpu => Ok(HeterogeneousHardwareProfile::Avx512SimdCpu),
+            SpeculativeBackendTarget::GpuComputeShader => Ok(HeterogeneousHardwareProfile::GpuComputeShader),
+            SpeculativeBackendTarget::RemoteEdgeNode => Ok(HeterogeneousHardwareProfile::RemoteEdgeNode),
+            SpeculativeBackendTarget::AppleNeuralEngine => Ok(HeterogeneousHardwareProfile::AppleNeuralEngine),
+            SpeculativeBackendTarget::DeferredBatchQueue => Err("Deferred queue has no hardware profile"),
         }
     }
 }
@@ -491,6 +559,8 @@ pub enum SpeculativeTaskKind {
     CodebaseVectorIndexing { dim: usize, count: usize },
     /// Heavy AST tree compaction across files/modules
     HeavyAstCompaction { node_count: usize, file_count: usize },
+    /// Wasm compilation AST transformations / tree compaction / lowering
+    WasmAstCompaction { ast_nodes: usize, module_name: String },
     /// Dense tensor batch transformation (e.g. activation, quantization, projection)
     TensorBatchTransform { batch_size: usize, shape: Vec<usize> },
 }
@@ -508,6 +578,7 @@ impl SpeculativeTaskKind {
     pub fn is_heavy_batch(&self) -> bool {
         match self {
             Self::HeavyAstCompaction { .. } => true,
+            Self::WasmAstCompaction { ast_nodes, .. } => *ast_nodes >= 50,
             Self::CodebaseVectorIndexing { count, .. } => *count > 32,
             Self::TensorBatchTransform { batch_size, .. } => *batch_size >= 16,
             _ => false,
@@ -522,6 +593,7 @@ impl SpeculativeTaskKind {
             Self::HeavyAstCompaction { node_count, file_count } => {
                 (*node_count as u64) * (*file_count as u64) * 50
             }
+            Self::WasmAstCompaction { ast_nodes, .. } => (*ast_nodes as u64) * 80,
             Self::TensorBatchTransform { batch_size, shape } => {
                 let elems: usize = shape.iter().product();
                 (*batch_size as u64) * (elems as u64) * 2
@@ -569,6 +641,7 @@ pub struct TelemetryReceipt {
     pub task_id: String,
     pub task_name: String,
     pub backend_target: SpeculativeBackendTarget,
+    pub target_node_id: Option<String>,
     pub decision_reason: String,
     pub energy_efficiency_score: f32,
     pub temperature_c: f32,
@@ -585,6 +658,7 @@ impl TelemetryReceipt {
         secret_key: &[u8],
         task_id: &str,
         backend: SpeculativeBackendTarget,
+        target_node: Option<&str>,
         energy_score: f32,
         temp_c: f32,
         delta_c: f32,
@@ -592,9 +666,10 @@ impl TelemetryReceipt {
         timestamp: &DateTime<Utc>,
     ) -> String {
         let payload = format!(
-            "{}:{}:{:.3}:{:.2}:{:.2}:{:.3}:{}",
+            "{}:{}:{}:{:.3}:{:.2}:{:.2}:{:.3}:{}",
             task_id,
             backend.as_str(),
+            target_node.unwrap_or("local"),
             energy_score,
             temp_c,
             delta_c,
@@ -614,6 +689,7 @@ impl TelemetryReceipt {
             secret_key,
             &self.task_id,
             self.backend_target,
+            self.target_node_id.as_deref(),
             self.energy_efficiency_score,
             self.temperature_c,
             self.temperature_delta_c,
@@ -631,6 +707,9 @@ impl TelemetryReceipt {
 /// Speculative execution router managing real-time thermal offloading, hysteresis,
 /// and low-thermal batch queues.
 pub struct SpeculativeExecutionRouter {
+    node_id: String,
+    consensus_coordinator: Arc<RwLock<Option<Arc<ConsensusMediatedMeshCoordinator>>>>,
+    local_hardware_profile: Arc<RwLock<HeterogeneousHardwareProfile>>,
     telemetry_provider: Arc<RwLock<ThermalPowerTelemetryProvider>>,
     deferred_queue: Arc<RwLock<VecDeque<SpeculativeTask>>>,
     cooldown_threshold_c: f32,
@@ -649,6 +728,9 @@ impl SpeculativeExecutionRouter {
     pub fn new(telemetry_provider: ThermalPowerTelemetryProvider) -> Self {
         let initial_temp = telemetry_provider.poll().peak_temp_c;
         Self {
+            node_id: format!("node-{}", &uuid::Uuid::new_v4().to_string()[..8]),
+            consensus_coordinator: Arc::new(RwLock::new(None)),
+            local_hardware_profile: Arc::new(RwLock::new(HeterogeneousHardwareProfile::LocalNpu)),
             telemetry_provider: Arc::new(RwLock::new(telemetry_provider)),
             deferred_queue: Arc::new(RwLock::new(VecDeque::new())),
             cooldown_threshold_c: DEFAULT_COOLDOWN_RELEASE_TEMP_C,
@@ -660,6 +742,92 @@ impl SpeculativeExecutionRouter {
             smoothed_temp_c: Arc::new(RwLock::new(initial_temp)),
             smoothing_alpha: DEFAULT_THERMAL_EMA_ALPHA,
             hmac_secret: b"hgb_speculative_thermal_router_secret_key_v1".to_vec(),
+        }
+    }
+
+    /// Configure node identifier
+    pub fn with_node_id(mut self, node_id: impl Into<String>) -> Self {
+        self.node_id = node_id.into();
+        self
+    }
+
+    /// Configure consensus coordinator for distributed mesh offloading
+    pub fn with_consensus_coordinator(self, coordinator: Arc<ConsensusMediatedMeshCoordinator>) -> Self {
+        *self.consensus_coordinator.write().unwrap() = Some(coordinator);
+        self
+    }
+
+    /// Configure local heterogeneous hardware profile
+    pub fn with_local_profile(self, profile: HeterogeneousHardwareProfile) -> Self {
+        *self.local_hardware_profile.write().unwrap() = profile;
+        self
+    }
+
+    /// Set or update the consensus coordinator handle
+    pub fn set_consensus_coordinator(&self, coordinator: Option<Arc<ConsensusMediatedMeshCoordinator>>) {
+        *self.consensus_coordinator.write().unwrap() = coordinator;
+    }
+
+    /// Set or update local heterogeneous hardware profile
+    pub fn set_local_profile(&self, profile: HeterogeneousHardwareProfile) {
+        *self.local_hardware_profile.write().unwrap() = profile;
+    }
+
+    /// Retrieves current local hardware profile
+    pub fn local_profile(&self) -> HeterogeneousHardwareProfile {
+        *self.local_hardware_profile.read().unwrap()
+    }
+
+    /// Retrieves node identifier
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
+    /// Generates live NodeHardwareTelemetry snapshot for consensus gossip
+    pub fn generate_node_hardware_telemetry(&self) -> NodeHardwareTelemetry {
+        let telem = self.poll_telemetry();
+        let profile = self.local_profile();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+
+        let available_compute_units = match profile {
+            HeterogeneousHardwareProfile::AppleNeuralEngine => 16,
+            HeterogeneousHardwareProfile::LocalNpu => 8,
+            HeterogeneousHardwareProfile::GpuComputeShader => 32,
+            HeterogeneousHardwareProfile::Avx512SimdCpu => 16,
+            HeterogeneousHardwareProfile::RemoteEdgeNode => 4,
+        };
+
+        NodeHardwareTelemetry {
+            node_id: self.node_id.clone(),
+            profile,
+            current_temp_c: telem.peak_temp_c,
+            thermal_headroom_c: telem.thermal_headroom_c,
+            is_throttling: telem.thermal_status == ThermalZoneStatus::Throttling,
+            current_wattage: telem.current_wattage,
+            available_compute_units,
+            updated_at: now_ms,
+        }
+    }
+
+    /// Broadcasts local hardware telemetry to mesh peers via Raft consensus
+    pub async fn broadcast_telemetry_to_mesh(&self) -> Result<Option<u64>, String> {
+        let coordinator_opt = {
+            let guard = self.consensus_coordinator.read().unwrap();
+            guard.clone()
+        };
+
+        if let Some(coordinator) = coordinator_opt {
+            let telem = self.generate_node_hardware_telemetry();
+            coordinator
+                .propose_node_hardware_telemetry(telem)
+                .await
+                .map(Some)
+                .map_err(|e| e.to_string())
+        } else {
+            Ok(None)
         }
     }
 
@@ -736,26 +904,65 @@ impl SpeculativeExecutionRouter {
         let temp_delta = smoothed_temp - self.baseline_temp_c;
         let now_utc = Utc::now();
 
+        // Check for eligible remote edge worker nodes with thermal headroom across hgb-mesh consensus
+        let remote_worker_candidate = {
+            let guard = self.consensus_coordinator.read().unwrap();
+            if let Some(ref coordinator) = *guard {
+                coordinator
+                    .try_find_optimal_remote_worker(&self.node_id, Some(HeterogeneousHardwareProfile::LocalNpu))
+                    .or_else(|| {
+                        coordinator.try_find_optimal_remote_worker(
+                            &self.node_id,
+                            Some(HeterogeneousHardwareProfile::AppleNeuralEngine),
+                        )
+                    })
+                    .or_else(|| coordinator.try_find_optimal_remote_worker(&self.node_id, None))
+            } else {
+                None
+            }
+        };
+
         // 1. FAST PATH: Small embedding / inference tasks (<= 1024 dims)
         // Speculatively offloaded immediately with zero queue delay, even under elevated thermal states.
         if task.kind.is_small_embedding() {
-            let (target, reason, energy_score) = match telemetry.thermal_status {
+            let (target, target_node_id, reason, energy_score) = match telemetry.thermal_status {
                 ThermalZoneStatus::Normal => {
-                    // Under normal conditions, offload to LocalNpu or Avx512SimdCpu
-                    // Use hysteresis damping to avoid flapping
-                    let backend = self.pick_small_task_backend(SpeculativeBackendTarget::LocalNpu);
+                    let local_target = SpeculativeBackendTarget::from(self.local_profile());
+                    let backend = self.pick_small_task_backend(local_target);
                     let score = backend.base_energy_efficiency();
-                    (backend, "Normal thermals: Speculative instant dispatch".to_string(), score)
+                    (backend, None, "Normal thermals: Speculative instant dispatch".to_string(), score)
                 }
                 ThermalZoneStatus::Elevated => {
-                    // Under elevated conditions, preferentially offload to LocalNpu to minimize CPU TDP heat
-                    let backend = SpeculativeBackendTarget::LocalNpu;
-                    let score = backend.base_energy_efficiency() * 0.90;
-                    (
-                        backend,
-                        "Elevated thermals: Speculative instant NPU offload (bypassing CPU SIMD TDP)".to_string(),
-                        score,
-                    )
+                    // Under elevated conditions, if remote node has vast headroom (> 30°C), offload
+                    if let Some(ref remote) = remote_worker_candidate {
+                        if remote.thermal_headroom_c > 30.0 {
+                            let target = SpeculativeBackendTarget::RemoteEdgeNode;
+                            let score = target.base_energy_efficiency();
+                            let reason = format!(
+                                "Elevated thermals ({:.1}°C): Offloading interactive task to remote edge node '{}' (headroom: {:.1}°C)",
+                                smoothed_temp, remote.node_id, remote.thermal_headroom_c
+                            );
+                            (target, Some(remote.node_id.clone()), reason, score)
+                        } else {
+                            let backend = SpeculativeBackendTarget::LocalNpu;
+                            let score = backend.base_energy_efficiency() * 0.90;
+                            (
+                                backend,
+                                None,
+                                "Elevated thermals: Speculative instant NPU offload (bypassing CPU SIMD TDP)".to_string(),
+                                score,
+                            )
+                        }
+                    } else {
+                        let backend = SpeculativeBackendTarget::LocalNpu;
+                        let score = backend.base_energy_efficiency() * 0.90;
+                        (
+                            backend,
+                            None,
+                            "Elevated thermals: Speculative instant NPU offload (bypassing CPU SIMD TDP)".to_string(),
+                            score,
+                        )
+                    }
                 }
                 ThermalZoneStatus::Throttling => {
                     // Under thermal throttling, small interactive tasks still run speculatively on NPU
@@ -764,6 +971,7 @@ impl SpeculativeExecutionRouter {
                     let score = backend.base_energy_efficiency() * 0.70;
                     (
                         backend,
+                        None,
                         "Throttling state: Speculative low-power NPU execution (zero queue delay)".to_string(),
                         score,
                     )
@@ -774,6 +982,7 @@ impl SpeculativeExecutionRouter {
                 &self.hmac_secret,
                 &task.id,
                 target,
+                target_node_id.as_deref(),
                 energy_score,
                 smoothed_temp,
                 temp_delta,
@@ -785,6 +994,7 @@ impl SpeculativeExecutionRouter {
                 task_id: task.id.clone(),
                 task_name: task.name.clone(),
                 backend_target: target,
+                target_node_id,
                 decision_reason: reason,
                 energy_efficiency_score: energy_score,
                 temperature_c: smoothed_temp,
@@ -799,11 +1009,57 @@ impl SpeculativeExecutionRouter {
         }
 
         // 2. HEAVY PATH: AST compaction, full vector codebase indexing, dense tensor transforms
-        let should_defer = telemetry.thermal_status == ThermalZoneStatus::Throttling
+        let should_defer_or_offload = telemetry.thermal_status == ThermalZoneStatus::Throttling
             || (telemetry.power_profile.is_battery() && task.kind.is_heavy_batch());
 
-        if should_defer {
-            // Automatically deferred into the prioritized LowThermalBatchQueue
+        if should_defer_or_offload {
+            // First heuristic: if remote worker node with thermal headroom is available, offload across consensus mesh!
+            if let Some(ref remote) = remote_worker_candidate {
+                let target = SpeculativeBackendTarget::RemoteEdgeNode;
+                let target_node_id = Some(remote.node_id.clone());
+                let score = target.base_energy_efficiency();
+                let reason = format!(
+                    "Local {} ({:.1}°C, wattage {:.1}W): Negotiated distributed offload to remote edge node '{}' (profile: {:?}, headroom: {:.1}°C, wattage: {:.1}W)",
+                    telemetry.thermal_status.as_str(),
+                    smoothed_temp,
+                    telemetry.current_wattage,
+                    remote.node_id,
+                    remote.profile,
+                    remote.thermal_headroom_c,
+                    remote.current_wattage
+                );
+
+                let hmac = TelemetryReceipt::compute_hmac(
+                    &self.hmac_secret,
+                    &task.id,
+                    target,
+                    target_node_id.as_deref(),
+                    score,
+                    smoothed_temp,
+                    temp_delta,
+                    0.0,
+                    &now_utc,
+                );
+
+                let receipt = TelemetryReceipt {
+                    task_id: task.id.clone(),
+                    task_name: task.name.clone(),
+                    backend_target: target,
+                    target_node_id,
+                    decision_reason: reason,
+                    energy_efficiency_score: score,
+                    temperature_c: smoothed_temp,
+                    temperature_delta_c: temp_delta,
+                    queue_duration_ms: 0.0,
+                    execution_duration_us: 1200,
+                    timestamp: now_utc,
+                    hmac_signature: hmac,
+                };
+
+                return (target, receipt);
+            }
+
+            // Fallback: Automatically deferred into the prioritized LowThermalBatchQueue
             let reason = if telemetry.thermal_status == ThermalZoneStatus::Throttling {
                 format!(
                     "Thermal throttling detected (smoothed {:.1}°C > {:.1}°C threshold): Deferred to LowThermalBatchQueue",
@@ -824,6 +1080,7 @@ impl SpeculativeExecutionRouter {
                 &self.hmac_secret,
                 &task.id,
                 target,
+                None,
                 energy_score,
                 smoothed_temp,
                 temp_delta,
@@ -835,6 +1092,7 @@ impl SpeculativeExecutionRouter {
                 task_id: task.id.clone(),
                 task_name: task.name.clone(),
                 backend_target: target,
+                target_node_id: None,
                 decision_reason: reason,
                 energy_efficiency_score: energy_score,
                 temperature_c: smoothed_temp,
@@ -849,19 +1107,31 @@ impl SpeculativeExecutionRouter {
         }
 
         // 3. ELEVATED OR NORMAL THERMAL PROCESSING FOR HEAVY/BATCH TASKS
-        let (target, reason, energy_score) = match telemetry.thermal_status {
+        let (target, target_node_id, reason, energy_score) = match telemetry.thermal_status {
             ThermalZoneStatus::Elevated => {
-                // In elevated thermal window, if interactive priority dispatch to GPU or NPU
-                if task.priority <= SpeculativeTaskPriority::Interactive {
-                    let backend = SpeculativeBackendTarget::GpuComputeShader;
+                if let Some(ref remote) = remote_worker_candidate {
+                    let target = SpeculativeBackendTarget::RemoteEdgeNode;
+                    let target_node_id = Some(remote.node_id.clone());
+                    let score = target.base_energy_efficiency();
+                    let reason = format!(
+                        "Elevated thermals ({:.1}°C): Distributed offload to remote edge node '{}' (headroom: {:.1}°C)",
+                        smoothed_temp, remote.node_id, remote.thermal_headroom_c
+                    );
+                    (target, target_node_id, reason, score)
+                } else if task.priority <= SpeculativeTaskPriority::Interactive {
+                    let backend = match self.local_profile() {
+                        HeterogeneousHardwareProfile::AppleNeuralEngine => SpeculativeBackendTarget::AppleNeuralEngine,
+                        HeterogeneousHardwareProfile::LocalNpu => SpeculativeBackendTarget::LocalNpu,
+                        _ => SpeculativeBackendTarget::GpuComputeShader,
+                    };
                     let score = backend.base_energy_efficiency() * 0.85;
                     (
                         backend,
-                        "Elevated thermals with interactive priority: Offloaded to GPU Compute".to_string(),
+                        None,
+                        "Elevated thermals with interactive priority: Offloaded to GPU Compute / Local NPU".to_string(),
                         score,
                     )
                 } else {
-                    // Background batch tasks get queued to prevent worsening thermals
                     {
                         let mut q = self.deferred_queue.write().unwrap();
                         q.push_back(task.clone());
@@ -873,6 +1143,7 @@ impl SpeculativeExecutionRouter {
                         &self.hmac_secret,
                         &task.id,
                         target,
+                        None,
                         score,
                         smoothed_temp,
                         temp_delta,
@@ -883,6 +1154,7 @@ impl SpeculativeExecutionRouter {
                         task_id: task.id.clone(),
                         task_name: task.name.clone(),
                         backend_target: target,
+                        target_node_id: None,
                         decision_reason: reason,
                         energy_efficiency_score: score,
                         temperature_c: smoothed_temp,
@@ -896,14 +1168,19 @@ impl SpeculativeExecutionRouter {
                 }
             }
             ThermalZoneStatus::Normal => {
-                // Normal temperatures: route to high-throughput compute engine
                 let backend = if telemetry.power_profile.is_battery() {
                     SpeculativeBackendTarget::LocalNpu
                 } else {
-                    SpeculativeBackendTarget::GpuComputeShader
+                    match self.local_profile() {
+                        HeterogeneousHardwareProfile::AppleNeuralEngine => SpeculativeBackendTarget::AppleNeuralEngine,
+                        HeterogeneousHardwareProfile::LocalNpu => SpeculativeBackendTarget::LocalNpu,
+                        HeterogeneousHardwareProfile::GpuComputeShader => SpeculativeBackendTarget::GpuComputeShader,
+                        HeterogeneousHardwareProfile::Avx512SimdCpu => SpeculativeBackendTarget::Avx512SimdCpu,
+                        HeterogeneousHardwareProfile::RemoteEdgeNode => SpeculativeBackendTarget::RemoteEdgeNode,
+                    }
                 };
                 let score = backend.base_energy_efficiency();
-                (backend, "Normal thermals: Full speed parallel dispatch".to_string(), score)
+                (backend, None, "Normal thermals: Full speed parallel dispatch".to_string(), score)
             }
             ThermalZoneStatus::Throttling => unreachable!(),
         };
@@ -920,6 +1197,7 @@ impl SpeculativeExecutionRouter {
             &self.hmac_secret,
             &task.id,
             target,
+            target_node_id.as_deref(),
             energy_score,
             smoothed_temp,
             temp_delta,
@@ -931,6 +1209,7 @@ impl SpeculativeExecutionRouter {
             task_id: task.id.clone(),
             task_name: task.name.clone(),
             backend_target: target,
+            target_node_id,
             decision_reason: reason,
             energy_efficiency_score: energy_score,
             temperature_c: smoothed_temp,
@@ -972,7 +1251,11 @@ impl SpeculativeExecutionRouter {
             let target = if telemetry.power_profile.is_battery() {
                 SpeculativeBackendTarget::LocalNpu
             } else {
-                SpeculativeBackendTarget::GpuComputeShader
+                match self.local_profile() {
+                    HeterogeneousHardwareProfile::AppleNeuralEngine => SpeculativeBackendTarget::AppleNeuralEngine,
+                    HeterogeneousHardwareProfile::LocalNpu => SpeculativeBackendTarget::LocalNpu,
+                    _ => SpeculativeBackendTarget::GpuComputeShader,
+                }
             };
 
             let energy_score = target.base_energy_efficiency();
@@ -980,6 +1263,7 @@ impl SpeculativeExecutionRouter {
                 &self.hmac_secret,
                 &task.id,
                 target,
+                None,
                 energy_score,
                 smoothed_temp,
                 temp_delta,
@@ -991,6 +1275,7 @@ impl SpeculativeExecutionRouter {
                 task_id: task.id.clone(),
                 task_name: task.name.clone(),
                 backend_target: target,
+                target_node_id: None,
                 decision_reason: format!(
                     "Cooldown hysteresis window satisfied ({:.1}°C < {:.1}°C for >= {}ms): Flushed LowThermalBatchQueue",
                     smoothed_temp, self.cooldown_threshold_c, self.cooldown_sustain_duration.as_millis()
@@ -1234,6 +1519,9 @@ mod tests {
             active_governor: "performance".to_string(),
             timestamp: Utc::now(),
             is_synthetic: true,
+            current_wattage: 22.0,
+            thermal_headroom_c: 45.0,
+            local_profile: HeterogeneousHardwareProfile::LocalNpu,
         };
 
         let provider = ThermalPowerTelemetryProvider::new()

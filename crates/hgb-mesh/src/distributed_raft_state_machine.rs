@@ -121,6 +121,94 @@ pub struct AutopoieticPatchCommit {
     pub timestamp: u64,
 }
 
+/// Heterogeneous hardware accelerator profile for nodes across the mesh
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HeterogeneousHardwareProfile {
+    /// Dedicated local NPU (e.g. Intel IVPU, Hailo-8, Coral Edge TPU)
+    LocalNpu,
+    /// Host CPU SIMD compute engine (AVX-512 / AVX2 / ARM Neon)
+    Avx512SimdCpu,
+    /// GPU Compute Shader (Vulkan DRI / CUDA / TensorRT)
+    GpuComputeShader,
+    /// Remote edge worker node negotiated across hgb-mesh consensus
+    RemoteEdgeNode,
+    /// Apple Silicon Neural Engine (ANE / CoreML)
+    AppleNeuralEngine,
+}
+
+impl HeterogeneousHardwareProfile {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::LocalNpu => "LocalNpu",
+            Self::Avx512SimdCpu => "Avx512SimdCpu",
+            Self::GpuComputeShader => "GpuComputeShader",
+            Self::RemoteEdgeNode => "RemoteEdgeNode",
+            Self::AppleNeuralEngine => "AppleNeuralEngine",
+        }
+    }
+}
+
+/// Dynamic hardware telemetry, wattage, and thermal headroom report for a cluster node
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NodeHardwareTelemetry {
+    pub node_id: String,
+    pub profile: HeterogeneousHardwareProfile,
+    pub current_temp_c: f32,
+    pub thermal_headroom_c: f32,
+    pub is_throttling: bool,
+    pub current_wattage: f32,
+    pub available_compute_units: u32,
+    pub updated_at: u64,
+}
+
+/// Category of computational workload negotiated for distributed offloading
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum DistributedOffloadWorkload {
+    /// Vector embedding generation or nearest neighbor search
+    VectorEmbedding {
+        dim: usize,
+        count: usize,
+        vector_data_checksum: String,
+    },
+    /// Wasm compilation AST transformations / tree compaction / lowering
+    WasmAstCompilation {
+        ast_node_count: usize,
+        source_module_hash: String,
+        target_isa: String,
+    },
+    /// Dense tensor batch transformation or quantization
+    TensorBatchTransform {
+        batch_size: usize,
+        shape: Vec<usize>,
+    },
+}
+
+/// Proposal for distributed hardware offloading negotiated through Raft consensus
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DistributedOffloadProposal {
+    pub task_id: String,
+    pub originating_node_id: String,
+    pub target_node_id: String,
+    pub workload: DistributedOffloadWorkload,
+    pub target_profile: HeterogeneousHardwareProfile,
+    pub origin_temp_c: f32,
+    pub origin_wattage: f32,
+    pub reason: String,
+    pub timestamp: u64,
+}
+
+/// Execution receipt or completion status for a distributed offloaded task
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DistributedOffloadReceipt {
+    pub task_id: String,
+    pub executing_node_id: String,
+    pub target_profile: HeterogeneousHardwareProfile,
+    pub execution_duration_us: u64,
+    pub energy_efficiency_score: f32,
+    pub result_checksum: String,
+    pub completed_at: u64,
+}
+
 /// Strongly typed Raft command payloads applied to the replicated state machine
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum RaftCommand {
@@ -160,6 +248,36 @@ pub enum RaftCommand {
         author_node_id: String,
         timestamp: u64,
     },
+    /// Register or update a node's hardware accelerator profile and telemetry in consensus state
+    UpdateNodeHardwareTelemetry {
+        telemetry: NodeHardwareTelemetry,
+    },
+    /// Propose a distributed offload task across the mesh
+    ProposeDistributedOffload {
+        proposal: DistributedOffloadProposal,
+    },
+    /// Commit completion receipt for a distributed offload task
+    CommitDistributedOffloadReceipt {
+        receipt: DistributedOffloadReceipt,
+    },
+}
+
+impl From<NodeHardwareTelemetry> for RaftCommand {
+    fn from(telemetry: NodeHardwareTelemetry) -> Self {
+        RaftCommand::UpdateNodeHardwareTelemetry { telemetry }
+    }
+}
+
+impl From<DistributedOffloadProposal> for RaftCommand {
+    fn from(proposal: DistributedOffloadProposal) -> Self {
+        RaftCommand::ProposeDistributedOffload { proposal }
+    }
+}
+
+impl From<DistributedOffloadReceipt> for RaftCommand {
+    fn from(receipt: DistributedOffloadReceipt) -> Self {
+        RaftCommand::CommitDistributedOffloadReceipt { receipt }
+    }
 }
 
 impl From<AgentMemoryUpdate> for RaftCommand {
@@ -317,6 +435,12 @@ pub struct MeshConsensusState {
     pub cluster_nodes: HashMap<String, ClusterNodeInfo>,
     /// Autopoietic patches committed by consensus
     pub autopoietic_patches: HashMap<String, AutopoieticPatchInfo>,
+    /// Replicated node hardware profiles and telemetry: node_id -> NodeHardwareTelemetry
+    pub node_hardware: HashMap<String, NodeHardwareTelemetry>,
+    /// Active distributed offload proposals: task_id -> DistributedOffloadProposal
+    pub active_offload_tasks: HashMap<String, DistributedOffloadProposal>,
+    /// Completed distributed offload receipts: task_id -> DistributedOffloadReceipt
+    pub completed_offload_receipts: HashMap<String, DistributedOffloadReceipt>,
     /// Index of highest applied log entry
     pub last_applied_index: u64,
     /// Term of highest applied log entry
@@ -420,6 +544,16 @@ impl MeshConsensusState {
                     },
                 );
             }
+            RaftCommand::UpdateNodeHardwareTelemetry { telemetry } => {
+                self.node_hardware.insert(telemetry.node_id.clone(), telemetry.clone());
+            }
+            RaftCommand::ProposeDistributedOffload { proposal } => {
+                self.active_offload_tasks.insert(proposal.task_id.clone(), proposal.clone());
+            }
+            RaftCommand::CommitDistributedOffloadReceipt { receipt } => {
+                self.active_offload_tasks.remove(&receipt.task_id);
+                self.completed_offload_receipts.insert(receipt.task_id.clone(), receipt.clone());
+            }
         }
 
         self.last_applied_index = index;
@@ -428,8 +562,57 @@ impl MeshConsensusState {
 
     /// Computes a deterministic SHA-256 digest of the entire replicated state
     pub fn compute_checksum(&self) -> String {
-        let serialized = serde_json::to_string(self).unwrap_or_default();
+        use std::collections::BTreeMap;
+        let mut canonical = BTreeMap::new();
+        canonical.insert("last_applied_index", serde_json::to_value(self.last_applied_index).unwrap_or_default());
+        canonical.insert("last_applied_term", serde_json::to_value(self.last_applied_term).unwrap_or_default());
+
+        let mem_sorted: BTreeMap<_, BTreeMap<_, _>> = self.memory_graph.iter()
+            .map(|(k, v)| (k.clone(), v.iter().map(|(ik, iv)| (ik.clone(), iv.clone())).collect()))
+            .collect();
+        canonical.insert("memory_graph", serde_json::to_value(mem_sorted).unwrap_or_default());
+
+        let breakers_sorted: BTreeMap<_, _> = self.circuit_breakers.iter()
+            .map(|(k, v)| (k.clone(), v.clone())).collect();
+        canonical.insert("circuit_breakers", serde_json::to_value(breakers_sorted).unwrap_or_default());
+
+        let patches_sorted: BTreeMap<_, _> = self.autopoietic_patches.iter()
+            .map(|(k, v)| (k.clone(), v.clone())).collect();
+        canonical.insert("autopoietic_patches", serde_json::to_value(patches_sorted).unwrap_or_default());
+
+        let nodes_sorted: BTreeMap<_, _> = self.cluster_nodes.iter()
+            .map(|(k, v)| (k.clone(), v.clone())).collect();
+        canonical.insert("cluster_nodes", serde_json::to_value(nodes_sorted).unwrap_or_default());
+
+        let hw_sorted: BTreeMap<_, _> = self.node_hardware.iter()
+            .map(|(k, v)| (k.clone(), v.clone())).collect();
+        canonical.insert("node_hardware", serde_json::to_value(hw_sorted).unwrap_or_default());
+
+        let offload_sorted: BTreeMap<_, _> = self.active_offload_tasks.iter()
+            .map(|(k, v)| (k.clone(), v.clone())).collect();
+        canonical.insert("active_offload_tasks", serde_json::to_value(offload_sorted).unwrap_or_default());
+
+        let receipts_sorted: BTreeMap<_, _> = self.completed_offload_receipts.iter()
+            .map(|(k, v)| (k.clone(), v.clone())).collect();
+        canonical.insert("completed_offload_receipts", serde_json::to_value(receipts_sorted).unwrap_or_default());
+
+        let serialized = serde_json::to_string(&canonical).unwrap_or_default();
         compute_sha256_hex(serialized.as_bytes())
+    }
+
+    /// Gets hardware telemetry for a specific cluster node
+    pub fn get_node_hardware(&self, node_id: &str) -> Option<&NodeHardwareTelemetry> {
+        self.node_hardware.get(node_id)
+    }
+
+    /// Gets active offload proposal by task ID
+    pub fn get_active_offload_task(&self, task_id: &str) -> Option<&DistributedOffloadProposal> {
+        self.active_offload_tasks.get(task_id)
+    }
+
+    /// Gets completed offload receipt by task ID
+    pub fn get_completed_offload_receipt(&self, task_id: &str) -> Option<&DistributedOffloadReceipt> {
+        self.completed_offload_receipts.get(task_id)
     }
 
     /// Looks up a value in the memory graph
@@ -1264,6 +1447,11 @@ impl DistributedRaftEngine {
     pub async fn get_replicated_state(&self) -> MeshConsensusState {
         let node = self.node.read().await;
         node.get_replicated_state().clone()
+    }
+
+    /// Non-blocking attempt to retrieve a copy of the replicated consensus state
+    pub fn try_get_replicated_state(&self) -> Option<MeshConsensusState> {
+        self.node.try_read().ok().map(|n| n.get_replicated_state().clone())
     }
 
     /// Returns current role

@@ -275,6 +275,12 @@ pub use codebase_vector_rag::{
     RefactoringCategory, RefactoringSeverity, CODEBASE_VECTOR_DIM,
 };
 
+pub mod codebase_function_ast_index;
+pub use codebase_function_ast_index::{
+    CodebaseFunctionAstStore, FunctionAstMetadata, FUNCTION_AST_TABLE_NAME,
+    FUNCTION_AST_VECTOR_DIM,
+};
+
 // Strategic Upgrade: Unified Vector-Relational Memory Bus (Zero-Copy SQLite CDC Bridge)
 pub mod unified_vector_relational_bus;
 pub use unified_vector_relational_bus::{

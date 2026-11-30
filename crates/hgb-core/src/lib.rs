@@ -2382,3 +2382,12 @@ pub use hybrid_sandbox_tier::{
     WorkloadSpec as HybridWorkloadSpec,
 };
 
+// Strategic Upgrade: Zero-Copy Lock-Free SPSC Ring Buffer for Telemetry (Pillars 2 & 3)
+pub mod spsc_ring_buffer;
+pub use spsc_ring_buffer::{
+    calculate_adler32, CachePadded, SpscRingElementHeader, SpscRingError,
+    SpscTelemetryRecord, ZeroCopySpscRingBuffer, DEFAULT_SHM_TELEMETRY_PATH,
+    FALLBACK_TMP_TELEMETRY_PATH, SPSC_TELEMETRY_SLOT_SIZE,
+};
+
+

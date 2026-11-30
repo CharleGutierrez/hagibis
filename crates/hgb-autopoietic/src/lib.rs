@@ -15,6 +15,7 @@ pub mod patch_healer_integration;
 pub mod continuous_pgo_bolt_feedback_daemon;
 pub mod static_analysis_fuzzer_healer;
 pub mod provenance_merkle_ledger;
+pub mod pid_hysteresis_quarantine;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -62,6 +63,14 @@ pub use provenance_merkle_ledger::{
     AuthorIdentity, MerkleProof, PatchProvenanceRecord, ProvenanceLedgerError,
     ProvenanceMerkleLedger, ProvenanceMerkleTree, verify_merkle_proof,
     DEFAULT_PROVENANCE_LEDGER_PATH,
+};
+pub use pid_hysteresis_quarantine::{
+    HysteresisCircuitState, LoopDecision, OscillationPattern, PidAdaptiveHysteresisLoop,
+    PidHysteresisConfig, PidTerms, QuarantineManifest, DEFAULT_BASE_DELAY_SECS,
+    DEFAULT_BASE_EXPLORATION_BUDGET, DEFAULT_MAX_BACKOFF_SECS, DEFAULT_MAX_REPAIR_ITERATIONS,
+    DEFAULT_MIN_EXPLORATION_BUDGET, DEFAULT_OSCILLATION_PENALTY, DEFAULT_PID_IMAX,
+    DEFAULT_PID_IMIN, DEFAULT_PID_KD, DEFAULT_PID_KI, DEFAULT_PID_KP, DEFAULT_PID_SETPOINT,
+    DEFAULT_QUARANTINE_DIR,
 };
 
 /// Zero-Downtime Binary Hot-Swapper using atomic symlinks & connection draining
