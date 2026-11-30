@@ -38,7 +38,7 @@ cd "$WORKSPACE_ROOT"
 
 # Ensure environment variables for Rust / Cargo compilation
 export LIBRARY_PATH="/home/toshiba/lib:${LIBRARY_PATH:-}"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/home/toshiba/.cargo-target-hagibis}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/var/tmp/hagibis-target}"
 
 # Preload execution shim if present to enable seamless execution across VFAT mounts
 if [ -f "$WORKSPACE_ROOT/scripts/execve_shim.so" ]; then

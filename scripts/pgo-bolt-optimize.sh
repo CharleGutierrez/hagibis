@@ -121,9 +121,9 @@ ci_group_end() {
     fi
 }
 
-TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cargo-target-hagibis}"
+TARGET_DIR="${CARGO_TARGET_DIR:-/var/tmp/hagibis-target}"
 if [ ! -d "$TARGET_DIR" ]; then
-    mkdir -p "$TARGET_DIR" 2>/dev/null || TARGET_DIR="/tmp/target"
+    mkdir -p "$TARGET_DIR" 2>/dev/null || TARGET_DIR="/var/tmp/hagibis-target"
 fi
 RELEASE_DIR="$TARGET_DIR/release"
 mkdir -p "$RELEASE_DIR"

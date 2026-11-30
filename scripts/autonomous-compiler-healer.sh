@@ -24,7 +24,7 @@ cd "$WORKSPACE_ROOT"
 if [ -n "${HOME:-}" ] && [ -d "${HOME}/lib" ]; then
     export LIBRARY_PATH="${HOME}/lib:${LIBRARY_PATH:-}"
 fi
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/target}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/var/tmp/hagibis-target}"
 
 JSON_LOG=""
 RAW_LOG=""
@@ -1570,14 +1570,14 @@ done
 
 if [ "$RUN_TEST_SUITE" = true ]; then
     log_step "Running Autonomous Compiler Healer Test & Verification Suite..."
-    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/target}"
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/var/tmp/hagibis-target}"
     cargo test -p hgb-core --test test_autonomous_compiler_healer_loop --target-dir "$CARGO_TARGET_DIR" --manifest-path "$WORKSPACE_ROOT/Cargo.toml" -- --nocapture
     exit $?
 fi
 
 if [ "$TEST_PID_QUARANTINE" = true ]; then
     log_step "Running PID-Adaptive Hysteresis & Quarantine Enforcement Verification Suite..."
-    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/target}"
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/var/tmp/hagibis-target}"
 
     # 1. Test PID Calculation & Exploration Budget Damping
     log_info "1. Verifying PID controller terms and dynamic exploration budget..."

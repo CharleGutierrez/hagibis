@@ -28,7 +28,7 @@ WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd || pwd)"
 if [ -d "${HOME}/lib" ]; then
     export LIBRARY_PATH="${HOME}/lib:${LIBRARY_PATH:-}"
 fi
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${HOME}/.cargo-target-hagibis}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/var/tmp/hagibis-target}"
 
 # Governance & Telemetry Defaults
 HGB_STATE_DIR="${HGB_STATE_DIR:-${HOME}/.hagibis}"
@@ -153,7 +153,7 @@ except Exception as e:
         mkdir -p "$fast_scratch"
         chmod 700 "$fast_scratch"
         export TMPDIR="$fast_scratch"
-        export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cargo-target-hagibis}"
+        export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/var/tmp/hagibis-target}"
         emit_otel_event "storage.offloaded_to_fast_posix" "OK" "{\"root_usage_pct\": $usage_pct, \"offload_target\": \"$fast_scratch\"}"
         log_ok "Scratch and build artifacts directed to native POSIX storage. Pipeline permitted to proceed."
         return 0

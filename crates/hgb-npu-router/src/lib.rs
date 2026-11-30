@@ -22,8 +22,10 @@ pub mod hardware_auto_quantizer;
 pub mod zero_copy_wasm_npu_pipeline;
 pub mod speculative_thermal_router;
 pub mod distributed_consensus_mesh;
+pub mod mojo_accelerator_bridge;
 
 pub use error::{NpuRouterError, Result};
+pub use mojo_accelerator_bridge::*;
 pub use zero_copy_tensor_bridge::*;
 pub use hardware_auto_quantizer::*;
 pub use zero_copy_wasm_npu_pipeline::{
@@ -177,7 +179,7 @@ mod integration_tests {
         let router = HardwareAwareDynamicRouter::new(b"production-test-key-32b-secret!");
         let dim = 768;
         let query = vec![0.5f32; dim];
-        let mut candidates = vec![0.1f32; 8 * dim];
+        let mut candidates = vec![0.0f32; 8 * dim];
         // Match index 3 with query
         for k in 0..dim {
             candidates[3 * dim + k] = 0.5f32;

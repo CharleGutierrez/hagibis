@@ -40,6 +40,7 @@ HGB_CB_REGISTRY="${HGB_CB_REGISTRY:-${HGB_STATE_DIR}/circuit_breaker_registry.js
 HGB_WEBHOOK_URL="${HGB_WEBHOOK_URL:-http://127.0.0.1:8083/api/v1/alerts}"
 HGB_WEBHOOK_SINK="${HGB_WEBHOOK_SINK:-/tmp/hgb_quarantine_webhook_events.jsonl}"
 HGB_LANCEDB_DIR="${HGB_LANCEDB_DIR:-${WORKSPACE_ROOT}/skills/vector-lancedb}"
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/var/tmp/hagibis-target}"
 HGB_CB_MAX_FAILURES="${HGB_CB_MAX_FAILURES:-3}"
 HGB_CB_T0="${HGB_CB_T0:-1.0}"
 HGB_CB_TMAX="${HGB_CB_TMAX:-64.0}"

@@ -1,0 +1,33 @@
+# ==============================================================================
+# Mojo.toml - Project Hagibis High-Performance AI Ecosystem
+# ==============================================================================
+# Hardware-Accelerated Tensor Routing, Native SIMD Vector Compaction,
+# and Adaptive PID Governance Engine for Project Hagibis.
+
+[project]
+name = "hagibis-mojo"
+version = "0.2.0"
+description = "Hagibis Production-Grade Mojo AI Acceleration Engine"
+authors = ["Hagibis AI Systems Core Team <systems@hagibis.io>"]
+license = "Apache-2.0"
+readme = "README.md"
+homepage = "https://github.com/hagibis/hagibis"
+
+[dependencies]
+# Standard library provided by the Mojo 1.2+ toolchain
+
+[targets]
+# Primary compilation targets: AVX2 / AVX-512 / Host CPU SIMD & NPU routing
+host = { optimization = 3, target-type = "shared-lib" }
+
+[kernels]
+npu_tensor_router = { path = "kernels/npu_tensor_router.mojo", output = "libhgb_mojo_npu.so" }
+ast_vector_compact = { path = "kernels/ast_vector_compact.mojo", output = "libhgb_mojo_ast_compact.so" }
+pid_adaptive_governor = { path = "governance/pid_adaptive_governor.mojo", output = "libhgb_mojo_governor.so" }
+
+[build]
+backend = "mojo"
+target-type = "shared-lib"
+optimization-level = 3
+output-dir = "target/release"
+extra-include-paths = ["."]

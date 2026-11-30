@@ -32,6 +32,7 @@ from telemetry_governor_bridge import (
     FirecrackerAllocationManager,
     DynatuneThreadPool,
     TelemetryGovernorBridge,
+    MojoGovernorBridge,
     TuningDecision,
     P99_SLA_THRESHOLD_MS,
     QUEUE_DEPTH_SPIKE_THRESHOLD,
@@ -245,9 +246,45 @@ smt = false
         self.assertGreater(metrics["p99_ms"], 0.0)
 
 
+class TestMojoGovernorBridgeIntegration(unittest.TestCase):
+    """Tests dynamic loading of libhgb_mojo_governor.so and safe fallback execution."""
+
+    def test_mojo_governor_library_detection_and_bindings(self):
+        bridge = MojoGovernorBridge()
+        if bridge.is_available:
+            self.assertTrue(bridge.is_available)
+            self.assertIn("mojo", bridge.version().lower())
+            print(f"✔ Python FFI dynamically loaded Mojo governor from: {bridge.loaded_path}")
+        else:
+            self.assertEqual(bridge.version(), "1.0.0-python-fallback")
+
+    def test_mojo_pid_step_and_anti_windup(self):
+        bridge = MojoGovernorBridge()
+        out, integ = bridge.pid_step(current_val=1.5, setpoint=0.0, dt=0.5)
+        self.assertGreater(out, 0.0)
+        self.assertGreater(integ, 0.0)
+
+    def test_mojo_governor_safe_fallback_mode(self):
+        fallback = MojoGovernorBridge(lib_path="/nonexistent/path/libhgb_mojo_governor.so")
+        self.assertFalse(fallback.is_available)
+        self.assertEqual(fallback.version(), "1.0.0-python-fallback")
+        out, integ = fallback.pid_step(current_val=1.5, setpoint=0.0, dt=0.5)
+        self.assertGreater(out, 0.0)
+        self.assertGreater(integ, 0.0)
+
+    def test_telemetry_governor_bridge_mojo_integration(self):
+        t_bridge = TelemetryGovernorBridge()
+        # Ensure zero-panic evaluation
+        t_bridge.record_span("probe", 10.0)
+        dec = t_bridge.evaluate_and_tune()
+        self.assertIsNotNone(dec)
+        self.assertIn(dec.governor_profile, ["performance", "powersave", "balanced"])
+
+
 def run_suite():
     suite = unittest.TestLoader().loadTestsFromTestCase(TestW3cTraceContext)
     suite.addTests(unittest.TestLoader().loadTestsFromTestCase(TestTelemetryGovernorBridge))
+    suite.addTests(unittest.TestLoader().loadTestsFromTestCase(TestMojoGovernorBridgeIntegration))
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)
     return result.wasSuccessful()

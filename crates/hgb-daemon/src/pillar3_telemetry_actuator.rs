@@ -338,10 +338,9 @@ impl ClosedLoopTelemetryActuator {
             active_workers,
             cpu_temp_c,
             throttled,
-            governor_profile: if p99 > 200.0 || queue_depth > 10 {
-                "performance".to_string()
-            } else {
-                "balanced".to_string()
+            governor_profile: {
+                let mojo_decision = hgb_core::mojo_evaluate_governor(p99, queue_depth, 0.0);
+                mojo_decision.governor_profile
             },
             vm_id: None,
             wasm_module_name: None,

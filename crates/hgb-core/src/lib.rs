@@ -2390,4 +2390,11 @@ pub use spsc_ring_buffer::{
     FALLBACK_TMP_TELEMETRY_PATH, SPSC_TELEMETRY_SLOT_SIZE,
 };
 
+// Strategic Upgrade: Mojo Adaptive PID Governor Hardware Bridge (Pillars 3 & 4)
+pub mod mojo_governor_bridge;
+pub use mojo_governor_bridge::{
+    global_mojo_governor, mojo_evaluate_governor, mojo_pid_step,
+    MojoGovernorAction, MojoGovernorBridge, MojoTuningDecision,
+};
+
 

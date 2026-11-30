@@ -24,10 +24,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd || echo "/home/toshiba/hagibis")"
 
 # Target directories to inspect (enforce native POSIX ext4 / NVMe / /dev/shm)
-CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cargo-target-hagibis}"
-EXTERNAL_TARGET_DIR="${EXTERNAL_TARGET_DIR:-$HOME/.cargo-target-hagibis}"
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/var/tmp/hagibis-target}"
+EXTERNAL_TARGET_DIR="${EXTERNAL_TARGET_DIR:-/var/tmp/hagibis-target}"
 LOCAL_TARGET_DIR="$WORKSPACE_ROOT/target"
-TMP_TARGET_DIR="/tmp/target"
+TMP_TARGET_DIR="/var/tmp/hagibis-target"
 HOME_TARGET_DIR="$HOME/.cargo-target-hagibis"
 
 # Sccache directory & cache configuration (default to fast local NVMe/SSD)
@@ -602,8 +602,9 @@ run_clean_tiered() {
         echo -e "${BLUE}======================================================================${RESET}"
     fi
 
-    # 1. Prune /tmp/target and all cargo target dirs
+    # 1. Prune /var/tmp/hagibis-target and all cargo target dirs
     local tiered_targets=(
+        "/var/tmp/hagibis-target"
         "/tmp/target"
         "$TMP_TARGET_DIR"
         "$CARGO_TARGET_DIR"
@@ -728,7 +729,7 @@ After=local-fs.target
 
 [Service]
 Type=oneshot
-Environment="CARGO_TARGET_DIR=/home/toshiba/.cargo-target-hagibis"
+Environment="CARGO_TARGET_DIR=/var/tmp/hagibis-target"
 Environment="LIBRARY_PATH=/home/toshiba/lib"
 ExecStart=/bin/bash "$script_target" --auto-prune
 StandardOutput=journal

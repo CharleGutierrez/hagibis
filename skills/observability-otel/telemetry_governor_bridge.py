@@ -35,6 +35,7 @@ import struct
 import zlib
 import subprocess
 import threading
+import ctypes
 from dataclasses import dataclass, field, asdict
 from typing import Dict, List, Optional, Tuple, Any
 
@@ -587,12 +588,187 @@ class TuningDecision:
         }
 
 
+class MojoGovernorBridge:
+    """
+    Native Mojo Dynamic Governor & PID Kernel C-ABI Integration.
+    Dynamically binds to libhgb_mojo_governor.so across standard target paths.
+    Provides safe fallback to embedded pure-Python calculations with zero panics.
+    """
+    def __init__(self, lib_path: Optional[str] = None, force_fallback: bool = False):
+        self._lib = None
+        self._lib_path = None
+        if force_fallback:
+            return
+
+        candidates = []
+        if lib_path is not None:
+            candidates = [lib_path]
+        else:
+            if "HGB_MOJO_GOVERNOR_LIB_PATH" in os.environ:
+                candidates.append(os.environ["HGB_MOJO_GOVERNOR_LIB_PATH"])
+
+            candidates.extend([
+                "/var/tmp/hagibis-target/release/libhgb_mojo_governor.so",
+                "/var/tmp/hagibis-target/debug/libhgb_mojo_governor.so",
+                os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "target", "release", "libhgb_mojo_governor.so")),
+                os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "target", "debug", "libhgb_mojo_governor.so")),
+                "libhgb_mojo_governor.so",
+            ])
+
+        for c in candidates:
+            if c and (os.path.exists(c) or c == "libhgb_mojo_governor.so"):
+                try:
+                    loaded = ctypes.CDLL(c)
+                    if hasattr(loaded, "hgb_mojo_governor_evaluate"):
+                        self._lib = loaded
+                        self._lib_path = c
+                        self._setup_bindings()
+                        break
+                except Exception:
+                    continue
+
+    def _setup_bindings(self):
+        try:
+            self._lib.hgb_mojo_governor_evaluate.argtypes = [
+                ctypes.c_double,
+                ctypes.c_int64,
+                ctypes.c_double,
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int),
+            ]
+            self._lib.hgb_mojo_governor_evaluate.restype = ctypes.c_int
+
+            if hasattr(self._lib, "hgb_mojo_pid_step"):
+                self._lib.hgb_mojo_pid_step.argtypes = [
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.POINTER(ctypes.c_double),
+                ]
+                self._lib.hgb_mojo_pid_step.restype = ctypes.c_double
+
+            if hasattr(self._lib, "hgb_mojo_governor_version"):
+                self._lib.hgb_mojo_governor_version.restype = ctypes.c_char_p
+
+            if hasattr(self._lib, "hgb_mojo_governor_status"):
+                self._lib.hgb_mojo_governor_status.restype = ctypes.c_int
+        except Exception:
+            self._lib = None
+
+    @property
+    def is_available(self) -> bool:
+        return self._lib is not None
+
+    @property
+    def loaded_path(self) -> Optional[str]:
+        return self._lib_path
+
+    def version(self) -> str:
+        if self.is_available and hasattr(self._lib, "hgb_mojo_governor_version"):
+            try:
+                raw = self._lib.hgb_mojo_governor_version()
+                return raw.decode("utf-8") if raw else "1.0.0-mojo-governor"
+            except Exception:
+                pass
+        return "1.0.0-python-fallback"
+
+    def status(self) -> int:
+        if self.is_available and hasattr(self._lib, "hgb_mojo_governor_status"):
+            try:
+                return int(self._lib.hgb_mojo_governor_status())
+            except Exception:
+                pass
+        return 0
+
+    def evaluate(
+        self,
+        p99_latency_ms: float,
+        queue_depth: int,
+        elapsed_settle_s: float,
+    ) -> Optional[Dict[str, Any]]:
+        """Evaluates governor decision via Mojo shared library."""
+        if not self.is_available:
+            return None
+        try:
+            action = ctypes.c_int(0)
+            workers = ctypes.c_int(0)
+            vcpus = ctypes.c_int(0)
+            mem_mb = ctypes.c_int(0)
+
+            ret = self._lib.hgb_mojo_governor_evaluate(
+                float(p99_latency_ms),
+                int(queue_depth),
+                float(elapsed_settle_s),
+                ctypes.byref(action),
+                ctypes.byref(workers),
+                ctypes.byref(vcpus),
+                ctypes.byref(mem_mb),
+            )
+            if ret != 0:
+                return None
+
+            return {
+                "action_id": action.value,
+                "workers": workers.value,
+                "vcpus": vcpus.value,
+                "mem_mb": mem_mb.value,
+            }
+        except Exception:
+            return None
+
+    def pid_step(
+        self,
+        current_val: float,
+        setpoint: float,
+        kp: float = 2.0,
+        ki: float = 0.5,
+        kd: float = 1.0,
+        dt: float = 1.0,
+        integral_in: float = 0.0,
+        prev_error: float = 0.0,
+    ) -> Tuple[float, float]:
+        """Calculates PID step with clamped anti-windup."""
+        if self.is_available and hasattr(self._lib, "hgb_mojo_pid_step"):
+            try:
+                out_integ = ctypes.c_double(0.0)
+                out = self._lib.hgb_mojo_pid_step(
+                    float(current_val),
+                    float(setpoint),
+                    float(kp),
+                    float(ki),
+                    float(kd),
+                    float(dt),
+                    float(integral_in),
+                    float(prev_error),
+                    ctypes.byref(out_integ),
+                )
+                return float(out), float(out_integ.value)
+            except Exception:
+                pass
+
+        # Pure Python fallback
+        actual_dt = max(dt, 0.001)
+        err = current_val - setpoint
+        p = kp * err
+        integ = max(-2.0, min(2.0, integral_in + ki * err * actual_dt))
+        d = kd * (err - prev_error) / actual_dt
+        return p + integ + d, integ
+
+
 class TelemetryGovernorBridge:
     """
     Unified OpenTelemetry Governor Bridge connecting real-time span metrics with:
     1. Bare-metal Linux CPU governor (`scripts/cpu-governor.sh`)
     2. Dynatune worker thread pool (Eco -> Nominal -> Boosted)
     3. Firecracker MicroVM dynamic memory/vCPU allocation
+    4. Mojo PID & Telemetry Governor native shared library
     """
     def __init__(
         self,
@@ -600,16 +776,37 @@ class TelemetryGovernorBridge:
         collector: Optional[OtelSpanMetricsCollector] = None,
         thread_pool: Optional[DynatuneThreadPool] = None,
         microvm_mgr: Optional[FirecrackerAllocationManager] = None,
+        mojo_lib_path: Optional[str] = None,
     ):
         self.governor_script = governor_script_path or DEFAULT_GOVERNOR_SCRIPT
         self.collector = collector or OtelSpanMetricsCollector()
         self.thread_pool = thread_pool or DynatuneThreadPool()
         self.microvm_mgr = microvm_mgr or FirecrackerAllocationManager()
+        self.mojo_bridge = MojoGovernorBridge(mojo_lib_path)
 
         self.current_profile: str = "balanced"
         self._settle_start_time: Optional[float] = None
         self._history: List[TuningDecision] = []
         self._lock = threading.Lock()
+
+    @property
+    def is_mojo_accelerated(self) -> bool:
+        return self.mojo_bridge.is_available
+
+    def step_mojo_pid(
+        self,
+        current_val: float,
+        setpoint: float,
+        kp: float = 2.0,
+        ki: float = 0.5,
+        kd: float = 1.0,
+        dt: float = 1.0,
+        integral_in: float = 0.0,
+        prev_error: float = 0.0,
+    ) -> Tuple[float, float]:
+        return self.mojo_bridge.pid_step(
+            current_val, setpoint, kp, ki, kd, dt, integral_in, prev_error
+        )
 
     def record_span(
         self,

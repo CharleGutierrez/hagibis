@@ -37,6 +37,9 @@ pub enum NpuRouterError {
     #[error("Hardware failure: {0}")]
     HardwareFailure(String),
 
+    #[error("Mojo acceleration error: {0}")]
+    MojoAcceleration(String),
+
     #[error("Consensus mesh error: {0}")]
     Consensus(#[from] hgb_mesh::MeshError),
 }

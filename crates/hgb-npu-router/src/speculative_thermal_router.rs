@@ -706,6 +706,9 @@ impl TelemetryReceipt {
 
 /// Speculative execution router managing real-time thermal offloading, hysteresis,
 /// and low-thermal batch queues.
+/// Type alias for speculative execution & thermal router
+pub type SpeculativeThermalRouter = SpeculativeExecutionRouter;
+
 pub struct SpeculativeExecutionRouter {
     node_id: String,
     consensus_coordinator: Arc<RwLock<Option<Arc<ConsensusMediatedMeshCoordinator>>>>,
@@ -721,6 +724,12 @@ pub struct SpeculativeExecutionRouter {
     smoothed_temp_c: Arc<RwLock<f32>>,
     smoothing_alpha: f32,
     hmac_secret: Vec<u8>,
+}
+
+impl Default for SpeculativeExecutionRouter {
+    fn default() -> Self {
+        Self::new(ThermalPowerTelemetryProvider::new())
+    }
 }
 
 impl SpeculativeExecutionRouter {
@@ -1311,6 +1320,21 @@ impl SpeculativeExecutionRouter {
         }
 
         preferred
+    }
+
+    /// Whether Mojo dynamic SIMD acceleration is currently active
+    pub fn is_mojo_accelerated(&self) -> bool {
+        crate::mojo_accelerator_bridge::global_mojo_accelerator().is_accelerated()
+    }
+
+    /// Accelerates AST vector embedding compaction using Mojo SIMD kernel
+    pub fn accelerate_compact_ast_vectors(&self, vectors: &mut [f32]) -> crate::error::Result<()> {
+        crate::mojo_accelerator_bridge::compact_ast_vectors_simd(vectors)
+    }
+
+    /// Accelerates high-dimensional vector similarity evaluation using Mojo SIMD kernel
+    pub fn accelerate_cosine_similarity(&self, a: &[f32], b: &[f32]) -> crate::error::Result<f32> {
+        crate::mojo_accelerator_bridge::cosine_similarity_simd(a, b)
     }
 }
 

@@ -2,9 +2,9 @@
 # Profile-Guided Optimization (PGO), Fat LTO, LLVM BOLT, Build, Hygiene & Test Automation
 
 SHELL := /usr/bin/env bash
-# Default CARGO_TARGET_DIR on native fast filesystem with fallback to /tmp/target
+# Default CARGO_TARGET_DIR on native fast ext4 storage at /var/tmp/hagibis-target
 ifeq ($(origin CARGO_TARGET_DIR), undefined)
-  CARGO_TARGET_DIR := $(shell if [ -n "$$HOME" ] && mkdir -p "$$HOME/.cargo-target-hagibis" 2>/dev/null; then echo "$$HOME/.cargo-target-hagibis"; else echo "/tmp/target"; fi)
+  CARGO_TARGET_DIR := $(shell if mkdir -p /var/tmp/hagibis-target 2>/dev/null; then echo "/var/tmp/hagibis-target"; elif [ -n "$$HOME" ] && mkdir -p "$$HOME/.cargo-target-hagibis" 2>/dev/null; then echo "$$HOME/.cargo-target-hagibis"; else echo "/tmp/target"; fi)
 endif
 export CARGO_TARGET_DIR
 
@@ -29,7 +29,7 @@ export LD_PRELOAD := $(CURDIR)/scripts/execve_shim.so:$(LD_PRELOAD)
 endif
 endif
 
-.PHONY: all check test check-posix sync-backup release release-fast pgo bolt pgo-bolt ci-pgo-bolt pgo-bolt-auto-ci regression-bench-check pgo-bench pgo-bolt-dynatune pgo-bolt-verify pgo-build pgo-train pgo-merge pgo-release pgo-dynatune hygiene clean-tiered clean-cache prune-targets clean help untangle skill\:lint skill\:test skill\:build skill-lint skill-test skill-build test-masterclass self-heal-build self-heal-bench chaos-ci
+.PHONY: all check test check-posix mojo-build sync-backup release release-fast pgo bolt pgo-bolt ci-pgo-bolt pgo-bolt-auto-ci regression-bench-check pgo-bench pgo-bolt-dynatune pgo-bolt-verify pgo-build pgo-train pgo-merge pgo-release pgo-dynatune hygiene clean-tiered clean-cache prune-targets clean help untangle skill\:lint skill\:test skill\:build skill-lint skill-test skill-build test-masterclass self-heal-build self-heal-bench chaos-ci
 
 all: check test
 
@@ -40,6 +40,7 @@ help:
 	@echo " Production & Super-Optimization (Pillar 1: PGO + BOLT):"
 	@echo "   make release                - Full PGO + Fat LTO + LLVM BOLT super-optimized build"
 	@echo "   make release-fast           - Standard fast release build without PGO"
+	@echo "   make mojo-build             - Compile Mojo modules into libhgb_mojo_{npu,governor}.so"
 	@echo "   make pgo                    - End-to-end PGO pipeline (build -> train -> merge -> release)"
 	@echo "   make pgo-build              - Step 1: Instrument binaries with -Cprofile-generate"
 	@echo "   make pgo-train              - Step 2: Run representative benchmark training workload"
@@ -210,6 +211,17 @@ pgo-release:
 	@cp -f $(CARGO_TARGET_DIR)/release/hgb target/release/hgb 2>/dev/null || true
 	@cp -f $(CARGO_TARGET_DIR)/release/hgbd target/release/hgbd 2>/dev/null || true
 	@cp -f $(CARGO_TARGET_DIR)/release/hgb-wasm-kernel target/release/hgb-wasm-kernel 2>/dev/null || true
+
+# Compile Mojo modules into shared libraries at /var/tmp/hagibis-target/release/
+mojo-build:
+	@echo "======================================================================"
+	@echo " Hagibis Mojo High-Performance Kernel & Governor Compilation"
+	@echo " Output: $(CARGO_TARGET_DIR)/release/libhgb_mojo_npu.so & libhgb_mojo_governor.so"
+	@echo "======================================================================"
+	bash scripts/mojo-build.sh --target-dir "$(CARGO_TARGET_DIR)/release"
+	@mkdir -p target/release
+	@cp -f "$(CARGO_TARGET_DIR)/release/libhgb_mojo_npu.so" target/release/ 2>/dev/null || true
+	@cp -f "$(CARGO_TARGET_DIR)/release/libhgb_mojo_governor.so" target/release/ 2>/dev/null || true
 
 # LLVM BOLT post-link binary layout super-optimization across all 3 binaries
 bolt:

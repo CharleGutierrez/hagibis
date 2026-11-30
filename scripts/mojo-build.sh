@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# scripts/mojo-build.sh
+# Autonomous Mojo AI Kernel & Governance Shared Library Build Automation
+# Project Hagibis - Pillar 1: High-Performance Polyglot AI Kernel Engine
+# ==============================================================================
+# Outputs:
+#   - /var/tmp/hagibis-target/release/libhgb_mojo_npu.so
+#   - /var/tmp/hagibis-target/release/libhgb_mojo_governor.so
+#   - /home/toshiba/hagibis/target/release/libhgb_mojo_npu.so
+#   - /home/toshiba/hagibis/target/release/libhgb_mojo_governor.so
+#
+# Sources:
+#   - mojo/kernels/npu_tensor_router.mojo
+#   - mojo/kernels/ast_vector_compact.mojo
+#   - mojo/governance/pid_adaptive_governor.mojo
+# ==============================================================================
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORKSPACE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+MOJO_DIR="${WORKSPACE_DIR}/mojo"
+
+# Ensure tools are in PATH
+export PATH="${HOME}/.pixi/bin:${HOME}/.pixi/envs/mojo/bin:${HOME}/.modular/bin:${PATH}"
+
+TARGET_DIR="${CARGO_TARGET_DIR:-/var/tmp/hagibis-target}/release"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --target-dir)
+            TARGET_DIR="$2"
+            shift 2
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--target-dir <DIR>]"
+            exit 0
+            ;;
+        *)
+            echo "Unknown argument: $1" >&2
+            shift
+            ;;
+    esac
+done
+
+# ANSI Colors
+RED="\033[31m"
+GREEN="\033[32m"
+YELLOW="\033[33m"
+BLUE="\033[34m"
+CYAN="\033[36m"
+BOLD="\033[1m"
+RESET="\033[0m"
+
+log_info()    { echo -e "${BLUE}ℹ [MOJO-BUILD]${RESET} $*"; }
+log_ok()      { echo -e "${GREEN}✔ [MOJO-BUILD]${RESET} $*"; }
+log_warn()    { echo -e "${YELLOW}⚠ [MOJO-BUILD]${RESET} $*"; }
+log_err()     { echo -e "${RED}✖ [MOJO-BUILD]${RESET} $*" >&2; }
+log_section() { echo -e "\n${CYAN}${BOLD}=== $* ===${RESET}"; }
+
+log_section "Hagibis Mojo AI Kernel & Governor Build Automation"
+
+# Detect Mojo Compiler
+MOJO_BIN=""
+if command -v mojo >/dev/null 2>&1; then
+    MOJO_BIN="$(command -v mojo)"
+elif [ -x "${HOME}/.pixi/bin/mojo" ]; then
+    MOJO_BIN="${HOME}/.pixi/bin/mojo"
+elif [ -x "${HOME}/.pixi/envs/mojo/bin/mojo" ]; then
+    MOJO_BIN="${HOME}/.pixi/envs/mojo/bin/mojo"
+elif [ -x "${HOME}/.modular/bin/mojo" ]; then
+    MOJO_BIN="${HOME}/.modular/bin/mojo"
+fi
+
+if [ -n "${MOJO_BIN}" ]; then
+    log_ok "Found Modular Mojo Compiler: ${MOJO_BIN} ($("${MOJO_BIN}" --version 2>&1 | head -n 1))"
+else
+    log_err "Mojo compiler not found in PATH or standard installation prefixes."
+    exit 1
+fi
+
+BUILD_TMP="$(mktemp -d -t hgb_mojo_build_XXXXXX)"
+trap 'rm -rf "${BUILD_TMP}"' EXIT
+
+NPU_SRC="${MOJO_DIR}/kernels/npu_tensor_router.mojo"
+GOV_SRC="${MOJO_DIR}/governance/pid_adaptive_governor.mojo"
+
+if [ ! -f "${NPU_SRC}" ]; then
+    log_err "NPU tensor router source missing at: ${NPU_SRC}"
+    exit 1
+fi
+
+if [ ! -f "${GOV_SRC}" ]; then
+    log_err "PID adaptive governor source missing at: ${GOV_SRC}"
+    exit 1
+fi
+
+# ------------------------------------------------------------------------------
+# 1. Compile libhgb_mojo_npu.so
+# ------------------------------------------------------------------------------
+log_section "Compiling libhgb_mojo_npu.so"
+TMP_NPU_SO="${BUILD_TMP}/libhgb_mojo_npu.so"
+
+"${MOJO_BIN}" build \
+    -I "${MOJO_DIR}" \
+    --optimization-level 3 \
+    --emit shared-lib \
+    -o "${TMP_NPU_SO}" \
+    "${NPU_SRC}"
+
+if [ ! -f "${TMP_NPU_SO}" ] || [ ! -s "${TMP_NPU_SO}" ]; then
+    log_err "Failed to produce libhgb_mojo_npu.so"
+    exit 1
+fi
+log_ok "Successfully compiled libhgb_mojo_npu.so ($(stat -c%s "${TMP_NPU_SO}") bytes)"
+
+# ------------------------------------------------------------------------------
+# 2. Compile libhgb_mojo_governor.so
+# ------------------------------------------------------------------------------
+log_section "Compiling libhgb_mojo_governor.so"
+TMP_GOV_SO="${BUILD_TMP}/libhgb_mojo_governor.so"
+
+"${MOJO_BIN}" build \
+    -I "${MOJO_DIR}" \
+    --optimization-level 3 \
+    --emit shared-lib \
+    -o "${TMP_GOV_SO}" \
+    "${GOV_SRC}"
+
+if [ ! -f "${TMP_GOV_SO}" ] || [ ! -s "${TMP_GOV_SO}" ]; then
+    log_err "Failed to produce libhgb_mojo_governor.so"
+    exit 1
+fi
+log_ok "Successfully compiled libhgb_mojo_governor.so ($(stat -c%s "${TMP_GOV_SO}") bytes)"
+
+# ------------------------------------------------------------------------------
+# 3. Distribute to target directories
+# ------------------------------------------------------------------------------
+DEST_DIRS=(
+    "${TARGET_DIR}"
+    "/var/tmp/hagibis-target/release"
+    "/home/toshiba/hagibis/target/release"
+    "${WORKSPACE_DIR}/target/release"
+)
+
+log_section "Distributing Libraries to Target Locations"
+for dest in "${DEST_DIRS[@]}"; do
+    mkdir -p "${dest}" 2>/dev/null || true
+    if [ -d "${dest}" ] && [ -w "${dest}" ]; then
+        cp -f "${TMP_NPU_SO}" "${dest}/libhgb_mojo_npu.so"
+        cp -f "${TMP_GOV_SO}" "${dest}/libhgb_mojo_governor.so"
+        chmod 755 "${dest}/libhgb_mojo_npu.so" "${dest}/libhgb_mojo_governor.so"
+        log_ok "Installed into: ${dest}"
+    else
+        log_warn "Target directory unwritable or inaccessible: ${dest}"
+    fi
+done
+
+# ------------------------------------------------------------------------------
+# 4. Verify C-ABI symbols
+# ------------------------------------------------------------------------------
+log_section "Validating Exported C-ABI Symbols via Python FFI"
+python3 - <<EOF
+import ctypes
+import sys
+
+verification_targets = [
+    "/var/tmp/hagibis-target/release",
+    "/home/toshiba/hagibis/target/release"
+]
+
+all_ok = True
+for target in verification_targets:
+    npu_so = f"{target}/libhgb_mojo_npu.so"
+    gov_so = f"{target}/libhgb_mojo_governor.so"
+    
+    try:
+        npu = ctypes.CDLL(npu_so)
+        assert hasattr(npu, "hgb_mojo_cosine_similarity"), "Missing hgb_mojo_cosine_similarity"
+        assert hasattr(npu, "hgb_mojo_compact_ast_vectors"), "Missing hgb_mojo_compact_ast_vectors"
+        assert hasattr(npu, "hgb_mojo_thermal_batch_threshold"), "Missing hgb_mojo_thermal_batch_threshold"
+        assert hasattr(npu, "hgb_mojo_route_tensor_batch"), "Missing hgb_mojo_route_tensor_batch"
+        
+        gov = ctypes.CDLL(gov_so)
+        assert hasattr(gov, "hgb_mojo_pid_hysteresis_step"), "Missing hgb_mojo_pid_hysteresis_step"
+        assert hasattr(gov, "hgb_mojo_spsc_ring_drain"), "Missing hgb_mojo_spsc_ring_drain"
+        assert hasattr(gov, "hgb_mojo_pid_get_state"), "Missing hgb_mojo_pid_get_state"
+        assert hasattr(gov, "hgb_mojo_pid_reset"), "Missing hgb_mojo_pid_reset"
+        print(f"✔ [C-ABI OK] All symbols verified in {target}")
+    except Exception as err:
+        print(f"✖ [C-ABI FAIL] Verification failure in {target}: {err}", file=sys.stderr)
+        all_ok = False
+
+if not all_ok:
+    sys.exit(1)
+EOF
+
+log_ok "All Mojo shared libraries compiled and verified successfully!"

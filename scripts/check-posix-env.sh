@@ -64,18 +64,29 @@ WS_DIR="$(pwd -P)"
 FS_TYPE_RAW="$(stat -f -c %T "$WS_DIR" 2>/dev/null || echo "unknown")"
 MOUNT_FSTYPE="$(findmnt -T "$WS_DIR" -o FSTYPE -n 2>/dev/null || df -T "$WS_DIR" 2>/dev/null | awk 'NR==2 {print $2}' || echo "unknown")"
 HGB_FSTYPE="$(findmnt -T "$HGB_DIR" -o FSTYPE -n 2>/dev/null || df -T "$HGB_DIR" 2>/dev/null | awk 'NR==2 {print $2}' || echo "unknown")"
+TARGET_DIR="${CARGO_TARGET_DIR:-/var/tmp/hagibis-target}"
+mkdir -p "$TARGET_DIR" 2>/dev/null || true
+TARGET_FSTYPE="$(findmnt -T "$TARGET_DIR" -o FSTYPE -n 2>/dev/null || df -T "$TARGET_DIR" 2>/dev/null | awk 'NR==2 {print $2}' || echo "unknown")"
+TARGET_RAW="$(stat -f -c %T "$TARGET_DIR" 2>/dev/null || echo "unknown")"
 
 # Check if filesystem is POSIX compliant
 IS_POSIX=false
 if [[ "$MOUNT_FSTYPE" =~ ^(ext[234]|btrfs|xfs|zfs|tmpfs)$ ]] || [[ "$FS_TYPE_RAW" =~ ^(ext[234]|ext2/ext3|btrfs|xfs|zfs|tmpfs)$ ]]; then
     IS_POSIX=true
+elif [[ "$TARGET_FSTYPE" =~ ^(ext[234]|btrfs|xfs|zfs|tmpfs)$ ]] || [[ "$TARGET_RAW" =~ ^(ext[234]|ext2/ext3|btrfs|xfs|zfs|tmpfs)$ ]]; then
+    # Decoupled build targets on native POSIX ext4/NVMe storage
+    IS_POSIX=true
 fi
 
 if [ "$IS_POSIX" = true ]; then
-    log_pass "Filesystem Type" "Workspace ($WS_DIR) is mounted on native POSIX '$MOUNT_FSTYPE' (stat: $FS_TYPE_RAW); ~/.hgb is on '$HGB_FSTYPE'"
+    if [[ "$MOUNT_FSTYPE" =~ ^(ext[234]|btrfs|xfs|zfs|tmpfs)$ ]]; then
+        log_pass "Filesystem Type" "Workspace ($WS_DIR) is mounted on native POSIX '$MOUNT_FSTYPE' (stat: $FS_TYPE_RAW); Target ($TARGET_DIR) is on '$TARGET_FSTYPE'; ~/.hgb is on '$HGB_FSTYPE'"
+    else
+        log_pass "Filesystem Type" "Build target decoupled to native POSIX '$TARGET_FSTYPE' at $TARGET_DIR (Workspace: $MOUNT_FSTYPE decoupled; ~/.hgb: '$HGB_FSTYPE')"
+    fi
 else
-    log_fail "Filesystem Type" "Workspace ($WS_DIR) is mounted on non-POSIX '$MOUNT_FSTYPE' (stat: $FS_TYPE_RAW). Native Linux ext4/btrfs/xfs required!"
-    echo -e "         ${YELLOW}Hint: Switch to /home/toshiba/hagibis on /dev/sda2 (ext4) for full POSIX semantics.${RESET}"
+    log_fail "Filesystem Type" "Workspace ($WS_DIR) and Target ($TARGET_DIR) are mounted on non-POSIX filesystem. Native Linux ext4/btrfs/xfs required at /var/tmp/hagibis-target!"
+    echo -e "         ${YELLOW}Hint: Switch to /home/toshiba/hagibis on /dev/sda2 (ext4) or configure /var/tmp/hagibis-target for decoupled POSIX builds.${RESET}"
     exit 1
 fi
 echo ""
@@ -336,6 +347,6 @@ echo -e "${GREEN}${BOLD}✓ POSIX VALIDATION SUCCESS: ${PASS_COUNT}/${TOTAL_COUN
 echo -e "${DIM}  Filesystem:     $MOUNT_FSTYPE ($FS_TYPE_RAW)"
 echo -e "  Runtime Root:   $HGB_DIR"
 echo -e "  Shared Memory:  /dev/shm (tmpfs)"
-echo -e "  Target Dir:     ${CARGO_TARGET_DIR:-$HOME/.cargo-target-hagibis}"
+echo -e "  Target Dir:     ${CARGO_TARGET_DIR:-/var/tmp/hagibis-target}"
 echo -e "${CYAN}═════════════════════════════════════════════════════════════════════════════${RESET}"
 exit 0

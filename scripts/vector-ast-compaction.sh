@@ -27,7 +27,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/target}"
+TARGET_DIR="${CARGO_TARGET_DIR:-/var/tmp/hagibis-target}"
 
 # Configuration Defaults (overridable via environment)
 HGB_STATE_DIR="${HGB_STATE_DIR:-${WORKSPACE_DIR}/.hgb}"
