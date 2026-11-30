@@ -1186,8 +1186,18 @@ impl HagibisDaemon {
         )
         .await;
         println!(
-            "🏢 Enterprise Control Plane (Power Platform & Oracle APEX 23ai) active on http://127.0.0.1:{}",
+            "🏢 Enterprise Control Plane (Power Platform, Oracle APEX 23ai, Polyglot MCP & Raft) active on http://127.0.0.1:{}",
             enterprise_port
+        );
+
+        // Start Upgrade 1: Automated Partition Offloading & Tiered Storage Eviction Daemon (80% threshold)
+        let (_eviction_shutdown_tx, eviction_shutdown_rx) = tokio::sync::watch::channel(false);
+        let _eviction_loop_handle = Arc::clone(&self.state.enterprise_control.eviction_daemon)
+            .spawn_eviction_loop(eviction_shutdown_rx);
+        println!(
+            "💾 Tiered Storage Eviction Daemon active (threshold={:.1}%, cold_tier={})",
+            self.state.enterprise_control.eviction_daemon.config().threshold_pct,
+            self.state.enterprise_control.eviction_daemon.config().cold_tier_root.display(),
         );
 
         #[cfg(unix)]

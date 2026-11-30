@@ -1,0 +1,160 @@
+{
+  "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+  "type": "AdaptiveCard",
+  "version": "1.5",
+  "speak": "Hagibis Autonomous Sentinel Alert for crate ${crateName}. Governor state is ${governorState}. Review signature ${errorSig} and choose Execute Autonomous Healer or Override and Rollback.",
+  "body": [
+    {
+      "type": "Container",
+      "style": "attention",
+      "bleed": true,
+      "items": [
+        {
+          "type": "ColumnSet",
+          "columns": [
+            {
+              "type": "Column",
+              "width": "stretch",
+              "items": [
+                {
+                  "type": "TextBlock",
+                  "text": "🦅 Hagibis Autonomous Sentinel Alert",
+                  "size": "Large",
+                  "weight": "Bolder",
+                  "color": "Attention",
+                  "wrap": true
+                },
+                {
+                  "type": "TextBlock",
+                  "text": "Circuit Breaker Intervention & Autopoietic Patch Governance",
+                  "size": "Small",
+                  "isSubtle": true,
+                  "spacing": "None",
+                  "wrap": true
+                }
+              ]
+            },
+            {
+              "type": "Column",
+              "width": "auto",
+              "verticalContentAlignment": "Center",
+              "items": [
+                {
+                  "type": "TextBlock",
+                  "text": "${governorState}",
+                  "weight": "Bolder",
+                  "color": "Attention",
+                  "horizontalAlignment": "Right"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "FactSet",
+      "spacing": "Medium",
+      "facts": [
+        {
+          "title": "Crate",
+          "value": "${crateName}"
+        },
+        {
+          "title": "Error Signature",
+          "value": "${errorSig}"
+        },
+        {
+          "title": "Governor State",
+          "value": "${governorState}"
+        },
+        {
+          "title": "Severity Level",
+          "value": "${severityLevel}"
+        },
+        {
+          "title": "Repository URI",
+          "value": "${repositoryUri}"
+        },
+        {
+          "title": "Timestamp (UTC)",
+          "value": "${timestamp}"
+        },
+        {
+          "title": "HMAC-SHA256 Digest",
+          "value": "${hmacSignature}"
+        },
+        {
+          "title": "Replay Nonce",
+          "value": "${nonce}"
+        }
+      ]
+    },
+    {
+      "type": "TextBlock",
+      "text": "Copilot / Compiler Diagnostic Context",
+      "weight": "Bolder",
+      "size": "Medium",
+      "spacing": "Medium"
+    },
+    {
+      "type": "CodeBlock",
+      "codeSnippet": "${stackTrace}",
+      "language": "Rust",
+      "startLineNumber": 1
+    },
+    {
+      "type": "Input.Text",
+      "id": "operatorDirective",
+      "label": "Operator Directive",
+      "placeholder": "Enter remediation directive, crate constraint, or rollback justification...",
+      "isMultiline": true
+    },
+    {
+      "type": "TextBlock",
+      "text": "Power Automate Authentication Binding: HMAC=${hmacSignature} | TS=${timestamp} | Nonce=${nonce} | Incident=${incidentId}",
+      "size": "Small",
+      "isSubtle": true,
+      "wrap": true,
+      "spacing": "Small"
+    }
+  ],
+  "actions": [
+    {
+      "type": "Action.Submit",
+      "id": "execute_autonomous_healer",
+      "title": "Execute Autonomous Healer",
+      "style": "positive",
+      "data": {
+        "action": "heal",
+        "crate": "${crateName}",
+        "errorSig": "${errorSig}",
+        "governorState": "${governorState}",
+        "severityLevel": "${severityLevel}",
+        "repositoryUri": "${repositoryUri}",
+        "incidentId": "${incidentId}",
+        "timestamp": "${timestamp}",
+        "nonce": "${nonce}",
+        "hmacSignature": "${hmacSignature}"
+      }
+    },
+    {
+      "type": "Action.Submit",
+      "id": "override_and_rollback",
+      "title": "Override & Rollback",
+      "style": "destructive",
+      "data": {
+        "action": "rollback",
+        "crate": "${crateName}",
+        "errorSig": "${errorSig}",
+        "governorState": "${governorState}",
+        "severityLevel": "${severityLevel}",
+        "repositoryUri": "${repositoryUri}",
+        "incidentId": "${incidentId}",
+        "timestamp": "${timestamp}",
+        "nonce": "${nonce}",
+        "hmacSignature": "${hmacSignature}"
+      }
+    }
+  ]
+}

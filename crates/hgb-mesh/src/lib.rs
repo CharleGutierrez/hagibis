@@ -29,6 +29,7 @@ pub mod multi_agent_mesh_orchestrator;
 pub mod distributed_raft_state_machine;
 pub mod consensus_mediated_mesh_coordinator;
 pub mod ebpf_af_xdp_transport;
+pub mod raft_persistent_log;
 
 // Public re-exports
 pub use error::{MeshError, Result};
@@ -99,6 +100,18 @@ pub use distributed_edge_memory_fabric::{
     DistributedEdgeMemoryFabric, EdgeMemoryWireMessage, LanceDbVectorIndex, LwwRegister,
     MemoryRecord, MergeSummary, MerkleAntiEntropyEngine, MerkleDigest, OrSet,
     MERKLE_BUCKET_COUNT,
+};
+pub use raft_persistent_log::{
+    cosine_similarity_f32, crc32_ieee, decode_lance_segment, encode_lance_segment,
+    normalize_embedding, synthesize_healing_embedding, AstVectorSnapshotRecord,
+    HealingConsensusSearchHit, HealingCoordinationReceipt, HealingLeaseRecord,
+    HealingLeaseStatus, LanceRaftLogMirror, LanceRaftRecord, LanceRaftSegmentHeader,
+    LanceSegmentVerification, PersistentAppendEntriesArgs, PersistentAppendEntriesReply,
+    PersistentRaftLogEntry, PersistentRaftNode, PersistentRequestVoteArgs,
+    PersistentRequestVoteReply, RaftMetaRecord, RaftSnapshotRecord, RaftSwarmCommand,
+    ReplicationOutcome, SelfHealingCoordinationRequest, SqliteRaftLogStore, SwarmNodeRecord,
+    SwarmSelfHealingCluster, HEALING_EMBEDDING_DIM, LANCE_RAFT_FOOTER_MAGIC,
+    LANCE_RAFT_FORMAT_VERSION, LANCE_RAFT_MAGIC,
 };
 
 #[cfg(test)]

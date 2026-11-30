@@ -2115,6 +2115,7 @@ dependencies = [
  "libc",
  "libp2p",
  "proc-macro2",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",

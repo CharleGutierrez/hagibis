@@ -1,0 +1,695 @@
+{
+  "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+  "name": "hagibis-autonomous-incident-remediation-flow",
+  "properties": {
+    "displayName": "Hagibis Sentinel Incident Remediation, Copilot SRE Analysis & Oracle APEX Audit Flow",
+    "state": "Started",
+    "connectionReferences": {
+      "shared_teams": {
+        "connectionName": "shared-teams-hagibis-sre",
+        "source": "Invoker",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_teams"
+      },
+      "shared_hagibis_connector": {
+        "connectionName": "shared-hagibis-openapi-connector",
+        "source": "Invoker",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_hagibis-autonomous-control-plane"
+      },
+      "shared_copilot_studio_sre": {
+        "connectionName": "shared-copilot-studio-azure-openai-sre",
+        "source": "Invoker",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_microsoftcopilotstudio"
+      }
+    },
+    "definition": {
+      "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+      "contentVersion": "1.0.0.0",
+      "parameters": {
+        "$connections": {
+          "defaultValue": {},
+          "type": "Object"
+        },
+        "hagibisBaseUrl": {
+          "defaultValue": "https://hagibis.internal.mesh/api/v1",
+          "type": "String"
+        },
+        "hagibisApiKey": {
+          "defaultValue": "@appsetting('HGB_API_KEY')",
+          "type": "SecureString"
+        },
+        "hagibisHmacSecret": {
+          "defaultValue": "@appsetting('HGB_HMAC_SECRET')",
+          "type": "SecureString"
+        },
+        "copilotStudioEndpoint": {
+          "defaultValue": "https://sre-copilot.hagibis.internal.mesh/api/azure-openai/sre-agent",
+          "type": "String"
+        },
+        "azureOpenAiDeployment": {
+          "defaultValue": "hagibis-sre-gpt4o",
+          "type": "String"
+        },
+        "oracleOrdsBaseUrl": {
+          "defaultValue": "https://adb.hagibis.internal.mesh/ords/hagibis/hagibis/v1",
+          "type": "String"
+        },
+        "oracleOrdsToken": {
+          "defaultValue": "@appsetting('HGB_ORACLE_ORDS_TOKEN')",
+          "type": "SecureString"
+        },
+        "teamsGroupId": {
+          "defaultValue": "sre-war-room-team-id",
+          "type": "String"
+        },
+        "teamsChannelId": {
+          "defaultValue": "hagibis-sentinel-incidents",
+          "type": "String"
+        }
+      },
+      "triggers": {
+        "When_a_hgb_daemon_circuit_breaker_webhook_is_received": {
+          "type": "Request",
+          "kind": "Http",
+          "inputs": {
+            "method": "POST",
+            "schema": {
+              "type": "object",
+              "required": [
+                "incidentId",
+                "crateName",
+                "errorSig",
+                "governorState",
+                "repositoryUri",
+                "severityLevel",
+                "timestamp",
+                "hmacSignature",
+                "nonce"
+              ],
+              "properties": {
+                "incidentId": {
+                  "type": "string"
+                },
+                "crateName": {
+                  "type": "string"
+                },
+                "errorSig": {
+                  "type": "string"
+                },
+                "governorState": {
+                  "type": "string"
+                },
+                "repositoryUri": {
+                  "type": "string"
+                },
+                "severityLevel": {
+                  "type": "string",
+                  "enum": [
+                    "LOW",
+                    "MEDIUM",
+                    "CRITICAL"
+                  ]
+                },
+                "stackTrace": {
+                  "type": "string"
+                },
+                "timestamp": {
+                  "type": "string"
+                },
+                "hmacSignature": {
+                  "type": "string"
+                },
+                "nonce": {
+                  "type": "string"
+                },
+                "compilerCode": {
+                  "type": "string"
+                },
+                "traceId": {
+                  "type": "string"
+                },
+                "adaptiveCard": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      },
+      "actions": {
+        "Scope_Incident_Remediation": {
+          "type": "Scope",
+          "runAfter": {},
+          "actions": {
+            "Parse_Circuit_Breaker_Webhook_JSON": {
+              "type": "ParseJson",
+              "runAfter": {},
+              "inputs": {
+                "content": "@triggerBody()",
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "incidentId",
+                    "crateName",
+                    "errorSig",
+                    "governorState",
+                    "repositoryUri",
+                    "severityLevel",
+                    "timestamp",
+                    "hmacSignature",
+                    "nonce"
+                  ],
+                  "properties": {
+                    "incidentId": {
+                      "type": "string"
+                    },
+                    "crateName": {
+                      "type": "string"
+                    },
+                    "errorSig": {
+                      "type": "string"
+                    },
+                    "governorState": {
+                      "type": "string"
+                    },
+                    "repositoryUri": {
+                      "type": "string"
+                    },
+                    "severityLevel": {
+                      "type": "string"
+                    },
+                    "stackTrace": {
+                      "type": "string"
+                    },
+                    "timestamp": {
+                      "type": "string"
+                    },
+                    "hmacSignature": {
+                      "type": "string"
+                    },
+                    "nonce": {
+                      "type": "string"
+                    },
+                    "compilerCode": {
+                      "type": "string"
+                    },
+                    "traceId": {
+                      "type": "string"
+                    },
+                    "adaptiveCard": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            },
+            "Compose_Hagibis_Incident_Card": {
+              "type": "Compose",
+              "runAfter": {
+                "Parse_Circuit_Breaker_Webhook_JSON": [
+                  "Succeeded"
+                ]
+              },
+              "inputs": {
+                "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                "type": "AdaptiveCard",
+                "version": "1.5",
+                "body": [
+                  {
+                    "type": "Container",
+                    "style": "attention",
+                    "bleed": true,
+                    "items": [
+                      {
+                        "type": "TextBlock",
+                        "text": "🦅 Hagibis Autonomous Sentinel Alert",
+                        "size": "Large",
+                        "weight": "Bolder",
+                        "color": "Attention",
+                        "wrap": true
+                      },
+                      {
+                        "type": "TextBlock",
+                        "text": "Circuit Breaker Intervention & Autopoietic Patch Governance",
+                        "size": "Small",
+                        "isSubtle": true,
+                        "wrap": true
+                      }
+                    ]
+                  },
+                  {
+                    "type": "FactSet",
+                    "facts": [
+                      {
+                        "title": "Crate",
+                        "value": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['crateName']}"
+                      },
+                      {
+                        "title": "Error Signature",
+                        "value": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['errorSig']}"
+                      },
+                      {
+                        "title": "Governor State",
+                        "value": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['governorState']}"
+                      },
+                      {
+                        "title": "Severity Level",
+                        "value": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['severityLevel']}"
+                      },
+                      {
+                        "title": "Timestamp (UTC)",
+                        "value": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['timestamp']}"
+                      },
+                      {
+                        "title": "HMAC-SHA256 Digest",
+                        "value": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['hmacSignature']}"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "CodeBlock",
+                    "codeSnippet": "@{coalesce(body('Parse_Circuit_Breaker_Webhook_JSON')?['stackTrace'], body('Parse_Circuit_Breaker_Webhook_JSON')?['errorSig'])}",
+                    "language": "Rust",
+                    "startLineNumber": 1
+                  },
+                  {
+                    "type": "Input.Text",
+                    "id": "operatorDirective",
+                    "label": "Operator Directive",
+                    "placeholder": "Enter remediation directive or rollback justification...",
+                    "isMultiline": true
+                  }
+                ],
+                "actions": [
+                  {
+                    "type": "Action.Submit",
+                    "id": "execute_autonomous_healer",
+                    "title": "Execute Autonomous Healer",
+                    "style": "positive",
+                    "data": {
+                      "action": "heal",
+                      "crate": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['crateName']}",
+                      "errorSig": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['errorSig']}",
+                      "governorState": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['governorState']}",
+                      "incidentId": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['incidentId']}",
+                      "timestamp": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['timestamp']}",
+                      "nonce": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['nonce']}",
+                      "hmacSignature": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['hmacSignature']}"
+                    }
+                  },
+                  {
+                    "type": "Action.Submit",
+                    "id": "override_and_rollback",
+                    "title": "Override & Rollback",
+                    "style": "destructive",
+                    "data": {
+                      "action": "rollback",
+                      "crate": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['crateName']}",
+                      "errorSig": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['errorSig']}",
+                      "governorState": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['governorState']}",
+                      "incidentId": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['incidentId']}",
+                      "timestamp": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['timestamp']}",
+                      "nonce": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['nonce']}",
+                      "hmacSignature": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['hmacSignature']}"
+                    }
+                  }
+                ]
+              }
+            },
+            "Post_Hagibis_Incident_Card_And_Wait": {
+              "type": "OpenApiConnectionWebhook",
+              "runAfter": {
+                "Compose_Hagibis_Incident_Card": [
+                  "Succeeded"
+                ]
+              },
+              "inputs": {
+                "host": {
+                  "connectionName": "shared_teams",
+                  "operationId": "PostCardAndWaitForResponse",
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams"
+                },
+                "parameters": {
+                  "poster": "Flow bot",
+                  "location": "Channel",
+                  "body/recipient/groupId": "@parameters('teamsGroupId')",
+                  "body/recipient/channelId": "@parameters('teamsChannelId')",
+                  "body/messageBody": "@coalesce(body('Parse_Circuit_Breaker_Webhook_JSON')?['adaptiveCard'], outputs('Compose_Hagibis_Incident_Card'))",
+                  "body/updateMessage": "Hagibis Sentinel decision received for crate @{body('Parse_Circuit_Breaker_Webhook_JSON')?['crateName']}.",
+                  "body/shouldUpdateCard": true
+                }
+              }
+            },
+            "ExecuteCopilotIncidentAnalysis": {
+              "type": "OpenApiConnection",
+              "runAfter": {
+                "Post_Hagibis_Incident_Card_And_Wait": [
+                  "Succeeded"
+                ]
+              },
+              "inputs": {
+                "host": {
+                  "connectionName": "shared_copilot_studio_sre",
+                  "operationId": "ExecuteCopilotIncidentAnalysis",
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_microsoftcopilotstudio"
+                },
+                "parameters": {
+                  "endpoint": "@parameters('copilotStudioEndpoint')",
+                  "deployment": "@parameters('azureOpenAiDeployment')",
+                  "body": {
+                    "incidentId": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['incidentId']}",
+                    "crateName": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['crateName']}",
+                    "errorSignature": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['errorSig']}",
+                    "governorState": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['governorState']}",
+                    "stackTrace": "@{coalesce(body('Parse_Circuit_Breaker_Webhook_JSON')?['stackTrace'], body('Parse_Circuit_Breaker_Webhook_JSON')?['errorSig'])}",
+                    "operatorAction": "@{outputs('Post_Hagibis_Incident_Card_And_Wait')?['body/data/action']}",
+                    "operatorDirective": "@{coalesce(outputs('Post_Hagibis_Incident_Card_And_Wait')?['body/data/operatorDirective'], 'Synthesize minimal verified AST remediation patch')}",
+                    "systemPrompt": "You are the Hagibis Sovereign SRE Azure OpenAI Agent. Summarize the Rust panic/compiler failure, verify blast radius, and synthesize a minimal first-green unified diff patch."
+                  }
+                }
+              }
+            },
+            "Parse_Copilot_Incident_Analysis": {
+              "type": "ParseJson",
+              "runAfter": {
+                "ExecuteCopilotIncidentAnalysis": [
+                  "Succeeded"
+                ]
+              },
+              "inputs": {
+                "content": "@body('ExecuteCopilotIncidentAnalysis')",
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "panicSummary": {
+                      "type": "string"
+                    },
+                    "synthesizedPatch": {
+                      "type": "string"
+                    },
+                    "recommendedSeverity": {
+                      "type": "string"
+                    },
+                    "confidenceScore": {
+                      "type": "number"
+                    }
+                  }
+                }
+              }
+            },
+            "Submit_Incident_Card_Verification": {
+              "type": "OpenApiConnection",
+              "runAfter": {
+                "Parse_Copilot_Incident_Analysis": [
+                  "Succeeded"
+                ]
+              },
+              "inputs": {
+                "host": {
+                  "connectionName": "shared_hagibis_connector",
+                  "operationId": "ProcessIncidentCardAction",
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_hagibis-autonomous-control-plane"
+                },
+                "parameters": {
+                  "X-Hagibis-Timestamp": "@{coalesce(outputs('Post_Hagibis_Incident_Card_And_Wait')?['body/data/timestamp'], body('Parse_Circuit_Breaker_Webhook_JSON')?['timestamp'])}",
+                  "X-Hgb-Nonce": "@{coalesce(outputs('Post_Hagibis_Incident_Card_And_Wait')?['body/data/nonce'], body('Parse_Circuit_Breaker_Webhook_JSON')?['nonce'])}",
+                  "body": {
+                    "action": "@{coalesce(outputs('Post_Hagibis_Incident_Card_And_Wait')?['body/data/action'], 'heal')}",
+                    "crate": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['crateName']}",
+                    "operatorDirective": "@{coalesce(outputs('Post_Hagibis_Incident_Card_And_Wait')?['body/data/operatorDirective'], body('Parse_Copilot_Incident_Analysis')?['panicSummary'])}",
+                    "errorSig": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['errorSig']}",
+                    "governorState": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['governorState']}",
+                    "incidentId": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['incidentId']}",
+                    "hmacSignature": "@{coalesce(outputs('Post_Hagibis_Incident_Card_And_Wait')?['body/data/hmacSignature'], body('Parse_Circuit_Breaker_Webhook_JSON')?['hmacSignature'])}",
+                    "timestamp": "@{coalesce(outputs('Post_Hagibis_Incident_Card_And_Wait')?['body/data/timestamp'], body('Parse_Circuit_Breaker_Webhook_JSON')?['timestamp'])}",
+                    "nonce": "@{coalesce(outputs('Post_Hagibis_Incident_Card_And_Wait')?['body/data/nonce'], body('Parse_Circuit_Breaker_Webhook_JSON')?['nonce'])}",
+                    "operatorId": "@{coalesce(outputs('Post_Hagibis_Incident_Card_And_Wait')?['body/responder/email'], 'sre-oncall@hagibis.internal.mesh')}"
+                  }
+                }
+              }
+            },
+            "Condition_Heal_Or_Rollback": {
+              "type": "If",
+              "runAfter": {
+                "Submit_Incident_Card_Verification": [
+                  "Succeeded"
+                ]
+              },
+              "expression": {
+                "equals": [
+                  "@coalesce(outputs('Post_Hagibis_Incident_Card_And_Wait')?['body/data/action'], 'heal')",
+                  "heal"
+                ]
+              },
+              "actions": {
+                "Trigger_Hagibis_Compiler_Healing": {
+                  "type": "OpenApiConnection",
+                  "runAfter": {},
+                  "inputs": {
+                    "host": {
+                      "connectionName": "shared_hagibis_connector",
+                      "operationId": "TriggerCompilerHealing",
+                      "apiId": "/providers/Microsoft.PowerApps/apis/shared_hagibis-autonomous-control-plane"
+                    },
+                    "parameters": {
+                      "X-Hagibis-Timestamp": "@{utcNow()}",
+                      "X-Hgb-Nonce": "@{guid()}",
+                      "body": {
+                        "repositoryUri": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['repositoryUri']}",
+                        "targetCrate": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['crateName']}",
+                        "severityLevel": "@{coalesce(body('Parse_Circuit_Breaker_Webhook_JSON')?['severityLevel'], 'CRITICAL')}",
+                        "errorSignature": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['errorSig']}",
+                        "compilerCode": "@{coalesce(body('Parse_Circuit_Breaker_Webhook_JSON')?['compilerCode'], 'E0308')}",
+                        "proposedPatch": "@{body('Parse_Copilot_Incident_Analysis')?['synthesizedPatch']}",
+                        "operatorDirective": "@{coalesce(outputs('Post_Hagibis_Incident_Card_And_Wait')?['body/data/operatorDirective'], body('Parse_Copilot_Incident_Analysis')?['panicSummary'])}",
+                        "traceId": "@{coalesce(body('Parse_Circuit_Breaker_Webhook_JSON')?['traceId'], workflow()['run']['name'])}",
+                        "requireRaftConsensus": true
+                      }
+                    }
+                  }
+                },
+                "Record_Heal_To_Hagibis_Oracle_Bridge": {
+                  "type": "OpenApiConnection",
+                  "runAfter": {
+                    "Trigger_Hagibis_Compiler_Healing": [
+                      "Succeeded"
+                    ]
+                  },
+                  "inputs": {
+                    "host": {
+                      "connectionName": "shared_hagibis_connector",
+                      "operationId": "DispatchOracleBridgeJob",
+                      "apiId": "/providers/Microsoft.PowerApps/apis/shared_hagibis-autonomous-control-plane"
+                    },
+                    "parameters": {
+                      "body": {
+                        "job_type": "HEAL",
+                        "operator_id": "@{coalesce(outputs('Post_Hagibis_Incident_Card_And_Wait')?['body/responder/email'], 'power-automate-sre')}",
+                        "trace_id": "@{coalesce(body('Parse_Circuit_Breaker_Webhook_JSON')?['traceId'], workflow()['run']['name'])}",
+                        "payload": {
+                          "incident_id": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['incidentId']}",
+                          "crate_name": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['crateName']}",
+                          "healing_job_id": "@{body('Trigger_Hagibis_Compiler_Healing')?['jobId']}",
+                          "status": "@{body('Trigger_Hagibis_Compiler_Healing')?['status']}",
+                          "raft_consensus_term": "@{body('Trigger_Hagibis_Compiler_Healing')?['raftConsensusTerm']}",
+                          "mojo_accelerated": "@{body('Trigger_Hagibis_Compiler_Healing')?['mojoAccelerated']}",
+                          "panic_summary": "@{body('Parse_Copilot_Incident_Analysis')?['panicSummary']}",
+                          "operator_directive": "@{outputs('Post_Hagibis_Incident_Card_And_Wait')?['body/data/operatorDirective']}"
+                        }
+                      }
+                    }
+                  }
+                },
+                "Record_Heal_To_Oracle_APEX_ORDS": {
+                  "type": "Http",
+                  "runAfter": {
+                    "Record_Heal_To_Hagibis_Oracle_Bridge": [
+                      "Succeeded"
+                    ]
+                  },
+                  "inputs": {
+                    "method": "POST",
+                    "uri": "@{parameters('oracleOrdsBaseUrl')}/jobs/trigger",
+                    "headers": {
+                      "Content-Type": "application/json",
+                      "Authorization": "Bearer @{parameters('oracleOrdsToken')}",
+                      "X-Hagibis-Trace-Id": "@{coalesce(body('Parse_Circuit_Breaker_Webhook_JSON')?['traceId'], workflow()['run']['name'])}"
+                    },
+                    "body": {
+                      "job_type": "HEAL",
+                      "crate_name": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['crateName']}",
+                      "repository_uri": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['repositoryUri']}",
+                      "severity_level": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['severityLevel']}",
+                      "operator_id": "@{coalesce(outputs('Post_Hagibis_Incident_Card_And_Wait')?['body/responder/email'], 'power-automate-sre')}",
+                      "trace_id": "@{coalesce(body('Parse_Circuit_Breaker_Webhook_JSON')?['traceId'], workflow()['run']['name'])}",
+                      "payload": {
+                        "job_id": "@{body('Trigger_Hagibis_Compiler_Healing')?['jobId']}",
+                        "mirror_outbox_id": "@{body('Record_Heal_To_Hagibis_Oracle_Bridge')?['mirror_outbox_id']}",
+                        "panic_summary": "@{body('Parse_Copilot_Incident_Analysis')?['panicSummary']}",
+                        "synthesized_patch": "@{body('Parse_Copilot_Incident_Analysis')?['synthesizedPatch']}"
+                      }
+                    }
+                  }
+                }
+              },
+              "else": {
+                "actions": {
+                  "Record_Rollback_To_Hagibis_Oracle_Bridge": {
+                    "type": "OpenApiConnection",
+                    "runAfter": {},
+                    "inputs": {
+                      "host": {
+                        "connectionName": "shared_hagibis_connector",
+                        "operationId": "DispatchOracleBridgeJob",
+                        "apiId": "/providers/Microsoft.PowerApps/apis/shared_hagibis-autonomous-control-plane"
+                      },
+                      "parameters": {
+                        "body": {
+                          "job_type": "ROLLBACK",
+                          "operator_id": "@{coalesce(outputs('Post_Hagibis_Incident_Card_And_Wait')?['body/responder/email'], 'power-automate-sre')}",
+                          "trace_id": "@{coalesce(body('Parse_Circuit_Breaker_Webhook_JSON')?['traceId'], workflow()['run']['name'])}",
+                          "payload": {
+                            "incident_id": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['incidentId']}",
+                            "crate_name": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['crateName']}",
+                            "governor_state": "ROLLED_BACK_QUARANTINED",
+                            "panic_summary": "@{body('Parse_Copilot_Incident_Analysis')?['panicSummary']}",
+                            "operator_directive": "@{coalesce(outputs('Post_Hagibis_Incident_Card_And_Wait')?['body/data/operatorDirective'], 'Operator requested override and rollback')}"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "Record_Rollback_To_Oracle_APEX_ORDS": {
+                    "type": "Http",
+                    "runAfter": {
+                      "Record_Rollback_To_Hagibis_Oracle_Bridge": [
+                        "Succeeded"
+                      ]
+                    },
+                    "inputs": {
+                      "method": "POST",
+                      "uri": "@{parameters('oracleOrdsBaseUrl')}/jobs/trigger",
+                      "headers": {
+                        "Content-Type": "application/json",
+                        "Authorization": "Bearer @{parameters('oracleOrdsToken')}",
+                        "X-Hagibis-Trace-Id": "@{coalesce(body('Parse_Circuit_Breaker_Webhook_JSON')?['traceId'], workflow()['run']['name'])}"
+                      },
+                      "body": {
+                        "job_type": "ROLLBACK",
+                        "crate_name": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['crateName']}",
+                        "repository_uri": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['repositoryUri']}",
+                        "severity_level": "@{body('Parse_Circuit_Breaker_Webhook_JSON')?['severityLevel']}",
+                        "operator_id": "@{coalesce(outputs('Post_Hagibis_Incident_Card_And_Wait')?['body/responder/email'], 'power-automate-sre')}",
+                        "trace_id": "@{coalesce(body('Parse_Circuit_Breaker_Webhook_JSON')?['traceId'], workflow()['run']['name'])}",
+                        "payload": {
+                          "mirror_outbox_id": "@{body('Record_Rollback_To_Hagibis_Oracle_Bridge')?['mirror_outbox_id']}",
+                          "operator_directive": "@{outputs('Post_Hagibis_Incident_Card_And_Wait')?['body/data/operatorDirective']}"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "Teams_Notify_Remediation_Outcome": {
+              "type": "OpenApiConnection",
+              "runAfter": {
+                "Condition_Heal_Or_Rollback": [
+                  "Succeeded"
+                ]
+              },
+              "inputs": {
+                "host": {
+                  "connectionName": "shared_teams",
+                  "operationId": "PostMessageToConversation",
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams"
+                },
+                "parameters": {
+                  "poster": "Flow bot",
+                  "location": "Channel",
+                  "body/recipient/groupId": "@parameters('teamsGroupId')",
+                  "body/recipient/channelId": "@parameters('teamsChannelId')",
+                  "body/messageBody": "<p><strong>Hagibis Sentinel Action Completed</strong> for crate <code>@{body('Parse_Circuit_Breaker_Webhook_JSON')?['crateName']}</code> | Action: <code>@{coalesce(outputs('Post_Hagibis_Incident_Card_And_Wait')?['body/data/action'], 'heal')}</code> | Copilot Summary: @{body('Parse_Copilot_Incident_Analysis')?['panicSummary']}</p>"
+                }
+              }
+            }
+          }
+        },
+        "Scope_Error_Handling": {
+          "type": "Scope",
+          "runAfter": {
+            "Scope_Incident_Remediation": [
+              "Failed",
+              "TimedOut",
+              "Skipped"
+            ]
+          },
+          "actions": {
+            "Log_Failure_To_Oracle_APEX_ORDS": {
+              "type": "Http",
+              "runAfter": {},
+              "inputs": {
+                "method": "POST",
+                "uri": "@{parameters('oracleOrdsBaseUrl')}/telemetry/ingest",
+                "headers": {
+                  "Content-Type": "application/json",
+                  "Authorization": "Bearer @{parameters('oracleOrdsToken')}"
+                },
+                "body": {
+                  "crate_name": "@{coalesce(triggerBody()?['crateName'], 'unknown')}",
+                  "governor_state": "FLOW_REMEDIATION_FAILED",
+                  "error_signature": "@{coalesce(triggerBody()?['errorSig'], 'Power Automate remediation flow failed')}",
+                  "severity_level": "CRITICAL",
+                  "db_latency_ms": 0,
+                  "cpu_temp_c": 0,
+                  "payload": {
+                    "workflow_run": "@{workflow()['run']['name']}",
+                    "incident_id": "@{triggerBody()?['incidentId']}"
+                  }
+                }
+              }
+            },
+            "Notify_Teams_Remediation_Failure": {
+              "type": "OpenApiConnection",
+              "runAfter": {
+                "Log_Failure_To_Oracle_APEX_ORDS": [
+                  "Succeeded",
+                  "Failed"
+                ]
+              },
+              "inputs": {
+                "host": {
+                  "connectionName": "shared_teams",
+                  "operationId": "PostMessageToConversation",
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams"
+                },
+                "parameters": {
+                  "poster": "Flow bot",
+                  "location": "Channel",
+                  "body/recipient/groupId": "@parameters('teamsGroupId')",
+                  "body/recipient/channelId": "@parameters('teamsChannelId')",
+                  "body/messageBody": "<p><strong>[CRITICAL] Hagibis Sentinel Remediation Flow Failed</strong> for crate <code>@{triggerBody()?['crateName']}</code> (Run: <code>@{workflow()['run']['name']}</code>). Quarantine lock remains active.</p>"
+                }
+              }
+            },
+            "Terminate_Flow_Failed": {
+              "type": "Terminate",
+              "runAfter": {
+                "Notify_Teams_Remediation_Failure": [
+                  "Succeeded",
+                  "Failed"
+                ]
+              },
+              "inputs": {
+                "runStatus": "Failed",
+                "runError": {
+                  "code": "HagibisIncidentRemediationFailed",
+                  "message": "Hagibis Power Automate incident remediation flow encountered an error; circuit breaker quarantine remains active."
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

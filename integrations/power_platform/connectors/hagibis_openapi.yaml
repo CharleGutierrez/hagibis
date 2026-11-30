@@ -1,0 +1,733 @@
+openapi: 3.0.1
+info:
+  title: Hagibis Autonomous Enterprise Control Plane Connector
+  version: 1.0.0
+  description: >
+    Production Microsoft Power Platform Custom Connector specification for the
+    Hagibis Sovereign AI Microkernel, Edge Worker Gateway, Mojo-accelerated
+    INT8 NPU Tensor Router, Teams Adaptive Card HITL Circuit Breaker Sentinel,
+    and Oracle Autonomous Database 23ai / ORDS bidirectional bridge.
+  contact:
+    name: Hagibis Autonomous Platform Engineering
+    url: https://hagibis.internal.mesh/docs
+    email: sre-control-plane@hagibis.internal.mesh
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0.html
+
+x-hagibis-openapi-compat: "3.0.1 / 3.1.0"
+x-ms-connector-metadata:
+  - propertyName: Website
+    propertyValue: https://hagibis.internal.mesh
+  - propertyName: Privacy policy
+    propertyValue: https://hagibis.internal.mesh/security/zero-trust-pep
+  - propertyName: Categories
+    propertyValue: IT Operations;AI;DevOps;Security
+
+servers:
+  - url: https://hagibis.internal.mesh/api/v1
+    description: Primary Hagibis Production Control Plane Mesh
+  - url: https://{hagibisHost}/api/v1
+    description: Configurable Hagibis Environment Endpoint
+    variables:
+      hagibisHost:
+        default: hagibis.internal.mesh
+        description: Hostname (and optional port) of the Hagibis Edge Worker or hgb-daemon Control Plane
+  - url: http://127.0.0.1:8787/api/v1
+    description: Local Cloudflare Worker Edge Gateway
+
+tags:
+  - name: Healing
+    description: Autonomous Rust compiler AST self-healing and Raft-coordinated remediation
+  - name: NpuRouting
+    description: Hardware-aware INT8 NPU / Mojo tensor routing and LanceDB embedding telemetry
+  - name: IncidentCards
+    description: Microsoft Teams Adaptive Card 1.5 HITL actions with HMAC-SHA256 & replay defense
+  - name: OracleBridge
+    description: Bidirectional Oracle Autonomous Database 23ai VECTOR & ORDS job orchestration
+
+security:
+  - ApiKeyAuth: []
+    HmacSignatureAuth: []
+  - ApiKeyAuth: []
+
+paths:
+  /healing/trigger:
+    post:
+      tags:
+        - Healing
+      operationId: TriggerCompilerHealing
+      summary: Trigger Autonomous Rust Compiler Healing Job
+      description: >
+        Dispatches an autonomous AST repair & cargo verification job into an
+        isolated Firecracker MicroVM jail, coordinated over Raft consensus and
+        accelerated by Mojo tensor kernels when available.
+      x-ms-summary: Trigger Compiler Healing
+      x-ms-visibility: important
+      parameters:
+        - $ref: "#/components/parameters/HagibisTimestampHeader"
+        - $ref: "#/components/parameters/HagibisNonceHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TriggerCompilerHealingRequest"
+            examples:
+              criticalCompileFailure:
+                summary: Critical E0308 failure in hgb-storage
+                value:
+                  repositoryUri: https://git.hagibis.internal/hagibis/core.git
+                  targetCrate: hgb-storage
+                  severityLevel: CRITICAL
+                  errorSignature: "error[E0308]: mismatched types: expected String, found &str"
+                  compilerCode: E0308
+                  branchRef: main
+                  operatorDirective: "Apply first-green AST patch and verify cargo test"
+                  requireRaftConsensus: true
+      responses:
+        "200":
+          description: Autonomous compiler healing job accepted and dispatched
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TriggerCompilerHealingResponse"
+              examples:
+                acceptedCriticalHeal:
+                  value:
+                    jobId: heal-1796034720-a8f31c9e
+                    status: CONSENSUS_DISPATCHED
+                    targetCrate: hgb-storage
+                    severityLevel: CRITICAL
+                    estimatedResolutionMs: 1450
+                    raftConsensusTerm: 42
+                    mojoAccelerated: true
+                    blake3Digest: 9b4e18b2d5a7f63109c721a453bc902e884f5a7e1f4d3f22b81f49a6f1a0c7d3
+                    dispatchedAt: "2026-11-30T10:32:28.000Z"
+        "202":
+          description: Healing job queued asynchronously for MicroVM execution
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TriggerCompilerHealingResponse"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+
+  /ai/npu-route:
+    post:
+      tags:
+        - NpuRouting
+      operationId: ExecuteNpuRouting
+      summary: Route Prompt & Tensor Context Across Heterogeneous NPU/GPU/CPU Hardware
+      description: >
+        Evaluates prompt complexity, thermal headroom, latency SLA, and 128-D
+        quantized INT8 tensor metrics to select the optimal execution hardware tier
+        and report real INT8 tensor latency and embedding vector statistics.
+      x-ms-summary: Execute NPU Hardware Routing
+      x-ms-visibility: important
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NpuRouteRequest"
+            examples:
+              int8SemanticDiagnostic:
+                summary: INT8 AST panic similarity & patch synthesis prompt
+                value:
+                  prompt: "Diagnose Rust borrow-checker E0597 lifetime escape in hgb-mesh QUIC ring buffer and propose zero-copy fix"
+                  tensorContext:
+                    dimensions: 128
+                    quantization: INT8
+                    thermalBudgetC: 72.5
+                    maxLatencyMs: 12.0
+                    lancedbPartition: ast_remediation_vectors
+                    embedding:
+                      - 0.142
+                      - -0.088
+                      - 0.311
+                      - 0.045
+                  topK: 5
+      responses:
+        "200":
+          description: Hardware routing decision, INT8 tensor latency, and embedding vector stats
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NpuRouteResponse"
+              examples:
+                npuInt8RouteResult:
+                  value:
+                    routeId: npu-route-1796034721-9c42e10a
+                    routedHardwareTier: NPU_INT8_SIMD
+                    quantizationMode: INT8
+                    int8TensorLatencyUs: 184.5
+                    int8TensorLatencyMs: 0.185
+                    mojoAccelerated: true
+                    thermalHeadroomC: 19.5
+                    confidenceScore: 0.964
+                    embeddingVectorStats:
+                      dimension: 128
+                      l2Norm: 1.0
+                      sparsityRatio: 0.0938
+                      cosineTopScore: 0.9412
+                      quantizedScale: 0.0078125
+                      zeroPoint: 0
+                      lancedbPartition: ast_remediation_vectors
+                      vectorDigestSha256: 6f8d12b0aa19c349e47f0a11c9a05d19d3d73e21127a723fb71d5d6d93b6f410
+                    routedAt: "2026-11-30T10:32:29.000Z"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+
+  /incident-card/action:
+    post:
+      tags:
+        - IncidentCards
+      operationId: ProcessIncidentCardAction
+      summary: Process Microsoft Teams Adaptive Card Incident Action
+      description: >
+        Verifies HMAC-SHA256 signatures, timestamp freshness, and replay nonces from
+        Microsoft Teams Adaptive Card submissions (`heal` or `rollback`) and
+        executes the corresponding autonomous remediation or rollback state transition.
+      x-ms-summary: Process Adaptive Card Incident Action
+      x-ms-visibility: important
+      parameters:
+        - $ref: "#/components/parameters/HagibisTimestampHeader"
+        - $ref: "#/components/parameters/HagibisNonceHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IncidentCardActionRequest"
+            examples:
+              healCardSubmit:
+                summary: Operator triggers Autonomous Healer from Teams card
+                value:
+                  action: heal
+                  crate: hgb-storage
+                  operatorDirective: "Proceed with AST repair and mirror receipt to Oracle 23ai"
+                  errorSig: "error[E0308]: mismatched types in oracle_autonomous_bridge.rs"
+                  governorState: OPEN
+                  incidentId: inc-20261130-001
+                  timestamp: "2026-11-30T10:32:28.000Z"
+                  nonce: nonce-98ac1656-001
+                  operatorId: sre-lead@hagibis.internal.mesh
+                  hmacSignature: sha256=3d2a8b19c7e65400aa12bc34de56ff7890ab12cd34ef560123456789abcdef01
+      responses:
+        "200":
+          description: Verified Adaptive Card action outcome and updated receipt card
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IncidentCardActionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+
+  /oracle-bridge:
+    post:
+      tags:
+        - OracleBridge
+      operationId: DispatchOracleBridgeJob
+      summary: Dispatch Job or Vector Sync to Oracle Autonomous Database 23ai Bridge
+      description: >
+        Dispatches HEAL, ROLLBACK, TELEMETRY, or VECTOR_SYNC operations into
+        OracleAutonomousBridge (`oracle_23ai_enterprise_mirror.db` and Oracle APEX ORDS
+        `hagibis.v1`), normalizing vectors to 128-D FLOAT32 and recording immutable outbox receipts.
+      x-ms-summary: Dispatch Oracle 23ai Bridge Job
+      x-ms-visibility: important
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OracleBridgeRequest"
+            examples:
+              vectorSyncJob:
+                summary: Sync AST remediation embedding to Oracle 23ai VECTOR(128, FLOAT32)
+                value:
+                  job_type: VECTOR_SYNC
+                  operator_id: power-automate-sre
+                  trace_id: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+                  payload:
+                    chunk_id: hgb-storage::oracle_bridge::e0308
+                    crate_name: hgb-storage
+                    file_path: crates/hgb-storage/src/oracle_autonomous_bridge.rs
+                    error_signature: "error[E0308]: mismatched types"
+                    patch_diff: "+ let s = val.to_string();"
+                    lancedb_watermark: lancedb-wm-1796034720
+                    embedding:
+                      - 0.25
+                      - -0.125
+                      - 0.5
+                      - 0.0625
+      responses:
+        "200":
+          description: Oracle 23ai bridge job persisted and queued/synced to ORDS
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OracleBridgeResponse"
+        "202":
+          description: Oracle 23ai bridge job persisted and queued in offline-first ORDS outbox
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OracleBridgeResponse"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+    get:
+      tags:
+        - OracleBridge
+      operationId: ListOracleBridgeJobs
+      summary: List Recent Oracle 23ai Bridge Jobs and Sync Receipts
+      description: Returns recent jobs recorded in the Hagibis Oracle Bridge ledger.
+      x-ms-summary: List Oracle Bridge Jobs
+      x-ms-visibility: advanced
+      responses:
+        "200":
+          description: Recent Oracle Bridge job ledger entries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count:
+                    type: integer
+                  jobs:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/OracleBridgeResponse"
+
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-Hagibis-Api-Key
+      description: Hagibis Control Plane API Key for custom connector authorization.
+    HmacSignatureAuth:
+      type: apiKey
+      in: header
+      name: X-Hagibis-Signature-256
+      description: HMAC-SHA256 signature header (`sha256=<hex>`) over canonical request payload.
+    HmacTimestampHeader:
+      type: apiKey
+      in: header
+      name: X-Hagibis-Timestamp
+      description: ISO-8601 UTC timestamp header paired with HMAC verification to block replay attacks.
+
+  parameters:
+    HagibisTimestampHeader:
+      name: X-Hagibis-Timestamp
+      in: header
+      required: false
+      description: ISO-8601 UTC timestamp used for replay window validation
+      schema:
+        type: string
+        format: date-time
+    HagibisNonceHeader:
+      name: X-Hgb-Nonce
+      in: header
+      required: false
+      description: Single-use replay-defense nonce
+      schema:
+        type: string
+
+  responses:
+    BadRequestError:
+      description: Invalid or malformed request payload
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    UnauthorizedError:
+      description: Missing or invalid API key, HMAC signature, or replay nonce
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+  schemas:
+    TriggerCompilerHealingRequest:
+      type: object
+      required:
+        - repositoryUri
+        - targetCrate
+        - severityLevel
+      properties:
+        repositoryUri:
+          type: string
+          format: uri
+          x-ms-summary: Repository URI
+          description: Git or internal mesh repository URI containing the failing Rust workspace
+        targetCrate:
+          type: string
+          minLength: 1
+          x-ms-summary: Target Rust Crate
+          description: Workspace crate name targeted for autonomous AST healing
+        severityLevel:
+          type: string
+          enum:
+            - LOW
+            - MEDIUM
+            - CRITICAL
+          x-ms-summary: Severity Level
+          description: Incident severity level governing consensus priority and MicroVM resource quota
+        errorSignature:
+          type: string
+          x-ms-summary: Compiler Error Signature
+        compilerCode:
+          type: string
+          x-ms-summary: Rustc Diagnostic Code
+        proposedPatch:
+          type: string
+          x-ms-summary: Proposed Unified Diff Patch
+        branchRef:
+          type: string
+          default: main
+          x-ms-summary: Git Branch Reference
+        operatorDirective:
+          type: string
+          x-ms-summary: Operator Directive
+        traceId:
+          type: string
+          x-ms-visibility: advanced
+        requireRaftConsensus:
+          type: boolean
+          default: true
+          x-ms-visibility: advanced
+
+    TriggerCompilerHealingResponse:
+      type: object
+      required:
+        - jobId
+        - status
+        - estimatedResolutionMs
+        - raftConsensusTerm
+        - mojoAccelerated
+      properties:
+        jobId:
+          type: string
+        status:
+          type: string
+          enum:
+            - QUEUED
+            - HEALING_IN_PROGRESS
+            - CONSENSUS_DISPATCHED
+            - COMPLETED
+        targetCrate:
+          type: string
+        severityLevel:
+          type: string
+          enum:
+            - LOW
+            - MEDIUM
+            - CRITICAL
+        estimatedResolutionMs:
+          type: integer
+          minimum: 1
+        raftConsensusTerm:
+          type: integer
+          minimum: 1
+        mojoAccelerated:
+          type: boolean
+        blake3Digest:
+          type: string
+        adaptiveCard:
+          type: object
+        dispatchedAt:
+          type: string
+          format: date-time
+
+    NpuTensorContext:
+      type: object
+      additionalProperties: true
+      properties:
+        dimensions:
+          type: integer
+          default: 128
+          minimum: 1
+        quantization:
+          type: string
+          enum:
+            - INT8
+            - FP16
+            - FP32
+          default: INT8
+        thermalBudgetC:
+          type: number
+          format: double
+          default: 75.0
+        maxLatencyMs:
+          type: number
+          format: double
+          default: 20.0
+        lancedbPartition:
+          type: string
+          default: ast_remediation_vectors
+        embedding:
+          type: array
+          items:
+            type: number
+            format: float
+
+    NpuRouteRequest:
+      type: object
+      required:
+        - prompt
+      properties:
+        prompt:
+          type: string
+          minLength: 1
+          x-ms-summary: Diagnostic or Routing Prompt
+        tensorContext:
+          $ref: "#/components/schemas/NpuTensorContext"
+        preferredTier:
+          type: string
+          enum:
+            - AUTO
+            - NPU_INT8_SIMD
+            - GPU_FP16_MOJO
+            - CPU_AVX2_FALLBACK
+            - CLOUDFLARE_WASM_EDGE
+          default: AUTO
+        topK:
+          type: integer
+          default: 5
+          minimum: 1
+          maximum: 50
+
+    EmbeddingVectorStats:
+      type: object
+      required:
+        - dimension
+        - l2Norm
+        - sparsityRatio
+        - cosineTopScore
+        - quantizedScale
+        - zeroPoint
+      properties:
+        dimension:
+          type: integer
+        l2Norm:
+          type: number
+          format: double
+        sparsityRatio:
+          type: number
+          format: double
+        cosineTopScore:
+          type: number
+          format: double
+        quantizedScale:
+          type: number
+          format: double
+        zeroPoint:
+          type: integer
+        lancedbPartition:
+          type: string
+        vectorDigestSha256:
+          type: string
+
+    NpuRouteResponse:
+      type: object
+      required:
+        - routeId
+        - routedHardwareTier
+        - quantizationMode
+        - int8TensorLatencyUs
+        - int8TensorLatencyMs
+        - mojoAccelerated
+        - embeddingVectorStats
+      properties:
+        routeId:
+          type: string
+        routedHardwareTier:
+          type: string
+          enum:
+            - NPU_INT8_SIMD
+            - GPU_FP16_MOJO
+            - CPU_AVX2_FALLBACK
+            - CLOUDFLARE_WASM_EDGE
+        quantizationMode:
+          type: string
+        int8TensorLatencyUs:
+          type: number
+          format: double
+        int8TensorLatencyMs:
+          type: number
+          format: double
+        mojoAccelerated:
+          type: boolean
+        thermalHeadroomC:
+          type: number
+          format: double
+        confidenceScore:
+          type: number
+          format: double
+        embeddingVectorStats:
+          $ref: "#/components/schemas/EmbeddingVectorStats"
+        hardwareTierScores:
+          type: object
+          additionalProperties:
+            type: number
+            format: double
+        routedAt:
+          type: string
+          format: date-time
+
+    IncidentCardActionRequest:
+      type: object
+      required:
+        - action
+        - crate
+      properties:
+        action:
+          type: string
+          enum:
+            - heal
+            - rollback
+          x-ms-summary: Submitted Card Action
+        crate:
+          type: string
+          minLength: 1
+          x-ms-summary: Crate Name
+        operatorDirective:
+          type: string
+          x-ms-summary: Operator Directive Text
+        errorSig:
+          type: string
+        governorState:
+          type: string
+        incidentId:
+          type: string
+        hmacSignature:
+          type: string
+        timestamp:
+          type: string
+          format: date-time
+        nonce:
+          type: string
+        operatorId:
+          type: string
+
+    IncidentCardActionResponse:
+      type: object
+      required:
+        - actionId
+        - action
+        - crate
+        - status
+        - hmacVerified
+        - timestampVerified
+      properties:
+        actionId:
+          type: string
+        action:
+          type: string
+          enum:
+            - heal
+            - rollback
+        crate:
+          type: string
+        status:
+          type: string
+        governorState:
+          type: string
+        hmacVerified:
+          type: boolean
+        timestampVerified:
+          type: boolean
+        replayProtected:
+          type: boolean
+        oracleAuditSynced:
+          type: boolean
+        healingJobId:
+          type: string
+          nullable: true
+        receiptHash:
+          type: string
+        adaptiveCardUpdate:
+          type: object
+        processedAt:
+          type: string
+          format: date-time
+
+    OracleBridgeRequest:
+      type: object
+      required:
+        - job_type
+        - payload
+      properties:
+        job_type:
+          type: string
+          enum:
+            - HEAL
+            - ROLLBACK
+            - TELEMETRY
+            - VECTOR_SYNC
+          x-ms-summary: Oracle Bridge Job Type
+        payload:
+          type: object
+          additionalProperties: true
+          x-ms-summary: Structured Job Payload
+        operator_id:
+          type: string
+          x-ms-summary: Operator ID
+        trace_id:
+          type: string
+          x-ms-summary: W3C Trace ID
+
+    OracleBridgeResponse:
+      type: object
+      required:
+        - job_id
+        - job_type
+        - status
+        - recorded_at_ms
+      properties:
+        job_id:
+          type: string
+        job_type:
+          type: string
+        status:
+          type: string
+        vector_sync_status:
+          type: string
+          nullable: true
+          enum:
+            - SYNCED_NEW
+            - SYNCED_UPDATED
+            - null
+        recorded_at_ms:
+          type: integer
+          format: int64
+        mirror_outbox_id:
+          type: string
+          nullable: true
+        ords_dispatched:
+          type: boolean
+        oracle_sql_preview:
+          type: string
+          nullable: true
+
+    ErrorResponse:
+      type: object
+      required:
+        - error
+        - status
+      properties:
+        error:
+          type: string
+        message:
+          type: string
+        status:
+          type: integer

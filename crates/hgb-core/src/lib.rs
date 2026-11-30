@@ -2408,4 +2408,15 @@ pub use power_platform_bridge::{
     WarRoomTelemetryResponse,
 };
 
+// Upgrade 3: AI-Powered Bi-Directional Polyglot Bridge (MCP <-> OpenAPI 3.1 & GraphQL)
+pub mod polyglot_mcp_bridge;
+pub use polyglot_mcp_bridge::{
+    GraphQlErrorEntry, GraphQlExecutionRequest, GraphQlExecutionResponse, GraphQlSdlImportReport,
+    McpInvocationExecutor, McpParameterSpec, McpScopeSpec, McpServerEntry, McpToolSpec,
+    OpenApiImportReport, PepEvaluationDecision, PepGatewayPolicy, PolyglotMcpBridge,
+    PolyglotRestResponse, PolyglotSynthesisReport, PolyglotToolCandidate, RealWorkspaceMcpExecutor,
+    ToolOriginProtocol,
+};
+
+
 

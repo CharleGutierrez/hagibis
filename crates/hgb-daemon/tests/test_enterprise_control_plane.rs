@@ -33,6 +33,7 @@ use hgb_npu_router::mojo_accelerator_bridge::global_mojo_accelerator;
 use hgb_storage::oracle_autonomous_bridge::{
     OracleAstVectorRecord, OracleAutonomousBridge, ORACLE_MIRROR_DB_FILENAME,
 };
+use hgb_storage::tiered_storage_eviction::{TieredEvictionConfig, TieredStorageEvictionDaemon};
 
 fn build_test_workspace(root: &Path) {
     let real_ws = Path::new("/home/toshiba/hagibis");
@@ -468,4 +469,515 @@ async fn test_enterprise_control_plane_live_http_end_to_end() {
     );
 
     let _ = CoreGovernorKeypair::verify_signature;
+}
+
+#[tokio::test]
+async fn test_enterprise_control_plane_all_upgrades_live_http_roundtrip() {
+    let temp = TempDir::new().unwrap();
+    let ws = temp.path().join("ws");
+    let rt = temp.path().join("rt");
+    let scan_dir = temp.path().join("eviction_scans");
+    let cold_dir = temp.path().join("cold_tier");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&rt).unwrap();
+    fs::create_dir_all(&scan_dir).unwrap();
+    fs::create_dir_all(&cold_dir).unwrap();
+    build_test_workspace(&ws);
+
+    // Prepare stale PGO profile & stale vector snapshot (mtime = 2 hours ago)
+    let pgo_file = scan_dir.join("hagibis_pgo_train.profdata");
+    let snap_file = scan_dir.join("ast_regression.snapshot.json");
+    let pgo_bytes = vec![0x5Au8; 8192];
+    fs::write(&pgo_file, &pgo_bytes).unwrap();
+    fs::write(&snap_file, r#"{"crate":"hgb-compiler","error":"E0308","vec":[0.1,0.2,0.3]}"#).unwrap();
+    for p in [&pgo_file, &snap_file] {
+        let status = std::process::Command::new("touch")
+            .args(["-d", "2 hours ago"])
+            .arg(p)
+            .status()
+            .expect("touch mtime");
+        assert!(status.success());
+    }
+
+    let mut pp_cfg = PowerPlatformConfig::from_workspace(&ws);
+    pp_cfg.registry_path = rt.join("cb_registry.json");
+    pp_cfg.patch_queue_dir = rt.join("pp_patches");
+    pp_cfg.hmac_secret = "test-upgrades-secret-2026".to_string();
+
+    let power_platform = Arc::new(PowerPlatformControlPlane::with_config(&ws, pp_cfg));
+    let oracle_bridge = Arc::new(
+        OracleAutonomousBridge::new(rt.join(ORACLE_MIRROR_DB_FILENAME)).unwrap(),
+    );
+    oracle_bridge
+        .upsert_ast_vector(&OracleAstVectorRecord::new(
+            "tenant-prod",
+            "hgb-core",
+            "crates/hgb-core/src/type_check.rs",
+            Some("fix_e0308_borrow".to_string()),
+            Some("E0308 mismatched types expected &str found String".to_string()),
+            Some("E0308".to_string()),
+            Some("let s: &str = val.as_str();".to_string()),
+            "- let s: &str = val;\n+ let s: &str = val.as_str();",
+            2.1,
+            true,
+            None,
+        ))
+        .unwrap();
+
+    let compliance_governor = Arc::new(EnterpriseComplianceGovernor::new(
+        &rt,
+        ComplianceGovernorConfig::default(),
+    ));
+    let xdp_mesh_router =
+        Arc::new(MicroVmXdpMeshRouter::new(UmemConfig::default(), 9443, 0x88B5).unwrap());
+    let mojo_npu = Arc::new(global_mojo_accelerator().clone());
+
+    let eviction_cfg = TieredEvictionConfig {
+        primary_mount: std::path::PathBuf::from("/"),
+        threshold_pct: 80.0,
+        force_threshold_pct: Some(0.0), // deterministic trigger across all hosts
+        scan_roots: vec![scan_dir.clone()],
+        cold_tier_root: cold_dir.clone(),
+        runtime_dir: rt.clone(),
+        stale_after_secs: 60,
+        ..TieredEvictionConfig::default()
+    };
+    let eviction_daemon = Arc::new(TieredStorageEvictionDaemon::new(eviction_cfg).unwrap());
+
+    let state = Arc::new(
+        EnterpriseControlPlane::with_components(
+            &ws,
+            &rt,
+            power_platform,
+            oracle_bridge,
+            compliance_governor,
+            xdp_mesh_router,
+            mojo_npu,
+            None,
+        )
+        .with_eviction_daemon(eviction_daemon),
+    );
+
+    let router = create_enterprise_control_plane_router(Arc::clone(&state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // -------------------------------------------------------------------------
+    // Upgrade 1: Tiered Storage Eviction & Hydration via Live HTTP
+    // -------------------------------------------------------------------------
+    let evict_status: Value = client
+        .get(format!("{}/api/v1/storage/eviction/status", base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(evict_status["partition_usage"]["total_bytes"].as_u64().unwrap() > 0);
+
+    let evict_run: Value = client
+        .post(format!("{}/api/v1/storage/eviction/run", base_url))
+        .json(&json!({ "force_evict": false }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(evict_run["threshold_triggered"], true);
+    assert_eq!(evict_run["offloaded_files"], 2);
+    assert!(!pgo_file.exists());
+    assert!(!snap_file.exists());
+
+    let hydrate_res: Value = client
+        .post(format!("{}/api/v1/storage/eviction/hydrate", base_url))
+        .json(&json!({ "original_path": pgo_file.to_string_lossy() }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hydrate_res["verified"], true);
+    assert_eq!(fs::read(&pgo_file).unwrap(), pgo_bytes);
+
+    // -------------------------------------------------------------------------
+    // Upgrade 2: Persistent Raft Consensus (SQLite WAL + LanceDB) & Lease Fencing
+    // -------------------------------------------------------------------------
+    let raft_status: Value = client
+        .get(format!("{}/api/v1/mesh/raft/status", base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(raft_status["leader_id"], "node-1");
+    assert_eq!(raft_status["sqlite_wal_verified"], true);
+
+    let lease_res: Value = client
+        .post(format!("{}/api/v1/mesh/raft/propose-heal", base_url))
+        .json(&json!({
+            "requesting_node_id": "node-1",
+            "target_crate_or_file": "hgb-compiler",
+            "error_signature": "E0308 borrow mismatch in ast_neural_rewriter",
+            "lease_ttl_ms": 60000,
+            "auto_commit_patch": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(lease_res["committed"], true);
+    assert_eq!(lease_res["sqlite_wal_verified"], true);
+
+    // Racing node-2 must hit 409 CONFLICT lease fence!
+    let race_resp = client
+        .post(format!("{}/api/v1/mesh/raft/propose-heal", base_url))
+        .json(&json!({
+            "requesting_node_id": "node-2",
+            "target_crate_or_file": "hgb-compiler",
+            "error_signature": "concurrent duplicate heal attempt",
+            "lease_ttl_ms": 60000,
+            "auto_commit_patch": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(race_resp.status().as_u16(), 409);
+
+    let commit_core: Value = client
+        .post(format!("{}/api/v1/mesh/raft/propose-heal", base_url))
+        .json(&json!({
+            "requesting_node_id": "node-1",
+            "target_crate_or_file": "hgb-core",
+            "error_signature": "E0308 expected &str found String fix",
+            "summary": "Convert owned String arg to borrowed &str slice",
+            "lease_ttl_ms": 60000,
+            "auto_commit_patch": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(commit_core["committed"], true);
+
+    let raft_vec: Value = client
+        .post(format!("{}/api/v1/mesh/raft/vector-search", base_url))
+        .json(&json!({
+            "query_text": "E0308 expected &str found String",
+            "top_k": 3
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(raft_vec["hits_count"].as_u64().unwrap() >= 1);
+
+    let snap_res: Value = client
+        .post(format!("{}/api/v1/mesh/raft/snapshot-lancedb", base_url))
+        .json(&json!({ "node_id": "node-1" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(snap_res.get("compacted").is_some());
+
+    // -------------------------------------------------------------------------
+    // Upgrade 3: Polyglot MCP <-> OpenAPI 3.1.0 & GraphQL Bi-Directional Bridge
+    // -------------------------------------------------------------------------
+    let openapi_spec: Value = client
+        .get(format!("{}/openapi-3.1.json", base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(openapi_spec["openapi"], "3.1.0");
+    assert!(openapi_spec["paths"].as_object().unwrap().len() >= 150);
+
+    // PEP must reject destructive tool over REST without HITL token (403)
+    let denied_resp = client
+        .post(format!("{}/api/v1/polyglot/tools/hgb_microvm_firecracker_orchestrate", base_url))
+        .json(&json!({ "action": "teardown", "vm_id": "vm-01" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_resp.status().as_u16(), 403);
+
+    // Safe workspace MCP tool translates REST -> MCP JSON-RPC & executes cleanly
+    let mcp_rest_res: Value = client
+        .post(format!("{}/api/v1/polyglot/tools/semantic_memory_search", base_url))
+        .json(&json!({ "query": "circuit breaker", "top_k": 3 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_rest_res["mcp_jsonrpc_request"]["method"], "tools/call");
+
+    // External OpenAPI import registers synthetic callable tool
+    let import_res: Value = client
+        .post(format!("{}/api/v1/polyglot/import-openapi", base_url))
+        .json(&json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Partner SRE API", "version": "1.0.0" },
+            "servers": [{ "url": "https://partner.internal" }],
+            "paths": {
+                "/v1/cluster/drain": {
+                    "post": {
+                        "operationId": "partner_drain_node",
+                        "summary": "Drain edge worker node",
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": { "node_id": { "type": "string" } },
+                                        "required": ["node_id"]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(import_res["tools_imported"].as_u64().unwrap() >= 1);
+
+    // GraphQL SDL + Query w/ Variables + Introspection + Mutation
+    let sdl_text = client
+        .get(format!("{}/graphql/sdl", base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(sdl_text.contains("type Query"));
+    assert!(sdl_text.contains("invokeMcpTool"));
+
+    let gql_query_res: Value = client
+        .post(format!("{}/graphql", base_url))
+        .json(&json!({
+            "query": "query ($sc: String) { mcpTools(scope: $sc, limit: 3) { name scope } }",
+            "variables": { "sc": "compiler" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!gql_query_res["data"]["mcpTools"].as_array().unwrap().is_empty());
+
+    let gql_mut_res: Value = client
+        .post(format!("{}/graphql", base_url))
+        .json(&json!({
+            "query": "mutation { invokeMcpTool(name: \"semantic_memory_search\", input: { query: \"raft\", top_k: 2 }) { toolName isError pepDecision traceId } }"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        gql_mut_res["data"]["invokeMcpTool"]["toolName"],
+        "semantic_memory_search"
+    );
+
+    let nl_synth: Value = client
+        .post(format!("{}/api/v1/polyglot/nl-synthesize", base_url))
+        .json(&json!({ "intent": "semantic code search AST vector", "top_k": 3 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!nl_synth["candidates"].as_array().unwrap().is_empty());
+
+    // -------------------------------------------------------------------------
+    // Section A & B: Healing Trigger, NPU Route, Incident Card HMAC, Oracle Bridge
+    // -------------------------------------------------------------------------
+    let heal_trigger: Value = client
+        .post(format!("{}/api/v1/healing/trigger", base_url))
+        .json(&json!({
+            "repositoryUri": "file:///home/toshiba/hagibis",
+            "targetCrate": "hgb-storage",
+            "severityLevel": "CRITICAL",
+            "autoCommit": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(heal_trigger["jobId"].as_str().unwrap().starts_with("heal-"));
+    assert_eq!(heal_trigger["sqliteWalVerified"], true);
+    assert!(heal_trigger["raftLogIndex"].as_u64().unwrap() >= 1);
+
+    let npu_route: Value = client
+        .post(format!("{}/api/v1/ai/npu-route", base_url))
+        .json(&json!({
+            "prompt": "optimize E0308 borrow checker AST tensor routing",
+            "tensorContext": "crate=hgb-core"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(npu_route["mojoAccelerated"], true);
+    assert_eq!(npu_route["compiledWithMojo"], true);
+    assert_eq!(npu_route["embeddingDimensions"], 128);
+
+    // Incident Card HMAC failure -> 401; valid HMAC -> 200; replay -> 401
+    let card_bad = client
+        .post(format!("{}/api/v1/incident-card/action", base_url))
+        .header("X-Hagibis-Signature-256", "sha256=deadbeef")
+        .json(&json!({
+            "action": "heal",
+            "crateName": "hgb-mesh",
+            "nonce": "card-nonce-001",
+            "timestamp": 1796039000u64
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(card_bad.status().as_u16(), 401);
+
+    let canonical_card = "heal:hgb-mesh:card-nonce-001:1796039000";
+    let card_hmac = state
+        .power_platform
+        .compute_approval_hmac(canonical_card.as_bytes())
+        .unwrap();
+    let card_ok: Value = client
+        .post(format!("{}/api/v1/incident-card/action", base_url))
+        .header("X-Hagibis-Signature-256", &card_hmac)
+        .json(&json!({
+            "action": "heal",
+            "crateName": "hgb-mesh",
+            "errorSig": "XDP ring buffer stall",
+            "governorState": "OPEN",
+            "operatorDirective": "Restart ring consumer cleanly",
+            "nonce": "card-nonce-001",
+            "timestamp": 1796039000u64
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(card_ok["hmacVerified"], true);
+    assert_eq!(card_ok["adaptiveCardVersion"], "1.5");
+
+    let card_replay = client
+        .post(format!("{}/api/v1/incident-card/action", base_url))
+        .header("X-Hagibis-Signature-256", &card_hmac)
+        .json(&json!({
+            "action": "heal",
+            "crateName": "hgb-mesh",
+            "nonce": "card-nonce-001",
+            "timestamp": 1796039000u64
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(card_replay.status().as_u16(), 401);
+
+    // Oracle Bridge VECTOR_SYNC & list GET
+    let sync1: Value = client
+        .post(format!("{}/api/v1/oracle-bridge", base_url))
+        .json(&json!({
+            "job_type": "VECTOR_SYNC",
+            "payload": {
+                "chunk_id": "9001",
+                "crate_name": "hgb-storage",
+                "file_path": "crates/hgb-storage/src/tiered_storage_eviction.rs",
+                "embedding": vec![0.25f32; 16]
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sync1["receipt"]["vector_sync_status"], "SYNCED_NEW");
+
+    let jobs_list: Value = client
+        .get(format!("{}/api/v1/oracle-bridge?limit=10", base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(jobs_list["count"].as_u64().unwrap() >= 2);
 }

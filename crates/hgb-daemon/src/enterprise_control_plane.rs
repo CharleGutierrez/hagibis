@@ -12,15 +12,19 @@
 //!      with Ed25519 + BLAKE3 `ProvenanceMerkleLedger` sign-off and ORDS outbox persistence
 //! 3. **eBPF / AF_XDP Mesh & Mojo Neural Compaction Telemetry** (`/api/v1/mesh/*`, `/api/v1/mojo/*`)
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Instant;
 
-use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::Mutex as TokioMutex;
 use uuid::Uuid;
 
 use hgb_autopoietic::enterprise_compliance_governor::{
@@ -28,18 +32,27 @@ use hgb_autopoietic::enterprise_compliance_governor::{
     PatchGovernanceSubmission,
 };
 use hgb_core::error::{HgbError, Result};
+use hgb_core::polyglot_mcp_bridge::{GraphQlExecutionRequest, PolyglotMcpBridge};
 use hgb_core::power_platform_bridge::{
     ApprovalCallbackRequest, CircuitBreakerRecordInput, NlWarRoomQueryRequest,
     PowerPlatformConfig, PowerPlatformControlPlane,
 };
 use hgb_mesh::ebpf_af_xdp_transport::{MicroVmXdpMeshRouter, UmemConfig};
+use hgb_mesh::raft_persistent_log::{
+    SelfHealingCoordinationRequest, SwarmSelfHealingCluster,
+};
 use hgb_npu_router::mojo_accelerator_bridge::{
     global_mojo_accelerator, MojoNpuAcceleratorBridge,
 };
+use hgb_npu_router::speculative_thermal_router::ThermalPowerTelemetryProvider;
 use hgb_storage::oracle_autonomous_bridge::{
     synthesize_ast_error_embedding_128, OracleAutonomousBridge, OracleAuditLedgerMirrorRecord,
-    OracleMicroVmStateRecord, OracleTelemetryEvent, OrdsBatchTarget, OrdsSyncConfig,
-    DEFAULT_LATENCY_SPIKE_THRESHOLD_MS, ORACLE_MIRROR_DB_FILENAME,
+    OracleBridgeJobRequest, OracleMicroVmStateRecord, OracleTelemetryEvent, OrdsBatchTarget,
+    OrdsSyncConfig, DEFAULT_LATENCY_SPIKE_THRESHOLD_MS, ORACLE_23AI_VECTOR_DIM,
+    ORACLE_MIRROR_DB_FILENAME,
+};
+use hgb_storage::tiered_storage_eviction::{
+    TieredEvictionConfig, TieredStorageEvictionDaemon, DEFAULT_COLD_TIER_ROOT,
 };
 
 use crate::firecracker_microvm_runner::FirecrackerMicroVmRunner;
@@ -51,7 +64,8 @@ pub const DEFAULT_ENTERPRISE_CONTROL_PORT: u16 = 8085;
 // 1. Unified Enterprise State Container
 // ==============================================================================
 
-/// Unified live state powering Power Platform, Oracle APEX, eBPF/XDP Mesh, and Mojo endpoints.
+/// Unified live state powering Power Platform, Oracle APEX, eBPF/XDP Mesh, Mojo NPU,
+/// Tiered Storage Eviction, Persistent Raft Swarm Consensus, and Polyglot MCP Bridge.
 pub struct EnterpriseControlPlane {
     pub workspace_root: PathBuf,
     pub runtime_dir: PathBuf,
@@ -60,7 +74,47 @@ pub struct EnterpriseControlPlane {
     pub compliance_governor: Arc<EnterpriseComplianceGovernor>,
     pub xdp_mesh_router: Arc<MicroVmXdpMeshRouter>,
     pub mojo_npu: Arc<MojoNpuAcceleratorBridge>,
+    pub eviction_daemon: Arc<TieredStorageEvictionDaemon>,
+    pub raft_cluster: Arc<TokioMutex<SwarmSelfHealingCluster>>,
+    pub polyglot_bridge: Arc<PolyglotMcpBridge>,
     pub firecracker_runner: Option<Arc<FirecrackerMicroVmRunner>>,
+    consumed_incident_nonces: StdMutex<HashSet<String>>,
+}
+
+fn init_raft_swarm_cluster(rt: &Path) -> Result<SwarmSelfHealingCluster> {
+    let raft_dir = rt.join("raft_swarm_state");
+    let mut cluster = SwarmSelfHealingCluster::bootstrap(&raft_dir, &["node-1", "node-2", "node-3"])
+        .map_err(|e| HgbError::System(format!("Raft swarm bootstrap failed: {}", e)))?;
+    if cluster.current_leader_id().is_none() {
+        cluster
+            .elect_leader("node-1")
+            .map_err(|e| HgbError::System(format!("Raft leader election failed: {}", e)))?;
+    }
+    Ok(cluster)
+}
+
+fn init_polyglot_bridge(ws: &Path) -> Arc<PolyglotMcpBridge> {
+    let mcp_path = ws.join("hagibis.mcp.json");
+    if mcp_path.exists() {
+        if let Ok(bridge) = PolyglotMcpBridge::from_mcp_json_file_with_workspace(&mcp_path, ws) {
+            return Arc::new(bridge);
+        }
+    }
+    Arc::new(PolyglotMcpBridge::new(ws))
+}
+
+fn resolve_cold_tier_root(rt: &Path) -> PathBuf {
+    if let Ok(custom) = std::env::var("HGB_COLD_TIER_ROOT") {
+        let p = PathBuf::from(custom);
+        if std::fs::create_dir_all(&p).is_ok() {
+            return p;
+        }
+    }
+    let default_cold = PathBuf::from(DEFAULT_COLD_TIER_ROOT);
+    if Path::new("/media/toshiba/Lexar").exists() && std::fs::create_dir_all(&default_cold).is_ok() {
+        return default_cold;
+    }
+    rt.join("cold_tier_archive")
 }
 
 impl EnterpriseControlPlane {
@@ -97,6 +151,24 @@ impl EnterpriseControlPlane {
 
         let mojo_npu = Arc::new(global_mojo_accelerator().clone());
 
+        let eviction_cfg = TieredEvictionConfig {
+            runtime_dir: rt.clone(),
+            cold_tier_root: resolve_cold_tier_root(&rt),
+            scan_roots: vec![
+                ws.join("skills").join("vector-lancedb"),
+                ws.join(".hgb"),
+                PathBuf::from("/var/tmp/hagibis-target/pgo-profiles"),
+            ],
+            ..TieredEvictionConfig::default()
+        };
+        let eviction_daemon = Arc::new(
+            TieredStorageEvictionDaemon::new(eviction_cfg)
+                .map_err(|e| HgbError::System(format!("Tiered eviction init failed: {}", e)))?,
+        );
+
+        let raft_cluster = Arc::new(TokioMutex::new(init_raft_swarm_cluster(&rt)?));
+        let polyglot_bridge = init_polyglot_bridge(&ws);
+
         Ok(Self {
             workspace_root: ws,
             runtime_dir: rt,
@@ -105,7 +177,11 @@ impl EnterpriseControlPlane {
             compliance_governor,
             xdp_mesh_router,
             mojo_npu,
+            eviction_daemon,
+            raft_cluster,
+            polyglot_bridge,
             firecracker_runner,
+            consumed_incident_nonces: StdMutex::new(HashSet::new()),
         })
     }
 
@@ -120,16 +196,43 @@ impl EnterpriseControlPlane {
         mojo_npu: Arc<MojoNpuAcceleratorBridge>,
         firecracker_runner: Option<Arc<FirecrackerMicroVmRunner>>,
     ) -> Self {
+        let ws = workspace_root.as_ref().to_path_buf();
+        let rt = runtime_dir.as_ref().to_path_buf();
+
+        let eviction_cfg = TieredEvictionConfig {
+            runtime_dir: rt.clone(),
+            cold_tier_root: rt.join("cold_tier_archive"),
+            scan_roots: vec![rt.join("eviction_scans"), ws.join("skills").join("vector-lancedb")],
+            ..TieredEvictionConfig::default()
+        };
+        let eviction_daemon = Arc::new(
+            TieredStorageEvictionDaemon::new(eviction_cfg).expect("init tiered eviction daemon"),
+        );
+        let raft_cluster = Arc::new(TokioMutex::new(
+            init_raft_swarm_cluster(&rt).expect("init raft swarm cluster"),
+        ));
+        let polyglot_bridge = init_polyglot_bridge(&ws);
+
         Self {
-            workspace_root: workspace_root.as_ref().to_path_buf(),
-            runtime_dir: runtime_dir.as_ref().to_path_buf(),
+            workspace_root: ws,
+            runtime_dir: rt,
             power_platform,
             oracle_bridge,
             compliance_governor,
             xdp_mesh_router,
             mojo_npu,
+            eviction_daemon,
+            raft_cluster,
+            polyglot_bridge,
             firecracker_runner,
+            consumed_incident_nonces: StdMutex::new(HashSet::new()),
         }
+    }
+
+    /// Replaces the tiered eviction daemon configuration (useful for test scan roots & thresholds).
+    pub fn with_eviction_daemon(mut self, eviction_daemon: Arc<TieredStorageEvictionDaemon>) -> Self {
+        self.eviction_daemon = eviction_daemon;
+        self
     }
 }
 
@@ -253,15 +356,155 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SectionAHealingTriggerRequest {
+    #[serde(default = "default_repo_uri")]
+    pub repository_uri: String,
+    pub target_crate: String,
+    #[serde(default = "default_severity_level")]
+    pub severity_level: String,
+    #[serde(default)]
+    pub error_signature: Option<String>,
+    #[serde(default)]
+    pub operator_directive: Option<String>,
+    #[serde(default = "default_raft_node_id")]
+    pub requesting_node_id: String,
+    #[serde(default = "default_true")]
+    pub auto_commit: bool,
+}
+
+fn default_repo_uri() -> String {
+    "file:///home/toshiba/hagibis".to_string()
+}
+
+fn default_severity_level() -> String {
+    "MEDIUM".to_string()
+}
+
+fn default_raft_node_id() -> String {
+    "node-1".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SectionANpuRouteRequest {
+    pub prompt: String,
+    #[serde(default)]
+    pub tensor_context: Option<String>,
+    #[serde(default = "default_top_k")]
+    pub top_k: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncidentCardActionRequest {
+    pub action: String,
+    #[serde(default, alias = "crate")]
+    pub crate_name: String,
+    #[serde(default)]
+    pub error_sig: Option<String>,
+    #[serde(default)]
+    pub governor_state: Option<String>,
+    #[serde(default)]
+    pub operator_directive: Option<String>,
+    #[serde(default)]
+    pub operator_id: Option<String>,
+    #[serde(default)]
+    pub patch_id: Option<String>,
+    #[serde(default)]
+    pub nonce: Option<String>,
+    #[serde(default)]
+    pub timestamp: Option<u64>,
+    #[serde(default)]
+    pub hmac_signature: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StorageEvictionRunRequest {
+    #[serde(default)]
+    pub force_evict: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StorageEvictionHydrateRequest {
+    pub original_path: String,
+    #[serde(default)]
+    pub target_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RaftProposeHealRequest {
+    #[serde(default = "default_raft_node_id")]
+    pub requesting_node_id: String,
+    pub target_crate_or_file: String,
+    #[serde(default)]
+    pub patch_id: Option<String>,
+    pub error_signature: String,
+    #[serde(default)]
+    pub patch_checksum: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default = "default_lease_ttl_ms")]
+    pub lease_ttl_ms: u64,
+    #[serde(default)]
+    pub auto_commit_patch: bool,
+    #[serde(default)]
+    pub now_ms: Option<u64>,
+}
+
+fn default_lease_ttl_ms() -> u64 {
+    60_000
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RaftVectorSearchRequest {
+    pub query_text: String,
+    #[serde(default = "default_top_k")]
+    pub top_k: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RaftSnapshotRequest {
+    #[serde(default = "default_raft_node_id")]
+    pub node_id: String,
+    #[serde(default)]
+    pub up_to_index: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PolyglotNlSynthesizeRequest {
+    pub intent: String,
+    #[serde(default = "default_top_k")]
+    pub top_k: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpenApiSpecQuery {
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OracleBridgeListQuery {
+    #[serde(default = "default_oracle_list_limit")]
+    pub limit: usize,
+}
+
+fn default_oracle_list_limit() -> usize {
+    50
+}
+
 // ==============================================================================
 // 3. Axum Router & HTTP Handlers
 // ==============================================================================
 
 /// Constructs the Axum router mounting all Enterprise Power Platform, Oracle APEX,
-/// eBPF/AF_XDP Mesh, and Mojo Neural Compaction endpoints.
+/// Tiered Storage Eviction, Distributed Raft SQLite/LanceDB Consensus, Polyglot
+/// MCP (OpenAPI 3.1 / GraphQL), eBPF/AF_XDP Mesh, and Mojo Neural Compaction endpoints.
 pub fn create_enterprise_control_plane_router(enterprise: Arc<EnterpriseControlPlane>) -> Router {
     Router::new()
-        // MS Power Platform Control Plane endpoints
+        // MS Power Platform Control Plane endpoints (Legacy + Section A)
         .route("/api/v1/power-platform/nl-query", post(handle_power_platform_nl_query))
         .route(
             "/api/v1/power-platform/war-room/telemetry",
@@ -279,19 +522,68 @@ pub fn create_enterprise_control_plane_router(enterprise: Arc<EnterpriseControlP
             "/api/v1/power-platform/trigger-healer",
             post(handle_power_platform_trigger_healer),
         )
-        // Oracle APEX & 23ai AI Vector Enterprise Governance endpoints
+        .route("/api/v1/healing/trigger", post(handle_section_a_healing_trigger))
+        .route("/api/v1/ai/npu-route", post(handle_section_a_npu_route))
+        .route(
+            "/api/v1/incident-card/action",
+            post(handle_incident_card_action),
+        )
+        // Oracle APEX, ORDS & 23ai AI Vector Enterprise Governance endpoints (Legacy + Section B)
+        .route(
+            "/api/v1/oracle-bridge",
+            get(handle_oracle_bridge_get).post(handle_oracle_bridge_post),
+        )
         .route("/api/v1/apex/health", get(handle_apex_health))
         .route("/api/v1/apex/telemetry/ingest", post(handle_apex_telemetry_ingest))
         .route("/api/v1/apex/scale-microvms", post(handle_apex_scale_microvms))
         .route("/api/v1/apex/ast-vectors/search", post(handle_apex_ast_vectors_search))
         .route("/api/v1/apex/compliance/evaluate", post(handle_apex_compliance_evaluate))
         .route("/api/v1/apex/audit-ledger", get(handle_apex_audit_ledger))
-        // Kernel-Bypass AF_XDP Mesh & Mojo Tensor Weight Accelerator Status
+        // Tiered Storage Eviction & Partition Offloading endpoints (Upgrade 1)
+        .route(
+            "/api/v1/storage/eviction/status",
+            get(handle_storage_eviction_status),
+        )
+        .route("/api/v1/storage/eviction/run", post(handle_storage_eviction_run))
+        .route(
+            "/api/v1/storage/eviction/hydrate",
+            post(handle_storage_eviction_hydrate),
+        )
+        // Kernel-Bypass AF_XDP Mesh, Persistent Raft SQLite/LanceDB Consensus & Mojo NPU (Upgrade 2)
         .route("/api/v1/mesh/xdp-stats", get(handle_mesh_xdp_stats))
+        .route("/api/v1/mesh/raft/status", get(handle_mesh_raft_status))
+        .route(
+            "/api/v1/mesh/raft/propose-heal",
+            post(handle_mesh_raft_propose_heal),
+        )
+        .route(
+            "/api/v1/mesh/raft/vector-search",
+            post(handle_mesh_raft_vector_search),
+        )
+        .route(
+            "/api/v1/mesh/raft/snapshot-lancedb",
+            post(handle_mesh_raft_snapshot_lancedb),
+        )
         .route(
             "/api/v1/mojo/weight-tensors/status",
             get(handle_mojo_weight_tensors_status),
         )
+        // AI-Powered Polyglot MCP <-> OpenAPI 3.1.0 & GraphQL Bridge (Upgrade 3)
+        .route("/openapi-3.1.json", get(handle_polyglot_openapi_spec))
+        .route(
+            "/api/v1/polyglot/tools/:tool_name",
+            post(handle_polyglot_rest_to_mcp),
+        )
+        .route(
+            "/api/v1/polyglot/import-openapi",
+            post(handle_polyglot_import_openapi),
+        )
+        .route(
+            "/api/v1/polyglot/nl-synthesize",
+            post(handle_polyglot_nl_synthesize),
+        )
+        .route("/graphql/sdl", get(handle_polyglot_graphql_sdl))
+        .route("/graphql", post(handle_polyglot_graphql_execute))
         .with_state(enterprise)
 }
 
@@ -817,4 +1109,733 @@ fn to_oracle_mirror_record(
         approved_at,
         created_at: rec.created_at.clone(),
     }
+}
+
+fn constant_time_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+// ==============================================================================
+// 5. Section A, Section B & Enterprise Upgrades Handlers
+// ==============================================================================
+
+async fn handle_section_a_healing_trigger(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<SectionAHealingTriggerRequest>,
+) -> (StatusCode, Json<Value>) {
+    let start = Instant::now();
+    let severity = req.severity_level.trim().to_uppercase();
+    if !matches!(severity.as_str(), "LOW" | "MEDIUM" | "CRITICAL") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("Unsupported severityLevel '{}'; expected LOW, MEDIUM, or CRITICAL", req.severity_level),
+            })),
+        );
+    }
+
+    let job_id = format!("heal-{}", Uuid::new_v4().simple());
+    let err_sig = req
+        .error_signature
+        .clone()
+        .unwrap_or_else(|| format!("{}::{}::autonomous_heal", req.target_crate, severity));
+
+    let query_vec = synthesize_ast_error_embedding_128(&format!(
+        "{} {} {}",
+        req.target_crate,
+        err_sig,
+        req.operator_directive.as_deref().unwrap_or("")
+    ));
+    let similar_matches = state
+        .oracle_bridge
+        .vector_similarity_search_oracle_mode(&query_vec, 3)
+        .map(|r| r.matches)
+        .unwrap_or_default();
+
+    let raft_receipt = {
+        let mut cluster = state.raft_cluster.lock().await;
+        cluster.coordinate_self_healing(SelfHealingCoordinationRequest {
+            requesting_node_id: req.requesting_node_id.clone(),
+            target_crate_or_file: req.target_crate.clone(),
+            patch_id: job_id.clone(),
+            error_signature: err_sig.clone(),
+            patch_checksum: None,
+            summary: req.operator_directive.clone().or_else(|| {
+                Some(format!(
+                    "Power Platform TriggerCompilerHealing [{}] on {}",
+                    severity, req.repository_uri
+                ))
+            }),
+            lease_ttl_ms: 120_000,
+            auto_commit_patch: req.auto_commit,
+            now_ms: None,
+        })
+    };
+
+    let (term, log_index, lance_path, wal_ok, raft_error) = match raft_receipt {
+        Ok(r) => (
+            r.term,
+            r.log_index,
+            r.lance_segment_path.display().to_string(),
+            r.sqlite_wal_verified,
+            None,
+        ),
+        Err(e) => (0, 0, String::new(), false, Some(e.to_string())),
+    };
+
+    let oracle_receipt = state
+        .oracle_bridge
+        .dispatch_oracle_bridge_job(&OracleBridgeJobRequest {
+            job_type: "HEAL".to_string(),
+            payload: json!({
+                "job_id": job_id,
+                "repository_uri": req.repository_uri,
+                "target_crate": req.target_crate,
+                "severity_level": severity,
+                "error_signature": err_sig,
+                "operator_directive": req.operator_directive,
+                "raft_term": term,
+                "raft_log_index": log_index,
+            }),
+            operator_id: Some("power-platform-connector".to_string()),
+            trace_id: Some(job_id.clone()),
+        })
+        .ok();
+
+    let base_est_ms = match severity.as_str() {
+        "CRITICAL" => 250u64,
+        "MEDIUM" => 900u64,
+        _ => 1800u64,
+    };
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "jobId": job_id,
+            "status": if req.auto_commit && raft_error.is_none() { "COMMITTED_VIA_RAFT_QUORUM" } else if raft_error.is_none() { "LEASED_FOR_HEALING" } else { "QUEUED_WITH_WARNING" },
+            "targetCrate": req.target_crate,
+            "severityLevel": severity,
+            "estimatedResolutionMs": base_est_ms,
+            "elapsedUs": start.elapsed().as_micros() as u64,
+            "raftConsensusTerm": term,
+            "raftLogIndex": log_index,
+            "lanceSegmentPath": lance_path,
+            "sqliteWalVerified": wal_ok,
+            "raftWarning": raft_error,
+            "mojoAccelerated": state.mojo_npu.is_accelerated(),
+            "oracleBridgeJob": oracle_receipt,
+            "similarAstMatches": similar_matches,
+        })),
+    )
+}
+
+async fn handle_section_a_npu_route(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<SectionANpuRouteRequest>,
+) -> (StatusCode, Json<Value>) {
+    let start = Instant::now();
+    let combined = format!(
+        "{} {}",
+        req.prompt,
+        req.tensor_context.as_deref().unwrap_or("")
+    );
+    let emb = synthesize_ast_error_embedding_128(&combined);
+
+    let pattern_ids = vec!["live_prompt_tensor".to_string()];
+    let weight_compile = state
+        .mojo_npu
+        .compile_ast_weight_tensors(&pattern_ids, &emb, ORACLE_23AI_VECTOR_DIM);
+
+    let (checksum_hex, compiled_with_mojo, top_score) = match weight_compile {
+        Ok(slab) => {
+            let eval = state
+                .mojo_npu
+                .eval_precompiled_healing_weights(&slab, &emb, 1)
+                .ok()
+                .and_then(|v| v.into_iter().next().map(|(_, s)| s))
+                .unwrap_or(1.0);
+            (
+                format!("0x{:016x}", slab.canonical_checksum),
+                slab.compiled_with_mojo,
+                eval,
+            )
+        }
+        Err(_) => ("0x0000000000000000".to_string(), false, 0.0),
+    };
+
+    let telemetry = ThermalPowerTelemetryProvider::new().poll();
+    let oracle_hits = state
+        .oracle_bridge
+        .vector_similarity_search_oracle_mode(&emb, req.top_k.max(1))
+        .map(|r| r.matches)
+        .unwrap_or_default();
+    let raft_hits = {
+        let cluster = state.raft_cluster.lock().await;
+        cluster
+            .search_similar_healing_consensus("node-1", &emb, req.top_k.max(1))
+            .unwrap_or_default()
+    };
+
+    let int8_tensor_latency_us = start.elapsed().as_micros() as u64;
+    let tier = if compiled_with_mojo {
+        "MOJO_INT8_NPU_SIMD"
+    } else {
+        telemetry.local_profile.as_str()
+    };
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "routedHardwareTier": tier,
+            "mojoAccelerated": state.mojo_npu.is_accelerated(),
+            "compiledWithMojo": compiled_with_mojo,
+            "mojoVersion": state.mojo_npu.version(),
+            "int8TensorChecksum": checksum_hex,
+            "int8TensorLatencyUs": int8_tensor_latency_us,
+            "selfCosineScore": top_score,
+            "embeddingDimensions": ORACLE_23AI_VECTOR_DIM,
+            "thermalTelemetry": {
+                "peakTempC": telemetry.peak_temp_c,
+                "thermalStatus": format!("{:?}", telemetry.thermal_status),
+                "currentWattage": telemetry.current_wattage,
+                "activeGovernor": telemetry.active_governor,
+            },
+            "oracleVectorMatches": oracle_hits,
+            "raftLanceConsensusMatches": raft_hits,
+        })),
+    )
+}
+
+async fn handle_incident_card_action(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    headers: HeaderMap,
+    Json(req): Json<IncidentCardActionRequest>,
+) -> (StatusCode, Json<Value>) {
+    let action_norm = req.action.trim().to_lowercase();
+    if !matches!(action_norm.as_str(), "heal" | "rollback") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("Unsupported incident card action '{}'; expected 'heal' or 'rollback'", req.action),
+            })),
+        );
+    }
+    if req.crate_name.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Missing required crateName" })),
+        );
+    }
+
+    let provided_sig = headers
+        .get("x-hagibis-signature-256")
+        .or_else(|| headers.get("x-powerautomate-signature"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| req.hmac_signature.clone());
+
+    let mut hmac_verified = false;
+    if let Some(raw_sig) = provided_sig {
+        let stripped = raw_sig
+            .trim()
+            .strip_prefix("sha256=")
+            .unwrap_or(raw_sig.trim());
+        let nonce_part = req.nonce.as_deref().unwrap_or("");
+        let ts_part = req.timestamp.map(|t| t.to_string()).unwrap_or_default();
+        let canonical = format!(
+            "{}:{}:{}:{}",
+            action_norm, req.crate_name, nonce_part, ts_part
+        );
+        match state.power_platform.compute_approval_hmac(canonical.as_bytes()) {
+            Ok(expected) => {
+                let expected_stripped = expected.strip_prefix("sha256=").unwrap_or(&expected);
+                if !constant_time_eq_str(stripped, expected_stripped) {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({
+                            "error": "HMAC-SHA256 verification failed for Adaptive Card action",
+                            "code": "INCIDENT_CARD_HMAC_INVALID",
+                        })),
+                    );
+                }
+                hmac_verified = true;
+            }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": e.to_string() })),
+                );
+            }
+        }
+    }
+
+    if let Some(ref nonce) = req.nonce {
+        if !nonce.trim().is_empty() {
+            let mut seen = state
+                .consumed_incident_nonces
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if !seen.insert(nonce.clone()) {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({
+                        "error": format!("Replay rejected: nonce '{}' already consumed", nonce),
+                        "code": "INCIDENT_CARD_NONCE_REPLAY",
+                    })),
+                );
+            }
+        }
+    }
+
+    let patch_id = req
+        .patch_id
+        .clone()
+        .unwrap_or_else(|| format!("card-{}-{}", action_norm, Uuid::new_v4().simple()));
+    let error_sig = req
+        .error_sig
+        .clone()
+        .unwrap_or_else(|| format!("{}::sentinel_alert", req.crate_name));
+    let operator = req
+        .operator_id
+        .clone()
+        .unwrap_or_else(|| "teams-adaptive-card-operator".to_string());
+
+    let (raft_status, oracle_job_type) = if action_norm == "heal" {
+        let mut cluster = state.raft_cluster.lock().await;
+        let res = cluster.coordinate_self_healing(SelfHealingCoordinationRequest {
+            requesting_node_id: "node-1".to_string(),
+            target_crate_or_file: req.crate_name.clone(),
+            patch_id: patch_id.clone(),
+            error_signature: error_sig.clone(),
+            patch_checksum: None,
+            summary: req.operator_directive.clone(),
+            lease_ttl_ms: 90_000,
+            auto_commit_patch: true,
+            now_ms: None,
+        });
+        let label = match res {
+            Ok(r) => format!("COMMITTED_TERM_{}_IDX_{}", r.term, r.log_index),
+            Err(e) => format!("RAFT_NOTICE:{}", e),
+        };
+        (label, "HEAL")
+    } else {
+        let mut cluster = state.raft_cluster.lock().await;
+        let res = cluster.rollback_healing_lease(
+            &req.crate_name,
+            &patch_id,
+            "node-1",
+            &error_sig,
+            req.operator_directive
+                .as_deref()
+                .unwrap_or("Adaptive Card operator override rollback"),
+        );
+        let label = match res {
+            Ok(r) => format!("ROLLED_BACK_TERM_{}_IDX_{}", r.term, r.log_index),
+            Err(e) => format!("ROLLBACK_RECORDED:{}", e),
+        };
+        (label, "ROLLBACK")
+    };
+
+    let oracle_receipt = state
+        .oracle_bridge
+        .dispatch_oracle_bridge_job(&OracleBridgeJobRequest {
+            job_type: oracle_job_type.to_string(),
+            payload: json!({
+                "crate_name": req.crate_name,
+                "error_sig": error_sig,
+                "governor_state": req.governor_state,
+                "operator_directive": req.operator_directive,
+                "raft_status": raft_status,
+                "patch_id": patch_id,
+            }),
+            operator_id: Some(operator),
+            trace_id: Some(patch_id.clone()),
+        })
+        .ok();
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "PROCESSED",
+            "action": action_norm,
+            "crateName": req.crate_name,
+            "patchId": patch_id,
+            "hmacVerified": hmac_verified,
+            "raftConsensusStatus": raft_status,
+            "oracleBridgeReceipt": oracle_receipt,
+            "adaptiveCardVersion": "1.5",
+        })),
+    )
+}
+
+async fn handle_oracle_bridge_post(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<OracleBridgeJobRequest>,
+) -> (StatusCode, Json<Value>) {
+    match state.oracle_bridge.dispatch_oracle_bridge_job(&req) {
+        Ok(receipt) => (
+            StatusCode::OK,
+            Json(json!({
+                "receipt": receipt,
+                "provenance_merkle_root": state.compliance_governor.provenance_ledger().merkle_root(),
+            })),
+        ),
+        Err(HgbError::InvalidParameter(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": msg })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn handle_oracle_bridge_get(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Query(q): Query<OracleBridgeListQuery>,
+) -> (StatusCode, Json<Value>) {
+    match state.oracle_bridge.list_oracle_bridge_jobs(q.limit.max(1)) {
+        Ok(jobs) => (
+            StatusCode::OK,
+            Json(json!({
+                "count": jobs.len(),
+                "jobs": jobs,
+            })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+// ------------------------------------------------------------------------------
+// Tiered Storage Eviction Handlers (Upgrade 1)
+// ------------------------------------------------------------------------------
+
+async fn handle_storage_eviction_status(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+) -> (StatusCode, Json<Value>) {
+    let usage = state.eviction_daemon.monitor().probe();
+    let stats = state.eviction_daemon.stats();
+    let offloaded = state.eviction_daemon.list_offloaded_assets();
+
+    match (usage, stats, offloaded) {
+        (Ok(u), Ok(s), Ok(assets)) => (
+            StatusCode::OK,
+            Json(json!({
+                "partition_usage": u,
+                "stats": s,
+                "offloaded_assets": assets,
+            })),
+        ),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn handle_storage_eviction_run(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<StorageEvictionRunRequest>,
+) -> (StatusCode, Json<Value>) {
+    let daemon = Arc::clone(&state.eviction_daemon);
+    let res = tokio::task::spawn_blocking(move || {
+        if req.force_evict {
+            daemon.offload_stale_assets()
+        } else {
+            daemon.evaluate_and_evict_once()
+        }
+    })
+    .await;
+
+    match res {
+        Ok(Ok(report)) => (StatusCode::OK, Json(serde_json::to_value(report).unwrap_or_default())),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Eviction task join error: {}", e) })),
+        ),
+    }
+}
+
+async fn handle_storage_eviction_hydrate(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<StorageEvictionHydrateRequest>,
+) -> (StatusCode, Json<Value>) {
+    let daemon = Arc::clone(&state.eviction_daemon);
+    let res = tokio::task::spawn_blocking(move || {
+        let target = req.target_path.as_deref().map(PathBuf::from);
+        daemon.hydrate_by_original_path(&req.original_path, target.as_deref())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(report)) => (StatusCode::OK, Json(serde_json::to_value(report).unwrap_or_default())),
+        Ok(Err(e)) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": e.to_string() })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Hydration task join error: {}", e) })),
+        ),
+    }
+}
+
+// ------------------------------------------------------------------------------
+// Persistent Raft Swarm Consensus (SQLite WAL + LanceDB) Handlers (Upgrade 2)
+// ------------------------------------------------------------------------------
+
+async fn handle_mesh_raft_status(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+) -> (StatusCode, Json<Value>) {
+    let cluster = state.raft_cluster.lock().await;
+    let leader_id = cluster.current_leader_id();
+    let probe_id = leader_id.as_deref().unwrap_or("node-1");
+
+    match cluster.node(probe_id) {
+        Some(node) => {
+            let wal_verified = node.sqlite_store().verify_wal_mode().unwrap_or(false);
+            let segments = node
+                .lance_mirror()
+                .list_segment_files()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>();
+            let leases: Vec<_> = node.all_healing_leases().values().cloned().collect();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "leader_id": leader_id,
+                    "node_id": node.node_id,
+                    "role": format!("{:?}", node.role),
+                    "current_term": node.current_term,
+                    "commit_index": node.commit_index,
+                    "last_applied": node.last_applied,
+                    "log_entries_in_memory": node.log_entries().len(),
+                    "sqlite_wal_verified": wal_verified,
+                    "lance_segment_files": segments,
+                    "active_healing_leases": leases,
+                })),
+            )
+        }
+        None => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "Raft node-1 missing from swarm" })),
+        ),
+    }
+}
+
+async fn handle_mesh_raft_propose_heal(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<RaftProposeHealRequest>,
+) -> (StatusCode, Json<Value>) {
+    let patch_id = req
+        .patch_id
+        .unwrap_or_else(|| format!("raft-patch-{}", Uuid::new_v4().simple()));
+    let mut cluster = state.raft_cluster.lock().await;
+    match cluster.coordinate_self_healing(SelfHealingCoordinationRequest {
+        requesting_node_id: req.requesting_node_id,
+        target_crate_or_file: req.target_crate_or_file,
+        patch_id,
+        error_signature: req.error_signature,
+        patch_checksum: req.patch_checksum,
+        summary: req.summary,
+        lease_ttl_ms: req.lease_ttl_ms,
+        auto_commit_patch: req.auto_commit_patch,
+        now_ms: req.now_ms,
+    }) {
+        Ok(receipt) => (StatusCode::OK, Json(serde_json::to_value(receipt).unwrap_or_default())),
+        Err(hgb_mesh::error::MeshError::LockError(msg)) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": msg,
+                "code": "RAFT_HEALING_LEASE_CONFLICT",
+            })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn handle_mesh_raft_vector_search(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<RaftVectorSearchRequest>,
+) -> (StatusCode, Json<Value>) {
+    let query_vec = synthesize_ast_error_embedding_128(&req.query_text);
+    let cluster = state.raft_cluster.lock().await;
+    match cluster.search_similar_healing_consensus("node-1", &query_vec, req.top_k.max(1)) {
+        Ok(hits) => (
+            StatusCode::OK,
+            Json(json!({
+                "query_text": req.query_text,
+                "hits_count": hits.len(),
+                "hits": hits,
+            })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn handle_mesh_raft_snapshot_lancedb(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<RaftSnapshotRequest>,
+) -> (StatusCode, Json<Value>) {
+    let mut cluster = state.raft_cluster.lock().await;
+    match cluster.compact_node_log(&req.node_id, req.up_to_index) {
+        Ok(Some(snap)) => (
+            StatusCode::OK,
+            Json(json!({
+                "compacted": true,
+                "snapshot": snap,
+            })),
+        ),
+        Ok(None) => (
+            StatusCode::OK,
+            Json(json!({
+                "compacted": false,
+                "reason": "No committed log entries eligible for LanceDB compaction",
+            })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+// ------------------------------------------------------------------------------
+// Bi-Directional Polyglot MCP <-> OpenAPI 3.1.0 & GraphQL Handlers (Upgrade 3)
+// ------------------------------------------------------------------------------
+
+async fn handle_polyglot_openapi_spec(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Query(q): Query<OpenApiSpecQuery>,
+) -> (StatusCode, Json<Value>) {
+    match state
+        .polyglot_bridge
+        .to_openapi_31_json_for_scope(q.scope.as_deref())
+    {
+        Ok(spec) => (StatusCode::OK, Json(spec)),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn handle_polyglot_rest_to_mcp(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    AxumPath(tool_name): AxumPath<String>,
+    Query(query_params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let mut hdr_map = HashMap::new();
+    for (k, v) in headers.iter() {
+        if let Ok(val) = v.to_str() {
+            hdr_map.insert(k.as_str().to_lowercase(), val.to_string());
+        }
+    }
+
+    match state
+        .polyglot_bridge
+        .rest_to_mcp_jsonrpc_with_headers(&tool_name, &query_params, Some(body), &hdr_map)
+        .await
+    {
+        Ok(resp) => {
+            let status = StatusCode::from_u16(resp.status_code).unwrap_or(StatusCode::OK);
+            (status, Json(serde_json::to_value(resp).unwrap_or_default()))
+        }
+        Err(HgbError::Security(msg)) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": msg, "code": "PEP_POLICY_DENIED" })),
+        ),
+        Err(HgbError::InvalidParameter(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": msg })),
+        ),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn handle_polyglot_import_openapi(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(spec_json): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    match state.polyglot_bridge.import_openapi_31_as_mcp_tools(&spec_json) {
+        Ok(report) => (StatusCode::OK, Json(serde_json::to_value(report).unwrap_or_default())),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn handle_polyglot_nl_synthesize(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<PolyglotNlSynthesizeRequest>,
+) -> (StatusCode, Json<Value>) {
+    match state
+        .polyglot_bridge
+        .synthesize_polyglot_invocation_top_k(&req.intent, req.top_k.max(1))
+    {
+        Ok(report) => (StatusCode::OK, Json(serde_json::to_value(report).unwrap_or_default())),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn handle_polyglot_graphql_sdl(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+) -> impl IntoResponse {
+    let sdl = state.polyglot_bridge.to_graphql_sdl();
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        sdl,
+    )
+}
+
+async fn handle_polyglot_graphql_execute(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    headers: HeaderMap,
+    Json(mut req): Json<GraphQlExecutionRequest>,
+) -> (StatusCode, Json<Value>) {
+    let mut hdr_map = req.headers.take().unwrap_or_default();
+    for (k, v) in headers.iter() {
+        if let Ok(val) = v.to_str() {
+            hdr_map.insert(k.as_str().to_lowercase(), val.to_string());
+        }
+    }
+    req.headers = Some(hdr_map);
+
+    let resp = state.polyglot_bridge.execute_graphql(&req).await;
+    (StatusCode::OK, Json(serde_json::to_value(resp).unwrap_or_default()))
 }

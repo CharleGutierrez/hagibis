@@ -32,10 +32,16 @@ SOURCE_DIR="/media/toshiba/Lexar/hagibis"
 DEST_DIR="/home/toshiba/hagibis"
 DEST_EXPLICIT=false
 TARGET_DIR="${CARGO_TARGET_DIR:-/var/tmp/hagibis-target}"
+TARGET_EXPLICIT=false
 ZFS_DATASET=""
 VERIFY_ONLY=false
 SKIP_RSYNC=false
 DRY_RUN=false
+EVICT_STALE_ONLY=false
+EVICT_THRESHOLD=80
+COLD_TIER_DIR="/media/toshiba/Lexar/hagibis-cold-tier"
+STALE_MINS=60
+HYDRATE_PATH=""
 
 PASS_COUNT=0
 TOTAL_CHECKS=6
@@ -54,6 +60,11 @@ Options:
   --verify                Run all 6 POSIX & migration invariant checks without mutating workspace
   --skip-rsync            Skip rsync delta merge from VFAT source during migration
   --dry-run               Print migration actions without making changes
+  --evict-stale           Run tiered partition offloading for stale PGO/vector/AST artifacts and exit
+  --evict-threshold <PCT> Root '/' usage % threshold to trigger eviction (default: 80)
+  --cold-tier <DIR>       Secondary cold-tier storage root (default: /media/toshiba/Lexar/hagibis-cold-tier)
+  --stale-mins <N>        Minimum age in minutes before an eligible asset is stale (default: 60)
+  --hydrate <PATH>        Losslessly re-hydrate an offloaded asset back to <PATH>
   -h, --help              Show this help message
 EOF
 }
@@ -67,6 +78,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --target-dir)
             TARGET_DIR="$2"
+            TARGET_EXPLICIT=true
             shift 2
             ;;
         --source)
@@ -89,6 +101,26 @@ while [[ $# -gt 0 ]]; do
             DRY_RUN=true
             shift
             ;;
+        --evict-stale)
+            EVICT_STALE_ONLY=true
+            shift
+            ;;
+        --evict-threshold)
+            EVICT_THRESHOLD="$2"
+            shift 2
+            ;;
+        --cold-tier)
+            COLD_TIER_DIR="$2"
+            shift 2
+            ;;
+        --stale-mins)
+            STALE_MINS="$2"
+            shift 2
+            ;;
+        --hydrate)
+            HYDRATE_PATH="$2"
+            shift 2
+            ;;
         -h|--help)
             usage
             exit 0
@@ -100,6 +132,15 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if ! [[ "$EVICT_THRESHOLD" =~ ^[0-9]+$ ]]; then
+    echo -e "${RED}Error: --evict-threshold must be an integer percentage, got '$EVICT_THRESHOLD'${RESET}" >&2
+    exit 2
+fi
+if ! [[ "$STALE_MINS" =~ ^[0-9]+$ ]]; then
+    echo -e "${RED}Error: --stale-mins must be a non-negative integer, got '$STALE_MINS'${RESET}" >&2
+    exit 2
+fi
 
 log_info()  { echo -e "  ${CYAN}ℹ${RESET} $*"; }
 log_warn()  { echo -e "  ${YELLOW}⚠${RESET} $*"; }
@@ -355,7 +396,349 @@ EOF
         fi
     fi
 
+    # 6. Check primary partition pressure & offload stale PGO / vector / AST artifacts
+    check_partition_offload
+
     echo ""
+}
+
+get_root_usage_pct() {
+    df -P / 2>/dev/null | awk 'NR==2 {gsub("%", "", $5); print $5}' || echo "0"
+}
+
+is_excluded_offload_file() {
+    local file_path="$1"
+    local cold_real="$2"
+    local file_real
+    file_real="$(readlink -f "$file_path" 2>/dev/null || echo "$file_path")"
+
+    if [ -n "$cold_real" ]; then
+        case "$file_real" in
+            "$cold_real"|"$cold_real"/*) return 0 ;;
+        esac
+    fi
+
+    case "$file_path" in
+        */.git/*|*/.git) return 0 ;;
+    esac
+
+    local base_name
+    base_name="$(basename "$file_path")"
+    case "$base_name" in
+        Cargo.*) return 0 ;;
+        *.rs|*.mojo|*.db|*.db-wal|*.db-shm|*.db-journal|*.sqlite|*.sqlite3|*.hgbzst|*.hgbgz|*.hgb.offloaded)
+            return 0
+            ;;
+    esac
+
+    return 1
+}
+
+classify_offload_category() {
+    local file_path="$1"
+    local base_name
+    base_name="$(basename "$file_path")"
+    case "$base_name" in
+        *.profraw|*.profdata)
+            echo "pgo_profiles"
+            return 0
+            ;;
+        *.snapshot.json|*.lance)
+            echo "vector_ast_snapshots"
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+check_partition_offload() {
+    local root_used_pct
+    root_used_pct="$(get_root_usage_pct)"
+    if ! [[ "$root_used_pct" =~ ^[0-9]+$ ]]; then
+        root_used_pct=0
+    fi
+
+    log_info "Partition offload check: '/' usage=${root_used_pct}% (threshold=${EVICT_THRESHOLD}%, stale_mins=${STALE_MINS}, cold_tier=${COLD_TIER_DIR})"
+
+    if [ "$root_used_pct" -lt "$EVICT_THRESHOLD" ]; then
+        log_info "Root '/' usage (${root_used_pct}%) is below threshold (${EVICT_THRESHOLD}%); skipping stale artifact offload."
+        return 0
+    fi
+
+    local cold_real
+    cold_real="$(readlink -f "$COLD_TIER_DIR" 2>/dev/null || echo "$COLD_TIER_DIR")"
+    local ledger_file="${COLD_TIER_DIR}/eviction_ledger.jsonl"
+
+    local -a candidate_roots=()
+    if [ -d "$DEST_DIR" ]; then
+        candidate_roots+=("$DEST_DIR")
+    fi
+    if [ "$DEST_EXPLICIT" = false ] || [ "$TARGET_EXPLICIT" = true ]; then
+        if [ -d "$TARGET_DIR" ]; then
+            local dest_real target_real
+            dest_real="$(readlink -f "$DEST_DIR" 2>/dev/null || echo "$DEST_DIR")"
+            target_real="$(readlink -f "$TARGET_DIR" 2>/dev/null || echo "$TARGET_DIR")"
+            if [ "$dest_real" != "$target_real" ]; then
+                candidate_roots+=("$TARGET_DIR")
+            fi
+        fi
+    fi
+
+    if [ "${#candidate_roots[@]}" -eq 0 ]; then
+        log_info "No existing scan directories for partition offload; skipping."
+        return 0
+    fi
+
+    local now_secs stale_secs
+    now_secs="$(date +%s)"
+    stale_secs="$((STALE_MINS * 60))"
+
+    local scanned=0
+    local offloaded=0
+    local skipped_fresh=0
+    local reclaimed_bytes=0
+    local -A seen_real=()
+
+    for root in "${candidate_roots[@]}"; do
+        while IFS= read -r -d '' file; do
+            local file_real
+            file_real="$(readlink -f "$file" 2>/dev/null || echo "$file")"
+            if [ -n "${seen_real[$file_real]+x}" ]; then
+                continue
+            fi
+            seen_real["$file_real"]=1
+
+            if is_excluded_offload_file "$file" "$cold_real"; then
+                continue
+            fi
+
+            local category
+            if ! category="$(classify_offload_category "$file")"; then
+                continue
+            fi
+
+            scanned=$((scanned + 1))
+
+            local mtime_secs age_secs orig_bytes
+            mtime_secs="$(stat -c %Y "$file" 2>/dev/null || echo "$now_secs")"
+            age_secs="$((now_secs - mtime_secs))"
+            if [ "$age_secs" -lt "$stale_secs" ]; then
+                skipped_fresh=$((skipped_fresh + 1))
+                continue
+            fi
+
+            orig_bytes="$(stat -c %s "$file" 2>/dev/null || echo 0)"
+            if [ "$DRY_RUN" = true ]; then
+                log_info "[dry-run] Would offload stale ${category}: ${file} (${orig_bytes}B, age=${age_secs}s)"
+                continue
+            fi
+
+            local orig_sha256 path_sha256 asset_id category_dir codec ext tmp_archive final_archive sidecar_path verified_sha256 comp_bytes
+            orig_sha256="$(sha256sum "$file" | awk '{print $1}')"
+            path_sha256="$(printf '%s' "$file" | sha256sum | awk '{print $1}')"
+            asset_id="${orig_sha256:0:16}_${path_sha256:0:8}"
+
+            category_dir="${COLD_TIER_DIR}/${category}"
+            mkdir -p "$category_dir"
+
+            if command -v zstd >/dev/null 2>&1; then
+                codec="zstd"
+                ext="hgbzst"
+                tmp_archive="${category_dir}/.${asset_id}.tmp.$$.${RANDOM}"
+                final_archive="${category_dir}/${asset_id}.${ext}"
+                zstd -q -f -3 "$file" -o "$tmp_archive"
+                verified_sha256="$(zstd -dc "$tmp_archive" | sha256sum | awk '{print $1}')"
+            else
+                codec="gzip"
+                ext="hgbgz"
+                tmp_archive="${category_dir}/.${asset_id}.tmp.$$.${RANDOM}"
+                final_archive="${category_dir}/${asset_id}.${ext}"
+                gzip -c "$file" > "$tmp_archive"
+                verified_sha256="$(gzip -dc "$tmp_archive" | sha256sum | awk '{print $1}')"
+            fi
+
+            if [ "$verified_sha256" != "$orig_sha256" ]; then
+                rm -f "$tmp_archive"
+                echo -e "${RED}Error: SHA256 mismatch during cold offload verification for '$file' (expected ${orig_sha256}, got ${verified_sha256}); original preserved.${RESET}" >&2
+                return 1
+            fi
+
+            mv -f "$tmp_archive" "$final_archive"
+            comp_bytes="$(stat -c %s "$final_archive")"
+            sidecar_path="${category_dir}/${asset_id}.meta.json"
+
+            python3 - "$asset_id" "$file" "$category" "$orig_sha256" "$codec" "$orig_bytes" "$comp_bytes" "$mtime_secs" "$final_archive" "$sidecar_path" "$ledger_file" "$now_secs" <<'PYEOF'
+import json
+import os
+import sys
+
+(
+    asset_id,
+    orig_path,
+    category,
+    sha256,
+    codec,
+    orig_bytes,
+    comp_bytes,
+    mtime_secs,
+    cold_archive,
+    sidecar_path,
+    ledger_path,
+    offloaded_at,
+) = sys.argv[1:]
+
+entry = {
+    "asset_id": asset_id,
+    "original_path": orig_path,
+    "original_realpath": os.path.realpath(orig_path),
+    "category": category,
+    "sha256": sha256,
+    "codec": codec,
+    "original_bytes": int(orig_bytes),
+    "compressed_bytes": int(comp_bytes),
+    "mtime_secs": int(mtime_secs),
+    "cold_archive_path": cold_archive,
+    "sidecar_meta_path": sidecar_path,
+    "status": "OFFLOADED",
+    "offloaded_at_secs": int(offloaded_at),
+}
+
+tmp_sidecar = f"{sidecar_path}.tmp.{os.getpid()}"
+with open(tmp_sidecar, "w", encoding="utf-8") as fh:
+    json.dump(entry, fh, indent=2)
+    fh.write("\n")
+os.replace(tmp_sidecar, sidecar_path)
+
+os.makedirs(os.path.dirname(os.path.abspath(ledger_path)), exist_ok=True)
+with open(ledger_path, "a", encoding="utf-8") as lfh:
+    lfh.write(json.dumps(entry) + "\n")
+PYEOF
+
+            rm -f "$file"
+            offloaded=$((offloaded + 1))
+            reclaimed_bytes=$((reclaimed_bytes + orig_bytes))
+            log_info "Offloaded [${category}] '${file}' (${orig_bytes}B -> ${comp_bytes}B, sha256=${orig_sha256:0:12}...) -> '${final_archive}'"
+        done < <(find "$root" -path '*/.git' -prune -o -type f \( -name '*.profraw' -o -name '*.profdata' -o -name '*.snapshot.json' -o -name '*.lance' \) -print0 2>/dev/null)
+    done
+
+    log_info "Partition offload summary: candidates=${scanned}, offloaded=${offloaded}, skipped_non_stale=${skipped_fresh}, reclaimed_bytes=${reclaimed_bytes}"
+    return 0
+}
+
+hydrate_from_ledger() {
+    local target_orig="$1"
+    local ledger_file="${COLD_TIER_DIR}/eviction_ledger.jsonl"
+    if [ ! -f "$ledger_file" ]; then
+        echo -e "${RED}Error: Eviction ledger not found at '${ledger_file}'${RESET}" >&2
+        return 1
+    fi
+
+    local lookup_out
+    if ! lookup_out="$(python3 - "$ledger_file" "$target_orig" <<'PYEOF'
+import json
+import os
+import sys
+
+ledger_path, query_path = sys.argv[1], sys.argv[2]
+query_real = os.path.realpath(query_path)
+latest = None
+
+with open(ledger_path, "r", encoding="utf-8") as fh:
+    for line in fh:
+        line = line.strip()
+        if not line:
+            continue
+        rec = json.loads(line)
+        orig = rec.get("original_path", "")
+        orig_real = rec.get("original_realpath", "")
+        if orig == query_path or (orig_real and orig_real == query_real):
+            if rec.get("status") == "OFFLOADED":
+                latest = rec
+
+if latest is None:
+    sys.exit(3)
+
+print(latest["asset_id"])
+print(latest["original_path"])
+print(latest["cold_archive_path"])
+print(latest["sha256"])
+print(latest["codec"])
+print(latest["original_bytes"])
+PYEOF
+)"; then
+        echo -e "${RED}Error: No OFFLOADED entry found in '${ledger_file}' for '${target_orig}'${RESET}" >&2
+        return 1
+    fi
+
+    local asset_id orig_path cold_archive expected_sha256 codec expected_bytes
+    {
+        IFS= read -r asset_id
+        IFS= read -r orig_path
+        IFS= read -r cold_archive
+        IFS= read -r expected_sha256
+        IFS= read -r codec
+        IFS= read -r expected_bytes
+    } <<< "$lookup_out"
+
+    if [ ! -f "$cold_archive" ]; then
+        echo -e "${RED}Error: Cold archive missing at '${cold_archive}'${RESET}" >&2
+        return 1
+    fi
+
+    local restore_dest="$target_orig"
+    local restore_dir
+    restore_dir="$(dirname "$restore_dest")"
+    mkdir -p "$restore_dir"
+
+    local tmp_restore="${restore_dir}/.$(basename "$restore_dest").hydrate.$$.${RANDOM}"
+    if [ "$codec" = "zstd" ]; then
+        zstd -dc "$cold_archive" > "$tmp_restore"
+    elif [ "$codec" = "gzip" ]; then
+        gzip -dc "$cold_archive" > "$tmp_restore"
+    else
+        rm -f "$tmp_restore"
+        echo -e "${RED}Error: Unsupported codec '${codec}' in ledger${RESET}" >&2
+        return 1
+    fi
+
+    local actual_sha256 actual_bytes
+    actual_sha256="$(sha256sum "$tmp_restore" | awk '{print $1}')"
+    actual_bytes="$(stat -c %s "$tmp_restore")"
+
+    if [ "$actual_sha256" != "$expected_sha256" ] || [ "$actual_bytes" != "$expected_bytes" ]; then
+        rm -f "$tmp_restore"
+        echo -e "${RED}Error: Hydration checksum/size mismatch for '${restore_dest}' (expected ${expected_sha256}/${expected_bytes}B, got ${actual_sha256}/${actual_bytes}B)${RESET}" >&2
+        return 1
+    fi
+
+    mv -f "$tmp_restore" "$restore_dest"
+
+    local now_secs
+    now_secs="$(date +%s)"
+    python3 - "$ledger_file" "$asset_id" "$restore_dest" "$actual_sha256" "$actual_bytes" "$cold_archive" "$now_secs" <<'PYEOF'
+import json
+import os
+import sys
+
+ledger_path, asset_id, restored_path, sha256, bytes_cnt, cold_archive, ts = sys.argv[1:]
+entry = {
+    "asset_id": asset_id,
+    "original_path": restored_path,
+    "original_realpath": os.path.realpath(restored_path),
+    "sha256": sha256,
+    "original_bytes": int(bytes_cnt),
+    "cold_archive_path": cold_archive,
+    "status": "HYDRATED",
+    "hydrated_at_secs": int(ts),
+}
+with open(ledger_path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(entry) + "\n")
+PYEOF
+
+    log_info "Hydrated '${restore_dest}' (${actual_bytes}B, sha256=${actual_sha256:0:12}...) from '${cold_archive}'"
+    return 0
 }
 
 run_verify() {
@@ -630,7 +1013,11 @@ EOS
     return 0
 }
 
-if [ "$VERIFY_ONLY" = true ]; then
+if [ -n "$HYDRATE_PATH" ]; then
+    hydrate_from_ledger "$HYDRATE_PATH"
+elif [ "$EVICT_STALE_ONLY" = true ]; then
+    check_partition_offload
+elif [ "$VERIFY_ONLY" = true ]; then
     run_verify
 else
     run_migration

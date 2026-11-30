@@ -735,6 +735,18 @@ pub use oracle_autonomous_bridge::{
     ORACLE_23AI_VECTOR_DIM, ORACLE_MIRROR_DB_FILENAME,
 };
 
+// Upgrade 1: Automated Partition Offloading & Tiered Storage Eviction Engine
+pub mod tiered_storage_eviction;
+pub use tiered_storage_eviction::{
+    classify_asset_path, is_excluded_path, AssetOffloadStatus, ColdSidecarMetadata,
+    EvictionCompressionCodec, EvictionPassReport, HydrationReport, OffloadAssetCategory,
+    OffloadedAssetRecord, OffloadedPointerStub, PartitionUsage, ScannedAssetCandidate,
+    StatvfsMonitor, TieredEvictionConfig, TieredEvictionStats, TieredStorageEvictionDaemon,
+    DEFAULT_COLD_TIER_ROOT, DEFAULT_EVICTION_THRESHOLD_PCT, DEFAULT_INDEX_DB_FILENAME,
+    DEFAULT_MOUNT_PATH, DEFAULT_POLL_INTERVAL_SECS, DEFAULT_STALE_AFTER_SECS,
+    OFFLOAD_ARCHIVE_EXT, OFFLOAD_DEFLATE_EXT, OFFLOAD_POINTER_EXT, OFFLOAD_SIDECAR_EXT,
+};
+
 
 
 

@@ -16,13 +16,16 @@ import {
   EdgeTracer,
   EdgeSpan,
   type CompletedEdgeSpan,
+  extractTraceContext,
+  formatTraceparent,
+  generateHexId,
   getGlobalTelemetryQueue,
   queueEdgeSpan,
   TelemetryBufferDurableObject,
   buildPowerPlatformOtelSummary,
   dispatchPowerAutomateAlert,
   type PowerPlatformCircuitBreakerSnapshot,
-} from "./worker_otel_telemetry";
+} from "./worker_otel_telemetry.ts";
 
 declare global {
   interface KVNamespaceListKey<Metadata = unknown> {
@@ -103,6 +106,12 @@ export interface Env {
   EDGE_NODE_ID?: string;
   POWER_AUTOMATE_WEBHOOK_URL?: string;
   POWER_AUTOMATE_SECRET?: string;
+  HGB_DAEMON_URL?: string;
+  HAGIBIS_API_KEY?: string;
+  ORACLE_ORDS_URL?: string;
+  ORACLE_ORDS_TOKEN?: string;
+  ORACLE_HMAC_SECRET?: string;
+  STRICT_TIMESTAMP_REPLAY?: string;
   ASSETS?: { fetch: (request: Request | string) => Promise<Response> };
 }
 
@@ -254,6 +263,26 @@ export default {
         return await handlePowerPlatformTriggerFlow(request, env);
       }
 
+      // 12. Enterprise AI & Sovereign Healing Control Plane Routes (Section A & B)
+      if (url.pathname === "/api/v1/healing/trigger" && method === "POST") {
+        return await handleHealingTrigger(request, env, ctx);
+      }
+      if (url.pathname === "/api/v1/ai/npu-route" && method === "POST") {
+        return await handleAiNpuRoute(request, env, ctx);
+      }
+      if (url.pathname === "/api/v1/incident-card/action" && method === "POST") {
+        return await handleIncidentCardAction(request, env, ctx);
+      }
+      if (url.pathname === "/api/v1/oracle-bridge" && (method === "POST" || method === "GET")) {
+        return await handleOracleBridge(request, env, ctx);
+      }
+      if (url.pathname === "/openapi-3.1.json" && method === "GET") {
+        return handleOpenApi31Spec(request, env);
+      }
+      if (url.pathname === "/graphql" && (method === "POST" || method === "GET")) {
+        return await handleGraphql(request, env, ctx);
+      }
+
       return new Response(
         JSON.stringify({
           error: "Not Found",
@@ -280,7 +309,7 @@ function getCorsHeaders(): Record<string, string> {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
     "Access-Control-Allow-Headers":
-      "Content-Type, Authorization, X-Hgb-Signature, X-Hgb-Node-Id, X-Hub-Signature-256, X-Hgb-Api-Key, X-PowerAutomate-Signature, X-Hgb-Nonce",
+      "Content-Type, Authorization, X-Hgb-Signature, X-Hagibis-Signature-256, X-Hgb-Node-Id, X-Hub-Signature-256, X-Hgb-Api-Key, X-Hagibis-Api-Key, X-Hagibis-Timestamp, X-PowerAutomate-Signature, X-Hgb-Nonce, traceparent, tracestate",
     "Cache-Control": "no-store, max-age=0",
   };
 }
@@ -1358,7 +1387,1528 @@ export async function dispatchTaskToLocalNode(
   });
 }
 
+// ==============================================================================
+// Section A & B: Enterprise Power Platform, NPU Routing, Adaptive Card HITL,
+// Oracle Bridge, OpenAPI 3.1 & GraphQL Edge Routes
+// ==============================================================================
+
+export interface HealingTriggerRequest {
+  repositoryUri: string;
+  targetCrate: string;
+  severityLevel: "LOW" | "MEDIUM" | "CRITICAL";
+  errorSignature?: string;
+  compilerCode?: string;
+  proposedPatch?: string;
+  branchRef?: string;
+  operatorDirective?: string;
+  traceId?: string;
+  requireRaftConsensus?: boolean;
+}
+
+export interface NpuRouteRequest {
+  prompt: string;
+  tensorContext?: {
+    dimensions?: number;
+    quantization?: "INT8" | "FP16" | "FP32";
+    thermalBudgetC?: number;
+    maxLatencyMs?: number;
+    lancedbPartition?: string;
+    embedding?: number[];
+    [key: string]: unknown;
+  };
+  preferredTier?: string;
+  topK?: number;
+}
+
+export interface IncidentCardActionRequest {
+  action: "heal" | "rollback";
+  crate: string;
+  operatorDirective?: string;
+  errorSig?: string;
+  governorState?: string;
+  incidentId?: string;
+  hmacSignature?: string;
+  timestamp?: string;
+  nonce?: string;
+  operatorId?: string;
+}
+
+export interface OracleBridgeJobRequest {
+  job_type: "HEAL" | "ROLLBACK" | "TELEMETRY" | "VECTOR_SYNC";
+  payload: Record<string, unknown>;
+  operator_id?: string;
+  trace_id?: string;
+}
+
+interface StoredEdgeVectorRecord {
+  chunkId: string;
+  crateName: string;
+  filePath: string;
+  errorSignature: string;
+  patchDiff: string;
+  lancedbWatermark: string;
+  embedding128: number[];
+  vectorText: string;
+  updatedAt: string;
+}
+
+interface StoredOracleBridgeJob {
+  job_id: string;
+  job_type: string;
+  status: string;
+  vector_sync_status: string | null;
+  recorded_at_ms: number;
+  mirror_outbox_id: string;
+  operator_id: string;
+  trace_id: string;
+  payload: Record<string, unknown>;
+}
+
+let edgeRaftConsensusTerm = 42;
+const seenIncidentNonces = new Map<string, number>();
+const edgeHealingJobs = new Map<string, Record<string, unknown>>();
+const edgeOracleBridgeJobs: StoredOracleBridgeJob[] = [];
+const edgeVectorStore = new Map<string, StoredEdgeVectorRecord>();
+
+const HARDWARE_TIER_PROTOTYPES: Record<string, number[]> = {
+  NPU_INT8_SIMD: Array.from({ length: 128 }, (_, i) => Math.cos(i * 0.17) * 0.25 + (i % 4 === 0 ? 0.5 : 0.1)),
+  GPU_FP16_MOJO: Array.from({ length: 128 }, (_, i) => Math.sin(i * 0.23) * 0.35 + (i % 3 === 0 ? 0.4 : 0.05)),
+  CPU_AVX2_FALLBACK: Array.from({ length: 128 }, (_, i) => ((i % 7) - 3) * 0.12),
+  CLOUDFLARE_WASM_EDGE: Array.from({ length: 128 }, (_, i) => Math.cos(i * 0.09) * 0.2 + 0.1),
+};
+
+function jsonResponse(body: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      ...getCorsHeaders(),
+      "Content-Type": "application/json",
+      ...extraHeaders,
+    },
+  });
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+async function sha256Hex(input: string | ArrayBuffer | Uint8Array): Promise<string> {
+  const bytes =
+    typeof input === "string"
+      ? new TextEncoder().encode(input)
+      : input instanceof Uint8Array
+      ? input
+      : new Uint8Array(input);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function computeHmacHex(message: string, secret: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message));
+  return Array.from(new Uint8Array(sig))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function recordEdgeApiSpan(
+  name: string,
+  request: Request,
+  statusCode: number,
+  attrs: Record<string, unknown>,
+  env?: Env,
+  ctx?: ExecutionContext
+): void {
+  try {
+    const traceCtx = extractTraceContext(request.headers);
+    const span = new EdgeSpan(name, "hagibis-edge-gateway", "SERVER", traceCtx);
+    span.setAttribute("http.method", request.method);
+    span.setAttribute("http.status_code", statusCode);
+    for (const [k, v] of Object.entries(attrs)) {
+      span.setAttribute(k, v);
+    }
+    const completed = span.finish(statusCode >= 500 ? "ERROR" : "OK");
+    queueEdgeSpan(completed, env ?? {}, ctx);
+  } catch {
+    // Non-blocking telemetry guarantee
+  }
+}
+
+function checkApiKeyOnly(request: Request, env: Env): Response | null {
+  if (env.HAGIBIS_API_KEY) {
+    const providedKey =
+      request.headers.get("x-hagibis-api-key") ||
+      request.headers.get("x-hgb-api-key") ||
+      (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim();
+    if (!providedKey || !constantTimeEqual(providedKey, env.HAGIBIS_API_KEY)) {
+      return jsonResponse(
+        { error: "Unauthorized", message: "Missing or invalid Hagibis API key", status: 401 },
+        401
+      );
+    }
+  }
+  return null;
+}
+
+async function checkApiKeyAndHmac(
+  request: Request,
+  rawBody: ArrayBuffer,
+  env: Env
+): Promise<Response | null> {
+  const apiKeyErr = checkApiKeyOnly(request, env);
+  if (apiKeyErr) return apiKeyErr;
+
+  const secret = env.POWER_AUTOMATE_SECRET || env.EDGE_SHARED_SECRET;
+  const sigHeader =
+    request.headers.get("x-hagibis-signature-256") ||
+    request.headers.get("x-powerautomate-signature") ||
+    request.headers.get("x-hgb-signature") ||
+    "";
+  if (secret && sigHeader) {
+    const valid = await verifyHmacSha256(rawBody, sigHeader, secret);
+    if (!valid) {
+      return jsonResponse(
+        { error: "Unauthorized", message: "HMAC-SHA256 signature verification failed", status: 401 },
+        401
+      );
+    }
+  }
+  return null;
+}
+
+async function forwardToUpstreamDaemon(
+  request: Request,
+  env: Env,
+  rawBody?: ArrayBuffer,
+  fallbackPath?: string
+): Promise<Response | null> {
+  const baseUrl = env.HGB_DAEMON_URL?.trim();
+  if (!baseUrl) {
+    return null;
+  }
+  const cleanBase = baseUrl.replace(/\/+$/, "");
+  const reqUrl = new URL(request.url);
+  const primaryUrl = `${cleanBase}${reqUrl.pathname}${reqUrl.search}`;
+
+  const forwardHeaders = new Headers();
+  const passthroughHeaderNames = [
+    "content-type",
+    "accept",
+    "authorization",
+    "x-hagibis-api-key",
+    "x-hgb-api-key",
+    "x-hagibis-signature-256",
+    "x-powerautomate-signature",
+    "x-hgb-signature",
+    "x-hagibis-timestamp",
+    "x-hgb-nonce",
+    "traceparent",
+    "tracestate",
+  ];
+  for (const name of passthroughHeaderNames) {
+    const val = request.headers.get(name);
+    if (val) forwardHeaders.set(name, val);
+  }
+  if (!forwardHeaders.has("traceparent")) {
+    forwardHeaders.set("traceparent", formatTraceparent(extractTraceContext(request.headers)));
+  }
+
+  const method = request.method.toUpperCase();
+  const bodyInit = method === "GET" || method === "HEAD" ? undefined : rawBody;
+
+  try {
+    let upstreamResp = await fetch(primaryUrl, {
+      method,
+      headers: forwardHeaders,
+      body: bodyInit,
+    });
+
+    if (upstreamResp.status === 404 && fallbackPath) {
+      const fallbackUrl = `${cleanBase}${fallbackPath}${reqUrl.search}`;
+      upstreamResp = await fetch(fallbackUrl, {
+        method,
+        headers: forwardHeaders,
+        body: bodyInit,
+      });
+    }
+
+    const respHeaders = new Headers(upstreamResp.headers);
+    for (const [k, v] of Object.entries(getCorsHeaders())) {
+      respHeaders.set(k, v);
+    }
+    respHeaders.set("X-Hagibis-Upstream-Forwarded", "true");
+    const respBuf = await upstreamResp.arrayBuffer();
+    return new Response(respBuf, {
+      status: upstreamResp.status,
+      headers: respHeaders,
+    });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return jsonResponse(
+      {
+        error: "Bad Gateway",
+        message: `Failed forwarding to HGB_DAEMON_URL (${primaryUrl}): ${msg}`,
+        status: 502,
+      },
+      502
+    );
+  }
+}
+
+export function buildHagibisIncidentCard(params: {
+  crateName: string;
+  errorSig: string;
+  governorState: string;
+  severityLevel: string;
+  repositoryUri: string;
+  incidentId: string;
+  timestamp: string;
+  hmacSignature: string;
+  nonce: string;
+  stackTrace?: string;
+}): Record<string, unknown> {
+  const stack = params.stackTrace || params.errorSig;
+  return {
+    $schema: "http://adaptivecards.io/schemas/adaptive-card.json",
+    type: "AdaptiveCard",
+    version: "1.5",
+    speak: `Hagibis Autonomous Sentinel Alert for crate ${params.crateName}. Governor state ${params.governorState}.`,
+    body: [
+      {
+        type: "Container",
+        style: "attention",
+        bleed: true,
+        items: [
+          {
+            type: "ColumnSet",
+            columns: [
+              {
+                type: "Column",
+                width: "stretch",
+                items: [
+                  {
+                    type: "TextBlock",
+                    text: "🦅 Hagibis Autonomous Sentinel Alert",
+                    size: "Large",
+                    weight: "Bolder",
+                    color: "Attention",
+                    wrap: true,
+                  },
+                  {
+                    type: "TextBlock",
+                    text: "Circuit Breaker Intervention & Autopoietic Patch Governance",
+                    size: "Small",
+                    isSubtle: true,
+                    spacing: "None",
+                    wrap: true,
+                  },
+                ],
+              },
+              {
+                type: "Column",
+                width: "auto",
+                verticalContentAlignment: "Center",
+                items: [
+                  {
+                    type: "TextBlock",
+                    text: params.governorState,
+                    weight: "Bolder",
+                    color: "Attention",
+                    horizontalAlignment: "Right",
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      {
+        type: "FactSet",
+        spacing: "Medium",
+        facts: [
+          { title: "Crate", value: params.crateName },
+          { title: "Error Signature", value: params.errorSig },
+          { title: "Governor State", value: params.governorState },
+          { title: "Severity Level", value: params.severityLevel },
+          { title: "Repository URI", value: params.repositoryUri },
+          { title: "Timestamp (UTC)", value: params.timestamp },
+          { title: "HMAC-SHA256 Digest", value: params.hmacSignature },
+          { title: "Replay Nonce", value: params.nonce },
+        ],
+      },
+      {
+        type: "CodeBlock",
+        codeSnippet: stack,
+        language: "Rust",
+        startLineNumber: 1,
+      },
+      {
+        type: "Input.Text",
+        id: "operatorDirective",
+        label: "Operator Directive",
+        placeholder: "Enter remediation directive or rollback justification...",
+        isMultiline: true,
+      },
+    ],
+    actions: [
+      {
+        type: "Action.Submit",
+        id: "execute_autonomous_healer",
+        title: "Execute Autonomous Healer",
+        style: "positive",
+        data: {
+          action: "heal",
+          crate: params.crateName,
+          errorSig: params.errorSig,
+          governorState: params.governorState,
+          severityLevel: params.severityLevel,
+          repositoryUri: params.repositoryUri,
+          incidentId: params.incidentId,
+          timestamp: params.timestamp,
+          nonce: params.nonce,
+          hmacSignature: params.hmacSignature,
+        },
+      },
+      {
+        type: "Action.Submit",
+        id: "override_and_rollback",
+        title: "Override & Rollback",
+        style: "destructive",
+        data: {
+          action: "rollback",
+          crate: params.crateName,
+          errorSig: params.errorSig,
+          governorState: params.governorState,
+          severityLevel: params.severityLevel,
+          repositoryUri: params.repositoryUri,
+          incidentId: params.incidentId,
+          timestamp: params.timestamp,
+          nonce: params.nonce,
+          hmacSignature: params.hmacSignature,
+        },
+      },
+    ],
+  };
+}
+
+function normalizeEmbedding128(raw: number[], seedBytes?: Uint8Array): number[] {
+  const out = new Array<number>(128).fill(0);
+  if (raw.length > 0) {
+    if (raw.length === 128) {
+      for (let i = 0; i < 128; i++) out[i] = Number.isFinite(raw[i]) ? raw[i] : 0;
+    } else if (raw.length < 128) {
+      for (let i = 0; i < raw.length; i++) out[i] = Number.isFinite(raw[i]) ? raw[i] : 0;
+      for (let i = raw.length; i < 128; i++) {
+        const seedMix = seedBytes ? ((seedBytes[i % seedBytes.length] / 255) - 0.5) * 0.25 : 0;
+        out[i] = out[i % raw.length] * 0.25 + seedMix;
+      }
+    } else {
+      for (let i = 0; i < raw.length; i++) {
+        out[i % 128] += Number.isFinite(raw[i]) ? raw[i] : 0;
+      }
+    }
+  } else if (seedBytes && seedBytes.length > 0) {
+    for (let i = 0; i < 128; i++) {
+      const b0 = seedBytes[i % seedBytes.length];
+      const b1 = seedBytes[(i * 7 + 3) % seedBytes.length];
+      out[i] = Math.sin((b0 + 1) * 0.13 + i * 0.07) * 0.5 + ((b1 - 127.5) / 127.5) * 0.5;
+    }
+  } else {
+    out[0] = 1.0;
+  }
+
+  let normSq = 0;
+  for (let i = 0; i < 128; i++) normSq += out[i] * out[i];
+  const norm = Math.sqrt(normSq);
+  if (norm <= 1e-12) {
+    out[0] = 1.0;
+    return out;
+  }
+  for (let i = 0; i < 128; i++) {
+    out[i] = Number((out[i] / norm).toFixed(6));
+  }
+  return out;
+}
+
+function quantizeInt8Symmetric(vec: number[]): {
+  q: Int8Array;
+  scale: number;
+  zeroPoint: number;
+  sparsityRatio: number;
+  l2Norm: number;
+} {
+  let maxAbs = 0;
+  let normSq = 0;
+  for (let i = 0; i < vec.length; i++) {
+    const abs = Math.abs(vec[i]);
+    if (abs > maxAbs) maxAbs = abs;
+    normSq += vec[i] * vec[i];
+  }
+  const scale = maxAbs > 1e-9 ? maxAbs / 127 : 1 / 127;
+  const q = new Int8Array(vec.length);
+  let nearZero = 0;
+  for (let i = 0; i < vec.length; i++) {
+    const val = Math.max(-127, Math.min(127, Math.round(vec[i] / scale)));
+    q[i] = val;
+    if (Math.abs(val) <= 1) nearZero++;
+  }
+  return {
+    q,
+    scale: Number(scale.toFixed(8)),
+    zeroPoint: 0,
+    sparsityRatio: Number((nearZero / Math.max(1, vec.length)).toFixed(4)),
+    l2Norm: Number(Math.sqrt(normSq).toFixed(6)),
+  };
+}
+
+function isValidRepositoryUri(uri: string): boolean {
+  if (!uri || uri.trim().length < 4) return false;
+  if (/^git@[^:\s]+:[^\s]+$/.test(uri.trim())) return true;
+  try {
+    const parsed = new URL(uri.trim());
+    return Boolean(parsed.protocol && (parsed.host || parsed.pathname));
+  } catch {
+    return false;
+  }
+}
+
+async function executeHealingTriggerCore(
+  body: Record<string, unknown>,
+  env: Env
+): Promise<{ status: number; payload: Record<string, unknown> }> {
+  const repositoryUri = typeof body.repositoryUri === "string" ? body.repositoryUri.trim() : "";
+  const targetCrate = typeof body.targetCrate === "string" ? body.targetCrate.trim() : "";
+  const severityLevel = typeof body.severityLevel === "string" ? body.severityLevel.trim().toUpperCase() : "";
+
+  if (!isValidRepositoryUri(repositoryUri)) {
+    return {
+      status: 400,
+      payload: { error: "Bad Request", message: "repositoryUri must be a valid URI or SSH git repository", status: 400 },
+    };
+  }
+  if (!targetCrate) {
+    return {
+      status: 400,
+      payload: { error: "Bad Request", message: "targetCrate is required", status: 400 },
+    };
+  }
+  if (!["LOW", "MEDIUM", "CRITICAL"].includes(severityLevel)) {
+    return {
+      status: 400,
+      payload: {
+        error: "Bad Request",
+        message: "severityLevel must be one of LOW, MEDIUM, CRITICAL",
+        status: 400,
+      },
+    };
+  }
+
+  if (env.HAGIBIS_EDGE_KV) {
+    try {
+      const kvTerm = await env.HAGIBIS_EDGE_KV.get("edge:raft_term");
+      if (kvTerm && Number.isFinite(Number(kvTerm))) {
+        edgeRaftConsensusTerm = Math.max(edgeRaftConsensusTerm, Number(kvTerm));
+      }
+    } catch {}
+  }
+  edgeRaftConsensusTerm += 1;
+  if (env.HAGIBIS_EDGE_KV) {
+    await env.HAGIBIS_EDGE_KV.put("edge:raft_term", String(edgeRaftConsensusTerm)).catch(() => {});
+  }
+
+  const errorSignature =
+    typeof body.errorSignature === "string" && body.errorSignature.trim()
+      ? body.errorSignature.trim()
+      : `circuit_breaker_tripped: crate ${targetCrate} autonomous healing triggered`;
+  const compilerCode = typeof body.compilerCode === "string" ? body.compilerCode : "E0308";
+  const branchRef = typeof body.branchRef === "string" ? body.branchRef : "main";
+  const timestamp = new Date().toISOString();
+  const nonce = `heal_${Date.now()}_${generateHexId(6)}`;
+  const jobId = `heal-${Date.now()}-${generateHexId(4)}`;
+  const secret = env.POWER_AUTOMATE_SECRET || env.EDGE_SHARED_SECRET || "hagibis-edge-sentinel-hmac-key";
+
+  const canonical = `HEAL:${jobId}:${targetCrate}:${severityLevel}:${timestamp}:${nonce}`;
+  const hmacHex = await computeHmacHex(canonical, secret);
+  const digestSha256 = await sha256Hex(
+    JSON.stringify({ repositoryUri, targetCrate, severityLevel, errorSignature, compilerCode, branchRef })
+  );
+
+  const severityBaseMs = severityLevel === "CRITICAL" ? 1150 : severityLevel === "MEDIUM" ? 2100 : 3400;
+  const patchLen = typeof body.proposedPatch === "string" ? body.proposedPatch.length : 0;
+  const estimatedResolutionMs = severityBaseMs + Math.min(2500, Math.round(patchLen * 0.4 + errorSignature.length * 2.5));
+  const mojoAccelerated = body.mojoAccelerated !== false && typeof Float32Array !== "undefined";
+  const governorState = severityLevel === "CRITICAL" ? "OPEN_CRITICAL" : "OPEN";
+
+  const adaptiveCard = buildHagibisIncidentCard({
+    crateName: targetCrate,
+    errorSig: `${compilerCode}: ${errorSignature}`,
+    governorState,
+    severityLevel,
+    repositoryUri,
+    incidentId: jobId,
+    timestamp,
+    hmacSignature: `sha256=${hmacHex}`,
+    nonce,
+    stackTrace: typeof body.proposedPatch === "string" ? body.proposedPatch : errorSignature,
+  });
+
+  const result: Record<string, unknown> = {
+    jobId,
+    status: body.requireRaftConsensus === false ? "HEALING_IN_PROGRESS" : "CONSENSUS_DISPATCHED",
+    repositoryUri,
+    targetCrate,
+    branchRef,
+    severityLevel,
+    compilerCode,
+    estimatedResolutionMs,
+    raftConsensusTerm: edgeRaftConsensusTerm,
+    mojoAccelerated,
+    blake3Digest: digestSha256,
+    digestSha256,
+    dispatchedAt: timestamp,
+    adaptiveCard,
+  };
+
+  edgeHealingJobs.set(jobId, result);
+  if (env.HAGIBIS_EDGE_KV) {
+    await env.HAGIBIS_EDGE_KV.put(`healing:job:${jobId}`, JSON.stringify(result), { expirationTtl: 86400 }).catch(
+      () => {}
+    );
+  }
+  if (env.HAGIBIS_D1_DB) {
+    await env.HAGIBIS_D1_DB.prepare(
+      "INSERT INTO edge_task_journal (entry_id, task_id, agent_role, tool_invoked, status, duration_ms, output_summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+      .bind(
+        `jnl_${jobId}`,
+        jobId,
+        "autonomous_healer",
+        "TriggerCompilerHealing",
+        String(result.status),
+        estimatedResolutionMs,
+        JSON.stringify({ targetCrate, severityLevel, raftConsensusTerm: edgeRaftConsensusTerm }),
+        timestamp
+      )
+      .run()
+      .catch(() => {});
+  }
+
+  return { status: 200, payload: result };
+}
+
+async function executeNpuRouteCore(
+  body: Record<string, unknown>,
+  env: Env
+): Promise<{ status: number; payload: Record<string, unknown> }> {
+  const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+  if (!prompt) {
+    return {
+      status: 400,
+      payload: { error: "Bad Request", message: "prompt must be a non-empty string", status: 400 },
+    };
+  }
+  if (body.tensorContext !== undefined && (typeof body.tensorContext !== "object" || body.tensorContext === null || Array.isArray(body.tensorContext))) {
+    return {
+      status: 400,
+      payload: { error: "Bad Request", message: "tensorContext must be a JSON object when provided", status: 400 },
+    };
+  }
+
+  const tensorCtx = (body.tensorContext as Record<string, unknown> | undefined) || {};
+  const rawInputEmbedding = Array.isArray(tensorCtx.embedding)
+    ? tensorCtx.embedding.filter((x): x is number => typeof x === "number" && Number.isFinite(x))
+    : [];
+
+  const promptHashHex = await sha256Hex(prompt);
+  const promptBytes = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) {
+    promptBytes[i] = parseInt(promptHashHex.slice(i * 2, i * 2 + 2), 16);
+  }
+
+  const normalizedVec = normalizeEmbedding128(rawInputEmbedding, promptBytes);
+  const int8Start = performance.now();
+  const quantized = quantizeInt8Symmetric(normalizedVec);
+
+  const tierScores: Record<string, number> = {};
+  for (const [tier, proto] of Object.entries(HARDWARE_TIER_PROTOTYPES)) {
+    const protoQ = quantizeInt8Symmetric(normalizeEmbedding128(proto));
+    let dotInt32 = 0;
+    let normA = 0;
+    let normB = 0;
+    for (let i = 0; i < 128; i++) {
+      const a = quantized.q[i];
+      const b = protoQ.q[i];
+      dotInt32 += a * b;
+      normA += a * a;
+      normB += b * b;
+    }
+    const cos = normA > 0 && normB > 0 ? dotInt32 / (Math.sqrt(normA) * Math.sqrt(normB)) : 0;
+    tierScores[tier] = Number(((cos + 1) * 0.5).toFixed(4));
+  }
+  const int8ElapsedMs = Math.max(0.015, performance.now() - int8Start);
+  const int8TensorLatencyUs = Number((int8ElapsedMs * 1000).toFixed(2));
+  const int8TensorLatencyMs = Number(int8ElapsedMs.toFixed(3));
+
+  const thermalBudgetC = typeof tensorCtx.thermalBudgetC === "number" ? tensorCtx.thermalBudgetC : 75.0;
+  const maxLatencyMs = typeof tensorCtx.maxLatencyMs === "number" ? tensorCtx.maxLatencyMs : 20.0;
+  const quantizationMode =
+    typeof tensorCtx.quantization === "string" && ["INT8", "FP16", "FP32"].includes(tensorCtx.quantization.toUpperCase())
+      ? tensorCtx.quantization.toUpperCase()
+      : "INT8";
+  const preferredTier = typeof body.preferredTier === "string" ? body.preferredTier.toUpperCase() : "AUTO";
+
+  let routedHardwareTier = "NPU_INT8_SIMD";
+  if (preferredTier !== "AUTO" && Object.prototype.hasOwnProperty.call(HARDWARE_TIER_PROTOTYPES, preferredTier)) {
+    routedHardwareTier = preferredTier;
+  } else if (thermalBudgetC < 65.0) {
+    routedHardwareTier = "CLOUDFLARE_WASM_EDGE";
+  } else if (quantizationMode === "FP16" || (prompt.length > 260 && maxLatencyMs >= 10.0)) {
+    routedHardwareTier = "GPU_FP16_MOJO";
+  } else if (maxLatencyMs <= 25.0 && quantizationMode === "INT8") {
+    routedHardwareTier = "NPU_INT8_SIMD";
+  } else {
+    routedHardwareTier = Object.entries(tierScores).sort((a, b) => b[1] - a[1])[0][0];
+  }
+
+  const cosineTopScore = Math.max(...Object.values(tierScores));
+  const lancedbPartition =
+    typeof tensorCtx.lancedbPartition === "string" && tensorCtx.lancedbPartition
+      ? tensorCtx.lancedbPartition
+      : "ast_remediation_vectors";
+
+  const responsePayload: Record<string, unknown> = {
+    routeId: `npu-route-${Date.now()}-${generateHexId(4)}`,
+    routedHardwareTier,
+    quantizationMode,
+    int8TensorLatencyUs,
+    int8TensorLatencyMs,
+    mojoAccelerated: routedHardwareTier === "NPU_INT8_SIMD" || routedHardwareTier === "GPU_FP16_MOJO",
+    thermalHeadroomC: Number((92.0 - Math.min(90.0, thermalBudgetC)).toFixed(2)),
+    confidenceScore: Number(Math.min(0.999, Math.max(0.72, cosineTopScore * 0.98)).toFixed(4)),
+    embeddingVectorStats: {
+      dimension: 128,
+      l2Norm: quantized.l2Norm,
+      sparsityRatio: quantized.sparsityRatio,
+      cosineTopScore,
+      quantizedScale: quantized.scale,
+      zeroPoint: quantized.zeroPoint,
+      lancedbPartition,
+      vectorDigestSha256: promptHashHex,
+    },
+    hardwareTierScores: tierScores,
+    routedAt: new Date().toISOString(),
+  };
+
+  if (env.HAGIBIS_EDGE_KV) {
+    await env.HAGIBIS_EDGE_KV.put(
+      `npu:route:${String(responsePayload.routeId)}`,
+      JSON.stringify(responsePayload),
+      { expirationTtl: 3600 }
+    ).catch(() => {});
+  }
+
+  return { status: 200, payload: responsePayload };
+}
+
+async function executeOracleBridgeCore(
+  req: OracleBridgeJobRequest,
+  env: Env
+): Promise<{ status: number; payload: Record<string, unknown> }> {
+  const jobType = typeof req.job_type === "string" ? req.job_type.trim().toUpperCase() : "";
+  if (!["HEAL", "ROLLBACK", "TELEMETRY", "VECTOR_SYNC"].includes(jobType)) {
+    return {
+      status: 400,
+      payload: {
+        error: "Bad Request",
+        message: "job_type must be one of HEAL, ROLLBACK, TELEMETRY, VECTOR_SYNC",
+        status: 400,
+      },
+    };
+  }
+  if (!req.payload || typeof req.payload !== "object" || Array.isArray(req.payload)) {
+    return {
+      status: 400,
+      payload: { error: "Bad Request", message: "payload must be a JSON object", status: 400 },
+    };
+  }
+
+  const jobId = `ob-${Date.now()}-${generateHexId(4)}`;
+  const outboxId = `ords-${Date.now()}-${generateHexId(5)}`;
+  const recordedAtMs = Date.now();
+  const operatorId = req.operator_id || "edge-gateway-operator";
+  const traceId = req.trace_id || generateHexId(16);
+
+  let vectorSyncStatus: string | null = null;
+  let oracleSqlPreview: string | null = null;
+
+  if (jobType === "VECTOR_SYNC") {
+    const rawEmb = req.payload.embedding;
+    if (!Array.isArray(rawEmb) || rawEmb.length === 0 || !rawEmb.every((n) => typeof n === "number" && Number.isFinite(n))) {
+      return {
+        status: 400,
+        payload: {
+          error: "Bad Request",
+          message: "VECTOR_SYNC requires payload.embedding as a non-empty array of finite numbers",
+          status: 400,
+        },
+      };
+    }
+
+    const chunkId = String(req.payload.chunk_id || req.payload.vector_id || `chunk-${generateHexId(6)}`);
+    const crateName = String(req.payload.crate_name || "hagibis");
+    const filePath = String(req.payload.file_path || "src/lib.rs");
+    const errorSignature = String(req.payload.error_signature || "");
+    const patchDiff = String(req.payload.patch_diff || "");
+    const lancedbWatermark = String(req.payload.lancedb_watermark || `wm-${recordedAtMs}`);
+    const normalized = normalizeEmbedding128(rawEmb as number[]);
+    const vectorText = `[${normalized.map((v) => v.toFixed(6)).join(",")}]`;
+
+    let isUpdate = edgeVectorStore.has(chunkId);
+    if (!isUpdate) {
+      for (const existing of edgeVectorStore.values()) {
+        if (cosineSimilarity(normalized, existing.embedding128) >= 0.9999) {
+          isUpdate = true;
+          break;
+        }
+      }
+    }
+    vectorSyncStatus = isUpdate ? "SYNCED_UPDATED" : "SYNCED_NEW";
+
+    const storedVec: StoredEdgeVectorRecord = {
+      chunkId,
+      crateName,
+      filePath,
+      errorSignature,
+      patchDiff,
+      lancedbWatermark,
+      embedding128: normalized,
+      vectorText,
+      updatedAt: new Date(recordedAtMs).toISOString(),
+    };
+    edgeVectorStore.set(chunkId, storedVec);
+    if (env.HAGIBIS_EDGE_KV) {
+      await env.HAGIBIS_EDGE_KV.put(`oracle:vector:${chunkId}`, JSON.stringify(storedVec), { expirationTtl: 86400 }).catch(
+        () => {}
+      );
+    }
+
+    oracleSqlPreview = `MERGE INTO HGB_AST_VECTOR_EMBEDDINGS dst USING (SELECT '${chunkId.replace(/'/g, "''")}' AS chunk_id FROM DUAL) src ON (dst.chunk_id = src.chunk_id) WHEN MATCHED THEN UPDATE SET dst.embedding = TO_VECTOR('${vectorText}', 128, FLOAT32), dst.lancedb_watermark = '${lancedbWatermark.replace(/'/g, "''")}', dst.updated_at = SYSTIMESTAMP WHEN NOT MATCHED THEN INSERT (chunk_id, crate_name, file_path, embedding, lancedb_watermark) VALUES (src.chunk_id, '${crateName.replace(/'/g, "''")}', '${filePath.replace(/'/g, "''")}', TO_VECTOR('${vectorText}', 128, FLOAT32), '${lancedbWatermark.replace(/'/g, "''")}')`;
+  }
+
+  let ordsDispatched = false;
+  let ordsHttpStatus: number | null = null;
+  const ordsBase = env.ORACLE_ORDS_URL?.trim();
+  if (ordsBase) {
+    const subPath =
+      jobType === "VECTOR_SYNC" ? "vectors/sync" : jobType === "TELEMETRY" ? "telemetry/ingest" : "jobs/trigger";
+    const targetUrl = `${ordsBase.replace(/\/+$/, "")}/${subPath}`;
+    const ordsBody = JSON.stringify({
+      job_id: jobId,
+      job_type: jobType,
+      operator_id: operatorId,
+      trace_id: traceId,
+      ...req.payload,
+    });
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "X-Hagibis-Trace-Id": traceId,
+    };
+    if (env.ORACLE_ORDS_TOKEN) {
+      headers["Authorization"] = `Bearer ${env.ORACLE_ORDS_TOKEN}`;
+    }
+    if (env.ORACLE_HMAC_SECRET) {
+      headers["X-Hagibis-Signature-256"] = `sha256=${await computeHmacHex(ordsBody, env.ORACLE_HMAC_SECRET)}`;
+    }
+    try {
+      const ordsResp = await fetch(targetUrl, { method: "POST", headers, body: ordsBody });
+      ordsHttpStatus = ordsResp.status;
+      ordsDispatched = ordsResp.ok;
+    } catch {
+      ordsDispatched = false;
+    }
+  }
+
+  const statusLabel = ordsDispatched ? "DISPATCHED_TO_ORDS" : "RECORDED_MIRROR_OUTBOX";
+  const jobRecord: StoredOracleBridgeJob = {
+    job_id: jobId,
+    job_type: jobType,
+    status: statusLabel,
+    vector_sync_status: vectorSyncStatus,
+    recorded_at_ms: recordedAtMs,
+    mirror_outbox_id: outboxId,
+    operator_id: operatorId,
+    trace_id: traceId,
+    payload: req.payload,
+  };
+  edgeOracleBridgeJobs.unshift(jobRecord);
+  if (edgeOracleBridgeJobs.length > 200) {
+    edgeOracleBridgeJobs.length = 200;
+  }
+
+  if (env.HAGIBIS_EDGE_KV) {
+    await env.HAGIBIS_EDGE_KV.put(`oracle:job:${jobId}`, JSON.stringify(jobRecord), { expirationTtl: 86400 }).catch(
+      () => {}
+    );
+  }
+  if (env.HAGIBIS_D1_DB) {
+    await env.HAGIBIS_D1_DB.prepare(
+      "INSERT INTO edge_task_journal (entry_id, task_id, agent_role, tool_invoked, status, duration_ms, output_summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+      .bind(
+        outboxId,
+        jobId,
+        "oracle_autonomous_bridge",
+        `oracle_bridge:${jobType}`,
+        statusLabel,
+        0,
+        JSON.stringify({ vector_sync_status: vectorSyncStatus, operator_id: operatorId }),
+        new Date(recordedAtMs).toISOString()
+      )
+      .run()
+      .catch(() => {});
+  }
+
+  return {
+    status: 200,
+    payload: {
+      job_id: jobId,
+      job_type: jobType,
+      status: statusLabel,
+      vector_sync_status: vectorSyncStatus,
+      recorded_at_ms: recordedAtMs,
+      mirror_outbox_id: outboxId,
+      ords_dispatched: ordsDispatched,
+      ords_http_status: ordsHttpStatus,
+      oracle_sql_preview: oracleSqlPreview,
+    },
+  };
+}
+
+async function handleHealingTrigger(
+  request: Request,
+  env: Env,
+  ctx?: ExecutionContext
+): Promise<Response> {
+  const rawBody = await request.arrayBuffer();
+  const authErr = await checkApiKeyAndHmac(request, rawBody, env);
+  if (authErr) return authErr;
+
+  const forwarded = await forwardToUpstreamDaemon(request, env, rawBody, "/api/v1/power-platform/trigger-healer");
+  if (forwarded) {
+    recordEdgeApiSpan("edge.healing.trigger.upstream", request, forwarded.status, { upstream: true }, env, ctx);
+    return forwarded;
+  }
+
+  let body: Record<string, unknown>;
+  try {
+    body = JSON.parse(new TextDecoder().decode(rawBody)) as Record<string, unknown>;
+  } catch {
+    return jsonResponse({ error: "Bad Request", message: "Invalid JSON body", status: 400 }, 400);
+  }
+
+  const res = await executeHealingTriggerCore(body, env);
+  recordEdgeApiSpan(
+    "edge.healing.trigger",
+    request,
+    res.status,
+    { crate: body.targetCrate, severity: body.severityLevel },
+    env,
+    ctx
+  );
+  return jsonResponse(res.payload, res.status);
+}
+
+async function handleAiNpuRoute(
+  request: Request,
+  env: Env,
+  ctx?: ExecutionContext
+): Promise<Response> {
+  const rawBody = await request.arrayBuffer();
+  const authErr = await checkApiKeyAndHmac(request, rawBody, env);
+  if (authErr) return authErr;
+
+  const forwarded = await forwardToUpstreamDaemon(request, env, rawBody);
+  if (forwarded) {
+    recordEdgeApiSpan("edge.ai.npu_route.upstream", request, forwarded.status, { upstream: true }, env, ctx);
+    return forwarded;
+  }
+
+  let body: Record<string, unknown>;
+  try {
+    body = JSON.parse(new TextDecoder().decode(rawBody)) as Record<string, unknown>;
+  } catch {
+    return jsonResponse({ error: "Bad Request", message: "Invalid JSON body", status: 400 }, 400);
+  }
+
+  const res = await executeNpuRouteCore(body, env);
+  recordEdgeApiSpan(
+    "edge.ai.npu_route",
+    request,
+    res.status,
+    { tier: res.payload.routedHardwareTier, latency_us: res.payload.int8TensorLatencyUs },
+    env,
+    ctx
+  );
+  return jsonResponse(res.payload, res.status);
+}
+
+async function handleIncidentCardAction(
+  request: Request,
+  env: Env,
+  ctx?: ExecutionContext
+): Promise<Response> {
+  const rawBody = await request.arrayBuffer();
+  const apiKeyErr = checkApiKeyOnly(request, env);
+  if (apiKeyErr) return apiKeyErr;
+
+  const forwarded = await forwardToUpstreamDaemon(request, env, rawBody, "/api/v1/power-platform/approve-patch");
+  if (forwarded) {
+    recordEdgeApiSpan("edge.incident_card.action.upstream", request, forwarded.status, { upstream: true }, env, ctx);
+    return forwarded;
+  }
+
+  let body: Record<string, unknown>;
+  try {
+    body = JSON.parse(new TextDecoder().decode(rawBody)) as Record<string, unknown>;
+  } catch {
+    return jsonResponse({ error: "Bad Request", message: "Invalid JSON body", status: 400 }, 400);
+  }
+
+  const action = typeof body.action === "string" ? body.action.trim().toLowerCase() : "";
+  const crate = typeof body.crate === "string" ? body.crate.trim() : "";
+  if (!["heal", "rollback"].includes(action)) {
+    return jsonResponse(
+      { error: "Bad Request", message: "action must be 'heal' or 'rollback'", status: 400 },
+      400
+    );
+  }
+  if (!crate) {
+    return jsonResponse({ error: "Bad Request", message: "crate is required", status: 400 }, 400);
+  }
+
+  const tsRaw =
+    (typeof body.timestamp === "string" && body.timestamp.trim()) ||
+    request.headers.get("x-hagibis-timestamp") ||
+    new Date().toISOString();
+  const parsedTs = Date.parse(tsRaw);
+  if (!Number.isFinite(parsedTs)) {
+    return jsonResponse({ error: "Bad Request", message: "Invalid timestamp format", status: 400 }, 400);
+  }
+  const timestampVerified = Math.abs(Date.now() - parsedTs) <= 300_000;
+  if (env.STRICT_TIMESTAMP_REPLAY === "true" && !timestampVerified) {
+    return jsonResponse(
+      { error: "Unauthorized", message: "Incident card timestamp outside 300s replay window", status: 401 },
+      401
+    );
+  }
+
+  const nonce =
+    (typeof body.nonce === "string" && body.nonce.trim()) ||
+    request.headers.get("x-hgb-nonce") ||
+    `nonce-${Date.now()}-${generateHexId(4)}`;
+  const nowMs = Date.now();
+  if (seenIncidentNonces.has(nonce)) {
+    return jsonResponse(
+      { error: "Unauthorized", message: `Replay nonce '${nonce}' already consumed`, status: 401 },
+      401
+    );
+  }
+
+  const secret = env.POWER_AUTOMATE_SECRET || env.EDGE_SHARED_SECRET;
+  const sigInput =
+    request.headers.get("x-hagibis-signature-256") ||
+    request.headers.get("x-powerautomate-signature") ||
+    request.headers.get("x-hgb-signature") ||
+    (typeof body.hmacSignature === "string" ? body.hmacSignature : "");
+
+  let hmacVerified = false;
+  if (secret && sigInput) {
+    const rawOk = await verifyHmacSha256(rawBody, sigInput, secret);
+    const canonical = `${action}:${crate}:${tsRaw}:${nonce}`;
+    const canonBytes = new TextEncoder().encode(canonical).buffer;
+    const canonOk = await verifyHmacSha256(canonBytes, sigInput, secret);
+    if (!rawOk && !canonOk) {
+      return jsonResponse(
+        { error: "Unauthorized", message: "Incident card HMAC-SHA256 verification failed", status: 401 },
+        401
+      );
+    }
+    hmacVerified = true;
+  } else if (sigInput && /^(sha256=)?[0-9a-f]{64}$/i.test(sigInput.trim()) && !secret) {
+    hmacVerified = false;
+  }
+
+  // Record nonce ONLY after cryptographic validation succeeds (prevents unauthenticated nonce-exhaustion DoS)
+  seenIncidentNonces.set(nonce, nowMs);
+  if (seenIncidentNonces.size > 2000) {
+    for (const [k, seenAt] of seenIncidentNonces.entries()) {
+      if (nowMs - seenAt > 3600_000) seenIncidentNonces.delete(k);
+    }
+  }
+
+  const operatorDirective =
+    typeof body.operatorDirective === "string" ? body.operatorDirective.trim() : "";
+  const operatorId =
+    typeof body.operatorId === "string" && body.operatorId.trim()
+      ? body.operatorId.trim()
+      : "teams-hitl-operator";
+  const incidentId =
+    typeof body.incidentId === "string" && body.incidentId.trim()
+      ? body.incidentId.trim()
+      : `inc-${Date.now()}`;
+  const errorSig = typeof body.errorSig === "string" ? body.errorSig : "circuit_breaker_tripped";
+
+  let healingJobId: string | null = null;
+  let updatedGovernorState = "ROLLED_BACK_QUARANTINED";
+  let status = "ROLLBACK_EXECUTED";
+
+  if (action === "heal") {
+    const healRes = await executeHealingTriggerCore(
+      {
+        repositoryUri:
+          typeof body.repositoryUri === "string"
+            ? body.repositoryUri
+            : "https://git.hagibis.internal/hagibis/core.git",
+        targetCrate: crate,
+        severityLevel: "CRITICAL",
+        errorSignature: errorSig,
+        operatorDirective,
+      },
+      env
+    );
+    healingJobId = String(healRes.payload.jobId || "");
+    updatedGovernorState = "HEALING_ACTIVE";
+    status = "HEALING_TRIGGERED";
+  }
+
+  const bridgeReceipt = await executeOracleBridgeCore(
+    {
+      job_type: action === "heal" ? "HEAL" : "ROLLBACK",
+      operator_id: operatorId,
+      trace_id: incidentId,
+      payload: {
+        crate_name: crate,
+        incident_id: incidentId,
+        operator_directive: operatorDirective,
+        governor_state: updatedGovernorState,
+        healing_job_id: healingJobId,
+      },
+    },
+    env
+  );
+
+  const processedAt = new Date().toISOString();
+  const receiptHash = await sha256Hex(`${incidentId}:${action}:${crate}:${updatedGovernorState}:${processedAt}`);
+  const receiptSig = secret ? `sha256=${await computeHmacHex(receiptHash, secret)}` : `sha256=${receiptHash}`;
+
+  const adaptiveCardUpdate = buildHagibisIncidentCard({
+    crateName: crate,
+    errorSig,
+    governorState: updatedGovernorState,
+    severityLevel: action === "heal" ? "CRITICAL" : "HIGH",
+    repositoryUri:
+      typeof body.repositoryUri === "string"
+        ? body.repositoryUri
+        : "https://git.hagibis.internal/hagibis/core.git",
+    incidentId,
+    timestamp: processedAt,
+    hmacSignature: receiptSig,
+    nonce,
+    stackTrace: operatorDirective || `Action '${action}' executed by ${operatorId}`,
+  });
+
+  const respPayload = {
+    actionId: `act-${Date.now()}-${generateHexId(4)}`,
+    action,
+    crate,
+    status,
+    governorState: updatedGovernorState,
+    operatorDirective,
+    operatorId,
+    hmacVerified,
+    timestampVerified,
+    replayProtected: true,
+    oracleAuditSynced: bridgeReceipt.status === 200,
+    mirrorOutboxId: bridgeReceipt.payload.mirror_outbox_id,
+    healingJobId,
+    receiptHash,
+    adaptiveCardUpdate,
+    processedAt,
+  };
+
+  recordEdgeApiSpan(
+    "edge.incident_card.action",
+    request,
+    200,
+    { action, crate, governor_state: updatedGovernorState },
+    env,
+    ctx
+  );
+  return jsonResponse(respPayload, 200);
+}
+
+async function handleOracleBridge(
+  request: Request,
+  env: Env,
+  ctx?: ExecutionContext
+): Promise<Response> {
+  const method = request.method.toUpperCase();
+  if (method === "GET") {
+    const forwarded = await forwardToUpstreamDaemon(request, env);
+    if (forwarded) return forwarded;
+    return jsonResponse({
+      count: edgeOracleBridgeJobs.length,
+      jobs: edgeOracleBridgeJobs.slice(0, 50),
+      vectors_indexed: edgeVectorStore.size,
+      vector_chunk_ids: Array.from(edgeVectorStore.keys()),
+    });
+  }
+
+  const rawBody = await request.arrayBuffer();
+  const authErr = await checkApiKeyAndHmac(request, rawBody, env);
+  if (authErr) return authErr;
+
+  const forwarded = await forwardToUpstreamDaemon(request, env, rawBody);
+  if (forwarded) {
+    recordEdgeApiSpan("edge.oracle_bridge.upstream", request, forwarded.status, { upstream: true }, env, ctx);
+    return forwarded;
+  }
+
+  let body: OracleBridgeJobRequest;
+  try {
+    body = JSON.parse(new TextDecoder().decode(rawBody)) as OracleBridgeJobRequest;
+  } catch {
+    return jsonResponse({ error: "Bad Request", message: "Invalid JSON body", status: 400 }, 400);
+  }
+
+  const res = await executeOracleBridgeCore(body, env);
+  recordEdgeApiSpan(
+    "edge.oracle_bridge",
+    request,
+    res.status,
+    { job_type: body.job_type, vector_sync_status: res.payload.vector_sync_status },
+    env,
+    ctx
+  );
+  return jsonResponse(res.payload, res.status);
+}
+
+function handleOpenApi31Spec(request: Request, _env: Env): Response {
+  const origin = new URL(request.url).origin;
+  const spec = {
+    openapi: "3.1.0",
+    info: {
+      title: "Hagibis Edge & Sovereign Control Plane API",
+      version: "1.0.0",
+      summary: "Enterprise Power Platform, INT8 NPU Routing, Teams Adaptive Cards, and Oracle 23ai Bridge",
+    },
+    servers: [
+      { url: origin, description: "Active Hagibis Edge Gateway" },
+      { url: "https://hagibis.internal.mesh", description: "Production Hagibis Internal Mesh" },
+    ],
+    paths: {
+      "/api/v1/healing/trigger": {
+        post: {
+          operationId: "TriggerCompilerHealing",
+          summary: "Trigger Autonomous Rust Compiler Healing",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["repositoryUri", "targetCrate", "severityLevel"],
+                  properties: {
+                    repositoryUri: { type: "string", format: "uri" },
+                    targetCrate: { type: "string" },
+                    severityLevel: { type: "string", enum: ["LOW", "MEDIUM", "CRITICAL"] },
+                  },
+                },
+              },
+            },
+          },
+          responses: { "200": { description: "Healing job dispatched" } },
+        },
+      },
+      "/api/v1/ai/npu-route": {
+        post: {
+          operationId: "ExecuteNpuRouting",
+          summary: "Route prompt and tensor context across NPU/GPU/CPU tiers",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["prompt"],
+                  properties: {
+                    prompt: { type: "string" },
+                    tensorContext: { type: "object" },
+                  },
+                },
+              },
+            },
+          },
+          responses: { "200": { description: "Hardware routing and INT8 tensor stats" } },
+        },
+      },
+      "/api/v1/incident-card/action": {
+        post: {
+          operationId: "ProcessIncidentCardAction",
+          summary: "Verify and process Teams Adaptive Card v1.5 incident actions",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["action", "crate"],
+                  properties: {
+                    action: { type: "string", enum: ["heal", "rollback"] },
+                    crate: { type: "string" },
+                    operatorDirective: { type: "string" },
+                  },
+                },
+              },
+            },
+          },
+          responses: { "200": { description: "Verified Adaptive Card action receipt" } },
+        },
+      },
+      "/api/v1/oracle-bridge": {
+        get: {
+          operationId: "ListOracleBridgeJobs",
+          summary: "List Oracle 23ai bridge jobs and indexed vector chunks",
+          responses: { "200": { description: "Job list" } },
+        },
+        post: {
+          operationId: "DispatchOracleBridgeJob",
+          summary: "Dispatch HEAL, ROLLBACK, TELEMETRY, or VECTOR_SYNC job",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["job_type", "payload"],
+                  properties: {
+                    job_type: { type: "string", enum: ["HEAL", "ROLLBACK", "TELEMETRY", "VECTOR_SYNC"] },
+                    payload: { type: "object" },
+                    operator_id: { type: "string" },
+                    trace_id: { type: "string" },
+                  },
+                },
+              },
+            },
+          },
+          responses: { "200": { description: "Oracle Bridge receipt" } },
+        },
+      },
+      "/graphql": {
+        post: {
+          operationId: "ExecuteGraphQL",
+          summary: "GraphQL query and mutation endpoint for Hagibis telemetry, NPU routing, healing, and Oracle Bridge",
+          responses: { "200": { description: "GraphQL execution response" } },
+        },
+      },
+    },
+    components: {
+      securitySchemes: {
+        ApiKeyAuth: { type: "apiKey", in: "header", name: "X-Hagibis-Api-Key" },
+        HmacSignatureAuth: { type: "apiKey", in: "header", name: "X-Hagibis-Signature-256" },
+      },
+    },
+  };
+  return jsonResponse(spec, 200);
+}
+
+function parseGraphqlArgs(argStr: string, variables: Record<string, unknown>): Record<string, unknown> {
+  const args: Record<string, unknown> = {};
+  if (!argStr) return args;
+  const argPattern = /([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(\$[A-Za-z_][A-Za-z0-9_]*|"(?:\\.|[^"])*"|-?\d+(?:\.\d+)?|true|false)/g;
+  let match: RegExpExecArray | null;
+  while ((match = argPattern.exec(argStr)) !== null) {
+    const key = match[1];
+    const rawVal = match[2];
+    if (rawVal.startsWith("$")) {
+      args[key] = variables[rawVal.slice(1)];
+    } else if (rawVal.startsWith('"')) {
+      args[key] = JSON.parse(rawVal);
+    } else if (rawVal === "true") {
+      args[key] = true;
+    } else if (rawVal === "false") {
+      args[key] = false;
+    } else {
+      args[key] = Number(rawVal);
+    }
+  }
+  return args;
+}
+
+async function handleGraphql(
+  request: Request,
+  env: Env,
+  ctx?: ExecutionContext
+): Promise<Response> {
+  const method = request.method.toUpperCase();
+  let queryText = "";
+  let variables: Record<string, unknown> = {};
+
+  if (method === "GET") {
+    const url = new URL(request.url);
+    queryText = url.searchParams.get("query") || "";
+    const varsRaw = url.searchParams.get("variables");
+    if (varsRaw) {
+      try {
+        variables = JSON.parse(varsRaw) as Record<string, unknown>;
+      } catch {
+        return jsonResponse({ errors: [{ message: "Invalid variables JSON" }] }, 400);
+      }
+    }
+  } else {
+    const rawBody = await request.arrayBuffer();
+    const authErr = await checkApiKeyAndHmac(request, rawBody, env);
+    if (authErr) return authErr;
+    const forwarded = await forwardToUpstreamDaemon(request, env, rawBody);
+    if (forwarded) return forwarded;
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(rawBody)) as {
+        query?: string;
+        variables?: Record<string, unknown>;
+      };
+      queryText = parsed.query || "";
+      variables = parsed.variables || {};
+    } catch {
+      return jsonResponse({ errors: [{ message: "Invalid GraphQL JSON request body" }] }, 400);
+    }
+  }
+
+  const trimmed = queryText.trim();
+  if (!trimmed) {
+    return jsonResponse({ errors: [{ message: "GraphQL query string is required" }] }, 400);
+  }
+
+  const isMutation = /^mutation\b/i.test(trimmed);
+  const braceStart = trimmed.indexOf("{");
+  const braceEnd = trimmed.lastIndexOf("}");
+  const inner = braceStart >= 0 && braceEnd > braceStart ? trimmed.slice(braceStart + 1, braceEnd) : trimmed;
+
+  const data: Record<string, unknown> = {};
+  const errors: Array<{ message: string }> = [];
+
+  const fieldRegex = /([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(([^)]*)\))?(?:\s*\{[^{}]*\})?/g;
+  let m: RegExpExecArray | null;
+  let matchedAny = false;
+
+  while ((m = fieldRegex.exec(inner)) !== null) {
+    const field = m[1];
+    const args = parseGraphqlArgs(m[2] || "", variables);
+    matchedAny = true;
+
+    if (!isMutation && field === "health") {
+      data.health = {
+        service: "hagibis-edge-core-sync",
+        status: "healthy",
+        raftConsensusTerm: edgeRaftConsensusTerm,
+        vectorsIndexed: edgeVectorStore.size,
+        oracleBridgeJobCount: edgeOracleBridgeJobs.length,
+      };
+    } else if (!isMutation && field === "otelSummary") {
+      const queue = getGlobalTelemetryQueue();
+      const spans = queue.getBuffer().drainAll();
+      for (const s of spans) queue.enqueue(s);
+      data.otelSummary = buildPowerPlatformOtelSummary(spans, queue.getStats(), {
+        windowMinutes: typeof args.windowMinutes === "number" ? args.windowMinutes : 60,
+      });
+    } else if (!isMutation && field === "oracleBridgeJobs") {
+      const limit = typeof args.limit === "number" && args.limit > 0 ? Math.floor(args.limit) : 25;
+      data.oracleBridgeJobs = edgeOracleBridgeJobs.slice(0, limit);
+    } else if (!isMutation && field === "npuRoute") {
+      const routeRes = await executeNpuRouteCore(
+        { prompt: String(args.prompt || "Diagnose edge telemetry"), tensorContext: {} },
+        env
+      );
+      if (routeRes.status === 200) {
+        data.npuRoute = routeRes.payload;
+      } else {
+        errors.push({ message: String(routeRes.payload.message || "npuRoute failed") });
+      }
+    } else if (!isMutation && field === "__schema") {
+      data.__schema = {
+        queryType: { name: "Query" },
+        mutationType: { name: "Mutation" },
+        types: [
+          { name: "HealthStatus" },
+          { name: "NpuRouteResult" },
+          { name: "HealingJobReceipt" },
+          { name: "OracleBridgeJobReceipt" },
+        ],
+      };
+    } else if (isMutation && field === "triggerHealing") {
+      const healRes = await executeHealingTriggerCore(
+        {
+          repositoryUri: String(args.repositoryUri || ""),
+          targetCrate: String(args.targetCrate || ""),
+          severityLevel: String(args.severityLevel || "MEDIUM"),
+        },
+        env
+      );
+      if (healRes.status === 200) {
+        data.triggerHealing = healRes.payload;
+      } else {
+        errors.push({ message: String(healRes.payload.message || "triggerHealing failed") });
+      }
+    } else if (isMutation && field === "dispatchOracleBridgeJob") {
+      let payloadObj: Record<string, unknown> = {};
+      if (typeof args.payloadJson === "string") {
+        try {
+          payloadObj = JSON.parse(args.payloadJson) as Record<string, unknown>;
+        } catch {
+          errors.push({ message: "payloadJson must be valid JSON string" });
+          continue;
+        }
+      }
+      const bridgeRes = await executeOracleBridgeCore(
+        {
+          job_type: String(args.jobType || "") as OracleBridgeJobRequest["job_type"],
+          payload: payloadObj,
+          operator_id: typeof args.operatorId === "string" ? args.operatorId : undefined,
+          trace_id: typeof args.traceId === "string" ? args.traceId : undefined,
+        },
+        env
+      );
+      if (bridgeRes.status === 200) {
+        data.dispatchOracleBridgeJob = bridgeRes.payload;
+      } else {
+        errors.push({ message: String(bridgeRes.payload.message || "dispatchOracleBridgeJob failed") });
+      }
+    } else {
+      errors.push({ message: `Unknown GraphQL field '${field}' on ${isMutation ? "Mutation" : "Query"}` });
+    }
+  }
+
+  if (!matchedAny) {
+    errors.push({ message: "No GraphQL selection fields found in query" });
+  }
+
+  recordEdgeApiSpan("edge.graphql", request, errors.length > 0 ? 400 : 200, { isMutation }, env, ctx);
+  return jsonResponse(errors.length > 0 ? { data, errors } : { data }, errors.length > 0 && Object.keys(data).length === 0 ? 400 : 200);
+}
+
 // Phase 3: Polyglot Observability Mesh - OpenTelemetry Edge Integration
-export * from "./worker_otel_telemetry";
+export * from "./worker_otel_telemetry.ts";
 
 

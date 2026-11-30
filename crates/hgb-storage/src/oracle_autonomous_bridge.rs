@@ -2165,3 +2165,601 @@ mod tests {
         );
     }
 }
+
+// ============================================================================
+// 6. Enterprise Oracle Bridge Job Dispatch & 128-D Vector Sync (Section B)
+// ============================================================================
+
+/// Request payload dispatched from Power Platform, Edge Worker, or Oracle APEX
+/// into `OracleAutonomousBridge::dispatch_oracle_bridge_job`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OracleBridgeJobRequest {
+    pub job_type: String,
+    pub payload: Value,
+    #[serde(default)]
+    pub operator_id: Option<String>,
+    #[serde(default)]
+    pub trace_id: Option<String>,
+}
+
+/// Receipt returned after durable SQLite mirror persistence and ORDS batch queueing.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OracleBridgeJobReceipt {
+    pub job_id: String,
+    pub job_type: String,
+    pub status: String,
+    pub vector_sync_status: Option<String>,
+    pub recorded_at_ms: i64,
+    pub mirror_outbox_id: Option<String>,
+}
+
+impl OracleAutonomousBridge {
+    fn ensure_oracle_bridge_jobs_table(&self) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS oracle_bridge_jobs (
+                job_id             TEXT PRIMARY KEY,
+                job_type           TEXT NOT NULL,
+                status             TEXT NOT NULL,
+                vector_sync_status TEXT,
+                operator_id        TEXT,
+                trace_id           TEXT,
+                payload_json       TEXT NOT NULL,
+                mirror_outbox_id   TEXT,
+                recorded_at_ms     INTEGER NOT NULL,
+                created_at         TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS IDX_ORACLE_BRIDGE_JOBS_TYPE_TS
+                ON oracle_bridge_jobs (job_type, recorded_at_ms DESC);",
+        )?;
+        Ok(())
+    }
+
+    fn enqueue_ords_batch_record(&self, endpoint_path: &str, body: &Value) -> Result<String> {
+        let payload_json =
+            serde_json::to_string(body).map_err(|e| HgbError::Serialization(e.to_string()))?;
+        let payload_blake3 = blake3::hash(payload_json.as_bytes()).to_hex().to_string();
+        let hmac_signature = OrdsSyncConfig::from_env()
+            .hmac_secret
+            .as_deref()
+            .map(|s| compute_hmac_sha256_hex(payload_json.as_bytes(), s))
+            .unwrap_or_default();
+        let outbox_id = format!("ords-{}", Uuid::new_v4());
+        let now_iso = Utc::now().to_rfc3339();
+
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO HGB_ORDS_OUTBOX (
+                outbox_id, endpoint_path, http_method, payload_json,
+                payload_blake3, hmac_signature, status, retry_count, created_at
+             ) VALUES (?1, ?2, 'POST', ?3, ?4, ?5, 'QUEUED', 0, ?6)",
+            params![
+                outbox_id,
+                endpoint_path,
+                payload_json,
+                payload_blake3,
+                hmac_signature,
+                now_iso,
+            ],
+        )?;
+        Ok(outbox_id)
+    }
+
+    /// Dispatches an enterprise Oracle Bridge job (`HEAL`, `ROLLBACK`, `TELEMETRY`,
+    /// or `VECTOR_SYNC`), persisting the job in `oracle_bridge_jobs`, normalizing and
+    /// deduplicating 128-D vectors on `VECTOR_SYNC`, and queueing an authenticated ORDS
+    /// outbox batch entry.
+    pub fn dispatch_oracle_bridge_job(
+        &self,
+        req: &OracleBridgeJobRequest,
+    ) -> Result<OracleBridgeJobReceipt> {
+        let job_type = req.job_type.trim().to_uppercase();
+        if !matches!(
+            job_type.as_str(),
+            "VECTOR_SYNC" | "HEAL" | "ROLLBACK" | "TELEMETRY"
+        ) {
+            return Err(HgbError::InvalidInput(format!(
+                "Unsupported oracle bridge job_type '{}'; expected HEAL, ROLLBACK, TELEMETRY, or VECTOR_SYNC",
+                req.job_type
+            )));
+        }
+
+        if !req.payload.is_object() {
+            return Err(HgbError::InvalidInput(
+                "OracleBridgeJobRequest.payload must be a JSON object".to_string(),
+            ));
+        }
+
+        self.ensure_oracle_bridge_jobs_table()?;
+
+        let recorded_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let now_iso = Utc::now().to_rfc3339();
+        let job_id = format!("bridge-{}", Uuid::new_v4());
+
+        let mut vector_sync_status: Option<String> = None;
+        let status: String;
+        let mirror_outbox_id: String;
+
+        match job_type.as_str() {
+            "VECTOR_SYNC" => {
+                let raw_arr = req
+                    .payload
+                    .get("embedding")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| {
+                        HgbError::InvalidInput(
+                            "VECTOR_SYNC requires a non-empty numeric 'embedding' array in payload"
+                                .to_string(),
+                        )
+                    })?;
+
+                if raw_arr.is_empty() {
+                    return Err(HgbError::InvalidInput(
+                        "VECTOR_SYNC 'embedding' array must not be empty".to_string(),
+                    ));
+                }
+
+                let mut raw_vec = Vec::with_capacity(raw_arr.len());
+                for val in raw_arr {
+                    let f = val.as_f64().ok_or_else(|| {
+                        HgbError::InvalidInput(
+                            "VECTOR_SYNC 'embedding' elements must be finite numbers".to_string(),
+                        )
+                    })?;
+                    if !f.is_finite() {
+                        return Err(HgbError::InvalidInput(
+                            "VECTOR_SYNC 'embedding' contains non-finite value".to_string(),
+                        ));
+                    }
+                    raw_vec.push(f as f32);
+                }
+
+                let tenant_id = req
+                    .payload
+                    .get("tenant_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("default")
+                    .to_string();
+                let crate_name = req
+                    .payload
+                    .get("crate_name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("hagibis")
+                    .to_string();
+                let file_path = req
+                    .payload
+                    .get("file_path")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("src/lib.rs")
+                    .to_string();
+                let chunk_id = req
+                    .payload
+                    .get("chunk_id")
+                    .or_else(|| req.payload.get("symbol_name"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let error_signature = req
+                    .payload
+                    .get("error_signature")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let compiler_code = req
+                    .payload
+                    .get("compiler_code")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let ast_snippet = req
+                    .payload
+                    .get("ast_snippet")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let patch_diff = req
+                    .payload
+                    .get("patch_diff")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let lancedb_watermark = req
+                    .payload
+                    .get("lancedb_watermark")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("lancedb-wm-{}", recorded_at_ms));
+                let complexity = req
+                    .payload
+                    .get("cyclomatic_complexity")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1.0);
+                let verified = req
+                    .payload
+                    .get("verified_first_green")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+
+                let corpus = format!(
+                    "{} {} {} {} {}",
+                    crate_name,
+                    file_path,
+                    chunk_id.as_deref().unwrap_or_default(),
+                    compiler_code.as_deref().unwrap_or_default(),
+                    error_signature.as_deref().unwrap_or_default()
+                );
+                let normalized_128 = project_or_normalize_embedding_128(&raw_vec, Some(&corpus));
+
+                let mut existing_match: Option<(String, String)> = None;
+                {
+                    let conn = self.lock_conn()?;
+                    if let Some(ref cid) = chunk_id {
+                        let mut stmt = conn.prepare(
+                            "SELECT vector_id, blake3_hash
+                             FROM HGB_AST_VECTORS
+                             WHERE tenant_id = ?1 AND symbol_name = ?2
+                             LIMIT 1",
+                        )?;
+                        let mut rows = stmt.query(params![tenant_id, cid])?;
+                        if let Some(row) = rows.next()? {
+                            existing_match = Some((row.get(0)?, row.get(1)?));
+                        }
+                    }
+
+                    if existing_match.is_none() {
+                        let mut stmt = conn.prepare(
+                            "SELECT vector_id, blake3_hash, embedding
+                             FROM HGB_AST_VECTORS
+                             WHERE tenant_id = ?1",
+                        )?;
+                        let rows = stmt.query_map(params![tenant_id], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, Vec<u8>>(2)?,
+                            ))
+                        })?;
+                        for item in rows.flatten() {
+                            let existing_vec = decode_f32_blob(&item.2);
+                            if simd_cosine_similarity(&normalized_128, &existing_vec) >= 0.9999 {
+                                existing_match = Some((item.0, item.1));
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                let mut ast_rec = OracleAstVectorRecord::new(
+                    tenant_id.clone(),
+                    crate_name.clone(),
+                    file_path.clone(),
+                    chunk_id.clone(),
+                    error_signature.clone(),
+                    compiler_code.clone(),
+                    ast_snippet,
+                    patch_diff.clone(),
+                    complexity,
+                    verified,
+                    Some(normalized_128),
+                );
+
+                if let Some((existing_vid, existing_b3)) = existing_match {
+                    ast_rec.vector_id = existing_vid;
+                    ast_rec.blake3_hash = existing_b3;
+                    vector_sync_status = Some("SYNCED_UPDATED".to_string());
+                } else {
+                    vector_sync_status = Some("SYNCED_NEW".to_string());
+                }
+
+                self.upsert_ast_vector(&ast_rec)?;
+
+                let ords_batch = Self::build_ords_batch_payload(
+                    OrdsBatchTarget::AstVectors,
+                    json!({
+                        "chunk_id": chunk_id.unwrap_or_else(|| ast_rec.vector_id.clone()),
+                        "vector_id": ast_rec.vector_id,
+                        "tenant_id": ast_rec.tenant_id,
+                        "crate_name": ast_rec.crate_name,
+                        "file_path": ast_rec.file_path,
+                        "error_signature": ast_rec.error_signature,
+                        "compiler_code": ast_rec.compiler_code,
+                        "blake3_hash": ast_rec.blake3_hash,
+                        "patch_diff": ast_rec.patch_diff,
+                        "lancedb_watermark": lancedb_watermark,
+                        "embedding": ast_rec.embedding,
+                        "embedding_vector_text": ast_rec.embedding_vector_text,
+                        "sync_status": vector_sync_status,
+                    }),
+                );
+                mirror_outbox_id = self.enqueue_ords_batch_record("vectors/sync", &ords_batch)?;
+                status = "COMPLETED".to_string();
+            }
+            "HEAL" | "ROLLBACK" => {
+                let tenant_id = req
+                    .payload
+                    .get("tenant_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("default");
+                let node_id = req
+                    .payload
+                    .get("node_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("oracle-bridge");
+                let crate_name = req
+                    .payload
+                    .get("crate_name")
+                    .or_else(|| req.payload.get("target_crate"))
+                    .or_else(|| req.payload.get("crate"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("hagibis-core");
+                let event_type = if job_type == "HEAL" {
+                    "AUTOPOIETIC_CYCLE"
+                } else {
+                    "COMPLIANCE_ALERT"
+                };
+
+                let tel_ev = OracleTelemetryEvent::new(
+                    tenant_id,
+                    node_id,
+                    event_type,
+                    req.payload
+                        .get("db_latency_ms")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0),
+                    req.payload
+                        .get("cpu_temp_c")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0),
+                    0.0,
+                    json!({
+                        "job_id": job_id,
+                        "job_type": job_type,
+                        "crate_name": crate_name,
+                        "operator_id": req.operator_id,
+                        "trace_id": req.trace_id,
+                        "payload": req.payload,
+                    }),
+                );
+                self.record_telemetry_event(&tel_ev)?;
+
+                let ords_job_payload = json!({
+                    "job_id": job_id,
+                    "job_type": job_type,
+                    "crate_name": crate_name,
+                    "operator_id": req.operator_id,
+                    "trace_id": req.trace_id,
+                    "payload": req.payload,
+                    "queued_at": now_iso,
+                });
+                mirror_outbox_id =
+                    self.enqueue_ords_batch_record("jobs/trigger", &ords_job_payload)?;
+                status = if job_type == "HEAL" {
+                    "QUEUED_HEAL".to_string()
+                } else {
+                    "QUEUED_ROLLBACK".to_string()
+                };
+            }
+            "TELEMETRY" => {
+                let tenant_id = req
+                    .payload
+                    .get("tenant_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("default");
+                let node_id = req
+                    .payload
+                    .get("node_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("oracle-bridge");
+                let event_type = req
+                    .payload
+                    .get("event_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("DB_TX_METRIC");
+                let db_latency_ms = req
+                    .payload
+                    .get("db_latency_ms")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let cpu_temp_c = req
+                    .payload
+                    .get("cpu_temp_c")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let p99_exec_us = req
+                    .payload
+                    .get("p99_exec_us")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+
+                let tel_ev = OracleTelemetryEvent::new(
+                    tenant_id,
+                    node_id,
+                    event_type,
+                    db_latency_ms,
+                    cpu_temp_c,
+                    p99_exec_us,
+                    req.payload.clone(),
+                );
+                self.record_telemetry_event(&tel_ev)?;
+
+                let ords_tel_payload = Self::build_ords_batch_payload(
+                    OrdsBatchTarget::Telemetry,
+                    serde_json::to_value(&tel_ev)
+                        .map_err(|e| HgbError::Serialization(e.to_string()))?,
+                );
+                mirror_outbox_id =
+                    self.enqueue_ords_batch_record("telemetry/ingest", &ords_tel_payload)?;
+                status = "RECORDED".to_string();
+            }
+            _ => unreachable!(),
+        }
+
+        let payload_json_str = serde_json::to_string(&req.payload)
+            .map_err(|e| HgbError::Serialization(e.to_string()))?;
+        {
+            let conn = self.lock_conn()?;
+            conn.execute(
+                "INSERT INTO oracle_bridge_jobs (
+                    job_id, job_type, status, vector_sync_status,
+                    operator_id, trace_id, payload_json, mirror_outbox_id,
+                    recorded_at_ms, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    job_id,
+                    job_type,
+                    status,
+                    vector_sync_status,
+                    req.operator_id,
+                    req.trace_id,
+                    payload_json_str,
+                    mirror_outbox_id,
+                    recorded_at_ms,
+                    now_iso,
+                ],
+            )?;
+        }
+
+        Ok(OracleBridgeJobReceipt {
+            job_id,
+            job_type,
+            status,
+            vector_sync_status,
+            recorded_at_ms,
+            mirror_outbox_id: Some(mirror_outbox_id),
+        })
+    }
+
+    /// Queries persisted bridge job records from `oracle_bridge_jobs`.
+    pub fn list_oracle_bridge_jobs(&self, limit: usize) -> Result<Vec<OracleBridgeJobReceipt>> {
+        self.ensure_oracle_bridge_jobs_table()?;
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT job_id, job_type, status, vector_sync_status, recorded_at_ms, mirror_outbox_id
+             FROM oracle_bridge_jobs
+             ORDER BY recorded_at_ms DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit.max(1) as i64], |row| {
+            Ok(OracleBridgeJobReceipt {
+                job_id: row.get(0)?,
+                job_type: row.get(1)?,
+                status: row.get(2)?,
+                vector_sync_status: row.get(3)?,
+                recorded_at_ms: row.get(4)?,
+                mirror_outbox_id: row.get(5)?,
+            })
+        })?;
+        Ok(rows.flatten().collect())
+    }
+}
+
+#[cfg(test)]
+mod oracle_bridge_job_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_dispatch_oracle_bridge_job_vector_sync_and_heal_rollback_telemetry() {
+        let dir = tempdir().unwrap();
+        let bridge = OracleAutonomousBridge::new(dir.path()).unwrap();
+
+        // 1. VECTOR_SYNC (new 16-D vector normalized to 128-D FLOAT32)
+        let vec_req_new = OracleBridgeJobRequest {
+            job_type: "VECTOR_SYNC".to_string(),
+            operator_id: Some("sre-bot".to_string()),
+            trace_id: Some("trace-vec-001".to_string()),
+            payload: json!({
+                "tenant_id": "tenant-apex",
+                "chunk_id": "chunk-e0308-01",
+                "crate_name": "hgb-storage",
+                "file_path": "crates/hgb-storage/src/oracle_autonomous_bridge.rs",
+                "error_signature": "error[E0308]: mismatched types",
+                "compiler_code": "E0308",
+                "patch_diff": "+ let owned = raw.to_string();",
+                "lancedb_watermark": "wm-001",
+                "embedding": [0.4, -0.2, 0.8, 0.1, 0.3, -0.5, 0.2, 0.6, 0.1, -0.1, 0.25, 0.35, -0.45, 0.55, 0.15, -0.05]
+            }),
+        };
+        let r1 = bridge.dispatch_oracle_bridge_job(&vec_req_new).unwrap();
+        assert_eq!(r1.job_type, "VECTOR_SYNC");
+        assert_eq!(r1.status, "COMPLETED");
+        assert_eq!(r1.vector_sync_status.as_deref(), Some("SYNCED_NEW"));
+        assert!(r1.mirror_outbox_id.is_some());
+        assert!(r1.recorded_at_ms > 0);
+
+        // 2. VECTOR_SYNC same chunk_id updates existing vector -> SYNCED_UPDATED
+        let mut vec_req_upd = vec_req_new.clone();
+        vec_req_upd.payload["lancedb_watermark"] = json!("wm-002");
+        let r2 = bridge.dispatch_oracle_bridge_job(&vec_req_upd).unwrap();
+        assert_eq!(r2.vector_sync_status.as_deref(), Some("SYNCED_UPDATED"));
+
+        // 3. HEAL job persistence & outbox queueing
+        let heal_req = OracleBridgeJobRequest {
+            job_type: "HEAL".to_string(),
+            operator_id: Some("apex-operator".to_string()),
+            trace_id: Some("trace-heal-002".to_string()),
+            payload: json!({
+                "tenant_id": "tenant-apex",
+                "crate_name": "hgb-mesh",
+                "severity_level": "CRITICAL",
+                "error_signature": "borrow checker E0597"
+            }),
+        };
+        let r3 = bridge.dispatch_oracle_bridge_job(&heal_req).unwrap();
+        assert_eq!(r3.job_type, "HEAL");
+        assert_eq!(r3.status, "QUEUED_HEAL");
+        assert!(r3.vector_sync_status.is_none());
+        assert!(r3.mirror_outbox_id.is_some());
+
+        // 4. ROLLBACK job persistence
+        let rb_req = OracleBridgeJobRequest {
+            job_type: "ROLLBACK".to_string(),
+            operator_id: Some("apex-operator".to_string()),
+            trace_id: Some("trace-rb-003".to_string()),
+            payload: json!({
+                "tenant_id": "tenant-apex",
+                "crate_name": "hgb-mesh",
+                "reason": "operator_override"
+            }),
+        };
+        let r4 = bridge.dispatch_oracle_bridge_job(&rb_req).unwrap();
+        assert_eq!(r4.job_type, "ROLLBACK");
+        assert_eq!(r4.status, "QUEUED_ROLLBACK");
+
+        // 5. TELEMETRY job persistence
+        let tel_req = OracleBridgeJobRequest {
+            job_type: "TELEMETRY".to_string(),
+            operator_id: Some("apex-collector".to_string()),
+            trace_id: Some("trace-tel-004".to_string()),
+            payload: json!({
+                "tenant_id": "tenant-apex",
+                "node_id": "apex-node-1",
+                "db_latency_ms": 18.4,
+                "cpu_temp_c": 57.2,
+                "p99_exec_us": 420.0
+            }),
+        };
+        let r5 = bridge.dispatch_oracle_bridge_job(&tel_req).unwrap();
+        assert_eq!(r5.job_type, "TELEMETRY");
+        assert_eq!(r5.status, "RECORDED");
+
+        // Verify SQLite mirror & bridge jobs table state
+        let jobs = bridge.list_oracle_bridge_jobs(10).unwrap();
+        assert_eq!(jobs.len(), 5);
+        let stats = bridge.stats().unwrap();
+        assert_eq!(stats.ast_vectors_count, 1);
+        assert_eq!(stats.telemetry_events_count, 3);
+        assert_eq!(stats.pending_outbox_count, 5);
+
+        // 6. Invalid job_type is cleanly rejected
+        let bad_req = OracleBridgeJobRequest {
+            job_type: "DROP_TABLE".to_string(),
+            operator_id: None,
+            trace_id: None,
+            payload: json!({}),
+        };
+        assert!(bridge.dispatch_oracle_bridge_job(&bad_req).is_err());
+    }
+}
