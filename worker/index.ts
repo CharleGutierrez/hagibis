@@ -15,10 +15,13 @@
 import {
   EdgeTracer,
   EdgeSpan,
-  CompletedEdgeSpan,
+  type CompletedEdgeSpan,
   getGlobalTelemetryQueue,
   queueEdgeSpan,
   TelemetryBufferDurableObject,
+  buildPowerPlatformOtelSummary,
+  dispatchPowerAutomateAlert,
+  type PowerPlatformCircuitBreakerSnapshot,
 } from "./worker_otel_telemetry";
 
 declare global {
@@ -98,6 +101,8 @@ export interface Env {
   HAGIBIS_D1_DB: D1Database;
   EDGE_SHARED_SECRET?: string;
   EDGE_NODE_ID?: string;
+  POWER_AUTOMATE_WEBHOOK_URL?: string;
+  POWER_AUTOMATE_SECRET?: string;
   ASSETS?: { fetch: (request: Request | string) => Promise<Response> };
 }
 
@@ -241,6 +246,14 @@ export default {
         return await handleMeshWebSocketTunnel(request, env);
       }
 
+      // 11. Microsoft Power Platform Control Plane: D3 OTel Telemetry & Power Automate Flow Trigger
+      if (url.pathname === "/api/v1/power-platform/otel-d3" && method === "GET") {
+        return await handlePowerPlatformOtelD3(request, env);
+      }
+      if (url.pathname === "/api/v1/power-platform/trigger-flow" && method === "POST") {
+        return await handlePowerPlatformTriggerFlow(request, env);
+      }
+
       return new Response(
         JSON.stringify({
           error: "Not Found",
@@ -266,7 +279,8 @@ function getCorsHeaders(): Record<string, string> {
   return {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Hgb-Signature, X-Hgb-Node-Id, X-Hub-Signature-256",
+    "Access-Control-Allow-Headers":
+      "Content-Type, Authorization, X-Hgb-Signature, X-Hgb-Node-Id, X-Hub-Signature-256, X-Hgb-Api-Key, X-PowerAutomate-Signature, X-Hgb-Nonce",
     "Cache-Control": "no-store, max-age=0",
   };
 }
@@ -646,6 +660,128 @@ async function handleSemanticCacheQuery(request: Request, env: Env): Promise<Res
 async function handleSemanticCacheInsert(request: Request, env: Env): Promise<Response> {
   return new Response(JSON.stringify({ success: true }), {
     status: 201,
+    headers: { ...getCorsHeaders(), "Content-Type": "application/json" },
+  });
+}
+
+async function handlePowerPlatformOtelD3(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  const windowParam = Number(url.searchParams.get("window_minutes") || "60");
+  const windowMinutes = Number.isFinite(windowParam) && windowParam > 0 ? windowParam : 60;
+
+  const queue = getGlobalTelemetryQueue();
+  let spans = queue.getBuffer().drainAll();
+  // Re-enqueue drained spans non-destructively so other telemetry consumers still observe them
+  for (const s of spans) {
+    queue.enqueue(s);
+  }
+
+  let kvCircuitBreakers: PowerPlatformCircuitBreakerSnapshot[] | undefined;
+  let kvCpuTemp: number | undefined;
+  let kvMemMb: number | undefined;
+  let kvMemPct: number | undefined;
+
+  if (env.HAGIBIS_EDGE_KV) {
+    try {
+      const latestRaw = await env.HAGIBIS_EDGE_KV.get("edge_telemetry:latest");
+      if (latestRaw) {
+        const parsed = JSON.parse(latestRaw) as {
+          latest_spans?: CompletedEdgeSpan[];
+          cpu_temp_c?: number;
+          memory_used_mb?: number;
+          memory_used_pct?: number;
+          circuit_breakers?: PowerPlatformCircuitBreakerSnapshot[];
+        };
+        if (spans.length === 0 && Array.isArray(parsed.latest_spans)) {
+          spans = parsed.latest_spans;
+        }
+        kvCpuTemp = parsed.cpu_temp_c;
+        kvMemMb = parsed.memory_used_mb;
+        kvMemPct = parsed.memory_used_pct;
+        kvCircuitBreakers = parsed.circuit_breakers;
+      }
+    } catch {
+      // Fallback to in-memory ring stats
+    }
+  }
+
+  const summary = buildPowerPlatformOtelSummary(spans, queue.getStats(), {
+    windowMinutes,
+    cpuTempC: kvCpuTemp,
+    memoryUsedMb: kvMemMb,
+    memoryUsedPct: kvMemPct,
+    circuitBreakers: kvCircuitBreakers,
+  });
+
+  return new Response(JSON.stringify(summary), {
+    status: 200,
+    headers: { ...getCorsHeaders(), "Content-Type": "application/json" },
+  });
+}
+
+async function handlePowerPlatformTriggerFlow(request: Request, env: Env): Promise<Response> {
+  const rawBody = await request.arrayBuffer();
+  const textBody = new TextDecoder().decode(rawBody);
+  const sigHeader =
+    request.headers.get("x-powerautomate-signature") ||
+    request.headers.get("x-hgb-signature") ||
+    "";
+
+  const secret = env.POWER_AUTOMATE_SECRET || env.EDGE_SHARED_SECRET;
+  if (secret && sigHeader) {
+    const valid = await verifyHmacSha256(rawBody, sigHeader, secret);
+    if (!valid) {
+      return new Response(
+        JSON.stringify({ error: "Power Platform HMAC-SHA256 verification failed" }),
+        { status: 401, headers: { ...getCorsHeaders(), "Content-Type": "application/json" } }
+      );
+    }
+  }
+
+  let bodyJson: Record<string, unknown> = {};
+  try {
+    bodyJson = JSON.parse(textBody) as Record<string, unknown>;
+  } catch {
+    return new Response(
+      JSON.stringify({ error: "Invalid JSON payload for Power Automate flow trigger" }),
+      { status: 400, headers: { ...getCorsHeaders(), "Content-Type": "application/json" } }
+    );
+  }
+
+  const targetWebhookUrl =
+    (typeof bodyJson.webhook_url === "string" && bodyJson.webhook_url) ||
+    env.POWER_AUTOMATE_WEBHOOK_URL;
+
+  const result = await dispatchPowerAutomateAlert(targetWebhookUrl, bodyJson, secret);
+
+  if (env.HAGIBIS_EDGE_KV) {
+    await env.HAGIBIS_EDGE_KV.put(
+      `power_automate:event:${result.nonce}`,
+      JSON.stringify(result.power_automate_event),
+      { expirationTtl: 86400 }
+    ).catch(() => {});
+  }
+
+  if (env.HAGIBIS_D1_DB) {
+    await env.HAGIBIS_D1_DB.prepare(
+      "INSERT INTO edge_task_journal (entry_id, task_id, agent_role, tool_invoked, status, duration_ms, output_summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+      .bind(
+        `pa_${result.nonce}`,
+        String(result.power_automate_event.target_id || "unknown"),
+        "power_automate_flow",
+        "circuit_breaker_remediation_flow",
+        result.dispatched ? "dispatched" : "prepared",
+        0,
+        JSON.stringify(result.power_automate_event),
+        new Date().toISOString()
+      )
+      .run()
+      .catch(() => {});
+  }
+
+  return new Response(JSON.stringify({ success: true, ...result }), {
+    status: result.dispatched ? 202 : 200,
     headers: { ...getCorsHeaders(), "Content-Type": "application/json" },
   });
 }

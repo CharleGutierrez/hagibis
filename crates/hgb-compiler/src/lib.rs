@@ -20,8 +20,9 @@ pub mod ast_neural_rewriter;
 pub use formal_verification::*;
 pub use neural_symbolic_verifier::*;
 pub use ast_neural_rewriter::{
-    AnomalyKind, AstFeatureExtractor, AstRefactoringResult, AutonomousNeuralRewriter,
-    CodebaseAstCrawler, TelemetryIncident,
+    AnomalyKind, AstFeatureExtractor, AstRefactoringResult, AutonomousNeuralAstRewriter,
+    AutonomousNeuralRewriter, CodebaseAstCrawler, PrecompiledHealingTensorCache,
+    SubMsHealingMatch, TelemetryIncident,
 };
 pub use hot_trace_profiler::{
     ExecutionTier, FunctionTrace, HotTraceProfiler, HotTraceSnapshot, PromotionPolicy,

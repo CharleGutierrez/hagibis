@@ -240,6 +240,8 @@ pub struct DaemonState {
     pub hardware_telemetry_bridge: Arc<crate::hardware_telemetry_bridge::HardwareGovernor>,
     // Pillar 2: Distributed MicroVM Orchestration (firecracker-microvm/firecracker)
     pub firecracker_runner: Arc<crate::firecracker_microvm_runner::FirecrackerMicroVmRunner>,
+    // Unified Enterprise Control Plane (MS Power Platform + Oracle APEX 23ai + eBPF/AF_XDP + Mojo)
+    pub enterprise_control: Arc<crate::enterprise_control_plane::EnterpriseControlPlane>,
 }
 
 impl DaemonState {
@@ -574,6 +576,14 @@ impl DaemonState {
             crate::firecracker_microvm_runner::FirecrackerMicroVmRunner::new(&ws_dir)
                 .expect("init firecracker microvm runner")
         );
+        let enterprise_control = Arc::new(
+            crate::enterprise_control_plane::EnterpriseControlPlane::new(
+                &ws_dir,
+                &runtime_hgb,
+                Some(Arc::clone(&firecracker_runner)),
+            )
+            .expect("init enterprise control plane")
+        );
         {
             let supervisor_clone = Arc::clone(&agent_actor_mesh);
             tokio::spawn(async move {
@@ -667,6 +677,7 @@ impl DaemonState {
             eval_driven_gate,
             hardware_telemetry_bridge,
             firecracker_runner,
+            enterprise_control,
         }
     }
 
@@ -844,11 +855,15 @@ impl DaemonState {
 /// Default port for the Cockpit PWA HUD WebSocket service
 pub const DEFAULT_COCKPIT_HUD_PORT: u16 = 8084;
 
-/// Create Axum router for the Cockpit HUD WebSocket endpoint
+/// Create Axum router for the Cockpit HUD WebSocket endpoint and Enterprise Control Plane API
 pub fn create_cockpit_hud_router(state: Arc<DaemonState>) -> Router {
+    let enterprise_router = crate::enterprise_control_plane::create_enterprise_control_plane_router(
+        Arc::clone(&state.enterprise_control),
+    );
     Router::new()
         .route("/ws/cockpit_hud", get(ws_cockpit_hud_handler))
         .with_state(state)
+        .merge(enterprise_router)
 }
 
 /// WebSocket upgrade handler for `/ws/cockpit_hud`
@@ -1159,6 +1174,21 @@ impl HagibisDaemon {
         let _hud_server_handle = spawn_cockpit_hud_server(Arc::clone(&self.state), hud_port).await;
         let _telemetry_pub_handle = spawn_telemetry_publisher(Arc::clone(&self.state), std::time::Duration::from_millis(500));
         println!("🛰️ Cockpit PWA WebSocket HUD active on ws://127.0.0.1:{}/ws/cockpit_hud", hud_port);
+
+        // Start dedicated Enterprise Control Plane HTTP server (MS Power Platform + Oracle APEX 23ai)
+        let enterprise_port = std::env::var("HGB_ENTERPRISE_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(crate::enterprise_control_plane::DEFAULT_ENTERPRISE_CONTROL_PORT);
+        let _enterprise_server_handle = crate::enterprise_control_plane::spawn_enterprise_control_plane_server(
+            Arc::clone(&self.state.enterprise_control),
+            enterprise_port,
+        )
+        .await;
+        println!(
+            "🏢 Enterprise Control Plane (Power Platform & Oracle APEX 23ai) active on http://127.0.0.1:{}",
+            enterprise_port
+        );
 
         #[cfg(unix)]
         let mut sigterm = signal(SignalKind::terminate())?;

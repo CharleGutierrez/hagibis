@@ -13,6 +13,7 @@
 # Sources:
 #   - mojo/kernels/npu_tensor_router.mojo
 #   - mojo/kernels/ast_vector_compact.mojo
+#   - mojo/kernels/ast_weight_compiler.mojo
 #   - mojo/governance/pid_adaptive_governor.mojo
 # ==============================================================================
 set -euo pipefail
@@ -23,6 +24,9 @@ MOJO_DIR="${WORKSPACE_DIR}/mojo"
 
 # Ensure tools are in PATH
 export PATH="${HOME}/.pixi/bin:${HOME}/.pixi/envs/mojo/bin:${HOME}/.modular/bin:${PATH}"
+if [ -z "${MODULAR_HOME:-}" ] && [ -d "${HOME}/.pixi/envs/mojo/share/max" ]; then
+    export MODULAR_HOME="${HOME}/.pixi/envs/mojo/share/max"
+fi
 
 TARGET_DIR="${CARGO_TARGET_DIR:-/var/tmp/hagibis-target}/release"
 
@@ -180,6 +184,9 @@ for target in verification_targets:
         assert hasattr(npu, "hgb_mojo_compact_ast_vectors"), "Missing hgb_mojo_compact_ast_vectors"
         assert hasattr(npu, "hgb_mojo_thermal_batch_threshold"), "Missing hgb_mojo_thermal_batch_threshold"
         assert hasattr(npu, "hgb_mojo_route_tensor_batch"), "Missing hgb_mojo_route_tensor_batch"
+        assert hasattr(npu, "hgb_mojo_compile_ast_weights"), "Missing hgb_mojo_compile_ast_weights"
+        assert hasattr(npu, "hgb_mojo_eval_weight_tensor_healing"), "Missing hgb_mojo_eval_weight_tensor_healing"
+        assert hasattr(npu, "hgb_mojo_quantized_match_top_k"), "Missing hgb_mojo_quantized_match_top_k"
         
         gov = ctypes.CDLL(gov_so)
         assert hasattr(gov, "hgb_mojo_pid_hysteresis_step"), "Missing hgb_mojo_pid_hysteresis_step"

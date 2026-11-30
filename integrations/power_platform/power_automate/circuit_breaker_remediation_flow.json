@@ -1,0 +1,411 @@
+{
+  "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+  "name": "hagibis-circuit-breaker-remediation-flow",
+  "properties": {
+    "displayName": "Hagibis Circuit Breaker Autonomous Remediation & Teams HITL Flow",
+    "state": "Started",
+    "connectionReferences": {
+      "shared_teams": {
+        "connectionName": "shared-teams-hagibis-sre",
+        "source": "Invoker",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_teams"
+      },
+      "shared_hagibis_control_plane": {
+        "connectionName": "shared-hagibis-control-plane",
+        "source": "Invoker",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_hagibis-control-plane"
+      }
+    },
+    "definition": {
+      "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+      "contentVersion": "1.0.0.0",
+      "parameters": {
+        "$connections": {
+          "defaultValue": {},
+          "type": "Object"
+        },
+        "hagibisControlPlaneUrl": {
+          "defaultValue": "https://control-plane.hagibis.local:8083",
+          "type": "String"
+        },
+        "hagibisApiKey": {
+          "defaultValue": "@appsetting('HGB_POWER_PLATFORM_API_KEY')",
+          "type": "SecureString"
+        },
+        "hagibisWebhookSecret": {
+          "defaultValue": "@appsetting('HGB_POWER_AUTOMATE_SECRET')",
+          "type": "SecureString"
+        },
+        "teamsGroupId": {
+          "defaultValue": "sre-war-room-team-id",
+          "type": "String"
+        },
+        "teamsChannelId": {
+          "defaultValue": "circuit-breaker-alerts-channel",
+          "type": "String"
+        }
+      },
+      "triggers": {
+        "When_a_HTTP_request_is_received": {
+          "type": "Request",
+          "kind": "Http",
+          "inputs": {
+            "method": "POST",
+            "schema": {
+              "type": "object",
+              "required": [
+                "event",
+                "skill_id",
+                "power_automate_event",
+                "adaptive_card"
+              ],
+              "properties": {
+                "version": {
+                  "type": "string"
+                },
+                "event": {
+                  "type": "string"
+                },
+                "timestamp": {
+                  "type": "string"
+                },
+                "skill_id": {
+                  "type": "string"
+                },
+                "vm_id": {
+                  "type": "string"
+                },
+                "circuit_state": {
+                  "type": "string"
+                },
+                "consecutive_failures": {
+                  "type": "integer"
+                },
+                "failure_rate": {
+                  "type": "number"
+                },
+                "error_trace": {
+                  "type": "string"
+                },
+                "trip_reason": {
+                  "type": "string"
+                },
+                "lockout_id": {
+                  "type": "string"
+                },
+                "blake3_fingerprint": {
+                  "type": "string"
+                },
+                "quarantine_path": {
+                  "type": "string"
+                },
+                "lancedb_snapshot": {
+                  "type": "string"
+                },
+                "action_required": {
+                  "type": "string"
+                },
+                "power_automate_event": {
+                  "type": "object",
+                  "properties": {
+                    "schema_version": {
+                      "type": "string"
+                    },
+                    "event_type": {
+                      "type": "string"
+                    },
+                    "target_id": {
+                      "type": "string"
+                    },
+                    "vm_id": {
+                      "type": "string"
+                    },
+                    "state": {
+                      "type": "string"
+                    },
+                    "blake3_fingerprint": {
+                      "type": "string"
+                    },
+                    "failure_rate": {
+                      "type": "number"
+                    },
+                    "nonce": {
+                      "type": "string"
+                    },
+                    "proposed_patch_diff": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "adaptive_card": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      },
+      "actions": {
+        "Scope_Remediation_Pipeline": {
+          "type": "Scope",
+          "runAfter": {},
+          "actions": {
+            "AI_Stack_Trace_Analysis": {
+              "type": "Http",
+              "runAfter": {},
+              "inputs": {
+                "method": "POST",
+                "uri": "@{parameters('hagibisControlPlaneUrl')}/api/v1/power-platform/copilot-query",
+                "headers": {
+                  "Content-Type": "application/json",
+                  "X-Hgb-Api-Key": "@{parameters('hagibisApiKey')}"
+                },
+                "body": {
+                  "query": "Diagnose circuit breaker trip for @{triggerBody()?['skill_id']} in state @{triggerBody()?['circuit_state']} with trace: @{coalesce(triggerBody()?['error_trace'], triggerBody()?['trip_reason'])}",
+                  "top_k": 5
+                }
+              }
+            },
+            "Parse_JSON": {
+              "type": "ParseJson",
+              "runAfter": {
+                "AI_Stack_Trace_Analysis": [
+                  "Succeeded"
+                ]
+              },
+              "inputs": {
+                "content": "@body('AI_Stack_Trace_Analysis')",
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "query": {
+                      "type": "string"
+                    },
+                    "grounded_summary": {
+                      "type": "string"
+                    },
+                    "citations": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "file_path": {
+                            "type": "string"
+                          },
+                          "heading": {
+                            "type": "string"
+                          },
+                          "snippet": {
+                            "type": "string"
+                          },
+                          "relevance_score": {
+                            "type": "number"
+                          }
+                        }
+                      }
+                    },
+                    "recommended_mcp_tools": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "tool_name": {
+                            "type": "string"
+                          },
+                          "reason": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "Compose_Approval_Adaptive_Card": {
+              "type": "Compose",
+              "runAfter": {
+                "Parse_JSON": [
+                  "Succeeded"
+                ]
+              },
+              "inputs": "@coalesce(triggerBody()?['adaptive_card'], json(concat('{\"type\":\"AdaptiveCard\",\"version\":\"1.5\",\"body\":[{\"type\":\"TextBlock\",\"text\":\"', triggerBody()?['skill_id'], '\"}]}')))"
+            },
+            "Post_adaptive_card_and_wait_for_a_response": {
+              "type": "OpenApiConnectionWebhook",
+              "runAfter": {
+                "Compose_Approval_Adaptive_Card": [
+                  "Succeeded"
+                ]
+              },
+              "inputs": {
+                "host": {
+                  "connectionName": "shared_teams",
+                  "operationId": "PostCardAndWaitForResponse",
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams"
+                },
+                "parameters": {
+                  "poster": "Flow bot",
+                  "location": "Channel",
+                  "body/recipient/groupId": "@parameters('teamsGroupId')",
+                  "body/recipient/channelId": "@parameters('teamsChannelId')",
+                  "body/messageBody": "@outputs('Compose_Approval_Adaptive_Card')",
+                  "body/updateMessage": "Hagibis SRE decision recorded for @{triggerBody()?['skill_id']}.",
+                  "body/shouldUpdateCard": true
+                }
+              }
+            },
+            "Condition_Approved": {
+              "type": "If",
+              "runAfter": {
+                "Post_adaptive_card_and_wait_for_a_response": [
+                  "Succeeded"
+                ]
+              },
+              "expression": {
+                "or": [
+                  {
+                    "equals": [
+                      "@outputs('Post_adaptive_card_and_wait_for_a_response')?['body/data/decision']",
+                      "Approved"
+                    ]
+                  },
+                  {
+                    "equals": [
+                      "@outputs('Post_adaptive_card_and_wait_for_a_response')?['body/submitActionId']",
+                      "approve_trigger_healer"
+                    ]
+                  }
+                ]
+              },
+              "actions": {
+                "Dispatch_Approve_And_Deploy_Patch": {
+                  "type": "Http",
+                  "runAfter": {},
+                  "inputs": {
+                    "method": "POST",
+                    "uri": "@{parameters('hagibisControlPlaneUrl')}/api/v1/power-platform/approve-patch",
+                    "headers": {
+                      "Content-Type": "application/json",
+                      "X-Hgb-Api-Key": "@{parameters('hagibisApiKey')}",
+                      "X-PowerAutomate-Signature": "@{coalesce(triggerOutputs()['headers']?['X-PowerAutomate-Signature'], concat('sha256=', coalesce(triggerBody()?['power_automate_event']?['hmac_sha256'], '')))}",
+                      "X-Hgb-Nonce": "@{coalesce(outputs('Post_adaptive_card_and_wait_for_a_response')?['body/data/nonce'], triggerBody()?['power_automate_event']?['nonce'])}"
+                    },
+                    "body": {
+                      "request_id": "@{workflow()['run']['name']}",
+                      "target_id": "@{triggerBody()?['skill_id']}",
+                      "vm_id": "@{coalesce(triggerBody()?['vm_id'], triggerBody()?['power_automate_event']?['vm_id'], 'microvm-default')}",
+                      "lockout_id": "@{coalesce(triggerBody()?['lockout_id'], '')}",
+                      "decision": "Approved",
+                      "approver_email": "@{coalesce(outputs('Post_adaptive_card_and_wait_for_a_response')?['body/responder/email'], 'sre-oncall@hagibis.local')}",
+                      "operator_id": "@{coalesce(outputs('Post_adaptive_card_and_wait_for_a_response')?['body/data/operator_id'], 'sre-oncall-lead')}",
+                      "nonce": "@{coalesce(outputs('Post_adaptive_card_and_wait_for_a_response')?['body/data/nonce'], triggerBody()?['power_automate_event']?['nonce'])}",
+                      "proposed_patch": "@{coalesce(triggerBody()?['power_automate_event']?['proposed_patch_diff'], body('Parse_JSON')?['grounded_summary'])}",
+                      "operator_notes": "@{coalesce(outputs('Post_adaptive_card_and_wait_for_a_response')?['body/data/operator_notes'], 'Approved via Microsoft Teams Adaptive Card')}"
+                    }
+                  }
+                },
+                "Teams_Notify_Healer_Dispatched": {
+                  "type": "OpenApiConnection",
+                  "runAfter": {
+                    "Dispatch_Approve_And_Deploy_Patch": [
+                      "Succeeded"
+                    ]
+                  },
+                  "inputs": {
+                    "host": {
+                      "connectionName": "shared_teams",
+                      "operationId": "PostMessageToConversation",
+                      "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams"
+                    },
+                    "parameters": {
+                      "poster": "Flow bot",
+                      "location": "Channel",
+                      "body/recipient/groupId": "@parameters('teamsGroupId')",
+                      "body/recipient/channelId": "@parameters('teamsChannelId')",
+                      "body/messageBody": "<p><strong>Patch Dispatched:</strong> Hagibis <code>hgb_compiler_self_heal_ast</code> queued for <code>@{triggerBody()?['skill_id']}</code>. Receipt: <code>@{body('Dispatch_Approve_And_Deploy_Patch')?['blake3_audit_hash']}</code></p>"
+                    }
+                  }
+                }
+              },
+              "else": {
+                "actions": {
+                  "Record_Quarantine_Hold": {
+                    "type": "Http",
+                    "runAfter": {},
+                    "inputs": {
+                      "method": "POST",
+                      "uri": "@{parameters('hagibisControlPlaneUrl')}/api/v1/power-platform/approve-patch",
+                      "headers": {
+                        "Content-Type": "application/json",
+                        "X-Hgb-Api-Key": "@{parameters('hagibisApiKey')}",
+                        "X-PowerAutomate-Signature": "@{concat('sha256=', coalesce(triggerBody()?['power_automate_event']?['hmac_sha256'], ''))}"
+                      },
+                      "body": {
+                        "request_id": "@{workflow()['run']['name']}",
+                        "target_id": "@{triggerBody()?['skill_id']}",
+                        "vm_id": "@{coalesce(triggerBody()?['vm_id'], 'microvm-default')}",
+                        "lockout_id": "@{coalesce(triggerBody()?['lockout_id'], '')}",
+                        "decision": "KeepQuarantined",
+                        "approver_email": "@{coalesce(outputs('Post_adaptive_card_and_wait_for_a_response')?['body/responder/email'], 'sre-oncall@hagibis.local')}",
+                        "operator_id": "@{coalesce(outputs('Post_adaptive_card_and_wait_for_a_response')?['body/data/operator_id'], 'sre-oncall-lead')}",
+                        "nonce": "@{coalesce(outputs('Post_adaptive_card_and_wait_for_a_response')?['body/data/nonce'], triggerBody()?['power_automate_event']?['nonce'])}",
+                        "operator_notes": "@{coalesce(outputs('Post_adaptive_card_and_wait_for_a_response')?['body/data/operator_notes'], 'Kept quarantined by operator')}"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "Scope_Error_Handling": {
+          "type": "Scope",
+          "runAfter": {
+            "Scope_Remediation_Pipeline": [
+              "Failed",
+              "TimedOut",
+              "Skipped"
+            ]
+          },
+          "actions": {
+            "Notify_SRE_Channel_Flow_Failure": {
+              "type": "OpenApiConnection",
+              "runAfter": {},
+              "inputs": {
+                "host": {
+                  "connectionName": "shared_teams",
+                  "operationId": "PostMessageToConversation",
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams"
+                },
+                "parameters": {
+                  "poster": "Flow bot",
+                  "location": "Channel",
+                  "body/recipient/groupId": "@parameters('teamsGroupId')",
+                  "body/recipient/channelId": "@parameters('teamsChannelId')",
+                  "body/messageBody": "<p><strong>[CRITICAL] Hagibis Remediation Flow Failed</strong> for target <code>@{triggerBody()?['skill_id']}</code> (Run ID: <code>@{workflow()['run']['name']}</code>). Quarantine lock remains enforced.</p>"
+                }
+              }
+            },
+            "Terminate_With_Error": {
+              "type": "Terminate",
+              "runAfter": {
+                "Notify_SRE_Channel_Flow_Failure": [
+                  "Succeeded",
+                  "Failed"
+                ]
+              },
+              "inputs": {
+                "runStatus": "Failed",
+                "runError": {
+                  "code": "HagibisRemediationPipelineError",
+                  "message": "Power Automate circuit breaker remediation pipeline failed; target remains safely quarantined."
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

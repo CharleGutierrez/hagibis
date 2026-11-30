@@ -1,0 +1,229 @@
+Screens:
+  WarRoomCockpitScreen:
+    Properties:
+      Fill: =RGBA(11, 16, 28, 1)
+      OnVisible: |-
+        =Set(varWindowMinutes, 60);
+        Set(varSelectedFilter, "ALL");
+        Set(varDefaultPrompt, "Show me all self-healing microVMs that tripped circuit breakers in the last hour and deploy a patch");
+        Concurrent(
+            Set(varTelemetrySnapshot, HagibisControlPlane.GetWarRoomTelemetry({window_minutes: varWindowMinutes})),
+            Set(varWarRoomResult, HagibisControlPlane.QueryCircuitBreakerWarRoom({prompt: "Show me all self-healing microVMs that tripped circuit breakers in the last hour", auto_deploy_patch: false}))
+        );
+        ClearCollect(colWarRoomSeries, varTelemetrySnapshot.series);
+        ClearCollect(colMatchedTargets, varWarRoomResult.matched_targets);
+        ClearCollect(colSelectedMcpTools, varWarRoomResult.selected_mcp_tools);
+        ClearCollect(colDispatchedPatches, varWarRoomResult.dispatched_patches);
+    Children:
+      - lblHeaderBanner:
+          Control: Label@2.5.1
+          Properties:
+            Text: ="HAGIBIS ENTERPRISE AI CONTROL PLANE // POWER PLATFORM WAR ROOM"
+            Color: =RGBA(0, 240, 255, 1)
+            FontWeight: =FontWeight.Bold
+            Size: =18
+            X: =24
+            Y: =16
+            Width: =900
+            Height: =40
+      - btnRefreshTelemetry:
+          Control: Button@2.2.0
+          Properties:
+            Text: ="Refresh Telemetry"
+            Fill: =RGBA(23, 37, 64, 1)
+            Color: =RGBA(255, 255, 255, 1)
+            X: =1140
+            Y: =16
+            Width: =180
+            Height: =40
+            OnSelect: |-
+              =Set(varTelemetrySnapshot, HagibisControlPlane.GetWarRoomTelemetry({window_minutes: varWindowMinutes}));
+              ClearCollect(colWarRoomSeries, varTelemetrySnapshot.series);
+              Notify("OTel & SPSC ring telemetry refreshed", NotificationType.Information);
+      - txtNlPrompt:
+          Control: TextInput@2.3.2
+          Properties:
+            Default: =varDefaultPrompt
+            HintText: ="Ask War Room in natural language (e.g., tripped microVMs in last hour + deploy patch)..."
+            Fill: =RGBA(18, 26, 44, 1)
+            Color: =RGBA(240, 246, 255, 1)
+            BorderColor: =RGBA(0, 210, 255, 1)
+            X: =24
+            Y: =72
+            Width: =880
+            Height: =48
+      - tglAutoPatch:
+          Control: Toggle@2.1.0
+          Properties:
+            Default: =false
+            TrueText: ="Auto-Patch ON"
+            FalseText: ="HITL Gate ON"
+            X: =920
+            Y: =76
+            Width: =160
+            Height: =40
+      - btnExecuteNlQuery:
+          Control: Button@2.2.0
+          Properties:
+            Text: ="Run War Room Query"
+            Fill: =RGBA(0, 178, 255, 1)
+            Color: =RGBA(9, 14, 26, 1)
+            FontWeight: =FontWeight.Bold
+            X: =1100
+            Y: =72
+            Width: =220
+            Height: =48
+            OnSelect: |-
+              =Set(
+                  varWarRoomResult,
+                  HagibisControlPlane.QueryCircuitBreakerWarRoom(
+                      {
+                          prompt: txtNlPrompt.Text,
+                          auto_deploy_patch: tglAutoPatch.Value,
+                          time_window_minutes: varWindowMinutes
+                      }
+                  )
+              );
+              ClearCollect(colMatchedTargets, varWarRoomResult.matched_targets);
+              ClearCollect(colSelectedMcpTools, varWarRoomResult.selected_mcp_tools);
+              ClearCollect(colDispatchedPatches, varWarRoomResult.dispatched_patches);
+              Notify(
+                  "Matched " & Text(CountRows(colMatchedTargets)) & " targets | Status: " & varWarRoomResult.patch_dispatch_status,
+                  NotificationType.Success
+              );
+      - kpiThermalCard:
+          Control: Label@2.5.1
+          Properties:
+            Text: '="CPU Thermal: " & Text(Round(varTelemetrySnapshot.summary.cpu_pkg_temp_c, 1)) & " °C | Gov: " & varTelemetrySnapshot.summary.active_governor'
+            Fill: =RGBA(19, 29, 49, 1)
+            Color: =If(varTelemetrySnapshot.summary.cpu_pkg_temp_c >= 78, RGBA(255, 92, 92, 1), RGBA(74, 246, 184, 1))
+            X: =24
+            Y: =136
+            Width: =310
+            Height: =54
+      - kpiRamCard:
+          Control: Label@2.5.1
+          Properties:
+            Text: '="Host RAM: " & Text(varTelemetrySnapshot.summary.memory_used_mb) & " MB (" & Text(Round(varTelemetrySnapshot.summary.memory_used_pct, 1)) & "%)"'
+            Fill: =RGBA(19, 29, 49, 1)
+            Color: =RGBA(168, 218, 255, 1)
+            X: =350
+            Y: =136
+            Width: =310
+            Height: =54
+      - kpiHealRateCard:
+          Control: Label@2.5.1
+          Properties:
+            Text: '="AST Heal Success: " & Text(Round(varTelemetrySnapshot.summary.compile_heal_success_rate_pct, 1)) & "% | Ring Depth: " & Text(varTelemetrySnapshot.summary.spsc_ring_depth)'
+            Fill: =RGBA(19, 29, 49, 1)
+            Color: =RGBA(110, 231, 183, 1)
+            X: =676
+            Y: =136
+            Width: =320
+            Height: =54
+      - kpiTrippedCard:
+          Control: Label@2.5.1
+          Properties:
+            Text: '="Tripped / Locked: " & Text(CountRows(Filter(colMatchedTargets, state <> "CLOSED")))'
+            Fill: =RGBA(19, 29, 49, 1)
+            Color: =If(CountRows(Filter(colMatchedTargets, state <> "CLOSED")) > 0, RGBA(255, 184, 77, 1), RGBA(110, 231, 183, 1))
+            X: =1012
+            Y: =136
+            Width: =308
+            Height: =54
+      - d3TelemetryViewer:
+          Control: HtmlText@2.1.0
+          Properties:
+            X: =24
+            Y: =204
+            Width: =740
+            Height: =340
+            HtmlText: |-
+              ="<div style='background:#0f172a;color:#e2e8f0;padding:12px;border:1px solid #1e293b;border-radius:8px;font-family:monospace'>" &
+              "<h4 style='margin:0 0 8px 0;color:#38bdf8'>Hagibis OTel D3 Telemetry Stream (" & Text(CountRows(colWarRoomSeries)) & " samples)</h4>" &
+              Concat(
+                  FirstN(colWarRoomSeries, 8),
+                  "<div>• " & timestamp_iso & " | Temp: <b>" & Text(Round(cpu_temp_c, 1)) & "°C</b> | RAM: <b>" & Text(Round(ram_used_pct, 1)) & "%</b> | Heal: <b>" & Text(Round(heal_success_rate_pct, 1)) & "%</b> | Breaker: <b>" & circuit_state & "</b></div>"
+              ) &
+              "</div>"
+      - galTrippedBreakers:
+          Control: Gallery@2.15.0
+          Variant: VerticalLayout
+          Properties:
+            Items: =Filter(colMatchedTargets, varSelectedFilter = "ALL" || state = varSelectedFilter || is_quarantined = true)
+            X: =780
+            Y: =204
+            Width: =540
+            Height: =340
+            Fill: =RGBA(15, 23, 42, 1)
+          Children:
+            - lblTargetName:
+                Control: Label@2.5.1
+                Properties:
+                  Text: =ThisItem.target_id & " [" & ThisItem.vm_id & "]"
+                  Color: =RGBA(248, 250, 252, 1)
+                  FontWeight: =FontWeight.Bold
+                  X: =12
+                  Y: =8
+                  Width: =360
+            - lblTargetState:
+                Control: Label@2.5.1
+                Properties:
+                  Text: '="State: " & ThisItem.state & " | Failures: " & Text(ThisItem.consecutive_failures) & " | BLAKE3: " & Left(ThisItem.blake3_fingerprint, 16)'
+                  Color: =If(ThisItem.state = "PERM_TRIPPED_CRYPTOLOCKED", RGBA(248, 113, 113, 1), RGBA(251, 191, 36, 1))
+                  X: =12
+                  Y: =34
+                  Width: =360
+            - btnApprovePatch:
+                Control: Button@2.2.0
+                Properties:
+                  Text: ="Approve & Heal"
+                  Fill: =RGBA(16, 185, 129, 1)
+                  Color: =RGBA(255, 255, 255, 1)
+                  X: =388
+                  Y: =16
+                  Width: =136
+                  Height: =36
+                  OnSelect: |-
+                    =Set(
+                        varApprovalReceipt,
+                        HagibisControlPlane.ApproveAndDeployPatch(
+                            {
+                                request_id: "pa_" & Text(Now(), "yyyymmddhhmmss"),
+                                target_id: ThisItem.target_id,
+                                vm_id: ThisItem.vm_id,
+                                lockout_id: ThisItem.lockout_id,
+                                decision: "Approved",
+                                approver_email: User().Email,
+                                operator_id: User().FullName,
+                                nonce: Text(Now(), "yyyymmddhhmmss") & "_" & ThisItem.target_id,
+                                proposed_patch: ThisItem.proposed_patch_diff
+                            }
+                        )
+                    );
+                    Notify(
+                        "Healer " & varApprovalReceipt.healer_tool & " dispatched for " & ThisItem.target_id,
+                        NotificationType.Success
+                    );
+      - txtCopilotAsk:
+          Control: TextInput@2.3.2
+          Properties:
+            Default: ="Explain circuit breaker quarantine and LanceDB AST snapshot recovery"
+            X: =24
+            Y: =560
+            Width: =1050
+            Height: =44
+      - btnAskCopilotSre:
+          Control: Button@2.2.0
+          Properties:
+            Text: ="Ask Copilot SRE"
+            Fill: =RGBA(99, 102, 241, 1)
+            Color: =RGBA(255, 255, 255, 1)
+            X: =1090
+            Y: =560
+            Width: =230
+            Height: =44
+            OnSelect: |-
+              =Set(varCopilotKnowledge, HagibisControlPlane.QueryCopilotSreKnowledge({query: txtCopilotAsk.Text, top_k: 5}));
+              ClearCollect(colCopilotCitations, varCopilotKnowledge.citations);
+              Notify("Grounded in " & Text(CountRows(colCopilotCitations)) & " architecture citations", NotificationType.Information);

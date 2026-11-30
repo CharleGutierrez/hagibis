@@ -15,6 +15,7 @@ hgb-mesh = { path = "../hgb-mesh" }
 hgb-npu-router = { path = "../hgb-npu-router" }
 hgb-storage = { path = "../hgb-storage" }
 hgb-compiler = { path = "../hgb-compiler" }
+hgb-autopoietic = { path = "../hgb-autopoietic" }
 hgb-nextgen = { path = "../hgb-nextgen" }
 hgb-wasm-kernel = { path = "../hgb-wasm-kernel" }
 wat = { path = "../wat" }

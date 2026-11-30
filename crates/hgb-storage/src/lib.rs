@@ -723,6 +723,18 @@ pub use autonomous_ast_compaction_cron::{
     CompactionReport as AstCompactionReport, FragmentationReport,
 };
 
+// Enterprise Integration: Oracle Autonomous Database 23ai & APEX Bridge
+pub mod oracle_autonomous_bridge;
+pub use oracle_autonomous_bridge::{
+    project_or_normalize_embedding_128, serialize_oracle_vector_text,
+    synthesize_ast_error_embedding_128, LatencyScaleEvaluation, MicroVmScaleAction,
+    MicroVmScaleDirective, OracleAstVectorMatch, OracleAstVectorRecord,
+    OracleAuditLedgerMirrorRecord, OracleAutonomousBridge, OracleMicroVmStateRecord,
+    OracleMirrorStats, OracleTelemetryEvent, OracleVectorSearchResponse, OrdsBatchTarget,
+    OrdsSyncConfig, OrdsSyncReceipt, VectorMigrationReport, DEFAULT_LATENCY_SPIKE_THRESHOLD_MS,
+    ORACLE_23AI_VECTOR_DIM, ORACLE_MIRROR_DB_FILENAME,
+};
+
 
 
 

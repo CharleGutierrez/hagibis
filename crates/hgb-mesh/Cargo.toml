@@ -18,7 +18,9 @@ uuid = { version = "1.27.0", features = ["v4"] }
 tracing = { workspace = true }
 libp2p = { version = "0.57.0", features = ["tokio", "tcp", "dns", "noise", "yamux", "mdns", "macros"] }
 sha2 = { workspace = true }
+blake3 = { workspace = true }
 base64 = { workspace = true }
+libc = "0.2"
 proc-macro2 = "1.0"
 syn = { version = "2.0", default-features = false, features = ["parsing", "proc-macro"] }
 

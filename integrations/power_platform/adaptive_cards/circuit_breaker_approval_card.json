@@ -1,0 +1,179 @@
+{
+  "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+  "type": "AdaptiveCard",
+  "version": "1.5",
+  "speak": "Hagibis circuit breaker tripped for target ${target_id} on microVM ${vm_id}. Review stack trace and proposed AST patch.",
+  "body": [
+    {
+      "type": "Container",
+      "style": "attention",
+      "bleed": true,
+      "items": [
+        {
+          "type": "ColumnSet",
+          "columns": [
+            {
+              "type": "Column",
+              "width": "stretch",
+              "items": [
+                {
+                  "type": "TextBlock",
+                  "text": "HAGIBIS AUTONOMOUS WAR ROOM // CIRCUIT BREAKER INTERVENTION",
+                  "size": "Small",
+                  "weight": "Bolder",
+                  "color": "Attention",
+                  "isSubtle": false
+                },
+                {
+                  "type": "TextBlock",
+                  "text": "Remediation Approval Required: ${target_id}",
+                  "size": "Large",
+                  "weight": "Bolder",
+                  "wrap": true,
+                  "spacing": "None"
+                }
+              ]
+            },
+            {
+              "type": "Column",
+              "width": "auto",
+              "verticalContentAlignment": "Center",
+              "items": [
+                {
+                  "type": "TextBlock",
+                  "text": "${state}",
+                  "weight": "Bolder",
+                  "color": "Attention",
+                  "horizontalAlignment": "Right"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "FactSet",
+      "spacing": "Medium",
+      "facts": [
+        {
+          "title": "target_id",
+          "value": "${target_id}"
+        },
+        {
+          "title": "vm_id",
+          "value": "${vm_id}"
+        },
+        {
+          "title": "state",
+          "value": "${state}"
+        },
+        {
+          "title": "blake3_fingerprint",
+          "value": "${blake3_fingerprint}"
+        },
+        {
+          "title": "failure_rate",
+          "value": "${failure_rate}"
+        },
+        {
+          "title": "lockout_id",
+          "value": "${lockout_id}"
+        },
+        {
+          "title": "diagnostic_code",
+          "value": "${diagnostic_code}"
+        },
+        {
+          "title": "nonce",
+          "value": "${nonce}"
+        }
+      ]
+    },
+    {
+      "type": "TextBlock",
+      "text": "Intercepted Compiler / MicroVM Stack Trace",
+      "weight": "Bolder",
+      "size": "Medium",
+      "spacing": "Medium"
+    },
+    {
+      "type": "CodeBlock",
+      "codeSnippet": "${stack_trace}",
+      "language": "Rust",
+      "startLineNumber": 1
+    },
+    {
+      "type": "TextBlock",
+      "text": "Proposed Autonomous AST Patch Diff (hgb_compiler_self_heal_ast)",
+      "weight": "Bolder",
+      "size": "Medium",
+      "spacing": "Medium"
+    },
+    {
+      "type": "CodeBlock",
+      "codeSnippet": "${proposed_patch_diff}",
+      "language": "PlainText",
+      "startLineNumber": 1
+    },
+    {
+      "type": "TextBlock",
+      "text": "Quarantine Reason: ${quarantine_reason}",
+      "wrap": true,
+      "isSubtle": true,
+      "spacing": "Small"
+    },
+    {
+      "type": "Input.Text",
+      "id": "operator_notes",
+      "label": "Operator Review Notes / Audit Justification",
+      "placeholder": "Optional reason or override guidance for Blake3 audit ledger",
+      "isMultiline": true
+    },
+    {
+      "type": "Input.Text",
+      "id": "operator_id",
+      "label": "Authorized Operator ID",
+      "value": "sre-oncall-lead",
+      "isRequired": true
+    }
+  ],
+  "actions": [
+    {
+      "type": "Action.Submit",
+      "id": "approve_trigger_healer",
+      "title": "Approve & Trigger Healer",
+      "style": "positive",
+      "data": {
+        "decision": "Approved",
+        "action": "approve_and_trigger_healer",
+        "target_id": "${target_id}",
+        "vm_id": "${vm_id}",
+        "state": "${state}",
+        "blake3_fingerprint": "${blake3_fingerprint}",
+        "failure_rate": "${failure_rate}",
+        "lockout_id": "${lockout_id}",
+        "nonce": "${nonce}",
+        "healer_tool": "hgb_compiler_self_heal_ast"
+      }
+    },
+    {
+      "type": "Action.Submit",
+      "id": "keep_quarantined",
+      "title": "Keep Quarantined",
+      "style": "destructive",
+      "data": {
+        "decision": "KeepQuarantined",
+        "action": "keep_quarantined",
+        "target_id": "${target_id}",
+        "vm_id": "${vm_id}",
+        "state": "${state}",
+        "blake3_fingerprint": "${blake3_fingerprint}",
+        "failure_rate": "${failure_rate}",
+        "lockout_id": "${lockout_id}",
+        "nonce": "${nonce}",
+        "healer_tool": "none"
+      }
+    }
+  ]
+}

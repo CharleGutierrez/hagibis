@@ -11,6 +11,9 @@
 #      - hgb_mojo_compact_ast_vectors
 #      - hgb_mojo_thermal_batch_threshold
 #      - hgb_mojo_route_tensor_batch
+#      - hgb_mojo_compile_ast_weights
+#      - hgb_mojo_eval_weight_tensor_healing
+#      - hgb_mojo_quantized_match_top_k
 #      - hgb_mojo_pid_hysteresis_step
 #      - hgb_mojo_spsc_ring_drain
 #      - hgb_mojo_pid_get_state
@@ -21,6 +24,7 @@
 #      - Thermal-aware batch thresholding (nominal, warning, critical).
 #      - PID adaptive hysteresis state machine transitions and integral clamping.
 #      - Zero-copy lock-free SPSC ring buffer drainage with ABI verification.
+#      - Deterministic neural compaction & pre-compiled INT8 weight tensor evaluation (Test 6).
 #   4. High-throughput throughput benchmarks (Mops/sec and GFLOPS).
 # ==============================================================================
 set -euo pipefail
@@ -124,6 +128,40 @@ npu.hgb_mojo_route_tensor_batch.argtypes = [
     ctypes.c_float
 ]
 npu.hgb_mojo_route_tensor_batch.restype = ctypes.c_int32
+
+npu.hgb_mojo_compile_ast_weights.argtypes = [
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.c_ssize_t,
+    ctypes.c_ssize_t,
+    ctypes.POINTER(ctypes.c_int8),
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_uint64),
+]
+npu.hgb_mojo_compile_ast_weights.restype = ctypes.c_int32
+
+npu.hgb_mojo_eval_weight_tensor_healing.argtypes = [
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_int8),
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.c_ssize_t,
+    ctypes.c_ssize_t,
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_int32),
+    ctypes.POINTER(ctypes.c_float),
+]
+npu.hgb_mojo_eval_weight_tensor_healing.restype = ctypes.c_int32
+
+npu.hgb_mojo_quantized_match_top_k.argtypes = [
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_int8),
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.c_ssize_t,
+    ctypes.c_ssize_t,
+    ctypes.c_ssize_t,
+    ctypes.POINTER(ctypes.c_int32),
+    ctypes.POINTER(ctypes.c_float),
+]
+npu.hgb_mojo_quantized_match_top_k.restype = ctypes.c_int32
 
 # Configure Governor function signatures
 gov.hgb_mojo_pid_hysteresis_step.argtypes = [ctypes.c_double, ctypes.c_double]
@@ -329,7 +367,134 @@ if os.path.exists(ring_path):
     os.remove(ring_path)
 
 # ==============================================================================
-# 6. High-Throughput Benchmarking
+# 6. Deterministic Neural Compaction & Pre-Compiled AST Weight Tensors
+# ==============================================================================
+print_header("Test 6: Deterministic Neural Compaction & Pre-Compiled Weight Tensors")
+
+import random
+
+WT_PATTERNS = 1000
+WT_DIM = 128
+rng = random.Random(20261130)
+emb_list = []
+for r in range(WT_PATTERNS):
+    for j in range(WT_DIM):
+        if (r + j) % 13 == 0:
+            emb_list.append(4e-5 if (j % 2 == 0) else -6e-5)  # sub-threshold noise (< 1e-4)
+        else:
+            emb_list.append(math.sin((r + 1) * 0.13 + j * 0.07) + rng.gauss(0.0, 0.35))
+
+c_emb = (ctypes.c_float * (WT_PATTERNS * WT_DIM))(*emb_list)
+c_q_a = (ctypes.c_int8 * (WT_PATTERNS * WT_DIM))()
+c_s_a = (ctypes.c_float * WT_PATTERNS)()
+c_chk_a = ctypes.c_uint64(0)
+
+c_q_b = (ctypes.c_int8 * (WT_PATTERNS * WT_DIM))()
+c_s_b = (ctypes.c_float * WT_PATTERNS)()
+c_chk_b = ctypes.c_uint64(0)
+
+ret_a = npu.hgb_mojo_compile_ast_weights(c_emb, WT_PATTERNS, WT_DIM, c_q_a, c_s_a, ctypes.byref(c_chk_a))
+ret_b = npu.hgb_mojo_compile_ast_weights(c_emb, WT_PATTERNS, WT_DIM, c_q_b, c_s_b, ctypes.byref(c_chk_b))
+
+test("Weight Tensor Compile Return Count (1,000 patterns)", ret_a == WT_PATTERNS and ret_b == WT_PATTERNS, f"compiled={ret_a}")
+test(
+    "Deterministic Bitwise Compilation (Checksum & Byte Slab Match)",
+    c_chk_a.value != 0 and c_chk_a.value == c_chk_b.value and bytes(c_q_a) == bytes(c_q_b) and bytes(c_s_a) == bytes(c_s_b),
+    f"checksum=0x{c_chk_a.value:016x}",
+)
+
+# Verify sub-threshold noise (< 1e-4) was pruned to 0 in quantized weights
+noise_pruned_ok = all(
+    c_q_a[r * WT_DIM + j] == 0
+    for r in range(WT_PATTERNS)
+    for j in range(WT_DIM)
+    if (r + j) % 13 == 0
+)
+test("Deterministic Noise Pruning (< 1e-4 -> INT8 0)", noise_pruned_ok)
+
+# Verify accuracy correlation (Pearson r > 0.99) vs exact float32 cosine similarity
+target_idx = 423
+query_vec = [
+    (0.0 if abs(emb_list[target_idx * WT_DIM + j]) < 1e-4 else emb_list[target_idx * WT_DIM + j])
+    + rng.gauss(0.0, 0.03)
+    for j in range(WT_DIM)
+]
+c_query = (ctypes.c_float * WT_DIM)(*query_vec)
+out_scores = (ctypes.c_float * WT_PATTERNS)()
+best_idx = ctypes.c_int32(-1)
+best_score = ctypes.c_float(0.0)
+
+eval_ret = npu.hgb_mojo_eval_weight_tensor_healing(
+    c_query,
+    c_q_a,
+    c_s_a,
+    WT_PATTERNS,
+    WT_DIM,
+    out_scores,
+    ctypes.byref(best_idx),
+    ctypes.byref(best_score),
+)
+test("Weight Tensor Healing Eval Return & Top-1 Match", eval_ret == WT_PATTERNS and best_idx.value == target_idx, f"best_idx={best_idx.value}, score={best_score.value:.6f}")
+
+exact_f32_scores = []
+q_norm = math.sqrt(sum(x * x for x in query_vec))
+for r in range(WT_PATTERNS):
+    row = [0.0 if abs(emb_list[r * WT_DIM + j]) < 1e-4 else emb_list[r * WT_DIM + j] for j in range(WT_DIM)]
+    rn = math.sqrt(sum(x * x for x in row))
+    dot = sum(query_vec[j] * row[j] for j in range(WT_DIM))
+    exact_f32_scores.append(dot / (q_norm * rn))
+
+quant_scores = [out_scores[r] for r in range(WT_PATTERNS)]
+mean_e = sum(exact_f32_scores) / WT_PATTERNS
+mean_q = sum(quant_scores) / WT_PATTERNS
+cov = sum((e - mean_e) * (q - mean_q) for e, q in zip(exact_f32_scores, quant_scores))
+std_e = math.sqrt(sum((e - mean_e) ** 2 for e in exact_f32_scores))
+std_q = math.sqrt(sum((q - mean_q) ** 2 for q in quant_scores))
+pearson_r = cov / (std_e * std_q)
+max_delta = max(abs(e - q) for e, q in zip(exact_f32_scores, quant_scores))
+test("Quantized vs Float32 Pearson Correlation (r > 0.99)", pearson_r > 0.99 and max_delta < 0.02, f"r={pearson_r:.6f}, max_delta={max_delta:.6f}")
+
+# Verify deterministic tie-breaking & top-K canonical matching
+tie_emb = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+]
+c_tie_emb = (ctypes.c_float * 32)(*tie_emb)
+c_tie_q = (ctypes.c_int8 * 32)()
+c_tie_s = (ctypes.c_float * 4)()
+c_tie_chk = ctypes.c_uint64(0)
+npu.hgb_mojo_compile_ast_weights(c_tie_emb, 4, 8, c_tie_q, c_tie_s, ctypes.byref(c_tie_chk))
+
+c_tie_query = (ctypes.c_float * 8)(1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+top_k_idx = (ctypes.c_int32 * 3)()
+top_k_scr = (ctypes.c_float * 3)()
+tk_ret = npu.hgb_mojo_quantized_match_top_k(c_tie_query, c_tie_q, c_tie_s, 4, 8, 3, top_k_idx, top_k_scr)
+test(
+    "Canonical Top-K Tie-Breaking (Lowest Index Priority)",
+    tk_ret == 3 and [top_k_idx[0], top_k_idx[1], top_k_idx[2]] == [0, 1, 3],
+    f"top3_indices={[top_k_idx[0], top_k_idx[1], top_k_idx[2]]}",
+)
+
+# Sub-millisecond benchmark across 1,000 compiled AST weight tensors
+for _ in range(50):
+    npu.hgb_mojo_eval_weight_tensor_healing(
+        c_query, c_q_a, c_s_a, WT_PATTERNS, WT_DIM, None, ctypes.byref(best_idx), ctypes.byref(best_score)
+    )
+
+wt_iters = 1000
+t0 = time.perf_counter()
+for _ in range(wt_iters):
+    npu.hgb_mojo_eval_weight_tensor_healing(
+        c_query, c_q_a, c_s_a, WT_PATTERNS, WT_DIM, None, ctypes.byref(best_idx), ctypes.byref(best_score)
+    )
+t1 = time.perf_counter()
+wt_eval_us = ((t1 - t0) / wt_iters) * 1e6
+test("Sub-Millisecond 1,000-Tensor Eval SLA (< 1,000 µs)", wt_eval_us < 1000.0, f"latency={wt_eval_us:.2f} µs")
+
+# ==============================================================================
+# 7. High-Throughput Benchmarking
 # ==============================================================================
 print_header("High-Throughput Performance Benchmarks")
 
@@ -397,6 +562,11 @@ print(f"    Iterations:  {pid_iters:,}")
 print(f"    Elapsed:     {pid_elapsed*1000:.2f} ms")
 print(f"    Throughput:  {pid_ops_per_sec:,.0f} steps/sec ({pid_ops_per_sec/1e6:.2f} Msteps/s)")
 print(f"    Latency:     {pid_latency_ns:.1f} ns / step (< 1 µs SLA)")
+
+print(f"\n{MAGENTA}{BOLD}⚡ [BENCHMARK] Pre-Compiled Weight Tensor Healing (1,000 x 128-D INT8):{RESET}")
+print(f"    Iterations:  {wt_iters:,}")
+print(f"    Latency:     {wt_eval_us:.2f} µs / 1,000-tensor lookup (< 1,000 µs SLA)")
+print(f"    Throughput:  {(WT_PATTERNS / (wt_eval_us * 1e-6)):,.0f} tensor rows/sec")
 
 print(f"\n{CYAN}{BOLD}========================================================================{RESET}")
 print(f"{GREEN}{BOLD}✔ ALL {passed_tests}/{total_tests} TESTS PASSED SUCCESSFULLY!{RESET}")

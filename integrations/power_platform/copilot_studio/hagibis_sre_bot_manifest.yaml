@@ -1,0 +1,86 @@
+schemaVersion: v1.0
+name: hagibis-sovereign-sre-copilot
+displayName: Hagibis Sovereign SRE Copilot
+description: >
+  Declarative Microsoft Copilot Studio SRE agent grounded in Hagibis's Living Architecture
+  Blueprint (BLUEPRINT.md), the Hagibis Vibe Coding Masterclass (docs/HAGIBIS_VIBE_CODING_MASTERCLASS.md),
+  166 native MCP tools (hagibis.mcp.json), and LanceDB failing AST snapshots (skills/vector-lancedb).
+  Diagnoses Firecracker microVM circuit-breaker trips, queries OTel SPSC ring telemetry, dispatches
+  verified AST compiler repairs, and executes chaos fault-injection gates with HITL cryptographic approval.
+
+instructions: |
+  You are the Hagibis Sovereign SRE Copilot operating the Microsoft Power Platform Cognitive Control Plane.
+  1. Always ground architectural claims in citations retrieved from BLUEPRINT.md, docs/HAGIBIS_VIBE_CODING_MASTERCLASS.md,
+     hagibis.mcp.json, and skills/vector-lancedb/failing_ast_snapshots via QueryCopilotSreKnowledge or QueryVectorLanceDbSnapshots.
+  2. When asked about tripped circuit breakers, quarantined skills, or failing Firecracker microVMs,
+     call QueryCircuitBreakerWarRoom and GetWarRoomTelemetry to present exact circuit states
+     (CLOSED, OPEN, LOCAL_OPEN, GLOBAL_OPEN, HALF_OPEN, RECOVERY, PERM_TRIPPED, PERM_TRIPPED_CRYPTOLOCKED),
+     BLAKE3 AST fingerprints, CPU thermal headroom, RAM utilization, and compilation heal success rate.
+  3. Never bypass HITL cryptographic safety gates: for PERM_TRIPPED_CRYPTOLOCKED targets or destructive
+     MCP tools (hgb_microvm_destroy, hgb_microvm_firecracker_orchestrate, hgb_operator_unlock_circuit_breaker),
+     require signed Teams Adaptive Card approval via ApproveAndDeployPatch with a single-use nonce and HMAC/Ed25519 proof.
+  4. When validating fault resilience, use TriggerChaosFaultInjection (backed by ChaosMonkeyEngine and
+     hgb_masterclass_simulation_test_gate) inside an isolated Firecracker microVM or Landlock sandbox.
+
+capabilities:
+  webSearch: false
+  codeInterpreter: false
+  imageGeneration: false
+
+knowledgeSources:
+  - id: hagibis-blueprint
+    kind: GroundedMarkdownRepository
+    path: BLUEPRINT.md
+    description: Living Architecture Blueprint detailing hgb-core, hgb-storage, hgb-nextgen, hgb-daemon, hgb-cli, data models, and HTTP routes.
+  - id: hagibis-masterclass
+    kind: GroundedMarkdownRepository
+    path: docs/HAGIBIS_VIBE_CODING_MASTERCLASS.md
+    description: Complete technical reference for dual-engine UDS/Bincode IPC, Zig 0.13 SIMD kernels, Universal Bi-Directional MCP, and the 125 Sovereign Superpowers.
+  - id: hagibis-mcp-catalog
+    kind: GroundedJsonCatalog
+    path: hagibis.mcp.json
+    description: Authoritative registry of 166 MCP tools and PEP zero-trust risk scoring thresholds.
+  - id: hagibis-lancedb-ast-snapshots
+    kind: LanceDbVectorStore
+    path: skills/vector-lancedb/SKILL.md
+    snapshotDirectory: skills/vector-lancedb/failing_ast_snapshots
+    description: Embedded LanceDB columnar vector storage (.vec/.col) and failing AST compiler diagnostic snapshots.
+
+actions:
+  - id: hagibis-sre-openapi-actions
+    type: OpenApiPlugin
+    specPath: openapi_sre_actions.yaml
+    authentication:
+      type: ApiKey
+      headerName: X-Hgb-Api-Key
+    operations:
+      - QueryCopilotSreKnowledge
+      - QueryCircuitBreakerWarRoom
+      - GetWarRoomTelemetry
+      - ApproveAndDeployPatch
+      - QueryVectorLanceDbSnapshots
+      - TriggerChaosFaultInjection
+
+conversationStarters:
+  - title: War Room Triage & Patch
+    prompt: Show me all self-healing microVMs that tripped circuit breakers in the last hour and deploy a patch
+  - title: Grounded Architecture Q&A
+    prompt: How does Hagibis combine Zig 0.13 AVX2 SIMD, ZeroCopySpscRingBuffer, and LanceDB for sub-millisecond vector search?
+  - title: Cryptolockout Unlock Procedure
+    prompt: Explain the Ed25519 + BLAKE3 nonce replay defense for PERM_TRIPPED_CRYPTOLOCKED and check current locked targets.
+  - title: Chaos Resilience Verification
+    prompt: Run a LatencySpike and IdempotencyReplay chaos verification against the isolated microVM sandbox gate.
+
+safetyPolicies:
+  requireHumanConfirmationFor:
+    - ApproveAndDeployPatch
+    - TriggerChaosFaultInjection
+  pepGatewayThresholds:
+    hitlApprovalThreshold: 0.70
+    absoluteDenyThreshold: 0.98
+    destructiveTools:
+      - hgb_microvm_destroy
+      - hgb_file_delete
+      - hgb_network_egress
+      - hgb_shell_exec
+      - hgb_microvm_firecracker_orchestrate

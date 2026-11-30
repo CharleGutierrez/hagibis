@@ -2397,4 +2397,15 @@ pub use mojo_governor_bridge::{
     MojoGovernorAction, MojoGovernorBridge, MojoTuningDecision,
 };
 
+// Enterprise Microsoft Power Platform Cognitive Control Plane Bridge
+pub mod power_platform_bridge;
+pub use power_platform_bridge::{
+    ApprovalCallbackRequest, ApprovalExecutionReceipt, CircuitBreakerRecordInput,
+    CircuitBreakerTargetView, CopilotSreQueryResponse, GroundedCitation,
+    NlWarRoomQueryRequest, NlWarRoomQueryResponse, OtelWarRoomSummary,
+    ParsedWarRoomIntent, PatchDispatchReceipt, PowerPlatformConfig,
+    PowerPlatformControlPlane, SelectedMcpTool, WarRoomTelemetryPoint,
+    WarRoomTelemetryResponse,
+};
+
 

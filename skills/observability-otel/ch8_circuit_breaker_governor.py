@@ -43,6 +43,8 @@ import os
 import sys
 import time
 import json
+import hmac
+import uuid
 import random
 import hashlib
 import shutil
@@ -81,6 +83,8 @@ DEFAULT_QUARANTINE_DIR = Path(os.environ.get("HGB_QUARANTINE_DIR", DEFAULT_STATE
 DEFAULT_REGISTRY_PATH = Path(os.environ.get("HGB_CB_REGISTRY", DEFAULT_STATE_DIR / "circuit_breaker_registry.json"))
 DEFAULT_WEBHOOK_URL = os.environ.get("HGB_WEBHOOK_URL", "http://127.0.0.1:8083/api/v1/alerts")
 DEFAULT_WEBHOOK_SINK = Path(os.environ.get("HGB_WEBHOOK_SINK", "/tmp/hgb_quarantine_webhook_events.jsonl"))
+DEFAULT_POWER_AUTOMATE_WEBHOOK_URL = os.environ.get("HGB_POWER_AUTOMATE_WEBHOOK_URL", "")
+DEFAULT_POWER_AUTOMATE_SINK = Path(os.environ.get("HGB_POWER_AUTOMATE_SINK", "/tmp/hgb_power_automate_events.jsonl"))
 
 DEFAULT_MAX_CONSECUTIVE_FAILURES = int(os.environ.get("HGB_CB_MAX_FAILURES", 3))
 DEFAULT_T0 = float(os.environ.get("HGB_CB_T0", 1.0))
@@ -1286,7 +1290,9 @@ class AutonomicCircuitBreakerGovernor:
         pid_setpoint: float = DEFAULT_PID_SETPOINT,
         pid_trip_threshold: float = DEFAULT_PID_TRIP_THRESHOLD,
         pid_i_min: float = DEFAULT_PID_IMIN,
-        pid_i_max: float = DEFAULT_PID_IMAX
+        pid_i_max: float = DEFAULT_PID_IMAX,
+        power_automate_webhook_url: Optional[str] = None,
+        power_automate_sink: Optional[Union[str, Path]] = None,
     ):
         self.state_dir = Path(state_dir) if state_dir else DEFAULT_STATE_DIR
         self.quarantine_dir = Path(quarantine_dir) if quarantine_dir else DEFAULT_QUARANTINE_DIR
@@ -1294,6 +1300,15 @@ class AutonomicCircuitBreakerGovernor:
         self.lockouts_dir = self.state_dir / "lockouts"
         self.webhook_url = webhook_url or DEFAULT_WEBHOOK_URL
         self.webhook_sink = Path(webhook_sink) if webhook_sink else DEFAULT_WEBHOOK_SINK
+        self.power_automate_webhook_url = (
+            power_automate_webhook_url
+            if power_automate_webhook_url is not None
+            else os.environ.get("HGB_POWER_AUTOMATE_WEBHOOK_URL", DEFAULT_POWER_AUTOMATE_WEBHOOK_URL)
+        )
+        env_pa_sink = os.environ.get("HGB_POWER_AUTOMATE_SINK")
+        self.power_automate_sink = Path(power_automate_sink) if power_automate_sink else (
+            Path(env_pa_sink) if env_pa_sink else DEFAULT_POWER_AUTOMATE_SINK
+        )
         self.max_failures = max(1, max_consecutive_failures)
         self.t0 = float(t0)
         self.t_max = float(t_max)
@@ -1332,6 +1347,8 @@ class AutonomicCircuitBreakerGovernor:
         self.lockouts_dir.mkdir(parents=True, exist_ok=True)
         if self.webhook_sink.parent:
             self.webhook_sink.parent.mkdir(parents=True, exist_ok=True)
+        if self.power_automate_sink.parent:
+            self.power_automate_sink.parent.mkdir(parents=True, exist_ok=True)
 
     def _init_governor_keypair(self) -> None:
         """Initializes or loads persistent Ed25519 signing keypair for the governor."""
@@ -2655,21 +2672,125 @@ class AutonomicCircuitBreakerGovernor:
         return manifest
 
     # --------------------------------------------------------------------------
-    # Webhook Alert Dispatcher
+    # Webhook & Microsoft Power Automate / Teams Adaptive Card Dispatcher
     # --------------------------------------------------------------------------
-    def dispatch_webhook_alert(self, event_type: str, payload: Dict[str, Any]) -> bool:
+    @staticmethod
+    def build_power_automate_adaptive_card_payload(
+        event_type: str,
+        skill_id: str,
+        circuit_state: str = "OPEN",
+        failure_rate: float = 0.0,
+        blake3_fingerprint: str = "",
+        error_trace: str = "",
+        proposed_patch_diff: str = "",
+        vm_id: Optional[str] = None,
+        lockout_id: Optional[str] = None,
+        quarantine_path: Optional[str] = None,
+        quarantine_reason: Optional[str] = None,
+        nonce: Optional[str] = None,
+        hmac_secret: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return build_power_automate_adaptive_card_payload(
+            event_type=event_type,
+            skill_id=skill_id,
+            circuit_state=circuit_state,
+            failure_rate=failure_rate,
+            blake3_fingerprint=blake3_fingerprint,
+            error_trace=error_trace,
+            proposed_patch_diff=proposed_patch_diff,
+            vm_id=vm_id,
+            lockout_id=lockout_id,
+            quarantine_path=quarantine_path,
+            quarantine_reason=quarantine_reason,
+            nonce=nonce,
+            hmac_secret=hmac_secret,
+        )
+
+    def _emit_quarantine_webhook(self, event_type: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        skill_id = str(payload.get("skill_id") or "unknown_target")
+        rec = self._registry.get(skill_id)
+
+        circuit_state = str(
+            payload.get("circuit_state")
+            or (rec.state.value if rec else CircuitState.OPEN.value)
+        )
+        failure_rate = float(
+            payload.get("failure_rate")
+            if payload.get("failure_rate") is not None
+            else (rec.failure_rate if rec else 0.0)
+        )
+        lockout_id = str(
+            payload.get("lockout_id")
+            or (rec.lockout_id if rec and rec.lockout_id else "")
+        )
+        lockout_receipt = payload.get("lockout_receipt") or (rec.lockout_receipt if rec else None) or {}
+        blake3_fp = str(
+            payload.get("blake3_fingerprint")
+            or lockout_receipt.get("blake3_fingerprint")
+            or (rec.last_ast_fingerprint if rec and rec.last_ast_fingerprint else "")
+        )
+        error_trace = str(
+            payload.get("error_trace")
+            or payload.get("trip_reason")
+            or payload.get("reason")
+            or (rec.quarantine_reason if rec and rec.quarantine_reason else "")
+        )
+        quarantine_path = str(
+            payload.get("quarantine_path")
+            or (rec.quarantine_path if rec and rec.quarantine_path else "")
+        )
+        quarantine_reason = str(
+            payload.get("trip_reason")
+            or payload.get("reason")
+            or (rec.quarantine_reason if rec and rec.quarantine_reason else error_trace)
+        )
+
+        pa_bundle = build_power_automate_adaptive_card_payload(
+            event_type=event_type,
+            skill_id=skill_id,
+            circuit_state=circuit_state,
+            failure_rate=failure_rate,
+            blake3_fingerprint=blake3_fp,
+            error_trace=error_trace,
+            proposed_patch_diff=str(payload.get("proposed_patch_diff") or ""),
+            vm_id=payload.get("vm_id"),
+            lockout_id=lockout_id,
+            quarantine_path=quarantine_path,
+            quarantine_reason=quarantine_reason,
+        )
+
+        iso_now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         envelope = {
             "version": "2.0",
             "event": event_type,
-            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            **payload
+            "timestamp": iso_now,
+            **payload,
+            "vm_id": pa_bundle["power_automate_event"]["vm_id"],
+            "circuit_state": circuit_state,
+            "failure_rate": failure_rate,
+            "blake3_fingerprint": pa_bundle["power_automate_event"]["blake3_fingerprint"],
+            "power_automate_event": pa_bundle["power_automate_event"],
+            "adaptive_card": pa_bundle["adaptive_card"],
         }
+
         try:
             with open(self.webhook_sink, "a", encoding="utf-8") as sink_f:
                 sink_f.write(json.dumps(envelope) + "\n")
         except Exception:
             pass
 
+        pa_sink_path = Path(
+            os.environ.get("HGB_POWER_AUTOMATE_SINK", str(self.power_automate_sink))
+        )
+        try:
+            if pa_sink_path.parent:
+                pa_sink_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(pa_sink_path, "a", encoding="utf-8") as pa_f:
+                pa_f.write(json.dumps(envelope) + "\n")
+        except Exception:
+            pass
+
+        delivered_primary = False
         try:
             req = urllib.request.Request(
                 self.webhook_url,
@@ -2678,9 +2799,40 @@ class AutonomicCircuitBreakerGovernor:
                 method="POST"
             )
             with urllib.request.urlopen(req, timeout=2.0) as resp:
-                return 200 <= resp.status < 300
+                delivered_primary = 200 <= resp.status < 300
         except Exception:
-            return False
+            delivered_primary = False
+
+        delivered_power_automate = False
+        pa_url = os.environ.get("HGB_POWER_AUTOMATE_WEBHOOK_URL") or self.power_automate_webhook_url
+        if pa_url:
+            try:
+                sig_hex = pa_bundle["power_automate_event"]["hmac_sha256"]
+                pa_req = urllib.request.Request(
+                    pa_url,
+                    data=json.dumps(envelope).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "User-Agent": "Hagibis-PowerAutomate-Governor/2.0",
+                        "X-PowerAutomate-Signature": f"sha256={sig_hex}",
+                        "X-Hgb-Nonce": pa_bundle["power_automate_event"]["nonce"],
+                    },
+                    method="POST"
+                )
+                with urllib.request.urlopen(pa_req, timeout=2.0) as pa_resp:
+                    delivered_power_automate = 200 <= pa_resp.status < 300
+            except Exception:
+                delivered_power_automate = False
+
+        return {
+            "delivered_primary": delivered_primary,
+            "delivered_power_automate": delivered_power_automate,
+            "envelope": envelope,
+        }
+
+    def dispatch_webhook_alert(self, event_type: str, payload: Dict[str, Any]) -> bool:
+        result = self._emit_quarantine_webhook(event_type, payload)
+        return bool(result["delivered_primary"] or result["delivered_power_automate"])
 
     # --------------------------------------------------------------------------
     # Persistence
@@ -2756,6 +2908,182 @@ class AutonomicCircuitBreakerGovernor:
 # Top-Level Functional API & Quorum Validation Helpers
 # ==============================================================================
 
+def build_power_automate_adaptive_card_payload(
+    event_type: str,
+    skill_id: str,
+    circuit_state: str = "OPEN",
+    failure_rate: float = 0.0,
+    blake3_fingerprint: str = "",
+    error_trace: str = "",
+    proposed_patch_diff: str = "",
+    vm_id: Optional[str] = None,
+    lockout_id: Optional[str] = None,
+    quarantine_path: Optional[str] = None,
+    quarantine_reason: Optional[str] = None,
+    nonce: Optional[str] = None,
+    hmac_secret: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Constructs a Power Automate Cloud Flow event envelope and Microsoft Teams
+    Adaptive Card v1.5 payload matching `circuit_breaker_approval_card.json`.
+    """
+    clean_target = "".join(c if (c.isalnum() or c in "-_") else "_" for c in skill_id)
+    resolved_vm_id = vm_id or f"fc-{clean_target}"
+    resolved_nonce = nonce or f"pa_{int(time.time() * 1000)}_{uuid.uuid4().hex[:10]}"
+
+    if not blake3_fingerprint:
+        seed_bytes = f"{skill_id}|{circuit_state}|{error_trace}".encode("utf-8")
+        if _HAS_NATIVE_BLAKE3:
+            blake3_fingerprint = "blake3:" + _native_blake3.blake3(seed_bytes).hexdigest()
+        else:
+            blake3_fingerprint = "sha256:" + hashlib.sha256(seed_bytes).hexdigest()
+
+    trace_snippet = (error_trace or quarantine_reason or "Circuit breaker tripped").strip()
+    patch_diff = (proposed_patch_diff or "").strip() or (
+        f"--- a/{clean_target}.rs\n"
+        f"+++ b/{clean_target}.rs\n"
+        f"@@ -1,3 +1,5 @@\n"
+        f"+// Hagibis Autonomous AST Remediation Candidate\n"
+        f"+// Fault: {trace_snippet[:120]}\n"
+        f"+pub fn heal_guard_probe() -> bool {{ true }}\n"
+    )
+    failure_pct_str = f"{round(float(failure_rate) * 100.0, 1)}%"
+    iso_now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    secret = (
+        hmac_secret
+        or os.environ.get("HGB_POWER_AUTOMATE_SECRET")
+        or os.environ.get("HGB_WEBHOOK_SECRET")
+        or "hagibis-power-platform-control-plane-secret"
+    )
+    canonical = f"EVENT:{event_type}:{skill_id}:{circuit_state}:{resolved_nonce}".encode("utf-8")
+    sig_hex = hmac.new(secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+
+    adaptive_card = {
+        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+        "type": "AdaptiveCard",
+        "version": "1.5",
+        "speak": f"Hagibis circuit breaker {circuit_state} on target {skill_id} ({resolved_vm_id}).",
+        "body": [
+            {
+                "type": "Container",
+                "style": "attention",
+                "bleed": True,
+                "items": [
+                    {
+                        "type": "TextBlock",
+                        "text": "HAGIBIS AUTONOMOUS WAR ROOM // CIRCUIT BREAKER INTERVENTION",
+                        "size": "Small",
+                        "weight": "Bolder",
+                        "color": "Attention"
+                    },
+                    {
+                        "type": "TextBlock",
+                        "text": f"Remediation Approval Required: {skill_id}",
+                        "size": "Large",
+                        "weight": "Bolder",
+                        "wrap": True
+                    }
+                ]
+            },
+            {
+                "type": "FactSet",
+                "facts": [
+                    {"title": "target_id", "value": skill_id},
+                    {"title": "vm_id", "value": resolved_vm_id},
+                    {"title": "state", "value": circuit_state},
+                    {"title": "blake3_fingerprint", "value": blake3_fingerprint},
+                    {"title": "failure_rate", "value": failure_pct_str},
+                    {"title": "lockout_id", "value": lockout_id or ""},
+                    {"title": "nonce", "value": resolved_nonce}
+                ]
+            },
+            {
+                "type": "TextBlock",
+                "text": "Intercepted Compiler / MicroVM Stack Trace",
+                "weight": "Bolder"
+            },
+            {
+                "type": "CodeBlock",
+                "codeSnippet": trace_snippet,
+                "language": "Rust",
+                "startLineNumber": 1
+            },
+            {
+                "type": "TextBlock",
+                "text": "Proposed Autonomous AST Patch Diff (hgb_compiler_self_heal_ast)",
+                "weight": "Bolder"
+            },
+            {
+                "type": "CodeBlock",
+                "codeSnippet": patch_diff,
+                "language": "PlainText",
+                "startLineNumber": 1
+            }
+        ],
+        "actions": [
+            {
+                "type": "Action.Submit",
+                "id": "approve_trigger_healer",
+                "title": "Approve & Trigger Healer",
+                "style": "positive",
+                "data": {
+                    "decision": "Approved",
+                    "action": "approve_and_trigger_healer",
+                    "target_id": skill_id,
+                    "vm_id": resolved_vm_id,
+                    "state": circuit_state,
+                    "blake3_fingerprint": blake3_fingerprint,
+                    "failure_rate": failure_pct_str,
+                    "lockout_id": lockout_id or "",
+                    "nonce": resolved_nonce,
+                    "healer_tool": "hgb_compiler_self_heal_ast"
+                }
+            },
+            {
+                "type": "Action.Submit",
+                "id": "keep_quarantined",
+                "title": "Keep Quarantined",
+                "style": "destructive",
+                "data": {
+                    "decision": "KeepQuarantined",
+                    "action": "keep_quarantined",
+                    "target_id": skill_id,
+                    "vm_id": resolved_vm_id,
+                    "state": circuit_state,
+                    "blake3_fingerprint": blake3_fingerprint,
+                    "failure_rate": failure_pct_str,
+                    "lockout_id": lockout_id or "",
+                    "nonce": resolved_nonce,
+                    "healer_tool": "none"
+                }
+            }
+        ]
+    }
+
+    power_automate_event = {
+        "schema_version": "1.0",
+        "event_type": event_type,
+        "target_id": skill_id,
+        "vm_id": resolved_vm_id,
+        "state": circuit_state,
+        "blake3_fingerprint": blake3_fingerprint,
+        "failure_rate": round(float(failure_rate), 4),
+        "lockout_id": lockout_id or "",
+        "quarantine_path": quarantine_path or "",
+        "quarantine_reason": quarantine_reason or trace_snippet,
+        "nonce": resolved_nonce,
+        "proposed_patch_diff": patch_diff,
+        "timestamp": iso_now,
+        "hmac_sha256": sig_hex,
+    }
+
+    return {
+        "power_automate_event": power_automate_event,
+        "adaptive_card": adaptive_card,
+    }
+
+
 def validate_mesh_quorum(
     skill_id: str,
     proposed_state: Union[CircuitState, str],
@@ -2814,6 +3142,8 @@ def create_governor_from_env() -> AutonomicCircuitBreakerGovernor:
     anomaly_th = float(os.environ.get("HGB_CB_ANOMALY_THRESHOLD", DEFAULT_ANOMALY_THRESHOLD))
     recovery_th = int(os.environ.get("HGB_CB_RECOVERY_THRESHOLD", DEFAULT_RECOVERY_THRESHOLD))
     lancedb_dir = os.environ.get("HGB_LANCEDB_DIR")
+    pa_webhook_url = os.environ.get("HGB_POWER_AUTOMATE_WEBHOOK_URL")
+    pa_sink = os.environ.get("HGB_POWER_AUTOMATE_SINK")
 
     return AutonomicCircuitBreakerGovernor(
         state_dir=state_dir,
@@ -2829,7 +3159,9 @@ def create_governor_from_env() -> AutonomicCircuitBreakerGovernor:
         min_events=min_events,
         anomaly_threshold=anomaly_th,
         recovery_threshold=recovery_th,
-        lancedb_dir=lancedb_dir
+        lancedb_dir=lancedb_dir,
+        power_automate_webhook_url=pa_webhook_url,
+        power_automate_sink=pa_sink,
     )
 
 

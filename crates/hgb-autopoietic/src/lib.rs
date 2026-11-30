@@ -16,6 +16,7 @@ pub mod continuous_pgo_bolt_feedback_daemon;
 pub mod static_analysis_fuzzer_healer;
 pub mod provenance_merkle_ledger;
 pub mod pid_hysteresis_quarantine;
+pub mod enterprise_compliance_governor;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -71,6 +72,13 @@ pub use pid_hysteresis_quarantine::{
     DEFAULT_MIN_EXPLORATION_BUDGET, DEFAULT_OSCILLATION_PENALTY, DEFAULT_PID_IMAX,
     DEFAULT_PID_IMIN, DEFAULT_PID_KD, DEFAULT_PID_KI, DEFAULT_PID_KP, DEFAULT_PID_SETPOINT,
     DEFAULT_QUARANTINE_DIR,
+};
+pub use enterprise_compliance_governor::{
+    ComplianceGovernorConfig, ComplianceGovernorError, ComplianceProofRecord,
+    ComplianceSeverity, ComplianceVerdict, EnterpriseComplianceGovernor,
+    GovernedPatchOutcome, OracleAuditLedgerRecord, OraclePolicyVerdict,
+    OrganizationalPolicyRule, PatchGovernanceSubmission, PatchProvenancePayload,
+    PolicyCheckResult, ProvenanceLedger, DEFAULT_COMPLIANCE_PROOFS_PATH,
 };
 
 /// Zero-Downtime Binary Hot-Swapper using atomic symlinks & connection draining

@@ -1,0 +1,825 @@
+{
+  "swagger": "2.0",
+  "info": {
+    "title": "Hagibis Control Plane",
+    "description": "Enterprise Microsoft Power Platform Custom Connector for Hagibis Sovereign AI Microkernel (hgbd), Firecracker MicroVM Circuit Breakers, OpenTelemetry SPSC Ring Telemetry, Autonomous AST Healer, and LanceDB Grounded SRE Knowledge.",
+    "version": "1.0.0",
+    "contact": {
+      "name": "Hagibis Platform Architecture",
+      "url": "https://hagibis.dev/control-plane",
+      "email": "sre-control-plane@hagibis.local"
+    }
+  },
+  "host": "control-plane.hagibis.local:8083",
+  "basePath": "/",
+  "schemes": [
+    "https",
+    "http"
+  ],
+  "consumes": [
+    "application/json"
+  ],
+  "produces": [
+    "application/json"
+  ],
+  "x-ms-connector-metadata": [
+    {
+      "propertyName": "Website",
+      "propertyValue": "https://hagibis.dev"
+    },
+    {
+      "propertyName": "Privacy policy",
+      "propertyValue": "https://hagibis.dev/security/zero-trust-pep"
+    },
+    {
+      "propertyName": "Categories",
+      "propertyValue": "IT Operations;AI;DevOps;Security"
+    }
+  ],
+  "securityDefinitions": {
+    "api_key": {
+      "type": "apiKey",
+      "in": "header",
+      "name": "X-Hgb-Api-Key",
+      "description": "Hagibis Control Plane API Key paired with HMAC-SHA256 request verification headers (X-PowerAutomate-Signature / X-Hgb-Signature)."
+    }
+  },
+  "security": [
+    {
+      "api_key": []
+    }
+  ],
+  "paths": {
+    "/api/v1/power-platform/nl-query": {
+      "post": {
+        "operationId": "QueryCircuitBreakerWarRoom",
+        "summary": "Natural Language War Room Query & Patch Dispatch",
+        "description": "Translates natural-language War Room prompts (e.g., 'Show me all self-healing microVMs that tripped circuit breakers in the last hour and deploy a patch') into circuit-breaker registry lookups, OTel/SPSC ring telemetry snapshots, matched hagibis.mcp.json tools, Teams Adaptive Cards, and autonomous patch remediation dispatches.",
+        "x-ms-summary": "Query War Room via Natural Language",
+        "x-ms-visibility": "important",
+        "parameters": [
+          {
+            "name": "X-Hgb-Signature",
+            "in": "header",
+            "required": false,
+            "type": "string",
+            "x-ms-summary": "HMAC-SHA256 Signature",
+            "x-ms-visibility": "advanced",
+            "description": "Optional sha256=<hex> HMAC signature authenticating mutation policies"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/NlWarRoomQueryRequest"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "War Room query results, matched tripped microVMs/skills, selected MCP tools, OTel metrics, and patch dispatch status",
+            "schema": {
+              "$ref": "#/definitions/NlWarRoomQueryResponse"
+            }
+          },
+          "401": {
+            "description": "HMAC or API key authentication failure"
+          }
+        }
+      }
+    },
+    "/api/v1/power-platform/war-room/telemetry": {
+      "get": {
+        "operationId": "GetWarRoomTelemetry",
+        "summary": "Fetch D3-Ready OTel & SPSC Ring War Room Telemetry",
+        "description": "Returns time-series CPU package thermal telemetry, memory utilization, active circuit-breaker state distribution, SPSC ring buffer depth, and compilation self-healing success rates formatted for D3.js and Power Apps.",
+        "x-ms-summary": "Get War Room Telemetry Series",
+        "x-ms-visibility": "important",
+        "parameters": [
+          {
+            "name": "window_minutes",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "default": 60,
+            "x-ms-summary": "Time Window (Minutes)",
+            "x-ms-visibility": "important",
+            "description": "Lookback time window in minutes (default 60)"
+          },
+          {
+            "name": "target_id",
+            "in": "query",
+            "required": false,
+            "type": "string",
+            "x-ms-summary": "Target MicroVM or Skill ID",
+            "x-ms-visibility": "advanced",
+            "description": "Optional filter for a specific microVM or skill identifier"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "D3-ready War Room telemetry snapshot and time series",
+            "schema": {
+              "$ref": "#/definitions/WarRoomTelemetryResponse"
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/power-platform/approve-patch": {
+      "post": {
+        "operationId": "ApproveAndDeployPatch",
+        "summary": "Approve Teams Adaptive Card & Dispatch Autonomous Compiler Healer",
+        "description": "Validates Microsoft Teams Adaptive Card approval callbacks using constant-time HMAC-SHA256 verification, optional Ed25519 operator signature validation, and single-use nonce replay defense before dispatching remediation to hgb_compiler_self_heal_ast / AutonomousHealingOracle.",
+        "x-ms-summary": "Approve & Deploy Remediation Patch",
+        "x-ms-visibility": "important",
+        "parameters": [
+          {
+            "name": "X-PowerAutomate-Signature",
+            "in": "header",
+            "required": true,
+            "type": "string",
+            "x-ms-summary": "Power Automate HMAC-SHA256 Signature",
+            "x-ms-visibility": "important",
+            "description": "HMAC-SHA256 signature (sha256=<hex>) computed over canonical approval callback payload"
+          },
+          {
+            "name": "X-Hgb-Nonce",
+            "in": "header",
+            "required": false,
+            "type": "string",
+            "x-ms-summary": "Replay Defense Nonce",
+            "x-ms-visibility": "advanced"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/ApprovalCallbackRequest"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Approval verification outcome and autonomous healer patch dispatch receipt",
+            "schema": {
+              "$ref": "#/definitions/ApprovalExecutionReceipt"
+            }
+          },
+          "401": {
+            "description": "Invalid HMAC/Ed25519 signature or nonce replay detected"
+          }
+        }
+      }
+    },
+    "/api/v1/power-platform/copilot-query": {
+      "post": {
+        "operationId": "QueryCopilotSreKnowledge",
+        "summary": "Grounded RAG Search Across Hagibis Architecture & AST Snapshots",
+        "description": "Executes hybrid BM25 + token-cosine retrieval across BLUEPRINT.md, docs/HAGIBIS_VIBE_CODING_MASTERCLASS.md, hagibis.mcp.json tool definitions, and live LanceDB failing AST snapshots for Microsoft Copilot Studio SRE grounding.",
+        "x-ms-summary": "Query Copilot SRE Knowledge Base",
+        "x-ms-visibility": "important",
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/CopilotSreQueryRequest"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Grounded citations with file paths, headings, snippets, relevance scores, and recommended MCP tools",
+            "schema": {
+              "$ref": "#/definitions/CopilotSreQueryResponse"
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/power-platform/triggers/circuit-breaker-tripped": {
+      "post": {
+        "operationId": "OnCircuitBreakerTripped",
+        "summary": "When a Hagibis Circuit Breaker Trips or Quarantines",
+        "description": "Webhook trigger fired by ch8_circuit_breaker_governor.py whenever a Firecracker microVM, WASM kernel, or skill trips OPEN, LOCAL_OPEN, GLOBAL_OPEN, or PERM_TRIPPED_CRYPTOLOCKED.",
+        "x-ms-summary": "When a circuit breaker trips",
+        "x-ms-visibility": "important",
+        "x-ms-trigger": "single",
+        "x-ms-notification-content": {
+          "description": "Enriched circuit breaker trip event with Adaptive Card v1.5 payload",
+          "schema": {
+            "$ref": "#/definitions/CircuitBreakerTrippedWebhookPayload"
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/WebhookSubscriptionRequest"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Webhook trigger subscription registered",
+            "schema": {
+              "$ref": "#/definitions/WebhookSubscriptionReceipt"
+            }
+          },
+          "200": {
+            "description": "Webhook trigger notification schema",
+            "schema": {
+              "$ref": "#/definitions/CircuitBreakerTrippedWebhookPayload"
+            }
+          }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "NlWarRoomQueryRequest": {
+      "type": "object",
+      "required": [
+        "prompt"
+      ],
+      "properties": {
+        "prompt": {
+          "type": "string",
+          "x-ms-summary": "Natural Language War Room Prompt",
+          "description": "Natural language command, e.g. 'Show me all self-healing microVMs that tripped circuit breakers in the last hour and deploy a patch'"
+        },
+        "auto_deploy_patch": {
+          "type": "boolean",
+          "default": false,
+          "x-ms-summary": "Auto Deploy Non-Cryptolocked Patches",
+          "description": "Automatically queue patches when policy permits without blocking on Teams HITL"
+        },
+        "time_window_minutes": {
+          "type": "integer",
+          "x-ms-summary": "Override Time Window (Minutes)",
+          "x-ms-visibility": "advanced"
+        },
+        "target_filter": {
+          "type": "string",
+          "x-ms-summary": "Target Filter",
+          "x-ms-visibility": "advanced"
+        },
+        "operator_id": {
+          "type": "string",
+          "x-ms-summary": "Requesting Operator ID",
+          "x-ms-visibility": "advanced"
+        }
+      }
+    },
+    "CircuitBreakerTargetView": {
+      "type": "object",
+      "properties": {
+        "target_id": {
+          "type": "string"
+        },
+        "vm_id": {
+          "type": "string"
+        },
+        "entity_kind": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "is_quarantined": {
+          "type": "boolean"
+        },
+        "consecutive_failures": {
+          "type": "integer"
+        },
+        "failure_rate": {
+          "type": "number",
+          "format": "double"
+        },
+        "anomaly_score": {
+          "type": "number",
+          "format": "double"
+        },
+        "blake3_fingerprint": {
+          "type": "string"
+        },
+        "lockout_id": {
+          "type": "string"
+        },
+        "quarantine_reason": {
+          "type": "string"
+        },
+        "last_mutation_timestamp": {
+          "type": "number",
+          "format": "double"
+        },
+        "error_trace": {
+          "type": "string"
+        },
+        "proposed_patch_diff": {
+          "type": "string"
+        }
+      }
+    },
+    "SelectedMcpTool": {
+      "type": "object",
+      "properties": {
+        "tool_name": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "relevance_score": {
+          "type": "number",
+          "format": "double"
+        },
+        "reason": {
+          "type": "string"
+        }
+      }
+    },
+    "PatchDispatchReceipt": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string"
+        },
+        "target_id": {
+          "type": "string"
+        },
+        "vm_id": {
+          "type": "string"
+        },
+        "healer_tool": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "requires_human_approval": {
+          "type": "boolean"
+        },
+        "blake3_receipt": {
+          "type": "string"
+        },
+        "queued_at_iso": {
+          "type": "string"
+        }
+      }
+    },
+    "NlWarRoomQueryResponse": {
+      "type": "object",
+      "properties": {
+        "query_id": {
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "parsed_intent": {
+          "type": "object",
+          "properties": {
+            "window_minutes": {
+              "type": "integer"
+            },
+            "tripped_only": {
+              "type": "boolean"
+            },
+            "entity_focus": {
+              "type": "string"
+            },
+            "wants_patch_deploy": {
+              "type": "boolean"
+            }
+          }
+        },
+        "matched_targets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/CircuitBreakerTargetView"
+          }
+        },
+        "selected_mcp_tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/SelectedMcpTool"
+          }
+        },
+        "otel_summary": {
+          "$ref": "#/definitions/OtelWarRoomSummary"
+        },
+        "patch_dispatch_status": {
+          "type": "string"
+        },
+        "dispatched_patches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/PatchDispatchReceipt"
+          }
+        },
+        "adaptive_cards": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "OtelWarRoomSummary": {
+      "type": "object",
+      "properties": {
+        "cpu_pkg_temp_c": {
+          "type": "number",
+          "format": "double"
+        },
+        "max_temp_c": {
+          "type": "number",
+          "format": "double"
+        },
+        "memory_used_mb": {
+          "type": "integer"
+        },
+        "memory_available_mb": {
+          "type": "integer"
+        },
+        "memory_used_pct": {
+          "type": "number",
+          "format": "double"
+        },
+        "active_governor": {
+          "type": "string"
+        },
+        "spsc_ring_depth": {
+          "type": "integer"
+        },
+        "compile_heal_success_rate_pct": {
+          "type": "number",
+          "format": "double"
+        },
+        "tripped_breakers_count": {
+          "type": "integer"
+        }
+      }
+    },
+    "WarRoomTelemetryPoint": {
+      "type": "object",
+      "properties": {
+        "timestamp_iso": {
+          "type": "string"
+        },
+        "timestamp_unix_ms": {
+          "type": "integer"
+        },
+        "cpu_temp_c": {
+          "type": "number",
+          "format": "double"
+        },
+        "cpu_utilization_pct": {
+          "type": "number",
+          "format": "double"
+        },
+        "ram_used_mb": {
+          "type": "integer"
+        },
+        "ram_used_pct": {
+          "type": "number",
+          "format": "double"
+        },
+        "heal_success_rate_pct": {
+          "type": "number",
+          "format": "double"
+        },
+        "circuit_state": {
+          "type": "string"
+        },
+        "error_rate_ppm": {
+          "type": "integer"
+        },
+        "spsc_queue_depth": {
+          "type": "integer"
+        }
+      }
+    },
+    "WarRoomTelemetryResponse": {
+      "type": "object",
+      "properties": {
+        "generated_at_iso": {
+          "type": "string"
+        },
+        "window_minutes": {
+          "type": "integer"
+        },
+        "summary": {
+          "$ref": "#/definitions/OtelWarRoomSummary"
+        },
+        "circuit_breaker_counts": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer"
+          }
+        },
+        "series": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/WarRoomTelemetryPoint"
+          }
+        }
+      }
+    },
+    "ApprovalCallbackRequest": {
+      "type": "object",
+      "required": [
+        "request_id",
+        "target_id",
+        "decision",
+        "nonce"
+      ],
+      "properties": {
+        "request_id": {
+          "type": "string",
+          "x-ms-summary": "Approval Request ID"
+        },
+        "target_id": {
+          "type": "string",
+          "x-ms-summary": "Target Skill or MicroVM ID"
+        },
+        "vm_id": {
+          "type": "string",
+          "x-ms-summary": "MicroVM Identifier"
+        },
+        "lockout_id": {
+          "type": "string",
+          "x-ms-summary": "Cryptographic Lockout ID"
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "Approved",
+            "KeepQuarantined",
+            "Rejected"
+          ],
+          "x-ms-summary": "Operator Decision"
+        },
+        "approver_email": {
+          "type": "string",
+          "x-ms-summary": "Approver Email"
+        },
+        "operator_id": {
+          "type": "string",
+          "x-ms-summary": "Operator ID"
+        },
+        "nonce": {
+          "type": "string",
+          "x-ms-summary": "Single-Use Replay Defense Nonce"
+        },
+        "hmac_signature": {
+          "type": "string",
+          "x-ms-summary": "HMAC-SHA256 Hex or sha256= Header"
+        },
+        "ed25519_public_key": {
+          "type": "string",
+          "x-ms-visibility": "advanced"
+        },
+        "ed25519_signature": {
+          "type": "string",
+          "x-ms-visibility": "advanced"
+        },
+        "target_file": {
+          "type": "string",
+          "x-ms-visibility": "advanced"
+        },
+        "diagnostic_code": {
+          "type": "string",
+          "x-ms-visibility": "advanced"
+        },
+        "proposed_patch": {
+          "type": "string",
+          "x-ms-summary": "Proposed AST Patch Content"
+        },
+        "operator_notes": {
+          "type": "string",
+          "x-ms-visibility": "advanced"
+        }
+      }
+    },
+    "ApprovalExecutionReceipt": {
+      "type": "object",
+      "properties": {
+        "receipt_id": {
+          "type": "string"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "target_id": {
+          "type": "string"
+        },
+        "decision": {
+          "type": "string"
+        },
+        "hmac_verified": {
+          "type": "boolean"
+        },
+        "ed25519_verified": {
+          "type": "boolean"
+        },
+        "replay_protected": {
+          "type": "boolean"
+        },
+        "patch_dispatched": {
+          "type": "boolean"
+        },
+        "healer_tool": {
+          "type": "string"
+        },
+        "updated_circuit_state": {
+          "type": "string"
+        },
+        "blake3_audit_hash": {
+          "type": "string"
+        },
+        "processed_at_iso": {
+          "type": "string"
+        }
+      }
+    },
+    "CopilotSreQueryRequest": {
+      "type": "object",
+      "required": [
+        "query"
+      ],
+      "properties": {
+        "query": {
+          "type": "string",
+          "x-ms-summary": "SRE Grounded Question"
+        },
+        "top_k": {
+          "type": "integer",
+          "default": 5,
+          "x-ms-summary": "Top Citations Count"
+        }
+      }
+    },
+    "GroundedCitation": {
+      "type": "object",
+      "properties": {
+        "doc_id": {
+          "type": "string"
+        },
+        "file_path": {
+          "type": "string"
+        },
+        "heading": {
+          "type": "string"
+        },
+        "source_kind": {
+          "type": "string"
+        },
+        "snippet": {
+          "type": "string"
+        },
+        "bm25_score": {
+          "type": "number",
+          "format": "double"
+        },
+        "cosine_score": {
+          "type": "number",
+          "format": "double"
+        },
+        "relevance_score": {
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "CopilotSreQueryResponse": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "total_indexed_chunks": {
+          "type": "integer"
+        },
+        "citations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/GroundedCitation"
+          }
+        },
+        "recommended_mcp_tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/SelectedMcpTool"
+          }
+        },
+        "grounded_summary": {
+          "type": "string"
+        }
+      }
+    },
+    "WebhookSubscriptionRequest": {
+      "type": "object",
+      "required": [
+        "callbackUrl"
+      ],
+      "properties": {
+        "callbackUrl": {
+          "type": "string",
+          "x-ms-notification-url": true,
+          "x-ms-visibility": "internal"
+        },
+        "targetFilter": {
+          "type": "string",
+          "x-ms-summary": "Skill or MicroVM Filter"
+        },
+        "minSeverity": {
+          "type": "string",
+          "enum": [
+            "OPEN",
+            "LOCAL_OPEN",
+            "GLOBAL_OPEN",
+            "PERM_TRIPPED",
+            "PERM_TRIPPED_CRYPTOLOCKED"
+          ],
+          "default": "OPEN"
+        }
+      }
+    },
+    "WebhookSubscriptionReceipt": {
+      "type": "object",
+      "properties": {
+        "subscription_id": {
+          "type": "string"
+        },
+        "callback_url": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        }
+      }
+    },
+    "CircuitBreakerTrippedWebhookPayload": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "string"
+        },
+        "event": {
+          "type": "string"
+        },
+        "timestamp": {
+          "type": "string"
+        },
+        "skill_id": {
+          "type": "string"
+        },
+        "vm_id": {
+          "type": "string"
+        },
+        "circuit_state": {
+          "type": "string"
+        },
+        "consecutive_failures": {
+          "type": "integer"
+        },
+        "failure_rate": {
+          "type": "number",
+          "format": "double"
+        },
+        "blake3_fingerprint": {
+          "type": "string"
+        },
+        "lockout_id": {
+          "type": "string"
+        },
+        "error_trace": {
+          "type": "string"
+        },
+        "trip_reason": {
+          "type": "string"
+        },
+        "quarantine_path": {
+          "type": "string"
+        },
+        "power_automate_event": {
+          "type": "object"
+        },
+        "adaptive_card": {
+          "type": "object"
+        }
+      }
+    }
+  }
+}

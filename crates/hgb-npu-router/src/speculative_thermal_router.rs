@@ -32,7 +32,7 @@
 //!   Every task execution or deferral records energy efficiency scores (ops/nJ), temperature delta,
 //!   and an HMAC-SHA256 signature for tamper-proof telemetry auditing.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,6 +42,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::error::NpuRouterError;
+use crate::mojo_accelerator_bridge::{global_mojo_accelerator, PrecompiledAstWeightTensor};
 
 pub use hgb_mesh::{
     ConsensusMediatedMeshCoordinator, DistributedOffloadProposal, DistributedOffloadReceipt,
@@ -704,6 +707,18 @@ impl TelemetryReceipt {
 // 5. SPECULATIVE EXECUTION ROUTER
 // ============================================================================
 
+/// Result of a sub-millisecond speculative lookup against a cached pre-compiled AST weight tensor.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrecompiledHealingLookupResult {
+    pub cache_key: String,
+    pub matches: Vec<(String, f32)>,
+    pub backend_target: SpeculativeBackendTarget,
+    pub receipt: TelemetryReceipt,
+    pub lookup_latency_us: u64,
+    pub canonical_checksum: u64,
+    pub accelerated_with_mojo: bool,
+}
+
 /// Speculative execution router managing real-time thermal offloading, hysteresis,
 /// and low-thermal batch queues.
 /// Type alias for speculative execution & thermal router
@@ -715,6 +730,8 @@ pub struct SpeculativeExecutionRouter {
     local_hardware_profile: Arc<RwLock<HeterogeneousHardwareProfile>>,
     telemetry_provider: Arc<RwLock<ThermalPowerTelemetryProvider>>,
     deferred_queue: Arc<RwLock<VecDeque<SpeculativeTask>>>,
+    precompiled_healing_cache: Arc<RwLock<HashMap<String, Arc<PrecompiledAstWeightTensor>>>>,
+    last_telemetry_snapshot: Arc<RwLock<Option<(Instant, LiveThermalPowerTelemetry)>>>,
     cooldown_threshold_c: f32,
     cooldown_sustain_duration: Duration,
     cooldown_start: Arc<RwLock<Option<Instant>>>,
@@ -735,13 +752,16 @@ impl Default for SpeculativeExecutionRouter {
 impl SpeculativeExecutionRouter {
     /// Creates a new router with the given telemetry provider
     pub fn new(telemetry_provider: ThermalPowerTelemetryProvider) -> Self {
-        let initial_temp = telemetry_provider.poll().peak_temp_c;
+        let initial_telem = telemetry_provider.poll();
+        let initial_temp = initial_telem.peak_temp_c;
         Self {
             node_id: format!("node-{}", &uuid::Uuid::new_v4().to_string()[..8]),
             consensus_coordinator: Arc::new(RwLock::new(None)),
             local_hardware_profile: Arc::new(RwLock::new(HeterogeneousHardwareProfile::LocalNpu)),
             telemetry_provider: Arc::new(RwLock::new(telemetry_provider)),
             deferred_queue: Arc::new(RwLock::new(VecDeque::new())),
+            precompiled_healing_cache: Arc::new(RwLock::new(HashMap::new())),
+            last_telemetry_snapshot: Arc::new(RwLock::new(Some((Instant::now(), initial_telem)))),
             cooldown_threshold_c: DEFAULT_COOLDOWN_RELEASE_TEMP_C,
             cooldown_sustain_duration: Duration::from_millis(DEFAULT_COOLDOWN_MIN_SUSTAIN_MS),
             cooldown_start: Arc::new(RwLock::new(None)),
@@ -863,6 +883,7 @@ impl SpeculativeExecutionRouter {
     pub fn set_telemetry_provider(&self, provider: ThermalPowerTelemetryProvider) {
         let mut p = self.telemetry_provider.write().unwrap();
         *p = provider;
+        *self.last_telemetry_snapshot.write().unwrap() = None;
     }
 
     /// Returns the Exponential Moving Average smoothed temperature
@@ -1335,6 +1356,182 @@ impl SpeculativeExecutionRouter {
     /// Accelerates high-dimensional vector similarity evaluation using Mojo SIMD kernel
     pub fn accelerate_cosine_similarity(&self, a: &[f32], b: &[f32]) -> crate::error::Result<f32> {
         crate::mojo_accelerator_bridge::cosine_similarity_simd(a, b)
+    }
+
+    /// Compiles and caches an INT8 pre-compiled AST weight tensor slab under `cache_key`.
+    pub fn compile_and_cache_ast_weights(
+        &self,
+        cache_key: impl Into<String>,
+        pattern_ids: &[String],
+        flat_embeddings: &[f32],
+        dim: usize,
+    ) -> crate::error::Result<Arc<PrecompiledAstWeightTensor>> {
+        let key = cache_key.into();
+        let tensor = global_mojo_accelerator().compile_ast_weight_tensors(
+            pattern_ids,
+            flat_embeddings,
+            dim,
+        )?;
+        tensor.validate()?;
+        let arc_tensor = Arc::new(tensor);
+        self.precompiled_healing_cache
+            .write()
+            .unwrap()
+            .insert(key, Arc::clone(&arc_tensor));
+        Ok(arc_tensor)
+    }
+
+    /// Registers an already-compiled `PrecompiledAstWeightTensor` in the router's cache.
+    pub fn register_precompiled_ast_tensor(
+        &self,
+        cache_key: impl Into<String>,
+        tensor: PrecompiledAstWeightTensor,
+    ) -> crate::error::Result<()> {
+        tensor.validate()?;
+        self.precompiled_healing_cache
+            .write()
+            .unwrap()
+            .insert(cache_key.into(), Arc::new(tensor));
+        Ok(())
+    }
+
+    /// Retrieves a cached `PrecompiledAstWeightTensor` by key.
+    pub fn get_precompiled_ast_tensor(
+        &self,
+        cache_key: &str,
+    ) -> Option<Arc<PrecompiledAstWeightTensor>> {
+        self.precompiled_healing_cache
+            .read()
+            .unwrap()
+            .get(cache_key)
+            .cloned()
+    }
+
+    /// Returns the number of cached pre-compiled AST healing weight tensors.
+    pub fn precompiled_healing_cache_len(&self) -> usize {
+        self.precompiled_healing_cache.read().unwrap().len()
+    }
+
+    /// Reads cached telemetry if fresh (< 20ms) to preserve sub-millisecond fast-path routing.
+    fn poll_telemetry_fast_path(&self) -> LiveThermalPowerTelemetry {
+        {
+            let guard = self.last_telemetry_snapshot.read().unwrap();
+            if let Some((captured_at, ref telem)) = *guard {
+                if captured_at.elapsed() < Duration::from_millis(20) {
+                    return telem.clone();
+                }
+            }
+        }
+        let fresh = self.poll_telemetry();
+        *self.last_telemetry_snapshot.write().unwrap() = Some((Instant::now(), fresh.clone()));
+        fresh
+    }
+
+    /// Executes sub-millisecond speculative healing lookup against a cached pre-compiled
+    /// INT8 AST weight tensor slab, respecting live thermal state with zero queue delay.
+    pub fn speculative_route_precompiled_healing(
+        &self,
+        cache_key: &str,
+        query: &[f32],
+        top_k: usize,
+    ) -> crate::error::Result<PrecompiledHealingLookupResult> {
+        let start = Instant::now();
+
+        let tensor = {
+            let guard = self.precompiled_healing_cache.read().unwrap();
+            guard.get(cache_key).cloned().ok_or_else(|| {
+                NpuRouterError::InvalidPayload(format!(
+                    "Precompiled AST weight tensor '{}' not found in router cache",
+                    cache_key
+                ))
+            })?
+        };
+
+        let telemetry = self.poll_telemetry_fast_path();
+        let smoothed_temp = self.update_smoothed_temp(telemetry.peak_temp_c);
+        let temp_delta = smoothed_temp - self.baseline_temp_c;
+
+        let accel = global_mojo_accelerator();
+        let matches = accel.eval_precompiled_healing_weights(&tensor, query, top_k)?;
+
+        let (backend_target, decision_reason, energy_score) = match telemetry.thermal_status {
+            ThermalZoneStatus::Normal => {
+                let local_target = SpeculativeBackendTarget::from(self.local_profile());
+                let backend = self.pick_small_task_backend(local_target);
+                (
+                    backend,
+                    format!(
+                        "Normal thermals ({:.1}°C): Sub-ms precompiled INT8 AST tensor healing lookup",
+                        smoothed_temp
+                    ),
+                    backend.base_energy_efficiency(),
+                )
+            }
+            ThermalZoneStatus::Elevated => {
+                let backend = SpeculativeBackendTarget::LocalNpu;
+                (
+                    backend,
+                    format!(
+                        "Elevated thermals ({:.1}°C): Speculative low-power INT8 healing lookup on LocalNpu",
+                        smoothed_temp
+                    ),
+                    backend.base_energy_efficiency() * 0.90,
+                )
+            }
+            ThermalZoneStatus::Throttling => {
+                let backend = SpeculativeBackendTarget::LocalNpu;
+                (
+                    backend,
+                    format!(
+                        "Throttling thermals ({:.1}°C): Zero-queue INT8 quantized healing fast-path on LocalNpu",
+                        smoothed_temp
+                    ),
+                    backend.base_energy_efficiency() * 0.75,
+                )
+            }
+        };
+
+        let elapsed_us = start.elapsed().as_micros() as u64;
+        let task_seq = NEXT_TASK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let task_id = format!("spec-heal-{:08x}", task_seq);
+        let now_utc = Utc::now();
+
+        let hmac = TelemetryReceipt::compute_hmac(
+            &self.hmac_secret,
+            &task_id,
+            backend_target,
+            None,
+            energy_score,
+            smoothed_temp,
+            temp_delta,
+            0.0,
+            &now_utc,
+        );
+
+        let receipt = TelemetryReceipt {
+            task_id,
+            task_name: format!("precompiled_healing:{}", cache_key),
+            backend_target,
+            target_node_id: None,
+            decision_reason,
+            energy_efficiency_score: energy_score,
+            temperature_c: smoothed_temp,
+            temperature_delta_c: temp_delta,
+            queue_duration_ms: 0.0,
+            execution_duration_us: elapsed_us,
+            timestamp: now_utc,
+            hmac_signature: hmac,
+        };
+
+        Ok(PrecompiledHealingLookupResult {
+            cache_key: cache_key.to_string(),
+            matches,
+            backend_target,
+            receipt,
+            lookup_latency_us: elapsed_us,
+            canonical_checksum: tensor.canonical_checksum,
+            accelerated_with_mojo: accel.has_weight_tensor_acceleration(),
+        })
     }
 }
 

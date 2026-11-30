@@ -1,5 +1,10 @@
 pub mod server;
 pub mod ambient_service;
+pub mod enterprise_control_plane;
+pub use enterprise_control_plane::{
+    create_enterprise_control_plane_router, spawn_enterprise_control_plane_server,
+    EnterpriseControlPlane, DEFAULT_ENTERPRISE_CONTROL_PORT,
+};
 pub mod proxy_server;
 pub mod remote_bot;
 pub mod mcp_sse_server;

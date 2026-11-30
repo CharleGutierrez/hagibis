@@ -1,0 +1,267 @@
+openapi: 3.0.3
+info:
+  title: Hagibis Sovereign SRE Copilot Actions
+  version: 1.0.0
+  description: >
+    OpenAPI 3.0.3 plugin specification for Microsoft Copilot Studio SRE Agent,
+    exposing grounded RAG across BLUEPRINT.md & HAGIBIS_VIBE_CODING_MASTERCLASS.md,
+    War Room NL queries, LanceDB vector snapshot search, OTel telemetry, Adaptive Card
+    patch approval, and ChaosMonkey / Firecracker resilience injection.
+servers:
+  - url: https://control-plane.hagibis.local:8083
+    description: Hagibis Control Plane Daemon (hgbd)
+  - url: http://127.0.0.1:8083
+    description: Local Loopback Control Plane
+security:
+  - ApiKeyAuth: []
+paths:
+  /api/v1/power-platform/copilot-query:
+    post:
+      operationId: QueryCopilotSreKnowledge
+      summary: Grounded RAG query across BLUEPRINT.md, Masterclass, MCP catalog, and AST snapshots
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [query]
+              properties:
+                query:
+                  type: string
+                  example: How does ZeroCopySpscRingBuffer integrate with ch8_circuit_breaker_governor?
+                top_k:
+                  type: integer
+                  default: 5
+                  minimum: 1
+                  maximum: 20
+      responses:
+        "200":
+          description: Grounded knowledge citations and matching MCP tools
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CopilotSreQueryResponse"
+  /api/v1/power-platform/nl-query:
+    post:
+      operationId: QueryCircuitBreakerWarRoom
+      summary: Execute natural-language War Room triage across microVMs and circuit breakers
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [prompt]
+              properties:
+                prompt:
+                  type: string
+                  example: Show me all self-healing microVMs that tripped circuit breakers in the last hour and deploy a patch
+                auto_deploy_patch:
+                  type: boolean
+                  default: false
+                time_window_minutes:
+                  type: integer
+                target_filter:
+                  type: string
+      responses:
+        "200":
+          description: Matched tripped microVMs, MCP tools, OTel metrics, Adaptive Cards, and patch receipts
+          content:
+            application/json:
+              schema:
+                type: object
+  /api/v1/power-platform/war-room/telemetry:
+    get:
+      operationId: GetWarRoomTelemetry
+      summary: Retrieve D3-ready OTel thermal, RAM, circuit-breaker, and heal success telemetry
+      parameters:
+        - name: window_minutes
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 60
+        - name: target_id
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Telemetry series and current hardware summary
+          content:
+            application/json:
+              schema:
+                type: object
+  /api/v1/power-platform/approve-patch:
+    post:
+      operationId: ApproveAndDeployPatch
+      summary: Verify Teams Adaptive Card approval (HMAC + nonce + Ed25519) and trigger autonomous AST healer
+      parameters:
+        - name: X-PowerAutomate-Signature
+          in: header
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [request_id, target_id, decision, nonce]
+              properties:
+                request_id:
+                  type: string
+                target_id:
+                  type: string
+                vm_id:
+                  type: string
+                lockout_id:
+                  type: string
+                decision:
+                  type: string
+                  enum: [Approved, KeepQuarantined, Rejected]
+                approver_email:
+                  type: string
+                operator_id:
+                  type: string
+                nonce:
+                  type: string
+                hmac_signature:
+                  type: string
+                ed25519_public_key:
+                  type: string
+                ed25519_signature:
+                  type: string
+                proposed_patch:
+                  type: string
+      responses:
+        "200":
+          description: Cryptographic verification result and remediation receipt
+          content:
+            application/json:
+              schema:
+                type: object
+  /api/v1/mcp/tools/hgb_vector_lancedb_query:
+    post:
+      operationId: QueryVectorLanceDbSnapshots
+      summary: Hybrid BM25 + SIMD cosine query across embedded LanceDB .lance tables and failing AST snapshots
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                text_query:
+                  type: string
+                  example: E0308 mismatched types flapping AST snapshot
+                vector:
+                  type: array
+                  items:
+                    type: number
+                    format: float
+                top_k:
+                  type: integer
+                  default: 10
+                metric:
+                  type: string
+                  enum: [cosine, l2, dot]
+                  default: cosine
+                partition:
+                  type: string
+                hybrid_alpha:
+                  type: number
+                  default: 0.7
+      responses:
+        "200":
+          description: Ranked LanceDB vector matches
+          content:
+            application/json:
+              schema:
+                type: object
+  /api/v1/mcp/tools/chaos_injection:
+    post:
+      operationId: TriggerChaosFaultInjection
+      summary: Inject controlled ChaosMonkeyEngine fuzz vectors (LatencySpike, ConnectionReset, IdempotencyReplay) into isolated microVM gate
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [target_component, fuzz_vector_kind]
+              properties:
+                target_component:
+                  type: string
+                  example: hgb-daemon::edge_quic_tunnel
+                fuzz_vector_kind:
+                  type: string
+                  enum:
+                    - AdversarialUtf8
+                    - LatencySpike
+                    - ConnectionReset
+                    - IdempotencyReplay
+                    - UnboundedPayload
+                isolated_microvm:
+                  type: boolean
+                  default: true
+                mcp_tool:
+                  type: string
+                  enum:
+                    - hgb_masterclass_simulation_test_gate
+                    - hgb_epoll_circuit_breaker
+                  default: hgb_masterclass_simulation_test_gate
+      responses:
+        "200":
+          description: ChaosMonkeyReport invariant survival summary
+          content:
+            application/json:
+              schema:
+                type: object
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-Hgb-Api-Key
+  schemas:
+    CopilotSreQueryResponse:
+      type: object
+      properties:
+        query:
+          type: string
+        total_indexed_chunks:
+          type: integer
+        grounded_summary:
+          type: string
+        citations:
+          type: array
+          items:
+            type: object
+            properties:
+              doc_id:
+                type: string
+              file_path:
+                type: string
+              heading:
+                type: string
+              source_kind:
+                type: string
+              snippet:
+                type: string
+              relevance_score:
+                type: number
+        recommended_mcp_tools:
+          type: array
+          items:
+            type: object
+            properties:
+              tool_name:
+                type: string
+              scope:
+                type: string
+              reason:
+                type: string

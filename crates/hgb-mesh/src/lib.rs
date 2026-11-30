@@ -28,9 +28,21 @@ pub mod pbft_consensus;
 pub mod multi_agent_mesh_orchestrator;
 pub mod distributed_raft_state_machine;
 pub mod consensus_mediated_mesh_coordinator;
+pub mod ebpf_af_xdp_transport;
 
 // Public re-exports
 pub use error::{MeshError, Result};
+pub use ebpf_af_xdp_transport::{
+    crc32c, ipv4_header_checksum, probe_kernel_af_xdp_support, BpfInsn, EbpfVerificationReport,
+    EbpfVerifier, EbpfVmExecutor, EbpfXdpProgram, HagibisMeshFrame, KernelAfXdpProbeReport,
+    MeshFrameKind, MicroVmEndpointConfig, MicroVmXdpMeshRouter, SockaddrXdp, SpscConsumer,
+    SpscProducer, SpscRing, UmemArena, UmemConfig, XdpAction, XdpDesc, XdpMeshTelemetrySnapshot,
+    XdpMmapOffsets, XdpRingOffsets, XdpSocketEndpoint, XdpStatistics, XdpTransportMode,
+    XdpUmemReg, AF_XDP, BPF_MAXINSNS, BPF_PROG_TYPE_XDP, DEFAULT_MESH_UDP_PORT,
+    DEFAULT_UMEM_FRAME_COUNT, DEFAULT_UMEM_FRAME_SIZE, HAGIBIS_CUSTOM_ETHERTYPE, SOL_XDP,
+    XDP_COPY, XDP_MMAP_OFFSETS, XDP_PACKET_HEADROOM, XDP_RX_RING, XDP_STATISTICS, XDP_TX_RING,
+    XDP_UMEM_COMPLETION_RING, XDP_UMEM_FILL_RING, XDP_UMEM_REG, XDP_ZEROCOPY,
+};
 pub use distributed_raft_state_machine::*;
 pub use consensus_mediated_mesh_coordinator::{
     ConsensusCoordinatorConfig, ConsensusMediatedMeshCoordinator, InMemoryConsensusTransport,

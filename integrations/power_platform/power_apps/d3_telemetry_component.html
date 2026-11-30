@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hagibis Power Apps War Room — D3 Telemetry Component</title>
+  <style>
+    :root {
+      --bg: #080e1a;
+      --panel: #10192d;
+      --border: #1e2d4a;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --cyan: #22d3ee;
+      --emerald: #34d399;
+      --amber: #fbbf24;
+      --rose: #fb7185;
+      --violet: #a78bfa;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 14px;
+      padding: 12px 16px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    .title {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      color: var(--cyan);
+    }
+    .controls {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    button, select {
+      background: #16233b;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--cyan); }
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .kpi {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .kpi-label { font-size: 11px; color: var(--muted); text-transform: uppercase; }
+    .kpi-val { font-size: 22px; font-weight: 700; margin-top: 4px; }
+    .grid {
+      display: grid;
+      grid-template-columns: 2fr 1fr;
+      gap: 12px;
+    }
+    @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      position: relative;
+    }
+    .card h3 {
+      margin: 0 0 10px 0;
+      font-size: 13px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    svg { width: 100%; height: 270px; display: block; overflow: visible; }
+    .legend {
+      display: flex;
+      gap: 14px;
+      font-size: 12px;
+      margin-top: 8px;
+      color: var(--muted);
+    }
+    .dot {
+      display: inline-block;
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      margin-right: 5px;
+    }
+    .tooltip {
+      position: fixed;
+      pointer-events: none;
+      background: rgba(15, 23, 42, 0.96);
+      border: 1px solid var(--cyan);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-size: 12px;
+      line-height: 1.4;
+      display: none;
+      z-index: 999;
+    }
+    .state-list { display: flex; flex-direction: column; gap: 8px; }
+    .state-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: #0b1324;
+      border: 1px solid var(--border);
+      font-size: 12px;
+    }
+    .badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-weight: 700;
+      font-size: 11px;
+    }
+    .badge-closed { background: rgba(52, 211, 153, 0.16); color: var(--emerald); }
+    .badge-open { background: rgba(251, 191, 36, 0.16); color: var(--amber); }
+    .badge-locked { background: rgba(251, 113, 133, 0.16); color: var(--rose); }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="title">HAGIBIS WAR ROOM // OTel + SPSC RING D3 TELEMETRY</div>
+    <div class="controls">
+      <select id="metricMode">
+        <option value="all">All Metrics (Thermal, RAM, Heal Rate)</option>
+        <option value="cpu_temp_c">CPU Thermal (°C)</option>
+        <option value="ram_used_pct">RAM Utilization (%)</option>
+        <option value="heal_success_rate_pct">AST Heal Success (%)</option>
+      </select>
+      <button id="btnLiveFetch" type="button">Fetch Live Endpoint</button>
+    </div>
+  </div>
+
+  <div class="kpis">
+    <div class="kpi">
+      <div class="kpi-label">CPU Pkg Temp</div>
+      <div class="kpi-val" id="kpiTemp" style="color: var(--amber)">-- °C</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Host RAM Usage</div>
+      <div class="kpi-val" id="kpiRam" style="color: var(--cyan)">-- %</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Compile Heal Success</div>
+      <div class="kpi-val" id="kpiHeal" style="color: var(--emerald)">-- %</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Tripped Breakers</div>
+      <div class="kpi-val" id="kpiTripped" style="color: var(--rose)">--</div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h3>Time-Series Telemetry (CPU Thermal, RAM %, Compilation Heal Rate)</h3>
+      <svg id="telemetrySvg" viewBox="0 0 720 260" aria-label="Hagibis War Room Telemetry Chart"></svg>
+      <div class="legend">
+        <span><span class="dot" style="background: var(--amber)"></span>CPU Thermal (°C)</span>
+        <span><span class="dot" style="background: var(--cyan)"></span>RAM Used (%)</span>
+        <span><span class="dot" style="background: var(--emerald)"></span>Heal Success (%)</span>
+        <span><span class="dot" style="background: var(--rose)"></span>Breaker Trip Marker</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Circuit Breaker State Matrix</h3>
+      <div class="state-list" id="stateList"></div>
+    </div>
+  </div>
+
+  <div class="tooltip" id="tooltip"></div>
+
+  <script>
+    (function () {
+      const DEFAULT_TELEMETRY = {
+        generated_at_iso: new Date().toISOString(),
+        window_minutes: 60,
+        summary: {
+          cpu_pkg_temp_c: 58.4,
+          memory_used_mb: 7420,
+          memory_available_mb: 8964,
+          memory_used_pct: 45.3,
+          compile_heal_success_rate_pct: 94.6,
+          tripped_breakers_count: 2,
+          spsc_ring_depth: 18
+        },
+        circuit_breaker_counts: {
+          CLOSED: 11,
+          OPEN: 1,
+          PERM_TRIPPED_CRYPTOLOCKED: 1,
+          HALF_OPEN: 1,
+          RECOVERY: 1
+        },
+        series: [
+          { timestamp_iso: "T-50m", cpu_temp_c: 51.2, ram_used_pct: 41.0, heal_success_rate_pct: 98.0, circuit_state: "CLOSED", spsc_queue_depth: 6 },
+          { timestamp_iso: "T-40m", cpu_temp_c: 54.6, ram_used_pct: 43.2, heal_success_rate_pct: 96.5, circuit_state: "CLOSED", spsc_queue_depth: 9 },
+          { timestamp_iso: "T-30m", cpu_temp_c: 66.8, ram_used_pct: 58.4, heal_success_rate_pct: 84.0, circuit_state: "OPEN", spsc_queue_depth: 42 },
+          { timestamp_iso: "T-20m", cpu_temp_c: 74.1, ram_used_pct: 64.9, heal_success_rate_pct: 79.2, circuit_state: "PERM_TRIPPED_CRYPTOLOCKED", spsc_queue_depth: 64 },
+          { timestamp_iso: "T-10m", cpu_temp_c: 63.0, ram_used_pct: 49.5, heal_success_rate_pct: 91.4, circuit_state: "HALF_OPEN", spsc_queue_depth: 22 },
+          { timestamp_iso: "Now",   cpu_temp_c: 58.4, ram_used_pct: 45.3, heal_success_rate_pct: 94.6, circuit_state: "RECOVERY", spsc_queue_depth: 18 }
+        ]
+      };
+
+      const svg = document.getElementById("telemetrySvg");
+      const tooltip = document.getElementById("tooltip");
+      const metricSelect = document.getElementById("metricMode");
+      let currentPayload = DEFAULT_TELEMETRY;
+
+      function createSvgEl(tag, attrs) {
+        const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+        for (const [k, v] of Object.entries(attrs || {})) {
+          el.setAttribute(k, String(v));
+        }
+        return el;
+      }
+
+      function linearScale(domainMin, domainMax, rangeMin, rangeMax) {
+        const span = (domainMax - domainMin) || 1;
+        return function (val) {
+          return rangeMin + ((val - domainMin) / span) * (rangeMax - rangeMin);
+        };
+      }
+
+      function buildPolylinePath(points, xFn, yFn, valueKey) {
+        return points.map((p, idx) => `${idx === 0 ? "M" : "L"} ${xFn(idx).toFixed(1)} ${yFn(Number(p[valueKey] || 0)).toFixed(1)}`).join(" ");
+      }
+
+      function renderTelemetry(payload) {
+        currentPayload = payload || DEFAULT_TELEMETRY;
+        const summary = currentPayload.summary || {};
+        const series = Array.isArray(currentPayload.series) && currentPayload.series.length > 0
+          ? currentPayload.series
+          : DEFAULT_TELEMETRY.series;
+
+        document.getElementById("kpiTemp").textContent = `${Number(summary.cpu_pkg_temp_c ?? series[series.length - 1].cpu_temp_c ?? 0).toFixed(1)} °C`;
+        document.getElementById("kpiRam").textContent = `${Number(summary.memory_used_pct ?? series[series.length - 1].ram_used_pct ?? 0).toFixed(1)} %`;
+        document.getElementById("kpiHeal").textContent = `${Number(summary.compile_heal_success_rate_pct ?? series[series.length - 1].heal_success_rate_pct ?? 100).toFixed(1)} %`;
+        document.getElementById("kpiTripped").textContent = String(summary.tripped_breakers_count ?? 0);
+
+        const stateList = document.getElementById("stateList");
+        stateList.innerHTML = "";
+        const counts = currentPayload.circuit_breaker_counts || { CLOSED: 1 };
+        for (const [state, count] of Object.entries(counts)) {
+          const row = document.createElement("div");
+          row.className = "state-row";
+          const badgeClass = state.includes("CRYPTOLOCKED") || state.includes("PERM")
+            ? "badge-locked"
+            : state === "CLOSED" || state === "RECOVERY"
+            ? "badge-closed"
+            : "badge-open";
+          row.innerHTML = `<span>${state}</span><span class="badge ${badgeClass}">${count}</span>`;
+          stateList.appendChild(row);
+        }
+
+        const width = 720;
+        const height = 260;
+        const pad = { left: 42, right: 18, top: 18, bottom: 28 };
+        svg.innerHTML = "";
+
+        const x = linearScale(0, Math.max(1, series.length - 1), pad.left, width - pad.right);
+        const y = linearScale(0, 100, height - pad.bottom, pad.top);
+
+        // Grid lines at 0, 25, 50, 75, 100
+        [0, 25, 50, 75, 100].forEach((tick) => {
+          const py = y(tick);
+          svg.appendChild(createSvgEl("line", {
+            x1: pad.left, x2: width - pad.right, y1: py, y2: py,
+            stroke: "#1e293b", "stroke-dasharray": "3 3"
+          }));
+          const label = createSvgEl("text", {
+            x: pad.left - 8, y: py + 4, fill: "#64748b", "font-size": 10, "text-anchor": "end"
+          });
+          label.textContent = String(tick);
+          svg.appendChild(label);
+        });
+
+        // X-axis labels
+        series.forEach((pt, idx) => {
+          const px = x(idx);
+          const lbl = createSvgEl("text", {
+            x: px, y: height - 8, fill: "#94a3b8", "font-size": 10, "text-anchor": "middle"
+          });
+          const ts = String(pt.timestamp_iso || idx);
+          lbl.textContent = ts.length > 10 ? ts.slice(11, 16) : ts;
+          svg.appendChild(lbl);
+        });
+
+        const mode = metricSelect.value;
+        const metrics = [
+          { key: "cpu_temp_c", color: "#fbbf24", label: "CPU °C" },
+          { key: "ram_used_pct", color: "#22d3ee", label: "RAM %" },
+          { key: "heal_success_rate_pct", color: "#34d399", label: "Heal %" }
+        ].filter((m) => mode === "all" || mode === m.key);
+
+        metrics.forEach((m) => {
+          svg.appendChild(createSvgEl("path", {
+            d: buildPolylinePath(series, x, y, m.key),
+            fill: "none",
+            stroke: m.color,
+            "stroke-width": 2.4,
+            "stroke-linecap": "round"
+          }));
+
+          series.forEach((pt, idx) => {
+            const val = Number(pt[m.key] || 0);
+            const cx = x(idx);
+            const cy = y(Math.min(100, Math.max(0, val)));
+            const isTripped = pt.circuit_state && pt.circuit_state !== "CLOSED" && pt.circuit_state !== "RECOVERY";
+            const dot = createSvgEl("circle", {
+              cx, cy,
+              r: isTripped ? 5 : 3.5,
+              fill: isTripped ? "#fb7185" : m.color,
+              stroke: "#080e1a",
+              "stroke-width": 1.5
+            });
+            dot.addEventListener("mousemove", (ev) => {
+              tooltip.style.display = "block";
+              tooltip.style.left = `${ev.clientX + 12}px`;
+              tooltip.style.top = `${ev.clientY - 12}px`;
+              tooltip.innerHTML =
+                `<b>${pt.timestamp_iso}</b><br/>` +
+                `CPU Thermal: ${Number(pt.cpu_temp_c || 0).toFixed(1)} °C<br/>` +
+                `RAM Used: ${Number(pt.ram_used_pct || 0).toFixed(1)} %<br/>` +
+                `Heal Rate: ${Number(pt.heal_success_rate_pct || 0).toFixed(1)} %<br/>` +
+                `Breaker: <b>${pt.circuit_state || "CLOSED"}</b>`;
+            });
+            dot.addEventListener("mouseleave", () => { tooltip.style.display = "none"; });
+            svg.appendChild(dot);
+          });
+        });
+      }
+
+      window.renderHagibisTelemetry = renderTelemetry;
+      window.addEventListener("message", (event) => {
+        if (event.data && (event.data.series || event.data.summary)) {
+          renderTelemetry(event.data);
+        }
+      });
+
+      metricSelect.addEventListener("change", () => renderTelemetry(currentPayload));
+      document.getElementById("btnLiveFetch").addEventListener("click", async () => {
+        const endpoints = [
+          "/api/v1/power-platform/war-room/telemetry",
+          "/api/v1/power-platform/otel-d3"
+        ];
+        for (const ep of endpoints) {
+          try {
+            const resp = await fetch(ep);
+            if (resp.ok) {
+              const json = await resp.json();
+              renderTelemetry(json);
+              return;
+            }
+          } catch (_) {}
+        }
+        renderTelemetry(currentPayload);
+      });
+
+      renderTelemetry(DEFAULT_TELEMETRY);
+    })();
+  </script>
+</body>
+</html>

@@ -23,6 +23,7 @@ host = { optimization = 3, target-type = "shared-lib" }
 [kernels]
 npu_tensor_router = { path = "kernels/npu_tensor_router.mojo", output = "libhgb_mojo_npu.so" }
 ast_vector_compact = { path = "kernels/ast_vector_compact.mojo", output = "libhgb_mojo_ast_compact.so" }
+ast_weight_compiler = { path = "kernels/ast_weight_compiler.mojo", output = "libhgb_mojo_ast_weights.so" }
 pid_adaptive_governor = { path = "governance/pid_adaptive_governor.mojo", output = "libhgb_mojo_governor.so" }
 
 [build]

@@ -11,11 +11,19 @@
 #      - hgb_mojo_compact_ast_vectors
 #      - hgb_mojo_thermal_batch_threshold
 #      - hgb_mojo_route_tensor_batch
+#      - hgb_mojo_compile_ast_weights
+#      - hgb_mojo_eval_weight_tensor_healing
+#      - hgb_mojo_quantized_match_top_k
 # ==============================================================================
 
 from std.memory import Pointer
 from std.math import sqrt, max, min
 from kernels.ast_vector_compact import compact_ast_vectors_impl
+from kernels.ast_weight_compiler import (
+    compile_ast_weights_impl,
+    eval_weight_tensor_healing_impl,
+    quantized_match_top_k_impl,
+)
 
 comptime ImmOrigin = ImmUntrackedOrigin
 comptime MutOrigin = MutUntrackedOrigin
@@ -165,3 +173,68 @@ def hgb_mojo_route_tensor_batch(
         processed = chunk_end
         
     return Int32(processed)
+
+@export("hgb_mojo_compile_ast_weights")
+def hgb_mojo_compile_ast_weights(
+    embeddings: Pointer[Float32, ImmOrigin],
+    num_patterns: Int,
+    dim: Int,
+    out_quantized_i8: Pointer[Int8, MutOrigin],
+    out_scales: Pointer[Float32, MutOrigin],
+    out_checksum: Pointer[UInt64, MutOrigin],
+) abi("C") -> Int32:
+    """C-ABI Export: Deterministically compiles AST float embeddings into INT8 weight tensors."""
+    return compile_ast_weights_impl(
+        embeddings,
+        num_patterns,
+        dim,
+        out_quantized_i8,
+        out_scales,
+        out_checksum,
+    )
+
+@export("hgb_mojo_eval_weight_tensor_healing")
+def hgb_mojo_eval_weight_tensor_healing(
+    query: Pointer[Float32, ImmOrigin],
+    quantized_weights: Pointer[Int8, ImmOrigin],
+    scales: Pointer[Float32, ImmOrigin],
+    num_patterns: Int,
+    dim: Int,
+    out_scores: Pointer[Float32, MutOrigin],
+    out_best_idx: Pointer[Int32, MutOrigin],
+    out_best_score: Pointer[Float32, MutOrigin],
+) abi("C") -> Int32:
+    """C-ABI Export: Sub-millisecond INT8 SIMD healing weight tensor evaluation."""
+    return eval_weight_tensor_healing_impl(
+        query,
+        quantized_weights,
+        scales,
+        num_patterns,
+        dim,
+        out_scores,
+        out_best_idx,
+        out_best_score,
+    )
+
+@export("hgb_mojo_quantized_match_top_k")
+def hgb_mojo_quantized_match_top_k(
+    query: Pointer[Float32, ImmOrigin],
+    quantized_weights: Pointer[Int8, ImmOrigin],
+    scales: Pointer[Float32, ImmOrigin],
+    num_patterns: Int,
+    dim: Int,
+    top_k: Int,
+    out_indices: Pointer[Int32, MutOrigin],
+    out_scores: Pointer[Float32, MutOrigin],
+) abi("C") -> Int32:
+    """C-ABI Export: Canonical top-K quantized healing pattern lookup."""
+    return quantized_match_top_k_impl(
+        query,
+        quantized_weights,
+        scales,
+        num_patterns,
+        dim,
+        top_k,
+        out_indices,
+        out_scores,
+    )
