@@ -3509,6 +3509,1266 @@ impl IoUringShmChannel {
 }
 
 // ============================================================================
+// ZERO-COPY CANONICAL ABI <-> MOJO TENSOR FFI DESCRIPTORS & ALIGNED SLABS
+// ============================================================================
+
+/// Flag bit: view is read-only
+pub const CANONICAL_TENSOR_FLAG_READONLY: u32 = 1 << 0;
+/// Flag bit: view grants mutable access (`mut_ptr` non-null)
+pub const CANONICAL_TENSOR_FLAG_MUTABLE: u32 = 1 << 1;
+/// Flag bit: backing buffer is verified 64-byte aligned
+pub const CANONICAL_TENSOR_FLAG_ALIGNED_64: u32 = 1 << 2;
+/// Flag bit: backing buffer maps WASM linear memory directly
+pub const CANONICAL_TENSOR_FLAG_WASM_LINEAR: u32 = 1 << 3;
+/// Flag bit: backing buffer is pinned for zero-copy FFI dispatch
+pub const CANONICAL_TENSOR_FLAG_PINNED: u32 = 1 << 4;
+/// Flag bit: view describes quantized INT8 weight tensor + scales
+pub const CANONICAL_TENSOR_FLAG_INT8_QUANTIZED: u32 = 1 << 5;
+
+const BORROW_STATE_UNLOCKED: u64 = 0;
+const BORROW_STATE_MUT_EXCLUSIVE: u64 = u64::MAX;
+
+/// 64-byte aligned C-ABI descriptor bridging WASM linear memory / SHM host slabs
+/// directly into native Mojo SIMD tensor kernels with zero intermediate copies.
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HgbCanonicalTensorView {
+    pub magic: u64,
+    pub version: u32,
+    pub flags: u32,
+    pub ptr: *const f32,
+    pub mut_ptr: *mut f32,
+    pub rows: usize,
+    pub dim: usize,
+    pub byte_len: usize,
+    pub generation: u64,
+    pub blake3_prefix: u64,
+}
+
+unsafe impl Send for HgbCanonicalTensorView {}
+unsafe impl Sync for HgbCanonicalTensorView {}
+
+const _: () = assert!(std::mem::align_of::<HgbCanonicalTensorView>() == 64);
+const _: () = assert!(std::mem::size_of::<HgbCanonicalTensorView>() % 64 == 0);
+
+impl HgbCanonicalTensorView {
+    /// Computes a fast 64-bit little-endian BLAKE3 prefix directly over a contiguous `f32` slice.
+    #[inline]
+    pub fn compute_blake3_prefix(data: &[f32]) -> u64 {
+        let byte_len = std::mem::size_of_val(data);
+        let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, byte_len) };
+        let hash = blake3::hash(bytes);
+        u64::from_le_bytes(hash.as_bytes()[0..8].try_into().unwrap())
+    }
+
+    /// Constructs a read-only `HgbCanonicalTensorView` directly from a 64-byte aligned `f32` slice
+    /// without allocating or copying any tensor elements.
+    pub fn from_aligned_slice(
+        data: &[f32],
+        rows: usize,
+        dim: usize,
+        generation: u64,
+        extra_flags: u32,
+    ) -> Result<Self, AbiError> {
+        if rows == 0 || dim == 0 {
+            return Err(AbiError::InvalidDimensions {
+                reason: "tensor rows and dim must be non-zero".to_string(),
+            });
+        }
+        let elem_count = rows.checked_mul(dim).ok_or_else(|| AbiError::InvalidDimensions {
+            reason: "tensor element count overflow".to_string(),
+        })?;
+        if data.len() != elem_count {
+            return Err(AbiError::InvalidDimensions {
+                reason: format!("slice length {} does not match rows*dim ({})", data.len(), elem_count),
+            });
+        }
+        let byte_len = elem_count
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| AbiError::InvalidDimensions {
+                reason: "tensor byte length overflow".to_string(),
+            })?;
+        verify_alignment(data.as_ptr() as usize, CANONICAL_ALIGNMENT_DEFAULT)?;
+
+        Ok(Self {
+            magic: CANONICAL_ABI_HEADER_MAGIC,
+            version: PROTOCOL_VERSION_1,
+            flags: CANONICAL_TENSOR_FLAG_READONLY | CANONICAL_TENSOR_FLAG_ALIGNED_64 | extra_flags,
+            ptr: data.as_ptr(),
+            mut_ptr: std::ptr::null_mut(),
+            rows,
+            dim,
+            byte_len,
+            generation,
+            blake3_prefix: Self::compute_blake3_prefix(data),
+        })
+    }
+
+    /// Validates header magic, protocol version, dimensions, non-null pointers, and 64-byte alignment.
+    pub fn validate(&self) -> Result<(), AbiError> {
+        if self.magic != CANONICAL_ABI_HEADER_MAGIC {
+            return Err(AbiError::InvalidMagic {
+                expected: CANONICAL_ABI_HEADER_MAGIC,
+                found: self.magic,
+            });
+        }
+        if self.version != PROTOCOL_VERSION_1 {
+            return Err(AbiError::TypeMismatch {
+                expected: "Canonical ABI protocol version 1",
+                found: "unsupported tensor view version",
+            });
+        }
+        if self.rows == 0 || self.dim == 0 {
+            return Err(AbiError::InvalidDimensions {
+                reason: "tensor rows and dim must be non-zero".to_string(),
+            });
+        }
+        let elem_count = self.rows.checked_mul(self.dim).ok_or_else(|| AbiError::InvalidDimensions {
+            reason: "tensor element count overflow".to_string(),
+        })?;
+        let expected_bytes = elem_count
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| AbiError::InvalidDimensions {
+                reason: "tensor byte length overflow".to_string(),
+            })?;
+        if self.byte_len != expected_bytes {
+            return Err(AbiError::InvalidDimensions {
+                reason: format!(
+                    "tensor byte_len {} does not match expected {} bytes",
+                    self.byte_len, expected_bytes
+                ),
+            });
+        }
+        if self.ptr.is_null() {
+            return Err(AbiError::OutOfBounds {
+                offset: 0,
+                len: self.byte_len,
+                capacity: 0,
+            });
+        }
+        verify_alignment(self.ptr as usize, CANONICAL_ALIGNMENT_DEFAULT)?;
+        if !self.mut_ptr.is_null() {
+            verify_alignment(self.mut_ptr as usize, CANONICAL_ALIGNMENT_DEFAULT)?;
+            if (self.mut_ptr as *const f32) != self.ptr {
+                return Err(AbiError::NpuRoutingFailed {
+                    reason: "mut_ptr and ptr must reference identical base address".to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when `ptr` is non-null and 64-byte aligned.
+    #[inline(always)]
+    pub fn is_aligned_64(&self) -> bool {
+        !self.ptr.is_null() && (self.ptr as usize) % CANONICAL_ALIGNMENT_DEFAULT == 0
+    }
+
+    /// Total number of `f32` elements (`rows * dim`).
+    #[inline(always)]
+    pub fn element_count(&self) -> Option<usize> {
+        self.rows.checked_mul(self.dim)
+    }
+
+    /// Reconstructs a zero-copy immutable `&[f32]` view over the descriptor's backing slab.
+    ///
+    /// # Safety
+    /// The caller must guarantee `self.ptr` remains valid, initialized, and free of concurrent
+    /// unsynchronized mutation for `rows * dim` floats over the returned lifetime `'a`.
+    pub unsafe fn as_f32_slice<'a>(&self) -> Result<&'a [f32], AbiError> {
+        self.validate()?;
+        let elem_count = self.rows * self.dim;
+        let slice = unsafe { std::slice::from_raw_parts(self.ptr, elem_count) };
+        Ok(slice)
+    }
+
+    /// Reconstructs a zero-copy mutable `&mut [f32]` view over the descriptor's backing slab.
+    ///
+    /// # Safety
+    /// The caller must guarantee `self.mut_ptr` remains valid and exclusively accessible for
+    /// `rows * dim` floats over the returned lifetime `'a`.
+    pub unsafe fn as_mut_f32_slice<'a>(&mut self) -> Result<&'a mut [f32], AbiError> {
+        self.validate()?;
+        if self.mut_ptr.is_null() || (self.flags & CANONICAL_TENSOR_FLAG_MUTABLE) == 0 {
+            return Err(AbiError::PermissionDenied);
+        }
+        let elem_count = self.rows * self.dim;
+        let slice = unsafe { std::slice::from_raw_parts_mut(self.mut_ptr, elem_count) };
+        Ok(slice)
+    }
+
+    /// Verifies that the live backing slab bytes match `self.blake3_prefix`.
+    ///
+    /// # Safety
+    /// The caller must guarantee `self.ptr` points to readable, initialized `rows * dim` floats.
+    pub unsafe fn verify_blake3_prefix(&self) -> Result<bool, AbiError> {
+        let slice = unsafe { self.as_f32_slice()? };
+        Ok(Self::compute_blake3_prefix(slice) == self.blake3_prefix)
+    }
+}
+
+/// 64-byte aligned C-ABI descriptor for pre-compiled INT8 weight slabs in WASM/SHM memory.
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HgbCanonicalInt8TensorView {
+    pub magic: u64,
+    pub version: u32,
+    pub flags: u32,
+    pub weights_i8_ptr: *const i8,
+    pub scales_ptr: *const f32,
+    pub num_patterns: usize,
+    pub dim: usize,
+    pub canonical_checksum: u64,
+    pub generation: u64,
+}
+
+unsafe impl Send for HgbCanonicalInt8TensorView {}
+unsafe impl Sync for HgbCanonicalInt8TensorView {}
+
+const _: () = assert!(std::mem::align_of::<HgbCanonicalInt8TensorView>() == 64);
+const _: () = assert!(std::mem::size_of::<HgbCanonicalInt8TensorView>() == 64);
+
+impl HgbCanonicalInt8TensorView {
+    /// Validates magic, protocol version, dimensions, pointers, and alignment constraints.
+    pub fn validate(&self) -> Result<(), AbiError> {
+        if self.magic != CANONICAL_ABI_HEADER_MAGIC {
+            return Err(AbiError::InvalidMagic {
+                expected: CANONICAL_ABI_HEADER_MAGIC,
+                found: self.magic,
+            });
+        }
+        if self.version != PROTOCOL_VERSION_1 {
+            return Err(AbiError::TypeMismatch {
+                expected: "Canonical ABI protocol version 1",
+                found: "unsupported int8 tensor view version",
+            });
+        }
+        if self.dim == 0 {
+            return Err(AbiError::InvalidDimensions {
+                reason: "int8 tensor dim must be non-zero".to_string(),
+            });
+        }
+        if self.num_patterns > 0 {
+            let _ = self
+                .num_patterns
+                .checked_mul(self.dim)
+                .ok_or_else(|| AbiError::InvalidDimensions {
+                    reason: "int8 tensor element count overflow".to_string(),
+                })?;
+            if self.weights_i8_ptr.is_null() || self.scales_ptr.is_null() {
+                return Err(AbiError::OutOfBounds {
+                    offset: 0,
+                    len: self.num_patterns.saturating_mul(self.dim),
+                    capacity: 0,
+                });
+            }
+            verify_alignment(self.weights_i8_ptr as usize, CANONICAL_ALIGNMENT_DEFAULT)?;
+            verify_alignment(self.scales_ptr as usize, std::mem::align_of::<f32>())?;
+            if (self.flags & CANONICAL_TENSOR_FLAG_ALIGNED_64) != 0 {
+                verify_alignment(self.scales_ptr as usize, CANONICAL_ALIGNMENT_DEFAULT)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when `weights_i8_ptr` and `scales_ptr` are non-null and 64-byte aligned.
+    #[inline(always)]
+    pub fn is_aligned_64(&self) -> bool {
+        if self.num_patterns == 0 {
+            return true;
+        }
+        !self.weights_i8_ptr.is_null()
+            && !self.scales_ptr.is_null()
+            && (self.weights_i8_ptr as usize) % CANONICAL_ALIGNMENT_DEFAULT == 0
+            && (self.scales_ptr as usize) % CANONICAL_ALIGNMENT_DEFAULT == 0
+    }
+
+    /// Reconstructs zero-copy immutable `(weights_i8, scales)` slices.
+    ///
+    /// # Safety
+    /// The caller must guarantee both `weights_i8_ptr` and `scales_ptr` remain valid and immutable
+    /// for `num_patterns * dim` and `num_patterns` elements respectively over lifetime `'a`.
+    pub unsafe fn as_slices<'a>(&self) -> Result<(&'a [i8], &'a [f32]), AbiError> {
+        self.validate()?;
+        if self.num_patterns == 0 {
+            return Ok((&[], &[]));
+        }
+        let total = self.num_patterns * self.dim;
+        let weights = unsafe { std::slice::from_raw_parts(self.weights_i8_ptr, total) };
+        let scales = unsafe { std::slice::from_raw_parts(self.scales_ptr, self.num_patterns) };
+        Ok((weights, scales))
+    }
+}
+
+/// 64-byte aligned heap or WASM linear memory backing slab supporting zero-copy FFI tensor views,
+/// atomic generation fencing, and lifetime-enforced `borrow_mut`/`release` isolation.
+pub struct ZeroCopyFfiTensorSlab {
+    ptr: *mut f32,
+    rows: usize,
+    dim: usize,
+    byte_len: usize,
+    alloc_layout: Option<std::alloc::Layout>,
+    flags_base: u32,
+    generation: CachePadded<AtomicU64>,
+    borrow_state: CachePadded<AtomicU64>,
+}
+
+unsafe impl Send for ZeroCopyFfiTensorSlab {}
+unsafe impl Sync for ZeroCopyFfiTensorSlab {}
+
+impl Drop for ZeroCopyFfiTensorSlab {
+    fn drop(&mut self) {
+        if let Some(layout) = self.alloc_layout {
+            if !self.ptr.is_null() {
+                unsafe {
+                    std::alloc::dealloc(self.ptr as *mut u8, layout);
+                }
+            }
+        }
+    }
+}
+
+impl ZeroCopyFfiTensorSlab {
+    /// Allocates a 64-byte aligned, zero-initialized `f32` tensor slab of shape `[rows, dim]`.
+    pub fn alloc_aligned_f32(rows: usize, dim: usize) -> Result<Self, AbiError> {
+        if rows == 0 || dim == 0 {
+            return Err(AbiError::InvalidDimensions {
+                reason: "tensor rows and dim must be non-zero".to_string(),
+            });
+        }
+        let elem_count = rows.checked_mul(dim).ok_or_else(|| AbiError::InvalidDimensions {
+            reason: "tensor element count overflow".to_string(),
+        })?;
+        let byte_len = elem_count
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| AbiError::InvalidDimensions {
+                reason: "tensor byte length overflow".to_string(),
+            })?;
+        let alloc_bytes = ((byte_len + (CANONICAL_ALIGNMENT_DEFAULT - 1))
+            & !(CANONICAL_ALIGNMENT_DEFAULT - 1))
+            .max(CANONICAL_ALIGNMENT_DEFAULT);
+        let layout = std::alloc::Layout::from_size_align(alloc_bytes, CANONICAL_ALIGNMENT_DEFAULT)
+            .map_err(|_| AbiError::InvalidDimensions {
+                reason: "invalid 64-byte aligned slab layout".to_string(),
+            })?;
+
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        if raw.is_null() {
+            return Err(AbiError::OutOfBounds {
+                offset: 0,
+                len: alloc_bytes,
+                capacity: 0,
+            });
+        }
+        verify_alignment(raw as usize, CANONICAL_ALIGNMENT_DEFAULT)?;
+
+        Ok(Self {
+            ptr: raw as *mut f32,
+            rows,
+            dim,
+            byte_len,
+            alloc_layout: Some(layout),
+            flags_base: CANONICAL_TENSOR_FLAG_ALIGNED_64,
+            generation: CachePadded::new(AtomicU64::new(1)),
+            borrow_state: CachePadded::new(AtomicU64::new(BORROW_STATE_UNLOCKED)),
+        })
+    }
+
+    /// Maps an existing WASM linear memory slice directly into a zero-copy `f32` tensor slab
+    /// without allocating or copying payload bytes, verifying 64-byte physical pointer alignment.
+    pub fn from_wasm_linear_slice(
+        linear_memory: &mut [u8],
+        byte_offset: usize,
+        rows: usize,
+        dim: usize,
+    ) -> Result<Self, AbiError> {
+        if rows == 0 || dim == 0 {
+            return Err(AbiError::InvalidDimensions {
+                reason: "tensor rows and dim must be non-zero".to_string(),
+            });
+        }
+        let elem_count = rows.checked_mul(dim).ok_or_else(|| AbiError::InvalidDimensions {
+            reason: "tensor element count overflow".to_string(),
+        })?;
+        let byte_len = elem_count
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| AbiError::InvalidDimensions {
+                reason: "tensor byte length overflow".to_string(),
+            })?;
+        let end = byte_offset.checked_add(byte_len).ok_or_else(|| AbiError::OutOfBounds {
+            offset: byte_offset,
+            len: byte_len,
+            capacity: linear_memory.len(),
+        })?;
+        if end > linear_memory.len() {
+            return Err(AbiError::OutOfBounds {
+                offset: byte_offset,
+                len: byte_len,
+                capacity: linear_memory.len(),
+            });
+        }
+
+        let raw = unsafe { linear_memory.as_mut_ptr().add(byte_offset) };
+        verify_alignment(raw as usize, CANONICAL_ALIGNMENT_DEFAULT)?;
+
+        Ok(Self {
+            ptr: raw as *mut f32,
+            rows,
+            dim,
+            byte_len,
+            alloc_layout: None,
+            flags_base: CANONICAL_TENSOR_FLAG_ALIGNED_64 | CANONICAL_TENSOR_FLAG_WASM_LINEAR,
+            generation: CachePadded::new(AtomicU64::new(1)),
+            borrow_state: CachePadded::new(AtomicU64::new(BORROW_STATE_UNLOCKED)),
+        })
+    }
+
+    /// Wraps an already-allocated 64-byte aligned mutable `f32` slice without copying.
+    pub fn from_aligned_f32_mut(
+        slice: &mut [f32],
+        rows: usize,
+        dim: usize,
+    ) -> Result<Self, AbiError> {
+        if rows == 0 || dim == 0 {
+            return Err(AbiError::InvalidDimensions {
+                reason: "tensor rows and dim must be non-zero".to_string(),
+            });
+        }
+        let elem_count = rows.checked_mul(dim).ok_or_else(|| AbiError::InvalidDimensions {
+            reason: "tensor element count overflow".to_string(),
+        })?;
+        if slice.len() < elem_count {
+            return Err(AbiError::OutOfBounds {
+                offset: 0,
+                len: elem_count * std::mem::size_of::<f32>(),
+                capacity: std::mem::size_of_val(slice),
+            });
+        }
+        let byte_len = elem_count
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| AbiError::InvalidDimensions {
+                reason: "tensor byte length overflow".to_string(),
+            })?;
+        verify_alignment(slice.as_ptr() as usize, CANONICAL_ALIGNMENT_DEFAULT)?;
+
+        Ok(Self {
+            ptr: slice.as_mut_ptr(),
+            rows,
+            dim,
+            byte_len,
+            alloc_layout: None,
+            flags_base: CANONICAL_TENSOR_FLAG_ALIGNED_64,
+            generation: CachePadded::new(AtomicU64::new(1)),
+            borrow_state: CachePadded::new(AtomicU64::new(BORROW_STATE_UNLOCKED)),
+        })
+    }
+
+    /// Wraps a raw pinned mutable `f32` pointer into a zero-copy tensor slab after verifying
+    /// non-null provenance and 64-byte alignment.
+    ///
+    /// # Safety
+    /// `raw_ptr` must point to at least `rows * dim` contiguous `f32` elements and remain valid
+    /// and exclusively owned/pinned for the entire lifetime of the returned `ZeroCopyFfiTensorSlab`.
+    pub unsafe fn from_raw_pinned_mut(
+        raw_ptr: *mut f32,
+        rows: usize,
+        dim: usize,
+    ) -> Result<Self, AbiError> {
+        if rows == 0 || dim == 0 {
+            return Err(AbiError::InvalidDimensions {
+                reason: "tensor rows and dim must be non-zero".to_string(),
+            });
+        }
+        if raw_ptr.is_null() {
+            return Err(AbiError::OutOfBounds {
+                offset: 0,
+                len: 0,
+                capacity: 0,
+            });
+        }
+        let elem_count = rows.checked_mul(dim).ok_or_else(|| AbiError::InvalidDimensions {
+            reason: "tensor element count overflow".to_string(),
+        })?;
+        let byte_len = elem_count
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| AbiError::InvalidDimensions {
+                reason: "tensor byte length overflow".to_string(),
+            })?;
+        verify_alignment(raw_ptr as usize, CANONICAL_ALIGNMENT_DEFAULT)?;
+
+        Ok(Self {
+            ptr: raw_ptr,
+            rows,
+            dim,
+            byte_len,
+            alloc_layout: None,
+            flags_base: CANONICAL_TENSOR_FLAG_ALIGNED_64 | CANONICAL_TENSOR_FLAG_PINNED,
+            generation: CachePadded::new(AtomicU64::new(1)),
+            borrow_state: CachePadded::new(AtomicU64::new(BORROW_STATE_UNLOCKED)),
+        })
+    }
+
+    #[inline(always)]
+    pub fn ptr(&self) -> *const f32 {
+        self.ptr as *const f32
+    }
+
+    #[inline(always)]
+    pub fn mut_ptr(&self) -> *mut f32 {
+        self.ptr
+    }
+
+    #[inline(always)]
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    #[inline(always)]
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    #[inline(always)]
+    pub fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    #[inline(always)]
+    pub fn element_count(&self) -> usize {
+        self.rows * self.dim
+    }
+
+    #[inline(always)]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    #[inline(always)]
+    pub fn is_aligned_64(&self) -> bool {
+        !self.ptr.is_null() && (self.ptr as usize) % CANONICAL_ALIGNMENT_DEFAULT == 0
+    }
+
+    #[inline(always)]
+    pub fn is_borrowed_mut(&self) -> bool {
+        self.borrow_state.load(Ordering::Acquire) == BORROW_STATE_MUT_EXCLUSIVE
+    }
+
+    #[inline(always)]
+    pub fn active_readers(&self) -> u64 {
+        let state = self.borrow_state.load(Ordering::Acquire);
+        if state == BORROW_STATE_MUT_EXCLUSIVE {
+            0
+        } else {
+            state
+        }
+    }
+
+    fn acquire_read(&self) -> Result<(), AbiError> {
+        loop {
+            let cur = self.borrow_state.load(Ordering::Acquire);
+            if cur == BORROW_STATE_MUT_EXCLUSIVE {
+                return Err(AbiError::BorrowConflict {
+                    requested_offset: 0,
+                    requested_len: self.byte_len,
+                    conflict_view_id: self.generation(),
+                    reason: "cannot borrow read view while mutable borrow is active".to_string(),
+                });
+            }
+            if cur >= BORROW_STATE_MUT_EXCLUSIVE - 1 {
+                return Err(AbiError::BorrowConflict {
+                    requested_offset: 0,
+                    requested_len: self.byte_len,
+                    conflict_view_id: self.generation(),
+                    reason: "maximum shared reader count reached".to_string(),
+                });
+            }
+            if self
+                .borrow_state
+                .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    fn acquire_mut(&self) -> Result<(), AbiError> {
+        if self
+            .borrow_state
+            .compare_exchange(
+                BORROW_STATE_UNLOCKED,
+                BORROW_STATE_MUT_EXCLUSIVE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Err(AbiError::BorrowConflict {
+                requested_offset: 0,
+                requested_len: self.byte_len,
+                conflict_view_id: self.generation(),
+                reason: "cannot acquire exclusive mutable borrow while another borrow is active"
+                    .to_string(),
+            });
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        Ok(())
+    }
+
+    /// Acquires an exclusive mutable RAII borrow guard over this slab.
+    pub fn borrow_mut(&self) -> Result<ZeroCopyTensorMutGuard<'_>, AbiError> {
+        self.acquire_mut()?;
+        Ok(ZeroCopyTensorMutGuard {
+            slab: self,
+            extra_flags: 0,
+            released: false,
+        })
+    }
+
+    /// Pins an exclusive mutable RAII borrow guard over this slab for in-place WASM/FFI writes.
+    pub fn pin_view_mut(&self) -> Result<ZeroCopyTensorMutGuard<'_>, AbiError> {
+        self.acquire_mut()?;
+        Ok(ZeroCopyTensorMutGuard {
+            slab: self,
+            extra_flags: CANONICAL_TENSOR_FLAG_PINNED,
+            released: false,
+        })
+    }
+
+    /// Explicitly releases an active mutable borrow guard, committing a `Release` atomic
+    /// memory fence and incrementing `generation`.
+    pub fn release(&self, guard: ZeroCopyTensorMutGuard<'_>) -> u64 {
+        debug_assert!(std::ptr::eq(self, guard.slab));
+        guard.release()
+    }
+
+    /// Acquires a shared read-only RAII borrow guard over this slab.
+    pub fn borrow_read(&self) -> Result<ZeroCopyTensorReadGuard<'_>, AbiError> {
+        self.acquire_read()?;
+        Ok(ZeroCopyTensorReadGuard { slab: self })
+    }
+
+    /// Borrows an immutable zero-copy `f32` slice directly from the aligned backing slab.
+    pub fn as_slice(&self) -> Result<&[f32], AbiError> {
+        if self.is_borrowed_mut() {
+            return Err(AbiError::BorrowConflict {
+                requested_offset: 0,
+                requested_len: self.byte_len,
+                conflict_view_id: self.generation(),
+                reason: "cannot read slab while mutable borrow guard is active".to_string(),
+            });
+        }
+        verify_alignment(self.ptr as usize, CANONICAL_ALIGNMENT_DEFAULT)?;
+        let slice = unsafe { std::slice::from_raw_parts(self.ptr as *const f32, self.element_count()) };
+        Ok(slice)
+    }
+
+    /// Borrows a mutable zero-copy `f32` slice directly from the aligned backing slab.
+    pub fn as_mut_slice(&mut self) -> Result<&mut [f32], AbiError> {
+        if self.borrow_state.load(Ordering::Acquire) != BORROW_STATE_UNLOCKED {
+            return Err(AbiError::BorrowConflict {
+                requested_offset: 0,
+                requested_len: self.byte_len,
+                conflict_view_id: self.generation(),
+                reason: "cannot mutably borrow slab while active guards exist".to_string(),
+            });
+        }
+        verify_alignment(self.ptr as usize, CANONICAL_ALIGNMENT_DEFAULT)?;
+        let slice = unsafe { std::slice::from_raw_parts_mut(self.ptr, self.element_count()) };
+        Ok(slice)
+    }
+
+    /// Writes `data` into the slab strictly in-place and advances the generation fence.
+    pub fn write_f32_in_place(&mut self, data: &[f32]) -> Result<u64, AbiError> {
+        if data.len() != self.element_count() {
+            return Err(AbiError::InvalidDimensions {
+                reason: format!(
+                    "write length {} does not match slab element count {}",
+                    data.len(),
+                    self.element_count()
+                ),
+            });
+        }
+        let dst = self.as_mut_slice()?;
+        dst.copy_from_slice(data);
+        std::sync::atomic::fence(Ordering::Release);
+        let prev = self.generation.fetch_add(1, Ordering::AcqRel);
+        Ok(prev + 1)
+    }
+
+    /// Creates a read-only zero-copy `HgbCanonicalTensorView` pointing directly to this slab's
+    /// 64-byte aligned address (never cloning or copying buffer data).
+    pub fn as_f32_view(&self) -> Result<HgbCanonicalTensorView, AbiError> {
+        let slice = self.as_slice()?;
+        let generation = self.generation.load(Ordering::Acquire);
+        let blake3_prefix = HgbCanonicalTensorView::compute_blake3_prefix(slice);
+        Ok(HgbCanonicalTensorView {
+            magic: CANONICAL_ABI_HEADER_MAGIC,
+            version: PROTOCOL_VERSION_1,
+            flags: self.flags_base | CANONICAL_TENSOR_FLAG_READONLY,
+            ptr: self.ptr as *const f32,
+            mut_ptr: std::ptr::null_mut(),
+            rows: self.rows,
+            dim: self.dim,
+            byte_len: self.byte_len,
+            generation,
+            blake3_prefix,
+        })
+    }
+
+    /// Creates a mutable zero-copy `HgbCanonicalTensorView` pointing directly to this slab's
+    /// 64-byte aligned address after advancing the generation fence.
+    pub fn as_mut_f32_view(&mut self) -> Result<HgbCanonicalTensorView, AbiError> {
+        if self.borrow_state.load(Ordering::Acquire) != BORROW_STATE_UNLOCKED {
+            return Err(AbiError::BorrowConflict {
+                requested_offset: 0,
+                requested_len: self.byte_len,
+                conflict_view_id: self.generation(),
+                reason: "cannot create mutable view while active guards exist".to_string(),
+            });
+        }
+        verify_alignment(self.ptr as usize, CANONICAL_ALIGNMENT_DEFAULT)?;
+        std::sync::atomic::fence(Ordering::Release);
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let slice = unsafe { std::slice::from_raw_parts(self.ptr as *const f32, self.element_count()) };
+        let blake3_prefix = HgbCanonicalTensorView::compute_blake3_prefix(slice);
+        Ok(HgbCanonicalTensorView {
+            magic: CANONICAL_ABI_HEADER_MAGIC,
+            version: PROTOCOL_VERSION_1,
+            flags: self.flags_base | CANONICAL_TENSOR_FLAG_MUTABLE,
+            ptr: self.ptr as *const f32,
+            mut_ptr: self.ptr,
+            rows: self.rows,
+            dim: self.dim,
+            byte_len: self.byte_len,
+            generation,
+            blake3_prefix,
+        })
+    }
+}
+
+/// RAII read-only borrow guard for `ZeroCopyFfiTensorSlab`.
+pub struct ZeroCopyTensorReadGuard<'a> {
+    slab: &'a ZeroCopyFfiTensorSlab,
+}
+
+impl<'a> ZeroCopyTensorReadGuard<'a> {
+    /// Returns a zero-copy immutable `&[f32]` slice backed by the slab.
+    pub fn as_slice(&self) -> &[f32] {
+        unsafe { std::slice::from_raw_parts(self.slab.ptr as *const f32, self.slab.element_count()) }
+    }
+
+    /// Builds a zero-copy read-only `HgbCanonicalTensorView` referencing the slab pointer directly.
+    pub fn as_f32_view(&self) -> HgbCanonicalTensorView {
+        let slice = self.as_slice();
+        HgbCanonicalTensorView {
+            magic: CANONICAL_ABI_HEADER_MAGIC,
+            version: PROTOCOL_VERSION_1,
+            flags: self.slab.flags_base | CANONICAL_TENSOR_FLAG_READONLY,
+            ptr: self.slab.ptr as *const f32,
+            mut_ptr: std::ptr::null_mut(),
+            rows: self.slab.rows,
+            dim: self.slab.dim,
+            byte_len: self.slab.byte_len,
+            generation: self.slab.generation.load(Ordering::Acquire),
+            blake3_prefix: HgbCanonicalTensorView::compute_blake3_prefix(slice),
+        }
+    }
+}
+
+impl<'a> Drop for ZeroCopyTensorReadGuard<'a> {
+    fn drop(&mut self) {
+        let prev = self.slab.borrow_state.fetch_sub(1, Ordering::Release);
+        debug_assert!(prev > 0 && prev != BORROW_STATE_MUT_EXCLUSIVE);
+    }
+}
+
+/// RAII exclusive mutable borrow guard for `ZeroCopyFfiTensorSlab` with automatic atomic
+/// generation fencing and release on drop.
+pub struct ZeroCopyTensorMutGuard<'a> {
+    slab: &'a ZeroCopyFfiTensorSlab,
+    extra_flags: u32,
+    released: bool,
+}
+
+impl<'a> ZeroCopyTensorMutGuard<'a> {
+    /// Returns a zero-copy immutable `&[f32]` view over the exclusively borrowed slab.
+    pub fn as_slice(&self) -> &[f32] {
+        unsafe { std::slice::from_raw_parts(self.slab.ptr as *const f32, self.slab.element_count()) }
+    }
+
+    /// Returns a zero-copy mutable `&mut [f32]` slice for direct in-place WASM/host writes.
+    pub fn as_mut_slice(&mut self) -> &mut [f32] {
+        unsafe { std::slice::from_raw_parts_mut(self.slab.ptr, self.slab.element_count()) }
+    }
+
+    /// Builds a zero-copy mutable `HgbCanonicalTensorView` referencing the slab pointer directly.
+    pub fn as_mut_f32_view(&mut self) -> HgbCanonicalTensorView {
+        let slice = unsafe {
+            std::slice::from_raw_parts(self.slab.ptr as *const f32, self.slab.element_count())
+        };
+        HgbCanonicalTensorView {
+            magic: CANONICAL_ABI_HEADER_MAGIC,
+            version: PROTOCOL_VERSION_1,
+            flags: self.slab.flags_base | self.extra_flags | CANONICAL_TENSOR_FLAG_MUTABLE,
+            ptr: self.slab.ptr as *const f32,
+            mut_ptr: self.slab.ptr,
+            rows: self.slab.rows,
+            dim: self.slab.dim,
+            byte_len: self.slab.byte_len,
+            generation: self.slab.generation.load(Ordering::Acquire),
+            blake3_prefix: HgbCanonicalTensorView::compute_blake3_prefix(slice),
+        }
+    }
+
+    fn release_inner(&mut self) -> u64 {
+        if self.released {
+            return self.slab.generation.load(Ordering::Acquire);
+        }
+        self.released = true;
+        std::sync::atomic::fence(Ordering::Release);
+        let prev = self.slab.generation.fetch_add(1, Ordering::AcqRel);
+        self.slab.borrow_state.store(BORROW_STATE_UNLOCKED, Ordering::Release);
+        prev + 1
+    }
+
+    /// Consumes the guard, committing a `Release` atomic memory fence and returning the new
+    /// fenced generation number.
+    pub fn release(mut self) -> u64 {
+        self.release_inner()
+    }
+}
+
+impl<'a> Drop for ZeroCopyTensorMutGuard<'a> {
+    fn drop(&mut self) {
+        if !self.released {
+            let _ = self.release_inner();
+        }
+    }
+}
+
+/// 64-byte aligned INT8 weight + scale backing slab bridging WASM linear memory / SHM into Mojo
+/// quantized healing evaluation kernels with zero intermediate copies.
+pub struct ZeroCopyFfiInt8Slab {
+    weights_ptr: *mut i8,
+    scales_ptr: *mut f32,
+    num_patterns: usize,
+    dim: usize,
+    weights_layout: Option<std::alloc::Layout>,
+    scales_layout: Option<std::alloc::Layout>,
+    flags_base: u32,
+    canonical_checksum: CachePadded<AtomicU64>,
+    generation: CachePadded<AtomicU64>,
+    borrow_state: CachePadded<AtomicU64>,
+}
+
+unsafe impl Send for ZeroCopyFfiInt8Slab {}
+unsafe impl Sync for ZeroCopyFfiInt8Slab {}
+
+impl Drop for ZeroCopyFfiInt8Slab {
+    fn drop(&mut self) {
+        if let Some(layout) = self.weights_layout {
+            if !self.weights_ptr.is_null() {
+                unsafe {
+                    std::alloc::dealloc(self.weights_ptr as *mut u8, layout);
+                }
+            }
+        }
+        if let Some(layout) = self.scales_layout {
+            if !self.scales_ptr.is_null() {
+                unsafe {
+                    std::alloc::dealloc(self.scales_ptr as *mut u8, layout);
+                }
+            }
+        }
+    }
+}
+
+impl ZeroCopyFfiInt8Slab {
+    /// Computes canonical HGWT FNV-1a 64-bit checksum matching `ast_weight_compiler.mojo`.
+    pub fn compute_canonical_checksum(
+        num_patterns: usize,
+        dim: usize,
+        weights_i8: &[i8],
+        scales: &[f32],
+    ) -> u64 {
+        const FNV1A_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+        const FNV1A_PRIME: u64 = 0x100000001b3;
+        #[inline(always)]
+        fn fnv_b(h: u64, b: u8) -> u64 {
+            (h ^ (b as u64)).wrapping_mul(FNV1A_PRIME)
+        }
+        #[inline(always)]
+        fn fnv_u32(mut h: u64, v: u32) -> u64 {
+            h = fnv_b(h, (v & 0xFF) as u8);
+            h = fnv_b(h, ((v >> 8) & 0xFF) as u8);
+            h = fnv_b(h, ((v >> 16) & 0xFF) as u8);
+            fnv_b(h, ((v >> 24) & 0xFF) as u8)
+        }
+        #[inline(always)]
+        fn fnv_u64(h: u64, v: u64) -> u64 {
+            let h1 = fnv_u32(h, (v & 0xFFFF_FFFF) as u32);
+            fnv_u32(h1, ((v >> 32) & 0xFFFF_FFFF) as u32)
+        }
+
+        let mut h = FNV1A_OFFSET_BASIS;
+        for &b in b"HGWT" {
+            h = fnv_b(h, b);
+        }
+        h = fnv_u64(h, num_patterns as u64);
+        h = fnv_u64(h, dim as u64);
+        for r in 0..num_patterns {
+            let start = r * dim;
+            let end = start + dim;
+            if end <= weights_i8.len() {
+                for &w in &weights_i8[start..end] {
+                    h = fnv_b(h, w as u8);
+                }
+            }
+            if r < scales.len() {
+                h = fnv_u32(h, scales[r].to_bits());
+            }
+        }
+        h
+    }
+
+    /// Allocates 64-byte aligned INT8 weights and scale buffers for `num_patterns` rows of `dim`.
+    pub fn alloc_aligned_i8(num_patterns: usize, dim: usize) -> Result<Self, AbiError> {
+        if num_patterns == 0 || dim == 0 {
+            return Err(AbiError::InvalidDimensions {
+                reason: "num_patterns and dim must be non-zero".to_string(),
+            });
+        }
+        let weights_bytes = num_patterns
+            .checked_mul(dim)
+            .ok_or_else(|| AbiError::InvalidDimensions {
+                reason: "weights byte count overflow".to_string(),
+            })?;
+        let scales_bytes = num_patterns
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| AbiError::InvalidDimensions {
+                reason: "scales byte count overflow".to_string(),
+            })?;
+
+        let align_up_64 = |n: usize| ((n + 63) & !63).max(64);
+        let w_layout = std::alloc::Layout::from_size_align(align_up_64(weights_bytes), 64)
+            .map_err(|_| AbiError::InvalidDimensions {
+                reason: "invalid weights layout".to_string(),
+            })?;
+        let s_layout = std::alloc::Layout::from_size_align(align_up_64(scales_bytes), 64)
+            .map_err(|_| AbiError::InvalidDimensions {
+                reason: "invalid scales layout".to_string(),
+            })?;
+
+        let w_raw = unsafe { std::alloc::alloc_zeroed(w_layout) };
+        if w_raw.is_null() {
+            return Err(AbiError::OutOfBounds {
+                offset: 0,
+                len: w_layout.size(),
+                capacity: 0,
+            });
+        }
+        let s_raw = unsafe { std::alloc::alloc_zeroed(s_layout) };
+        if s_raw.is_null() {
+            unsafe {
+                std::alloc::dealloc(w_raw, w_layout);
+            }
+            return Err(AbiError::OutOfBounds {
+                offset: 0,
+                len: s_layout.size(),
+                capacity: 0,
+            });
+        }
+
+        verify_alignment(w_raw as usize, CANONICAL_ALIGNMENT_DEFAULT)?;
+        verify_alignment(s_raw as usize, CANONICAL_ALIGNMENT_DEFAULT)?;
+
+        let weights_slice = unsafe { std::slice::from_raw_parts(w_raw as *const i8, weights_bytes) };
+        let scales_slice = unsafe { std::slice::from_raw_parts(s_raw as *const f32, num_patterns) };
+        let checksum = Self::compute_canonical_checksum(num_patterns, dim, weights_slice, scales_slice);
+
+        Ok(Self {
+            weights_ptr: w_raw as *mut i8,
+            scales_ptr: s_raw as *mut f32,
+            num_patterns,
+            dim,
+            weights_layout: Some(w_layout),
+            scales_layout: Some(s_layout),
+            flags_base: CANONICAL_TENSOR_FLAG_ALIGNED_64 | CANONICAL_TENSOR_FLAG_INT8_QUANTIZED,
+            canonical_checksum: CachePadded::new(AtomicU64::new(checksum)),
+            generation: CachePadded::new(AtomicU64::new(1)),
+            borrow_state: CachePadded::new(AtomicU64::new(BORROW_STATE_UNLOCKED)),
+        })
+    }
+
+    /// Maps non-overlapping 64-byte aligned INT8 weights and `f32` scales slices directly inside
+    /// an existing WASM linear memory buffer without copying.
+    pub fn from_wasm_linear_slice(
+        linear_memory: &mut [u8],
+        weights_offset: usize,
+        scales_offset: usize,
+        num_patterns: usize,
+        dim: usize,
+    ) -> Result<Self, AbiError> {
+        if num_patterns == 0 || dim == 0 {
+            return Err(AbiError::InvalidDimensions {
+                reason: "num_patterns and dim must be non-zero".to_string(),
+            });
+        }
+        let weights_bytes = num_patterns
+            .checked_mul(dim)
+            .ok_or_else(|| AbiError::InvalidDimensions {
+                reason: "weights byte count overflow".to_string(),
+            })?;
+        let scales_bytes = num_patterns
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| AbiError::InvalidDimensions {
+                reason: "scales byte count overflow".to_string(),
+            })?;
+
+        let w_end = weights_offset.checked_add(weights_bytes).ok_or_else(|| AbiError::OutOfBounds {
+            offset: weights_offset,
+            len: weights_bytes,
+            capacity: linear_memory.len(),
+        })?;
+        let s_end = scales_offset.checked_add(scales_bytes).ok_or_else(|| AbiError::OutOfBounds {
+            offset: scales_offset,
+            len: scales_bytes,
+            capacity: linear_memory.len(),
+        })?;
+
+        if w_end > linear_memory.len() {
+            return Err(AbiError::OutOfBounds {
+                offset: weights_offset,
+                len: weights_bytes,
+                capacity: linear_memory.len(),
+            });
+        }
+        if s_end > linear_memory.len() {
+            return Err(AbiError::OutOfBounds {
+                offset: scales_offset,
+                len: scales_bytes,
+                capacity: linear_memory.len(),
+            });
+        }
+        if weights_offset < s_end && w_end > scales_offset {
+            return Err(AbiError::BorrowConflict {
+                requested_offset: scales_offset,
+                requested_len: scales_bytes,
+                conflict_view_id: 0,
+                reason: "weights and scales regions in WASM linear memory must not overlap"
+                    .to_string(),
+            });
+        }
+
+        let base_ptr = linear_memory.as_mut_ptr();
+        let w_raw = unsafe { base_ptr.add(weights_offset) };
+        let s_raw = unsafe { base_ptr.add(scales_offset) };
+        verify_alignment(w_raw as usize, CANONICAL_ALIGNMENT_DEFAULT)?;
+        verify_alignment(s_raw as usize, CANONICAL_ALIGNMENT_DEFAULT)?;
+
+        let weights_slice = unsafe { std::slice::from_raw_parts(w_raw as *const i8, weights_bytes) };
+        let scales_slice = unsafe { std::slice::from_raw_parts(s_raw as *const f32, num_patterns) };
+        let checksum = Self::compute_canonical_checksum(num_patterns, dim, weights_slice, scales_slice);
+
+        Ok(Self {
+            weights_ptr: w_raw as *mut i8,
+            scales_ptr: s_raw as *mut f32,
+            num_patterns,
+            dim,
+            weights_layout: None,
+            scales_layout: None,
+            flags_base: CANONICAL_TENSOR_FLAG_ALIGNED_64
+                | CANONICAL_TENSOR_FLAG_WASM_LINEAR
+                | CANONICAL_TENSOR_FLAG_INT8_QUANTIZED,
+            canonical_checksum: CachePadded::new(AtomicU64::new(checksum)),
+            generation: CachePadded::new(AtomicU64::new(1)),
+            borrow_state: CachePadded::new(AtomicU64::new(BORROW_STATE_UNLOCKED)),
+        })
+    }
+
+    #[inline(always)]
+    pub fn weights_ptr(&self) -> *const i8 {
+        self.weights_ptr as *const i8
+    }
+
+    #[inline(always)]
+    pub fn scales_ptr(&self) -> *const f32 {
+        self.scales_ptr as *const f32
+    }
+
+    #[inline(always)]
+    pub fn num_patterns(&self) -> usize {
+        self.num_patterns
+    }
+
+    #[inline(always)]
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    #[inline(always)]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    #[inline(always)]
+    pub fn canonical_checksum(&self) -> u64 {
+        self.canonical_checksum.load(Ordering::Acquire)
+    }
+
+    #[inline(always)]
+    pub fn is_aligned_64(&self) -> bool {
+        !self.weights_ptr.is_null()
+            && !self.scales_ptr.is_null()
+            && (self.weights_ptr as usize) % CANONICAL_ALIGNMENT_DEFAULT == 0
+            && (self.scales_ptr as usize) % CANONICAL_ALIGNMENT_DEFAULT == 0
+    }
+
+    /// Acquires an exclusive mutable RAII guard for compiling or writing INT8 weights in-place.
+    pub fn borrow_mut(&self) -> Result<ZeroCopyInt8MutGuard<'_>, AbiError> {
+        if self
+            .borrow_state
+            .compare_exchange(
+                BORROW_STATE_UNLOCKED,
+                BORROW_STATE_MUT_EXCLUSIVE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Err(AbiError::BorrowConflict {
+                requested_offset: 0,
+                requested_len: self.num_patterns * self.dim,
+                conflict_view_id: self.generation(),
+                reason: "INT8 slab is already exclusively borrowed".to_string(),
+            });
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        Ok(ZeroCopyInt8MutGuard {
+            slab: self,
+            explicit_checksum: None,
+            released: false,
+        })
+    }
+
+    /// Explicitly releases a mutable INT8 guard, refreshing checksum & generation fence.
+    pub fn release(&self, guard: ZeroCopyInt8MutGuard<'_>) -> u64 {
+        debug_assert!(std::ptr::eq(self, guard.slab));
+        guard.release()
+    }
+
+    /// Returns a zero-copy `HgbCanonicalInt8TensorView` pointing directly to the 64-byte aligned
+    /// INT8 weights and scales slabs.
+    pub fn as_i8_view(&self) -> Result<HgbCanonicalInt8TensorView, AbiError> {
+        if self.borrow_state.load(Ordering::Acquire) == BORROW_STATE_MUT_EXCLUSIVE {
+            return Err(AbiError::BorrowConflict {
+                requested_offset: 0,
+                requested_len: self.num_patterns * self.dim,
+                conflict_view_id: self.generation(),
+                reason: "cannot borrow INT8 view while mutable borrow is active".to_string(),
+            });
+        }
+        verify_alignment(self.weights_ptr as usize, CANONICAL_ALIGNMENT_DEFAULT)?;
+        verify_alignment(self.scales_ptr as usize, CANONICAL_ALIGNMENT_DEFAULT)?;
+
+        Ok(HgbCanonicalInt8TensorView {
+            magic: CANONICAL_ABI_HEADER_MAGIC,
+            version: PROTOCOL_VERSION_1,
+            flags: self.flags_base | CANONICAL_TENSOR_FLAG_READONLY,
+            weights_i8_ptr: self.weights_ptr as *const i8,
+            scales_ptr: self.scales_ptr as *const f32,
+            num_patterns: self.num_patterns,
+            dim: self.dim,
+            canonical_checksum: self.canonical_checksum.load(Ordering::Acquire),
+            generation: self.generation.load(Ordering::Acquire),
+        })
+    }
+}
+
+/// Exclusive RAII mutable borrow guard over `ZeroCopyFfiInt8Slab`.
+pub struct ZeroCopyInt8MutGuard<'a> {
+    slab: &'a ZeroCopyFfiInt8Slab,
+    explicit_checksum: Option<u64>,
+    released: bool,
+}
+
+impl<'a> ZeroCopyInt8MutGuard<'a> {
+    #[inline(always)]
+    pub fn weights_mut_ptr(&mut self) -> *mut i8 {
+        self.slab.weights_ptr
+    }
+
+    #[inline(always)]
+    pub fn scales_mut_ptr(&mut self) -> *mut f32 {
+        self.slab.scales_ptr
+    }
+
+    pub fn weights_mut_slice(&mut self) -> &mut [i8] {
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.slab.weights_ptr,
+                self.slab.num_patterns * self.slab.dim,
+            )
+        }
+    }
+
+    pub fn scales_mut_slice(&mut self) -> &mut [f32] {
+        unsafe { std::slice::from_raw_parts_mut(self.slab.scales_ptr, self.slab.num_patterns) }
+    }
+
+    /// Sets an externally computed canonical checksum (e.g. from native Mojo weight compilation).
+    pub fn set_canonical_checksum(&mut self, checksum: u64) {
+        self.explicit_checksum = Some(checksum);
+    }
+
+    fn release_inner(&mut self) -> u64 {
+        if self.released {
+            return self.slab.generation.load(Ordering::Acquire);
+        }
+        self.released = true;
+        let checksum = match self.explicit_checksum {
+            Some(c) => c,
+            None => {
+                let w = unsafe {
+                    std::slice::from_raw_parts(
+                        self.slab.weights_ptr as *const i8,
+                        self.slab.num_patterns * self.slab.dim,
+                    )
+                };
+                let s = unsafe {
+                    std::slice::from_raw_parts(self.slab.scales_ptr as *const f32, self.slab.num_patterns)
+                };
+                ZeroCopyFfiInt8Slab::compute_canonical_checksum(
+                    self.slab.num_patterns,
+                    self.slab.dim,
+                    w,
+                    s,
+                )
+            }
+        };
+        self.slab.canonical_checksum.store(checksum, Ordering::Release);
+        std::sync::atomic::fence(Ordering::Release);
+        let prev = self.slab.generation.fetch_add(1, Ordering::AcqRel);
+        self.slab.borrow_state.store(BORROW_STATE_UNLOCKED, Ordering::Release);
+        prev + 1
+    }
+
+    /// Consumes the guard, commits checksum + `Release` fence, and returns the fenced generation.
+    pub fn release(mut self) -> u64 {
+        self.release_inner()
+    }
+}
+
+impl<'a> Drop for ZeroCopyInt8MutGuard<'a> {
+    fn drop(&mut self) {
+        if !self.released {
+            let _ = self.release_inner();
+        }
+    }
+}
+
+// ============================================================================
 // COMPREHENSIVE UNIT TESTS
 // ============================================================================
 
@@ -4298,5 +5558,167 @@ mod tests {
         for i in 0..total_iterations {
             assert_eq!(reaped_items[i as usize], i);
         }
+    }
+
+    // ========================================================================
+    // ZERO-COPY CANONICAL ABI <-> MOJO FFI TENSOR SLAB UNIT TESTS
+    // ========================================================================
+
+    #[test]
+    fn test_zero_copy_ffi_tensor_slab_alloc_and_alignment() {
+        let mut slab = ZeroCopyFfiTensorSlab::alloc_aligned_f32(2, 128).expect("alloc aligned f32");
+        assert_eq!(slab.rows(), 2);
+        assert_eq!(slab.dim(), 128);
+        assert_eq!(slab.byte_len(), 2 * 128 * 4);
+        assert!(slab.is_aligned_64());
+        assert_eq!((slab.ptr() as usize) % 64, 0);
+        assert_eq!(slab.generation(), 1);
+
+        let payload: Vec<f32> = (0..256).map(|i| (i as f32) * 0.25).collect();
+        let new_gen = slab.write_f32_in_place(&payload).expect("in-place write");
+        assert_eq!(new_gen, 2);
+
+        let view = slab.as_f32_view().expect("borrow f32 view");
+        assert_eq!(view.magic, CANONICAL_ABI_HEADER_MAGIC);
+        assert_eq!(view.version, PROTOCOL_VERSION_1);
+        assert_eq!(view.ptr, slab.ptr());
+        assert!(view.mut_ptr.is_null());
+        assert!(view.is_aligned_64());
+        assert_eq!(view.generation, 2);
+        assert!(view.validate().is_ok());
+        assert!(unsafe { view.verify_blake3_prefix().unwrap() });
+
+        let reconstructed = unsafe { view.as_f32_slice().unwrap() };
+        assert_eq!(reconstructed.as_ptr(), slab.ptr());
+        assert_eq!(reconstructed, payload.as_slice());
+    }
+
+    #[test]
+    fn test_zero_copy_wasm_linear_slice_borrow_mut_release_fencing() {
+        let mut wasm_linear_mem = AlignedMem([0u8; 4096]);
+        let byte_offset = 128usize;
+        let expected_addr = unsafe { wasm_linear_mem.0.as_ptr().add(byte_offset) as usize };
+        assert_eq!(expected_addr % 64, 0);
+
+        let slab = ZeroCopyFfiTensorSlab::from_wasm_linear_slice(
+            &mut wasm_linear_mem.0,
+            byte_offset,
+            1,
+            64,
+        )
+        .expect("map wasm linear slice");
+        assert_eq!(slab.ptr() as usize, expected_addr);
+
+        // Pin mutable view and write directly in-place into WASM linear memory
+        let mut guard = slab.pin_view_mut().expect("pin_view_mut");
+        assert!(slab.is_borrowed_mut());
+        assert!(matches!(slab.borrow_mut(), Err(AbiError::BorrowConflict { .. })));
+        assert!(matches!(slab.pin_view_mut(), Err(AbiError::BorrowConflict { .. })));
+        assert!(matches!(slab.as_f32_view(), Err(AbiError::BorrowConflict { .. })));
+        assert!(matches!(slab.borrow_read(), Err(AbiError::BorrowConflict { .. })));
+
+        {
+            let slice_mut = guard.as_mut_slice();
+            for (i, slot) in slice_mut.iter_mut().enumerate() {
+                *slot = (i as f32) + 1.5;
+            }
+            let mut_view = guard.as_mut_f32_view();
+            assert_eq!(mut_view.ptr as usize, expected_addr);
+            assert_eq!(mut_view.mut_ptr as usize, expected_addr);
+            assert!((mut_view.flags & CANONICAL_TENSOR_FLAG_PINNED) != 0);
+            assert!((mut_view.flags & CANONICAL_TENSOR_FLAG_WASM_LINEAR) != 0);
+            assert!(mut_view.validate().is_ok());
+        }
+
+        let fenced_gen = slab.release(guard);
+        assert_eq!(fenced_gen, 2);
+        assert!(!slab.is_borrowed_mut());
+
+        // Shared reads allowed concurrently after release
+        let r1 = slab.borrow_read().expect("read guard 1");
+        let r2 = slab.borrow_read().expect("read guard 2");
+        assert_eq!(slab.active_readers(), 2);
+        assert!(matches!(slab.borrow_mut(), Err(AbiError::BorrowConflict { .. })));
+        let ro_view = r1.as_f32_view();
+        assert_eq!(ro_view.ptr as usize, expected_addr);
+        assert_eq!(ro_view.generation, 2);
+        assert_eq!(r2.as_slice()[0], 1.5);
+        drop(r1);
+        drop(r2);
+        assert_eq!(slab.active_readers(), 0);
+
+        // Verify WASM linear memory bytes reflect in-place write without copies
+        let written_first_f32 = f32::from_le_bytes(
+            wasm_linear_mem.0[byte_offset..byte_offset + 4].try_into().unwrap(),
+        );
+        assert_eq!(written_first_f32, 1.5);
+    }
+
+    #[test]
+    fn test_zero_copy_canonical_view_rejects_bad_magic_and_alignment() {
+        let mut wasm_linear_mem = AlignedMem([0u8; 1024]);
+        let unaligned_err = ZeroCopyFfiTensorSlab::from_wasm_linear_slice(
+            &mut wasm_linear_mem.0,
+            4,
+            1,
+            16,
+        );
+        assert!(matches!(unaligned_err, Err(AbiError::AlignmentFault { required_alignment: 64, .. })));
+
+        let slab = ZeroCopyFfiTensorSlab::alloc_aligned_f32(1, 16).unwrap();
+        let mut view = slab.as_f32_view().unwrap();
+        view.magic = 0xDEADBEEF_CAFEBABE;
+        assert!(matches!(view.validate(), Err(AbiError::InvalidMagic { .. })));
+
+        let mut unaligned_view = slab.as_f32_view().unwrap();
+        unaligned_view.ptr = unsafe { unaligned_view.ptr.add(1) };
+        assert!(matches!(
+            unaligned_view.validate(),
+            Err(AbiError::AlignmentFault { required_alignment: 64, .. })
+        ));
+    }
+
+    #[test]
+    fn test_zero_copy_int8_slab_and_view_validation() {
+        let mut wasm_linear_mem = AlignedMem([0u8; 4096]);
+        let weights_offset = 64usize;
+        let scales_offset = 512usize;
+
+        let slab = ZeroCopyFfiInt8Slab::from_wasm_linear_slice(
+            &mut wasm_linear_mem.0,
+            weights_offset,
+            scales_offset,
+            4,
+            32,
+        )
+        .expect("map int8 slab in wasm linear memory");
+        assert!(slab.is_aligned_64());
+        assert_eq!(
+            slab.weights_ptr() as usize,
+            unsafe { wasm_linear_mem.0.as_ptr().add(weights_offset) as usize }
+        );
+        assert_eq!(
+            slab.scales_ptr() as usize,
+            unsafe { wasm_linear_mem.0.as_ptr().add(scales_offset) as usize }
+        );
+
+        let mut guard = slab.borrow_mut().expect("borrow int8 mut");
+        assert!(matches!(slab.as_i8_view(), Err(AbiError::BorrowConflict { .. })));
+        guard.weights_mut_slice().fill(42);
+        guard.scales_mut_slice().fill(0.01);
+        let gen = slab.release(guard);
+        assert_eq!(gen, 2);
+
+        let view = slab.as_i8_view().expect("as_i8_view");
+        assert_eq!(view.magic, CANONICAL_ABI_HEADER_MAGIC);
+        assert_eq!(view.num_patterns, 4);
+        assert_eq!(view.dim, 32);
+        assert!(view.is_aligned_64());
+        assert!(view.validate().is_ok());
+
+        let (w_slice, s_slice) = unsafe { view.as_slices().unwrap() };
+        assert_eq!(w_slice.len(), 128);
+        assert_eq!(w_slice[0], 42);
+        assert_eq!(s_slice, &[0.01f32; 4]);
     }
 }

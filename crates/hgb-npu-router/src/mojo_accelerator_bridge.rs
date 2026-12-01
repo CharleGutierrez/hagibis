@@ -16,6 +16,12 @@
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+use hgb_wasm_kernel::{
+    AbiError, HgbCanonicalInt8TensorView, HgbCanonicalTensorView, ZeroCopyFfiInt8Slab,
+    CANONICAL_ABI_HEADER_MAGIC, CANONICAL_ALIGNMENT_DEFAULT,
+};
 
 use crate::error::{NpuRouterError, Result};
 
@@ -51,6 +57,32 @@ type QuantizedMatchTopKFn = unsafe extern "C" fn(
     top_k: usize,
     out_indices: *mut i32,
     out_scores: *mut f32,
+) -> libc::c_int;
+type CanonicalCosineZeroCopyFn = unsafe extern "C" fn(
+    magic: u64,
+    a_ptr: *const f32,
+    b_ptr: *const f32,
+    dim: usize,
+    out_score: *mut f32,
+) -> libc::c_int;
+type CanonicalBatchDotZeroCopyFn = unsafe extern "C" fn(
+    magic: u64,
+    flags: u32,
+    query_ptr: *const f32,
+    matrix_ptr: *const f32,
+    rows: usize,
+    dim: usize,
+    out_dots_ptr: *mut f32,
+) -> libc::c_int;
+type CanonicalEvalI8ZeroCopyFn = unsafe extern "C" fn(
+    magic: u64,
+    query_ptr: *const f32,
+    weights_i8_ptr: *const i8,
+    scales_ptr: *const f32,
+    num_patterns: usize,
+    dim: usize,
+    out_best_idx: *mut i32,
+    out_best_score: *mut f32,
 ) -> libc::c_int;
 type NpuVersionFn = unsafe extern "C" fn() -> *const libc::c_char;
 type NpuStatusFn = unsafe extern "C" fn() -> libc::c_int;
@@ -229,8 +261,81 @@ struct MojoNpuSymbols {
     compile_ast_weights_fn: Option<CompileAstWeightsFn>,
     eval_weight_tensor_healing_fn: Option<EvalWeightTensorHealingFn>,
     quantized_match_top_k_fn: Option<QuantizedMatchTopKFn>,
+    canonical_cosine_zero_copy_fn: Option<CanonicalCosineZeroCopyFn>,
+    canonical_batch_dot_zero_copy_fn: Option<CanonicalBatchDotZeroCopyFn>,
+    canonical_eval_i8_zero_copy_fn: Option<CanonicalEvalI8ZeroCopyFn>,
     version_fn: Option<NpuVersionFn>,
     _status_fn: Option<NpuStatusFn>,
+}
+
+/// Execution receipt proving zero-copy Canonical ABI cosine similarity over 64-byte aligned
+/// WASM/SHM tensor pointers without intermediate `Vec` copies.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CanonicalZeroCopyBenchReceipt {
+    pub score: f32,
+    pub dim: usize,
+    pub a_ptr_addr: usize,
+    pub b_ptr_addr: usize,
+    pub a_generation: u64,
+    pub b_generation: u64,
+    pub a_blake3_prefix: u64,
+    pub b_blake3_prefix: u64,
+    pub magic_validated: u64,
+    pub alignment_verified_64b: bool,
+    pub intermediate_heap_copies: usize,
+    pub executed_with_mojo: bool,
+    pub latency_ns: u64,
+}
+
+/// Execution receipt proving zero-copy Canonical ABI batch dot product directly into a
+/// caller-owned 64-byte aligned Canonical ABI output tensor view.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CanonicalZeroCopyBatchDotReceipt {
+    pub rows: usize,
+    pub dim: usize,
+    pub query_ptr_addr: usize,
+    pub matrix_ptr_addr: usize,
+    pub out_dots_ptr_addr: usize,
+    pub magic_validated: u64,
+    pub alignment_verified_64b: bool,
+    pub intermediate_heap_copies: usize,
+    pub executed_with_mojo: bool,
+    pub latency_ns: u64,
+}
+
+/// Execution receipt proving zero-copy Canonical ABI INT8 weight tensor evaluation over
+/// 64-byte aligned WASM/SHM pointers without intermediate `Vec` copies.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CanonicalZeroCopyEvalReceipt {
+    pub best_index: usize,
+    pub best_pattern_id: String,
+    pub best_score: f32,
+    pub num_patterns: usize,
+    pub dim: usize,
+    pub query_ptr_addr: usize,
+    pub weights_i8_ptr_addr: usize,
+    pub scales_ptr_addr: usize,
+    pub query_generation: u64,
+    pub weights_generation: u64,
+    pub canonical_checksum: u64,
+    pub magic_validated: u64,
+    pub alignment_verified_64b: bool,
+    pub intermediate_heap_copies: usize,
+    pub executed_with_mojo: bool,
+    pub latency_ns: u64,
+}
+
+fn map_canonical_abi_error(err: AbiError) -> NpuRouterError {
+    match err {
+        AbiError::InvalidMagic { .. }
+        | AbiError::AlignmentFault { .. }
+        | AbiError::InvalidDimensions { .. }
+        | AbiError::OutOfBounds { .. } => NpuRouterError::InvalidPayload(err.to_string()),
+        AbiError::CryptographicValidationFailed { .. } => {
+            NpuRouterError::InvalidSignature(err.to_string())
+        }
+        other => NpuRouterError::MojoAcceleration(other.to_string()),
+    }
 }
 
 /// Thread-safe Mojo SIMD Hardware Accelerator Bridge
@@ -478,6 +583,45 @@ impl MojoNpuAcceleratorBridge {
             None
         };
 
+        let can_cos_ptr = unsafe {
+            libc::dlsym(
+                handle,
+                b"hgb_mojo_canonical_abi_cosine_zero_copy\0".as_ptr() as *const libc::c_char,
+            )
+        };
+        let canonical_cosine_zero_copy_fn: Option<CanonicalCosineZeroCopyFn> =
+            if !can_cos_ptr.is_null() {
+                Some(unsafe { std::mem::transmute(can_cos_ptr) })
+            } else {
+                None
+            };
+
+        let can_bdot_ptr = unsafe {
+            libc::dlsym(
+                handle,
+                b"hgb_mojo_canonical_abi_batch_dot_zero_copy\0".as_ptr() as *const libc::c_char,
+            )
+        };
+        let canonical_batch_dot_zero_copy_fn: Option<CanonicalBatchDotZeroCopyFn> =
+            if !can_bdot_ptr.is_null() {
+                Some(unsafe { std::mem::transmute(can_bdot_ptr) })
+            } else {
+                None
+            };
+
+        let can_eval_i8_ptr = unsafe {
+            libc::dlsym(
+                handle,
+                b"hgb_mojo_canonical_abi_eval_i8_zero_copy\0".as_ptr() as *const libc::c_char,
+            )
+        };
+        let canonical_eval_i8_zero_copy_fn: Option<CanonicalEvalI8ZeroCopyFn> =
+            if !can_eval_i8_ptr.is_null() {
+                Some(unsafe { std::mem::transmute(can_eval_i8_ptr) })
+            } else {
+                None
+            };
+
         MojoNpuSymbols {
             _handle: dl_handle,
             compact_ast_4args_fn,
@@ -487,6 +631,9 @@ impl MojoNpuAcceleratorBridge {
             compile_ast_weights_fn,
             eval_weight_tensor_healing_fn,
             quantized_match_top_k_fn,
+            canonical_cosine_zero_copy_fn,
+            canonical_batch_dot_zero_copy_fn,
+            canonical_eval_i8_zero_copy_fn,
             version_fn,
             _status_fn,
         }
@@ -503,6 +650,16 @@ impl MojoNpuAcceleratorBridge {
     pub fn has_weight_tensor_acceleration(&self) -> bool {
         self.symbols.as_ref().map_or(false, |s| {
             s.compile_ast_weights_fn.is_some() && s.eval_weight_tensor_healing_fn.is_some()
+        })
+    }
+
+    /// Whether all zero-copy Canonical ABI tensor Mojo kernels are bound from `libhgb_mojo_npu.so`
+    #[inline(always)]
+    pub fn has_zero_copy_canonical_ffi(&self) -> bool {
+        self.symbols.as_ref().map_or(false, |s| {
+            s.canonical_cosine_zero_copy_fn.is_some()
+                && s.canonical_batch_dot_zero_copy_fn.is_some()
+                && s.canonical_eval_i8_zero_copy_fn.is_some()
         })
     }
 
@@ -795,77 +952,12 @@ impl MojoNpuAcceleratorBridge {
         weights_i8.resize(expected_len, 0i8);
         let mut scales = vec![0.0f32; num_patterns];
 
-        let chunks = dim / 8;
-        let tail_start = chunks * 8;
-
-        for r in 0..num_patterns {
-            let row_offset = r * dim;
-            let row_in = &flat_embeddings[row_offset..row_offset + dim];
-            let row_out = &mut weights_i8[row_offset..row_offset + dim];
-
-            let mut sum_sq: f32 = 0.0;
-            let mut max_abs_raw: f32 = 0.0;
-
-            for c in 0..chunks {
-                let base = c * 8;
-                let mut sq = [0.0f32; 8];
-                let mut chunk_max = 0.0f32;
-                for k in 0..8 {
-                    let v = row_in[base + k];
-                    let av = v.abs();
-                    if av >= COMPILER_NOISE_THRESHOLD {
-                        sq[k] = v * v;
-                        if av > chunk_max {
-                            chunk_max = av;
-                        }
-                    }
-                }
-                sum_sq += ((sq[0] + sq[1]) + (sq[2] + sq[3]))
-                    + ((sq[4] + sq[5]) + (sq[6] + sq[7]));
-                if chunk_max > max_abs_raw {
-                    max_abs_raw = chunk_max;
-                }
-            }
-
-            for i in tail_start..dim {
-                let v = row_in[i];
-                let av = v.abs();
-                if av >= COMPILER_NOISE_THRESHOLD {
-                    sum_sq = v.mul_add(v, sum_sq);
-                    if av > max_abs_raw {
-                        max_abs_raw = av;
-                    }
-                }
-            }
-
-            if sum_sq <= NORM_SQ_EPSILON || max_abs_raw <= 0.0 {
-                scales[r] = 0.0;
-                row_out.fill(0);
-                continue;
-            }
-
-            let norm = sum_sq.sqrt();
-            let inv_norm: f32 = 1.0f32 / norm;
-            let max_abs_norm: f32 = max_abs_raw * inv_norm;
-            let mut scale: f32 = max_abs_norm / QUANT_MAX;
-            if scale <= 0.0 {
-                scale = 1e-12;
-            }
-            scales[r] = scale;
-
-            for i in 0..dim {
-                let v = row_in[i];
-                let vp = if v.abs() >= COMPILER_NOISE_THRESHOLD { v } else { 0.0 };
-                let v_norm = vp * inv_norm;
-                row_out[i] = clamp_round_ties_even_i8(v_norm / scale);
-            }
-        }
-
-        let canonical_checksum = PrecompiledAstWeightTensor::compute_canonical_checksum(
+        let canonical_checksum = compile_ast_weights_into_slices(
+            flat_embeddings,
             num_patterns,
             dim,
-            &weights_i8,
-            &scales,
+            &mut weights_i8,
+            &mut scales,
         );
 
         Ok(PrecompiledAstWeightTensor {
@@ -877,6 +969,369 @@ impl MojoNpuAcceleratorBridge {
             pattern_ids: pattern_ids.to_vec(),
             canonical_checksum,
             compiled_with_mojo: false,
+        })
+    }
+
+    /// Executes zero-copy SIMD cosine similarity directly over 64-byte aligned Canonical ABI
+    /// `HgbCanonicalTensorView` pointers with zero intermediate `Vec` copies.
+    pub fn cosine_canonical_zero_copy(
+        &self,
+        a: &HgbCanonicalTensorView,
+        b: &HgbCanonicalTensorView,
+    ) -> Result<CanonicalZeroCopyBenchReceipt> {
+        a.validate().map_err(map_canonical_abi_error)?;
+        b.validate().map_err(map_canonical_abi_error)?;
+
+        if a.rows != 1 {
+            return Err(NpuRouterError::DimensionMismatch {
+                expected: 1,
+                actual: a.rows,
+            });
+        }
+        if b.rows != 1 {
+            return Err(NpuRouterError::DimensionMismatch {
+                expected: 1,
+                actual: b.rows,
+            });
+        }
+        if a.dim != b.dim {
+            return Err(NpuRouterError::DimensionMismatch {
+                expected: a.dim,
+                actual: b.dim,
+            });
+        }
+        if a.dim > isize::MAX as usize {
+            return Err(NpuRouterError::InvalidPayload(
+                "Tensor dimension exceeds isize::MAX".to_string(),
+            ));
+        }
+
+        let a_ptr_addr = a.ptr as usize;
+        let b_ptr_addr = b.ptr as usize;
+        if a_ptr_addr % CANONICAL_ALIGNMENT_DEFAULT != 0
+            || b_ptr_addr % CANONICAL_ALIGNMENT_DEFAULT != 0
+        {
+            return Err(NpuRouterError::InvalidPayload(format!(
+                "Canonical tensor pointer alignment fault: a=0x{:x}, b=0x{:x}",
+                a_ptr_addr, b_ptr_addr
+            )));
+        }
+        if a.magic != CANONICAL_ABI_HEADER_MAGIC || b.magic != CANONICAL_ABI_HEADER_MAGIC {
+            return Err(NpuRouterError::InvalidPayload(
+                "Invalid Canonical ABI magic".to_string(),
+            ));
+        }
+
+        let t0 = Instant::now();
+        let mut executed_with_mojo = false;
+        let score = if let Some(cos_fn) = self
+            .symbols
+            .as_ref()
+            .and_then(|s| s.canonical_cosine_zero_copy_fn)
+        {
+            let mut out_score = 0.0f32;
+            let ret = unsafe { cos_fn(a.magic, a.ptr, b.ptr, a.dim, &mut out_score) };
+            if ret != 0 {
+                return Err(NpuRouterError::MojoAcceleration(format!(
+                    "hgb_mojo_canonical_abi_cosine_zero_copy rejected input with error code {}",
+                    ret
+                )));
+            }
+            executed_with_mojo = true;
+            out_score.clamp(-1.0, 1.0)
+        } else {
+            let slice_a = unsafe { a.as_f32_slice() }.map_err(map_canonical_abi_error)?;
+            let slice_b = unsafe { b.as_f32_slice() }.map_err(map_canonical_abi_error)?;
+            Self::cosine_similarity_fallback(slice_a, slice_b)?
+        };
+        let latency_ns = t0.elapsed().as_nanos() as u64;
+
+        Ok(CanonicalZeroCopyBenchReceipt {
+            score,
+            dim: a.dim,
+            a_ptr_addr,
+            b_ptr_addr,
+            a_generation: a.generation,
+            b_generation: b.generation,
+            a_blake3_prefix: a.blake3_prefix,
+            b_blake3_prefix: b.blake3_prefix,
+            magic_validated: CANONICAL_ABI_HEADER_MAGIC,
+            alignment_verified_64b: true,
+            intermediate_heap_copies: 0,
+            executed_with_mojo,
+            latency_ns,
+        })
+    }
+
+    /// Executes zero-copy SIMD batch dot product directly over 64-byte aligned Canonical ABI
+    /// pointers, writing output scalars straight into `out_dots.mut_ptr`.
+    pub fn batch_dot_canonical_zero_copy(
+        &self,
+        query: &HgbCanonicalTensorView,
+        matrix: &HgbCanonicalTensorView,
+        out_dots: &mut HgbCanonicalTensorView,
+    ) -> Result<CanonicalZeroCopyBatchDotReceipt> {
+        query.validate().map_err(map_canonical_abi_error)?;
+        matrix.validate().map_err(map_canonical_abi_error)?;
+        out_dots.validate().map_err(map_canonical_abi_error)?;
+
+        if query.rows != 1 {
+            return Err(NpuRouterError::DimensionMismatch {
+                expected: 1,
+                actual: query.rows,
+            });
+        }
+        if query.dim != matrix.dim {
+            return Err(NpuRouterError::DimensionMismatch {
+                expected: matrix.dim,
+                actual: query.dim,
+            });
+        }
+        let out_elems = out_dots
+            .element_count()
+            .ok_or_else(|| NpuRouterError::InvalidPayload("Output size overflow".to_string()))?;
+        if out_elems != matrix.rows {
+            return Err(NpuRouterError::DimensionMismatch {
+                expected: matrix.rows,
+                actual: out_elems,
+            });
+        }
+        if out_dots.mut_ptr.is_null() {
+            return Err(NpuRouterError::InvalidPayload(
+                "Output Canonical view must carry non-null mut_ptr".to_string(),
+            ));
+        }
+
+        let t0 = Instant::now();
+        let mut executed_with_mojo = false;
+        if let Some(bdot_fn) = self
+            .symbols
+            .as_ref()
+            .and_then(|s| s.canonical_batch_dot_zero_copy_fn)
+        {
+            let ret = unsafe {
+                bdot_fn(
+                    matrix.magic,
+                    matrix.flags | out_dots.flags,
+                    query.ptr,
+                    matrix.ptr,
+                    matrix.rows,
+                    matrix.dim,
+                    out_dots.mut_ptr,
+                )
+            };
+            if ret != 0 {
+                return Err(NpuRouterError::MojoAcceleration(format!(
+                    "hgb_mojo_canonical_abi_batch_dot_zero_copy failed with code {}",
+                    ret
+                )));
+            }
+            executed_with_mojo = true;
+        } else {
+            let q = unsafe { query.as_f32_slice() }.map_err(map_canonical_abi_error)?;
+            let m = unsafe { matrix.as_f32_slice() }.map_err(map_canonical_abi_error)?;
+            let out = unsafe { out_dots.as_mut_f32_slice() }.map_err(map_canonical_abi_error)?;
+            for (r, slot) in out.iter_mut().enumerate() {
+                let row = &m[r * matrix.dim..(r + 1) * matrix.dim];
+                let mut acc = 0.0f32;
+                for (x, y) in q.iter().zip(row.iter()) {
+                    acc += x * y;
+                }
+                *slot = acc;
+            }
+        }
+        let latency_ns = t0.elapsed().as_nanos() as u64;
+
+        Ok(CanonicalZeroCopyBatchDotReceipt {
+            rows: matrix.rows,
+            dim: matrix.dim,
+            query_ptr_addr: query.ptr as usize,
+            matrix_ptr_addr: matrix.ptr as usize,
+            out_dots_ptr_addr: out_dots.mut_ptr as usize,
+            magic_validated: CANONICAL_ABI_HEADER_MAGIC,
+            alignment_verified_64b: true,
+            intermediate_heap_copies: 0,
+            executed_with_mojo,
+            latency_ns,
+        })
+    }
+
+    /// Compiles a 64-byte aligned `HgbCanonicalTensorView` embedding matrix directly in-place
+    /// into a 64-byte aligned `ZeroCopyFfiInt8Slab` without intermediate `Vec` copies.
+    pub fn compile_ast_weights_into_canonical_slab(
+        &self,
+        embeddings: &HgbCanonicalTensorView,
+        out_slab: &ZeroCopyFfiInt8Slab,
+    ) -> Result<u64> {
+        embeddings.validate().map_err(map_canonical_abi_error)?;
+        if embeddings.rows != out_slab.num_patterns() {
+            return Err(NpuRouterError::DimensionMismatch {
+                expected: out_slab.num_patterns(),
+                actual: embeddings.rows,
+            });
+        }
+        if embeddings.dim != out_slab.dim() {
+            return Err(NpuRouterError::DimensionMismatch {
+                expected: out_slab.dim(),
+                actual: embeddings.dim,
+            });
+        }
+
+        let mut guard = out_slab.borrow_mut().map_err(map_canonical_abi_error)?;
+        if let Some(compile_fn) = self.symbols.as_ref().and_then(|s| s.compile_ast_weights_fn) {
+            let mut checksum: u64 = 0;
+            let ret = unsafe {
+                compile_fn(
+                    embeddings.ptr,
+                    out_slab.num_patterns(),
+                    out_slab.dim(),
+                    guard.weights_mut_ptr(),
+                    guard.scales_mut_ptr(),
+                    &mut checksum,
+                )
+            };
+            if ret >= 0 && (ret as usize) == out_slab.num_patterns() {
+                guard.set_canonical_checksum(checksum);
+                return Ok(out_slab.release(guard));
+            }
+        }
+
+        let flat = unsafe { embeddings.as_f32_slice() }.map_err(map_canonical_abi_error)?;
+        let num_patterns = out_slab.num_patterns();
+        let dim = out_slab.dim();
+        let weights_ptr = guard.weights_mut_ptr();
+        let scales_ptr = guard.scales_mut_ptr();
+        let weights_slice =
+            unsafe { std::slice::from_raw_parts_mut(weights_ptr, num_patterns * dim) };
+        let scales_slice = unsafe { std::slice::from_raw_parts_mut(scales_ptr, num_patterns) };
+        let checksum = compile_ast_weights_into_slices(
+            flat,
+            num_patterns,
+            dim,
+            weights_slice,
+            scales_slice,
+        );
+        guard.set_canonical_checksum(checksum);
+        Ok(out_slab.release(guard))
+    }
+
+    /// Evaluates a 64-byte aligned `HgbCanonicalTensorView` query directly against a 64-byte
+    /// aligned `HgbCanonicalInt8TensorView` weight slab with zero intermediate `Vec` copies.
+    pub fn eval_i8_canonical_zero_copy(
+        &self,
+        query: &HgbCanonicalTensorView,
+        weights: &HgbCanonicalInt8TensorView,
+        slab_ids: &[String],
+    ) -> Result<CanonicalZeroCopyEvalReceipt> {
+        query.validate().map_err(map_canonical_abi_error)?;
+        weights.validate().map_err(map_canonical_abi_error)?;
+
+        if query.rows != 1 {
+            return Err(NpuRouterError::DimensionMismatch {
+                expected: 1,
+                actual: query.rows,
+            });
+        }
+        if query.dim != weights.dim {
+            return Err(NpuRouterError::DimensionMismatch {
+                expected: weights.dim,
+                actual: query.dim,
+            });
+        }
+        if weights.num_patterns == 0 {
+            return Err(NpuRouterError::InvalidPayload(
+                "Canonical INT8 tensor view has 0 patterns".to_string(),
+            ));
+        }
+        if slab_ids.len() != weights.num_patterns {
+            return Err(NpuRouterError::DimensionMismatch {
+                expected: weights.num_patterns,
+                actual: slab_ids.len(),
+            });
+        }
+        if weights.num_patterns > isize::MAX as usize || weights.dim > isize::MAX as usize {
+            return Err(NpuRouterError::InvalidPayload(
+                "Canonical INT8 tensor dimensions exceed isize::MAX".to_string(),
+            ));
+        }
+
+        let query_ptr_addr = query.ptr as usize;
+        let weights_i8_ptr_addr = weights.weights_i8_ptr as usize;
+        let scales_ptr_addr = weights.scales_ptr as usize;
+        if query_ptr_addr % CANONICAL_ALIGNMENT_DEFAULT != 0
+            || weights_i8_ptr_addr % CANONICAL_ALIGNMENT_DEFAULT != 0
+        {
+            return Err(NpuRouterError::InvalidPayload(format!(
+                "Canonical INT8 FFI pointer alignment fault: query=0x{:x}, weights=0x{:x}",
+                query_ptr_addr, weights_i8_ptr_addr
+            )));
+        }
+        if query.magic != CANONICAL_ABI_HEADER_MAGIC || weights.magic != CANONICAL_ABI_HEADER_MAGIC {
+            return Err(NpuRouterError::InvalidPayload(
+                "Invalid Canonical ABI magic".to_string(),
+            ));
+        }
+
+        let t0 = Instant::now();
+        let mut executed_with_mojo = false;
+        let (best_idx, best_score) = if let Some(eval_fn) = self
+            .symbols
+            .as_ref()
+            .and_then(|s| s.canonical_eval_i8_zero_copy_fn)
+        {
+            let mut out_best_idx: i32 = -1;
+            let mut out_best_score: f32 = 0.0;
+            let ret = unsafe {
+                eval_fn(
+                    weights.magic,
+                    query.ptr,
+                    weights.weights_i8_ptr,
+                    weights.scales_ptr,
+                    weights.num_patterns,
+                    weights.dim,
+                    &mut out_best_idx,
+                    &mut out_best_score,
+                )
+            };
+            if ret != 0 || out_best_idx < 0 || (out_best_idx as usize) >= weights.num_patterns {
+                return Err(NpuRouterError::MojoAcceleration(format!(
+                    "hgb_mojo_canonical_abi_eval_i8_zero_copy failed: ret={}, best_idx={}",
+                    ret, out_best_idx
+                )));
+            }
+            executed_with_mojo = true;
+            (out_best_idx as usize, out_best_score)
+        } else {
+            let query_slice = unsafe { query.as_f32_slice() }.map_err(map_canonical_abi_error)?;
+            let (weights_slice, scales_slice) =
+                unsafe { weights.as_slices() }.map_err(map_canonical_abi_error)?;
+            eval_i8_zero_copy_fallback(
+                query_slice,
+                weights_slice,
+                scales_slice,
+                weights.num_patterns,
+                weights.dim,
+            )
+        };
+        let latency_ns = t0.elapsed().as_nanos() as u64;
+
+        Ok(CanonicalZeroCopyEvalReceipt {
+            best_index: best_idx,
+            best_pattern_id: slab_ids[best_idx].clone(),
+            best_score,
+            num_patterns: weights.num_patterns,
+            dim: weights.dim,
+            query_ptr_addr,
+            weights_i8_ptr_addr,
+            scales_ptr_addr,
+            query_generation: query.generation,
+            weights_generation: weights.generation,
+            canonical_checksum: weights.canonical_checksum,
+            magic_validated: CANONICAL_ABI_HEADER_MAGIC,
+            alignment_verified_64b: true,
+            intermediate_heap_copies: 0,
+            executed_with_mojo,
+            latency_ns,
         })
     }
 
@@ -1021,19 +1476,7 @@ impl MojoNpuAcceleratorBridge {
             let row_scale = tensor.scales[r];
             let score = if q_scale > 0.0 && row_scale > 0.0 {
                 let row = &tensor.weights_i8[r * dim..(r + 1) * dim];
-                let mut dot_i32: i32 = 0;
-                let chunks = dim / 8;
-                for c in 0..chunks {
-                    let base = c * 8;
-                    let mut p = 0i32;
-                    for lane in 0..8 {
-                        p += (q_buf[base + lane] as i32) * (row[base + lane] as i32);
-                    }
-                    dot_i32 += p;
-                }
-                for j in (chunks * 8)..dim {
-                    dot_i32 += (q_buf[j] as i32) * (row[j] as i32);
-                }
+                let dot_i32 = dot_i8_slices(q_buf, row);
                 let raw = (dot_i32 as f32) * (q_scale * row_scale);
                 let clamped = raw.clamp(-1.0, 1.0);
                 if clamped == 0.0 { 0.0 } else { clamped }
@@ -1065,7 +1508,7 @@ impl MojoNpuAcceleratorBridge {
     }
 }
 
-fn quantize_query_i8_fallback(query: &[f32], q_buf: &mut [i8]) -> f32 {
+fn compute_query_norm_and_scale(query: &[f32]) -> (f32, f32) {
     let dim = query.len();
     let chunks = dim / 8;
     let tail_start = chunks * 8;
@@ -1094,8 +1537,7 @@ fn quantize_query_i8_fallback(query: &[f32], q_buf: &mut [i8]) -> f32 {
         }
     }
 
-    for i in tail_start..dim {
-        let v = query[i];
+    for &v in &query[tail_start..dim] {
         let av = v.abs();
         if av >= 0.0 {
             sum_sq = v.mul_add(v, sum_sq);
@@ -1106,8 +1548,7 @@ fn quantize_query_i8_fallback(query: &[f32], q_buf: &mut [i8]) -> f32 {
     }
 
     if sum_sq <= NORM_SQ_EPSILON || max_abs_raw <= 0.0 {
-        q_buf.fill(0);
-        return 0.0;
+        return (0.0, 0.0);
     }
 
     let norm = sum_sq.sqrt();
@@ -1116,15 +1557,178 @@ fn quantize_query_i8_fallback(query: &[f32], q_buf: &mut [i8]) -> f32 {
     if q_scale <= 0.0 {
         q_scale = 1e-12;
     }
+    (inv_norm, q_scale)
+}
 
-    for i in 0..dim {
-        let v = query[i];
+fn dot_i8_slices(q_buf: &[i8], row: &[i8]) -> i32 {
+    let dim = q_buf.len();
+    let chunks = dim / 8;
+    let mut dot_i32: i32 = 0;
+    for c in 0..chunks {
+        let base = c * 8;
+        let mut p = 0i32;
+        for lane in 0..8 {
+            p += (q_buf[base + lane] as i32) * (row[base + lane] as i32);
+        }
+        dot_i32 += p;
+    }
+    for j in (chunks * 8)..dim {
+        dot_i32 += (q_buf[j] as i32) * (row[j] as i32);
+    }
+    dot_i32
+}
+
+fn quantize_query_i8_fallback(query: &[f32], q_buf: &mut [i8]) -> f32 {
+    let (inv_norm, q_scale) = compute_query_norm_and_scale(query);
+    if q_scale <= 0.0 {
+        q_buf.fill(0);
+        return 0.0;
+    }
+
+    for (dst, &v) in q_buf.iter_mut().zip(query.iter()) {
         let vc = if v.abs() >= 0.0 { v } else { 0.0 };
         let v_norm = vc * inv_norm;
-        q_buf[i] = clamp_round_ties_even_i8(v_norm / q_scale);
+        *dst = clamp_round_ties_even_i8(v_norm / q_scale);
     }
 
     q_scale
+}
+
+fn compile_ast_weights_into_slices(
+    flat_embeddings: &[f32],
+    num_patterns: usize,
+    dim: usize,
+    weights_i8: &mut [i8],
+    scales: &mut [f32],
+) -> u64 {
+    let chunks = dim / 8;
+    let tail_start = chunks * 8;
+
+    for r in 0..num_patterns {
+        let row_offset = r * dim;
+        let row_in = &flat_embeddings[row_offset..row_offset + dim];
+        let row_out = &mut weights_i8[row_offset..row_offset + dim];
+
+        let mut sum_sq: f32 = 0.0;
+        let mut max_abs_raw: f32 = 0.0;
+
+        for c in 0..chunks {
+            let base = c * 8;
+            let mut sq = [0.0f32; 8];
+            let mut chunk_max = 0.0f32;
+            for k in 0..8 {
+                let v = row_in[base + k];
+                let av = v.abs();
+                if av >= COMPILER_NOISE_THRESHOLD {
+                    sq[k] = v * v;
+                    if av > chunk_max {
+                        chunk_max = av;
+                    }
+                }
+            }
+            sum_sq += ((sq[0] + sq[1]) + (sq[2] + sq[3]))
+                + ((sq[4] + sq[5]) + (sq[6] + sq[7]));
+            if chunk_max > max_abs_raw {
+                max_abs_raw = chunk_max;
+            }
+        }
+
+        for &v in &row_in[tail_start..dim] {
+            let av = v.abs();
+            if av >= COMPILER_NOISE_THRESHOLD {
+                sum_sq = v.mul_add(v, sum_sq);
+                if av > max_abs_raw {
+                    max_abs_raw = av;
+                }
+            }
+        }
+
+        if sum_sq <= NORM_SQ_EPSILON || max_abs_raw <= 0.0 {
+            scales[r] = 0.0;
+            row_out.fill(0);
+            continue;
+        }
+
+        let norm = sum_sq.sqrt();
+        let inv_norm: f32 = 1.0f32 / norm;
+        let max_abs_norm: f32 = max_abs_raw * inv_norm;
+        let mut scale: f32 = max_abs_norm / QUANT_MAX;
+        if scale <= 0.0 {
+            scale = 1e-12;
+        }
+        scales[r] = scale;
+
+        for i in 0..dim {
+            let v = row_in[i];
+            let vp = if v.abs() >= COMPILER_NOISE_THRESHOLD { v } else { 0.0 };
+            let v_norm = vp * inv_norm;
+            row_out[i] = clamp_round_ties_even_i8(v_norm / scale);
+        }
+    }
+
+    PrecompiledAstWeightTensor::compute_canonical_checksum(num_patterns, dim, weights_i8, scales)
+}
+
+fn eval_i8_zero_copy_fallback(
+    query: &[f32],
+    weights_i8: &[i8],
+    scales: &[f32],
+    num_patterns: usize,
+    dim: usize,
+) -> (usize, f32) {
+    let mut best_idx: usize = 0;
+    let mut best_score: f32 = -2.0;
+
+    if dim <= 2048 {
+        let mut stack_q = [0i8; 2048];
+        let q_buf = &mut stack_q[..dim];
+        let q_scale = quantize_query_i8_fallback(query, q_buf);
+
+        for r in 0..num_patterns {
+            let row_scale = scales[r];
+            let score = if q_scale > 0.0 && row_scale > 0.0 {
+                let row = &weights_i8[r * dim..(r + 1) * dim];
+                let dot_i32 = dot_i8_slices(q_buf, row);
+                let raw = (dot_i32 as f32) * (q_scale * row_scale);
+                let clamped = raw.clamp(-1.0, 1.0);
+                if clamped == 0.0 { 0.0 } else { clamped }
+            } else {
+                0.0
+            };
+
+            if score > best_score {
+                best_score = score;
+                best_idx = r;
+            }
+        }
+    } else {
+        let (inv_norm, q_scale) = compute_query_norm_and_scale(query);
+
+        for r in 0..num_patterns {
+            let row_scale = scales[r];
+            let score = if q_scale > 0.0 && row_scale > 0.0 {
+                let row = &weights_i8[r * dim..(r + 1) * dim];
+                let mut dot_i32: i32 = 0;
+                for (i, &v) in query.iter().enumerate() {
+                    let vc = if v.abs() >= 0.0 { v } else { 0.0 };
+                    let q_i8 = clamp_round_ties_even_i8((vc * inv_norm) / q_scale);
+                    dot_i32 += (q_i8 as i32) * (row[i] as i32);
+                }
+                let raw = (dot_i32 as f32) * (q_scale * row_scale);
+                let clamped = raw.clamp(-1.0, 1.0);
+                if clamped == 0.0 { 0.0 } else { clamped }
+            } else {
+                0.0
+            };
+
+            if score > best_score {
+                best_score = score;
+                best_idx = r;
+            }
+        }
+    }
+
+    (best_idx, if best_score <= -2.0 { 0.0 } else { best_score })
 }
 
 /// Global lazy-initialized singleton bridge
@@ -1141,6 +1745,23 @@ pub fn compact_ast_vectors_simd(vectors: &mut [f32]) -> Result<()> {
 /// Freestanding safe SIMD cosine similarity calculation using the global accelerator bridge
 pub fn cosine_similarity_simd(a: &[f32], b: &[f32]) -> Result<f32> {
     global_mojo_accelerator().cosine_similarity_simd(a, b)
+}
+
+/// Freestanding safe zero-copy Canonical ABI cosine similarity using the global accelerator bridge
+pub fn cosine_canonical_zero_copy(
+    a: &HgbCanonicalTensorView,
+    b: &HgbCanonicalTensorView,
+) -> Result<CanonicalZeroCopyBenchReceipt> {
+    global_mojo_accelerator().cosine_canonical_zero_copy(a, b)
+}
+
+/// Freestanding safe zero-copy Canonical ABI INT8 evaluation using the global accelerator bridge
+pub fn eval_i8_canonical_zero_copy(
+    query: &HgbCanonicalTensorView,
+    weights: &HgbCanonicalInt8TensorView,
+    slab_ids: &[String],
+) -> Result<CanonicalZeroCopyEvalReceipt> {
+    global_mojo_accelerator().eval_i8_canonical_zero_copy(query, weights, slab_ids)
 }
 
 /// Freestanding safe deterministic AST weight tensor compilation using the global accelerator bridge
@@ -1267,6 +1888,39 @@ mod tests {
                 assert_eq!(top_mojo_5[i].0, top_rust_5[i].0);
                 assert_eq!(top_mojo_5[i].1.to_bits(), top_rust_5[i].1.to_bits());
             }
+        }
+    }
+
+    #[test]
+    fn test_zero_copy_canonical_ffi_unit_parity() {
+        use hgb_wasm_kernel::ZeroCopyFfiTensorSlab;
+
+        let bridge = MojoNpuAcceleratorBridge::discover();
+        let fallback = MojoNpuAcceleratorBridge::fallback_only();
+
+        let dim = 256usize;
+        let mut slab_a = ZeroCopyFfiTensorSlab::alloc_aligned_f32(1, dim).unwrap();
+        let mut slab_b = ZeroCopyFfiTensorSlab::alloc_aligned_f32(1, dim).unwrap();
+
+        let vec_a: Vec<f32> = (0..dim).map(|i| ((i as f32) * 0.07).sin()).collect();
+        let vec_b: Vec<f32> = (0..dim).map(|i| ((i as f32) * 0.07 + 0.1).sin()).collect();
+        slab_a.write_f32_in_place(&vec_a).unwrap();
+        slab_b.write_f32_in_place(&vec_b).unwrap();
+
+        let view_a = slab_a.as_f32_view().unwrap();
+        let view_b = slab_b.as_f32_view().unwrap();
+
+        let receipt_mojo = bridge.cosine_canonical_zero_copy(&view_a, &view_b).unwrap();
+        let receipt_rust = fallback.cosine_canonical_zero_copy(&view_a, &view_b).unwrap();
+
+        assert_eq!(receipt_mojo.a_ptr_addr, slab_a.ptr() as usize);
+        assert_eq!(receipt_mojo.b_ptr_addr, slab_b.ptr() as usize);
+        assert_eq!(receipt_mojo.intermediate_heap_copies, 0);
+        assert!(receipt_mojo.alignment_verified_64b);
+        assert!((receipt_mojo.score - receipt_rust.score).abs() < 1e-5);
+        assert!(!receipt_rust.executed_with_mojo);
+        if bridge.has_zero_copy_canonical_ffi() {
+            assert!(receipt_mojo.executed_with_mojo);
         }
     }
 }

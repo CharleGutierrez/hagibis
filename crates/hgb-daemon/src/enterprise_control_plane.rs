@@ -31,11 +31,16 @@ use hgb_autopoietic::enterprise_compliance_governor::{
     ComplianceGovernorConfig, EnterpriseComplianceGovernor, OracleAuditLedgerRecord,
     PatchGovernanceSubmission,
 };
+use hgb_core::adaptive_pid_circuit_breaker::{
+    AdaptivePidCircuitBreaker, CircuitBreakerConfig,
+};
 use hgb_core::error::{HgbError, Result};
 use hgb_core::polyglot_mcp_bridge::{GraphQlExecutionRequest, PolyglotMcpBridge};
 use hgb_core::power_platform_bridge::{
-    ApprovalCallbackRequest, CircuitBreakerRecordInput, NlWarRoomQueryRequest,
-    PowerPlatformConfig, PowerPlatformControlPlane,
+    ApprovalCallbackRequest, ChaosInjectBridgeRequest, CircuitBreakerRecordInput,
+    CompileTriggerRequest, CopilotNlActionRequest, NlWarRoomQueryRequest, PowerPlatformConfig,
+    PowerPlatformControlPlane, ResourceTelemetrySample, StatusCardActionRequest,
+    VectorSearchBridgeRequest,
 };
 use hgb_mesh::ebpf_af_xdp_transport::{MicroVmXdpMeshRouter, UmemConfig};
 use hgb_mesh::raft_persistent_log::{
@@ -48,11 +53,14 @@ use hgb_npu_router::speculative_thermal_router::ThermalPowerTelemetryProvider;
 use hgb_storage::oracle_autonomous_bridge::{
     synthesize_ast_error_embedding_128, OracleAutonomousBridge, OracleAuditLedgerMirrorRecord,
     OracleBridgeJobRequest, OracleMicroVmStateRecord, OracleTelemetryEvent, OrdsBatchTarget,
-    OrdsSyncConfig, DEFAULT_LATENCY_SPIKE_THRESHOLD_MS, ORACLE_23AI_VECTOR_DIM,
-    ORACLE_MIRROR_DB_FILENAME,
+    OrdsSyncConfig, PidGovernorMirrorRecord, DEFAULT_LATENCY_SPIKE_THRESHOLD_MS,
+    ORACLE_23AI_VECTOR_DIM, ORACLE_MIRROR_DB_FILENAME,
 };
 use hgb_storage::tiered_storage_eviction::{
     TieredEvictionConfig, TieredStorageEvictionDaemon, DEFAULT_COLD_TIER_ROOT,
+};
+use hgb_wasm_kernel::canonical_abi_shm_views::{
+    ZeroCopyFfiInt8Slab, ZeroCopyFfiTensorSlab, CANONICAL_ABI_HEADER_MAGIC,
 };
 
 use crate::firecracker_microvm_runner::FirecrackerMicroVmRunner;
@@ -77,6 +85,7 @@ pub struct EnterpriseControlPlane {
     pub eviction_daemon: Arc<TieredStorageEvictionDaemon>,
     pub raft_cluster: Arc<TokioMutex<SwarmSelfHealingCluster>>,
     pub polyglot_bridge: Arc<PolyglotMcpBridge>,
+    pub pid_governor: Arc<AdaptivePidCircuitBreaker>,
     pub firecracker_runner: Option<Arc<FirecrackerMicroVmRunner>>,
     consumed_incident_nonces: StdMutex<HashSet<String>>,
 }
@@ -168,6 +177,7 @@ impl EnterpriseControlPlane {
 
         let raft_cluster = Arc::new(TokioMutex::new(init_raft_swarm_cluster(&rt)?));
         let polyglot_bridge = init_polyglot_bridge(&ws);
+        let pid_governor = Arc::new(AdaptivePidCircuitBreaker::new(CircuitBreakerConfig::default()));
 
         Ok(Self {
             workspace_root: ws,
@@ -180,6 +190,7 @@ impl EnterpriseControlPlane {
             eviction_daemon,
             raft_cluster,
             polyglot_bridge,
+            pid_governor,
             firecracker_runner,
             consumed_incident_nonces: StdMutex::new(HashSet::new()),
         })
@@ -212,6 +223,7 @@ impl EnterpriseControlPlane {
             init_raft_swarm_cluster(&rt).expect("init raft swarm cluster"),
         ));
         let polyglot_bridge = init_polyglot_bridge(&ws);
+        let pid_governor = Arc::new(AdaptivePidCircuitBreaker::new(CircuitBreakerConfig::default()));
 
         Self {
             workspace_root: ws,
@@ -224,6 +236,7 @@ impl EnterpriseControlPlane {
             eviction_daemon,
             raft_cluster,
             polyglot_bridge,
+            pid_governor,
             firecracker_runner,
             consumed_incident_nonces: StdMutex::new(HashSet::new()),
         }
@@ -495,16 +508,104 @@ fn default_oracle_list_limit() -> usize {
     50
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PidPredictiveEvaluateRequest {
+    #[serde(default = "default_skill_id")]
+    pub skill_id: String,
+    #[serde(default = "default_tenant_id")]
+    pub tenant_id: String,
+    #[serde(default)]
+    pub samples: Vec<f64>,
+    #[serde(default)]
+    pub metric_value: Option<f64>,
+    #[serde(default)]
+    pub timestamp_secs: Option<f64>,
+    #[serde(default = "default_exhaustion_threshold")]
+    pub exhaustion_threshold: f64,
+}
+
+fn default_skill_id() -> String {
+    "chaos-telemetry-pipeline".to_string()
+}
+
+fn default_exhaustion_threshold() -> f64 {
+    0.65
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZeroCopyCanonicalRequest {
+    #[serde(default = "default_canonical_prompt_a")]
+    pub query_text: String,
+    #[serde(default)]
+    pub pattern_texts: Vec<String>,
+    #[serde(default)]
+    pub dim: Option<usize>,
+}
+
+fn default_canonical_prompt_a() -> String {
+    "zero-copy WASM Canonical ABI Mojo SIMD tensor routing E0308".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnterprisePredictiveAnalyticsRequest {
+    #[serde(default = "default_tenant_id")]
+    pub tenant_id: String,
+    #[serde(default)]
+    pub resource_samples: Vec<ResourceTelemetrySample>,
+    #[serde(default)]
+    pub metric_samples: Vec<f64>,
+    #[serde(default = "default_ewma_alpha")]
+    pub alpha: f64,
+    #[serde(default = "default_ewma_beta")]
+    pub beta: f64,
+    #[serde(default = "default_mem_exhaustion_threshold")]
+    pub exhaustion_threshold: f64,
+}
+
+fn default_ewma_alpha() -> f64 {
+    0.30
+}
+
+fn default_ewma_beta() -> f64 {
+    0.15
+}
+
+fn default_mem_exhaustion_threshold() -> f64 {
+    80.0
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnterpriseCopilotSwarmRequest {
+    pub prompt: String,
+    #[serde(default = "default_tenant_id")]
+    pub tenant_id: String,
+    #[serde(default)]
+    pub memory_usage_pct: Option<f64>,
+    #[serde(default)]
+    pub cpu_utilization_pct: Option<f64>,
+    #[serde(default)]
+    pub npu_latency_us: Option<f64>,
+    #[serde(default)]
+    pub target_file: Option<String>,
+    #[serde(default)]
+    pub oracle_correlation_id: Option<String>,
+}
+
 // ==============================================================================
 // 3. Axum Router & HTTP Handlers
 // ==============================================================================
 
 /// Constructs the Axum router mounting all Enterprise Power Platform, Oracle APEX,
 /// Tiered Storage Eviction, Distributed Raft SQLite/LanceDB Consensus, Polyglot
-/// MCP (OpenAPI 3.1 / GraphQL), eBPF/AF_XDP Mesh, and Mojo Neural Compaction endpoints.
+/// MCP (OpenAPI 3.1 / GraphQL), eBPF/AF_XDP Mesh, Zero-Copy Canonical ABI Mojo NPU,
+/// EWMA Predictive PID Governor, and Part A/B/C Super-Integration endpoints.
 pub fn create_enterprise_control_plane_router(enterprise: Arc<EnterpriseControlPlane>) -> Router {
     Router::new()
-        // MS Power Platform Control Plane endpoints (Legacy + Section A)
+        // MS Power Platform Control Plane endpoints (Legacy + Section A + Part A)
         .route("/api/v1/power-platform/nl-query", post(handle_power_platform_nl_query))
         .route(
             "/api/v1/power-platform/war-room/telemetry",
@@ -522,13 +623,40 @@ pub fn create_enterprise_control_plane_router(enterprise: Arc<EnterpriseControlP
             "/api/v1/power-platform/trigger-healer",
             post(handle_power_platform_trigger_healer),
         )
+        .route(
+            "/api/v1/power-platform/connector.swagger.json",
+            get(handle_power_platform_connector_swagger),
+        )
         .route("/api/v1/healing/trigger", post(handle_section_a_healing_trigger))
         .route("/api/v1/ai/npu-route", post(handle_section_a_npu_route))
         .route(
             "/api/v1/incident-card/action",
             post(handle_incident_card_action),
         )
-        // Oracle APEX, ORDS & 23ai AI Vector Enterprise Governance endpoints (Legacy + Section B)
+        // Part A Swagger / Entra ID & Adaptive Status Card Interactive Endpoints
+        .route("/api/v1/compile", post(handle_part_a_compile))
+        .route("/api/v1/vector/search", post(handle_part_a_vector_search))
+        .route("/api/v1/chaos/inject", post(handle_part_a_chaos_inject))
+        .route("/api/v1/status-card/action", post(handle_part_a_status_card_action))
+        // Part C Super-Integration (Predictive EWMA + Cross-Platform Copilot Swarm)
+        .route(
+            "/api/v1/enterprise/predictive-analytics",
+            post(handle_enterprise_predictive_analytics),
+        )
+        .route(
+            "/api/v1/enterprise/copilot-swarm",
+            post(handle_enterprise_copilot_swarm),
+        )
+        // System Hardening Pillars 2 & 3 (EWMA PID Damping & Zero-Copy Canonical Mojo FFI)
+        .route(
+            "/api/v1/pid/predictive-evaluate",
+            post(handle_pid_predictive_evaluate),
+        )
+        .route(
+            "/api/v1/mojo/zero-copy-canonical",
+            post(handle_mojo_zero_copy_canonical),
+        )
+        // Oracle APEX, ORDS & 23ai AI Vector Enterprise Governance endpoints (Legacy + Section B + Part B)
         .route(
             "/api/v1/oracle-bridge",
             get(handle_oracle_bridge_get).post(handle_oracle_bridge_post),
@@ -1838,4 +1966,641 @@ async fn handle_polyglot_graphql_execute(
 
     let resp = state.polyglot_bridge.execute_graphql(&req).await;
     (StatusCode::OK, Json(serde_json::to_value(resp).unwrap_or_default()))
+}
+
+// ==============================================================================
+// 6. Part A / B / C & System Hardening Pillars 2 & 3 Handlers
+// ==============================================================================
+
+fn enforce_optional_entra_or_hmac(
+    state: &EnterpriseControlPlane,
+    headers: &HeaderMap,
+    body_bytes: &[u8],
+) -> std::result::Result<Option<Value>, (StatusCode, Json<Value>)> {
+    let auth_hdr = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let hmac_hdr = headers
+        .get("x-hagibis-signature-256")
+        .or_else(|| headers.get("x-powerautomate-signature"))
+        .and_then(|v| v.to_str().ok());
+    let strict_required = std::env::var("HGB_REQUIRE_ENTRA_AUTH").as_deref() == Ok("1");
+
+    if auth_hdr.is_some() || hmac_hdr.is_some() || strict_required {
+        let expected_tid = std::env::var("HGB_ENTRA_TENANT_ID").ok();
+        let expected_aud = std::env::var("HGB_ENTRA_AUDIENCE").ok();
+        match state.power_platform.validate_entra_bearer_or_hmac(
+            auth_hdr,
+            hmac_hdr,
+            body_bytes,
+            expected_tid.as_deref(),
+            expected_aud.as_deref(),
+        ) {
+            Ok(auth_res) => Ok(Some(serde_json::to_value(auth_res).unwrap_or_default())),
+            Err(e) => Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "error": e.to_string(),
+                    "code": "ENTRA_OR_HMAC_AUTH_FAILED",
+                })),
+            )),
+        }
+    } else {
+        Ok(None)
+    }
+}
+
+async fn handle_power_platform_connector_swagger(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+) -> (StatusCode, Json<Value>) {
+    let swagger_path = state
+        .workspace_root
+        .join("integrations")
+        .join("power_platform")
+        .join("connectors")
+        .join("hagibis_connector.swagger.json");
+    match std::fs::read_to_string(&swagger_path) {
+        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(doc) => (StatusCode::OK, Json(doc)),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Invalid connector swagger JSON: {e}") })),
+            ),
+        },
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Swagger file '{}': {}", swagger_path.display(), e) })),
+        ),
+    }
+}
+
+async fn handle_part_a_compile(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> (StatusCode, Json<Value>) {
+    let auth_info = match enforce_optional_entra_or_hmac(&state, &headers, &body) {
+        Ok(info) => info,
+        Err(err_resp) => return err_resp,
+    };
+
+    let req: CompileTriggerRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid CompileTriggerRequest JSON: {e}") })),
+            );
+        }
+    };
+
+    match state.power_platform.trigger_autonomous_compile(req) {
+        Ok(receipt) => {
+            let oracle_receipt = state
+                .oracle_bridge
+                .dispatch_oracle_bridge_job(&OracleBridgeJobRequest {
+                    job_type: "HEAL".to_string(),
+                    payload: json!({
+                        "compile_id": receipt.compile_id,
+                        "crate_name": receipt.crate_name,
+                        "branch_ref": receipt.branch_ref,
+                        "compile_passed": receipt.compile_passed,
+                        "isolation_tier": receipt.isolation_tier,
+                    }),
+                    operator_id: Some("part-a-compile-trigger".to_string()),
+                    trace_id: Some(receipt.compile_id.clone()),
+                })
+                .ok();
+            let mut val = serde_json::to_value(&receipt).unwrap_or_default();
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("auth".to_string(), json!(auth_info));
+                obj.insert("oracle_bridge_receipt".to_string(), json!(oracle_receipt));
+            }
+            (StatusCode::OK, Json(val))
+        }
+        Err(HgbError::InvalidInput(msg)) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": msg })))
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn handle_part_a_vector_search(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> (StatusCode, Json<Value>) {
+    let auth_info = match enforce_optional_entra_or_hmac(&state, &headers, &body) {
+        Ok(info) => info,
+        Err(err_resp) => return err_resp,
+    };
+
+    let req: VectorSearchBridgeRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid VectorSearchBridgeRequest JSON: {e}") })),
+            );
+        }
+    };
+
+    let query_text = req.query.clone();
+    let top_k = req.top_k.max(1);
+    let custom_vec = req.query_vector.clone();
+
+    match state.power_platform.search_lancedb_vectors(req) {
+        Ok(resp) => {
+            let emb = custom_vec
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| synthesize_ast_error_embedding_128(&query_text));
+            let oracle_matches = state
+                .oracle_bridge
+                .vector_similarity_search_oracle_mode(&emb, top_k)
+                .map(|r| r.matches)
+                .unwrap_or_default();
+            let raft_matches = {
+                let cluster = state.raft_cluster.lock().await;
+                cluster
+                    .search_similar_healing_consensus("node-1", &emb, top_k)
+                    .unwrap_or_default()
+            };
+
+            let mut val = serde_json::to_value(&resp).unwrap_or_default();
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("auth".to_string(), json!(auth_info));
+                obj.insert("oracle_23ai_matches".to_string(), json!(oracle_matches));
+                obj.insert("raft_lance_matches".to_string(), json!(raft_matches));
+            }
+            (StatusCode::OK, Json(val))
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn handle_part_a_chaos_inject(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> (StatusCode, Json<Value>) {
+    let auth_info = match enforce_optional_entra_or_hmac(&state, &headers, &body) {
+        Ok(info) => info,
+        Err(err_resp) => return err_resp,
+    };
+
+    let req: ChaosInjectBridgeRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid ChaosInjectBridgeRequest JSON: {e}") })),
+            );
+        }
+    };
+
+    let target = req.target_component.clone();
+    let intensity = req.intensity.clamp(0.0, 1.0);
+    match state.power_platform.inject_chaos_drill(req) {
+        Ok(receipt) => {
+            let now_secs = chrono::Utc::now().timestamp() as f64;
+            let (pid_decision, cb_state) =
+                state
+                    .pid_governor
+                    .evaluate_predictive_telemetry(&target, intensity, now_secs);
+
+            let _ = state.oracle_bridge.record_pid_governor_adjustment(&PidGovernorMirrorRecord {
+                event_id: format!("pid-chaos-{}", Uuid::new_v4().simple()),
+                tenant_id: "default".to_string(),
+                target_id: target,
+                raw_error_rate: pid_decision.raw_value,
+                ewma_smoothed_level: pid_decision.smoothed_level,
+                ewma_trend: pid_decision.trend_velocity,
+                forecast_1_step: pid_decision.forecast_1_step,
+                pid_output: pid_decision.damped_output,
+                circuit_state: cb_state.as_str().to_string(),
+                exhaustion_predicted: pid_decision.exhaustion_predicted,
+                predicted_horizon_steps: Some(if pid_decision.exhaustion_predicted { 1 } else { 3 }),
+                alpha_param: 0.30,
+                beta_param: 0.15,
+                exhaustion_threshold: 0.65,
+                traceparent: None,
+                recorded_at: chrono::Utc::now().to_rfc3339(),
+            });
+
+            let mut val = serde_json::to_value(&receipt).unwrap_or_default();
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("auth".to_string(), json!(auth_info));
+                obj.insert("predictive_pid_decision".to_string(), json!(pid_decision));
+                obj.insert("pid_circuit_state".to_string(), json!(cb_state.as_str()));
+            }
+            (StatusCode::OK, Json(val))
+        }
+        Err(HgbError::InvalidInput(msg)) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": msg })))
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn handle_part_a_status_card_action(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> (StatusCode, Json<Value>) {
+    let auth_info = match enforce_optional_entra_or_hmac(&state, &headers, &body) {
+        Ok(info) => info,
+        Err(err_resp) => return err_resp,
+    };
+
+    let req: StatusCardActionRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid StatusCardActionRequest JSON: {e}") })),
+            );
+        }
+    };
+
+    match state.power_platform.handle_status_card_action(req) {
+        Ok(receipt) => {
+            let oracle_job_type = match receipt.action.as_str() {
+                "trigger_self_healing" => "HEAL",
+                _ => "TELEMETRY",
+            };
+            let oracle_receipt = state
+                .oracle_bridge
+                .dispatch_oracle_bridge_job(&OracleBridgeJobRequest {
+                    job_type: oracle_job_type.to_string(),
+                    payload: json!({
+                        "status_card_receipt_id": receipt.receipt_id,
+                        "action": receipt.action,
+                        "mcp_tool": receipt.mcp_tool_dispatched,
+                        "target_crate": receipt.target_crate,
+                        "namespace": receipt.namespace,
+                    }),
+                    operator_id: Some("power-platform-status-card".to_string()),
+                    trace_id: Some(receipt.receipt_id.clone()),
+                })
+                .ok();
+
+            let mut val = serde_json::to_value(&receipt).unwrap_or_default();
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("auth".to_string(), json!(auth_info));
+                obj.insert("oracle_bridge_receipt".to_string(), json!(oracle_receipt));
+            }
+            (StatusCode::OK, Json(val))
+        }
+        Err(HgbError::Security(msg)) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": msg, "code": "STATUS_CARD_REPLAY_OR_AUTH_REJECTED" })),
+        ),
+        Err(HgbError::InvalidInput(msg)) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": msg })))
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn handle_pid_predictive_evaluate(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<PidPredictiveEvaluateRequest>,
+) -> (StatusCode, Json<Value>) {
+    let mut series = req.samples;
+    if let Some(v) = req.metric_value {
+        series.push(v);
+    }
+    if series.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Provide at least one sample in 'samples' or 'metricValue'" })),
+        );
+    }
+
+    let base_t = req
+        .timestamp_secs
+        .unwrap_or_else(|| chrono::Utc::now().timestamp() as f64);
+    let mut decisions = Vec::with_capacity(series.len());
+    let mut last_state = String::from("CLOSED");
+
+    for (i, val) in series.iter().enumerate() {
+        let t = base_t + (i as f64) * 0.25;
+        let (decision, cb_state) =
+            state
+                .pid_governor
+                .evaluate_predictive_telemetry(&req.skill_id, *val, t);
+        last_state = cb_state.as_str().to_string();
+        decisions.push(decision);
+    }
+
+    if let Some(latest) = decisions.last() {
+        let _ = state.oracle_bridge.record_pid_governor_adjustment(&PidGovernorMirrorRecord {
+            event_id: format!("pid-eval-{}", Uuid::new_v4().simple()),
+            tenant_id: req.tenant_id,
+            target_id: req.skill_id.clone(),
+            raw_error_rate: latest.raw_value,
+            ewma_smoothed_level: latest.smoothed_level,
+            ewma_trend: latest.trend_velocity,
+            forecast_1_step: latest.forecast_1_step,
+            pid_output: latest.damped_output,
+            circuit_state: last_state.clone(),
+            exhaustion_predicted: latest.exhaustion_predicted,
+            predicted_horizon_steps: Some(if latest.exhaustion_predicted { 1 } else { 3 }),
+            alpha_param: 0.30,
+            beta_param: 0.15,
+            exhaustion_threshold: req.exhaustion_threshold,
+            traceparent: None,
+            recorded_at: chrono::Utc::now().to_rfc3339(),
+        });
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "skill_id": req.skill_id,
+            "samples_evaluated": decisions.len(),
+            "circuit_state": last_state,
+            "latest_decision": decisions.last(),
+            "decisions": decisions,
+        })),
+    )
+}
+
+async fn handle_mojo_zero_copy_canonical(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<ZeroCopyCanonicalRequest>,
+) -> (StatusCode, Json<Value>) {
+    let dim = req.dim.unwrap_or(ORACLE_23AI_VECTOR_DIM).max(8);
+    let mut q_vec = synthesize_ast_error_embedding_128(&req.query_text);
+    q_vec.resize(dim, 0.0);
+
+    let pattern_texts = if req.pattern_texts.is_empty() {
+        vec![
+            req.query_text.clone(),
+            "eBPF AF_XDP zero-copy ring descriptor pool stall".to_string(),
+            "Oracle 23ai VECTOR_DISTANCE HNSW similarity lookup".to_string(),
+        ]
+    } else {
+        req.pattern_texts.clone()
+    };
+
+    let num_patterns = pattern_texts.len();
+    let mut flat_patterns = Vec::with_capacity(num_patterns * dim);
+    let mut pattern_ids = Vec::with_capacity(num_patterns);
+    for (idx, txt) in pattern_texts.iter().enumerate() {
+        let mut p = synthesize_ast_error_embedding_128(txt);
+        p.resize(dim, 0.0);
+        flat_patterns.extend_from_slice(&p);
+        pattern_ids.push(format!("canon_pat::{}", idx));
+    }
+
+    let mut query_slab = match ZeroCopyFfiTensorSlab::alloc_aligned_f32(1, dim) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("{:?}", e) })),
+            );
+        }
+    };
+    let mut patterns_slab = match ZeroCopyFfiTensorSlab::alloc_aligned_f32(num_patterns, dim) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("{:?}", e) })),
+            );
+        }
+    };
+    let mut first_target_slab = match ZeroCopyFfiTensorSlab::alloc_aligned_f32(1, dim) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("{:?}", e) })),
+            );
+        }
+    };
+
+    if let Err(e) = query_slab.write_f32_in_place(&q_vec) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("{:?}", e) })),
+        );
+    }
+    if let Err(e) = patterns_slab.write_f32_in_place(&flat_patterns) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("{:?}", e) })),
+        );
+    }
+    if let Err(e) = first_target_slab.write_f32_in_place(&flat_patterns[..dim]) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("{:?}", e) })),
+        );
+    }
+
+    let int8_slab = match ZeroCopyFfiInt8Slab::alloc_aligned_i8(num_patterns, dim) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("{:?}", e) })),
+            );
+        }
+    };
+
+    let (q_view, p_view, t0_view) = match (
+        query_slab.as_f32_view(),
+        patterns_slab.as_f32_view(),
+        first_target_slab.as_f32_view(),
+    ) {
+        (Ok(q), Ok(p), Ok(t)) => (q, p, t),
+        _ => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Failed to borrow zero-copy Canonical ABI F32 views" })),
+            );
+        }
+    };
+
+    let cosine_receipt = state
+        .mojo_npu
+        .cosine_canonical_zero_copy(&q_view, &t0_view)
+        .ok();
+    let checksum = state
+        .mojo_npu
+        .compile_ast_weights_into_canonical_slab(&p_view, &int8_slab);
+    let eval_receipt = match (checksum, int8_slab.as_i8_view()) {
+        (Ok(_), Ok(w_view)) => state
+            .mojo_npu
+            .eval_i8_canonical_zero_copy(&q_view, &w_view, &pattern_ids)
+            .ok(),
+        _ => None,
+    };
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "has_zero_copy_canonical_ffi": state.mojo_npu.has_zero_copy_canonical_ffi(),
+            "canonical_magic": format!("0x{:016x}", CANONICAL_ABI_HEADER_MAGIC),
+            "query_ptr_addr": q_view.ptr as usize,
+            "query_aligned_64": (q_view.ptr as usize) % 64 == 0,
+            "cosine_receipt": cosine_receipt,
+            "int8_eval_receipt": eval_receipt,
+        })),
+    )
+}
+
+async fn handle_enterprise_predictive_analytics(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> (StatusCode, Json<Value>) {
+    let auth_info = match enforce_optional_entra_or_hmac(&state, &headers, &body) {
+        Ok(info) => info,
+        Err(err_resp) => return err_resp,
+    };
+
+    let req: EnterprisePredictiveAnalyticsRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid predictive analytics JSON: {e}") })),
+            );
+        }
+    };
+
+    let mut scalar_samples = req.metric_samples.clone();
+    for s in &req.resource_samples {
+        scalar_samples.push(s.memory_usage_pct);
+        state.power_platform.record_resource_sample(s.clone());
+    }
+    if scalar_samples.is_empty() {
+        scalar_samples = vec![52.0, 61.5, 73.0, 82.4];
+    }
+
+    let power_ewma = state
+        .power_platform
+        .predict_resource_exhaustion(req.alpha, req.exhaustion_threshold);
+
+    let oracle_ewma = match state.oracle_bridge.compute_predictive_exhaustion_analytics(
+        &req.tenant_id,
+        &scalar_samples,
+        req.alpha,
+        req.beta,
+        req.exhaustion_threshold,
+    ) {
+        Ok(rep) => rep,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": e.to_string() })),
+            );
+        }
+    };
+
+    let latest_norm = (scalar_samples.last().copied().unwrap_or(0.0) / 100.0).clamp(0.0, 1.0);
+    let now_secs = chrono::Utc::now().timestamp() as f64;
+    let (pid_decision, pid_state) = state.pid_governor.evaluate_predictive_telemetry(
+        "enterprise-resource-exhaustion",
+        latest_norm,
+        now_secs,
+    );
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "PREDICTIVE_ANALYTICS_COMPUTED",
+            "auth": auth_info,
+            "power_platform_ewma": power_ewma,
+            "oracle_23ai_prediction": oracle_ewma,
+            "pid_hysteresis_decision": pid_decision,
+            "pid_circuit_state": pid_state.as_str(),
+        })),
+    )
+}
+
+async fn handle_enterprise_copilot_swarm(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> (StatusCode, Json<Value>) {
+    let auth_info = match enforce_optional_entra_or_hmac(&state, &headers, &body) {
+        Ok(info) => info,
+        Err(err_resp) => return err_resp,
+    };
+
+    let req: EnterpriseCopilotSwarmRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid copilot swarm JSON: {e}") })),
+            );
+        }
+    };
+
+    let nl_req = CopilotNlActionRequest {
+        prompt: req.prompt.clone(),
+        memory_usage_pct: req.memory_usage_pct,
+        cpu_utilization_pct: req.cpu_utilization_pct,
+        npu_latency_us: req.npu_latency_us,
+        target_file: req.target_file.clone(),
+        oracle_correlation_id: req.oracle_correlation_id.clone(),
+    };
+
+    let copilot_res = match state.power_platform.handle_copilot_nl_action(nl_req) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": e.to_string() })),
+            );
+        }
+    };
+
+    let oracle_report = match state
+        .oracle_bridge
+        .build_copilot_enterprise_report(&req.tenant_id, &req.prompt)
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            );
+        }
+    };
+
+    let live_card = state.power_platform.build_live_status_card(
+        "hgb-core",
+        "failing_ast_snapshots",
+        Some(&oracle_report.executive_summary),
+    );
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "COPILOT_SWARM_ORCHESTRATED",
+            "auth": auth_info,
+            "copilot_action_response": copilot_res,
+            "oracle_enterprise_report": oracle_report,
+            "teams_adaptive_card": live_card,
+        })),
+    )
 }

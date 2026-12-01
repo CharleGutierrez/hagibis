@@ -22,8 +22,8 @@ use hgb_autopoietic::enterprise_compliance_governor::{
 };
 use hgb_core::adaptive_pid_circuit_breaker::GovernorKeypair as CoreGovernorKeypair;
 use hgb_core::power_platform_bridge::{
-    ApprovalCallbackRequest, CircuitBreakerRecordInput, PowerPlatformConfig,
-    PowerPlatformControlPlane,
+    sign_entra_jwt_hs256, ApprovalCallbackRequest, CircuitBreakerRecordInput, EntraTokenClaims,
+    PowerPlatformConfig, PowerPlatformControlPlane,
 };
 use hgb_daemon::enterprise_control_plane::{
     create_enterprise_control_plane_router, EnterpriseControlPlane,
@@ -980,4 +980,338 @@ async fn test_enterprise_control_plane_all_upgrades_live_http_roundtrip() {
         .await
         .unwrap();
     assert!(jobs_list["count"].as_u64().unwrap() >= 2);
+}
+
+#[tokio::test]
+async fn test_part_abc_hardening_entra_ewma_zerocopy_live_http() {
+    let temp = TempDir::new().unwrap();
+    let ws = temp.path().join("ws");
+    let rt = temp.path().join("rt");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&rt).unwrap();
+    build_test_workspace(&ws);
+
+    // Copy real Part A swagger connector & script refs into temp workspace
+    let real_ws = Path::new("/home/toshiba/hagibis");
+    let dst_conn = ws.join("integrations/power_platform/connectors");
+    fs::create_dir_all(&dst_conn).unwrap();
+    fs::copy(
+        real_ws.join("integrations/power_platform/connectors/hagibis_connector.swagger.json"),
+        dst_conn.join("hagibis_connector.swagger.json"),
+    )
+    .unwrap();
+    fs::create_dir_all(ws.join("scripts")).unwrap();
+    fs::write(
+        ws.join("scripts/autonomous-compiler-healer.sh"),
+        "#!/usr/bin/env bash\necho ok\n",
+    )
+    .unwrap();
+    fs::create_dir_all(ws.join("crates/hgb-core/src")).unwrap();
+    fs::copy(
+        real_ws.join("crates/hgb-core/Cargo.toml"),
+        ws.join("crates/hgb-core/Cargo.toml"),
+    )
+    .unwrap();
+    fs::write(
+        ws.join("crates/hgb-core/src/lib.rs"),
+        "pub fn demo_fn(x: i32) -> i32 { x + 1 }\n",
+    )
+    .unwrap();
+
+    let mut pp_cfg = PowerPlatformConfig::from_workspace(&ws);
+    pp_cfg.registry_path = rt.join("cb_registry.json");
+    pp_cfg.patch_queue_dir = rt.join("pp_patches");
+    pp_cfg.hmac_secret = "test-part-abc-entra-secret-2026".to_string();
+
+    let power_platform = Arc::new(PowerPlatformControlPlane::with_config(&ws, pp_cfg));
+    let oracle_bridge = Arc::new(
+        OracleAutonomousBridge::new(rt.join(ORACLE_MIRROR_DB_FILENAME)).unwrap(),
+    );
+    oracle_bridge
+        .upsert_ast_vector(&OracleAstVectorRecord::new(
+            "tenant-prod",
+            "hgb-core",
+            "crates/hgb-core/src/lib.rs",
+            Some("ewma_damping_heal".to_string()),
+            Some("NPU tensor routing latency compaction AST pruning".to_string()),
+            Some("E0308".to_string()),
+            Some("let smoothed = ewma.update(raw);".to_string()),
+            "- raw\n+ ewma.update(raw)",
+            1.8,
+            true,
+            None,
+        ))
+        .unwrap();
+
+    let compliance_governor = Arc::new(EnterpriseComplianceGovernor::new(
+        &rt,
+        ComplianceGovernorConfig::default(),
+    ));
+    let xdp_mesh_router =
+        Arc::new(MicroVmXdpMeshRouter::new(UmemConfig::default(), 9443, 0x88B5).unwrap());
+    let mojo_npu = Arc::new(global_mojo_accelerator().clone());
+
+    let state = Arc::new(EnterpriseControlPlane::with_components(
+        &ws,
+        &rt,
+        power_platform,
+        oracle_bridge,
+        compliance_governor,
+        xdp_mesh_router,
+        mojo_npu,
+        None,
+    ));
+
+    let router = create_enterprise_control_plane_router(Arc::clone(&state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // 1. Part A Swagger Connector specification
+    let swagger: Value = client
+        .get(format!("{}/api/v1/power-platform/connector.swagger.json", base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(swagger["swagger"], "2.0");
+    assert_eq!(swagger["securityDefinitions"]["oauth2_entra"]["type"], "oauth2");
+    assert!(swagger["paths"].get("/api/v1/compile").is_some());
+
+    // 2. Entra ID Bearer JWT validation (forged rejected 401; real HS256 JWT accepted 200)
+    let bad_compile = client
+        .post(format!("{}/api/v1/compile", base_url))
+        .header("Authorization", "Bearer forged.jwt.token")
+        .json(&json!({ "crateName": "hgb-core" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_compile.status().as_u16(), 401);
+
+    let exp = (Utc::now().timestamp() as usize) + 3600;
+    let jwt = sign_entra_jwt_hs256(
+        &EntraTokenClaims {
+            sub: "svc-power-automate".to_string(),
+            tid: Some("tenant-entra-prod".to_string()),
+            aud: Some("api://hagibis-control-plane".to_string()),
+            iss: Some("https://login.microsoftonline.com/tenant-entra-prod/v2.0".to_string()),
+            oid: None,
+            upn: None,
+            scp: Some("Hagibis.Compile.Execute Hagibis.Vector.Read".to_string()),
+            roles: vec!["SRE.Operator".to_string()],
+            exp,
+            iat: Some(exp - 60),
+        },
+        "test-part-abc-entra-secret-2026",
+    )
+    .unwrap();
+
+    let ok_compile: Value = client
+        .post(format!("{}/api/v1/compile", base_url))
+        .header("Authorization", format!("Bearer {}", jwt))
+        .json(&json!({
+            "crateName": "hgb-core",
+            "branchRef": "refs/heads/main",
+            "prNumber": 108,
+            "isolatedMicrovm": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_compile["auth"]["auth_method"], "entra_bearer_hs256");
+    assert_eq!(ok_compile["workspace_crate_found"], true);
+
+    // 3. Part A: /api/v1/vector/search + /api/v1/chaos/inject
+    let vec_res: Value = client
+        .post(format!("{}/api/v1/vector/search", base_url))
+        .json(&json!({ "query": "ewma damping AST pruning", "top_k": 3 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!vec_res["oracle_23ai_matches"].as_array().unwrap().is_empty());
+
+    let chaos_res: Value = client
+        .post(format!("{}/api/v1/chaos/inject", base_url))
+        .json(&json!({
+            "targetComponent": "hgb-mesh",
+            "faultMode": "latency_spike",
+            "intensity": 0.40,
+            "isolatedMicrovm": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(chaos_res["invariant_preserved"], true);
+    assert!(chaos_res.get("predictive_pid_decision").is_some());
+
+    // 4. Part A Status Card Interactive Actions + Nonce Replay Defense
+    for (idx, act) in ["trigger_self_healing", "purge_vector_cache", "run_chaos_simulation"]
+        .iter()
+        .enumerate()
+    {
+        let nonce = format!("sc-nonce-{}", idx);
+        let resp: Value = client
+            .post(format!("{}/api/v1/status-card/action", base_url))
+            .header("Authorization", format!("Bearer {}", jwt))
+            .json(&json!({
+                "action": act,
+                "targetCrate": "hgb-core",
+                "vectorNamespace": "failing_ast_snapshots",
+                "faultMode": "latency_spike",
+                "nonce": nonce
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resp["action"], *act);
+        assert_eq!(resp["updated_status_card"]["version"], "1.5");
+    }
+    let replay_card = client
+        .post(format!("{}/api/v1/status-card/action", base_url))
+        .header("Authorization", format!("Bearer {}", jwt))
+        .json(&json!({
+            "action": "purge_vector_cache",
+            "nonce": "sc-nonce-0"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_card.status().as_u16(), 401);
+
+    // 5. Hardening Pillar 2: Predictive EWMA Hysteresis Damping (/api/v1/pid/predictive-evaluate)
+    let jitter_eval: Value = client
+        .post(format!("{}/api/v1/pid/predictive-evaluate", base_url))
+        .json(&json!({
+            "skillId": "chaos-jitter-test",
+            "samples": [0.10, 0.72, 0.12, 0.68, 0.15],
+            "timestampSecs": 100.0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(jitter_eval["circuit_state"], "CLOSED");
+
+    let ramp_eval: Value = client
+        .post(format!("{}/api/v1/pid/predictive-evaluate", base_url))
+        .json(&json!({
+            "skillId": "chaos-ramp-test",
+            "samples": [0.35, 0.48, 0.62, 0.76, 0.89, 0.96, 0.99],
+            "timestampSecs": 200.0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ramp_eval["latest_decision"]["exhaustion_predicted"], true);
+
+    // 6. Hardening Pillar 3: Zero-Copy Canonical ABI <-> Mojo Tensor FFI (/api/v1/mojo/zero-copy-canonical)
+    let zc_res: Value = client
+        .post(format!("{}/api/v1/mojo/zero-copy-canonical", base_url))
+        .json(&json!({
+            "queryText": "zero-copy WASM Canonical ABI Mojo SIMD tensor routing E0308",
+            "dim": 128
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(zc_res["has_zero_copy_canonical_ffi"], true);
+    assert_eq!(zc_res["query_aligned_64"], true);
+    assert_eq!(zc_res["cosine_receipt"]["executed_with_mojo"], true);
+    assert_eq!(zc_res["cosine_receipt"]["intermediate_heap_copies"], 0);
+    assert_eq!(zc_res["int8_eval_receipt"]["executed_with_mojo"], true);
+
+    // 7. Part C: Predictive Enterprise Analytics & Cross-Platform Copilot Swarm
+    let pred_res: Value = client
+        .post(format!("{}/api/v1/enterprise/predictive-analytics", base_url))
+        .header("Authorization", format!("Bearer {}", jwt))
+        .json(&json!({
+            "tenantId": "tenant-prod",
+            "resourceSamples": [
+                { "timestampUnixMs": 1000, "cpuUtilizationPct": 58.0, "memoryUsagePct": 68.0, "npuLatencyUs": 420.0, "queueDepth": 3 },
+                { "timestampUnixMs": 2000, "cpuUtilizationPct": 72.0, "memoryUsagePct": 78.0, "npuLatencyUs": 680.0, "queueDepth": 7 },
+                { "timestampUnixMs": 3000, "cpuUtilizationPct": 85.0, "memoryUsagePct": 86.5, "npuLatencyUs": 910.0, "queueDepth": 12 }
+            ],
+            "alpha": 0.35,
+            "beta": 0.15,
+            "exhaustionThreshold": 80.0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pred_res["power_platform_ewma"]["recommend_ast_compaction"], true);
+    assert_eq!(pred_res["oracle_23ai_prediction"]["exhaustion_predicted"], true);
+
+    let swarm_res: Value = client
+        .post(format!("{}/api/v1/enterprise/copilot-swarm", base_url))
+        .header("Authorization", format!("Bearer {}", jwt))
+        .json(&json!({
+            "tenantId": "tenant-prod",
+            "prompt": "Copilot, check the Hagibis NPU tensor routing latency and optimize AST compaction if memory exceeds 80%",
+            "memoryUsagePct": 86.4,
+            "cpuUtilizationPct": 78.0,
+            "npuLatencyUs": 510.1,
+            "targetFile": "crates/hgb-core/src/lib.rs",
+            "oracleCorrelationId": "ords-corr-108"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(swarm_res["copilot_action_response"]["ast_compaction_triggered"], true);
+    assert_eq!(swarm_res["teams_adaptive_card"]["version"], "1.5");
+    assert!(!swarm_res["oracle_enterprise_report"]["similar_vectors"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 }

@@ -1,0 +1,793 @@
+{
+  "swagger": "2.0",
+  "info": {
+    "title": "Hagibis Enterprise Control Plane & Copilot Swarm Connector",
+    "description": "Microsoft Power Platform Custom Connector for Project Hagibis Sovereign AI Microkernel, Firecracker MicroVM Autonomous Compilation, LanceDB SIMD Vector Search, Chaos Resilience Drills, Teams Adaptive Card Status Actions, EWMA Predictive Exhaustion Analytics, and Cross-Platform Copilot + Oracle APEX ORDS Swarm Orchestration.",
+    "version": "1.5.0",
+    "contact": {
+      "name": "Hagibis Sovereign Platform Engineering",
+      "url": "https://hagibis.dev/enterprise-control-plane",
+      "email": "sre-platform@hagibis.local"
+    }
+  },
+  "host": "edge.hagibis.internal.mesh",
+  "basePath": "/",
+  "schemes": [
+    "https",
+    "http"
+  ],
+  "consumes": [
+    "application/json"
+  ],
+  "produces": [
+    "application/json"
+  ],
+  "x-ms-connector-metadata": [
+    {
+      "propertyName": "Website",
+      "propertyValue": "https://hagibis.dev"
+    },
+    {
+      "propertyName": "Privacy policy",
+      "propertyValue": "https://hagibis.dev/security/zero-trust-pep"
+    },
+    {
+      "propertyName": "Categories",
+      "propertyValue": "IT Operations;AI;DevOps;Security;Data"
+    }
+  ],
+  "securityDefinitions": {
+    "oauth2_entra": {
+      "type": "oauth2",
+      "flow": "accessCode",
+      "authorizationUrl": "https://login.microsoftonline.com/common/oauth2/authorize",
+      "tokenUrl": "https://login.microsoftonline.com/common/oauth2/token",
+      "description": "Microsoft Entra ID (Azure Active Directory) OAuth2 Authorization Code Flow for Hagibis Control Plane and Edge Gateway",
+      "scopes": {
+        "api://hagibis-control-plane/Compile.Execute": "Trigger isolated Firecracker MicroVM compilation and benchmarks",
+        "api://hagibis-control-plane/Vector.ReadWrite": "Query and maintain LanceDB AST and incident vector indexes",
+        "api://hagibis-control-plane/Chaos.Inject": "Inject controlled ChaosMonkey resilience simulations inside sandboxes",
+        "api://hagibis-control-plane/Telemetry.Read": "Read adaptive PID circuit breaker, NPU latency, EWMA predictions, and Oracle ORDS correlations",
+        "api://hagibis-control-plane/Copilot.Orchestrate": "Orchestrate cross-platform Copilot Studio and Oracle APEX ORDS SRE swarms"
+      }
+    }
+  },
+  "security": [
+    {
+      "oauth2_entra": [
+        "api://hagibis-control-plane/Compile.Execute",
+        "api://hagibis-control-plane/Vector.ReadWrite",
+        "api://hagibis-control-plane/Chaos.Inject",
+        "api://hagibis-control-plane/Telemetry.Read",
+        "api://hagibis-control-plane/Copilot.Orchestrate"
+      ]
+    }
+  ],
+  "paths": {
+    "/api/v1/compile": {
+      "post": {
+        "operationId": "TriggerAutonomousCompile",
+        "summary": "Trigger Isolated Firecracker MicroVM Compile & Benchmark",
+        "description": "Triggers a hardware-isolated Firecracker MicroVM (or Landlock CoW sandbox) build and benchmark execution for a crate or PR commit, emitting AST diff telemetry on failure for autonomous-compiler-healer.sh.",
+        "x-ms-summary": "Trigger Autonomous MicroVM Compile",
+        "x-ms-visibility": "important",
+        "parameters": [
+          {
+            "name": "X-Hgb-Signature",
+            "in": "header",
+            "required": false,
+            "type": "string",
+            "x-ms-summary": "Optional HMAC-SHA256 Signature",
+            "x-ms-visibility": "advanced"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/CompileTriggerRequest"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Isolated compilation and benchmark telemetry receipt",
+            "schema": {
+              "$ref": "#/definitions/CompileTriggerReceipt"
+            }
+          },
+          "400": {
+            "description": "Invalid compilation request parameters",
+            "schema": {
+              "$ref": "#/definitions/ErrorResponse"
+            }
+          },
+          "401": {
+            "description": "Entra ID OAuth2 Bearer token or HMAC authentication failed",
+            "schema": {
+              "$ref": "#/definitions/ErrorResponse"
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/vector/search": {
+      "post": {
+        "operationId": "SearchLanceDbVectors",
+        "summary": "Hybrid LanceDB Vector & AST Snapshot Search",
+        "description": "Executes hybrid BM25 lexical + SIMD cosine similarity search over embedded LanceDB vector indices, failing AST snapshots, and Hagibis architecture documentation.",
+        "x-ms-summary": "Search LanceDB Vectors",
+        "x-ms-visibility": "important",
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/VectorSearchBridgeRequest"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ranked LanceDB vector matches and latency telemetry",
+            "schema": {
+              "$ref": "#/definitions/VectorSearchBridgeResponse"
+            }
+          },
+          "400": {
+            "description": "Missing query string or query vector",
+            "schema": {
+              "$ref": "#/definitions/ErrorResponse"
+            }
+          },
+          "401": {
+            "description": "Entra ID OAuth2 authorization failed",
+            "schema": {
+              "$ref": "#/definitions/ErrorResponse"
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/chaos/inject": {
+      "post": {
+        "operationId": "InjectChaosDrill",
+        "summary": "Inject Controlled Chaos Resilience Drill",
+        "description": "Runs ChaosMonkeyEngine fault vectors (latency_spike, connection_reset, idempotency_replay, adversarial_utf8, memory_pressure) inside an isolated Firecracker MicroVM or Landlock sandbox.",
+        "x-ms-summary": "Inject Chaos Drill",
+        "x-ms-visibility": "important",
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/ChaosInjectBridgeRequest"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Chaos simulation survival report and audit digest",
+            "schema": {
+              "$ref": "#/definitions/ChaosInjectBridgeReceipt"
+            }
+          },
+          "400": {
+            "description": "Invalid chaos drill request",
+            "schema": {
+              "$ref": "#/definitions/ErrorResponse"
+            }
+          },
+          "401": {
+            "description": "Entra ID OAuth2 authorization failed",
+            "schema": {
+              "$ref": "#/definitions/ErrorResponse"
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/status-card/action": {
+      "post": {
+        "operationId": "HandleStatusCardAction",
+        "summary": "Handle Interactive Status Adaptive Card Action.Submit",
+        "description": "Processes interactive Microsoft Teams Adaptive Card v1.5 button submissions: trigger_self_healing, purge_vector_cache, and run_chaos_simulation with replay defense and refreshed status card telemetry.",
+        "x-ms-summary": "Handle Status Card Action",
+        "x-ms-visibility": "important",
+        "parameters": [
+          {
+            "name": "X-Hgb-Nonce",
+            "in": "header",
+            "required": false,
+            "type": "string",
+            "x-ms-summary": "Single-Use Replay Defense Nonce",
+            "x-ms-visibility": "advanced"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/StatusCardActionRequest"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Status card action execution receipt and updated Adaptive Card v1.5",
+            "schema": {
+              "$ref": "#/definitions/StatusCardActionReceipt"
+            }
+          },
+          "400": {
+            "description": "Unsupported status card action or invalid payload",
+            "schema": {
+              "$ref": "#/definitions/ErrorResponse"
+            }
+          },
+          "401": {
+            "description": "Authentication or replay nonce validation failed",
+            "schema": {
+              "$ref": "#/definitions/ErrorResponse"
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/enterprise/predictive-analytics": {
+      "post": {
+        "operationId": "RunPredictiveEnterpriseAnalytics",
+        "summary": "Run EWMA Resource Exhaustion & Oracle Correlation Analytics",
+        "description": "Computes Exponentially Weighted Moving Average (EWMA) resource exhaustion forecasts across CPU, memory, NPU routing latency, and queue depth, recommending AST compaction if memory exceeds 80% and correlating with Oracle APEX ORDS telemetry.",
+        "x-ms-summary": "Run Predictive Enterprise Analytics",
+        "x-ms-visibility": "important",
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/PredictiveAnalyticsRequest"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "EWMA prediction metrics, AST compaction advisory, Oracle correlation summary, and rendered Adaptive Card",
+            "schema": {
+              "$ref": "#/definitions/PredictiveAnalyticsResponse"
+            }
+          },
+          "400": {
+            "description": "Invalid predictive analytics request",
+            "schema": {
+              "$ref": "#/definitions/ErrorResponse"
+            }
+          },
+          "401": {
+            "description": "Entra ID OAuth2 authorization failed",
+            "schema": {
+              "$ref": "#/definitions/ErrorResponse"
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/enterprise/copilot-swarm": {
+      "post": {
+        "operationId": "OrchestrateCrossPlatformCopilotSwarm",
+        "summary": "Orchestrate Cross-Platform Copilot Studio & Oracle APEX Swarm",
+        "description": "Grounds natural-language Copilot Studio directives in hagibis.mcp.json, telemetry_governor_bridge.py, NPU INT8 tensor routing latency, conditional >80% memory AST compaction (AstPruner + RollingCompactor), and Oracle APEX ORDS correlation queries.",
+        "x-ms-summary": "Orchestrate Copilot & Oracle Swarm",
+        "x-ms-visibility": "important",
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/CopilotSwarmRequest"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Grounded Copilot NL action plan, NPU latency telemetry, AST compaction receipt, and Oracle ORDS correlation",
+            "schema": {
+              "$ref": "#/definitions/CopilotSwarmResponse"
+            }
+          },
+          "400": {
+            "description": "Missing or invalid prompt",
+            "schema": {
+              "$ref": "#/definitions/ErrorResponse"
+            }
+          },
+          "401": {
+            "description": "Entra ID OAuth2 authorization failed",
+            "schema": {
+              "$ref": "#/definitions/ErrorResponse"
+            }
+          }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "CompileTriggerRequest": {
+      "type": "object",
+      "required": [
+        "crateName"
+      ],
+      "properties": {
+        "crateName": {
+          "type": "string",
+          "x-ms-summary": "Target Rust/Zig Crate Name"
+        },
+        "repositoryUri": {
+          "type": "string",
+          "x-ms-summary": "Git Repository URI"
+        },
+        "branchRef": {
+          "type": "string",
+          "default": "main",
+          "x-ms-summary": "Git Branch or PR Ref"
+        },
+        "prNumber": {
+          "type": "integer",
+          "x-ms-summary": "Pull Request Number"
+        },
+        "incidentId": {
+          "type": "string",
+          "x-ms-summary": "Dataverse Incident ID"
+        },
+        "isolatedMicrovm": {
+          "type": "boolean",
+          "default": true,
+          "x-ms-summary": "Execute in Firecracker MicroVM"
+        },
+        "runBenchmarks": {
+          "type": "boolean",
+          "default": true,
+          "x-ms-summary": "Run PGO Workload Benchmarks"
+        },
+        "compilerDiagnostics": {
+          "type": "string",
+          "x-ms-summary": "Captured Compiler Stderr Diagnostics",
+          "x-ms-visibility": "advanced"
+        }
+      }
+    },
+    "CompileTriggerReceipt": {
+      "type": "object",
+      "properties": {
+        "compileId": {
+          "type": "string"
+        },
+        "crateName": {
+          "type": "string"
+        },
+        "isolationTier": {
+          "type": "string"
+        },
+        "compilePassed": {
+          "type": "boolean"
+        },
+        "benchmarkPassed": {
+          "type": "boolean"
+        },
+        "exitCode": {
+          "type": "integer"
+        },
+        "healerInvoked": {
+          "type": "boolean"
+        },
+        "healerScript": {
+          "type": "string"
+        },
+        "astDiffPatch": {
+          "type": "string"
+        },
+        "blake3Receipt": {
+          "type": "string"
+        },
+        "statusCard": {
+          "type": "object"
+        },
+        "triggeredAtIso": {
+          "type": "string"
+        }
+      }
+    },
+    "VectorSearchBridgeRequest": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "x-ms-summary": "Semantic or AST Error Query"
+        },
+        "namespace": {
+          "type": "string",
+          "default": "failing_ast_snapshots",
+          "x-ms-summary": "LanceDB Namespace"
+        },
+        "top_k": {
+          "type": "integer",
+          "default": 5,
+          "x-ms-summary": "Top K Results"
+        },
+        "min_score": {
+          "type": "number",
+          "format": "double",
+          "default": 0.1
+        },
+        "query_vector": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "format": "float"
+          },
+          "x-ms-visibility": "advanced"
+        }
+      }
+    },
+    "VectorSearchMatch": {
+      "type": "object",
+      "properties": {
+        "doc_id": {
+          "type": "string"
+        },
+        "file_path": {
+          "type": "string"
+        },
+        "heading": {
+          "type": "string"
+        },
+        "snippet": {
+          "type": "string"
+        },
+        "bm25_score": {
+          "type": "number",
+          "format": "double"
+        },
+        "cosine_score": {
+          "type": "number",
+          "format": "double"
+        },
+        "relevance_score": {
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "VectorSearchBridgeResponse": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "total_indexed_chunks": {
+          "type": "integer"
+        },
+        "lookup_latency_us": {
+          "type": "number",
+          "format": "double"
+        },
+        "matches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/VectorSearchMatch"
+          }
+        }
+      }
+    },
+    "ChaosInjectBridgeRequest": {
+      "type": "object",
+      "required": [
+        "targetComponent",
+        "faultMode"
+      ],
+      "properties": {
+        "targetComponent": {
+          "type": "string",
+          "x-ms-summary": "Target Component or MicroVM"
+        },
+        "faultMode": {
+          "type": "string",
+          "enum": [
+            "latency_spike",
+            "connection_reset",
+            "idempotency_replay",
+            "adversarial_utf8",
+            "unbounded_payload",
+            "memory_pressure"
+          ],
+          "default": "latency_spike",
+          "x-ms-summary": "Fault Injection Mode"
+        },
+        "intensity": {
+          "type": "number",
+          "format": "double",
+          "default": 0.5
+        },
+        "isolatedMicrovm": {
+          "type": "boolean",
+          "default": true
+        },
+        "durationMs": {
+          "type": "integer",
+          "default": 250
+        }
+      }
+    },
+    "ChaosInjectBridgeReceipt": {
+      "type": "object",
+      "properties": {
+        "drillId": {
+          "type": "string"
+        },
+        "targetComponent": {
+          "type": "string"
+        },
+        "faultMode": {
+          "type": "string"
+        },
+        "invariantPreserved": {
+          "type": "boolean"
+        },
+        "survivalRate": {
+          "type": "number",
+          "format": "double"
+        },
+        "circuitStateAfter": {
+          "type": "string"
+        },
+        "blake3AuditHash": {
+          "type": "string"
+        },
+        "executedAtIso": {
+          "type": "string"
+        }
+      }
+    },
+    "StatusCardActionRequest": {
+      "type": "object",
+      "required": [
+        "action"
+      ],
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "trigger_self_healing",
+            "purge_vector_cache",
+            "run_chaos_simulation"
+          ],
+          "x-ms-summary": "Adaptive Card Action Name"
+        },
+        "targetCrate": {
+          "type": "string",
+          "x-ms-summary": "Target Crate (for trigger_self_healing)"
+        },
+        "namespace": {
+          "type": "string",
+          "x-ms-summary": "Vector Namespace (for purge_vector_cache)"
+        },
+        "faultMode": {
+          "type": "string",
+          "default": "latency_spike",
+          "x-ms-summary": "Fault Mode (for run_chaos_simulation)"
+        },
+        "operatorId": {
+          "type": "string",
+          "x-ms-summary": "Teams Operator ID"
+        },
+        "nonce": {
+          "type": "string",
+          "x-ms-visibility": "advanced"
+        }
+      }
+    },
+    "StatusCardActionReceipt": {
+      "type": "object",
+      "properties": {
+        "receiptId": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "mcpToolDispatched": {
+          "type": "string"
+        },
+        "affectedCount": {
+          "type": "integer"
+        },
+        "blake3AuditHash": {
+          "type": "string"
+        },
+        "updatedStatusCard": {
+          "type": "object"
+        },
+        "processedAtIso": {
+          "type": "string"
+        }
+      }
+    },
+    "ResourceTelemetrySample": {
+      "type": "object",
+      "properties": {
+        "timestampUnixMs": {
+          "type": "integer"
+        },
+        "cpuUtilizationPct": {
+          "type": "number",
+          "format": "double"
+        },
+        "memoryUsagePct": {
+          "type": "number",
+          "format": "double"
+        },
+        "npuLatencyUs": {
+          "type": "number",
+          "format": "double"
+        },
+        "queueDepth": {
+          "type": "integer"
+        }
+      }
+    },
+    "PredictiveAnalyticsRequest": {
+      "type": "object",
+      "properties": {
+        "targetCrate": {
+          "type": "string",
+          "default": "hgb-core"
+        },
+        "alpha": {
+          "type": "number",
+          "format": "double",
+          "default": 0.35
+        },
+        "memoryThresholdPct": {
+          "type": "number",
+          "format": "double",
+          "default": 80.0
+        },
+        "correlateOracle": {
+          "type": "boolean",
+          "default": true
+        },
+        "samples": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ResourceTelemetrySample"
+          }
+        }
+      }
+    },
+    "PredictiveAnalyticsResponse": {
+      "type": "object",
+      "properties": {
+        "ewmaPredictedScore": {
+          "type": "number",
+          "format": "double"
+        },
+        "ewmaCpuPct": {
+          "type": "number",
+          "format": "double"
+        },
+        "ewmaMemoryPct": {
+          "type": "number",
+          "format": "double"
+        },
+        "ewmaNpuLatencyUs": {
+          "type": "number",
+          "format": "double"
+        },
+        "recommendAstCompaction": {
+          "type": "boolean"
+        },
+        "exhaustionRiskLevel": {
+          "type": "string"
+        },
+        "oracleCorrelationSummary": {
+          "type": "string"
+        },
+        "statusCard": {
+          "type": "object"
+        }
+      }
+    },
+    "CopilotSwarmRequest": {
+      "type": "object",
+      "required": [
+        "prompt"
+      ],
+      "properties": {
+        "prompt": {
+          "type": "string",
+          "x-ms-summary": "Natural Language Copilot Directive"
+        },
+        "memoryUsagePct": {
+          "type": "number",
+          "format": "double"
+        },
+        "cpuUtilizationPct": {
+          "type": "number",
+          "format": "double"
+        },
+        "npuLatencyUs": {
+          "type": "number",
+          "format": "double"
+        },
+        "targetCrate": {
+          "type": "string"
+        },
+        "includeOracleCorrelation": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "CopilotSwarmResponse": {
+      "type": "object",
+      "properties": {
+        "actionId": {
+          "type": "string"
+        },
+        "detectedIntents": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "npuRoutingLatencyUs": {
+          "type": "number",
+          "format": "double"
+        },
+        "memoryUsagePct": {
+          "type": "number",
+          "format": "double"
+        },
+        "astCompactionTriggered": {
+          "type": "boolean"
+        },
+        "oracleCorrelationSummary": {
+          "type": "string"
+        },
+        "recommendedMcpTools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "synthesisReport": {
+          "type": "string"
+        }
+      }
+    },
+    "ErrorResponse": {
+      "type": "object",
+      "properties": {
+        "error": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "status": {
+          "type": "integer"
+        }
+      }
+    }
+  }
+}

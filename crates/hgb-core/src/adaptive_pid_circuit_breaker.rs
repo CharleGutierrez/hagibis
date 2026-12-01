@@ -53,6 +53,12 @@ pub const DEFAULT_PID_KD: f64 = 1.0;
 pub const DEFAULT_PID_SETPOINT: f64 = 0.05;
 pub const DEFAULT_PID_IMIN: f64 = -2.0;
 pub const DEFAULT_PID_IMAX: f64 = 2.0;
+pub const DEFAULT_PID_EWMA_ALPHA: f64 = 0.30;
+pub const DEFAULT_PID_EWMA_BETA: f64 = 0.15;
+pub const DEFAULT_PID_DERIVATIVE_FILTER_TAU: f64 = 0.5;
+pub const DEFAULT_HYSTERESIS_HIGH_WATERMARK: f64 = 0.65;
+pub const DEFAULT_HYSTERESIS_LOW_WATERMARK: f64 = 0.35;
+pub const DEFAULT_MIN_TRIP_DWELL_SECS: f64 = 2.0;
 
 // ==============================================================================
 // 2. Circuit Breaker States & Domain Models
@@ -827,8 +833,110 @@ impl RecursionAndCycleDetector {
 }
 
 // ==============================================================================
-// 7. Adaptive PID Controller Subsystem
+// 7. Adaptive PID Controller & Predictive Smoothing Subsystem
 // ==============================================================================
+
+fn default_ewma_alpha() -> f64 {
+    DEFAULT_PID_EWMA_ALPHA
+}
+
+fn default_ewma_beta() -> f64 {
+    DEFAULT_PID_EWMA_BETA
+}
+
+fn default_derivative_filter_tau() -> f64 {
+    DEFAULT_PID_DERIVATIVE_FILTER_TAU
+}
+
+fn default_hysteresis_high_watermark() -> f64 {
+    DEFAULT_HYSTERESIS_HIGH_WATERMARK
+}
+
+fn default_hysteresis_low_watermark() -> f64 {
+    DEFAULT_HYSTERESIS_LOW_WATERMARK
+}
+
+fn default_min_trip_dwell_secs() -> f64 {
+    DEFAULT_MIN_TRIP_DWELL_SECS
+}
+
+/// Holt's Double Exponential Smoothing estimator tracking level and linear trend velocity.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HoltPredictiveSmoother {
+    pub ewma_alpha: f64,
+    pub ewma_beta: f64,
+    pub level: f64,
+    pub trend: f64,
+    pub sample_count: usize,
+}
+
+impl Default for HoltPredictiveSmoother {
+    fn default() -> Self {
+        Self::new(DEFAULT_PID_EWMA_ALPHA, DEFAULT_PID_EWMA_BETA)
+    }
+}
+
+impl HoltPredictiveSmoother {
+    /// Creates a new Holt smoother with clamped smoothing factors `ewma_alpha` and `ewma_beta`.
+    pub fn new(ewma_alpha: f64, ewma_beta: f64) -> Self {
+        Self {
+            ewma_alpha: ewma_alpha.clamp(0.001, 1.0),
+            ewma_beta: ewma_beta.clamp(0.001, 1.0),
+            level: 0.0,
+            trend: 0.0,
+            sample_count: 0,
+        }
+    }
+
+    /// Resets smoother level, trend, and sample count to initial state.
+    pub fn reset(&mut self) {
+        self.level = 0.0;
+        self.trend = 0.0;
+        self.sample_count = 0;
+    }
+
+    /// Updates smoothed level and trend velocity using Holt's double exponential smoothing:
+    /// `L_t = alpha * x_t + (1 - alpha) * (L_{t-1} + b_{t-1})`
+    /// `b_t = beta * (L_t - L_{t-1}) + (1 - beta) * b_{t-1}`
+    pub fn update(&mut self, value: f64) -> (f64, f64) {
+        if self.sample_count == 0 {
+            self.level = value;
+            self.trend = 0.0;
+            self.sample_count = 1;
+            return (self.level, self.trend);
+        }
+
+        let prev_level = self.level;
+        let new_level =
+            self.ewma_alpha * value + (1.0 - self.ewma_alpha) * (prev_level + self.trend);
+        let new_trend =
+            self.ewma_beta * (new_level - prev_level) + (1.0 - self.ewma_beta) * self.trend;
+
+        self.level = new_level;
+        self.trend = new_trend;
+        self.sample_count += 1;
+        (self.level, self.trend)
+    }
+
+    /// Computes `steps`-ahead linear trend forecast: `L_t + k * b_t`.
+    pub fn forecast(&self, steps: usize) -> f64 {
+        self.level + (steps as f64) * self.trend
+    }
+}
+
+/// Output of predictive PID evaluation with hysteresis deadband and early exhaustion signaling.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PredictivePidDecision {
+    pub raw_value: f64,
+    pub smoothed_level: f64,
+    pub trend_velocity: f64,
+    pub forecast_1_step: f64,
+    pub forecast_3_step: f64,
+    pub damped_output: f64,
+    pub in_deadband: bool,
+    pub hysteresis_tripped: bool,
+    pub exhaustion_predicted: bool,
+}
 
 /// PID Controller configuration parameters
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -839,6 +947,18 @@ pub struct PidConfig {
     pub setpoint: f64,
     pub i_min: f64,
     pub i_max: f64,
+    #[serde(default = "default_ewma_alpha")]
+    pub ewma_alpha: f64,
+    #[serde(default = "default_ewma_beta")]
+    pub ewma_beta: f64,
+    #[serde(default = "default_derivative_filter_tau")]
+    pub derivative_filter_tau: f64,
+    #[serde(default = "default_hysteresis_high_watermark")]
+    pub hysteresis_high_watermark: f64,
+    #[serde(default = "default_hysteresis_low_watermark")]
+    pub hysteresis_low_watermark: f64,
+    #[serde(default = "default_min_trip_dwell_secs")]
+    pub min_trip_dwell_secs: f64,
 }
 
 impl Default for PidConfig {
@@ -850,6 +970,12 @@ impl Default for PidConfig {
             setpoint: DEFAULT_PID_SETPOINT,
             i_min: DEFAULT_PID_IMIN,
             i_max: DEFAULT_PID_IMAX,
+            ewma_alpha: DEFAULT_PID_EWMA_ALPHA,
+            ewma_beta: DEFAULT_PID_EWMA_BETA,
+            derivative_filter_tau: DEFAULT_PID_DERIVATIVE_FILTER_TAU,
+            hysteresis_high_watermark: DEFAULT_HYSTERESIS_HIGH_WATERMARK,
+            hysteresis_low_watermark: DEFAULT_HYSTERESIS_LOW_WATERMARK,
+            min_trip_dwell_secs: DEFAULT_MIN_TRIP_DWELL_SECS,
         }
     }
 }
@@ -862,6 +988,11 @@ pub struct PidController {
     prev_error: f64,
     last_time_secs: Option<f64>,
     output: f64,
+    smoother: HoltPredictiveSmoother,
+    prev_measurement: Option<f64>,
+    filtered_derivative: f64,
+    hysteresis_tripped: bool,
+    high_watermark_since_secs: Option<f64>,
 }
 
 impl Default for PidController {
@@ -872,12 +1003,18 @@ impl Default for PidController {
 
 impl PidController {
     pub fn new(config: PidConfig) -> Self {
+        let smoother = HoltPredictiveSmoother::new(config.ewma_alpha, config.ewma_beta);
         Self {
             config,
             integral: 0.0,
             prev_error: 0.0,
             last_time_secs: None,
             output: 0.0,
+            smoother,
+            prev_measurement: None,
+            filtered_derivative: 0.0,
+            hysteresis_tripped: false,
+            high_watermark_since_secs: None,
         }
     }
 
@@ -886,6 +1023,11 @@ impl PidController {
         self.prev_error = 0.0;
         self.last_time_secs = None;
         self.output = 0.0;
+        self.smoother.reset();
+        self.prev_measurement = None;
+        self.filtered_derivative = 0.0;
+        self.hysteresis_tripped = false;
+        self.high_watermark_since_secs = None;
     }
 
     pub fn update(&mut self, current_value: f64, current_time_secs: f64) -> f64 {
@@ -909,6 +1051,94 @@ impl PidController {
         self.last_time_secs = Some(current_time_secs);
 
         self.output
+    }
+
+    /// Evaluates a sample using Holt predictive smoothing, derivative-on-measurement
+    /// low-pass filtering, Schmitt-trigger hysteresis deadband, and minimum trip dwell.
+    pub fn update_predictive(&mut self, value: f64, now_secs: f64) -> PredictivePidDecision {
+        let (smoothed_level, trend_velocity) = self.smoother.update(value);
+        let forecast_1_step = self.smoother.forecast(1);
+        let forecast_3_step = self.smoother.forecast(3);
+
+        let dt = match self.last_time_secs {
+            None => 1.0,
+            Some(t) => (now_secs - t).max(0.001),
+        };
+
+        let error = smoothed_level - self.config.setpoint;
+        let p_term = self.config.kp * error;
+
+        // Anti-windup clamped integration with quiescent decay when error <= 0
+        if error <= 0.0 && self.integral > 0.0 {
+            self.integral = (self.integral + self.config.ki * error * dt).max(0.0);
+        } else {
+            self.integral = (self.integral + self.config.ki * error * dt)
+                .clamp(self.config.i_min, self.config.i_max);
+        }
+        let i_term = self.integral;
+
+        // Derivative-on-measurement with first-order low-pass filter (time constant tau)
+        let raw_deriv = match self.prev_measurement {
+            None => 0.0,
+            Some(prev_m) => (smoothed_level - prev_m) / dt,
+        };
+        let tau = self.config.derivative_filter_tau.max(0.0);
+        let alpha_d = if tau > 0.0 { dt / (tau + dt) } else { 1.0 };
+        self.filtered_derivative =
+            alpha_d * raw_deriv + (1.0 - alpha_d) * self.filtered_derivative;
+        let d_term = self.config.kd * self.filtered_derivative;
+
+        let damped_output = p_term + i_term + d_term;
+        self.output = damped_output;
+        self.prev_error = error;
+        self.prev_measurement = Some(smoothed_level);
+        self.last_time_secs = Some(now_secs);
+
+        let high = self.config.hysteresis_high_watermark;
+        let low = self.config.hysteresis_low_watermark.min(high);
+        let in_deadband = smoothed_level > low && smoothed_level < high;
+
+        if smoothed_level >= high {
+            let since = *self.high_watermark_since_secs.get_or_insert(now_secs);
+            if (now_secs - since) >= self.config.min_trip_dwell_secs {
+                self.hysteresis_tripped = true;
+            }
+        } else if smoothed_level <= low {
+            self.high_watermark_since_secs = None;
+            self.hysteresis_tripped = false;
+        } else if !self.hysteresis_tripped {
+            // Brief excursion that fell back below high watermark resets dwell accumulation
+            self.high_watermark_since_secs = None;
+        }
+
+        let exhaustion_predicted = self.smoother.sample_count >= 3
+            && trend_velocity > 0.0
+            && (forecast_1_step >= high || forecast_3_step >= high)
+            && smoothed_level > low;
+
+        PredictivePidDecision {
+            raw_value: value,
+            smoothed_level,
+            trend_velocity,
+            forecast_1_step,
+            forecast_3_step,
+            damped_output,
+            in_deadband,
+            hysteresis_tripped: self.hysteresis_tripped,
+            exhaustion_predicted,
+        }
+    }
+
+    pub fn smoother(&self) -> &HoltPredictiveSmoother {
+        &self.smoother
+    }
+
+    pub fn config(&self) -> &PidConfig {
+        &self.config
+    }
+
+    pub fn is_hysteresis_tripped(&self) -> bool {
+        self.hysteresis_tripped
     }
 
     pub fn output(&self) -> f64 {
@@ -1131,6 +1361,7 @@ pub struct SkillGovernorState {
     pub memory_tracker: MemoryTracker,
     pub cycle_detector: RecursionAndCycleDetector,
     pub pid_controller: PidController,
+    pub last_predictive_decision: Option<PredictivePidDecision>,
     pub active_lockout: Option<CryptographicLockoutReceipt>,
 }
 
@@ -1161,6 +1392,7 @@ impl SkillGovernorState {
                 config.max_cycle_period,
             ),
             pid_controller: PidController::new(config.pid.clone()),
+            last_predictive_decision: None,
             active_lockout: None,
         }
     }
@@ -1200,6 +1432,8 @@ pub struct ExecutionAttemptOutcome {
     pub trip_reason: Option<String>,
     pub lockout_receipt: Option<CryptographicLockoutReceipt>,
     pub cycle_result: Option<CycleDetectionResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predictive_decision: Option<PredictivePidDecision>,
 }
 
 // ==============================================================================
@@ -1338,6 +1572,59 @@ impl AdaptivePidCircuitBreaker {
     }
 
     // --------------------------------------------------------------------------
+    // Predictive Telemetry Hysteresis Evaluation (Chaos Immunity + Ramp Forecast)
+    // --------------------------------------------------------------------------
+    pub fn evaluate_predictive_telemetry(
+        &self,
+        skill_id: &str,
+        metric_value: f64,
+        now_secs: f64,
+    ) -> (PredictivePidDecision, CircuitState) {
+        let skill_arc = self.get_or_create_skill(skill_id);
+        let mut skill = skill_arc.lock().unwrap();
+
+        let decision = skill.pid_controller.update_predictive(metric_value, now_secs);
+        skill.last_predictive_decision = Some(decision.clone());
+
+        match skill.state {
+            CircuitState::PermTripped | CircuitState::PermTrippedCryptolocked => {}
+            CircuitState::Open | CircuitState::LocalOpen | CircuitState::GlobalOpen => {
+                if !decision.hysteresis_tripped
+                    && !decision.in_deadband
+                    && skill.consecutive_failures == 0
+                    && now_secs >= skill.open_until_timestamp
+                {
+                    skill.state = CircuitState::Closed;
+                    skill.open_until_timestamp = 0.0;
+                    skill.last_state_change_timestamp = now_secs;
+                }
+            }
+            CircuitState::Closed | CircuitState::HalfOpen | CircuitState::Recovery => {
+                if decision.hysteresis_tripped {
+                    let backoff = PidController::calculate_adaptive_backoff(
+                        skill.consecutive_failures.max(1),
+                        decision.damped_output,
+                        self.config.t0_secs,
+                        self.config.t_max_secs,
+                        0.25,
+                    );
+                    skill.state = CircuitState::Open;
+                    skill.last_state_change_timestamp = now_secs;
+                    skill.open_until_timestamp = now_secs + backoff;
+                }
+            }
+        }
+
+        (decision, skill.state)
+    }
+
+    pub fn latest_predictive_decision(&self, skill_id: &str) -> Option<PredictivePidDecision> {
+        let skill_arc = self.get_or_create_skill(skill_id);
+        let skill = skill_arc.lock().unwrap();
+        skill.last_predictive_decision.clone()
+    }
+
+    // --------------------------------------------------------------------------
     // Record Execution Attempt (Hysteresis, Anomaly, Flapping, Cycle Detection)
     // --------------------------------------------------------------------------
     pub fn record_execution_attempt(&self, spec: ExecutionAttemptSpec) -> ExecutionAttemptOutcome {
@@ -1380,12 +1667,13 @@ impl AdaptivePidCircuitBreaker {
                     trip_reason: Some(res.loop_description.clone()),
                     lockout_receipt: Some(lockout),
                     cycle_result: Some(res),
+                    predictive_decision: skill.last_predictive_decision.clone(),
                 };
             }
             cycle_res = Some(res);
         }
 
-        // 2. Record Event in Sliding Window
+        // 2. Record Event in Sliding Window & Update Predictive Smoother
         let anomaly_metrics = skill.anomaly_detector.record_event(
             spec.success,
             spec.error_fingerprint.clone(),
@@ -1393,7 +1681,10 @@ impl AdaptivePidCircuitBreaker {
             now,
         );
         skill.anomaly_score = anomaly_metrics.anomaly_score;
-        skill.failure_rate = anomaly_metrics.failure_rate;
+        let failure_rate = anomaly_metrics.failure_rate;
+        skill.failure_rate = failure_rate;
+        let pred_decision = skill.pid_controller.update_predictive(failure_rate, now);
+        skill.last_predictive_decision = Some(pred_decision.clone());
 
         // 3. Handle Failure Path
         if !spec.success {
@@ -1433,19 +1724,21 @@ impl AdaptivePidCircuitBreaker {
                     trip_reason: Some(flapping_reason),
                     lockout_receipt: Some(lockout),
                     cycle_result: cycle_res,
+                    predictive_decision: Some(pred_decision),
                 };
             }
 
-            // Check Consecutive Failures or Anomaly Spike -> Open Circuit Breaker
-            let trip_condition = skill.consecutive_failures >= self.config.max_consecutive_failures
-                || anomaly_metrics.is_anomaly;
+            // Check Hard Consecutive Failures OR Predictive-Damped Anomaly Trip
+            let consecutive_trip =
+                skill.consecutive_failures >= self.config.max_consecutive_failures;
+            let predictive_anomaly_trip =
+                anomaly_metrics.is_anomaly && pred_decision.hysteresis_tripped;
+            let trip_condition = consecutive_trip || predictive_anomaly_trip;
 
             if trip_condition {
-                let failure_rate = skill.failure_rate;
-                let pid_out = skill.pid_controller.update(failure_rate, now);
                 let backoff = PidController::calculate_adaptive_backoff(
                     skill.consecutive_failures,
-                    pid_out,
+                    pred_decision.damped_output,
                     self.config.t0_secs,
                     self.config.t_max_secs,
                     0.25,
@@ -1454,15 +1747,15 @@ impl AdaptivePidCircuitBreaker {
                 skill.last_state_change_timestamp = now;
                 skill.open_until_timestamp = now + backoff;
 
-                let reason = if skill.consecutive_failures >= self.config.max_consecutive_failures {
+                let reason = if consecutive_trip {
                     format!(
                         "Exceeded max consecutive failures threshold ({}/{})",
                         skill.consecutive_failures, self.config.max_consecutive_failures
                     )
                 } else {
                     format!(
-                        "Sliding window anomaly rate exceeded ({:.1}% failures)",
-                        anomaly_metrics.failure_rate_pct
+                        "Predictive hysteresis anomaly rate exceeded ({:.1}% raw, {:.3} smoothed level)",
+                        anomaly_metrics.failure_rate_pct, pred_decision.smoothed_level
                     )
                 };
 
@@ -1478,6 +1771,7 @@ impl AdaptivePidCircuitBreaker {
                     trip_reason: Some(reason),
                     lockout_receipt: None,
                     cycle_result: cycle_res,
+                    predictive_decision: Some(pred_decision),
                 };
             }
 
@@ -1500,6 +1794,7 @@ impl AdaptivePidCircuitBreaker {
                 trip_reason: None,
                 lockout_receipt: None,
                 cycle_result: cycle_res,
+                predictive_decision: Some(pred_decision),
             };
         }
 
@@ -1519,6 +1814,7 @@ impl AdaptivePidCircuitBreaker {
                     skill.last_state_change_timestamp = now;
                     skill.open_until_timestamp = 0.0;
                     skill.pid_controller.reset();
+                    skill.last_predictive_decision = None;
                 }
             }
             _ => {
@@ -1538,6 +1834,7 @@ impl AdaptivePidCircuitBreaker {
             trip_reason: None,
             lockout_receipt: None,
             cycle_result: cycle_res,
+            predictive_decision: Some(pred_decision),
         }
     }
 
@@ -1772,6 +2069,7 @@ impl AdaptivePidCircuitBreaker {
         skill.memory_tracker.reset();
         skill.cycle_detector.reset();
         skill.pid_controller.reset();
+        skill.last_predictive_decision = None;
         skill.active_lockout = None;
 
         Ok(McpUnlockReceipt {
@@ -2193,5 +2491,199 @@ mod tests {
             restore_permissions: true,
         });
         assert!(replay_res.is_err());
+    }
+
+    #[test]
+    fn test_holt_predictive_smoother_equations_and_forecast() {
+        let mut smoother = HoltPredictiveSmoother::new(0.30, 0.15);
+        assert_eq!(smoother.sample_count, 0);
+
+        let (l0, b0) = smoother.update(0.20);
+        assert!((l0 - 0.20).abs() < 1e-12);
+        assert!((b0 - 0.0).abs() < 1e-12);
+        assert_eq!(smoother.sample_count, 1);
+
+        // L_1 = 0.30 * 0.40 + 0.70 * (0.20 + 0.0) = 0.26
+        // b_1 = 0.15 * (0.26 - 0.20) + 0.85 * 0.0 = 0.009
+        let (l1, b1) = smoother.update(0.40);
+        assert!((l1 - 0.26).abs() < 1e-12);
+        assert!((b1 - 0.009).abs() < 1e-12);
+        assert_eq!(smoother.sample_count, 2);
+
+        // forecast(k) = L_t + k * b_t
+        assert!((smoother.forecast(1) - (0.26 + 0.009)).abs() < 1e-12);
+        assert!((smoother.forecast(3) - (0.26 + 3.0 * 0.009)).abs() < 1e-12);
+
+        smoother.reset();
+        assert_eq!(smoother.sample_count, 0);
+        assert_eq!(smoother.level, 0.0);
+        assert_eq!(smoother.trend, 0.0);
+    }
+
+    #[test]
+    fn test_predictive_pid_derivative_on_measurement_low_pass_filter() {
+        let mut cfg = PidConfig::default();
+        cfg.derivative_filter_tau = 0.5;
+        cfg.ewma_alpha = 1.0; // isolate derivative filter math from EWMA
+        let mut pid = PidController::new(cfg);
+
+        // First sample has zero derivative kick
+        let d0 = pid.update_predictive(0.10, 1.0);
+        // P = 2.0 * (0.10 - 0.05) = 0.10, I = 0.5 * 0.05 * 1.0 = 0.025, D = 0.0
+        assert!((d0.damped_output - 0.125).abs() < 1e-9);
+
+        // High-frequency spike at dt=0.1s: raw derivative = (0.90 - 0.10) / 0.1 = 8.0
+        // Low-pass filter alpha_d = 0.1 / (0.5 + 0.1) = 1/6 => filtered_d = 8.0 / 6 = 1.3333
+        // Unfiltered derivative would have added kd * 8.0 = 8.0; filtered adds 1.3333
+        let d1 = pid.update_predictive(0.90, 1.1);
+        assert!(
+            d1.damped_output < 3.6,
+            "Derivative low-pass filter must attenuate high-frequency spike kick, got {}",
+            d1.damped_output
+        );
+    }
+
+    #[test]
+    fn test_high_frequency_chaos_spike_immunity() {
+        // 1. Direct PidController::update_predictive immunity to high-frequency chaos spikes
+        let mut pid = PidController::new(PidConfig::default());
+        let chaos_series = [
+            (0.0, 0.10),
+            (0.2, 0.12),
+            (0.4, 0.95), // sudden single spike
+            (0.6, 0.15),
+            (0.8, 0.92), // second transient spike
+            (1.0, 0.14),
+            (1.2, 0.50), // deadband oscillation
+            (1.4, 0.42),
+            (1.6, 0.58),
+            (1.8, 0.45),
+        ];
+        for (ts, val) in chaos_series {
+            let dec = pid.update_predictive(val, ts);
+            assert!(
+                !dec.hysteresis_tripped,
+                "Chaos spike at t={} val={} should NOT trip hysteresis (smoothed={:.3})",
+                ts,
+                val,
+                dec.smoothed_level
+            );
+        }
+
+        // 2. CircuitBreaker immunity: brief spike excursion above 0.65 lasting < min_trip_dwell_secs (2.0s)
+        let mut cfg = CircuitBreakerConfig::default();
+        cfg.max_consecutive_failures = 10; // isolate predictive anomaly/telemetry damping
+        cfg.min_events_anomaly = 4;
+        cfg.anomaly_threshold = 0.50;
+        let cb = AdaptivePidCircuitBreaker::new(cfg);
+
+        // High-rate burst over 0.8s (< 2.0s min_trip_dwell_secs), triggering sliding-window anomaly
+        // (4/5 = 80% >= 50% anomaly_threshold at t=0.5) without hitting consecutive or flapping locks
+        let burst_events = [
+            (0.1, false, Some("fp_burst_a")),
+            (0.2, false, Some("fp_burst_a")),
+            (0.3, true, None),
+            (0.4, false, Some("fp_burst_b")),
+            (0.5, false, Some("fp_burst_b")),
+            (0.6, true, None),
+            (0.7, true, None),
+            (0.8, true, None),
+        ];
+        let mut saw_damped_anomaly = false;
+        for (t, ok, fp) in burst_events {
+            let out = cb.record_execution_attempt(ExecutionAttemptSpec {
+                skill_id: "chaos_burst_skill".into(),
+                success: ok,
+                error_trace: if ok { None } else { Some("transient chaos".into()) },
+                error_fingerprint: fp.map(str::to_string),
+                target_paths: vec![],
+                duration_ms: 12.0,
+                turn_number: None,
+                state_hash: None,
+                turn_intent: None,
+                recursion_depth: None,
+                current_time_secs: Some(t),
+            });
+            if out.anomaly_metrics.is_anomaly {
+                saw_damped_anomaly = true;
+            }
+            assert_eq!(
+                out.state,
+                CircuitState::Closed,
+                "Brief chaos burst at t={} must remain Closed under predictive dwell damping",
+                t
+            );
+            assert!(!out.is_tripped);
+        }
+        assert!(
+            saw_damped_anomaly,
+            "Burst must exercise sliding-window is_anomaly=true while predictive dwell suppresses false trip"
+        );
+
+        // 3. Telemetry chaos inside deadband [0.35, 0.65] must remain Closed without flapping
+        for (i, val) in [0.40, 0.60, 0.42, 0.59, 0.44, 0.58, 0.45, 0.55].iter().enumerate() {
+            let (dec, st) = cb.evaluate_predictive_telemetry("telem_deadband", *val, 10.0 + i as f64);
+            assert_eq!(st, CircuitState::Closed);
+            assert!(!dec.hysteresis_tripped);
+            if i >= 1 {
+                assert!(dec.in_deadband, "Expected smoothed_level {} in deadband", dec.smoothed_level);
+            }
+        }
+    }
+
+    #[test]
+    fn test_sustained_ramp_early_exhaustion_detection_and_dwell_trip() {
+        let cb = AdaptivePidCircuitBreaker::new(CircuitBreakerConfig::default());
+        let skill_id = "sustained_ramp_skill";
+
+        // Monotonic upward ramp: 0.10 -> 0.70 at 1Hz
+        let mut saw_early_exhaustion_before_trip = false;
+        let ramp = [0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90];
+        for (idx, val) in ramp.iter().enumerate() {
+            let t = idx as f64;
+            let (dec, st) = cb.evaluate_predictive_telemetry(skill_id, *val, t);
+            if dec.exhaustion_predicted && !dec.hysteresis_tripped && dec.smoothed_level < 0.65 {
+                saw_early_exhaustion_before_trip = true;
+                assert!(dec.trend_velocity > 0.0);
+                assert!(dec.forecast_3_step >= 0.65);
+            }
+            if idx <= 7 {
+                // Smoothed level has either not crossed 0.65 yet or dwell < 2.0s
+                assert_eq!(st, CircuitState::Closed, "Should not prematurely trip at idx={} (L={:.3})", idx, dec.smoothed_level);
+            }
+        }
+        assert!(
+            saw_early_exhaustion_before_trip,
+            "Holt smoother must predict exhaustion via 3-step forecast before smoothed_level breaches high watermark"
+        );
+
+        // Continue sustaining high pressure across min_trip_dwell_secs (>= 2.0s above 0.65)
+        let mut tripped = false;
+        for t in 12..=18 {
+            let (dec, st) = cb.evaluate_predictive_telemetry(skill_id, 0.90, t as f64);
+            if dec.hysteresis_tripped {
+                assert_eq!(st, CircuitState::Open);
+                tripped = true;
+                break;
+            }
+        }
+        assert!(tripped, "Sustained high ramp past min_trip_dwell_secs must trip circuit to Open");
+
+        // Deadband hysteresis hold: dropping into [0.35, 0.65] must KEEP hysteresis_tripped = true
+        let (hold_dec, hold_state) = cb.evaluate_predictive_telemetry(skill_id, 0.50, 19.0);
+        assert!(hold_dec.hysteresis_tripped, "Hysteresis latch must hold inside deadband");
+        assert_eq!(hold_state, CircuitState::Open);
+
+        // Sustained drop below low watermark (0.35) clears hysteresis latch once backoff expires
+        let mut cleared = false;
+        for t in 20..=80 {
+            let (dec, st) = cb.evaluate_predictive_telemetry(skill_id, 0.05, t as f64);
+            if !dec.hysteresis_tripped && st == CircuitState::Closed {
+                assert!(dec.smoothed_level <= 0.35);
+                cleared = true;
+                break;
+            }
+        }
+        assert!(cleared, "Clearing below low watermark must reset hysteresis latch and recover to Closed");
     }
 }

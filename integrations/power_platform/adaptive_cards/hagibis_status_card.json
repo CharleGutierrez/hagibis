@@ -1,0 +1,206 @@
+{
+  "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+  "type": "AdaptiveCard",
+  "version": "1.5",
+  "speak": "Hagibis Live Control Plane Status: PID Governor ${pidGovernorState}, EWMA Score ${ewmaPredictedScore}, CPU ${cpuUtilizationPct}%, Memory ${memoryUsagePct}%, MicroVM ${microvmHealth}, NPU Latency ${npuLatencyUs} microseconds.",
+  "body": [
+    {
+      "type": "Container",
+      "style": "emphasis",
+      "bleed": true,
+      "items": [
+        {
+          "type": "ColumnSet",
+          "columns": [
+            {
+              "type": "Column",
+              "width": "stretch",
+              "items": [
+                {
+                  "type": "TextBlock",
+                  "text": "HAGIBIS SOVEREIGN CONTROL PLANE // LIVE HEALTH CARD",
+                  "size": "Small",
+                  "weight": "Bolder",
+                  "color": "Accent",
+                  "wrap": true
+                },
+                {
+                  "type": "TextBlock",
+                  "text": "PID Governor: ${pidGovernorState} (${targetCrate})",
+                  "size": "Large",
+                  "weight": "Bolder",
+                  "wrap": true,
+                  "spacing": "Small"
+                }
+              ]
+            },
+            {
+              "type": "Column",
+              "width": "auto",
+              "verticalContentAlignment": "Center",
+              "items": [
+                {
+                  "type": "TextBlock",
+                  "text": "MicroVM: ${microvmHealth}",
+                  "weight": "Bolder",
+                  "color": "Good",
+                  "horizontalAlignment": "Right"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "ColumnSet",
+      "spacing": "Medium",
+      "columns": [
+        {
+          "type": "Column",
+          "width": "stretch",
+          "items": [
+            {
+              "type": "TextBlock",
+              "text": "EWMA Risk Score",
+              "size": "Small",
+              "isSubtle": true
+            },
+            {
+              "type": "TextBlock",
+              "text": "${ewmaPredictedScore}",
+              "size": "ExtraLarge",
+              "weight": "Bolder",
+              "color": "Warning"
+            }
+          ]
+        },
+        {
+          "type": "Column",
+          "width": "stretch",
+          "items": [
+            {
+              "type": "TextBlock",
+              "text": "CPU / Memory",
+              "size": "Small",
+              "isSubtle": true
+            },
+            {
+              "type": "TextBlock",
+              "text": "${cpuUtilizationPct}% / ${memoryUsagePct}%",
+              "size": "Medium",
+              "weight": "Bolder"
+            }
+          ]
+        },
+        {
+          "type": "Column",
+          "width": "stretch",
+          "items": [
+            {
+              "type": "TextBlock",
+              "text": "NPU Latency",
+              "size": "Small",
+              "isSubtle": true
+            },
+            {
+              "type": "TextBlock",
+              "text": "${npuLatencyUs} us",
+              "size": "Medium",
+              "weight": "Bolder",
+              "color": "Accent"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "FactSet",
+      "spacing": "Medium",
+      "facts": [
+        {
+          "title": "PID Governor State",
+          "value": "${pidGovernorState}"
+        },
+        {
+          "title": "EWMA Predicted Score",
+          "value": "${ewmaPredictedScore}"
+        },
+        {
+          "title": "CPU Utilization (%)",
+          "value": "${cpuUtilizationPct}%"
+        },
+        {
+          "title": "Memory Usage (%)",
+          "value": "${memoryUsagePct}%"
+        },
+        {
+          "title": "MicroVM Health",
+          "value": "${microvmHealth}"
+        },
+        {
+          "title": "NPU Tensor Latency (us)",
+          "value": "${npuLatencyUs}"
+        },
+        {
+          "title": "Target Crate",
+          "value": "${targetCrate}"
+        },
+        {
+          "title": "Vector Namespace",
+          "value": "${vectorNamespace}"
+        }
+      ]
+    },
+    {
+      "type": "Container",
+      "style": "default",
+      "spacing": "Medium",
+      "items": [
+        {
+          "type": "TextBlock",
+          "text": "Oracle APEX ORDS Cross-Platform Correlation",
+          "weight": "Bolder",
+          "size": "Small"
+        },
+        {
+          "type": "TextBlock",
+          "text": "${oracleCorrelationSummary}",
+          "wrap": true,
+          "isSubtle": true
+        }
+      ]
+    }
+  ],
+  "actions": [
+    {
+      "type": "Action.Submit",
+      "id": "trigger_self_healing_loop",
+      "title": "Trigger Self-Healing Loop",
+      "style": "positive",
+      "data": {
+        "action": "trigger_self_healing",
+        "targetCrate": "${targetCrate}"
+      }
+    },
+    {
+      "type": "Action.Submit",
+      "id": "purge_vector_cache",
+      "title": "Purge Vector Cache",
+      "data": {
+        "action": "purge_vector_cache",
+        "namespace": "${vectorNamespace}"
+      }
+    },
+    {
+      "type": "Action.Submit",
+      "id": "run_chaos_simulation",
+      "title": "Run Chaos Simulation",
+      "style": "destructive",
+      "data": {
+        "action": "run_chaos_simulation",
+        "faultMode": "latency_spike"
+      }
+    }
+  ]
+}

@@ -9,6 +9,7 @@ license.workspace = true
 hgb-core = { path = "../hgb-core" }
 hgb-mesh = { path = "../hgb-mesh" }
 hgb-storage = { path = "../hgb-storage" }
+hgb-wasm-kernel = { path = "../hgb-wasm-kernel" }
 tokio = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }

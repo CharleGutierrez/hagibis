@@ -37,7 +37,7 @@ import subprocess
 import threading
 import ctypes
 from dataclasses import dataclass, field, asdict
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, List, Optional, Tuple, Any, Union
 
 # ==============================================================================
 # Configuration Thresholds & Constants
@@ -62,6 +62,15 @@ MICROVM_MEM_NOMINAL_MIB: int = 512
 
 MICROVM_VCPU_BOOSTED: int = 4
 MICROVM_MEM_BOOSTED_MIB: int = 1024
+
+# Predictive Hysteresis & Holt Smoother Defaults (Pillar 2)
+DEFAULT_EWMA_ALPHA: float = 0.30
+DEFAULT_EWMA_BETA: float = 0.15
+DEFAULT_DERIVATIVE_FILTER_TAU: float = 0.5
+DEFAULT_HYSTERESIS_HIGH_WATERMARK: float = 0.65
+DEFAULT_HYSTERESIS_LOW_WATERMARK: float = 0.35
+DEFAULT_MIN_TRIP_DWELL_SECS: float = 2.0
+MEMORY_COMPACTION_THRESHOLD_PCT: float = 80.0
 
 # File paths
 DEFAULT_GOVERNOR_SCRIPT: str = os.path.abspath(
@@ -559,6 +568,187 @@ class DynatuneThreadPool:
 # ==============================================================================
 
 @dataclass
+class HoltPredictiveSmoother:
+    """
+    Holt's Double Exponential Smoothing estimator tracking level and trend velocity:
+      L_t = alpha * x_t + (1 - alpha) * (L_{t-1} + b_{t-1})
+      b_t = beta * (L_t - L_{t-1}) + (1 - beta) * b_{t-1}
+      forecast(k) = L_t + k * b_t
+    """
+    ewma_alpha: float = DEFAULT_EWMA_ALPHA
+    ewma_beta: float = DEFAULT_EWMA_BETA
+    level: float = 0.0
+    trend: float = 0.0
+    sample_count: int = 0
+
+    def __post_init__(self):
+        self.ewma_alpha = max(0.001, min(1.0, float(self.ewma_alpha)))
+        self.ewma_beta = max(0.001, min(1.0, float(self.ewma_beta)))
+
+    def reset(self):
+        self.level = 0.0
+        self.trend = 0.0
+        self.sample_count = 0
+
+    def update(self, value: float) -> Tuple[float, float]:
+        x = float(value)
+        if self.sample_count == 0:
+            self.level = x
+            self.trend = 0.0
+            self.sample_count = 1
+            return self.level, self.trend
+
+        prev_level = self.level
+        new_level = self.ewma_alpha * x + (1.0 - self.ewma_alpha) * (prev_level + self.trend)
+        new_trend = self.ewma_beta * (new_level - prev_level) + (1.0 - self.ewma_beta) * self.trend
+        self.level = new_level
+        self.trend = new_trend
+        self.sample_count += 1
+        return self.level, self.trend
+
+    def forecast(self, steps: int = 1) -> float:
+        return self.level + float(steps) * self.trend
+
+
+@dataclass
+class PredictivePidDecision:
+    raw_value: float
+    smoothed_level: float
+    trend_velocity: float
+    forecast_1_step: float
+    forecast_3_step: float
+    damped_output: float
+    in_deadband: bool
+    hysteresis_tripped: bool
+    exhaustion_predicted: bool
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "raw_value": round(self.raw_value, 6),
+            "smoothed_level": round(self.smoothed_level, 6),
+            "trend_velocity": round(self.trend_velocity, 6),
+            "forecast_1_step": round(self.forecast_1_step, 6),
+            "forecast_3_step": round(self.forecast_3_step, 6),
+            "damped_output": round(self.damped_output, 6),
+            "in_deadband": self.in_deadband,
+            "hysteresis_tripped": self.hysteresis_tripped,
+            "exhaustion_predicted": self.exhaustion_predicted,
+        }
+
+
+@dataclass
+class PredictivePidController:
+    """
+    Predictive PID Controller with Holt smoothing, derivative-on-measurement
+    low-pass filtering, hysteresis deadband, and minimum trip dwell enforcement.
+    """
+    kp: float = 2.0
+    ki: float = 0.5
+    kd: float = 1.0
+    setpoint: float = 0.25
+    i_min: float = -2.0
+    i_max: float = 2.0
+    ewma_alpha: float = DEFAULT_EWMA_ALPHA
+    ewma_beta: float = DEFAULT_EWMA_BETA
+    derivative_filter_tau: float = DEFAULT_DERIVATIVE_FILTER_TAU
+    hysteresis_high_watermark: float = DEFAULT_HYSTERESIS_HIGH_WATERMARK
+    hysteresis_low_watermark: float = DEFAULT_HYSTERESIS_LOW_WATERMARK
+    min_trip_dwell_secs: float = DEFAULT_MIN_TRIP_DWELL_SECS
+
+    def __post_init__(self):
+        self.smoother = HoltPredictiveSmoother(self.ewma_alpha, self.ewma_beta)
+        self.integral: float = 0.0
+        self.prev_measurement: Optional[float] = None
+        self.filtered_derivative: float = 0.0
+        self.last_time: Optional[float] = None
+        self.hysteresis_tripped: bool = False
+        self.high_watermark_since: Optional[float] = None
+        self.last_decision: Optional[PredictivePidDecision] = None
+
+    def reset(self):
+        self.smoother.reset()
+        self.integral = 0.0
+        self.prev_measurement = None
+        self.filtered_derivative = 0.0
+        self.last_time = None
+        self.hysteresis_tripped = False
+        self.high_watermark_since = None
+        self.last_decision = None
+
+    def update_predictive(
+        self,
+        value: float,
+        now_secs: Optional[float] = None,
+        dt: Optional[float] = None,
+    ) -> PredictivePidDecision:
+        now = time.time() if now_secs is None else float(now_secs)
+        smoothed_level, trend_velocity = self.smoother.update(float(value))
+        f1 = self.smoother.forecast(1)
+        f3 = self.smoother.forecast(3)
+
+        if dt is not None and dt > 0:
+            step_dt = float(dt)
+        elif self.last_time is None:
+            step_dt = 1.0
+        else:
+            step_dt = max(0.001, now - self.last_time)
+
+        error = smoothed_level - self.setpoint
+        p_term = self.kp * error
+
+        if error <= 0.0 and self.integral > 0.0:
+            self.integral = max(0.0, self.integral + self.ki * error * step_dt)
+        else:
+            self.integral = max(self.i_min, min(self.i_max, self.integral + self.ki * error * step_dt))
+
+        raw_deriv = 0.0 if self.prev_measurement is None else (smoothed_level - self.prev_measurement) / step_dt
+        tau = max(0.0, self.derivative_filter_tau)
+        alpha_d = (step_dt / (tau + step_dt)) if tau > 0.0 else 1.0
+        self.filtered_derivative = alpha_d * raw_deriv + (1.0 - alpha_d) * self.filtered_derivative
+        d_term = self.kd * self.filtered_derivative
+
+        damped_output = p_term + self.integral + d_term
+        self.prev_measurement = smoothed_level
+        self.last_time = now
+
+        high = self.hysteresis_high_watermark
+        low = min(self.hysteresis_low_watermark, high)
+        in_deadband = (low < smoothed_level < high)
+
+        if smoothed_level >= high:
+            if self.high_watermark_since is None:
+                self.high_watermark_since = now
+            if (now - self.high_watermark_since) >= self.min_trip_dwell_secs:
+                self.hysteresis_tripped = True
+        elif smoothed_level <= low:
+            self.high_watermark_since = None
+            self.hysteresis_tripped = False
+        elif not self.hysteresis_tripped:
+            self.high_watermark_since = None
+
+        exhaustion_predicted = (
+            self.smoother.sample_count >= 3
+            and trend_velocity > 0.0
+            and (f1 >= high or f3 >= high)
+            and smoothed_level > low
+        )
+
+        decision = PredictivePidDecision(
+            raw_value=float(value),
+            smoothed_level=smoothed_level,
+            trend_velocity=trend_velocity,
+            forecast_1_step=f1,
+            forecast_3_step=f3,
+            damped_output=damped_output,
+            in_deadband=in_deadband,
+            hysteresis_tripped=self.hysteresis_tripped,
+            exhaustion_predicted=exhaustion_predicted,
+        )
+        self.last_decision = decision
+        return decision
+
+
+@dataclass
 class TuningDecision:
     timestamp: float
     p99_latency_ms: float
@@ -571,6 +761,14 @@ class TuningDecision:
     reason: str
     thread_pool_expanded: bool
     settle_seconds_elapsed: float = 0.0
+    smoothed_load: float = 0.0
+    trend_velocity: float = 0.0
+    forecast_1_step: float = 0.0
+    forecast_3_step: float = 0.0
+    damped_pid_output: float = 0.0
+    in_deadband: bool = False
+    hysteresis_tripped: bool = False
+    exhaustion_predicted: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -585,6 +783,14 @@ class TuningDecision:
             "reason": self.reason,
             "thread_pool_expanded": self.thread_pool_expanded,
             "settle_seconds_elapsed": round(self.settle_seconds_elapsed, 2),
+            "smoothed_load": round(self.smoothed_load, 6),
+            "trend_velocity": round(self.trend_velocity, 6),
+            "forecast_1_step": round(self.forecast_1_step, 6),
+            "forecast_3_step": round(self.forecast_3_step, 6),
+            "damped_pid_output": round(self.damped_pid_output, 6),
+            "in_deadband": self.in_deadband,
+            "hysteresis_tripped": self.hysteresis_tripped,
+            "exhaustion_predicted": self.exhaustion_predicted,
         }
 
 
@@ -777,12 +983,32 @@ class TelemetryGovernorBridge:
         thread_pool: Optional[DynatuneThreadPool] = None,
         microvm_mgr: Optional[FirecrackerAllocationManager] = None,
         mojo_lib_path: Optional[str] = None,
+        predictive_damping: bool = False,
+        ewma_alpha: float = DEFAULT_EWMA_ALPHA,
+        ewma_beta: float = DEFAULT_EWMA_BETA,
+        derivative_filter_tau: float = DEFAULT_DERIVATIVE_FILTER_TAU,
+        hysteresis_high_watermark: float = DEFAULT_HYSTERESIS_HIGH_WATERMARK,
+        hysteresis_low_watermark: float = DEFAULT_HYSTERESIS_LOW_WATERMARK,
+        min_trip_dwell_secs: float = DEFAULT_MIN_TRIP_DWELL_SECS,
     ):
         self.governor_script = governor_script_path or DEFAULT_GOVERNOR_SCRIPT
         self.collector = collector or OtelSpanMetricsCollector()
         self.thread_pool = thread_pool or DynatuneThreadPool()
         self.microvm_mgr = microvm_mgr or FirecrackerAllocationManager()
         self.mojo_bridge = MojoGovernorBridge(mojo_lib_path)
+
+        self.predictive_damping = bool(predictive_damping)
+        self.predictive_pid = PredictivePidController(
+            ewma_alpha=ewma_alpha,
+            ewma_beta=ewma_beta,
+            derivative_filter_tau=derivative_filter_tau,
+            hysteresis_high_watermark=hysteresis_high_watermark,
+            hysteresis_low_watermark=hysteresis_low_watermark,
+            min_trip_dwell_secs=min_trip_dwell_secs,
+        )
+        self.latency_smoother = HoltPredictiveSmoother(ewma_alpha, ewma_beta)
+        self.queue_smoother = HoltPredictiveSmoother(ewma_alpha, ewma_beta)
+        self.last_predictive_decision: Optional[PredictivePidDecision] = None
 
         self.current_profile: str = "balanced"
         self._settle_start_time: Optional[float] = None
@@ -855,7 +1081,70 @@ class TelemetryGovernorBridge:
         if "queue_depth" in edge_payload:
             self.collector.set_queue_depth(int(edge_payload["queue_depth"]))
 
-    def evaluate_and_tune(self, mock_time: Optional[float] = None) -> TuningDecision:
+    @staticmethod
+    def _compute_normalized_pressure(
+        p99_ms: float,
+        queue_depth: int,
+        error_rate: float = 0.0,
+    ) -> float:
+        """
+        Normalizes live latency, queue depth, and error rate onto a unified [0, 1+] pressure
+        axis aligned with hysteresis watermarks (low=0.35, high=0.65):
+          - P99=50ms -> 0.20, P99=100..150ms -> 0.40..0.60 (deadband), P99=200ms -> 0.80
+          - queue=0 -> 0.0, queue=6..9 -> 0.40..0.60 (deadband), queue=11 -> 0.733
+        """
+        lat_ratio = max(0.0, float(p99_ms) / 250.0)
+        q_ratio = max(0.0, float(queue_depth) / 15.0)
+        return max(lat_ratio, q_ratio, float(error_rate))
+
+    def evaluate_and_tune_predictive(
+        self,
+        mock_time: Optional[float] = None,
+        memory_utilization_pct: Optional[float] = None,
+    ) -> TuningDecision:
+        """
+        Evaluates OpenTelemetry metrics using Holt double exponential smoothing,
+        derivative low-pass filtering, Schmitt-trigger deadband, and minimum dwell
+        enforcement to eliminate rapid `performance <-> powersave` flapping.
+        """
+        return self.evaluate_and_tune(
+            mock_time=mock_time,
+            predictive=True,
+            memory_utilization_pct=memory_utilization_pct,
+        )
+
+    def synthesize_copilot_telemetry_brief(
+        self,
+        circuit_state: str = "CLOSED",
+        memory_utilization_pct: Optional[float] = None,
+        disk_utilization_pct: Optional[float] = None,
+        npu_available: Optional[bool] = None,
+        skill_id: str = "telemetry-bridge",
+    ) -> Dict[str, Any]:
+        """
+        Synthesizes natural-language telemetry brief for Copilot Studio NPU routing
+        and memory >80% compaction from live bridge telemetry.
+        """
+        metrics = self.collector.compute_percentiles()
+        return synthesize_copilot_telemetry_brief(
+            skill_id=skill_id,
+            circuit_state=circuit_state,
+            error_rate=metrics.get("error_rate", 0.0),
+            p99_latency_ms=metrics.get("p99_ms", 0.0),
+            queue_depth=metrics.get("queue_depth", 0),
+            memory_utilization_pct=memory_utilization_pct,
+            disk_utilization_pct=disk_utilization_pct,
+            npu_available=npu_available,
+            governor_profile=self.current_profile,
+            predictive_decision=self.last_predictive_decision,
+        )
+
+    def evaluate_and_tune(
+        self,
+        mock_time: Optional[float] = None,
+        predictive: Optional[bool] = None,
+        memory_utilization_pct: Optional[float] = None,
+    ) -> TuningDecision:
         """
         Evaluates real-time OpenTelemetry metrics against SLA and load thresholds:
         - When P99 latency > 200ms OR queue depth > 10:
@@ -867,13 +1156,207 @@ class TelemetryGovernorBridge:
             -> Contract Dynatune thread pool to Eco (2)
             -> Scale Firecracker MicroVM to Eco (1 vCPU, 256 MiB RAM)
         - Otherwise maintains balanced baseline (4 workers, 2 vCPUs, 512 MiB RAM).
+        When `predictive=True` (or `self.predictive_damping=True`), applies Holt double
+        exponential smoothing + hysteresis deadband + `min_trip_dwell_secs` gating.
         """
         now = mock_time if mock_time is not None else time.time()
+        use_predictive = self.predictive_damping if predictive is None else bool(predictive)
         metrics = self.collector.compute_percentiles()
         p99 = metrics["p99_ms"]
         queue_depth = metrics["queue_depth"]
+        error_rate = metrics.get("error_rate", 0.0)
 
         with self._lock:
+            pressure = self._compute_normalized_pressure(p99, queue_depth, error_rate)
+            self.latency_smoother.update(p99)
+            self.queue_smoother.update(float(queue_depth))
+            pred = self.predictive_pid.update_predictive(pressure, now_secs=now)
+            self.last_predictive_decision = pred
+
+            if use_predictive:
+                high_wm = self.predictive_pid.hysteresis_high_watermark
+                low_wm = self.predictive_pid.hysteresis_low_watermark
+
+                # Predictive boost: sustained trip above high watermark for >= min_trip_dwell_secs,
+                # or sustained upward trend forecasting exhaustion while already rising past midpoint.
+                sustained_boost = pred.hysteresis_tripped or (
+                    pred.exhaustion_predicted and pred.smoothed_level >= ((low_wm + high_wm) * 0.5)
+                )
+
+                # Anti-flapping hold: if currently in performance and inside deadband, hold performance
+                if sustained_boost or (self.current_profile == "performance" and pred.in_deadband):
+                    self._settle_start_time = None
+                    new_workers = self.thread_pool.expand_boosted()
+                    self.collector.set_active_workers(new_workers)
+                    self.current_profile = "performance"
+                    self.execute_governor_command("performance")
+                    vm_alloc = self.microvm_mgr.scale_boosted()
+                    if pred.exhaustion_predicted and not pred.hysteresis_tripped:
+                        reason = (
+                            f"Predictive exhaustion ramp detected (smoothed={pred.smoothed_level:.3f}, "
+                            f"trend={pred.trend_velocity:+.4f}, f3={pred.forecast_3_step:.3f} >= {high_wm})"
+                        )
+                    elif self.current_profile == "performance" and pred.in_deadband and not pred.hysteresis_tripped:
+                        reason = (
+                            f"Hysteresis deadband hold in performance (smoothed={pred.smoothed_level:.3f} "
+                            f"in [{low_wm}, {high_wm}])"
+                        )
+                    else:
+                        reason = (
+                            f"Predictive sustained load trip (smoothed={pred.smoothed_level:.3f} >= {high_wm}, "
+                            f"p99={p99:.1f}ms, queue={queue_depth})"
+                        )
+                    decision = TuningDecision(
+                        timestamp=now,
+                        p99_latency_ms=p99,
+                        queue_depth=queue_depth,
+                        active_workers=new_workers,
+                        action="BOOST_PERFORMANCE",
+                        governor_profile="performance",
+                        microvm_vcpus=vm_alloc.vcpu_count,
+                        microvm_memory_mb=vm_alloc.memory_mb,
+                        reason=reason,
+                        thread_pool_expanded=True,
+                        settle_seconds_elapsed=0.0,
+                        smoothed_load=pred.smoothed_level,
+                        trend_velocity=pred.trend_velocity,
+                        forecast_1_step=pred.forecast_1_step,
+                        forecast_3_step=pred.forecast_3_step,
+                        damped_pid_output=pred.damped_output,
+                        in_deadband=pred.in_deadband,
+                        hysteresis_tripped=pred.hysteresis_tripped,
+                        exhaustion_predicted=pred.exhaustion_predicted,
+                    )
+
+                elif (
+                    queue_depth == 0
+                    and p99 < SETTLED_LATENCY_THRESHOLD_MS
+                    and pred.smoothed_level <= low_wm
+                    and not pred.hysteresis_tripped
+                ):
+                    if self._settle_start_time is None:
+                        self._settle_start_time = now
+                    elapsed = now - self._settle_start_time
+
+                    if elapsed >= SETTLED_DURATION_SECONDS:
+                        new_workers = self.thread_pool.contract_eco()
+                        self.collector.set_active_workers(new_workers)
+                        self.current_profile = "powersave"
+                        self.execute_governor_command("powersave")
+                        vm_alloc = self.microvm_mgr.scale_eco()
+                        decision = TuningDecision(
+                            timestamp=now,
+                            p99_latency_ms=p99,
+                            queue_depth=queue_depth,
+                            active_workers=new_workers,
+                            action="SETTLE_POWERSAVE",
+                            governor_profile="powersave",
+                            microvm_vcpus=vm_alloc.vcpu_count,
+                            microvm_memory_mb=vm_alloc.memory_mb,
+                            reason=(
+                                f"Smoothed load settled <= {low_wm} ({pred.smoothed_level:.3f}) & queue empty "
+                                f"for {elapsed:.1f}s >= {SETTLED_DURATION_SECONDS}s"
+                            ),
+                            thread_pool_expanded=False,
+                            settle_seconds_elapsed=elapsed,
+                            smoothed_load=pred.smoothed_level,
+                            trend_velocity=pred.trend_velocity,
+                            forecast_1_step=pred.forecast_1_step,
+                            forecast_3_step=pred.forecast_3_step,
+                            damped_pid_output=pred.damped_output,
+                            in_deadband=pred.in_deadband,
+                            hysteresis_tripped=pred.hysteresis_tripped,
+                            exhaustion_predicted=pred.exhaustion_predicted,
+                        )
+                    else:
+                        vm_alloc = self.microvm_mgr.current_allocation
+                        decision = TuningDecision(
+                            timestamp=now,
+                            p99_latency_ms=p99,
+                            queue_depth=queue_depth,
+                            active_workers=self.thread_pool.current_workers,
+                            action="SETTLING",
+                            governor_profile=self.current_profile,
+                            microvm_vcpus=vm_alloc.vcpu_count,
+                            microvm_memory_mb=vm_alloc.memory_mb,
+                            reason=f"Predictive settling window in progress ({elapsed:.1f}s / {SETTLED_DURATION_SECONDS}s)",
+                            thread_pool_expanded=False,
+                            settle_seconds_elapsed=elapsed,
+                            smoothed_load=pred.smoothed_level,
+                            trend_velocity=pred.trend_velocity,
+                            forecast_1_step=pred.forecast_1_step,
+                            forecast_3_step=pred.forecast_3_step,
+                            damped_pid_output=pred.damped_output,
+                            in_deadband=pred.in_deadband,
+                            hysteresis_tripped=pred.hysteresis_tripped,
+                            exhaustion_predicted=pred.exhaustion_predicted,
+                        )
+
+                elif self.current_profile == "powersave" and pred.in_deadband and not pred.exhaustion_predicted:
+                    # Anti-flapping deadband hold in powersave during brief chaos spikes
+                    self._settle_start_time = None
+                    vm_alloc = self.microvm_mgr.current_allocation
+                    decision = TuningDecision(
+                        timestamp=now,
+                        p99_latency_ms=p99,
+                        queue_depth=queue_depth,
+                        active_workers=self.thread_pool.current_workers,
+                        action="SETTLE_POWERSAVE",
+                        governor_profile="powersave",
+                        microvm_vcpus=vm_alloc.vcpu_count,
+                        microvm_memory_mb=vm_alloc.memory_mb,
+                        reason=(
+                            f"Hysteresis deadband damped chaos spike in powersave "
+                            f"(smoothed={pred.smoothed_level:.3f} in [{low_wm}, {high_wm}])"
+                        ),
+                        thread_pool_expanded=False,
+                        settle_seconds_elapsed=0.0,
+                        smoothed_load=pred.smoothed_level,
+                        trend_velocity=pred.trend_velocity,
+                        forecast_1_step=pred.forecast_1_step,
+                        forecast_3_step=pred.forecast_3_step,
+                        damped_pid_output=pred.damped_output,
+                        in_deadband=pred.in_deadband,
+                        hysteresis_tripped=pred.hysteresis_tripped,
+                        exhaustion_predicted=pred.exhaustion_predicted,
+                    )
+
+                else:
+                    self._settle_start_time = None
+                    new_workers = self.thread_pool.reset_nominal()
+                    self.collector.set_active_workers(new_workers)
+                    self.current_profile = "balanced"
+                    self.execute_governor_command("balanced")
+                    vm_alloc = self.microvm_mgr.scale_nominal()
+                    decision = TuningDecision(
+                        timestamp=now,
+                        p99_latency_ms=p99,
+                        queue_depth=queue_depth,
+                        active_workers=new_workers,
+                        action="BALANCED_NOMINAL",
+                        governor_profile="balanced",
+                        microvm_vcpus=vm_alloc.vcpu_count,
+                        microvm_memory_mb=vm_alloc.memory_mb,
+                        reason=(
+                            f"Predictive damped nominal (raw_pressure={pressure:.3f}, "
+                            f"smoothed={pred.smoothed_level:.3f}, hysteresis_tripped={pred.hysteresis_tripped})"
+                        ),
+                        thread_pool_expanded=False,
+                        settle_seconds_elapsed=0.0,
+                        smoothed_load=pred.smoothed_level,
+                        trend_velocity=pred.trend_velocity,
+                        forecast_1_step=pred.forecast_1_step,
+                        forecast_3_step=pred.forecast_3_step,
+                        damped_pid_output=pred.damped_output,
+                        in_deadband=pred.in_deadband,
+                        hysteresis_tripped=pred.hysteresis_tripped,
+                        exhaustion_predicted=pred.exhaustion_predicted,
+                    )
+
+                self._history.append(decision)
+                return decision
+
+            # Legacy non-predictive immediate evaluation path (preserves existing single-shot API)
             # 1. High-load / SLA violation spike
             if p99 > P99_SLA_THRESHOLD_MS or queue_depth > QUEUE_DEPTH_SPIKE_THRESHOLD:
                 self._settle_start_time = None
@@ -900,6 +1383,14 @@ class TelemetryGovernorBridge:
                     reason=reason,
                     thread_pool_expanded=True,
                     settle_seconds_elapsed=0.0,
+                    smoothed_load=pred.smoothed_level,
+                    trend_velocity=pred.trend_velocity,
+                    forecast_1_step=pred.forecast_1_step,
+                    forecast_3_step=pred.forecast_3_step,
+                    damped_pid_output=pred.damped_output,
+                    in_deadband=pred.in_deadband,
+                    hysteresis_tripped=pred.hysteresis_tripped,
+                    exhaustion_predicted=pred.exhaustion_predicted,
                 )
 
             # 2. Settle condition candidate (queue == 0 AND p99 < 50ms)
@@ -928,6 +1419,14 @@ class TelemetryGovernorBridge:
                         reason=f"Queue empty & latency settled ({p99:.1f}ms < {SETTLED_LATENCY_THRESHOLD_MS}ms for {elapsed:.1f}s >= {SETTLED_DURATION_SECONDS}s)",
                         thread_pool_expanded=False,
                         settle_seconds_elapsed=elapsed,
+                        smoothed_load=pred.smoothed_level,
+                        trend_velocity=pred.trend_velocity,
+                        forecast_1_step=pred.forecast_1_step,
+                        forecast_3_step=pred.forecast_3_step,
+                        damped_pid_output=pred.damped_output,
+                        in_deadband=pred.in_deadband,
+                        hysteresis_tripped=pred.hysteresis_tripped,
+                        exhaustion_predicted=pred.exhaustion_predicted,
                     )
                 else:
                     # Within settle observation window
@@ -944,6 +1443,14 @@ class TelemetryGovernorBridge:
                         reason=f"Settling window in progress ({elapsed:.1f}s / {SETTLED_DURATION_SECONDS}s)",
                         thread_pool_expanded=False,
                         settle_seconds_elapsed=elapsed,
+                        smoothed_load=pred.smoothed_level,
+                        trend_velocity=pred.trend_velocity,
+                        forecast_1_step=pred.forecast_1_step,
+                        forecast_3_step=pred.forecast_3_step,
+                        damped_pid_output=pred.damped_output,
+                        in_deadband=pred.in_deadband,
+                        hysteresis_tripped=pred.hysteresis_tripped,
+                        exhaustion_predicted=pred.exhaustion_predicted,
                     )
 
             # 3. Nominal operation: balanced
@@ -967,10 +1474,233 @@ class TelemetryGovernorBridge:
                     reason="Workload nominal within SLA limits",
                     thread_pool_expanded=False,
                     settle_seconds_elapsed=0.0,
+                    smoothed_load=pred.smoothed_level,
+                    trend_velocity=pred.trend_velocity,
+                    forecast_1_step=pred.forecast_1_step,
+                    forecast_3_step=pred.forecast_3_step,
+                    damped_pid_output=pred.damped_output,
+                    in_deadband=pred.in_deadband,
+                    hysteresis_tripped=pred.hysteresis_tripped,
+                    exhaustion_predicted=pred.exhaustion_predicted,
                 )
 
             self._history.append(decision)
             return decision
+
+
+# ==============================================================================
+# 6. Copilot Studio NPU Routing & Memory >80% Compaction Telemetry Synthesis
+# ==============================================================================
+
+def _probe_memory_utilization_pct() -> float:
+    try:
+        mem_total = 0.0
+        mem_avail = 0.0
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    mem_total = float(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    mem_avail = float(line.split()[1])
+        if mem_total > 0.0:
+            return round(max(0.0, min(100.0, ((mem_total - mem_avail) / mem_total) * 100.0)), 2)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _probe_disk_utilization_pct(path: str = "/") -> float:
+    try:
+        st = os.statvfs(path)
+        total = float(st.f_blocks)
+        avail = float(st.f_bavail)
+        if total > 0.0:
+            used = total - float(st.f_bfree)
+            denom = used + avail
+            if denom > 0.0:
+                return round((used / denom) * 100.0, 2)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _probe_npu_available() -> bool:
+    try:
+        for dev_dir in ("/dev", "/dev/dri"):
+            if os.path.isdir(dev_dir):
+                for entry in os.listdir(dev_dir):
+                    if entry.startswith(("accel", "renderD")):
+                        return True
+        for cand in (
+            "/var/tmp/hagibis-target/release/libhgb_mojo_npu.so",
+            "/var/tmp/hagibis-target/debug/libhgb_mojo_npu.so",
+        ):
+            if os.path.exists(cand):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def synthesize_copilot_telemetry_brief(
+    skill_id: str = "telemetry-bridge",
+    circuit_state: str = "CLOSED",
+    error_rate: float = 0.0,
+    p99_latency_ms: Optional[float] = None,
+    queue_depth: Optional[int] = None,
+    memory_utilization_pct: Optional[float] = None,
+    disk_utilization_pct: Optional[float] = None,
+    npu_available: Optional[bool] = None,
+    governor_profile: Optional[str] = None,
+    predictive_decision: Optional[Union[PredictivePidDecision, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Synthesizes a natural-language telemetry brief and structured routing directive
+    for Copilot Studio NPU routing & memory >80% compaction.
+    """
+    mem_pct = _probe_memory_utilization_pct() if memory_utilization_pct is None else float(memory_utilization_pct)
+    disk_pct = _probe_disk_utilization_pct("/") if disk_utilization_pct is None else float(disk_utilization_pct)
+    has_npu = _probe_npu_available() if npu_available is None else bool(npu_available)
+    p99 = 0.0 if p99_latency_ms is None else float(p99_latency_ms)
+    qdepth = 0 if queue_depth is None else int(queue_depth)
+    profile = governor_profile or "balanced"
+
+    if isinstance(predictive_decision, PredictivePidDecision):
+        pred_dict = predictive_decision.to_dict()
+    elif isinstance(predictive_decision, dict):
+        pred_dict = dict(predictive_decision)
+    else:
+        pred_dict = {}
+
+    smoothed_level = float(pred_dict.get("smoothed_level", error_rate))
+    trend_vel = float(pred_dict.get("trend_velocity", 0.0))
+    f1 = float(pred_dict.get("forecast_1_step", smoothed_level))
+    f3 = float(pred_dict.get("forecast_3_step", smoothed_level))
+    in_deadband = bool(pred_dict.get("in_deadband", False))
+    hyst_tripped = bool(pred_dict.get("hysteresis_tripped", False))
+    exhaustion_pred = bool(pred_dict.get("exhaustion_predicted", False))
+
+    compaction_required = mem_pct > MEMORY_COMPACTION_THRESHOLD_PCT
+    compaction_severity = (
+        "CRITICAL" if mem_pct > 90.0 else ("HIGH" if compaction_required else "NORMAL")
+    )
+    compaction_actions: List[str] = []
+    if compaction_required:
+        compaction_actions.extend([
+            "trigger_token_shredder_context_compaction",
+            "flush_otel_span_ring_buffers",
+            "invoke_vector_ast_compaction",
+            "clamp_microvm_memory_eco",
+        ])
+    elif exhaustion_pred:
+        compaction_actions.append("preemptive_context_window_trim")
+
+    if disk_pct > 80.0:
+        compaction_actions.append("run_offload_non_transient_artifacts")
+
+    is_faulted = circuit_state in (
+        "OPEN",
+        "LOCAL_OPEN",
+        "GLOBAL_OPEN",
+        "PERM_TRIPPED",
+        "PERM_TRIPPED_CRYPTOLOCKED",
+    )
+    if is_faulted or exhaustion_pred:
+        if has_npu and not compaction_required:
+            npu_route = "hybrid_npu_presummary_to_copilot_studio"
+            npu_reason = (
+                f"Circuit {circuit_state} / exhaustion_predicted={exhaustion_pred}; "
+                "pre-summarize telemetry on local NPU and route escalation to Copilot Studio SRE agent."
+            )
+        else:
+            npu_route = "copilot_studio_cloud_sre_compact" if compaction_required else "copilot_studio_cloud_sre"
+            npu_reason = (
+                f"Circuit {circuit_state} with memory={mem_pct:.1f}% (>80% compaction={compaction_required}); "
+                "dispatch compacted telemetry directly to Copilot Studio SRE agent."
+            )
+    elif has_npu and not compaction_required:
+        npu_route = "local_npu_offload"
+        npu_reason = (
+            f"Hardware NPU/Mojo INT8 available with healthy memory ({mem_pct:.1f}% <= 80%); "
+            "route embeddings and semantic spans to local NPU."
+        )
+    elif compaction_required:
+        npu_route = "compact_and_offload_cpu_eco"
+        npu_reason = (
+            f"Memory pressure {mem_pct:.1f}% exceeds 80%; compact context windows and downscale "
+            "auxiliary jobs before routing Copilot Studio inference."
+        )
+    else:
+        npu_route = "local_cpu_simd_fallback"
+        npu_reason = "No NPU detected; execute on local CPU SIMD Dynatune workers."
+
+    compaction_clause = (
+        f"Memory at {mem_pct:.1f}% (>80% threshold): execute {', '.join(compaction_actions)}."
+        if compaction_required
+        else f"Memory nominal at {mem_pct:.1f}% (<=80% threshold)."
+    )
+    disk_clause = (
+        f" Root disk at {disk_pct:.1f}% (>80%): auxiliary offload active."
+        if disk_pct > 80.0
+        else f" Root disk at {disk_pct:.1f}%."
+    )
+    predictive_clause = (
+        f" Predictive smoother level={smoothed_level:.3f}, trend={trend_vel:+.4f}, "
+        f"forecast_3={f3:.3f}, deadband={in_deadband}, hysteresis_tripped={hyst_tripped}, "
+        f"exhaustion_predicted={exhaustion_pred}."
+    )
+    summary = (
+        f"[Hagibis Telemetry Brief | skill={skill_id}] State={circuit_state}, profile={profile}, "
+        f"P99={p99:.1f}ms, queue={qdepth}, error_rate={error_rate * 100.0:.1f}%. "
+        f"{compaction_clause}{disk_clause}{predictive_clause} "
+        f"NPU Routing -> {npu_route} ({npu_reason})"
+    )
+
+    priority = "critical" if (is_faulted or mem_pct > 90.0) else ("high" if (compaction_required or exhaustion_pred) else "normal")
+    iso_now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    return {
+        "skill_id": skill_id,
+        "timestamp_iso": iso_now,
+        "natural_language_summary": summary,
+        "npu_routing": {
+            "route": npu_route,
+            "npu_available": has_npu,
+            "reason": npu_reason,
+        },
+        "memory_compaction": {
+            "memory_utilization_pct": round(mem_pct, 2),
+            "threshold_pct": MEMORY_COMPACTION_THRESHOLD_PCT,
+            "compaction_required": compaction_required,
+            "severity": compaction_severity,
+            "actions": compaction_actions,
+        },
+        "disk_pressure": {
+            "disk_utilization_pct": round(disk_pct, 2),
+            "offload_recommended": disk_pct > 80.0,
+        },
+        "telemetry": {
+            "circuit_state": circuit_state,
+            "governor_profile": profile,
+            "p99_latency_ms": round(p99, 2),
+            "queue_depth": qdepth,
+            "error_rate": round(float(error_rate), 4),
+            "smoothed_level": round(smoothed_level, 6),
+            "trend_velocity": round(trend_vel, 6),
+            "forecast_1_step": round(f1, 6),
+            "forecast_3_step": round(f3, 6),
+            "in_deadband": in_deadband,
+            "hysteresis_tripped": hyst_tripped,
+            "exhaustion_predicted": exhaustion_pred,
+        },
+        "copilot_studio_payload": {
+            "routing_target": npu_route,
+            "priority": priority,
+            "context_compaction_required": compaction_required,
+            "compaction_actions": compaction_actions,
+            "adaptive_card_text": summary,
+        },
+    }
 
 
 # ==============================================================================
@@ -1005,18 +1735,31 @@ def main():
             print(f"  • Kernel Governor State:   {gov_telemetry.get('governor', 'unknown')}")
 
     elif action == "evaluate":
-        p99 = float(sys.argv[2]) if len(sys.argv) > 2 else 10.0
-        q = int(sys.argv[3]) if len(sys.argv) > 3 else 0
-        s = float(sys.argv[4]) if len(sys.argv) > 4 else 0.0
+        pos_args = [a for a in sys.argv[2:] if not a.startswith("--")]
+        p99 = float(pos_args[0]) if len(pos_args) > 0 else 10.0
+        q = int(pos_args[1]) if len(pos_args) > 1 else 0
+        s = float(pos_args[2]) if len(pos_args) > 2 else 0.0
+        use_pred = "--predictive" in sys.argv
 
         bridge.collector.record_span("cli_probe", p99)
         bridge.collector.set_queue_depth(q)
         t0 = time.time()
-        d = bridge.evaluate_and_tune(mock_time=t0 + s)
+        d = bridge.evaluate_and_tune(mock_time=t0 + s, predictive=use_pred)
         print(json.dumps(d.to_dict(), indent=2))
 
+    elif action == "brief":
+        pos_args = [a for a in sys.argv[2:] if not a.startswith("--")]
+        p99 = float(pos_args[0]) if len(pos_args) > 0 else 10.0
+        q = int(pos_args[1]) if len(pos_args) > 1 else 0
+        mem_pct = float(pos_args[2]) if len(pos_args) > 2 else None
+        bridge.collector.record_span("cli_brief", p99)
+        bridge.collector.set_queue_depth(q)
+        bridge.evaluate_and_tune(predictive=True)
+        brief = bridge.synthesize_copilot_telemetry_brief(memory_utilization_pct=mem_pct)
+        print(json.dumps(brief, indent=2))
+
     else:
-        print(f"Usage: {sys.argv[0]} [status|evaluate <p99_ms> <queue> <settle_s>]")
+        print(f"Usage: {sys.argv[0]} [status|evaluate <p99_ms> <queue> <settle_s> [--predictive]|brief <p99_ms> <queue> [mem_pct]]")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,499 @@
+{
+  "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+  "name": "hagibis-pr-incident-compile-healer-flow",
+  "properties": {
+    "displayName": "Hagibis PR & Dataverse Incident -> Entra ID -> MicroVM Compile -> AST Healer & Teams Status Card Flow",
+    "state": "Started",
+    "connectionReferences": {
+      "shared_commondataserviceforapps": {
+        "connectionName": "shared-dataverse-hagibis-incidents",
+        "source": "Invoker",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_commondataserviceforapps"
+      },
+      "shared_hagibis_connector": {
+        "connectionName": "shared-hagibis-oauth2-entra-connector",
+        "source": "Invoker",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_hagibis-enterprise-control-plane"
+      },
+      "shared_teams": {
+        "connectionName": "shared-teams-hagibis-war-room",
+        "source": "Invoker",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_teams"
+      }
+    },
+    "definition": {
+      "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+      "contentVersion": "1.0.0.0",
+      "parameters": {
+        "$connections": {
+          "defaultValue": {},
+          "type": "Object"
+        },
+        "hagibisEdgeBaseUrl": {
+          "defaultValue": "https://edge.hagibis.internal.mesh",
+          "type": "String"
+        },
+        "entraTenantId": {
+          "defaultValue": "@appsetting('HGB_ENTRA_TENANT_ID')",
+          "type": "String"
+        },
+        "entraClientId": {
+          "defaultValue": "@appsetting('HGB_ENTRA_CLIENT_ID')",
+          "type": "String"
+        },
+        "entraClientSecret": {
+          "defaultValue": "@appsetting('HGB_ENTRA_CLIENT_SECRET')",
+          "type": "SecureString"
+        },
+        "entraScope": {
+          "defaultValue": "api://hagibis-control-plane/.default",
+          "type": "String"
+        },
+        "oracleOrdsBaseUrl": {
+          "defaultValue": "https://adb.hagibis.internal.mesh/ords/hagibis/hagibis/v1",
+          "type": "String"
+        },
+        "oracleOrdsToken": {
+          "defaultValue": "@appsetting('HGB_ORACLE_ORDS_TOKEN')",
+          "type": "SecureString"
+        },
+        "teamsGroupId": {
+          "defaultValue": "hagibis-sre-war-room-group",
+          "type": "String"
+        },
+        "teamsChannelId": {
+          "defaultValue": "hagibis-pr-compile-status",
+          "type": "String"
+        },
+        "healerScriptPath": {
+          "defaultValue": "scripts/autonomous-compiler-healer.sh",
+          "type": "String"
+        }
+      },
+      "triggers": {
+        "When_a_PR_or_Dataverse_Incident_Row_Is_Triggered": {
+          "type": "OpenApiConnectionWebhook",
+          "inputs": {
+            "host": {
+              "connectionName": "shared_commondataserviceforapps",
+              "operationId": "SubscribeWebhookTrigger",
+              "apiId": "/providers/Microsoft.PowerApps/apis/shared_commondataserviceforapps"
+            },
+            "parameters": {
+              "subscriptionRequest/message": 4,
+              "subscriptionRequest/entityname": "hgb_pr_incident",
+              "subscriptionRequest/scope": 4,
+              "subscriptionRequest/filteringattributes": "hgb_targetcrate,hgb_repositoryuri,hgb_branchref,hgb_prnumber,hgb_incidentid,statecode"
+            }
+          },
+          "metadata": {
+            "prWebhookFields": {
+              "required": [
+                "incidentId",
+                "targetCrate",
+                "repositoryUri",
+                "branchRef"
+              ],
+              "properties": {
+                "incidentId": {
+                  "type": "string"
+                },
+                "prNumber": {
+                  "type": "integer"
+                },
+                "targetCrate": {
+                  "type": "string"
+                },
+                "repositoryUri": {
+                  "type": "string"
+                },
+                "branchRef": {
+                  "type": "string"
+                },
+                "vectorNamespace": {
+                  "type": "string"
+                },
+                "compilerDiagnostics": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "actions": {
+        "Acquire_Azure_Entra_ID_OAuth2_Token": {
+          "type": "Http",
+          "runAfter": {},
+          "inputs": {
+            "method": "POST",
+            "uri": "https://login.microsoftonline.com/@{parameters('entraTenantId')}/oauth2/token",
+            "headers": {
+              "Content-Type": "application/x-www-form-urlencoded"
+            },
+            "body": "grant_type=client_credentials&client_id=@{encodeUriComponent(parameters('entraClientId'))}&client_secret=@{encodeUriComponent(parameters('entraClientSecret'))}&resource=@{encodeUriComponent('api://hagibis-control-plane')}&scope=@{encodeUriComponent(parameters('entraScope'))}"
+          }
+        },
+        "Parse_Entra_ID_Token_Response": {
+          "type": "ParseJson",
+          "runAfter": {
+            "Acquire_Azure_Entra_ID_OAuth2_Token": [
+              "Succeeded"
+            ]
+          },
+          "inputs": {
+            "content": "@body('Acquire_Azure_Entra_ID_OAuth2_Token')",
+            "schema": {
+              "type": "object",
+              "required": [
+                "access_token",
+                "token_type"
+              ],
+              "properties": {
+                "access_token": {
+                  "type": "string"
+                },
+                "token_type": {
+                  "type": "string"
+                },
+                "expires_in": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "Trigger_Firecracker_MicroVM_Compile": {
+          "type": "Http",
+          "runAfter": {
+            "Parse_Entra_ID_Token_Response": [
+              "Succeeded"
+            ]
+          },
+          "inputs": {
+            "method": "POST",
+            "uri": "@{parameters('hagibisEdgeBaseUrl')}/api/v1/compile",
+            "headers": {
+              "Content-Type": "application/json",
+              "Authorization": "Bearer @{body('Parse_Entra_ID_Token_Response')?['access_token']}"
+            },
+            "body": {
+              "crateName": "@{coalesce(triggerBody()?['hgb_targetcrate'], triggerBody()?['targetCrate'], 'hgb-core')}",
+              "repositoryUri": "@{coalesce(triggerBody()?['hgb_repositoryuri'], triggerBody()?['repositoryUri'], 'https://git.hagibis.internal/hagibis/core.git')}",
+              "branchRef": "@{coalesce(triggerBody()?['hgb_branchref'], triggerBody()?['branchRef'], 'main')}",
+              "prNumber": "@{coalesce(triggerBody()?['hgb_prnumber'], triggerBody()?['prNumber'], 0)}",
+              "incidentId": "@{coalesce(triggerBody()?['hgb_incidentid'], triggerBody()?['incidentId'], workflow()['run']['name'])}",
+              "isolatedMicrovm": true,
+              "runBenchmarks": true,
+              "compilerDiagnostics": "@{coalesce(triggerBody()?['compilerDiagnostics'], '')}"
+            }
+          }
+        },
+        "Condition_On_Compile_Or_Benchmark_Failure": {
+          "type": "If",
+          "runAfter": {
+            "Trigger_Firecracker_MicroVM_Compile": [
+              "Succeeded"
+            ]
+          },
+          "expression": {
+            "or": [
+              {
+                "equals": [
+                  "@body('Trigger_Firecracker_MicroVM_Compile')?['compilePassed']",
+                  false
+                ]
+              },
+              {
+                "equals": [
+                  "@body('Trigger_Firecracker_MicroVM_Compile')?['benchmarkPassed']",
+                  false
+                ]
+              },
+              {
+                "not": {
+                  "equals": [
+                    "@coalesce(body('Trigger_Firecracker_MicroVM_Compile')?['exitCode'], 0)",
+                    0
+                  ]
+                }
+              }
+            ]
+          },
+          "actions": {
+            "Search_Historical_AST_Vectors_In_LanceDB": {
+              "type": "Http",
+              "runAfter": {},
+              "inputs": {
+                "method": "POST",
+                "uri": "@{parameters('hagibisEdgeBaseUrl')}/api/v1/vector/search",
+                "headers": {
+                  "Content-Type": "application/json",
+                  "Authorization": "Bearer @{body('Parse_Entra_ID_Token_Response')?['access_token']}"
+                },
+                "body": {
+                  "query": "@{coalesce(body('Trigger_Firecracker_MicroVM_Compile')?['astDiffPatch'], triggerBody()?['compilerDiagnostics'], 'E0308 mismatched types AST failure')}",
+                  "namespace": "@{coalesce(triggerBody()?['vectorNamespace'], 'failing_ast_snapshots')}",
+                  "top_k": 5
+                }
+              }
+            },
+            "Invoke_Autonomous_Compiler_Healer_AST_Telemetry": {
+              "type": "OpenApiConnection",
+              "runAfter": {
+                "Search_Historical_AST_Vectors_In_LanceDB": [
+                  "Succeeded"
+                ]
+              },
+              "inputs": {
+                "host": {
+                  "connectionName": "shared_hagibis_connector",
+                  "operationId": "OrchestrateCrossPlatformCopilotSwarm",
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_hagibis-enterprise-control-plane"
+                },
+                "parameters": {
+                  "Authorization": "Bearer @{body('Parse_Entra_ID_Token_Response')?['access_token']}",
+                  "body": {
+                    "prompt": "Execute autonomous-compiler-healer.sh AST diff patch telemetry for crate @{coalesce(triggerBody()?['hgb_targetcrate'], triggerBody()?['targetCrate'], 'hgb-core')} and correlate Oracle APEX ORDS",
+                    "targetCrate": "@{coalesce(triggerBody()?['hgb_targetcrate'], triggerBody()?['targetCrate'], 'hgb-core')}",
+                    "healerCommand": "@{parameters('healerScriptPath')} --llm-heal --auto-apply --file crates/@{coalesce(triggerBody()?['hgb_targetcrate'], triggerBody()?['targetCrate'], 'hgb-core')}/src/lib.rs",
+                    "compileId": "@{body('Trigger_Firecracker_MicroVM_Compile')?['compileId']}",
+                    "astDiffPatch": "@{body('Trigger_Firecracker_MicroVM_Compile')?['astDiffPatch']}",
+                    "lancedbMatchCount": "@{length(coalesce(body('Search_Historical_AST_Vectors_In_LanceDB')?['matches'], json('[]')))}",
+                    "includeOracleCorrelation": true
+                  }
+                }
+              }
+            },
+            "Record_AST_Healer_Telemetry_To_Oracle_ORDS": {
+              "type": "Http",
+              "runAfter": {
+                "Invoke_Autonomous_Compiler_Healer_AST_Telemetry": [
+                  "Succeeded"
+                ]
+              },
+              "inputs": {
+                "method": "POST",
+                "uri": "@{parameters('oracleOrdsBaseUrl')}/jobs/trigger",
+                "headers": {
+                  "Content-Type": "application/json",
+                  "Authorization": "Bearer @{parameters('oracleOrdsToken')}"
+                },
+                "body": {
+                  "job_type": "HEAL",
+                  "crate_name": "@{coalesce(triggerBody()?['hgb_targetcrate'], triggerBody()?['targetCrate'], 'hgb-core')}",
+                  "repository_uri": "@{coalesce(triggerBody()?['hgb_repositoryuri'], triggerBody()?['repositoryUri'], 'https://git.hagibis.internal/hagibis/core.git')}",
+                  "severity_level": "CRITICAL",
+                  "operator_id": "power-automate-pr-compile-flow",
+                  "trace_id": "@{workflow()['run']['name']}",
+                  "payload": {
+                    "compile_id": "@{body('Trigger_Firecracker_MicroVM_Compile')?['compileId']}",
+                    "healer_script": "scripts/autonomous-compiler-healer.sh",
+                    "ast_diff_patch": "@{body('Trigger_Firecracker_MicroVM_Compile')?['astDiffPatch']}",
+                    "blake3_receipt": "@{body('Trigger_Firecracker_MicroVM_Compile')?['blake3Receipt']}"
+                  }
+                }
+              }
+            }
+          },
+          "else": {
+            "actions": {}
+          }
+        },
+        "Compute_EWMA_Predictive_Health_And_Oracle_Correlation": {
+          "type": "Http",
+          "runAfter": {
+            "Condition_On_Compile_Or_Benchmark_Failure": [
+              "Succeeded"
+            ]
+          },
+          "inputs": {
+            "method": "POST",
+            "uri": "@{parameters('hagibisEdgeBaseUrl')}/api/v1/enterprise/predictive-analytics",
+            "headers": {
+              "Content-Type": "application/json",
+              "Authorization": "Bearer @{body('Parse_Entra_ID_Token_Response')?['access_token']}"
+            },
+            "body": {
+              "targetCrate": "@{coalesce(triggerBody()?['hgb_targetcrate'], triggerBody()?['targetCrate'], 'hgb-core')}",
+              "alpha": 0.35,
+              "memoryThresholdPct": 80.0,
+              "correlateOracle": true
+            }
+          }
+        },
+        "Compose_Hagibis_Status_Adaptive_Card": {
+          "type": "Compose",
+          "runAfter": {
+            "Compute_EWMA_Predictive_Health_And_Oracle_Correlation": [
+              "Succeeded"
+            ]
+          },
+          "inputs": {
+            "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+            "type": "AdaptiveCard",
+            "version": "1.5",
+            "templateFile": "integrations/power_platform/adaptive_cards/hagibis_status_card.json",
+            "body": [
+              {
+                "type": "Container",
+                "style": "emphasis",
+                "bleed": true,
+                "items": [
+                  {
+                    "type": "TextBlock",
+                    "text": "HAGIBIS SOVEREIGN CONTROL PLANE // LIVE HEALTH CARD",
+                    "size": "Small",
+                    "weight": "Bolder",
+                    "color": "Accent",
+                    "wrap": true
+                  },
+                  {
+                    "type": "TextBlock",
+                    "text": "PID Governor: @{coalesce(body('Compute_EWMA_Predictive_Health_And_Oracle_Correlation')?['pidGovernorState'], 'CLOSED')} (@{coalesce(triggerBody()?['hgb_targetcrate'], triggerBody()?['targetCrate'], 'hgb-core')})",
+                    "size": "Large",
+                    "weight": "Bolder",
+                    "wrap": true
+                  }
+                ]
+              },
+              {
+                "type": "FactSet",
+                "facts": [
+                  {
+                    "title": "PID Governor State",
+                    "value": "@{coalesce(body('Compute_EWMA_Predictive_Health_And_Oracle_Correlation')?['pidGovernorState'], 'CLOSED')}"
+                  },
+                  {
+                    "title": "EWMA Predicted Score",
+                    "value": "@{string(coalesce(body('Compute_EWMA_Predictive_Health_And_Oracle_Correlation')?['ewmaPredictedScore'], 0.25))}"
+                  },
+                  {
+                    "title": "CPU Utilization (%)",
+                    "value": "@{string(coalesce(body('Compute_EWMA_Predictive_Health_And_Oracle_Correlation')?['ewmaCpuPct'], 28.0))}%"
+                  },
+                  {
+                    "title": "Memory Usage (%)",
+                    "value": "@{string(coalesce(body('Compute_EWMA_Predictive_Health_And_Oracle_Correlation')?['ewmaMemoryPct'], 48.0))}%"
+                  },
+                  {
+                    "title": "MicroVM Health",
+                    "value": "@{if(equals(body('Trigger_Firecracker_MicroVM_Compile')?['compilePassed'], true), 'HEALTHY', 'DEGRADED_HEALING')}"
+                  },
+                  {
+                    "title": "NPU Tensor Latency (us)",
+                    "value": "@{string(coalesce(body('Compute_EWMA_Predictive_Health_And_Oracle_Correlation')?['ewmaNpuLatencyUs'], 180.0))}"
+                  },
+                  {
+                    "title": "Oracle Correlation",
+                    "value": "@{coalesce(body('Compute_EWMA_Predictive_Health_And_Oracle_Correlation')?['oracleCorrelationSummary'], 'ORDS hagibis.v1 correlated')}"
+                  }
+                ]
+              }
+            ],
+            "actions": [
+              {
+                "type": "Action.Submit",
+                "id": "trigger_self_healing_loop",
+                "title": "Trigger Self-Healing Loop",
+                "style": "positive",
+                "data": {
+                  "action": "trigger_self_healing",
+                  "targetCrate": "@{coalesce(triggerBody()?['hgb_targetcrate'], triggerBody()?['targetCrate'], 'hgb-core')}"
+                }
+              },
+              {
+                "type": "Action.Submit",
+                "id": "purge_vector_cache",
+                "title": "Purge Vector Cache",
+                "data": {
+                  "action": "purge_vector_cache",
+                  "namespace": "@{coalesce(triggerBody()?['vectorNamespace'], 'failing_ast_snapshots')}"
+                }
+              },
+              {
+                "type": "Action.Submit",
+                "id": "run_chaos_simulation",
+                "title": "Run Chaos Simulation",
+                "style": "destructive",
+                "data": {
+                  "action": "run_chaos_simulation",
+                  "faultMode": "latency_spike"
+                }
+              }
+            ]
+          }
+        },
+        "Post_Teams_Status_Adaptive_Card_And_Wait": {
+          "type": "OpenApiConnectionWebhook",
+          "runAfter": {
+            "Compose_Hagibis_Status_Adaptive_Card": [
+              "Succeeded"
+            ]
+          },
+          "inputs": {
+            "host": {
+              "connectionName": "shared_teams",
+              "operationId": "PostCardAndWaitForResponse",
+              "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams"
+            },
+            "parameters": {
+              "poster": "Flow bot",
+              "location": "Channel",
+              "body/recipient/groupId": "@parameters('teamsGroupId')",
+              "body/recipient/channelId": "@parameters('teamsChannelId')",
+              "body/messageBody": "@coalesce(body('Compute_EWMA_Predictive_Health_And_Oracle_Correlation')?['statusCard'], outputs('Compose_Hagibis_Status_Adaptive_Card'))",
+              "body/updateMessage": "Hagibis Control Plane Status Card action submitted.",
+              "body/shouldUpdateCard": true
+            }
+          }
+        },
+        "Dispatch_Interactive_Status_Card_Action": {
+          "type": "Http",
+          "runAfter": {
+            "Post_Teams_Status_Adaptive_Card_And_Wait": [
+              "Succeeded"
+            ]
+          },
+          "inputs": {
+            "method": "POST",
+            "uri": "@{parameters('hagibisEdgeBaseUrl')}/api/v1/status-card/action",
+            "headers": {
+              "Content-Type": "application/json",
+              "Authorization": "Bearer @{body('Parse_Entra_ID_Token_Response')?['access_token']}",
+              "X-Hgb-Nonce": "@{guid()}"
+            },
+            "body": {
+              "action": "@{coalesce(outputs('Post_Teams_Status_Adaptive_Card_And_Wait')?['body/data/action'], 'trigger_self_healing')}",
+              "targetCrate": "@{coalesce(outputs('Post_Teams_Status_Adaptive_Card_And_Wait')?['body/data/targetCrate'], triggerBody()?['hgb_targetcrate'], 'hgb-core')}",
+              "namespace": "@{coalesce(outputs('Post_Teams_Status_Adaptive_Card_And_Wait')?['body/data/namespace'], 'failing_ast_snapshots')}",
+              "faultMode": "@{coalesce(outputs('Post_Teams_Status_Adaptive_Card_And_Wait')?['body/data/faultMode'], 'latency_spike')}",
+              "operatorId": "@{coalesce(outputs('Post_Teams_Status_Adaptive_Card_And_Wait')?['body/responder/email'], 'teams-sre-operator@hagibis.local')}"
+            }
+          }
+        },
+        "Update_Dataverse_Incident_Outcome": {
+          "type": "OpenApiConnection",
+          "runAfter": {
+            "Dispatch_Interactive_Status_Card_Action": [
+              "Succeeded"
+            ]
+          },
+          "inputs": {
+            "host": {
+              "connectionName": "shared_commondataserviceforapps",
+              "operationId": "UpdateRecord",
+              "apiId": "/providers/Microsoft.PowerApps/apis/shared_commondataserviceforapps"
+            },
+            "parameters": {
+              "entityName": "hgb_pr_incident",
+              "recordId": "@{coalesce(triggerBody()?['hgb_pr_incidentid'], triggerBody()?['incidentId'], workflow()['run']['name'])}",
+              "item/hgb_laststatusaction": "@{body('Dispatch_Interactive_Status_Card_Action')?['action']}",
+              "item/hgb_receiptdigest": "@{body('Dispatch_Interactive_Status_Card_Action')?['blake3AuditHash']}"
+            }
+          }
+        }
+      }
+    }
+  }
+}

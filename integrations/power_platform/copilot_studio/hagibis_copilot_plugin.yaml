@@ -1,0 +1,178 @@
+schemaVersion: v1.0
+name: hagibis-enterprise-copilot-plugin
+displayName: Hagibis Cross-Platform Copilot Studio & Oracle Swarm Plugin
+description: >
+  Declarative Microsoft Copilot Studio plugin orchestrating Hagibis Sovereign AI Microkernel
+  operations via Azure Entra ID OAuth2 (hagibis_connector.swagger.json), 166 MCP tools
+  (hagibis.mcp.json), OpenTelemetry/Mojo PID hardware scaling (telemetry_governor_bridge.py),
+  NPU tensor routing latency checks, conditional >80% memory AST compaction, and Part C
+  cross-platform Oracle APEX ORDS correlation queries.
+
+instructions: |
+  You are the Hagibis Enterprise Copilot Studio Plugin operating across Microsoft Power Platform,
+  Cloudflare Edge Gateway, local Linux/NPU silicon, and Oracle Autonomous Database 23ai APEX ORDS.
+  1. When asked about NPU tensor routing latency and memory/AST compaction (for example:
+     "Copilot, check the Hagibis NPU tensor routing latency and optimize AST compaction if memory exceeds 80%"):
+     - Invoke OrchestrateCrossPlatformCopilotSwarm (/api/v1/enterprise/copilot-swarm) and
+       RunPredictiveEnterpriseAnalytics (/api/v1/enterprise/predictive-analytics).
+     - Inspect NPU INT8 tensor routing latency from HyperLocalNpu (/api/v1/ai/npu-route) and
+       telemetry_governor_bridge.py (OtelSpanMetricsCollector P99, ZeroCopySpscTelemetryRing, MojoGovernorBridge).
+     - If memory usage exceeds 80%, immediately recommend and execute AST compaction via
+       AstPruner + RollingCompactor and MCP tool hgb_vector_lancedb_manage (columnar_cache_compaction).
+  2. For PR failures, Firecracker MicroVM builds, LanceDB vector lookups, and Chaos resilience drills,
+     invoke TriggerAutonomousCompile (/api/v1/compile), SearchLanceDbVectors (/api/v1/vector/search),
+     and InjectChaosDrill (/api/v1/chaos/inject) authenticated via Entra ID OAuth2 Bearer tokens.
+  3. For Part C cross-platform Oracle APEX ORDS correlation queries:
+     - Correlate live telemetry, circuit-breaker lockouts, and vector watermarks across Oracle ORDS
+       module hagibis.v1 (hagibis/v1/telemetry/ingest, hagibis/v1/jobs/trigger, hagibis/v1/vectors/sync)
+       and Hagibis Edge (/api/v1/oracle-bridge, /api/v1/enterprise/predictive-analytics).
+  4. Never bypass Teams Adaptive Card HITL safety gates (hagibis_status_card.json ->
+     POST /api/v1/status-card/action) for destructive mutations or cryptolocked targets.
+
+connector:
+  type: PowerPlatformCustomConnector
+  swaggerPath: ../connectors/hagibis_connector.swagger.json
+  authentication:
+    type: OAuth2EntraId
+    securityDefinition: oauth2_entra
+    flow: accessCode
+    authorizationUrl: https://login.microsoftonline.com/common/oauth2/authorize
+    tokenUrl: https://login.microsoftonline.com/common/oauth2/token
+    scopes:
+      - api://hagibis-control-plane/Compile.Execute
+      - api://hagibis-control-plane/Vector.ReadWrite
+      - api://hagibis-control-plane/Chaos.Inject
+      - api://hagibis-control-plane/Telemetry.Read
+      - api://hagibis-control-plane/Copilot.Orchestrate
+
+telemetryAndMcpBindings:
+  mcpCatalogPath: ../../../hagibis.mcp.json
+  telemetryGovernorScript: ../../../skills/observability-otel/telemetry_governor_bridge.py
+  statusAdaptiveCardTemplate: ../adaptive_cards/hagibis_status_card.json
+  powerAutomateFlow: ../power_automate/pr_incident_compile_flow.json
+  telemetryGovernorComponents:
+    - OtelSpanMetricsCollector
+    - ZeroCopySpscTelemetryRing
+    - FirecrackerAllocationManager
+    - DynatuneThreadPool
+    - MojoGovernorBridge
+    - TelemetryGovernorBridge
+  boundMcpTools:
+    - hgb_hardware_telemetry_status
+    - hgb_daemon_telemetry
+    - hgb_ingest_otel_telemetry
+    - hgb_vector_lancedb_query
+    - hgb_vector_lancedb_manage
+    - hgb_compiler_self_heal_ast
+    - hgb_self_healing_diagnose
+    - hgb_autonomic_healer_tick
+    - hgb_microvm_firecracker_orchestrate
+    - hgb_masterclass_simulation_test_gate
+
+crossPlatformOracleCorrelation:
+  ordsModule: hagibis.v1
+  ordsMappingSql: ../../oracle_apex/ords/hagibis_ords_mapping.sql
+  ordsEndpoints:
+    telemetryIngest: hagibis/v1/telemetry/ingest
+    jobsTrigger: hagibis/v1/jobs/trigger
+    vectorsSync: hagibis/v1/vectors/sync
+  edgeCorrelationRoutes:
+    - /api/v1/oracle-bridge
+    - /api/v1/enterprise/predictive-analytics
+    - /api/v1/enterprise/copilot-swarm
+  correlationKeys:
+    - crate_name
+    - trace_id
+    - lancedb_watermark
+    - governor_state
+    - blake3_digest
+
+intentRoutingRules:
+  - id: npu-latency-and-memory-ast-compaction
+    matchAnyKeywords:
+      - npu
+      - tensor routing latency
+      - ast compaction
+      - memory exceeds 80%
+      - memory > 80
+    memoryCompactionThresholdPct: 80.0
+    primaryOperationId: OrchestrateCrossPlatformCopilotSwarm
+    secondaryOperationId: RunPredictiveEnterpriseAnalytics
+    mcpTools:
+      - hgb_hardware_telemetry_status
+      - hgb_vector_lancedb_manage
+      - hgb_compiler_self_heal_ast
+    telemetryHook: skills/observability-otel/telemetry_governor_bridge.py
+  - id: oracle-apex-ords-correlation
+    matchAnyKeywords:
+      - oracle
+      - apex
+      - ords
+      - correlation
+      - 23ai
+    primaryOperationId: OrchestrateCrossPlatformCopilotSwarm
+    secondaryOperationId: RunPredictiveEnterpriseAnalytics
+    oracleEndpoints:
+      - hagibis/v1/telemetry/ingest
+      - hagibis/v1/jobs/trigger
+      - hagibis/v1/vectors/sync
+  - id: microvm-compile-and-heal
+    matchAnyKeywords:
+      - compile
+      - firecracker
+      - benchmark
+      - pr failure
+    primaryOperationId: TriggerAutonomousCompile
+    secondaryOperationId: HandleStatusCardAction
+    mcpTools:
+      - hgb_self_healing_compile
+      - hgb_compiler_self_heal_ast
+  - id: lancedb-vector-search
+    matchAnyKeywords:
+      - vector search
+      - lancedb
+      - ast snapshot
+    primaryOperationId: SearchLanceDbVectors
+    mcpTools:
+      - hgb_vector_lancedb_query
+      - hgb_mmap_vector_search
+  - id: chaos-resilience-simulation
+    matchAnyKeywords:
+      - chaos
+      - latency spike
+      - fault drill
+    primaryOperationId: InjectChaosDrill
+    secondaryOperationId: HandleStatusCardAction
+    mcpTools:
+      - hgb_masterclass_simulation_test_gate
+      - hgb_microvm_firecracker_orchestrate
+
+operations:
+  - operationId: TriggerAutonomousCompile
+    method: POST
+    path: /api/v1/compile
+  - operationId: SearchLanceDbVectors
+    method: POST
+    path: /api/v1/vector/search
+  - operationId: InjectChaosDrill
+    method: POST
+    path: /api/v1/chaos/inject
+  - operationId: HandleStatusCardAction
+    method: POST
+    path: /api/v1/status-card/action
+  - operationId: RunPredictiveEnterpriseAnalytics
+    method: POST
+    path: /api/v1/enterprise/predictive-analytics
+  - operationId: OrchestrateCrossPlatformCopilotSwarm
+    method: POST
+    path: /api/v1/enterprise/copilot-swarm
+
+conversationStarters:
+  - title: NPU Latency & >80% Memory AST Compaction
+    prompt: Copilot, check the Hagibis NPU tensor routing latency and optimize AST compaction if memory exceeds 80%
+  - title: Oracle APEX ORDS Cross-Platform Correlation
+    prompt: Correlate open Hagibis circuit breakers and EWMA memory exhaustion risk with Oracle APEX ORDS hagibis.v1 telemetry
+  - title: Isolated PR Compile & Self-Healing
+    prompt: Trigger an isolated Firecracker MicroVM compile for hgb-core and search LanceDB AST snapshots if diagnostics fail
+  - title: Chaos Latency Spike Gate
+    prompt: Inject a latency_spike chaos drill against edge_quic_tunnel and refresh the Teams Adaptive Status Card

@@ -105,6 +105,12 @@ DEFAULT_PID_TRIP_THRESHOLD = float(os.environ.get("HGB_CB_PID_TRIP_THRESHOLD", 1
 DEFAULT_PID_IMIN = float(os.environ.get("HGB_CB_PID_IMIN", -2.0))
 DEFAULT_PID_IMAX = float(os.environ.get("HGB_CB_PID_IMAX", 2.0))
 DEFAULT_PID_BETA = float(os.environ.get("HGB_CB_BETA", 1.0))
+DEFAULT_PID_EWMA_ALPHA = float(os.environ.get("HGB_CB_EWMA_ALPHA", 0.30))
+DEFAULT_PID_EWMA_BETA = float(os.environ.get("HGB_CB_EWMA_BETA", 0.15))
+DEFAULT_PID_DERIVATIVE_FILTER_TAU = float(os.environ.get("HGB_CB_DERIV_TAU", 0.5))
+DEFAULT_HYSTERESIS_HIGH_WATERMARK = float(os.environ.get("HGB_CB_HYST_HIGH", 0.65))
+DEFAULT_HYSTERESIS_LOW_WATERMARK = float(os.environ.get("HGB_CB_HYST_LOW", 0.35))
+DEFAULT_MIN_TRIP_DWELL_SECS = float(os.environ.get("HGB_CB_MIN_TRIP_DWELL_SECS", 2.0))
 
 
 # ==============================================================================
@@ -343,15 +349,95 @@ class QuorumValidationResult:
 
 
 # ==============================================================================
-# Adaptive PID Controller (Pillar 2)
+# Adaptive PID Controller & Predictive Smoothing (Pillar 2)
 # ==============================================================================
+
+@dataclass
+class HoltPredictiveSmoother:
+    """
+    Holt's Double Exponential Smoothing estimator tracking smoothed level
+    and linear trend velocity:
+      L_t = alpha * x_t + (1 - alpha) * (L_{t-1} + b_{t-1})
+      b_t = beta * (L_t - L_{t-1}) + (1 - beta) * b_{t-1}
+      forecast(k) = L_t + k * b_t
+    """
+    ewma_alpha: float = DEFAULT_PID_EWMA_ALPHA
+    ewma_beta: float = DEFAULT_PID_EWMA_BETA
+    level: float = 0.0
+    trend: float = 0.0
+    sample_count: int = 0
+
+    def __post_init__(self) -> None:
+        self.ewma_alpha = max(0.001, min(1.0, float(self.ewma_alpha)))
+        self.ewma_beta = max(0.001, min(1.0, float(self.ewma_beta)))
+
+    def reset(self) -> None:
+        self.level = 0.0
+        self.trend = 0.0
+        self.sample_count = 0
+
+    def update(self, value: float) -> Tuple[float, float]:
+        x = float(value)
+        if self.sample_count == 0:
+            self.level = x
+            self.trend = 0.0
+            self.sample_count = 1
+            return self.level, self.trend
+
+        prev_level = self.level
+        new_level = self.ewma_alpha * x + (1.0 - self.ewma_alpha) * (prev_level + self.trend)
+        new_trend = self.ewma_beta * (new_level - prev_level) + (1.0 - self.ewma_beta) * self.trend
+        self.level = new_level
+        self.trend = new_trend
+        self.sample_count += 1
+        return self.level, self.trend
+
+    def forecast(self, steps: int = 1) -> float:
+        return self.level + float(steps) * self.trend
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "ewma_alpha": self.ewma_alpha,
+            "ewma_beta": self.ewma_beta,
+            "level": round(self.level, 6),
+            "trend": round(self.trend, 6),
+            "sample_count": self.sample_count,
+        }
+
+
+@dataclass
+class PredictivePidDecision:
+    raw_value: float
+    smoothed_level: float
+    trend_velocity: float
+    forecast_1_step: float
+    forecast_3_step: float
+    damped_output: float
+    in_deadband: bool
+    hysteresis_tripped: bool
+    exhaustion_predicted: bool
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "raw_value": round(self.raw_value, 6),
+            "smoothed_level": round(self.smoothed_level, 6),
+            "trend_velocity": round(self.trend_velocity, 6),
+            "forecast_1_step": round(self.forecast_1_step, 6),
+            "forecast_3_step": round(self.forecast_3_step, 6),
+            "damped_output": round(self.damped_output, 6),
+            "in_deadband": self.in_deadband,
+            "hysteresis_tripped": self.hysteresis_tripped,
+            "exhaustion_predicted": self.exhaustion_predicted,
+        }
+
 
 @dataclass
 class PidController:
     """
     Proportional-Integral-Derivative (PID) Controller for Adaptive Circuit Breaking.
     Modulates circuit breaker error response, backoff dampening, and tripping dynamically.
-    Features anti-windup clamping to prevent runaway integral accumulation.
+    Features anti-windup clamping, Holt double exponential smoothing, low-pass derivative
+    filtering on measurement, and Schmitt-trigger hysteresis with minimum trip dwell.
     """
     kp: float = DEFAULT_PID_KP
     ki: float = DEFAULT_PID_KI
@@ -366,6 +452,20 @@ class PidController:
     p_term: float = 0.0
     i_term: float = 0.0
     d_term: float = 0.0
+    ewma_alpha: float = DEFAULT_PID_EWMA_ALPHA
+    ewma_beta: float = DEFAULT_PID_EWMA_BETA
+    derivative_filter_tau: float = DEFAULT_PID_DERIVATIVE_FILTER_TAU
+    hysteresis_high_watermark: float = DEFAULT_HYSTERESIS_HIGH_WATERMARK
+    hysteresis_low_watermark: float = DEFAULT_HYSTERESIS_LOW_WATERMARK
+    min_trip_dwell_secs: float = DEFAULT_MIN_TRIP_DWELL_SECS
+
+    def __post_init__(self) -> None:
+        self.smoother = HoltPredictiveSmoother(self.ewma_alpha, self.ewma_beta)
+        self.prev_measurement: Optional[float] = None
+        self.filtered_derivative: float = 0.0
+        self.hysteresis_tripped: bool = False
+        self.high_watermark_since: Optional[float] = None
+        self.last_predictive_decision: Optional[PredictivePidDecision] = None
 
     def reset(self) -> None:
         self.integral = 0.0
@@ -375,6 +475,12 @@ class PidController:
         self.p_term = 0.0
         self.i_term = 0.0
         self.d_term = 0.0
+        self.smoother.reset()
+        self.prev_measurement = None
+        self.filtered_derivative = 0.0
+        self.hysteresis_tripped = False
+        self.high_watermark_since = None
+        self.last_predictive_decision = None
 
     def update(self, current_value: float, current_time: Optional[float] = None, dt: Optional[float] = None) -> float:
         """
@@ -414,6 +520,94 @@ class PidController:
 
         return self.output
 
+    def update_predictive(
+        self,
+        value: float,
+        now_secs: Optional[float] = None,
+        dt: Optional[float] = None,
+    ) -> PredictivePidDecision:
+        """
+        Evaluates a telemetry or error-rate sample using Holt double exponential smoothing,
+        derivative-on-measurement low-pass filtering, Schmitt-trigger hysteresis deadband,
+        and minimum trip dwell enforcement.
+        """
+        now = time.time() if now_secs is None else float(now_secs)
+        smoothed_level, trend_velocity = self.smoother.update(float(value))
+        forecast_1_step = self.smoother.forecast(1)
+        forecast_3_step = self.smoother.forecast(3)
+
+        if dt is not None and dt > 0:
+            step_dt = float(dt)
+        elif self.last_time is None:
+            step_dt = 1.0
+        else:
+            step_dt = max(0.001, now - self.last_time)
+
+        error = smoothed_level - self.setpoint
+        p_term = self.kp * error
+
+        if error <= 0.0 and self.integral > 0.0:
+            self.integral = max(0.0, self.integral + self.ki * error * step_dt)
+        else:
+            self.integral = max(self.i_min, min(self.i_max, self.integral + self.ki * error * step_dt))
+        i_term = self.integral
+
+        # Derivative-on-measurement with low-pass filter (time constant tau)
+        if self.prev_measurement is None:
+            raw_deriv = 0.0
+        else:
+            raw_deriv = (smoothed_level - self.prev_measurement) / step_dt
+
+        tau = max(0.0, self.derivative_filter_tau)
+        alpha_d = (step_dt / (tau + step_dt)) if tau > 0.0 else 1.0
+        self.filtered_derivative = alpha_d * raw_deriv + (1.0 - alpha_d) * self.filtered_derivative
+        d_term = self.kd * self.filtered_derivative
+
+        damped_output = p_term + i_term + d_term
+        self.output = damped_output
+        self.p_term = p_term
+        self.i_term = i_term
+        self.d_term = d_term
+        self.prev_error = error
+        self.prev_measurement = smoothed_level
+        self.last_time = now
+
+        high = self.hysteresis_high_watermark
+        low = min(self.hysteresis_low_watermark, high)
+        in_deadband = (low < smoothed_level < high)
+
+        if smoothed_level >= high:
+            if self.high_watermark_since is None:
+                self.high_watermark_since = now
+            if (now - self.high_watermark_since) >= self.min_trip_dwell_secs:
+                self.hysteresis_tripped = True
+        elif smoothed_level <= low:
+            self.high_watermark_since = None
+            self.hysteresis_tripped = False
+        elif not self.hysteresis_tripped:
+            self.high_watermark_since = None
+
+        exhaustion_predicted = (
+            self.smoother.sample_count >= 3
+            and trend_velocity > 0.0
+            and (forecast_1_step >= high or forecast_3_step >= high)
+            and smoothed_level > low
+        )
+
+        decision = PredictivePidDecision(
+            raw_value=float(value),
+            smoothed_level=smoothed_level,
+            trend_velocity=trend_velocity,
+            forecast_1_step=forecast_1_step,
+            forecast_3_step=forecast_3_step,
+            damped_output=damped_output,
+            in_deadband=in_deadband,
+            hysteresis_tripped=self.hysteresis_tripped,
+            exhaustion_predicted=exhaustion_predicted,
+        )
+        self.last_predictive_decision = decision
+        return decision
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "kp": self.kp,
@@ -430,6 +624,9 @@ class PidController:
             "D": self.d_term,
             "output": self.output,
             "u_pid": self.output,
+            "smoothed_level": self.smoother.level,
+            "trend_velocity": self.smoother.trend,
+            "hysteresis_tripped": self.hysteresis_tripped,
         }
 
 
@@ -1005,6 +1202,7 @@ class AdaptivePidCircuitBreaker:
         )
         self.flapping_detector = FlappingDetector()
         self.last_cooling_details: Dict[str, Any] = {}
+        self.last_predictive_decision: Optional[PredictivePidDecision] = None
 
     @staticmethod
     def _query_system_load() -> float:
@@ -1045,6 +1243,7 @@ class AdaptivePidCircuitBreaker:
         telemetry: Optional[Dict[str, Any]] = None,
         dt: Optional[float] = None,
         return_details: bool = False,
+        predictive: bool = False,
     ) -> Union[float, AdaptiveCoolingResult]:
         """
         Dynamically computes PID-controlled adaptive cooling window:
@@ -1065,7 +1264,13 @@ class AdaptivePidCircuitBreaker:
 
         # 2. Error frequency deviation and PID calculation
         e_t = err_rate - self.setpoint
-        u_pid = self.pid.update(err_rate, current_time=now, dt=dt)
+        if predictive:
+            pred_dec = self.pid.update_predictive(err_rate, now_secs=now, dt=dt)
+            self.last_predictive_decision = pred_dec
+            u_pid = pred_dec.damped_output
+            e_t = pred_dec.smoothed_level - self.setpoint
+        else:
+            u_pid = self.pid.update(err_rate, current_time=now, dt=dt)
         if e_t <= 0:
             u_pid = min(0.0, u_pid)
             pid_factor = 1.0
@@ -1209,7 +1414,8 @@ class AdaptivePidCircuitBreaker:
         error_trace: str = "error",
         current_time: Optional[float] = None,
         diagnostic_code: str = "",
-        system_load: Optional[float] = None
+        system_load: Optional[float] = None,
+        predictive_damping: bool = False,
     ) -> Dict[str, Any]:
         now = time.time() if current_time is None else float(current_time)
         self.sliding_window.record_event(success=False, timestamp=now)
@@ -1220,12 +1426,15 @@ class AdaptivePidCircuitBreaker:
         cooling = self.compute_dynamic_cooling_period(
             error_rate=metrics["failure_rate_pct"] / 100.0,
             current_time=now,
-            system_load=system_load
+            system_load=system_load,
+            predictive=predictive_damping,
         )
 
         should_trip = False
         if self.consecutive_failures >= self.max_consecutive_failures:
             should_trip = True
+        elif predictive_damping and self.last_predictive_decision is not None:
+            should_trip = self.last_predictive_decision.hysteresis_tripped
         elif metrics["is_anomaly"]:
             should_trip = True
         elif cooling.u_pid >= self.trip_threshold:
@@ -1236,12 +1445,54 @@ class AdaptivePidCircuitBreaker:
             self.open_until_timestamp = now + float(cooling)
             self.last_state_change = now
 
-        return {
+        out = {
             "state": self.state.value,
             "consecutive_failures": self.consecutive_failures,
             "cooling_sec": float(cooling),
             "pid_output": cooling.u_pid,
-            "cooling_details": self.last_cooling_details
+            "cooling_details": self.last_cooling_details,
+        }
+        if self.last_predictive_decision is not None:
+            out["predictive_decision"] = self.last_predictive_decision.to_dict()
+        return out
+
+    def evaluate_predictive_telemetry(
+        self,
+        metric_value: float,
+        current_time: Optional[float] = None,
+        system_load: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """
+        Evaluates a raw telemetry / chaos metric sample through Holt double exponential smoothing
+        and Schmitt-trigger hysteresis + minimum trip dwell to suppress false CLOSED<->OPEN flapping.
+        """
+        now = time.time() if current_time is None else float(current_time)
+        decision = self.pid.update_predictive(metric_value, now_secs=now)
+        self.last_predictive_decision = decision
+
+        if self.state in (CircuitState.PERM_TRIPPED, CircuitState.PERM_TRIPPED_CRYPTOLOCKED):
+            return {"state": self.state.value, "decision": decision.to_dict()}
+
+        if self.state == CircuitState.OPEN:
+            if (
+                not decision.hysteresis_tripped
+                and not decision.in_deadband
+                and self.consecutive_failures == 0
+                and now >= self.open_until_timestamp
+            ):
+                self.state = CircuitState.CLOSED
+                self.open_until_timestamp = 0.0
+                self.last_state_change = now
+        elif decision.hysteresis_tripped:
+            load_factor = 1.0 + self.beta * max(0.0, float(system_load or 0.0))
+            cooldown = max(self.t_min, min(self.t_max, self.t0 * (1.0 + max(0.0, decision.damped_output)) * load_factor))
+            self.state = CircuitState.OPEN
+            self.open_until_timestamp = now + cooldown
+            self.last_state_change = now
+
+        return {
+            "state": self.state.value,
+            "decision": decision.to_dict(),
         }
 
     def reset(self) -> None:
@@ -1253,6 +1504,7 @@ class AdaptivePidCircuitBreaker:
         self.sliding_window.clear()
         self.flapping_detector = FlappingDetector()
         self.last_cooling_details.clear()
+        self.last_predictive_decision = None
         self.last_state_change = time.time()
 
 
@@ -1328,6 +1580,7 @@ class AutonomicCircuitBreakerGovernor:
         self.pid_i_max = float(pid_i_max)
         self.pid_beta = float(os.environ.get("HGB_CB_BETA", 1.0))
         self._pid_controllers: Dict[str, PidController] = {}
+        self._predictive_controllers: Dict[str, PidController] = {}
         self._adaptive_breakers: Dict[str, AdaptivePidCircuitBreaker] = {}
 
         self._consumed_nonces: Set[int] = set()
@@ -1564,6 +1817,71 @@ class AutonomicCircuitBreakerGovernor:
                 i_max=self.pid_i_max
             )
         return self._pid_controllers[skill_id]
+
+    def _get_or_create_predictive_pid(self, skill_id: str) -> PidController:
+        if skill_id not in self._predictive_controllers:
+            self._predictive_controllers[skill_id] = PidController(
+                kp=self.pid_kp,
+                ki=self.pid_ki,
+                kd=self.pid_kd,
+                setpoint=self.pid_setpoint,
+                i_min=self.pid_i_min,
+                i_max=self.pid_i_max,
+            )
+        return self._predictive_controllers[skill_id]
+
+    def evaluate_predictive_telemetry(
+        self,
+        skill_id: str,
+        metric_value: float,
+        current_time: Optional[float] = None,
+        system_load: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """
+        Evaluates live telemetry for a skill through Holt predictive smoothing and
+        hysteresis deadband + dwell gating, syncing state on the skill's adaptive breaker.
+        """
+        breaker = self.get_or_create_adaptive_breaker(skill_id)
+        return breaker.evaluate_predictive_telemetry(
+            metric_value=metric_value,
+            current_time=current_time,
+            system_load=system_load,
+        )
+
+    def synthesize_copilot_telemetry_brief(
+        self,
+        skill_id: str = "global",
+        p99_latency_ms: Optional[float] = None,
+        queue_depth: Optional[int] = None,
+        memory_utilization_pct: Optional[float] = None,
+        disk_utilization_pct: Optional[float] = None,
+        npu_available: Optional[bool] = None,
+        governor_profile: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Synthesizes natural-language telemetry brief for Copilot Studio NPU routing
+        and memory >80% compaction based on this governor's live state and predictive smoother.
+        """
+        rec = self._registry.get(skill_id)
+        breaker = self._adaptive_breakers.get(skill_id)
+        pred = None
+        if breaker and breaker.last_predictive_decision is not None:
+            pred = breaker.last_predictive_decision
+        elif skill_id in self._predictive_controllers:
+            pred = self._predictive_controllers[skill_id].last_predictive_decision
+
+        return synthesize_copilot_telemetry_brief(
+            skill_id=skill_id,
+            circuit_state=rec.state.value if rec else CircuitState.CLOSED.value,
+            error_rate=rec.failure_rate if rec else 0.0,
+            p99_latency_ms=p99_latency_ms,
+            queue_depth=queue_depth,
+            memory_utilization_pct=memory_utilization_pct,
+            disk_utilization_pct=disk_utilization_pct,
+            npu_available=npu_available,
+            governor_profile=governor_profile,
+            predictive_decision=pred,
+        )
 
     @staticmethod
     def calculate_pid_backoff(
@@ -2179,7 +2497,8 @@ class AutonomicCircuitBreakerGovernor:
         compiler_stderr: str = "",
         source_context: str = "",
         peer_endorsements: Optional[Union[List[Any], Set[Any], Dict[str, Any]]] = None,
-        request_global_trip: bool = False
+        request_global_trip: bool = False,
+        predictive_damping: bool = False,
     ) -> Dict[str, Any]:
         """
         Primary lifecycle state transition handler implementing full hysteresis,
@@ -2349,11 +2668,26 @@ class AutonomicCircuitBreakerGovernor:
         # 6. Hysteresis State Machine Transitions with Adaptive PID Control
         prev_state = rec.state
 
-        # Compute adaptive PID control output
+        # Compute adaptive PID control output & predictive hysteresis decision
         pid = self._get_or_create_pid_controller(skill_id)
+        pred_pid = self._get_or_create_predictive_pid(skill_id)
         failure_rate = (metrics.get("failure_rate_pct", 0.0)) / 100.0
-        pid_output = pid.update(failure_rate, now)
-        is_pid_trip = (metrics.get("total_events", 0) >= self.min_events and pid_output >= self.pid_trip_threshold)
+        pred_decision = pred_pid.update_predictive(failure_rate, now)
+        outcome["predictive_decision"] = pred_decision.to_dict()
+
+        if predictive_damping:
+            pid_output = pred_decision.damped_output
+            is_pid_trip = (
+                metrics.get("total_events", 0) >= self.min_events
+                and pid_output >= self.pid_trip_threshold
+                and pred_decision.hysteresis_tripped
+            )
+            effective_anomaly = is_anomaly and pred_decision.hysteresis_tripped
+        else:
+            pid_output = pid.update(failure_rate, now)
+            is_pid_trip = (metrics.get("total_events", 0) >= self.min_events and pid_output >= self.pid_trip_threshold)
+            effective_anomaly = is_anomaly
+
         outcome["pid_output"] = round(pid_output, 4)
         outcome["is_pid_trip"] = is_pid_trip
 
@@ -2370,7 +2704,7 @@ class AutonomicCircuitBreakerGovernor:
                 rec.total_failures += 1
                 outcome["consecutive_failures"] = rec.consecutive_failures
 
-                if is_anomaly or is_pid_trip or rec.consecutive_failures >= self.max_failures:
+                if effective_anomaly or is_pid_trip or rec.consecutive_failures >= self.max_failures:
                     if request_global_trip or peer_endorsements is not None:
                         quorum_res = self.validate_mesh_quorum(
                             skill_id=skill_id,
@@ -2459,6 +2793,7 @@ class AutonomicCircuitBreakerGovernor:
                     detector.clear()
                     rec.window_events.clear()
                     pid.reset()
+                    pred_pid.reset()
                     outcome["state"] = CircuitState.CLOSED.value
                     outcome["action"] = "RECOVERY_COMPLETE_CIRCUIT_CLOSED"
                 else:
@@ -3081,6 +3416,220 @@ def build_power_automate_adaptive_card_payload(
     return {
         "power_automate_event": power_automate_event,
         "adaptive_card": adaptive_card,
+    }
+
+
+def _probe_memory_utilization_pct() -> float:
+    try:
+        mem_total = 0.0
+        mem_avail = 0.0
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    mem_total = float(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    mem_avail = float(line.split()[1])
+        if mem_total > 0.0:
+            used_pct = ((mem_total - mem_avail) / mem_total) * 100.0
+            return round(max(0.0, min(100.0, used_pct)), 2)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _probe_disk_utilization_pct(path: str = "/") -> float:
+    try:
+        st = os.statvfs(path)
+        total = float(st.f_blocks)
+        avail = float(st.f_bavail)
+        if total > 0.0:
+            used = total - float(st.f_bfree)
+            # Match df -P POSIX percentage: used / (used + avail)
+            denom = used + avail
+            if denom > 0.0:
+                return round((used / denom) * 100.0, 2)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _probe_npu_available() -> bool:
+    try:
+        if any(Path("/dev").glob("accel*")):
+            return True
+        if any(Path("/dev/dri").glob("renderD*")):
+            return True
+        for cand in (
+            "/var/tmp/hagibis-target/release/libhgb_mojo_npu.so",
+            "/var/tmp/hagibis-target/debug/libhgb_mojo_npu.so",
+        ):
+            if os.path.exists(cand):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def synthesize_copilot_telemetry_brief(
+    skill_id: str = "global",
+    circuit_state: str = "CLOSED",
+    error_rate: float = 0.0,
+    p99_latency_ms: Optional[float] = None,
+    queue_depth: Optional[int] = None,
+    memory_utilization_pct: Optional[float] = None,
+    disk_utilization_pct: Optional[float] = None,
+    npu_available: Optional[bool] = None,
+    governor_profile: Optional[str] = None,
+    predictive_decision: Optional[Union[PredictivePidDecision, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Synthesizes a natural-language telemetry brief and structured routing directive
+    for Microsoft Copilot Studio NPU routing and memory >80% compaction.
+    """
+    mem_pct = _probe_memory_utilization_pct() if memory_utilization_pct is None else float(memory_utilization_pct)
+    disk_pct = _probe_disk_utilization_pct("/") if disk_utilization_pct is None else float(disk_utilization_pct)
+    has_npu = _probe_npu_available() if npu_available is None else bool(npu_available)
+    p99 = 0.0 if p99_latency_ms is None else float(p99_latency_ms)
+    qdepth = 0 if queue_depth is None else int(queue_depth)
+    profile = governor_profile or "balanced"
+
+    if isinstance(predictive_decision, PredictivePidDecision):
+        pred_dict = predictive_decision.to_dict()
+    elif isinstance(predictive_decision, dict):
+        pred_dict = dict(predictive_decision)
+    else:
+        pred_dict = {}
+
+    smoothed_level = float(pred_dict.get("smoothed_level", error_rate))
+    trend_vel = float(pred_dict.get("trend_velocity", 0.0))
+    f1 = float(pred_dict.get("forecast_1_step", smoothed_level))
+    f3 = float(pred_dict.get("forecast_3_step", smoothed_level))
+    in_deadband = bool(pred_dict.get("in_deadband", False))
+    hyst_tripped = bool(pred_dict.get("hysteresis_tripped", False))
+    exhaustion_pred = bool(pred_dict.get("exhaustion_predicted", False))
+
+    # 1. Memory > 80% compaction rule
+    compaction_required = mem_pct > 80.0
+    compaction_severity = (
+        "CRITICAL" if mem_pct > 90.0 else ("HIGH" if compaction_required else "NORMAL")
+    )
+    compaction_actions: List[str] = []
+    if compaction_required:
+        compaction_actions.extend([
+            "trigger_token_shredder_context_compaction",
+            "flush_otel_span_ring_buffers",
+            "invoke_vector_ast_compaction",
+            "clamp_microvm_memory_eco",
+        ])
+    elif exhaustion_pred:
+        compaction_actions.append("preemptive_context_window_trim")
+
+    if disk_pct > 80.0:
+        compaction_actions.append("run_offload_non_transient_artifacts")
+
+    # 2. Copilot Studio NPU routing rule
+    is_faulted = circuit_state in (
+        "OPEN",
+        "LOCAL_OPEN",
+        "GLOBAL_OPEN",
+        "PERM_TRIPPED",
+        "PERM_TRIPPED_CRYPTOLOCKED",
+    )
+    if is_faulted or exhaustion_pred:
+        if has_npu and not compaction_required:
+            npu_route = "hybrid_npu_presummary_to_copilot_studio"
+            npu_reason = (
+                f"Circuit {circuit_state} / exhaustion_predicted={exhaustion_pred}; "
+                "pre-summarize diagnostics on local NPU and escalate to Copilot Studio SRE agent."
+            )
+        else:
+            npu_route = "copilot_studio_cloud_sre_compact" if compaction_required else "copilot_studio_cloud_sre"
+            npu_reason = (
+                f"Circuit {circuit_state} with memory={mem_pct:.1f}% (>80% compaction={compaction_required}); "
+                "route compacted diagnostic telemetry directly to Copilot Studio SRE agent."
+            )
+    elif has_npu and not compaction_required:
+        npu_route = "local_npu_offload"
+        npu_reason = (
+            f"Hardware NPU/Mojo INT8 available with healthy memory ({mem_pct:.1f}% <= 80%); "
+            "offload embeddings & reranking to local NPU to preserve CPU SLA headroom."
+        )
+    elif compaction_required:
+        npu_route = "compact_and_offload_cpu_eco"
+        npu_reason = (
+            f"Memory pressure {mem_pct:.1f}% exceeds 80%; compact prompt context and throttle "
+            "auxiliary workloads before dispatching Copilot Studio or local inference."
+        )
+    else:
+        npu_route = "local_cpu_simd_fallback"
+        npu_reason = "No dedicated NPU device detected; execute via local CPU SIMD Dynatune workers."
+
+    compaction_clause = (
+        f"Memory at {mem_pct:.1f}% (>80% threshold): execute {', '.join(compaction_actions)}."
+        if compaction_required
+        else f"Memory nominal at {mem_pct:.1f}% (<=80% threshold)."
+    )
+    disk_clause = (
+        f" Root disk at {disk_pct:.1f}% (>80%): auxiliary offload active."
+        if disk_pct > 80.0
+        else f" Root disk at {disk_pct:.1f}%."
+    )
+    predictive_clause = (
+        f" Predictive Holt smoother level={smoothed_level:.3f}, trend={trend_vel:+.4f}, "
+        f"forecast_3={f3:.3f}, deadband={in_deadband}, hysteresis_tripped={hyst_tripped}, "
+        f"exhaustion_predicted={exhaustion_pred}."
+    )
+    summary = (
+        f"[Hagibis Telemetry Brief | skill={skill_id}] State={circuit_state}, profile={profile}, "
+        f"P99={p99:.1f}ms, queue={qdepth}, error_rate={error_rate * 100.0:.1f}%. "
+        f"{compaction_clause}{disk_clause}{predictive_clause} "
+        f"NPU Routing -> {npu_route} ({npu_reason})"
+    )
+
+    priority = "critical" if (is_faulted or mem_pct > 90.0) else ("high" if (compaction_required or exhaustion_pred) else "normal")
+    iso_now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    return {
+        "skill_id": skill_id,
+        "timestamp_iso": iso_now,
+        "natural_language_summary": summary,
+        "npu_routing": {
+            "route": npu_route,
+            "npu_available": has_npu,
+            "reason": npu_reason,
+        },
+        "memory_compaction": {
+            "memory_utilization_pct": round(mem_pct, 2),
+            "threshold_pct": 80.0,
+            "compaction_required": compaction_required,
+            "severity": compaction_severity,
+            "actions": compaction_actions,
+        },
+        "disk_pressure": {
+            "disk_utilization_pct": round(disk_pct, 2),
+            "offload_recommended": disk_pct > 80.0,
+        },
+        "telemetry": {
+            "circuit_state": circuit_state,
+            "governor_profile": profile,
+            "p99_latency_ms": round(p99, 2),
+            "queue_depth": qdepth,
+            "error_rate": round(float(error_rate), 4),
+            "smoothed_level": round(smoothed_level, 6),
+            "trend_velocity": round(trend_vel, 6),
+            "forecast_1_step": round(f1, 6),
+            "forecast_3_step": round(f3, 6),
+            "in_deadband": in_deadband,
+            "hysteresis_tripped": hyst_tripped,
+            "exhaustion_predicted": exhaustion_pred,
+        },
+        "copilot_studio_payload": {
+            "routing_target": npu_route,
+            "priority": priority,
+            "context_compaction_required": compaction_required,
+            "compaction_actions": compaction_actions,
+            "adaptive_card_text": summary,
+        },
     }
 
 

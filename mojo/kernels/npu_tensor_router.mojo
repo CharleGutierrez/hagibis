@@ -14,6 +14,9 @@
 #      - hgb_mojo_compile_ast_weights
 #      - hgb_mojo_eval_weight_tensor_healing
 #      - hgb_mojo_quantized_match_top_k
+#      - hgb_mojo_canonical_abi_cosine_zero_copy
+#      - hgb_mojo_canonical_abi_batch_dot_zero_copy
+#      - hgb_mojo_canonical_abi_eval_i8_zero_copy
 # ==============================================================================
 
 from std.memory import Pointer
@@ -23,17 +26,80 @@ from kernels.ast_weight_compiler import (
     compile_ast_weights_impl,
     eval_weight_tensor_healing_impl,
     quantized_match_top_k_impl,
+    canonical_abi_eval_i8_zero_copy_impl,
 )
 
 comptime ImmOrigin = ImmUntrackedOrigin
 comptime MutOrigin = MutUntrackedOrigin
 comptime SIMD_LANES: Int = 8
 comptime COSINE_EPSILON: Float32 = 1e-12
+comptime CANONICAL_ABI_HEADER_MAGIC: UInt64 = 0x4847424142493031
+comptime CANONICAL_TENSOR_FLAG_ALIGNED_64: UInt32 = 4
 
 # Thermal Throttling Thresholds (Celsius)
 comptime TEMP_NOMINAL: Float32 = 65.0
 comptime TEMP_WARNING: Float32 = 75.0
 comptime TEMP_CRITICAL: Float32 = 85.0
+
+@always_inline
+def _cosine_similarity_simd_impl(
+    a: Pointer[Float32, ImmOrigin],
+    b: Pointer[Float32, ImmOrigin],
+    len: Int,
+) -> Float32:
+    if len <= 0:
+        return 0.0
+
+    var dot: Float32 = 0.0
+    var norm_a_sq: Float32 = 0.0
+    var norm_b_sq: Float32 = 0.0
+
+    var i = 0
+    while i + SIMD_LANES <= len:
+        var va = a.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
+        var vb = b.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
+        dot += (va * vb).reduce_add()
+        norm_a_sq += (va * va).reduce_add()
+        norm_b_sq += (vb * vb).reduce_add()
+        i += SIMD_LANES
+
+    while i < len:
+        var va_s = a[unsafe_offset=i]
+        var vb_s = b[unsafe_offset=i]
+        dot += va_s * vb_s
+        norm_a_sq += va_s * va_s
+        norm_b_sq += vb_s * vb_s
+        i += 1
+
+    var denom = sqrt(norm_a_sq) * sqrt(norm_b_sq)
+    if denom <= COSINE_EPSILON:
+        return 0.0
+
+    var sim = dot / denom
+    if sim > 1.0:
+        sim = 1.0
+    elif sim < -1.0:
+        sim = -1.0
+    return sim
+
+@always_inline
+def _dot_f32_simd_impl(
+    a: Pointer[Float32, ImmOrigin],
+    b: Pointer[Float32, ImmOrigin],
+    dim: Int,
+) -> Float32:
+    var acc = SIMD[DType.float32, SIMD_LANES](0.0)
+    var i = 0
+    while i + SIMD_LANES <= dim:
+        var va = a.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
+        var vb = b.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
+        acc += va * vb
+        i += SIMD_LANES
+    var dot = acc.reduce_add()
+    while i < dim:
+        dot += a[unsafe_offset=i] * b[unsafe_offset=i]
+        i += 1
+    return dot
 
 @export("hgb_mojo_cosine_similarity")
 def hgb_mojo_cosine_similarity(
@@ -53,40 +119,7 @@ def hgb_mojo_cosine_similarity(
     Returns:
         Cosine similarity scalar clamped in [-1.0, 1.0].
     """
-    if len <= 0:
-        return 0.0
-    
-    var dot: Float32 = 0.0
-    var norm_a_sq: Float32 = 0.0
-    var norm_b_sq: Float32 = 0.0
-    
-    var i = 0
-    while i + SIMD_LANES <= len:
-        var va = a.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
-        var vb = b.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
-        dot += (va * vb).reduce_add()
-        norm_a_sq += (va * va).reduce_add()
-        norm_b_sq += (vb * vb).reduce_add()
-        i += SIMD_LANES
-        
-    while i < len:
-        var va_s = a[unsafe_offset=i]
-        var vb_s = b[unsafe_offset=i]
-        dot += va_s * vb_s
-        norm_a_sq += va_s * va_s
-        norm_b_sq += vb_s * vb_s
-        i += 1
-        
-    var denom = sqrt(norm_a_sq) * sqrt(norm_b_sq)
-    if denom <= COSINE_EPSILON:
-        return 0.0
-        
-    var sim = dot / denom
-    if sim > 1.0:
-        sim = 1.0
-    elif sim < -1.0:
-        sim = -1.0
-    return sim
+    return _cosine_similarity_simd_impl(a, b, len)
 
 @export("hgb_mojo_compact_ast_vectors")
 def hgb_mojo_compact_ast_vectors(
@@ -237,4 +270,79 @@ def hgb_mojo_quantized_match_top_k(
         top_k,
         out_indices,
         out_scores,
+    )
+
+@export("hgb_mojo_canonical_abi_cosine_zero_copy")
+def hgb_mojo_canonical_abi_cosine_zero_copy(
+    magic: UInt64,
+    a_ptr: Pointer[Float32, ImmOrigin],
+    b_ptr: Pointer[Float32, ImmOrigin],
+    dim: Int,
+    out_score: Pointer[Float32, MutOrigin],
+) abi("C") -> Int32:
+    """Zero-copy SIMD cosine similarity over 64-byte aligned Canonical ABI SHM pointers.
+
+    Returns 0 on success, -1 on invalid magic, -2 on null pointer, -3 on invalid dim,
+    and -4 on 64-byte alignment fault.
+    """
+    if magic != CANONICAL_ABI_HEADER_MAGIC:
+        return -1
+    if Int(a_ptr) == 0 or Int(b_ptr) == 0 or Int(out_score) == 0:
+        return -2
+    if dim <= 0:
+        return -3
+    if (Int(a_ptr) & 63) != 0 or (Int(b_ptr) & 63) != 0:
+        return -4
+
+    out_score[unsafe_offset=0] = _cosine_similarity_simd_impl(a_ptr, b_ptr, dim)
+    return 0
+
+@export("hgb_mojo_canonical_abi_batch_dot_zero_copy")
+def hgb_mojo_canonical_abi_batch_dot_zero_copy(
+    magic: UInt64,
+    flags: UInt32,
+    query_ptr: Pointer[Float32, ImmOrigin],
+    matrix_ptr: Pointer[Float32, ImmOrigin],
+    rows: Int,
+    dim: Int,
+    out_dots_ptr: Pointer[Float32, MutOrigin],
+) abi("C") -> Int32:
+    """Zero-copy SIMD batch dot product over host-pinned Canonical ABI tensor pointers."""
+    if magic != CANONICAL_ABI_HEADER_MAGIC:
+        return -1
+    if Int(query_ptr) == 0 or Int(matrix_ptr) == 0 or Int(out_dots_ptr) == 0:
+        return -2
+    if rows <= 0 or dim <= 0:
+        return -3
+    if (Int(query_ptr) & 63) != 0 or (Int(matrix_ptr) & 63) != 0:
+        return -4
+    if (flags & CANONICAL_TENSOR_FLAG_ALIGNED_64) != 0 and (Int(out_dots_ptr) & 63) != 0:
+        return -4
+
+    for r in range(rows):
+        var row_ptr = matrix_ptr.unsafe_offset(r * dim)
+        out_dots_ptr[unsafe_offset=r] = _dot_f32_simd_impl(query_ptr, row_ptr, dim)
+    return 0
+
+@export("hgb_mojo_canonical_abi_eval_i8_zero_copy")
+def hgb_mojo_canonical_abi_eval_i8_zero_copy(
+    magic: UInt64,
+    query_ptr: Pointer[Float32, ImmOrigin],
+    weights_i8_ptr: Pointer[Int8, ImmOrigin],
+    scales_ptr: Pointer[Float32, ImmOrigin],
+    num_patterns: Int,
+    dim: Int,
+    out_best_idx: Pointer[Int32, MutOrigin],
+    out_best_score: Pointer[Float32, MutOrigin],
+) abi("C") -> Int32:
+    """C-ABI Export: Zero-copy INT8 SIMD evaluation over WASM Canonical ABI slab pointers."""
+    return canonical_abi_eval_i8_zero_copy_impl(
+        magic,
+        query_ptr,
+        weights_i8_ptr,
+        scales_ptr,
+        num_patterns,
+        dim,
+        out_best_idx,
+        out_best_score,
     )

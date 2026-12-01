@@ -28,6 +28,9 @@ comptime QUANT_MIN: Float32 = -127.0
 comptime FNV1A_OFFSET_BASIS: UInt64 = 0xcbf29ce484222325
 comptime FNV1A_PRIME: UInt64 = 0x100000001b3
 
+# Canonical ABI Header Magic ("HGBABI01")
+comptime CANONICAL_ABI_HEADER_MAGIC: UInt64 = 0x4847424142493031
+
 
 @always_inline
 def _fnv1a_byte(h: UInt64, b: UInt8) -> UInt64:
@@ -283,19 +286,19 @@ def _dequantized_cosine_score(dot_i32: Int32, q_scale: Float32, row_scale: Float
     return score
 
 
-def _eval_healing_with_qbuf(
+def _eval_healing_with_qbuf_core(
     query: Pointer[Float32, ImmOrigin],
     quantized_weights: Pointer[Int8, ImmOrigin],
     scales: Pointer[Float32, ImmOrigin],
     num_patterns: Int,
     dim: Int,
     q_buf: Pointer[Int8, MutOrigin],
+    write_scores: Bool,
     out_scores: Pointer[Float32, MutOrigin],
     out_best_idx: Pointer[Int32, MutOrigin],
     out_best_score: Pointer[Float32, MutOrigin],
 ) -> Int32:
     var q_scale = _quantize_query_i8(query, dim, q_buf)
-    var write_scores = Int(out_scores) != 0
 
     var best_idx: Int32 = -1
     var best_score: Float32 = -2.0
@@ -322,6 +325,31 @@ def _eval_healing_with_qbuf(
         out_best_score[unsafe_offset=0] = best_score if best_idx >= 0 else 0.0
 
     return Int32(num_patterns)
+
+
+def _eval_healing_with_qbuf(
+    query: Pointer[Float32, ImmOrigin],
+    quantized_weights: Pointer[Int8, ImmOrigin],
+    scales: Pointer[Float32, ImmOrigin],
+    num_patterns: Int,
+    dim: Int,
+    q_buf: Pointer[Int8, MutOrigin],
+    out_scores: Pointer[Float32, MutOrigin],
+    out_best_idx: Pointer[Int32, MutOrigin],
+    out_best_score: Pointer[Float32, MutOrigin],
+) -> Int32:
+    return _eval_healing_with_qbuf_core(
+        query,
+        quantized_weights,
+        scales,
+        num_patterns,
+        dim,
+        q_buf,
+        Int(out_scores) != 0,
+        out_scores,
+        out_best_idx,
+        out_best_score,
+    )
 
 
 def eval_weight_tensor_healing_impl(
@@ -541,4 +569,186 @@ def hgb_mojo_quantized_match_top_k(
         top_k,
         out_indices,
         out_scores,
+    )
+
+
+@always_inline
+def _dot_i8_streaming_no_alloc(
+    query: Pointer[Float32, ImmOrigin],
+    w_row: Pointer[Int8, ImmOrigin],
+    dim: Int,
+    inv_norm: Float32,
+    q_scale: Float32,
+) -> Int32:
+    """Computes quantized INT8 dot product in-place using SIMD registers with zero heap allocations."""
+    var acc = SIMD[DType.int32, SIMD_LANES](0)
+    var j = 0
+    while j + SIMD_LANES <= dim:
+        var v = query.unsafe_offset(j).unsafe_load[width=SIMD_LANES]()
+        var valid = abs(v).ge(0.0)
+        var vc = valid.select(v, SIMD[DType.float32, SIMD_LANES](0.0))
+        var v_norm = vc * inv_norm
+        var scaled = (v_norm / q_scale).clamp(QUANT_MIN, QUANT_MAX)
+        var qv = round(scaled).cast[DType.int8]().cast[DType.int32]()
+        var wv = w_row.unsafe_offset(j).unsafe_load[width=SIMD_LANES]().cast[DType.int32]()
+        acc += qv * wv
+        j += SIMD_LANES
+
+    var dot_i32 = Int32(acc.reduce_add())
+    while j < dim:
+        var v = query[unsafe_offset=j]
+        var vc: Float32 = v if abs(v) >= 0.0 else 0.0
+        var v_norm = vc * inv_norm
+        var q_s = _clamp_round_i8(v_norm / q_scale)
+        dot_i32 += Int32(q_s) * Int32(w_row[unsafe_offset=j])
+        j += 1
+    return dot_i32
+
+
+def _eval_healing_streaming_no_alloc(
+    query: Pointer[Float32, ImmOrigin],
+    quantized_weights: Pointer[Int8, ImmOrigin],
+    scales: Pointer[Float32, ImmOrigin],
+    num_patterns: Int,
+    dim: Int,
+    out_best_idx: Pointer[Int32, MutOrigin],
+    out_best_score: Pointer[Float32, MutOrigin],
+) -> Int32:
+    """Evaluates large-dim queries strictly in-place with zero heap/stack dynamic buffer allocations."""
+    var sum_sq: Float32 = 0.0
+    var max_abs_raw: Float32 = 0.0
+    var i = 0
+    while i + SIMD_LANES <= dim:
+        var v = query.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
+        var av = abs(v)
+        var valid = av.ge(0.0)
+        var vc = valid.select(v, SIMD[DType.float32, SIMD_LANES](0.0))
+        var vac = valid.select(av, SIMD[DType.float32, SIMD_LANES](0.0))
+        var sq = vc * vc
+        sum_sq += ((sq[0] + sq[1]) + (sq[2] + sq[3])) + ((sq[4] + sq[5]) + (sq[6] + sq[7]))
+        var chunk_max = vac.reduce_max()
+        if chunk_max > max_abs_raw:
+            max_abs_raw = chunk_max
+        i += SIMD_LANES
+
+    while i < dim:
+        var v = query[unsafe_offset=i]
+        var av = abs(v)
+        if av >= 0.0:
+            sum_sq = fma(v, v, sum_sq)
+            if av > max_abs_raw:
+                max_abs_raw = av
+        i += 1
+
+    var inv_norm: Float32 = 0.0
+    var q_scale: Float32 = 0.0
+    if sum_sq > NORM_SQ_EPSILON and max_abs_raw > 0.0:
+        inv_norm = 1.0 / sqrt(sum_sq)
+        q_scale = (max_abs_raw * inv_norm) / QUANT_MAX
+        if q_scale <= 0.0:
+            q_scale = 1e-12
+
+    var best_idx: Int32 = -1
+    var best_score: Float32 = -2.0
+    for r in range(num_patterns):
+        var row_scale = scales[unsafe_offset=r]
+        var score: Float32 = 0.0
+        if q_scale > 0.0 and row_scale > 0.0:
+            var w_row = quantized_weights.unsafe_offset(r * dim)
+            var dot_i32 = _dot_i8_streaming_no_alloc(query, w_row, dim, inv_norm, q_scale)
+            score = _dequantized_cosine_score(dot_i32, q_scale, row_scale)
+        if score > best_score:
+            best_score = score
+            best_idx = Int32(r)
+
+    out_best_idx[unsafe_offset=0] = best_idx
+    out_best_score[unsafe_offset=0] = best_score if best_idx >= 0 else 0.0
+    return 0
+
+
+def canonical_abi_eval_i8_zero_copy_impl(
+    magic: UInt64,
+    query_ptr: Pointer[Float32, ImmOrigin],
+    weights_i8_ptr: Pointer[Int8, ImmOrigin],
+    scales_ptr: Pointer[Float32, ImmOrigin],
+    num_patterns: Int,
+    dim: Int,
+    out_best_idx: Pointer[Int32, MutOrigin],
+    out_best_score: Pointer[Float32, MutOrigin],
+) -> Int32:
+    """Evaluates INT8 Canonical ABI slabs strictly in-place over 64-byte aligned pointers.
+
+    Returns 0 on success, -1 on invalid magic, -2 on null pointers, -3 on invalid bounds,
+    and -4 on pointer alignment fault.
+    """
+    if magic != CANONICAL_ABI_HEADER_MAGIC:
+        return -1
+
+    if (
+        Int(query_ptr) == 0
+        or Int(weights_i8_ptr) == 0
+        or Int(scales_ptr) == 0
+        or Int(out_best_idx) == 0
+        or Int(out_best_score) == 0
+    ):
+        return -2
+
+    if num_patterns <= 0 or dim <= 0:
+        out_best_idx[unsafe_offset=0] = -1
+        out_best_score[unsafe_offset=0] = 0.0
+        return -3
+
+    if (Int(query_ptr) & 63) != 0 or (Int(weights_i8_ptr) & 63) != 0 or (Int(scales_ptr) & 3) != 0:
+        out_best_idx[unsafe_offset=0] = -1
+        out_best_score[unsafe_offset=0] = 0.0
+        return -4
+
+    if dim <= STACK_QBUF_MAX_DIM:
+        var stack_buf = stack_allocation[STACK_QBUF_MAX_DIM, Int8]()
+        _ = _eval_healing_with_qbuf_core(
+            query_ptr,
+            weights_i8_ptr,
+            scales_ptr,
+            num_patterns,
+            dim,
+            stack_buf,
+            False,
+            out_best_score,
+            out_best_idx,
+            out_best_score,
+        )
+        return 0
+    else:
+        return _eval_healing_streaming_no_alloc(
+            query_ptr,
+            weights_i8_ptr,
+            scales_ptr,
+            num_patterns,
+            dim,
+            out_best_idx,
+            out_best_score,
+        )
+
+
+@export("hgb_mojo_canonical_abi_eval_i8_zero_copy")
+def hgb_mojo_canonical_abi_eval_i8_zero_copy(
+    magic: UInt64,
+    query_ptr: Pointer[Float32, ImmOrigin],
+    weights_i8_ptr: Pointer[Int8, ImmOrigin],
+    scales_ptr: Pointer[Float32, ImmOrigin],
+    num_patterns: Int,
+    dim: Int,
+    out_best_idx: Pointer[Int32, MutOrigin],
+    out_best_score: Pointer[Float32, MutOrigin],
+) abi("C") -> Int32:
+    """C-ABI export for zero-copy Canonical ABI INT8 slab evaluation."""
+    return canonical_abi_eval_i8_zero_copy_impl(
+        magic,
+        query_ptr,
+        weights_i8_ptr,
+        scales_ptr,
+        num_patterns,
+        dim,
+        out_best_idx,
+        out_best_score,
     )

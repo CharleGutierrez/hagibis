@@ -2177,6 +2177,7 @@ dependencies = [
  "hgb-core",
  "hgb-mesh",
  "hgb-storage",
+ "hgb-wasm-kernel",
  "libc",
  "memmap2",
  "rayon",

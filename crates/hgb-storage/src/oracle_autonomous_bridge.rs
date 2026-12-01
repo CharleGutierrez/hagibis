@@ -708,7 +708,69 @@ impl OracleAutonomousBridge {
                 synced_at        TEXT
             );
             CREATE INDEX IF NOT EXISTS IDX_HGB_OUTBOX_STATUS
-                ON HGB_ORDS_OUTBOX (status, created_at ASC);",
+                ON HGB_ORDS_OUTBOX (status, created_at ASC);
+
+            CREATE TABLE IF NOT EXISTS HGB_PID_GOVERNOR_LOG (
+                event_id                TEXT PRIMARY KEY,
+                tenant_id               TEXT NOT NULL DEFAULT 'default',
+                target_id               TEXT NOT NULL,
+                raw_error_rate          REAL NOT NULL,
+                ewma_smoothed_level     REAL NOT NULL,
+                ewma_trend              REAL NOT NULL DEFAULT 0.0,
+                forecast_1_step         REAL NOT NULL,
+                pid_output              REAL NOT NULL DEFAULT 0.0,
+                circuit_state           TEXT NOT NULL DEFAULT 'CLOSED',
+                exhaustion_predicted    INTEGER NOT NULL DEFAULT 0,
+                predicted_horizon_steps INTEGER,
+                alpha_param             REAL NOT NULL DEFAULT 0.30,
+                beta_param              REAL NOT NULL DEFAULT 0.15,
+                exhaustion_threshold    REAL NOT NULL DEFAULT 0.85,
+                traceparent             TEXT,
+                recorded_at             TEXT NOT NULL,
+                recorded_at_ms          INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS IDX_HGB_PID_GOV_TENANT_TS
+                ON HGB_PID_GOVERNOR_LOG (tenant_id, target_id, recorded_at_ms DESC);
+
+            CREATE TABLE IF NOT EXISTS HGB_VECTOR_METADATA (
+                chunk_id              TEXT PRIMARY KEY,
+                tenant_id             TEXT NOT NULL DEFAULT 'default',
+                namespace             TEXT NOT NULL DEFAULT 'default',
+                crate_name            TEXT NOT NULL,
+                symbol_name           TEXT,
+                file_path             TEXT,
+                compiler_code         TEXT,
+                vector_dim            INTEGER NOT NULL DEFAULT 128,
+                embedding             BLOB NOT NULL,
+                embedding_vector_text TEXT NOT NULL,
+                ewma_risk_score       REAL NOT NULL DEFAULT 0.0,
+                blake3_hash           TEXT,
+                metadata              TEXT,
+                created_at            TEXT NOT NULL,
+                updated_at            TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS IDX_HGB_VEC_META_NS_RISK
+                ON HGB_VECTOR_METADATA (tenant_id, namespace, ewma_risk_score DESC);
+
+            CREATE TABLE IF NOT EXISTS HGB_MICROVM_LIFECYCLES (
+                vm_id             TEXT PRIMARY KEY,
+                tenant_id         TEXT NOT NULL DEFAULT 'default',
+                node_id           TEXT NOT NULL DEFAULT 'hgb-node-01',
+                isolation_backend TEXT NOT NULL DEFAULT 'FIRECRACKER_KVM',
+                lifecycle_state   TEXT NOT NULL DEFAULT 'IDLE',
+                previous_state    TEXT,
+                status            TEXT NOT NULL DEFAULT 'IDLE',
+                vcpu_count        INTEGER NOT NULL DEFAULT 2,
+                mem_size_mib      INTEGER NOT NULL DEFAULT 512,
+                boot_latency_ms   REAL NOT NULL DEFAULT 0.0,
+                seccomp_profile   TEXT NOT NULL DEFAULT 'seccomp-firecracker-strict-v2',
+                jail_socket_path  TEXT,
+                metadata          TEXT,
+                created_at        TEXT NOT NULL,
+                updated_at        TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS IDX_HGB_MVM_LC_TENANT_STATUS
+                ON HGB_MICROVM_LIFECYCLES (tenant_id, status, updated_at DESC);",
         )?;
         Ok(())
     }
@@ -876,6 +938,35 @@ impl OracleAutonomousBridge {
                 vm.last_scaled_at,
                 vm.heartbeat_at,
                 meta_str,
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO HGB_MICROVM_LIFECYCLES (
+                vm_id, tenant_id, node_id, isolation_backend, lifecycle_state,
+                previous_state, status, vcpu_count, mem_size_mib, boot_latency_ms,
+                seccomp_profile, jail_socket_path, metadata, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?5, ?6, ?7, 0.0, 'seccomp-firecracker-strict-v2', NULL, ?8, ?9, ?9)
+             ON CONFLICT(vm_id) DO UPDATE SET
+                tenant_id         = excluded.tenant_id,
+                node_id           = excluded.node_id,
+                isolation_backend = excluded.isolation_backend,
+                previous_state    = HGB_MICROVM_LIFECYCLES.lifecycle_state,
+                lifecycle_state   = excluded.lifecycle_state,
+                status            = excluded.status,
+                vcpu_count        = excluded.vcpu_count,
+                mem_size_mib      = excluded.mem_size_mib,
+                metadata          = excluded.metadata,
+                updated_at        = excluded.updated_at",
+            params![
+                vm.vm_id,
+                vm.tenant_id,
+                vm.node_id,
+                vm.isolation_backend,
+                vm.status,
+                vm.vcpu_count as i64,
+                vm.mem_size_mib as i64,
+                meta_str,
+                vm.heartbeat_at,
             ],
         )?;
         Ok(())
@@ -2763,3 +2854,1164 @@ mod oracle_bridge_job_tests {
         assert!(bridge.dispatch_oracle_bridge_job(&bad_req).is_err());
     }
 }
+
+// ============================================================================
+// 7. Predictive Exhaustion Analytics, PID Governor Mirror & Copilot Correlation
+// ============================================================================
+
+/// Mirrors `HGB_PID_GOVERNOR_LOG` in `integrations/oracle_apex/sql/hagibis_schema.sql`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PidGovernorMirrorRecord {
+    pub event_id: String,
+    pub tenant_id: String,
+    pub target_id: String,
+    pub raw_error_rate: f64,
+    pub ewma_smoothed_level: f64,
+    pub ewma_trend: f64,
+    pub forecast_1_step: f64,
+    pub pid_output: f64,
+    pub circuit_state: String,
+    pub exhaustion_predicted: bool,
+    pub predicted_horizon_steps: Option<u32>,
+    pub alpha_param: f64,
+    pub beta_param: f64,
+    pub exhaustion_threshold: f64,
+    pub traceparent: Option<String>,
+    pub recorded_at: String,
+}
+
+impl PidGovernorMirrorRecord {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        tenant_id: impl Into<String>,
+        target_id: impl Into<String>,
+        raw_error_rate: f64,
+        ewma_smoothed_level: f64,
+        ewma_trend: f64,
+        forecast_1_step: f64,
+        pid_output: f64,
+        circuit_state: impl Into<String>,
+        exhaustion_predicted: bool,
+        predicted_horizon_steps: Option<u32>,
+        alpha_param: f64,
+        beta_param: f64,
+        exhaustion_threshold: f64,
+        traceparent: Option<String>,
+    ) -> Self {
+        Self {
+            event_id: format!("pid-{}", Uuid::new_v4()),
+            tenant_id: tenant_id.into(),
+            target_id: target_id.into(),
+            raw_error_rate,
+            ewma_smoothed_level,
+            ewma_trend,
+            forecast_1_step,
+            pid_output,
+            circuit_state: circuit_state.into(),
+            exhaustion_predicted,
+            predicted_horizon_steps,
+            alpha_param,
+            beta_param,
+            exhaustion_threshold,
+            traceparent,
+            recorded_at: Utc::now().to_rfc3339(),
+        }
+    }
+}
+
+/// Mirrors `HGB_VECTOR_METADATA` in `integrations/oracle_apex/sql/hagibis_schema.sql`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VectorMetadataMirrorRecord {
+    pub chunk_id: String,
+    pub tenant_id: String,
+    pub namespace: String,
+    pub crate_name: String,
+    pub symbol_name: Option<String>,
+    pub file_path: Option<String>,
+    pub compiler_code: Option<String>,
+    pub embedding: Vec<f32>,
+    pub ewma_risk_score: f64,
+    pub blake3_hash: Option<String>,
+    pub metadata: Value,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Mirrors `HGB_MICROVM_LIFECYCLES` in `integrations/oracle_apex/sql/hagibis_schema.sql`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MicroVmLifecycleMirrorRecord {
+    pub vm_id: String,
+    pub tenant_id: String,
+    pub node_id: String,
+    pub isolation_backend: String,
+    pub lifecycle_state: String,
+    pub previous_state: Option<String>,
+    pub status: String,
+    pub vcpu_count: u32,
+    pub mem_size_mib: u32,
+    pub boot_latency_ms: f64,
+    pub seccomp_profile: String,
+    pub jail_socket_path: Option<String>,
+    pub metadata: Value,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Output of Holt-Winters double exponential smoothing + predictive exhaustion analytics.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PredictiveExhaustionReport {
+    pub event_id: String,
+    pub tenant_id: String,
+    pub target_id: String,
+    pub sample_count: usize,
+    pub latest_sample: f64,
+    pub alpha: f64,
+    pub beta: f64,
+    pub exhaustion_threshold: f64,
+    pub ewma_smoothed_level: f64,
+    pub ewma_trend: f64,
+    pub forecast_1_step: f64,
+    pub forecast_3_step: f64,
+    pub pid_output: f64,
+    pub circuit_state: String,
+    pub exhaustion_predicted: bool,
+    pub predicted_horizon_steps: Option<u32>,
+    pub embedded_vector_id: String,
+    pub embedded_vector_text: String,
+    pub recorded_at: String,
+}
+
+/// Recent telemetry spike entry surfaced inside `CopilotEnterpriseCorrelationReport`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CopilotTelemetrySpike {
+    pub event_id: String,
+    pub node_id: String,
+    pub event_type: String,
+    pub db_latency_ms: f64,
+    pub cpu_temp_c: f64,
+    pub p99_exec_us: f64,
+    pub created_at: String,
+}
+
+/// Aggregated autonomous patch healing & compliance metrics for Copilot correlation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CopilotHealingStats {
+    pub total_audit_entries: usize,
+    pub approved_count: usize,
+    pub blocked_count: usize,
+    pub pending_count: usize,
+    pub healing_success_rate_pct: f64,
+    pub avg_compliance_score: f64,
+    pub verified_ast_vectors_count: usize,
+    pub total_ast_vectors_count: usize,
+}
+
+/// Unified operational + 23ai vector correlation report synthesized for Copilot Swarm.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CopilotEnterpriseCorrelationReport {
+    pub tenant_id: String,
+    pub question: String,
+    pub generated_at: String,
+    pub mirror_stats: OracleMirrorStats,
+    pub recent_telemetry_spikes: Vec<CopilotTelemetrySpike>,
+    pub active_microvm_lifecycles: Vec<MicroVmLifecycleMirrorRecord>,
+    pub latest_pid_governor_events: Vec<PidGovernorMirrorRecord>,
+    pub healing_stats: CopilotHealingStats,
+    pub similar_vectors: Vec<OracleAstVectorMatch>,
+    pub executive_summary: String,
+    pub adaptive_card_payload: Value,
+}
+
+impl OracleAutonomousBridge {
+    /// Persists an EWMA / PID predictive governor log entry into `HGB_PID_GOVERNOR_LOG`.
+    pub fn record_pid_governor_adjustment(&self, rec: &PidGovernorMirrorRecord) -> Result<()> {
+        if rec.target_id.trim().is_empty() {
+            return Err(HgbError::InvalidInput(
+                "PidGovernorMirrorRecord.target_id must not be empty".to_string(),
+            ));
+        }
+        let floats = [
+            rec.raw_error_rate,
+            rec.ewma_smoothed_level,
+            rec.ewma_trend,
+            rec.forecast_1_step,
+            rec.pid_output,
+            rec.alpha_param,
+            rec.beta_param,
+            rec.exhaustion_threshold,
+        ];
+        if floats.iter().any(|v| !v.is_finite()) {
+            return Err(HgbError::InvalidInput(
+                "PidGovernorMirrorRecord contains non-finite numeric fields".to_string(),
+            ));
+        }
+
+        let recorded_at_ms = DateTime::parse_from_rfc3339(&rec.recorded_at)
+            .map(|dt| dt.timestamp_millis())
+            .unwrap_or_else(|_| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64
+            });
+
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO HGB_PID_GOVERNOR_LOG (
+                event_id, tenant_id, target_id, raw_error_rate, ewma_smoothed_level,
+                ewma_trend, forecast_1_step, pid_output, circuit_state,
+                exhaustion_predicted, predicted_horizon_steps, alpha_param, beta_param,
+                exhaustion_threshold, traceparent, recorded_at, recorded_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            params![
+                rec.event_id,
+                rec.tenant_id,
+                rec.target_id,
+                rec.raw_error_rate,
+                rec.ewma_smoothed_level,
+                rec.ewma_trend,
+                rec.forecast_1_step,
+                rec.pid_output,
+                rec.circuit_state,
+                if rec.exhaustion_predicted { 1 } else { 0 },
+                rec.predicted_horizon_steps.map(|v| v as i64),
+                rec.alpha_param,
+                rec.beta_param,
+                rec.exhaustion_threshold,
+                rec.traceparent,
+                rec.recorded_at,
+                recorded_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Upserts a 128-D metadata vector row into `HGB_VECTOR_METADATA`.
+    pub fn upsert_vector_metadata(&self, rec: &VectorMetadataMirrorRecord) -> Result<()> {
+        if rec.chunk_id.trim().is_empty() {
+            return Err(HgbError::InvalidInput(
+                "VectorMetadataMirrorRecord.chunk_id must not be empty".to_string(),
+            ));
+        }
+        let corpus = format!(
+            "{} {} {} {}",
+            rec.namespace,
+            rec.crate_name,
+            rec.symbol_name.as_deref().unwrap_or_default(),
+            rec.compiler_code.as_deref().unwrap_or_default(),
+        );
+        let normalized = project_or_normalize_embedding_128(&rec.embedding, Some(&corpus));
+        let vec_blob = encode_f32_blob(&normalized);
+        let vec_text = serialize_oracle_vector_text(&normalized);
+        let meta_str = serde_json::to_string(&rec.metadata)
+            .map_err(|e| HgbError::Serialization(e.to_string()))?;
+
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO HGB_VECTOR_METADATA (
+                chunk_id, tenant_id, namespace, crate_name, symbol_name, file_path,
+                compiler_code, vector_dim, embedding, embedding_vector_text,
+                ewma_risk_score, blake3_hash, metadata, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(chunk_id) DO UPDATE SET
+                namespace             = excluded.namespace,
+                crate_name            = excluded.crate_name,
+                symbol_name           = excluded.symbol_name,
+                file_path             = excluded.file_path,
+                compiler_code         = excluded.compiler_code,
+                embedding             = excluded.embedding,
+                embedding_vector_text = excluded.embedding_vector_text,
+                ewma_risk_score       = excluded.ewma_risk_score,
+                blake3_hash           = excluded.blake3_hash,
+                metadata              = excluded.metadata,
+                updated_at            = excluded.updated_at",
+            params![
+                rec.chunk_id,
+                rec.tenant_id,
+                rec.namespace,
+                rec.crate_name,
+                rec.symbol_name,
+                rec.file_path,
+                rec.compiler_code,
+                ORACLE_23AI_VECTOR_DIM as i64,
+                vec_blob,
+                vec_text,
+                rec.ewma_risk_score.max(0.0),
+                rec.blake3_hash,
+                meta_str,
+                rec.created_at,
+                rec.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Upserts a Firecracker MicroVM lifecycle row into `HGB_MICROVM_LIFECYCLES`.
+    pub fn upsert_microvm_lifecycle(&self, rec: &MicroVmLifecycleMirrorRecord) -> Result<()> {
+        if rec.vm_id.trim().is_empty() {
+            return Err(HgbError::InvalidInput(
+                "MicroVmLifecycleMirrorRecord.vm_id must not be empty".to_string(),
+            ));
+        }
+        let meta_str = serde_json::to_string(&rec.metadata)
+            .map_err(|e| HgbError::Serialization(e.to_string()))?;
+
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO HGB_MICROVM_LIFECYCLES (
+                vm_id, tenant_id, node_id, isolation_backend, lifecycle_state,
+                previous_state, status, vcpu_count, mem_size_mib, boot_latency_ms,
+                seccomp_profile, jail_socket_path, metadata, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(vm_id) DO UPDATE SET
+                tenant_id         = excluded.tenant_id,
+                node_id           = excluded.node_id,
+                isolation_backend = excluded.isolation_backend,
+                previous_state    = COALESCE(excluded.previous_state, HGB_MICROVM_LIFECYCLES.lifecycle_state),
+                lifecycle_state   = excluded.lifecycle_state,
+                status            = excluded.status,
+                vcpu_count        = excluded.vcpu_count,
+                mem_size_mib      = excluded.mem_size_mib,
+                boot_latency_ms   = excluded.boot_latency_ms,
+                seccomp_profile   = excluded.seccomp_profile,
+                jail_socket_path  = COALESCE(excluded.jail_socket_path, HGB_MICROVM_LIFECYCLES.jail_socket_path),
+                metadata          = excluded.metadata,
+                updated_at        = excluded.updated_at",
+            params![
+                rec.vm_id,
+                rec.tenant_id,
+                rec.node_id,
+                rec.isolation_backend,
+                rec.lifecycle_state,
+                rec.previous_state,
+                rec.status,
+                rec.vcpu_count as i64,
+                rec.mem_size_mib as i64,
+                rec.boot_latency_ms,
+                rec.seccomp_profile,
+                rec.jail_socket_path,
+                meta_str,
+                rec.created_at,
+                rec.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Computes Holt-Winters double exponential smoothing + trend slope + predicted exhaustion
+    /// horizon, embeds the telemetry snapshot into a 128-D FLOAT32 vector in `HGB_AST_VECTORS`
+    /// (and `HGB_VECTOR_METADATA`), and persists the forecast in `HGB_PID_GOVERNOR_LOG`.
+    pub fn compute_predictive_exhaustion_analytics(
+        &self,
+        tenant_id: &str,
+        samples: &[f64],
+        alpha: f64,
+        beta: f64,
+        exhaustion_threshold: f64,
+    ) -> Result<PredictiveExhaustionReport> {
+        if samples.is_empty() {
+            return Err(HgbError::InvalidInput(
+                "samples must not be empty for predictive exhaustion analytics".to_string(),
+            ));
+        }
+        if samples.iter().any(|v| !v.is_finite()) {
+            return Err(HgbError::InvalidInput(
+                "samples must contain only finite floating-point values".to_string(),
+            ));
+        }
+        if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
+            return Err(HgbError::InvalidInput(
+                "alpha smoothing factor must be finite and within [0.0, 1.0]".to_string(),
+            ));
+        }
+        if !beta.is_finite() || !(0.0..=1.0).contains(&beta) {
+            return Err(HgbError::InvalidInput(
+                "beta trend factor must be finite and within [0.0, 1.0]".to_string(),
+            ));
+        }
+        if !exhaustion_threshold.is_finite() || exhaustion_threshold <= 0.0 {
+            return Err(HgbError::InvalidInput(
+                "exhaustion_threshold must be finite and strictly positive".to_string(),
+            ));
+        }
+
+        let tenant = if tenant_id.trim().is_empty() {
+            "default"
+        } else {
+            tenant_id.trim()
+        };
+        let target_id = format!("pid-governor-{}", tenant);
+
+        // Holt-Winters double exponential smoothing (level + linear trend)
+        let mut level = samples[0];
+        let mut trend = if samples.len() >= 2 {
+            samples[1] - samples[0]
+        } else {
+            0.0
+        };
+        let setpoint = (exhaustion_threshold * 0.25).min(0.05).max(0.0);
+        let mut integral = 0.0f64;
+
+        for &sample in samples.iter().skip(1) {
+            let prev_level = level;
+            level = alpha * sample + (1.0 - alpha) * (prev_level + trend);
+            trend = beta * (level - prev_level) + (1.0 - beta) * trend;
+            integral = (integral + (sample - setpoint)).clamp(-2.0, 2.0);
+        }
+
+        let latest_sample = *samples.last().unwrap_or(&samples[0]);
+        let forecast_1_step = level + trend;
+        let forecast_3_step = level + 3.0 * trend;
+        let pid_output = 2.0 * (latest_sample - setpoint) + 0.5 * integral + 1.0 * trend;
+
+        let predicted_horizon_steps =
+            if latest_sample >= exhaustion_threshold || level >= exhaustion_threshold {
+                Some(0)
+            } else if trend > 1e-9 {
+                let raw_steps = ((exhaustion_threshold - level) / trend).ceil();
+                if (1.0..=10_000.0).contains(&raw_steps) {
+                    Some(raw_steps as u32)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+        let exhaustion_predicted = latest_sample >= exhaustion_threshold
+            || forecast_1_step >= exhaustion_threshold
+            || predicted_horizon_steps.map(|h| h <= 12).unwrap_or(false);
+
+        let circuit_state = if latest_sample >= exhaustion_threshold * 1.15 {
+            "QUARANTINED".to_string()
+        } else if latest_sample >= exhaustion_threshold {
+            "OPEN".to_string()
+        } else if exhaustion_predicted {
+            "HALF_OPEN".to_string()
+        } else {
+            "CLOSED".to_string()
+        };
+
+        let now_iso = Utc::now().to_rfc3339();
+        let traceparent = format!(
+            "00-{}-{}-01",
+            Uuid::new_v4().simple(),
+            &Uuid::new_v4().simple().to_string()[..16]
+        );
+
+        let pid_rec = PidGovernorMirrorRecord {
+            event_id: format!("pid-{}", Uuid::new_v4()),
+            tenant_id: tenant.to_string(),
+            target_id: target_id.clone(),
+            raw_error_rate: latest_sample,
+            ewma_smoothed_level: level,
+            ewma_trend: trend,
+            forecast_1_step,
+            pid_output,
+            circuit_state: circuit_state.clone(),
+            exhaustion_predicted,
+            predicted_horizon_steps,
+            alpha_param: alpha,
+            beta_param: beta,
+            exhaustion_threshold,
+            traceparent: Some(traceparent),
+            recorded_at: now_iso.clone(),
+        };
+        self.record_pid_governor_adjustment(&pid_rec)?;
+
+        // Embed telemetry snapshot into a 128-D FLOAT32 vector in HGB_AST_VECTORS
+        let snapshot_json = json!({
+            "tenant_id": tenant,
+            "target_id": target_id,
+            "samples": samples,
+            "ewma_smoothed_level": level,
+            "ewma_trend": trend,
+            "forecast_1_step": forecast_1_step,
+            "forecast_3_step": forecast_3_step,
+            "pid_output": pid_output,
+            "circuit_state": circuit_state,
+            "exhaustion_predicted": exhaustion_predicted,
+            "predicted_horizon_steps": predicted_horizon_steps,
+        })
+        .to_string();
+
+        let corpus = format!(
+            "predictive_exhaustion {} {} state={} level={:.4} trend={:.4} forecast={:.4} risk={}",
+            tenant, target_id, circuit_state, level, trend, forecast_1_step, exhaustion_predicted
+        );
+        let mut raw_features: Vec<f32> = samples
+            .iter()
+            .take(16)
+            .map(|&v| (v / exhaustion_threshold.max(1e-6)) as f32)
+            .collect();
+        raw_features.push(level as f32);
+        raw_features.push(trend as f32);
+        raw_features.push(forecast_1_step as f32);
+        raw_features.push(pid_output as f32);
+        let embedding_128 = project_or_normalize_embedding_128(&raw_features, Some(&corpus));
+
+        let compiler_code = if exhaustion_predicted {
+            "PID_EXHAUSTION_RISK".to_string()
+        } else {
+            "PID_NOMINAL".to_string()
+        };
+        let ast_vec = OracleAstVectorRecord::new(
+            tenant,
+            "predictive-telemetry",
+            format!("telemetry://{}/ewma-pid/{}", tenant, pid_rec.event_id),
+            Some(pid_rec.event_id.clone()),
+            Some(format!(
+                "EWMA_PID level={:.4} trend={:.4} forecast_1={:.4} circuit={}",
+                level, trend, forecast_1_step, circuit_state
+            )),
+            Some(compiler_code.clone()),
+            Some(snapshot_json.clone()),
+            format!("// predictive exhaustion snapshot: {}", circuit_state),
+            (1.0 + pid_output.abs()).min(100.0),
+            !exhaustion_predicted,
+            Some(embedding_128.clone()),
+        );
+        self.upsert_ast_vector(&ast_vec)?;
+
+        let vec_meta = VectorMetadataMirrorRecord {
+            chunk_id: ast_vec.vector_id.clone(),
+            tenant_id: tenant.to_string(),
+            namespace: "predictive-telemetry".to_string(),
+            crate_name: "predictive-telemetry".to_string(),
+            symbol_name: Some(target_id.clone()),
+            file_path: Some(ast_vec.file_path.clone()),
+            compiler_code: Some(compiler_code),
+            embedding: embedding_128,
+            ewma_risk_score: forecast_1_step.max(0.0),
+            blake3_hash: Some(ast_vec.blake3_hash.clone()),
+            metadata: json!({
+                "event_id": pid_rec.event_id,
+                "circuit_state": circuit_state,
+                "exhaustion_predicted": exhaustion_predicted,
+                "predicted_horizon_steps": predicted_horizon_steps,
+            }),
+            created_at: now_iso.clone(),
+            updated_at: now_iso.clone(),
+        };
+        self.upsert_vector_metadata(&vec_meta)?;
+
+        Ok(PredictiveExhaustionReport {
+            event_id: pid_rec.event_id,
+            tenant_id: tenant.to_string(),
+            target_id,
+            sample_count: samples.len(),
+            latest_sample,
+            alpha,
+            beta,
+            exhaustion_threshold,
+            ewma_smoothed_level: level,
+            ewma_trend: trend,
+            forecast_1_step,
+            forecast_3_step,
+            pid_output,
+            circuit_state,
+            exhaustion_predicted,
+            predicted_horizon_steps,
+            embedded_vector_id: ast_vec.vector_id,
+            embedded_vector_text: ast_vec.embedding_vector_text,
+            recorded_at: now_iso,
+        })
+    }
+
+    /// Queries SQLite mirror operational stats, recent telemetry spikes, active MicroVM
+    /// lifecycles, PID governor logs, historical healing success rate, and 23ai cosine
+    /// similar vectors to synthesize a unified Copilot Swarm enterprise correlation report.
+    pub fn build_copilot_enterprise_report(
+        &self,
+        tenant_id: &str,
+        question: &str,
+    ) -> Result<CopilotEnterpriseCorrelationReport> {
+        if question.trim().is_empty() {
+            return Err(HgbError::InvalidInput(
+                "question must not be empty for Copilot enterprise report".to_string(),
+            ));
+        }
+
+        let tenant = if tenant_id.trim().is_empty() {
+            "default"
+        } else {
+            tenant_id.trim()
+        };
+        let mirror_stats = self.stats()?;
+        let generated_at = Utc::now().to_rfc3339();
+
+        let (
+            recent_telemetry_spikes,
+            active_microvm_lifecycles,
+            latest_pid_governor_events,
+            healing_stats,
+        ) = {
+            let conn = self.lock_conn()?;
+
+            // 1. Recent telemetry spikes for tenant (highest DB latency first)
+            let mut spike_stmt = conn.prepare(
+                "SELECT event_id, node_id, event_type, db_latency_ms, cpu_temp_c, p99_exec_us, created_at
+                 FROM HGB_TELEMETRY_EVENTS
+                 WHERE tenant_id = ?1
+                 ORDER BY db_latency_ms DESC, created_at_ms DESC
+                 LIMIT 10",
+            )?;
+            let spikes: Vec<CopilotTelemetrySpike> = spike_stmt
+                .query_map(params![tenant], |row| {
+                    Ok(CopilotTelemetrySpike {
+                        event_id: row.get(0)?,
+                        node_id: row.get(1)?,
+                        event_type: row.get(2)?,
+                        db_latency_ms: row.get(3)?,
+                        cpu_temp_c: row.get(4)?,
+                        p99_exec_us: row.get(5)?,
+                        created_at: row.get(6)?,
+                    })
+                })?
+                .flatten()
+                .collect();
+
+            // 2. Active MicroVM lifecycles from HGB_MICROVM_LIFECYCLES (with HGB_MICROVM_RESOURCE_STATE fallback)
+            let mut vm_stmt = conn.prepare(
+                "SELECT vm_id, tenant_id, node_id, isolation_backend, lifecycle_state,
+                        previous_state, status, vcpu_count, mem_size_mib, boot_latency_ms,
+                        seccomp_profile, jail_socket_path, metadata, created_at, updated_at
+                 FROM HGB_MICROVM_LIFECYCLES
+                 WHERE tenant_id = ?1 AND UPPER(status) != 'TERMINATED'
+                 ORDER BY updated_at DESC
+                 LIMIT 25",
+            )?;
+            let mut active_vms: Vec<MicroVmLifecycleMirrorRecord> = vm_stmt
+                .query_map(params![tenant], |row| {
+                    let meta_raw: Option<String> = row.get(12)?;
+                    let meta_val: Value = meta_raw
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                        .unwrap_or_else(|| json!({}));
+                    Ok(MicroVmLifecycleMirrorRecord {
+                        vm_id: row.get(0)?,
+                        tenant_id: row.get(1)?,
+                        node_id: row.get(2)?,
+                        isolation_backend: row.get(3)?,
+                        lifecycle_state: row.get(4)?,
+                        previous_state: row.get(5)?,
+                        status: row.get(6)?,
+                        vcpu_count: row.get::<_, i64>(7)?.max(1) as u32,
+                        mem_size_mib: row.get::<_, i64>(8)?.max(128) as u32,
+                        boot_latency_ms: row.get(9)?,
+                        seccomp_profile: row.get(10)?,
+                        jail_socket_path: row.get(11)?,
+                        metadata: meta_val,
+                        created_at: row.get(13)?,
+                        updated_at: row.get(14)?,
+                    })
+                })?
+                .flatten()
+                .collect();
+
+            if active_vms.is_empty() {
+                let mut res_stmt = conn.prepare(
+                    "SELECT vm_id, tenant_id, node_id, isolation_backend, status,
+                            vcpu_count, mem_size_mib, heartbeat_at, metadata
+                     FROM HGB_MICROVM_RESOURCE_STATE
+                     WHERE tenant_id = ?1 AND UPPER(status) != 'TERMINATED'
+                     ORDER BY heartbeat_at DESC
+                     LIMIT 25",
+                )?;
+                active_vms = res_stmt
+                    .query_map(params![tenant], |row| {
+                        let meta_raw: Option<String> = row.get(8)?;
+                        let meta_val: Value = meta_raw
+                            .and_then(|s| serde_json::from_str(&s).ok())
+                            .unwrap_or_else(|| json!({}));
+                        let status: String = row.get(4)?;
+                        let hb: String = row.get(7)?;
+                        Ok(MicroVmLifecycleMirrorRecord {
+                            vm_id: row.get(0)?,
+                            tenant_id: row.get(1)?,
+                            node_id: row.get(2)?,
+                            isolation_backend: row.get(3)?,
+                            lifecycle_state: status.clone(),
+                            previous_state: None,
+                            status,
+                            vcpu_count: row.get::<_, i64>(5)?.max(1) as u32,
+                            mem_size_mib: row.get::<_, i64>(6)?.max(128) as u32,
+                            boot_latency_ms: 0.0,
+                            seccomp_profile: "seccomp-firecracker-strict-v2".to_string(),
+                            jail_socket_path: None,
+                            metadata: meta_val,
+                            created_at: hb.clone(),
+                            updated_at: hb,
+                        })
+                    })?
+                    .flatten()
+                    .collect();
+            }
+
+            // 3. Latest PID governor log entries
+            let mut pid_stmt = conn.prepare(
+                "SELECT event_id, tenant_id, target_id, raw_error_rate, ewma_smoothed_level,
+                        ewma_trend, forecast_1_step, pid_output, circuit_state,
+                        exhaustion_predicted, predicted_horizon_steps, alpha_param, beta_param,
+                        exhaustion_threshold, traceparent, recorded_at
+                 FROM HGB_PID_GOVERNOR_LOG
+                 WHERE tenant_id = ?1
+                 ORDER BY recorded_at_ms DESC
+                 LIMIT 10",
+            )?;
+            let pid_events: Vec<PidGovernorMirrorRecord> = pid_stmt
+                .query_map(params![tenant], |row| {
+                    let exhaust_int: i64 = row.get(9)?;
+                    let horizon_opt: Option<i64> = row.get(10)?;
+                    Ok(PidGovernorMirrorRecord {
+                        event_id: row.get(0)?,
+                        tenant_id: row.get(1)?,
+                        target_id: row.get(2)?,
+                        raw_error_rate: row.get(3)?,
+                        ewma_smoothed_level: row.get(4)?,
+                        ewma_trend: row.get(5)?,
+                        forecast_1_step: row.get(6)?,
+                        pid_output: row.get(7)?,
+                        circuit_state: row.get(8)?,
+                        exhaustion_predicted: exhaust_int == 1,
+                        predicted_horizon_steps: horizon_opt.and_then(|v| u32::try_from(v).ok()),
+                        alpha_param: row.get(11)?,
+                        beta_param: row.get(12)?,
+                        exhaustion_threshold: row.get(13)?,
+                        traceparent: row.get(14)?,
+                        recorded_at: row.get(15)?,
+                    })
+                })?
+                .flatten()
+                .collect();
+
+            // 4. Historical healing & compliance success rate
+            let (total_audit, approved, blocked, pending, avg_score): (i64, i64, i64, i64, f64) =
+                conn.query_row(
+                    "SELECT
+                        COUNT(*),
+                        COALESCE(SUM(CASE WHEN policy_verdict IN ('APPROVED', 'OVERRIDDEN') THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN policy_verdict = 'BLOCKED' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN policy_verdict = 'PENDING_REVIEW' THEN 1 ELSE 0 END), 0),
+                        COALESCE(AVG(compliance_score), 0.0)
+                     FROM HGB_PATCH_AUDIT_LEDGER
+                     WHERE tenant_id = ?1",
+                    params![tenant],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )?;
+
+            let (total_vecs, verified_vecs): (i64, i64) = conn.query_row(
+                "SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN verified_first_green = 1 THEN 1 ELSE 0 END), 0)
+                 FROM HGB_AST_VECTORS
+                 WHERE tenant_id = ?1",
+                params![tenant],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+
+            let total_audit_u = total_audit.max(0) as usize;
+            let approved_u = approved.max(0) as usize;
+            let total_vecs_u = total_vecs.max(0) as usize;
+            let verified_vecs_u = verified_vecs.max(0) as usize;
+            let success_rate = if total_audit_u > 0 {
+                (approved_u as f64 / total_audit_u as f64) * 100.0
+            } else if total_vecs_u > 0 {
+                (verified_vecs_u as f64 / total_vecs_u as f64) * 100.0
+            } else {
+                0.0
+            };
+
+            let h_stats = CopilotHealingStats {
+                total_audit_entries: total_audit_u,
+                approved_count: approved_u,
+                blocked_count: blocked.max(0) as usize,
+                pending_count: pending.max(0) as usize,
+                healing_success_rate_pct: (success_rate * 100.0).round() / 100.0,
+                avg_compliance_score: (avg_score * 100.0).round() / 100.0,
+                verified_ast_vectors_count: verified_vecs_u,
+                total_ast_vectors_count: total_vecs_u,
+            };
+
+            (spikes, active_vms, pid_events, h_stats)
+        };
+
+        // 5. Oracle 23ai COSINE similarity vector search grounded on question
+        let query_vec = synthesize_ast_error_embedding_128(question);
+        let search_resp = self.vector_similarity_search_oracle_mode(&query_vec, 25)?;
+        let mut tenant_matches: Vec<OracleAstVectorMatch> = search_resp
+            .matches
+            .iter()
+            .filter(|m| m.record.tenant_id == tenant)
+            .cloned()
+            .collect();
+        if tenant_matches.is_empty() {
+            tenant_matches = search_resp.matches;
+        }
+        tenant_matches.truncate(5);
+
+        let peak_latency = recent_telemetry_spikes
+            .first()
+            .map(|s| s.db_latency_ms)
+            .unwrap_or(0.0);
+        let exhaustion_alerts = latest_pid_governor_events
+            .iter()
+            .filter(|p| p.exhaustion_predicted)
+            .count();
+        let top_vec_summary = tenant_matches
+            .first()
+            .map(|m| {
+                format!(
+                    "{} (cosine_sim={:.3})",
+                    m.record.compiler_code.as_deref().unwrap_or("AST_PATTERN"),
+                    m.cosine_similarity
+                )
+            })
+            .unwrap_or_else(|| "none".to_string());
+
+        let executive_summary = format!(
+            "Tenant '{}': peak_db_latency={:.2}ms across {} spikes; {} active MicroVMs; {} PID exhaustion alerts; healing_success_rate={:.2}% ({} approved/{} audits); top 23ai vector match: {}.",
+            tenant,
+            peak_latency,
+            recent_telemetry_spikes.len(),
+            active_microvm_lifecycles.len(),
+            exhaustion_alerts,
+            healing_stats.healing_success_rate_pct,
+            healing_stats.approved_count,
+            healing_stats.total_audit_entries,
+            top_vec_summary,
+        );
+
+        let adaptive_card_payload = json!({
+            "type": "AdaptiveCard",
+            "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+            "version": "1.5",
+            "body": [
+                {
+                    "type": "TextBlock",
+                    "size": "Medium",
+                    "weight": "Bolder",
+                    "text": format!("Hagibis Copilot Swarm Enterprise Report [{}]", tenant)
+                },
+                {
+                    "type": "TextBlock",
+                    "wrap": true,
+                    "text": question
+                },
+                {
+                    "type": "TextBlock",
+                    "wrap": true,
+                    "isSubtle": true,
+                    "text": executive_summary
+                },
+                {
+                    "type": "FactSet",
+                    "facts": [
+                        { "title": "Peak DB Latency (ms)", "value": format!("{:.2}", peak_latency) },
+                        { "title": "Active MicroVMs", "value": active_microvm_lifecycles.len().to_string() },
+                        { "title": "PID Exhaustion Alerts", "value": exhaustion_alerts.to_string() },
+                        { "title": "Healing Success Rate", "value": format!("{:.2}%", healing_stats.healing_success_rate_pct) },
+                        { "title": "23ai Vector Hits", "value": tenant_matches.len().to_string() }
+                    ]
+                }
+            ]
+        });
+
+        Ok(CopilotEnterpriseCorrelationReport {
+            tenant_id: tenant.to_string(),
+            question: question.to_string(),
+            generated_at,
+            mirror_stats,
+            recent_telemetry_spikes,
+            active_microvm_lifecycles,
+            latest_pid_governor_events,
+            healing_stats,
+            similar_vectors: tenant_matches,
+            executive_summary,
+            adaptive_card_payload,
+        })
+    }
+}
+
+#[cfg(test)]
+mod part_bc_predictive_copilot_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_record_pid_governor_adjustment_and_part_bc_mirror_tables() {
+        let dir = tempdir().unwrap();
+        let bridge = OracleAutonomousBridge::new(dir.path()).unwrap();
+
+        let pid_rec = PidGovernorMirrorRecord::new(
+            "tenant-bc",
+            "crate::hgb_storage",
+            0.42,
+            0.38,
+            0.09,
+            0.47,
+            1.28,
+            "HALF_OPEN",
+            true,
+            Some(4),
+            0.35,
+            0.20,
+            0.80,
+            Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_string()),
+        );
+        bridge.record_pid_governor_adjustment(&pid_rec).unwrap();
+
+        let vm_rec = MicroVmLifecycleMirrorRecord {
+            vm_id: "fc-lifecycle-01".to_string(),
+            tenant_id: "tenant-bc".to_string(),
+            node_id: "hgb-node-01".to_string(),
+            isolation_backend: "FIRECRACKER_KVM".to_string(),
+            lifecycle_state: "RUNNING".to_string(),
+            previous_state: Some("SPAWNING".to_string()),
+            status: "RUNNING".to_string(),
+            vcpu_count: 4,
+            mem_size_mib: 1024,
+            boot_latency_ms: 82.4,
+            seccomp_profile: "seccomp-firecracker-strict-v2".to_string(),
+            jail_socket_path: Some("/run/user/1000/hgb-firecracker-01.sock".to_string()),
+            metadata: json!({"kernel": "vmlinux-5.10"}),
+            created_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        bridge.upsert_microvm_lifecycle(&vm_rec).unwrap();
+
+        let conn = bridge.lock_conn().unwrap();
+        let pid_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM HGB_PID_GOVERNOR_LOG WHERE event_id = ?1",
+                params![pid_rec.event_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pid_count, 1);
+
+        let vm_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM HGB_MICROVM_LIFECYCLES WHERE vm_id = 'fc-lifecycle-01' AND boot_latency_ms > 80.0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(vm_count, 1);
+
+        // Invalid non-finite PID input must be rejected
+        let mut bad = pid_rec.clone();
+        bad.ewma_trend = f64::NAN;
+        assert!(bridge.record_pid_governor_adjustment(&bad).is_err());
+    }
+
+    #[test]
+    fn test_compute_predictive_exhaustion_analytics() {
+        let dir = tempdir().unwrap();
+        let bridge = OracleAutonomousBridge::new(dir.path()).unwrap();
+
+        // 1. Rising error rate trajectory approaching exhaustion threshold 0.85
+        let rising = [0.10, 0.20, 0.35, 0.55, 0.78];
+        let report_rising = bridge
+            .compute_predictive_exhaustion_analytics("tenant-pred", &rising, 0.40, 0.20, 0.85)
+            .unwrap();
+
+        assert_eq!(report_rising.sample_count, 5);
+        assert!((report_rising.latest_sample - 0.78).abs() < 1e-9);
+        assert!(report_rising.ewma_trend > 0.05);
+        assert!(report_rising.forecast_1_step > report_rising.ewma_smoothed_level);
+        assert!(report_rising.forecast_3_step > 0.85);
+        assert!(report_rising.exhaustion_predicted);
+        assert!(report_rising.predicted_horizon_steps.is_some());
+        assert!(report_rising.pid_output > 0.0);
+        assert_eq!(report_rising.circuit_state, "HALF_OPEN");
+        assert!(report_rising.embedded_vector_text.starts_with('['));
+
+        // Verify 128-D vector persisted in HGB_AST_VECTORS and HGB_VECTOR_METADATA + PID row in HGB_PID_GOVERNOR_LOG
+        let stats = bridge.stats().unwrap();
+        assert_eq!(stats.ast_vectors_count, 1);
+        {
+            let conn = bridge.lock_conn().unwrap();
+            let pid_rows: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM HGB_PID_GOVERNOR_LOG WHERE event_id = ?1 AND exhaustion_predicted = 1",
+                    params![report_rising.event_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(pid_rows, 1);
+
+            let meta_rows: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM HGB_VECTOR_METADATA WHERE chunk_id = ?1 AND vector_dim = 128",
+                    params![report_rising.embedded_vector_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(meta_rows, 1);
+        }
+
+        // 2. Declining / recovering trajectory remains CLOSED with no exhaustion predicted
+        let declining = [0.40, 0.28, 0.16, 0.08, 0.03];
+        let report_declining = bridge
+            .compute_predictive_exhaustion_analytics("tenant-pred", &declining, 0.40, 0.20, 0.85)
+            .unwrap();
+
+        assert!(report_declining.ewma_trend < 0.0);
+        assert!(!report_declining.exhaustion_predicted);
+        assert_eq!(report_declining.predicted_horizon_steps, None);
+        assert_eq!(report_declining.circuit_state, "CLOSED");
+
+        // 3. Invalid inputs rejected cleanly
+        assert!(bridge
+            .compute_predictive_exhaustion_analytics("tenant-pred", &[], 0.4, 0.2, 0.85)
+            .is_err());
+        assert!(bridge
+            .compute_predictive_exhaustion_analytics("tenant-pred", &[0.1, f64::NAN], 0.4, 0.2, 0.85)
+            .is_err());
+        assert!(bridge
+            .compute_predictive_exhaustion_analytics("tenant-pred", &[0.1, 0.2], 1.5, 0.2, 0.85)
+            .is_err());
+    }
+
+    #[test]
+    fn test_build_copilot_enterprise_report() {
+        let dir = tempdir().unwrap();
+        let bridge = OracleAutonomousBridge::new(dir.path()).unwrap();
+        let tenant = "tenant-copilot";
+
+        // 1. Seed telemetry events including latency spikes
+        for (node, lat) in [("hgb-node-01", 21.5), ("hgb-node-01", 184.2), ("hgb-node-02", 242.7)] {
+            let ev = OracleTelemetryEvent::new(
+                tenant,
+                node,
+                "DB_TX_METRIC",
+                lat,
+                64.5,
+                lat * 1000.0,
+                json!({"op": "compile_heal"}),
+            );
+            bridge.record_telemetry_event(&ev).unwrap();
+        }
+
+        // 2. Seed active and terminated MicroVM lifecycles
+        bridge
+            .upsert_microvm_lifecycle(&MicroVmLifecycleMirrorRecord {
+                vm_id: "fc-vm-active-01".to_string(),
+                tenant_id: tenant.to_string(),
+                node_id: "hgb-node-01".to_string(),
+                isolation_backend: "FIRECRACKER_KVM".to_string(),
+                lifecycle_state: "RUNNING".to_string(),
+                previous_state: Some("IDLE".to_string()),
+                status: "RUNNING".to_string(),
+                vcpu_count: 4,
+                mem_size_mib: 1024,
+                boot_latency_ms: 74.0,
+                seccomp_profile: "seccomp-firecracker-strict-v2".to_string(),
+                jail_socket_path: Some("/run/user/1000/hgb-fc-active.sock".to_string()),
+                metadata: json!({"role": "healer"}),
+                created_at: Utc::now().to_rfc3339(),
+                updated_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+        bridge
+            .upsert_microvm_lifecycle(&MicroVmLifecycleMirrorRecord {
+                vm_id: "fc-vm-dead-99".to_string(),
+                tenant_id: tenant.to_string(),
+                node_id: "hgb-node-02".to_string(),
+                isolation_backend: "FIRECRACKER_KVM".to_string(),
+                lifecycle_state: "TERMINATED".to_string(),
+                previous_state: Some("RUNNING".to_string()),
+                status: "TERMINATED".to_string(),
+                vcpu_count: 2,
+                mem_size_mib: 512,
+                boot_latency_ms: 91.0,
+                seccomp_profile: "seccomp-firecracker-strict-v2".to_string(),
+                jail_socket_path: None,
+                metadata: json!({}),
+                created_at: Utc::now().to_rfc3339(),
+                updated_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+
+        // 3. Seed patch audit ledger entries (2 APPROVED, 1 BLOCKED -> 66.67% success rate)
+        for (pid, verdict, score) in [
+            ("patch-c-1", "APPROVED", 96.0),
+            ("patch-c-2", "APPROVED", 92.0),
+            ("patch-c-3", "BLOCKED", 40.0),
+        ] {
+            bridge
+                .record_audit_ledger_entry(&OracleAuditLedgerMirrorRecord {
+                    patch_id: pid.to_string(),
+                    tenant_id: tenant.to_string(),
+                    target_crate: "hgb-storage".to_string(),
+                    target_file: "crates/hgb-storage/src/oracle_autonomous_bridge.rs".to_string(),
+                    agent_id: "hagibis-healer".to_string(),
+                    model_name: Some("hagibis-slm".to_string()),
+                    pre_hash: "a".repeat(64),
+                    post_hash: "b".repeat(64),
+                    patch_diff: Some("+ let owned = val.to_string();".to_string()),
+                    ed25519_sig: "c".repeat(128),
+                    public_key_hex: Some("d".repeat(64)),
+                    merkle_root: "e".repeat(64),
+                    merkle_leaf_hash: Some("f".repeat(64)),
+                    compliance_score: score,
+                    policy_verdict: verdict.to_string(),
+                    policy_violations_json: json!([]),
+                    llm_rationale: Some("Evaluated by enterprise policy".to_string()),
+                    approved_by: Some("sre-bot".to_string()),
+                    approved_at: Some(Utc::now().to_rfc3339()),
+                    created_at: Utc::now().to_rfc3339(),
+                })
+                .unwrap();
+        }
+
+        // 4. Seed AST vector knowledge & predictive PID exhaustion state
+        let ast_e0308 = OracleAstVectorRecord::new(
+            tenant,
+            "hgb-storage",
+            "crates/hgb-storage/src/oracle_autonomous_bridge.rs",
+            Some("resolve_payload".to_string()),
+            Some("error[E0308]: mismatched types expected String found &str".to_string()),
+            Some("E0308".to_string()),
+            Some("fn resolve_payload(s: &str) -> String { s }".to_string()),
+            "+ s.to_string()",
+            1.5,
+            true,
+            None,
+        );
+        bridge.upsert_ast_vector(&ast_e0308).unwrap();
+
+        bridge
+            .compute_predictive_exhaustion_analytics(tenant, &[0.12, 0.25, 0.44, 0.72], 0.4, 0.2, 0.80)
+            .unwrap();
+
+        // 5. Build Copilot enterprise correlation report
+        let report = bridge
+            .build_copilot_enterprise_report(
+                tenant,
+                "Analyze E0308 compiler errors and latency spikes across Firecracker MicroVMs",
+            )
+            .unwrap();
+
+        assert_eq!(report.tenant_id, tenant);
+        assert_eq!(report.recent_telemetry_spikes.len(), 3);
+        assert!((report.recent_telemetry_spikes[0].db_latency_ms - 242.7).abs() < 1e-6);
+        assert_eq!(report.active_microvm_lifecycles.len(), 1);
+        assert_eq!(report.active_microvm_lifecycles[0].vm_id, "fc-vm-active-01");
+        assert_eq!(report.latest_pid_governor_events.len(), 1);
+        assert!(report.latest_pid_governor_events[0].exhaustion_predicted);
+        assert_eq!(report.healing_stats.total_audit_entries, 3);
+        assert_eq!(report.healing_stats.approved_count, 2);
+        assert_eq!(report.healing_stats.blocked_count, 1);
+        assert!((report.healing_stats.healing_success_rate_pct - 66.67).abs() < 0.05);
+        assert!(!report.similar_vectors.is_empty());
+        assert_eq!(
+            report.similar_vectors[0].record.compiler_code.as_deref(),
+            Some("E0308")
+        );
+        assert!(report.executive_summary.contains("242.70ms"));
+        assert_eq!(report.adaptive_card_payload["type"], "AdaptiveCard");
+        assert_eq!(report.adaptive_card_payload["version"], "1.5");
+    }
+}
+

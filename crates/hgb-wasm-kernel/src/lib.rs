@@ -22,6 +22,13 @@ pub use canonical_abi_shm_views::{
     CanonicalAbiInvocationPayload, CanonicalMemoryLender, LentRegionGuard,
     PinnedTensorDescriptor as ShmPinnedTensorDescriptor, InteropBenchmarkReport,
     AbiError, CANONICAL_ABI_HEADER_MAGIC, CANONICAL_HEADER_SIZE, CANONICAL_ALIGNMENT_DEFAULT,
+    PROTOCOL_VERSION_1, verify_alignment,
+    HgbCanonicalTensorView, HgbCanonicalInt8TensorView,
+    ZeroCopyFfiTensorSlab, ZeroCopyTensorReadGuard, ZeroCopyTensorMutGuard,
+    ZeroCopyFfiInt8Slab, ZeroCopyInt8MutGuard,
+    CANONICAL_TENSOR_FLAG_READONLY, CANONICAL_TENSOR_FLAG_MUTABLE,
+    CANONICAL_TENSOR_FLAG_ALIGNED_64, CANONICAL_TENSOR_FLAG_WASM_LINEAR,
+    CANONICAL_TENSOR_FLAG_PINNED, CANONICAL_TENSOR_FLAG_INT8_QUANTIZED,
 };
 
 pub mod spsc_ring_buffer;
