@@ -62,8 +62,17 @@ use hgb_storage::tiered_storage_eviction::{
 use hgb_wasm_kernel::canonical_abi_shm_views::{
     ZeroCopyFfiInt8Slab, ZeroCopyFfiTensorSlab, CANONICAL_ABI_HEADER_MAGIC,
 };
+use hgb_wasm_kernel::canonical_abi_wit_component_mediator::{
+    MemoryAccessMode, WitBoundaryError, WitComponentMediator, WitInterfaceContract,
+};
+use hgb_wasm_kernel::mpsc_ring_buffer::{
+    benchmark_mojo_simd_mpsc_1m_events, MojoSimdMpscTelemetryPipeline,
+};
 
 use crate::firecracker_microvm_runner::FirecrackerMicroVmRunner;
+use crate::predictive_microvm_warm_pool::{
+    PredictiveMicroVmWarmPool, WarmPoolConfig, WorkloadProfile,
+};
 
 /// Dedicated default HTTP port for Enterprise Power Platform & Oracle APEX REST Control Plane
 pub const DEFAULT_ENTERPRISE_CONTROL_PORT: u16 = 8085;
@@ -87,7 +96,47 @@ pub struct EnterpriseControlPlane {
     pub polyglot_bridge: Arc<PolyglotMcpBridge>,
     pub pid_governor: Arc<AdaptivePidCircuitBreaker>,
     pub firecracker_runner: Option<Arc<FirecrackerMicroVmRunner>>,
+    pub mpsc_telemetry_pipeline: Arc<TokioMutex<MojoSimdMpscTelemetryPipeline>>,
+    pub wit_mediator: Arc<WitComponentMediator>,
+    pub warm_pool: Arc<PredictiveMicroVmWarmPool>,
     consumed_incident_nonces: StdMutex<HashSet<String>>,
+}
+
+fn init_hardening_subsystems(
+    ws: &Path,
+    rt: &Path,
+    firecracker_runner: &Option<Arc<FirecrackerMicroVmRunner>>,
+) -> Result<(
+    Arc<TokioMutex<MojoSimdMpscTelemetryPipeline>>,
+    Arc<WitComponentMediator>,
+    Arc<PredictiveMicroVmWarmPool>,
+)> {
+    let mpsc_pipeline = MojoSimdMpscTelemetryPipeline::new(65_536, 1_024, 0.30, 0.15, 5_000_000_000)
+        .map_err(|e| HgbError::System(format!("MPSC SIMD pipeline init failed: {:?}", e)))?;
+
+    let mut secret_hasher = blake3::Hasher::new();
+    secret_hasher.update(b"HGB_WIT_MEDIATOR_SECRET_V1");
+    secret_hasher.update(rt.to_string_lossy().as_bytes());
+    let host_secret = *secret_hasher.finalize().as_bytes();
+    let wit_mediator = WitComponentMediator::new(256 * 1024, host_secret)
+        .map_err(|e| HgbError::System(format!("WIT mediator init failed: {}", e)))?;
+
+    let wp_cfg = WarmPoolConfig::new(ws)
+        .with_db_path(rt.join("warm_pool_execution_graph.db"))
+        .with_pool_base_dir(rt.join("warm_pool_jails"))
+        .with_min_warm_slots_per_profile(1)
+        .with_max_warm_slots_per_profile(4)
+        .with_initial_profiles(vec![WorkloadProfile::WasmAstComponent]);
+    let warm_pool = match firecracker_runner {
+        Some(runner) => PredictiveMicroVmWarmPool::with_runner(wp_cfg, Arc::clone(runner))?,
+        None => PredictiveMicroVmWarmPool::new(wp_cfg)?,
+    };
+
+    Ok((
+        Arc::new(TokioMutex::new(mpsc_pipeline)),
+        Arc::new(wit_mediator),
+        Arc::new(warm_pool),
+    ))
 }
 
 fn init_raft_swarm_cluster(rt: &Path) -> Result<SwarmSelfHealingCluster> {
@@ -178,6 +227,8 @@ impl EnterpriseControlPlane {
         let raft_cluster = Arc::new(TokioMutex::new(init_raft_swarm_cluster(&rt)?));
         let polyglot_bridge = init_polyglot_bridge(&ws);
         let pid_governor = Arc::new(AdaptivePidCircuitBreaker::new(CircuitBreakerConfig::default()));
+        let (mpsc_telemetry_pipeline, wit_mediator, warm_pool) =
+            init_hardening_subsystems(&ws, &rt, &firecracker_runner)?;
 
         Ok(Self {
             workspace_root: ws,
@@ -192,6 +243,9 @@ impl EnterpriseControlPlane {
             polyglot_bridge,
             pid_governor,
             firecracker_runner,
+            mpsc_telemetry_pipeline,
+            wit_mediator,
+            warm_pool,
             consumed_incident_nonces: StdMutex::new(HashSet::new()),
         })
     }
@@ -224,6 +278,9 @@ impl EnterpriseControlPlane {
         ));
         let polyglot_bridge = init_polyglot_bridge(&ws);
         let pid_governor = Arc::new(AdaptivePidCircuitBreaker::new(CircuitBreakerConfig::default()));
+        let (mpsc_telemetry_pipeline, wit_mediator, warm_pool) =
+            init_hardening_subsystems(&ws, &rt, &firecracker_runner)
+                .expect("init hardening subsystems");
 
         Self {
             workspace_root: ws,
@@ -238,6 +295,9 @@ impl EnterpriseControlPlane {
             polyglot_bridge,
             pid_governor,
             firecracker_runner,
+            mpsc_telemetry_pipeline,
+            wit_mediator,
+            warm_pool,
             consumed_incident_nonces: StdMutex::new(HashSet::new()),
         }
     }
@@ -595,6 +655,122 @@ pub struct EnterpriseCopilotSwarmRequest {
     pub oracle_correlation_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MpscTelemetryIngestRequest {
+    #[serde(default = "default_producer_id")]
+    pub producer_id: u64,
+    pub metrics: Vec<f64>,
+    #[serde(default)]
+    pub timestamps_ns: Option<Vec<u64>>,
+    #[serde(default = "default_true")]
+    pub drain: bool,
+}
+
+fn default_producer_id() -> u64 {
+    1
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MpscBenchmarkQuery {
+    #[serde(default = "default_benchmark_producers")]
+    pub producers: usize,
+    #[serde(default = "default_benchmark_events")]
+    pub events: usize,
+}
+
+fn default_benchmark_producers() -> usize {
+    4
+}
+
+fn default_benchmark_events() -> usize {
+    10_000
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WitValidateBoundaryRequest {
+    pub component_id: String,
+    #[serde(default = "default_wit_interface")]
+    pub interface_name: String,
+    #[serde(default = "default_wit_method")]
+    pub method_name: String,
+    #[serde(default)]
+    pub allowed_interfaces: Option<Vec<String>>,
+    #[serde(default)]
+    pub allowed_methods: Option<Vec<String>>,
+    #[serde(default)]
+    pub max_slice_bytes: Option<usize>,
+    #[serde(default)]
+    pub max_active_borrows: Option<usize>,
+    #[serde(default)]
+    pub access_mode: Option<String>,
+    #[serde(default)]
+    pub allocate_bytes: Option<usize>,
+    #[serde(default)]
+    pub payload_utf8: Option<String>,
+    #[serde(default)]
+    pub offset: Option<usize>,
+    #[serde(default)]
+    pub len: Option<usize>,
+    #[serde(default)]
+    pub auto_register_default: Option<bool>,
+    #[serde(default)]
+    pub simulate_attack: Option<String>,
+}
+
+fn default_wit_interface() -> String {
+    "hagibis:shm/zero-copy-bridge".to_string()
+}
+
+fn default_wit_method() -> String {
+    "submit-tensor".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WarmPoolStatusQuery {
+    #[serde(default)]
+    pub prewarm: Option<bool>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WarmPoolExecuteRequest {
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub prev_profile: Option<String>,
+    #[serde(default)]
+    pub prewarm_slots: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageHygieneAutoPruneRequest {
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+    #[serde(default = "default_auto_prune_threshold")]
+    pub threshold_pct: u8,
+    #[serde(default)]
+    pub usage_override_pct: Option<u8>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+fn default_auto_prune_threshold() -> u8 {
+    85
+}
+
 // ==============================================================================
 // 3. Axum Router & HTTP Handlers
 // ==============================================================================
@@ -712,6 +888,31 @@ pub fn create_enterprise_control_plane_router(enterprise: Arc<EnterpriseControlP
         )
         .route("/graphql/sdl", get(handle_polyglot_graphql_sdl))
         .route("/graphql", post(handle_polyglot_graphql_execute))
+        // Deep-Dive Architectural Hardening Pillars (MPSC Mojo SIMD, WIT Boundary, Warm Pool, 85% Hygiene)
+        .route(
+            "/api/v1/telemetry/mpsc/ingest",
+            post(handle_telemetry_mpsc_ingest),
+        )
+        .route(
+            "/api/v1/telemetry/mpsc/benchmark",
+            get(handle_telemetry_mpsc_benchmark),
+        )
+        .route(
+            "/api/v1/wasm/wit/validate-boundary",
+            post(handle_wasm_wit_validate_boundary),
+        )
+        .route(
+            "/api/v1/microvm/warm-pool/status",
+            get(handle_microvm_warm_pool_status),
+        )
+        .route(
+            "/api/v1/microvm/warm-pool/execute",
+            post(handle_microvm_warm_pool_execute),
+        )
+        .route(
+            "/api/v1/storage/hygiene/auto-prune",
+            post(handle_storage_hygiene_auto_prune),
+        )
         .with_state(enterprise)
 }
 
@@ -2603,4 +2804,465 @@ async fn handle_enterprise_copilot_swarm(
             "teams_adaptive_card": live_card,
         })),
     )
+}
+
+// ------------------------------------------------------------------------------
+// Deep-Dive Hardening Handlers (MPSC Mojo SIMD, WIT Boundary, Warm Pool, Hygiene)
+// ------------------------------------------------------------------------------
+
+fn now_epoch_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+fn parse_wit_access_mode(raw: Option<&str>) -> MemoryAccessMode {
+    match raw
+        .unwrap_or("read_write")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "read_only" | "readonly" | "ro" => MemoryAccessMode::ReadOnly,
+        "exclusive_write" | "exclusivewrite" | "ew" => MemoryAccessMode::ExclusiveWrite,
+        _ => MemoryAccessMode::ReadWrite,
+    }
+}
+
+fn wit_boundary_error_response(
+    mediator: &WitComponentMediator,
+    component_id: &str,
+    err: WitBoundaryError,
+) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "allowed": false,
+            "component_id": component_id,
+            "error": err.to_string(),
+            "violation_kind": err.violation_kind(),
+            "quarantined": mediator.is_component_quarantined(component_id),
+            "violation_count": mediator.violation_count(component_id),
+            "audit_incidents": mediator.inspect_boundary_audit(Some(component_id)),
+        })),
+    )
+}
+
+fn default_warm_pool_code(lang: &str) -> String {
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "python" | "py" => "print('WARM_POOL_READY')".to_string(),
+        "bash" | "sh" => "echo WARM_POOL_READY".to_string(),
+        _ => r#"(module (func (export "run") (result i32) (i32.const 42)))"#.to_string(),
+    }
+}
+
+async fn handle_telemetry_mpsc_ingest(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<MpscTelemetryIngestRequest>,
+) -> (StatusCode, Json<Value>) {
+    if req.metrics.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "metrics array must not be empty" })),
+        );
+    }
+
+    let base_ns = now_epoch_ns();
+    let timestamps_ns = match req.timestamps_ns {
+        Some(ts) => {
+            if ts.len() != req.metrics.len() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": format!(
+                            "timestampsNs length ({}) must match metrics length ({})",
+                            ts.len(),
+                            req.metrics.len()
+                        )
+                    })),
+                );
+            }
+            ts
+        }
+        None => (0..req.metrics.len())
+            .map(|idx| base_ns.saturating_add((idx as u64) * 1_000))
+            .collect(),
+    };
+
+    let mut pipeline = state.mpsc_telemetry_pipeline.lock().await;
+    let ingested_count = match pipeline.enqueue_telemetry_batch_zero_drop(
+        req.producer_id,
+        &req.metrics,
+        &timestamps_ns,
+    ) {
+        Ok(cnt) => cnt,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("{:?}", e) })),
+            );
+        }
+    };
+
+    let mut batch_reports = Vec::new();
+    let mut drained_count = 0usize;
+    if req.drain {
+        loop {
+            match pipeline.drain_and_govern_batch() {
+                Ok(report) => {
+                    if report.batch_count == 0 {
+                        break;
+                    }
+                    drained_count += report.batch_count;
+                    batch_reports.push(report);
+                }
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": format!("{:?}", e) })),
+                    );
+                }
+            }
+        }
+    }
+
+    let open_loop_health = pipeline.evaluate_open_loop_health(now_epoch_ns());
+    let executed_with_mojo = batch_reports
+        .last()
+        .map(|b| b.executed_with_mojo)
+        .unwrap_or(open_loop_health.executed_with_mojo);
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ingested_count": ingested_count,
+            "drained_count": drained_count,
+            "executed_with_mojo": executed_with_mojo,
+            "batch_reports": batch_reports,
+            "open_loop_health": open_loop_health,
+        })),
+    )
+}
+
+async fn handle_telemetry_mpsc_benchmark(
+    Query(q): Query<MpscBenchmarkQuery>,
+) -> (StatusCode, Json<Value>) {
+    let producers = q.producers.clamp(1, 8);
+    let total_target = q.events.clamp(producers, 2_000_000);
+    let events_per_producer = (total_target / producers).max(1);
+
+    match tokio::task::spawn_blocking(move || {
+        benchmark_mojo_simd_mpsc_1m_events(producers, events_per_producer)
+    })
+    .await
+    {
+        Ok(Ok(report)) => (StatusCode::OK, Json(serde_json::to_value(report).unwrap_or_default())),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("{:?}", e) })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("MPSC benchmark join failed: {}", e) })),
+        ),
+    }
+}
+
+async fn handle_wasm_wit_validate_boundary(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<WitValidateBoundaryRequest>,
+) -> (StatusCode, Json<Value>) {
+    if req.component_id.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "componentId must not be empty" })),
+        );
+    }
+
+    let access_mode = parse_wit_access_mode(req.access_mode.as_deref());
+    let should_register = req.allowed_interfaces.is_some()
+        || req.allowed_methods.is_some()
+        || (req.auto_register_default.unwrap_or(false)
+            && state
+                .wit_mediator
+                .registry()
+                .get_contract(&req.component_id)
+                .is_none());
+
+    if should_register {
+        let contract = WitInterfaceContract::new(
+            &req.component_id,
+            req.allowed_interfaces
+                .clone()
+                .unwrap_or_else(|| vec![req.interface_name.clone()]),
+            req.allowed_methods
+                .clone()
+                .unwrap_or_else(|| vec![req.method_name.clone()]),
+            req.max_slice_bytes.unwrap_or(64 * 1024),
+            req.max_active_borrows.unwrap_or(16),
+            access_mode,
+        );
+        state.wit_mediator.register_contract(contract);
+    }
+
+    let mut payload_offset = req.offset;
+    let mut payload_len = req.len;
+
+    let outcome = match req.simulate_attack.as_deref() {
+        Some("integer_overflow") => state.wit_mediator.validate_guest_host_transition(
+            &req.component_id,
+            &req.interface_name,
+            &req.method_name,
+            usize::MAX - 16,
+            64,
+            access_mode,
+        ),
+        Some("corrupt_redzone") => {
+            let alloc_len = req.allocate_bytes.unwrap_or(64).max(16);
+            match state
+                .wit_mediator
+                .allocate_guarded(&req.component_id, alloc_len, access_mode)
+            {
+                Ok(rec) => {
+                    payload_offset = Some(rec.payload_offset);
+                    payload_len = Some(rec.payload_len);
+                    if let Err(e) = state
+                        .wit_mediator
+                        .arena()
+                        .raw_linear_memory_write(rec.post_redzone_offset, &[0xFF])
+                    {
+                        Err(e)
+                    } else {
+                        state.wit_mediator.validate_guest_host_transition(
+                            &req.component_id,
+                            &req.interface_name,
+                            &req.method_name,
+                            rec.payload_offset,
+                            rec.payload_len,
+                            access_mode,
+                        )
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        }
+        _ if req.offset.is_some() || req.len.is_some() => {
+            state.wit_mediator.validate_guest_host_transition(
+                &req.component_id,
+                &req.interface_name,
+                &req.method_name,
+                req.offset.unwrap_or(0),
+                req.len.unwrap_or(0),
+                access_mode,
+            )
+        }
+        _ => {
+            let alloc_len = req
+                .allocate_bytes
+                .unwrap_or_else(|| req.payload_utf8.as_ref().map(|p| p.len().max(16)).unwrap_or(64))
+                .max(16);
+            match state
+                .wit_mediator
+                .allocate_guarded(&req.component_id, alloc_len, access_mode)
+            {
+                Ok(rec) => {
+                    payload_offset = Some(rec.payload_offset);
+                    payload_len = Some(rec.payload_len);
+                    if let Some(payload) = req.payload_utf8.as_deref() {
+                        if matches!(
+                            access_mode,
+                            MemoryAccessMode::ReadWrite | MemoryAccessMode::ExclusiveWrite
+                        ) {
+                            state.wit_mediator.write_validated_guest_slice(
+                                &req.component_id,
+                                &req.interface_name,
+                                &req.method_name,
+                                rec.payload_offset,
+                                payload.as_bytes(),
+                            )
+                        } else {
+                            state.wit_mediator.validate_guest_host_transition(
+                                &req.component_id,
+                                &req.interface_name,
+                                &req.method_name,
+                                rec.payload_offset,
+                                rec.payload_len,
+                                access_mode,
+                            )
+                        }
+                    } else {
+                        state.wit_mediator.validate_guest_host_transition(
+                            &req.component_id,
+                            &req.interface_name,
+                            &req.method_name,
+                            rec.payload_offset,
+                            rec.payload_len,
+                            access_mode,
+                        )
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        }
+    };
+
+    match outcome {
+        Ok(verdict) => match state.wit_mediator.verify_all_live_canaries() {
+            Ok(live_canaries_verified) => (
+                StatusCode::OK,
+                Json(json!({
+                    "allowed": verdict.allowed,
+                    "component_id": verdict.component_id,
+                    "verdict": verdict,
+                    "payload_offset": payload_offset,
+                    "payload_len": payload_len,
+                    "live_canaries_verified": live_canaries_verified,
+                    "quarantined": state.wit_mediator.is_component_quarantined(&req.component_id),
+                    "violation_count": state.wit_mediator.violation_count(&req.component_id),
+                    "audit_incidents": state.wit_mediator.inspect_boundary_audit(Some(&req.component_id)),
+                })),
+            ),
+            Err(err) => wit_boundary_error_response(&state.wit_mediator, &req.component_id, err),
+        },
+        Err(err) => wit_boundary_error_response(&state.wit_mediator, &req.component_id, err),
+    }
+}
+
+async fn handle_microvm_warm_pool_status(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Query(q): Query<WarmPoolStatusQuery>,
+) -> (StatusCode, Json<Value>) {
+    if q.prewarm.unwrap_or(false) {
+        let profile = q
+            .profile
+            .as_deref()
+            .map(WorkloadProfile::from_key)
+            .unwrap_or(WorkloadProfile::WasmAstComponent);
+        let count = q.count.unwrap_or(1).clamp(1, 4);
+        if let Err(e) = state.warm_pool.prewarm_profile_pool(&profile, count).await {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Warm pool prewarm failed: {}", e) })),
+            );
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(state.warm_pool.status()).unwrap_or_default()),
+    )
+}
+
+async fn handle_microvm_warm_pool_execute(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<WarmPoolExecuteRequest>,
+) -> (StatusCode, Json<Value>) {
+    let profile = req
+        .profile
+        .as_deref()
+        .map(WorkloadProfile::from_key)
+        .unwrap_or(WorkloadProfile::WasmAstComponent);
+    let prev_profile = req.prev_profile.as_deref().map(WorkloadProfile::from_key);
+    let lang = req
+        .lang
+        .unwrap_or_else(|| profile.default_language().to_string());
+    let code = req
+        .code
+        .unwrap_or_else(|| default_warm_pool_code(&lang));
+
+    if let Some(prewarm_count) = req.prewarm_slots.filter(|&n| n > 0) {
+        if let Err(e) = state
+            .warm_pool
+            .prewarm_profile_pool(&profile, prewarm_count.clamp(1, 4))
+            .await
+        {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Warm pool prewarm failed: {}", e) })),
+            );
+        }
+    }
+
+    match state
+        .warm_pool
+        .execute_on_predicted_warm_slot(&profile, &code, &lang, prev_profile.as_ref())
+        .await
+    {
+        Ok(outcome) => (StatusCode::OK, Json(serde_json::to_value(outcome).unwrap_or_default())),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Warm pool execution failed: {}", e) })),
+        ),
+    }
+}
+
+async fn handle_storage_hygiene_auto_prune(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<StorageHygieneAutoPruneRequest>,
+) -> (StatusCode, Json<Value>) {
+    let ws_script = state.workspace_root.join("scripts").join("build-hygiene.sh");
+    let script_path = if ws_script.exists() {
+        ws_script
+    } else {
+        PathBuf::from("/home/toshiba/hagibis/scripts/build-hygiene.sh")
+    };
+
+    if !script_path.exists() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": format!("build-hygiene.sh not found at {}", script_path.display())
+            })),
+        );
+    }
+
+    let threshold = req.threshold_pct.min(100);
+    let mut cmd = tokio::process::Command::new("bash");
+    cmd.arg(&script_path)
+        .arg("--auto-prune")
+        .arg("--auto-prune-threshold")
+        .arg(threshold.to_string());
+    if req.dry_run {
+        cmd.arg("--dry-run");
+    }
+    if req.force {
+        cmd.arg("--force");
+    }
+    cmd.arg("--json");
+
+    if let Some(usage_override) = req.usage_override_pct {
+        cmd.env("HGB_ROOT_USAGE_OVERRIDE", usage_override.min(100).to_string());
+    }
+
+    match cmd.output().await {
+        Ok(out) => {
+            let stdout_str = String::from_utf8_lossy(&out.stdout);
+            let stderr_str = String::from_utf8_lossy(&out.stderr);
+            match serde_json::from_str::<Value>(stdout_str.trim()) {
+                Ok(report) => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "dry_run": req.dry_run,
+                        "exit_code": out.status.code(),
+                        "script": script_path.to_string_lossy(),
+                        "report": report,
+                    })),
+                ),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "error": format!("Failed to parse build-hygiene.sh JSON output: {}", e),
+                        "exit_code": out.status.code(),
+                        "stdout": stdout_str.to_string(),
+                        "stderr": stderr_str.to_string(),
+                    })),
+                ),
+            }
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Failed to spawn build-hygiene.sh: {}", e) })),
+        ),
+    }
 }

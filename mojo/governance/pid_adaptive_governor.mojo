@@ -10,11 +10,14 @@
 #      - 2: OPEN (circuit tripped, throttling active)
 #      - 3: RECOVERY (stabilizing after trip)
 #   3. Zero-Copy SPSC Lock-Free Ring Buffer Ingestion (POSIX Shared Memory ABI).
-#   4. Clean C-ABI exports:
+#   4. Vectorized SIMD MPSC Batch Reduction & Holt-EWMA Open-Loop Stall Governor.
+#   5. Clean C-ABI exports:
 #      - hgb_mojo_pid_hysteresis_step
 #      - hgb_mojo_spsc_ring_drain
 #      - hgb_mojo_pid_get_state
 #      - hgb_mojo_pid_reset
+#      - hgb_mojo_mpsc_simd_batch_reduce
+#      - hgb_mojo_mpsc_simd_pid_govern
 # ==============================================================================
 
 from std.memory import Pointer
@@ -23,6 +26,9 @@ from std.math import abs, min, max
 
 comptime ImmOrigin = ImmUntrackedOrigin
 comptime MutOrigin = MutUntrackedOrigin
+comptime MPSC_SIMD_LANES: Int = 4
+comptime XOR_TS_MIX: UInt64 = 0x9E3779B97F4A7C15
+comptime XOR_SEQ_MIX: UInt64 = 0xBF58476D1CE4E5B9
 
 # PID Default Constants
 comptime PID_MAGIC_HEADER: Float64 = 1346980913.0 # 0x50494431 'PID1'
@@ -224,3 +230,283 @@ def hgb_mojo_spsc_ring_drain(shm_path: Pointer[c_char, ImmOrigin], max_records: 
 
     _ = external_call["munmap", Int32](addr, mmap_size)
     return Int32(to_drain)
+
+
+struct _SimdMpscBatchStats(TrivialRegisterPassable):
+    var total_sum: Float64
+    var max_metric: Float64
+    var min_seq: UInt64
+    var max_seq: UInt64
+    var max_ts_ns: UInt64
+    var xor_checksum: UInt64
+    var seq_gap: Bool
+
+    def __init__(
+        out self,
+        total_sum: Float64,
+        max_metric: Float64,
+        min_seq: UInt64,
+        max_seq: UInt64,
+        max_ts_ns: UInt64,
+        xor_checksum: UInt64,
+        seq_gap: Bool,
+    ):
+        self.total_sum = total_sum
+        self.max_metric = max_metric
+        self.min_seq = min_seq
+        self.max_seq = max_seq
+        self.max_ts_ns = max_ts_ns
+        self.xor_checksum = xor_checksum
+        self.seq_gap = seq_gap
+
+
+@always_inline
+def _simd_mpsc_reduce_core(
+    metrics_ptr: Pointer[Float64, ImmOrigin],
+    timestamps_ns_ptr: Pointer[UInt64, ImmOrigin],
+    seqs_ptr: Pointer[UInt64, ImmOrigin],
+    count: Int,
+) -> _SimdMpscBatchStats:
+    """Vectorized 4-wide SIMD batch reducer over telemetry metrics, timestamps, and sequences."""
+    var sum_vec = SIMD[DType.float64, MPSC_SIMD_LANES](0.0)
+    var max_vec = SIMD[DType.float64, MPSC_SIMD_LANES](metrics_ptr[unsafe_offset=0])
+    var min_seq_vec = SIMD[DType.uint64, MPSC_SIMD_LANES](seqs_ptr[unsafe_offset=0])
+    var max_seq_vec = SIMD[DType.uint64, MPSC_SIMD_LANES](seqs_ptr[unsafe_offset=0])
+    var max_ts_vec = SIMD[DType.uint64, MPSC_SIMD_LANES](timestamps_ns_ptr[unsafe_offset=0])
+    var xor_vec = SIMD[DType.uint64, MPSC_SIMD_LANES](0)
+
+    var ts_mix_vec = SIMD[DType.uint64, MPSC_SIMD_LANES](XOR_TS_MIX)
+    var seq_mix_vec = SIMD[DType.uint64, MPSC_SIMD_LANES](XOR_SEQ_MIX)
+
+    var i = 0
+    while i + MPSC_SIMD_LANES <= count:
+        var vm = metrics_ptr.unsafe_offset(i).unsafe_load[width=MPSC_SIMD_LANES]()
+        var vt = timestamps_ns_ptr.unsafe_offset(i).unsafe_load[width=MPSC_SIMD_LANES]()
+        var vs = seqs_ptr.unsafe_offset(i).unsafe_load[width=MPSC_SIMD_LANES]()
+
+        sum_vec += vm
+        max_vec = max(max_vec, vm)
+        min_seq_vec = min(min_seq_vec, vs)
+        max_seq_vec = max(max_seq_vec, vs)
+        max_ts_vec = max(max_ts_vec, vt)
+
+        var vm_bits = vm.to_bits().cast[DType.uint64]()
+        xor_vec ^= vm_bits ^ (vt * ts_mix_vec) ^ (vs * seq_mix_vec)
+        i += MPSC_SIMD_LANES
+
+    var total_sum = sum_vec.reduce_add()
+    var max_val = max_vec.reduce_max()
+    var min_seq = min_seq_vec.reduce_min()
+    var max_seq = max_seq_vec.reduce_max()
+    var max_ts = max_ts_vec.reduce_max()
+    var xor_checksum = xor_vec[0] ^ xor_vec[1] ^ xor_vec[2] ^ xor_vec[3]
+
+    while i < count:
+        var m = metrics_ptr[unsafe_offset=i]
+        var t = timestamps_ns_ptr[unsafe_offset=i]
+        var s = seqs_ptr[unsafe_offset=i]
+
+        total_sum += m
+        if m > max_val:
+            max_val = m
+        if s < min_seq:
+            min_seq = s
+        if s > max_seq:
+            max_seq = s
+        if t > max_ts:
+            max_ts = t
+
+        var m_bits = UInt64(SIMD[DType.float64, 1](m).to_bits())
+        xor_checksum ^= m_bits ^ (t * XOR_TS_MIX) ^ (s * XOR_SEQ_MIX)
+        i += 1
+
+    # Detect intra-batch sequence gap or out-of-order/duplicate ticket in 4-wide SIMD
+    var seq_gap = (max_seq - min_seq) != UInt64(count - 1)
+    if not seq_gap and count > 1:
+        var one_vec = SIMD[DType.uint64, MPSC_SIMD_LANES](1)
+        var j = 1
+        while j + MPSC_SIMD_LANES <= count:
+            var s_cur = seqs_ptr.unsafe_offset(j).unsafe_load[width=MPSC_SIMD_LANES]()
+            var s_prev = seqs_ptr.unsafe_offset(j - 1).unsafe_load[width=MPSC_SIMD_LANES]()
+            var eq_mask = s_cur.eq(s_prev + one_vec)
+            if not eq_mask.reduce_and():
+                seq_gap = True
+                break
+            j += MPSC_SIMD_LANES
+        while j < count and not seq_gap:
+            if seqs_ptr[unsafe_offset=j] != seqs_ptr[unsafe_offset=j - 1] + 1:
+                seq_gap = True
+                break
+            j += 1
+
+    return _SimdMpscBatchStats(
+        total_sum,
+        max_val,
+        min_seq,
+        max_seq,
+        max_ts,
+        xor_checksum,
+        seq_gap,
+    )
+
+
+@export("hgb_mojo_mpsc_simd_batch_reduce")
+def hgb_mojo_mpsc_simd_batch_reduce(
+    metrics_ptr: Pointer[Float64, ImmOrigin],
+    timestamps_ns_ptr: Pointer[UInt64, ImmOrigin],
+    seqs_ptr: Pointer[UInt64, ImmOrigin],
+    count: Int,
+    out_sum: Pointer[Float64, MutOrigin],
+    out_max: Pointer[Float64, MutOrigin],
+    out_min_seq: Pointer[UInt64, MutOrigin],
+    out_max_seq: Pointer[UInt64, MutOrigin],
+    out_xor_checksum: Pointer[UInt64, MutOrigin],
+) abi("C") -> Int32:
+    """Vectorized 4-wide SIMD telemetry batch reduction with scalar tail handling.
+
+    Computes metric sum, maximum anomaly spike, monotonic min/max sequence bounds,
+    and a 64-bit lane-reduced XOR integrity digest over metrics, timestamps, and sequences.
+    """
+    if count < 0:
+        return -1
+    if (
+        Int(out_sum) == 0
+        or Int(out_max) == 0
+        or Int(out_min_seq) == 0
+        or Int(out_max_seq) == 0
+        or Int(out_xor_checksum) == 0
+    ):
+        return -2
+
+    if count == 0:
+        out_sum[unsafe_offset=0] = 0.0
+        out_max[unsafe_offset=0] = 0.0
+        out_min_seq[unsafe_offset=0] = 0
+        out_max_seq[unsafe_offset=0] = 0
+        out_xor_checksum[unsafe_offset=0] = 0
+        return 0
+
+    if Int(metrics_ptr) == 0 or Int(timestamps_ns_ptr) == 0 or Int(seqs_ptr) == 0:
+        return -2
+
+    var stats = _simd_mpsc_reduce_core(metrics_ptr, timestamps_ns_ptr, seqs_ptr, count)
+    out_sum[unsafe_offset=0] = stats.total_sum
+    out_max[unsafe_offset=0] = stats.max_metric
+    out_min_seq[unsafe_offset=0] = stats.min_seq
+    out_max_seq[unsafe_offset=0] = stats.max_seq
+    out_xor_checksum[unsafe_offset=0] = stats.xor_checksum
+    return Int32(count)
+
+
+@export("hgb_mojo_mpsc_simd_pid_govern")
+def hgb_mojo_mpsc_simd_pid_govern(
+    metrics_ptr: Pointer[Float64, ImmOrigin],
+    timestamps_ns_ptr: Pointer[UInt64, ImmOrigin],
+    seqs_ptr: Pointer[UInt64, ImmOrigin],
+    count: Int,
+    alpha: Float64,
+    beta: Float64,
+    stall_timeout_ns: UInt64,
+    prev_consumer_ts_ns: UInt64,
+    out_ewma_level: Pointer[Float64, MutOrigin],
+    out_trend: Pointer[Float64, MutOrigin],
+    out_pid_output: Pointer[Float64, MutOrigin],
+    out_circuit_state: Pointer[Int32, MutOrigin],
+    out_stall_detected: Pointer[Int32, MutOrigin],
+) abi("C") -> Int32:
+    """Reduces an MPSC telemetry batch in 4-wide SIMD and executes Holt-EWMA predictive
+    anti-windup PID control plus open-loop stall and sequence discontinuity guarding.
+    """
+    if count < 0:
+        return -1
+    if (
+        Int(out_ewma_level) == 0
+        or Int(out_trend) == 0
+        or Int(out_pid_output) == 0
+        or Int(out_circuit_state) == 0
+        or Int(out_stall_detected) == 0
+    ):
+        return -2
+
+    if count == 0:
+        out_pid_output[unsafe_offset=0] = 0.0
+        out_stall_detected[unsafe_offset=0] = 0
+        return 0
+
+    if Int(metrics_ptr) == 0 or Int(timestamps_ns_ptr) == 0 or Int(seqs_ptr) == 0:
+        return -2
+
+    var stats = _simd_mpsc_reduce_core(metrics_ptr, timestamps_ns_ptr, seqs_ptr, count)
+    var latest_ts_ns = stats.max_ts_ns
+
+    var time_stalled = False
+    if prev_consumer_ts_ns > 0 and stall_timeout_ns > 0 and latest_ts_ns > prev_consumer_ts_ns:
+        if (latest_ts_ns - prev_consumer_ts_ns) > stall_timeout_ns:
+            time_stalled = True
+
+    var stall_detected: Int32 = 1 if (time_stalled or stats.seq_gap) else 0
+
+    var clamped_alpha = min(max(alpha, 0.001), 1.0)
+    var clamped_beta = min(max(beta, 0.001), 1.0)
+    var batch_mean = stats.total_sum / Float64(count)
+    var batch_signal = 0.7 * batch_mean + 0.3 * stats.max_metric
+
+    var prev_level = out_ewma_level[unsafe_offset=0]
+    var prev_trend = out_trend[unsafe_offset=0]
+    var prev_state = out_circuit_state[unsafe_offset=0]
+
+    var level: Float64
+    var trend: Float64
+    if prev_consumer_ts_ns == 0 and prev_level == 0.0 and prev_trend == 0.0 and prev_state == 0:
+        level = batch_signal
+        trend = 0.0
+    else:
+        level = clamped_alpha * batch_signal + (1.0 - clamped_alpha) * (prev_level + prev_trend)
+        trend = clamped_beta * (level - prev_level) + (1.0 - clamped_beta) * prev_trend
+
+    var dt_s: Float64 = 0.01
+    if prev_consumer_ts_ns > 0 and latest_ts_ns > prev_consumer_ts_ns:
+        dt_s = min(max(Float64(latest_ts_ns - prev_consumer_ts_ns) * 1e-9, 0.001), 1.0)
+
+    var p_term = DEFAULT_KP * level
+    var integral_acc = (prev_level + level) * 0.5 * dt_s + prev_trend * dt_s
+    integral_acc = min(max(integral_acc, INTEGRAL_MIN_CLAMP), INTEGRAL_MAX_CLAMP)
+    var i_term = DEFAULT_KI * integral_acc
+    var d_term = DEFAULT_KD * trend
+    var pid_output = p_term + i_term + d_term
+
+    if stall_detected != 0 and abs(pid_output) < 2.5:
+        pid_output = 2.5 if pid_output >= 0.0 else -2.5
+
+    var cur_state = prev_state
+    var err_magnitude = abs(pid_output)
+    if stall_detected != 0:
+        cur_state = 2 # OPEN (Immediate trip on open-loop stall or sequence gap)
+    else:
+        if cur_state == 0: # CLOSED
+            if err_magnitude >= 2.5:
+                cur_state = 2
+            elif err_magnitude >= 1.0:
+                cur_state = 1
+        elif cur_state == 1: # HALF_OPEN
+            if err_magnitude >= 2.5:
+                cur_state = 2
+            elif err_magnitude < 0.5:
+                cur_state = 0
+        elif cur_state == 2: # OPEN
+            if err_magnitude < 1.5:
+                cur_state = 3 # RECOVERY
+        elif cur_state == 3: # RECOVERY
+            if err_magnitude < 0.5:
+                cur_state = 0 # CLOSED
+            elif err_magnitude >= 2.5:
+                cur_state = 2 # OPEN
+        else:
+            cur_state = 0
+
+    out_ewma_level[unsafe_offset=0] = level
+    out_trend[unsafe_offset=0] = trend
+    out_pid_output[unsafe_offset=0] = pid_output
+    out_circuit_state[unsafe_offset=0] = cur_state
+    out_stall_detected[unsafe_offset=0] = stall_detected
+    return Int32(count)

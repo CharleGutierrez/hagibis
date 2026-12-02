@@ -1200,6 +1200,19 @@ impl HagibisDaemon {
             self.state.enterprise_control.eviction_daemon.config().cold_tier_root.display(),
         );
 
+        // Start Weakness C Daemon: Predictive SQLite Execution-Graph MicroVM Warm Pool Replenisher
+        let (_warm_pool_shutdown_tx, warm_pool_shutdown_rx) = tokio::sync::watch::channel(false);
+        let _warm_pool_daemon_handle = self
+            .state
+            .enterprise_control
+            .warm_pool
+            .spawn_warm_pool_daemon_with_shutdown(warm_pool_shutdown_rx);
+        println!(
+            "🔥 Predictive MicroVM Warm Pool Daemon active (db={}, profiles={})",
+            self.state.enterprise_control.warm_pool.config().db_path.display(),
+            self.state.enterprise_control.warm_pool.config().initial_profiles.len(),
+        );
+
         #[cfg(unix)]
         let mut sigterm = signal(SignalKind::terminate())?;
 

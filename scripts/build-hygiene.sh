@@ -22,6 +22,14 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd || echo "/home/toshiba/hagibis")"
+WORKSPACE_EXPLICIT=false
+TARGET_EXPLICIT=false
+SCOPED_RUN=false
+if [ -n "${HGB_WORKSPACE_ROOT:-}" ]; then
+    WORKSPACE_ROOT="$HGB_WORKSPACE_ROOT"
+    WORKSPACE_EXPLICIT=true
+    SCOPED_RUN=true
+fi
 
 # Target directories to inspect (enforce native POSIX ext4 / NVMe / /dev/shm)
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/var/tmp/hagibis-target}"
@@ -39,9 +47,20 @@ export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-10G}"
 FAST_SCRATCH_DIR="${FAST_SCRATCH_DIR:-/dev/shm/hagibis-scratch}"
 HOME_SCRATCH_DIR="${HOME}/.cache/hagibis/scratch"
 LEXAR_BACKUP_DIR="/media/toshiba/Lexar/cold-backup"
+LEXAR_SCRATCH_DIR="${LEXAR_SCRATCH_DIR:-/media/toshiba/Lexar/scratch}"
+
+# Auxiliary media & offload configuration
+AUX_ROOT="${HGB_AUX_ROOT:-/media/toshiba/Lexar}"
+AUX_TARGET=""
+AUX_TARGET_EXPLICIT=false
+LEDGER_FILE=""
+LEDGER_EXPLICIT=false
+STALE_MINS="${HGB_STALE_MINS:-60}"
 
 # Thresholds
 DISK_ALARM_THRESHOLD_PERCENT=80
+AUTO_PRUNE_THRESHOLD_PERCENT="${HGB_AUTO_PRUNE_THRESHOLD:-85}"
+AUTO_PRUNE_THRESHOLD_EXPLICIT=false
 PRUNE_DAYS=7
 PRUNE_HOURS_GC=48
 TARGET_QUOTA_MB=15360 # 15 GB quota for target directories
@@ -49,7 +68,33 @@ TARGET_QUOTA_MB=15360 # 15 GB quota for target directories
 # Modes & options
 MODE="all"
 JSON_OUTPUT=false
+QUIET_OUTPUT=false
 FORCE_GC=false
+DRY_RUN=false
+DRY_RUN_EXPLICIT=false
+APPLY_MODE=false
+CRON_FILE=""
+
+# Runtime telemetry state
+ROOT_TOTAL_GB=0
+ROOT_USED_GB=0
+ROOT_AVAIL_GB=0
+ROOT_PERCENT=0
+HOME_TOTAL_GB=0
+HOME_USED_GB=0
+HOME_AVAIL_GB=0
+HOME_PERCENT=0
+MAX_UTIL_PERCENT=0
+IS_ALARM=false
+ABOVE_AUTO_PRUNE_THRESHOLD=false
+AUTO_PRUNE_85_TRIGGERED=false
+OFFLOAD_SCRIPT_INVOKED=false
+OFFLOAD_CANDIDATES=0
+OFFLOAD_OFFLOADED_COUNT=0
+OFFLOAD_RECLAIMED_BYTES=0
+OFFLOAD_DRY_RUN=false
+OFFLOAD_JSON_REPORT=""
+BUILD_HYGIENE_STATUS="success"
 
 show_help() {
     cat <<EOF
@@ -58,92 +103,234 @@ Hagibis Storage & Build Hygiene Manager (Pillar 5)
 Usage: $(basename "$0") [OPTIONS]
 
 Options:
-  --check            Check filesystem statvfs usage & target footprints without deletion.
-  --clean-tiered     Offload & prune heavy target/ dirs & LanceDB indexes from root to NVMe/storage.
-  --gc, --auto-prune Execute automated garbage collection if disk utilization exceeds ${DISK_ALARM_THRESHOLD_PERCENT}%.
-                     Prunes stale debug artifacts in \$CARGO_TARGET_DIR/debug (keeps release intact),
-                     deletes .fingerprint and incremental caches > 48h, and compacts LanceDB caches.
-  --force            Force execution of garbage collection regardless of current disk usage threshold.
-  --clean-cache      Purge volatile /tmp build artifacts (/tmp/cargo*, /tmp/pgo*, /tmp/bolt*).
-  --prune-targets    Prune build artifacts older than ${PRUNE_DAYS} days from target directories.
-  --compact-lancedb  Compact LanceDB vector stores and clean stale vector index caches.
-  --setup-systemd    Install & enable systemd user service and hourly timer (~/.config/systemd/user).
-  --migrate-ext4     Migrate/clone repository to native ext4 at /home/toshiba/hagibis with cold backup remotes.
-  --verify-ext4      Verify ext4 POSIX symlinks, file locking (flock), and atomic transactions.
-  --sccache-status   Detect sccache installation, verify SCCACHE_DIR and report cache stats.
-  --storage-hygiene  Execute full storage hygiene audit, sccache setup, and target quota pruning.
-  --prepare-scratch  Create and verify scratch space at ${LEXAR_SCRATCH_DIR}.
-  --all              Execute full hygiene pipeline (check, sccache, prune, clean, scratch). (Default)
-  --self-heal-build  Execute hygiene audit, trap cargo build errors & trigger autonomous self-healing.
-  --json             Emit telemetry and status summary as JSON.
-  -h, --help         Show this help message.
+  --check                        Check filesystem statvfs usage & target footprints without deletion.
+  --clean-tiered                 Offload & prune heavy target/ dirs & LanceDB indexes from root to NVMe/storage.
+  --gc, --auto-prune,            Execute automated offload + garbage collection when disk utilization crosses
+    --auto-prune-85              --auto-prune-threshold (default: ${AUTO_PRUNE_THRESHOLD_PERCENT}%, telemetry alarm: ${DISK_ALARM_THRESHOLD_PERCENT}%).
+                                 Invokes offload-non-transient-artifacts.sh, prunes stale debug artifacts
+                                 (keeping release intact), .fingerprint/incremental > 48h, and LanceDB caches.
+  --auto-prune-threshold <PCT>   Override auto-prune trigger percentage (default: 85, env: HGB_AUTO_PRUNE_THRESHOLD).
+  --threshold <PCT>              Override telemetry alarm threshold percentage (default: ${DISK_ALARM_THRESHOLD_PERCENT}).
+  --dry-run                      Report planned offload & GC actions without modifying filesystem.
+  --apply                        Apply artifact offloading to auxiliary storage when threshold is exceeded.
+  --aux-root <DIR>               Auxiliary external media mountpoint (default: /media/toshiba/Lexar).
+  --aux-target <DIR>             Auxiliary target directory (default: <aux-root>/hagibis/target).
+  --ledger <PATH>                Offload JSONL ledger path (default: <aux-target>/aux_offload_ledger.jsonl).
+  --stale-mins <N>               Stale age in minutes passed to offload script (default: 60).
+  --workspace <DIR>              Scope workspace root (for isolated runs/tests).
+  --target-dir <DIR>             Scope Cargo target root (for isolated runs/tests).
+  --force                        Force execution of offload & garbage collection regardless of usage threshold.
+  --clean-cache                  Purge volatile /tmp build artifacts (/tmp/cargo*, /tmp/pgo*, /tmp/bolt*).
+  --prune-targets                Prune build artifacts older than ${PRUNE_DAYS} days from target directories.
+  --compact-lancedb              Compact LanceDB vector stores and clean stale vector index caches.
+  --print-cron                   Print production crontab entries for autonomous disk hygiene.
+  --setup-cron                   Idempotently install/update cron entries (# HAGIBIS-AUTONOMOUS-DISK-HYGIENE).
+  --cron-file <PATH>             Target crontab file for --setup-cron instead of user's live crontab.
+  --setup-systemd                Install & enable systemd user service and hourly monotonic timer.
+  --migrate-ext4                 Migrate/clone repository to native ext4 at /home/toshiba/hagibis with cold backup remotes.
+  --verify-ext4                  Verify ext4 POSIX symlinks, file locking (flock), and atomic transactions.
+  --sccache-status               Detect sccache installation, verify SCCACHE_DIR and report cache stats.
+  --storage-hygiene              Execute full storage hygiene audit, sccache setup, and target quota pruning.
+  --prepare-scratch              Create and verify scratch space at ${LEXAR_SCRATCH_DIR}.
+  --all                          Execute full hygiene pipeline (check, sccache, prune, clean, scratch). (Default)
+  --self-heal-build              Execute hygiene audit, trap cargo build errors & trigger autonomous self-healing.
+  --quiet                        Suppress non-error banner and informational output.
+  --json                         Emit telemetry and status summary as JSON.
+  -h, --help                     Show this help message.
 EOF
 }
 
-for arg in "$@"; do
-    case "$arg" in
+while [[ $# -gt 0 ]]; do
+    case "$1" in
         --check)
             MODE="check"
+            shift
             ;;
         --gc|--auto-prune)
             MODE="gc"
+            shift
+            ;;
+        --auto-prune-85)
+            MODE="gc"
+            if [ "$AUTO_PRUNE_THRESHOLD_EXPLICIT" = false ]; then
+                AUTO_PRUNE_THRESHOLD_PERCENT=85
+            fi
+            shift
+            ;;
+        --auto-prune-threshold)
+            if [ $# -lt 2 ]; then
+                echo "[ERROR] --auto-prune-threshold requires an integer argument" >&2
+                exit 2
+            fi
+            AUTO_PRUNE_THRESHOLD_PERCENT="$2"
+            AUTO_PRUNE_THRESHOLD_EXPLICIT=true
+            shift 2
+            ;;
+        --threshold)
+            if [ $# -lt 2 ]; then
+                echo "[ERROR] --threshold requires an integer argument" >&2
+                exit 2
+            fi
+            DISK_ALARM_THRESHOLD_PERCENT="$2"
+            shift 2
+            ;;
+        --dry-run)
+            DRY_RUN=true
+            DRY_RUN_EXPLICIT=true
+            shift
+            ;;
+        --apply)
+            APPLY_MODE=true
+            if [ "$DRY_RUN_EXPLICIT" = false ]; then
+                DRY_RUN=false
+            fi
+            shift
+            ;;
+        --aux-root)
+            AUX_ROOT="$2"
+            shift 2
+            ;;
+        --aux-target)
+            AUX_TARGET="$2"
+            AUX_TARGET_EXPLICIT=true
+            shift 2
+            ;;
+        --ledger)
+            LEDGER_FILE="$2"
+            LEDGER_EXPLICIT=true
+            shift 2
+            ;;
+        --stale-mins)
+            STALE_MINS="$2"
+            shift 2
+            ;;
+        --workspace)
+            WORKSPACE_ROOT="$2"
+            WORKSPACE_EXPLICIT=true
+            SCOPED_RUN=true
+            shift 2
+            ;;
+        --target-dir)
+            CARGO_TARGET_DIR="$2"
+            TARGET_EXPLICIT=true
+            SCOPED_RUN=true
+            shift 2
             ;;
         --force)
             FORCE_GC=true
+            shift
             ;;
         --clean-tiered)
             MODE="clean-tiered"
+            shift
             ;;
         --clean-cache)
             MODE="clean-cache"
+            shift
             ;;
         --prune-targets)
             MODE="prune-targets"
+            shift
             ;;
         --compact-lancedb)
             MODE="compact-lancedb"
+            shift
+            ;;
+        --print-cron)
+            MODE="print-cron"
+            shift
+            ;;
+        --setup-cron)
+            MODE="setup-cron"
+            shift
+            ;;
+        --cron-file)
+            CRON_FILE="$2"
+            shift 2
             ;;
         --setup-systemd)
             MODE="setup-systemd"
+            shift
             ;;
         --migrate-ext4)
             MODE="migrate-ext4"
+            shift
             ;;
         --verify-ext4)
             MODE="verify-ext4"
+            shift
             ;;
         --sccache-status)
             MODE="sccache-status"
+            shift
             ;;
         --storage-hygiene)
             MODE="storage-hygiene"
+            shift
             ;;
         --prepare-scratch)
             MODE="prepare-scratch"
+            shift
             ;;
         --all)
             MODE="all"
+            shift
             ;;
         --self-heal-build)
             MODE="self-heal-build"
+            shift
+            ;;
+        --quiet|-q)
+            QUIET_OUTPUT=true
+            shift
             ;;
         --json)
             JSON_OUTPUT=true
+            shift
             ;;
         -h|--help)
             show_help
             exit 0
             ;;
         *)
-            echo "[ERROR] Unknown option: $arg" >&2
-            show_help
+            echo "[ERROR] Unknown option: $1" >&2
+            show_help >&2
             exit 1
             ;;
     esac
 done
 
-# ANSI color codes (disabled if JSON mode)
-if [ "$JSON_OUTPUT" = true ]; then
+if ! [[ "$DISK_ALARM_THRESHOLD_PERCENT" =~ ^[0-9]+$ ]] || [ "$DISK_ALARM_THRESHOLD_PERCENT" -gt 100 ]; then
+    echo "[ERROR] --threshold must be an integer percentage 0..100, got '$DISK_ALARM_THRESHOLD_PERCENT'" >&2
+    exit 2
+fi
+if ! [[ "$AUTO_PRUNE_THRESHOLD_PERCENT" =~ ^[0-9]+$ ]] || [ "$AUTO_PRUNE_THRESHOLD_PERCENT" -gt 100 ]; then
+    echo "[ERROR] --auto-prune-threshold must be an integer percentage 0..100, got '$AUTO_PRUNE_THRESHOLD_PERCENT'" >&2
+    exit 2
+fi
+if ! [[ "$STALE_MINS" =~ ^[0-9]+$ ]]; then
+    echo "[ERROR] --stale-mins must be a non-negative integer, got '$STALE_MINS'" >&2
+    exit 2
+fi
+
+if [ "$WORKSPACE_EXPLICIT" = true ]; then
+    LOCAL_TARGET_DIR="${WORKSPACE_ROOT%/}/target"
+fi
+if [ "$SCOPED_RUN" = true ]; then
+    EXTERNAL_TARGET_DIR="$CARGO_TARGET_DIR"
+    TMP_TARGET_DIR="$CARGO_TARGET_DIR"
+    HOME_TARGET_DIR="$CARGO_TARGET_DIR"
+fi
+if [ "$AUX_TARGET_EXPLICIT" = false ]; then
+    AUX_TARGET="${AUX_ROOT%/}/hagibis/target"
+fi
+if [ "$LEDGER_EXPLICIT" = false ]; then
+    LEDGER_FILE="${AUX_TARGET%/}/aux_offload_ledger.jsonl"
+fi
+OFFLOAD_DRY_RUN="$DRY_RUN"
+
+# ANSI color codes (disabled if JSON or quiet mode)
+if [ "$JSON_OUTPUT" = true ] || [ "$QUIET_OUTPUT" = true ]; then
     RED=""
     GREEN=""
     YELLOW=""
@@ -158,6 +345,10 @@ else
     BOLD="\033[1m"
     RESET="\033[0m"
 fi
+
+should_log_human() {
+    [ "$JSON_OUTPUT" != true ] && [ "$QUIET_OUTPUT" != true ]
+}
 
 # ------------------------------------------------------------------------------
 # 1. Real statvfs Disk Utilization Check for Root (/) and Home ($HOME)
@@ -223,17 +414,46 @@ print(json.dumps(stats))
         HOME_PERCENT=$(echo "$home_line" | awk '{gsub("%","",$5); print $5}')
     fi
 
+    # Align live percentage check with POSIX `df -P /` unless overridden for simulation/testing
+    local root_override="${HGB_ROOT_USAGE_OVERRIDE:-${ROOT_USAGE_OVERRIDE:-}}"
+    if [ -n "$root_override" ]; then
+        if ! [[ "$root_override" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "[ERROR] Invalid root usage override: '$root_override'" >&2
+            exit 2
+        fi
+        ROOT_PERCENT="$root_override"
+        if [ -n "${HGB_HOME_USAGE_OVERRIDE:-}" ]; then
+            HOME_PERCENT="${HGB_HOME_USAGE_OVERRIDE}"
+        else
+            HOME_PERCENT="$root_override"
+        fi
+    else
+        local df_root_pct df_home_pct
+        df_root_pct=$(df -P / 2>/dev/null | awk 'NR==2 {gsub("%","",$5); print $5}' || true)
+        if [[ "$df_root_pct" =~ ^[0-9]+$ ]]; then
+            ROOT_PERCENT="$df_root_pct"
+        fi
+        df_home_pct=$(df -P "$home_path" 2>/dev/null | awk 'NR==2 {gsub("%","",$5); print $5}' || true)
+        if [[ "$df_home_pct" =~ ^[0-9]+$ ]]; then
+            HOME_PERCENT="$df_home_pct"
+        fi
+    fi
+
     # Determine maximum utilization between root and home
     MAX_UTIL_PERCENT=$(python3 -c "print(max(float('$ROOT_PERCENT'), float('$HOME_PERCENT')))" 2>/dev/null || echo "$ROOT_PERCENT")
     IS_ALARM=false
     if python3 -c "import sys; sys.exit(0 if float('$MAX_UTIL_PERCENT') >= float('$DISK_ALARM_THRESHOLD_PERCENT') else 1)" 2>/dev/null; then
         IS_ALARM=true
     fi
+    ABOVE_AUTO_PRUNE_THRESHOLD=false
+    if python3 -c "import sys; sys.exit(0 if float('$MAX_UTIL_PERCENT') >= float('$AUTO_PRUNE_THRESHOLD_PERCENT') else 1)" 2>/dev/null; then
+        ABOVE_AUTO_PRUNE_THRESHOLD=true
+    fi
 
     local lexar_info="N/A"
-    if [ -d "/media/toshiba/Lexar" ]; then
+    if [ -d "$AUX_ROOT" ]; then
         local lexar_line
-        lexar_line=$(df -Pk /media/toshiba/Lexar 2>/dev/null | awk 'NR==2' || true)
+        lexar_line=$(df -Pk "$AUX_ROOT" 2>/dev/null | awk 'NR==2' || true)
         if [ -n "$lexar_line" ]; then
             local l_used_pct l_avail_kb
             l_used_pct=$(echo "$lexar_line" | awk '{gsub("%","",$5); print $5}')
@@ -242,21 +462,23 @@ print(json.dumps(stats))
         fi
     fi
 
-    if [ "$JSON_OUTPUT" != true ]; then
+    if should_log_human; then
         echo -e "${BLUE}======================================================================${RESET}"
         echo -e "${BOLD} Hagibis Storage & Build Hygiene: statvfs Filesystem Audit${RESET}"
         echo -e "${BLUE}======================================================================${RESET}"
         echo -e " Root Filesystem (/):    Total: ${ROOT_TOTAL_GB} GB | Used: ${ROOT_USED_GB} GB | Avail: ${ROOT_AVAIL_GB} GB | ${BOLD}${ROOT_PERCENT}%${RESET}"
         echo -e " Home Directory ($home_path): Total: ${HOME_TOTAL_GB} GB | Used: ${HOME_USED_GB} GB | Avail: ${HOME_AVAIL_GB} GB | ${BOLD}${HOME_PERCENT}%${RESET}"
-        echo -e " External Lexar Drive:   ${lexar_info}"
-        echo -e " Alarm Threshold:        ${DISK_ALARM_THRESHOLD_PERCENT}%"
+        echo -e " Aux Media (${AUX_ROOT}): ${lexar_info}"
+        echo -e " Alarm Threshold:        ${DISK_ALARM_THRESHOLD_PERCENT}% | Auto-Prune Threshold: ${AUTO_PRUNE_THRESHOLD_PERCENT}%"
         echo ""
 
-        if [ "$IS_ALARM" = true ]; then
-            echo -e "${RED}${BOLD}[ALARM] Disk utilization (${MAX_UTIL_PERCENT}%) exceeds ${DISK_ALARM_THRESHOLD_PERCENT}% threshold!${RESET}"
-            echo -e "${YELLOW}[ACTION] High priority: Pruning stale debug artifacts, 48h caches & compacting LanceDB...${RESET}"
+        if [ "$ABOVE_AUTO_PRUNE_THRESHOLD" = true ]; then
+            echo -e "${RED}${BOLD}[CRITICAL] Disk utilization (${MAX_UTIL_PERCENT}%) meets/exceeds ${AUTO_PRUNE_THRESHOLD_PERCENT}% auto-prune threshold!${RESET}"
+            echo -e "${YELLOW}[ACTION] High priority: Invoking artifact offload + pruning stale debug artifacts, 48h caches & compacting LanceDB...${RESET}"
+        elif [ "$IS_ALARM" = true ]; then
+            echo -e "${YELLOW}${BOLD}[ALARM] Disk utilization (${MAX_UTIL_PERCENT}%) exceeds ${DISK_ALARM_THRESHOLD_PERCENT}% telemetry threshold (< ${AUTO_PRUNE_THRESHOLD_PERCENT}% auto-prune).${RESET}"
         else
-            echo -e "${GREEN}[OK] Disk headroom is optimal (${MAX_UTIL_PERCENT}% < ${DISK_ALARM_THRESHOLD_PERCENT}% threshold).${RESET}"
+            echo -e "${GREEN}[OK] Disk headroom is optimal (${MAX_UTIL_PERCENT}% < ${DISK_ALARM_THRESHOLD_PERCENT}% alarm / ${AUTO_PRUNE_THRESHOLD_PERCENT}% auto-prune).${RESET}"
         fi
     fi
 }
@@ -265,11 +487,13 @@ print(json.dumps(stats))
 # 2. Automated Sccache Detection & Configuration
 # ------------------------------------------------------------------------------
 setup_sccache() {
-    mkdir -p "$SCCACHE_DIR"
+    if [ "$DRY_RUN" != true ]; then
+        mkdir -p "$SCCACHE_DIR"
+    fi
     local sccache_bin
     sccache_bin=$(command -v sccache 2>/dev/null || true)
 
-    if [ "$JSON_OUTPUT" != true ]; then
+    if should_log_human; then
         echo ""
         echo -e "${BLUE}======================================================================${RESET}"
         echo -e "${BOLD} Automated Sccache Compilation Cache Management${RESET}"
@@ -280,13 +504,13 @@ setup_sccache() {
 
     if [ -n "$sccache_bin" ]; then
         export RUSTC_WRAPPER="$sccache_bin"
-        if [ "$JSON_OUTPUT" != true ]; then
+        if should_log_human; then
             echo -e "${GREEN}  ✔ Sccache detected: ${sccache_bin}${RESET}"
             echo -e "    Enabled: RUSTC_WRAPPER=${sccache_bin}"
             "$sccache_bin" --show-stats 2>/dev/null || true
         fi
     else
-        if [ "$JSON_OUTPUT" != true ]; then
+        if should_log_human; then
             echo -e "${YELLOW}  [INFO] sccache is not installed in PATH. Compilations will proceed with native cargo caches.${RESET}"
             echo -e "         To install: cargo install sccache --locked"
         fi
@@ -297,7 +521,7 @@ setup_sccache() {
 # 3. LanceDB Vector Store Compaction & Stale Index Cache Cleanup
 # ------------------------------------------------------------------------------
 compact_lancedb_caches() {
-    if [ "$JSON_OUTPUT" != true ]; then
+    if should_log_human; then
         echo ""
         echo -e "${BLUE}======================================================================${RESET}"
         echo -e "${BOLD} LanceDB Vector Index Compaction & Cache Hygiene${RESET}"
@@ -307,15 +531,20 @@ compact_lancedb_caches() {
     local search_roots=(
         "$WORKSPACE_ROOT"
         "$WORKSPACE_ROOT/.hgb"
-        "$HOME/.hgb"
-        "$HOME/.cache/hagibis"
-        "/tmp"
     )
+    if [ "$SCOPED_RUN" != true ]; then
+        search_roots+=(
+            "$HOME/.hgb"
+            "$HOME/.cache/hagibis"
+            "/tmp"
+        )
+    fi
 
     local py_compact='
 import os, glob, json, sys, time
 
-search_roots = sys.argv[1:]
+dry_run = sys.argv[1].lower() == "true"
+search_roots = sys.argv[2:]
 compacted_tables = 0
 pruned_fragments = 0
 freed_bytes = 0
@@ -335,7 +564,6 @@ for root in search_roots:
                     with open(latest_v, "r") as f:
                         manifest = json.load(f)
                     active_frags = {f.get("fragment_id") for f in manifest.get("fragments", [])}
-                    table_pruned = 0
                     for f_path in glob.glob(os.path.join(dirpath, "fragment_*.*")):
                         base = os.path.basename(f_path)
                         parts = base.split(".")[0].split("_")
@@ -343,10 +571,10 @@ for root in search_roots:
                             f_id = int(parts[1])
                             if f_id not in active_frags:
                                 sz = os.path.getsize(f_path)
-                                os.remove(f_path)
+                                if not dry_run:
+                                    os.remove(f_path)
                                 freed_bytes += sz
                                 pruned_fragments += 1
-                                table_pruned += 1
                     compacted_tables += 1
                 except Exception:
                     pass
@@ -359,7 +587,8 @@ for root in search_roots:
                     mtime = os.path.getmtime(full_p)
                     if (now - mtime) > (48 * 3600):
                         sz = os.path.getsize(full_p)
-                        os.remove(full_p)
+                        if not dry_run:
+                            os.remove(full_p)
                         freed_bytes += sz
                 except Exception:
                     pass
@@ -368,16 +597,18 @@ freed_mb = round(freed_bytes / (1024 * 1024), 2)
 print(f"{compacted_tables} {pruned_fragments} {freed_mb}")
 '
     local compact_res
-    compact_res=$(python3 -c "$py_compact" "${search_roots[@]}" 2>/dev/null || echo "0 0 0.0")
+    compact_res=$(python3 -c "$py_compact" "$DRY_RUN" "${search_roots[@]}" 2>/dev/null || echo "0 0 0.0")
     local t_count f_count m_freed
     t_count=$(echo "$compact_res" | awk '{print $1}')
     f_count=$(echo "$compact_res" | awk '{print $2}')
     m_freed=$(echo "$compact_res" | awk '{print $3}')
 
-    # Also clean /tmp stale lance files
-    find /tmp -maxdepth 2 -type f \( -name "*lance*" -o -name "*lancedb*" \) -mtime +2 -delete 2>/dev/null || true
+    # Also clean /tmp stale lance files when running unscoped and not dry-run
+    if [ "$SCOPED_RUN" != true ] && [ "$DRY_RUN" != true ]; then
+        find /tmp -maxdepth 2 -type f \( -name "*lance*" -o -name "*lancedb*" \) -mmin +2880 -delete 2>/dev/null || true
+    fi
 
-    if [ "$JSON_OUTPUT" != true ]; then
+    if should_log_human; then
         echo -e "${GREEN}  ✔ LanceDB index audit complete:${RESET}"
         echo -e "    - Evaluated tables:      ${t_count}"
         echo -e "    - Retired fragments GC:  ${f_count} fragment files removed"
@@ -396,30 +627,33 @@ prune_target_directory() {
         return 0
     fi
 
-    if [ "$JSON_OUTPUT" != true ]; then
+    if should_log_human; then
         echo -e "${BLUE}[PRUNE] Auditing target directory: ${target_dir}${RESET}"
     fi
 
     local pre_size_kb
     pre_size_kb=$(du -sk "$target_dir" 2>/dev/null | awk '{print $1}' || echo "0")
-    local pre_size_mb=$((pre_size_kb / 1024))
 
     # 1. Prune stale object files, incremental caches, rlibs older than $days
     local pruned_count=0
     local stale_files
     stale_files=$(find "$target_dir" -type f \( -name "*.o" -o -name "*.rlib" -o -name "*.rmeta" -o -name "*.d" -o -name "*.profraw" \) -mtime "+$days" 2>/dev/null || true)
-    
+
     if [ -n "$stale_files" ]; then
         pruned_count=$(echo "$stale_files" | grep -v '^$' | wc -l || echo "0")
-        echo "$stale_files" | xargs -r rm -f 2>/dev/null || true
+        if [ "$DRY_RUN" != true ]; then
+            echo "$stale_files" | xargs -r rm -f 2>/dev/null || true
+        fi
     fi
 
     # Clean stale incremental compilation directory artifacts older than $days
-    if [ -d "$target_dir/debug/incremental" ]; then
-        find "$target_dir/debug/incremental" -depth -mindepth 2 -type d -mtime "+$days" -exec rm -rf {} + 2>/dev/null || true
-    fi
-    if [ -d "$target_dir/release/incremental" ]; then
-        find "$target_dir/release/incremental" -depth -mindepth 2 -type d -mtime "+$days" -exec rm -rf {} + 2>/dev/null || true
+    if [ "$DRY_RUN" != true ]; then
+        if [ -d "$target_dir/debug/incremental" ]; then
+            find "$target_dir/debug/incremental" -depth -mindepth 2 -type d -mtime "+$days" -exec rm -rf {} + 2>/dev/null || true
+        fi
+        if [ -d "$target_dir/release/incremental" ]; then
+            find "$target_dir/release/incremental" -depth -mindepth 2 -type d -mtime "+$days" -exec rm -rf {} + 2>/dev/null || true
+        fi
     fi
 
     # 2. Enforce disk quota if directory exceeds TARGET_QUOTA_MB
@@ -428,24 +662,26 @@ prune_target_directory() {
     local current_mb=$((post_size_kb / 1024))
 
     if [ "$current_mb" -gt "$TARGET_QUOTA_MB" ]; then
-        if [ "$JSON_OUTPUT" != true ]; then
+        if should_log_human; then
             echo -e "${YELLOW}  [QUOTA] Target directory size (${current_mb} MB) exceeds quota (${TARGET_QUOTA_MB} MB). Pruning oldest build artifacts...${RESET}"
         fi
-        find "$target_dir" -type f \( -name "*.rlib" -o -name "*.rmeta" -o -name "*.o" \) -printf '%T+ %p\n' 2>/dev/null | sort | head -n 50 | awk '{print $2}' | xargs -r rm -f 2>/dev/null || true
-        post_size_kb=$(du -sk "$target_dir" 2>/dev/null | awk '{print $1}' || echo "0")
+        if [ "$DRY_RUN" != true ]; then
+            find "$target_dir" -type f \( -name "*.rlib" -o -name "*.rmeta" -o -name "*.o" \) -printf '%T+ %p\n' 2>/dev/null | sort | head -n 50 | awk '{print $2}' | xargs -r rm -f 2>/dev/null || true
+            post_size_kb=$(du -sk "$target_dir" 2>/dev/null | awk '{print $1}' || echo "0")
+        fi
     fi
 
     local freed_kb=$((pre_size_kb > post_size_kb ? pre_size_kb - post_size_kb : 0))
     local freed_mb=$((freed_kb / 1024))
 
-    if [ "$JSON_OUTPUT" != true ]; then
+    if should_log_human; then
         echo -e "${GREEN}  ✔ Pruned ${pruned_count} files older than ${days} days from ${target_dir}.${RESET}"
         echo -e "    Freed: ~${freed_mb} MB | Current size: ~$((post_size_kb / 1024)) MB (Quota: ${TARGET_QUOTA_MB} MB)"
     fi
 }
 
 prune_all_targets() {
-    if [ "$JSON_OUTPUT" != true ]; then
+    if should_log_human; then
         echo ""
         echo -e "${BLUE}======================================================================${RESET}"
         echo -e "${BOLD} Pruning Stale Incremental Artifacts (> ${PRUNE_DAYS} days) & Enforcing Quotas${RESET}"
@@ -453,11 +689,13 @@ prune_all_targets() {
     fi
 
     prune_target_directory "$CARGO_TARGET_DIR" "$PRUNE_DAYS"
-    prune_target_directory "$EXTERNAL_TARGET_DIR" "$PRUNE_DAYS"
-    prune_target_directory "$LOCAL_TARGET_DIR" "$PRUNE_DAYS"
-    prune_target_directory "$TMP_TARGET_DIR" "$PRUNE_DAYS"
-    if [ "$HOME_TARGET_DIR" != "$CARGO_TARGET_DIR" ]; then
-        prune_target_directory "$HOME_TARGET_DIR" "$PRUNE_DAYS"
+    if [ "$SCOPED_RUN" != true ]; then
+        prune_target_directory "$EXTERNAL_TARGET_DIR" "$PRUNE_DAYS"
+        prune_target_directory "$LOCAL_TARGET_DIR" "$PRUNE_DAYS"
+        prune_target_directory "$TMP_TARGET_DIR" "$PRUNE_DAYS"
+        if [ "$HOME_TARGET_DIR" != "$CARGO_TARGET_DIR" ]; then
+            prune_target_directory "$HOME_TARGET_DIR" "$PRUNE_DAYS"
+        fi
     fi
 }
 
@@ -465,7 +703,7 @@ prune_all_targets() {
 # 5. Clean Volatile Temporary Build Artifacts
 # ------------------------------------------------------------------------------
 clean_volatile_cache() {
-    if [ "$JSON_OUTPUT" != true ]; then
+    if should_log_human; then
         echo ""
         echo -e "${BLUE}======================================================================${RESET}"
         echo -e "${BOLD} Cleaning Volatile Temporary Caches & Profiles (/tmp)${RESET}"
@@ -473,120 +711,277 @@ clean_volatile_cache() {
     fi
 
     local cleaned_paths=0
-    for pattern in \
-        "/tmp/cargo*" \
-        "/tmp/pgo-*" \
-        "/tmp/bolt-*" \
-        "/tmp/hgb-*" \
-        "/tmp/test_reloc*" \
-        "/tmp/pgo-capability-probe*"; do
-        for p in $pattern; do
-            if [ -e "$p" ]; then
-                rm -rf "$p" 2>/dev/null || true
-                cleaned_paths=$((cleaned_paths + 1))
-            fi
-        done
-    done
+    local tmp_prefix="/tmp"
+    if [ "$SCOPED_RUN" = true ]; then
+        tmp_prefix="${HGB_VOLATILE_TMP_ROOT:-}"
+    fi
 
-    if [ "$JSON_OUTPUT" != true ]; then
-        echo -e "${GREEN}  ✔ Purged ${cleaned_paths} temporary build scratch paths from /tmp.${RESET}"
+    if [ -n "$tmp_prefix" ] && [ -d "$tmp_prefix" ]; then
+        for pattern in \
+            "${tmp_prefix}/cargo*" \
+            "${tmp_prefix}/pgo-*" \
+            "${tmp_prefix}/bolt-*" \
+            "${tmp_prefix}/hgb-*" \
+            "${tmp_prefix}/test_reloc*" \
+            "${tmp_prefix}/pgo-capability-probe*"; do
+            for p in $pattern; do
+                if [ -e "$p" ]; then
+                    if [ "$DRY_RUN" != true ]; then
+                        rm -rf "$p" 2>/dev/null || true
+                    fi
+                    cleaned_paths=$((cleaned_paths + 1))
+                fi
+            done
+        done
+    fi
+
+    if should_log_human; then
+        echo -e "${GREEN}  ✔ Purged ${cleaned_paths} temporary build scratch paths.${RESET}"
     fi
 }
 
 # ------------------------------------------------------------------------------
-# 6. Automated Garbage Collection (--gc / --auto-prune)
+# 6. Auxiliary Media Check & Offload Integration
 # ------------------------------------------------------------------------------
-run_garbage_collection() {
-    if [ "$JSON_OUTPUT" != true ]; then
-        echo ""
-        echo -e "${BLUE}======================================================================${RESET}"
-        echo -e "${BOLD} Hagibis Automated Build & Artifact Garbage Collection (--gc)${RESET}"
-        echo -e "${BLUE}======================================================================${RESET}"
-        echo -e " Current Utilization:    ${MAX_UTIL_PERCENT}% (Threshold: ${DISK_ALARM_THRESHOLD_PERCENT}%)"
-        echo -e " Forced GC:              ${FORCE_GC}"
+is_aux_mounted_and_writable() {
+    local aux_root="$1"
+    if [ ! -d "$aux_root" ] || [ ! -w "$aux_root" ]; then
+        return 1
     fi
 
-    # Trigger GC if utilization exceeds threshold OR force flag was provided
-    if [ "$IS_ALARM" = true ] || [ "$FORCE_GC" = true ]; then
-        if [ "$JSON_OUTPUT" != true ]; then
-            echo -e "${YELLOW}[TRIGGERED] High disk usage or forced flag active. Initiating aggressive hygiene GC...${RESET}"
+    local aux_real mount_target mount_opts
+    aux_real="$(readlink -f "$aux_root" 2>/dev/null || echo "$aux_root")"
+    if command -v findmnt >/dev/null 2>&1; then
+        mount_target="$(findmnt -T "$aux_real" -o TARGET -n 2>/dev/null | head -n 1 || true)"
+        mount_opts="$(findmnt -T "$aux_real" -o OPTIONS -n 2>/dev/null | head -n 1 || true)"
+    else
+        mount_target="$(df -P "$aux_real" 2>/dev/null | awk 'NR==2 {print $6}' || true)"
+        mount_opts=""
+    fi
+
+    if [ -z "$mount_target" ]; then
+        return 1
+    fi
+
+    case "$aux_real" in
+        /media/*|/mnt/*)
+            if [ "$mount_target" = "/" ] || [ "$mount_target" != "$aux_real" ]; then
+                if command -v mountpoint >/dev/null 2>&1; then
+                    mountpoint -q "$aux_real" || return 1
+                else
+                    return 1
+                fi
+            fi
+            ;;
+    esac
+
+    if [ -n "$mount_opts" ]; then
+        case ",${mount_opts}," in
+            *,ro,*)
+                return 1
+                ;;
+        esac
+    fi
+
+    local probe_file="${aux_real%/}/.hgb_hygiene_probe.$$.${RANDOM}"
+    if ! printf 'ok\n' > "$probe_file" 2>/dev/null; then
+        rm -f "$probe_file" 2>/dev/null || true
+        return 1
+    fi
+    rm -f "$probe_file" 2>/dev/null || true
+    return 0
+}
+
+invoke_offload_artifacts() {
+    local offload_script="${SCRIPT_DIR}/offload-non-transient-artifacts.sh"
+    if [ ! -f "$offload_script" ]; then
+        echo "[WARN] Offload script missing at '$offload_script'; skipping artifact offload." >&2
+        return 0
+    fi
+
+    OFFLOAD_SCRIPT_INVOKED=true
+
+    local -a offload_args=(
+        "--workspace" "$WORKSPACE_ROOT"
+        "--target-dir" "$CARGO_TARGET_DIR"
+        "--aux-root" "$AUX_ROOT"
+        "--threshold" "$AUTO_PRUNE_THRESHOLD_PERCENT"
+        "--stale-mins" "$STALE_MINS"
+        "--quiet"
+        "--json-summary"
+    )
+    if [ "$AUX_TARGET_EXPLICIT" = true ]; then
+        offload_args+=("--aux-target" "$AUX_TARGET")
+    fi
+    if [ "$LEDGER_EXPLICIT" = true ]; then
+        offload_args+=("--ledger" "$LEDGER_FILE")
+    fi
+
+    # Pass --force if --force was given or if HOME exceeded threshold while ROOT did not
+    if [ "$FORCE_GC" = true ]; then
+        offload_args+=("--force")
+    elif python3 -c "import sys; sys.exit(0 if float('$ROOT_PERCENT') < float('$AUTO_PRUNE_THRESHOLD_PERCENT') else 1)" 2>/dev/null; then
+        offload_args+=("--force")
+    fi
+
+    if [ "$DRY_RUN" = true ]; then
+        offload_args+=("--dry-run")
+        OFFLOAD_DRY_RUN=true
+    elif is_aux_mounted_and_writable "$AUX_ROOT"; then
+        offload_args+=("--apply")
+        OFFLOAD_DRY_RUN=false
+    elif [ "$APPLY_MODE" = true ]; then
+        offload_args+=("--apply")
+        OFFLOAD_DRY_RUN=false
+    else
+        echo "[WARN] Auxiliary media '$AUX_ROOT' is not mounted/writable; falling back to offload --dry-run." >&2
+        offload_args+=("--dry-run")
+        OFFLOAD_DRY_RUN=true
+    fi
+
+    local offload_rc=0
+    local override_val="${HGB_ROOT_USAGE_OVERRIDE:-${ROOT_USAGE_OVERRIDE:-}}"
+    if [ -n "$override_val" ]; then
+        OFFLOAD_JSON_REPORT="$(HGB_ROOT_USAGE_OVERRIDE="$override_val" bash "$offload_script" "${offload_args[@]}")" || offload_rc=$?
+    else
+        OFFLOAD_JSON_REPORT="$(bash "$offload_script" "${offload_args[@]}")" || offload_rc=$?
+    fi
+
+    if [ -n "$OFFLOAD_JSON_REPORT" ]; then
+        local parsed_line
+        parsed_line="$(python3 - "$OFFLOAD_JSON_REPORT" <<'PYEOF' 2>/dev/null || true
+import json, sys
+data = json.loads(sys.argv[1])
+print(
+    data.get("candidates", 0),
+    data.get("offloaded_count", 0),
+    data.get("reclaimed_bytes", 0),
+    str(bool(data.get("dry_run", False))).lower(),
+)
+PYEOF
+)"
+        if [ -n "$parsed_line" ]; then
+            OFFLOAD_CANDIDATES="$(echo "$parsed_line" | awk '{print $1}')"
+            OFFLOAD_OFFLOADED_COUNT="$(echo "$parsed_line" | awk '{print $2}')"
+            OFFLOAD_RECLAIMED_BYTES="$(echo "$parsed_line" | awk '{print $3}')"
+            OFFLOAD_DRY_RUN="$(echo "$parsed_line" | awk '{print $4}')"
+        fi
+    fi
+
+    if [ "$offload_rc" -ne 0 ]; then
+        echo "[ERROR] offload-non-transient-artifacts.sh exited with code ${offload_rc}" >&2
+        if [ "$APPLY_MODE" = true ]; then
+            BUILD_HYGIENE_STATUS="error"
+            return "$offload_rc"
+        fi
+    fi
+
+    if should_log_human; then
+        echo -e "${BLUE}[OFFLOAD] Invoked offload-non-transient-artifacts.sh (dry_run=${OFFLOAD_DRY_RUN}): candidates=${OFFLOAD_CANDIDATES}, offloaded=${OFFLOAD_OFFLOADED_COUNT}, reclaimed_bytes=${OFFLOAD_RECLAIMED_BYTES}${RESET}"
+    fi
+    return 0
+}
+
+# ------------------------------------------------------------------------------
+# 6a. Automated Garbage Collection (--gc / --auto-prune / --auto-prune-85)
+# ------------------------------------------------------------------------------
+run_garbage_collection() {
+    if should_log_human; then
+        echo ""
+        echo -e "${BLUE}======================================================================${RESET}"
+        echo -e "${BOLD} Hagibis Automated Build & Artifact Garbage Collection (--auto-prune)${RESET}"
+        echo -e "${BLUE}======================================================================${RESET}"
+        echo -e " Current Utilization:    ${MAX_UTIL_PERCENT}% (Alarm: ${DISK_ALARM_THRESHOLD_PERCENT}%, Auto-Prune: ${AUTO_PRUNE_THRESHOLD_PERCENT}%)"
+        echo -e " Forced GC:              ${FORCE_GC} | Dry-Run: ${DRY_RUN}"
+    fi
+
+    # Trigger auto-prune & offload ONLY when utilization crosses AUTO_PRUNE_THRESHOLD_PERCENT (85%) or --force
+    if [ "$ABOVE_AUTO_PRUNE_THRESHOLD" = true ] || [ "$FORCE_GC" = true ]; then
+        AUTO_PRUNE_85_TRIGGERED=true
+        if should_log_human; then
+            echo -e "${YELLOW}[TRIGGERED] Disk utilization (${MAX_UTIL_PERCENT}%) crossed ${AUTO_PRUNE_THRESHOLD_PERCENT}% threshold (or --force). Initiating offload + hygiene GC...${RESET}"
         fi
 
-        # 1. Prune stale debug artifacts in CARGO_TARGET_DIR/debug & HOME_TARGET_DIR/debug
+        # 1. Directly invoke offload-non-transient-artifacts.sh first so heavy artifacts are archived before GC
+        invoke_offload_artifacts
+
+        if [ "$DRY_RUN" = true ]; then
+            if should_log_human; then
+                echo -e "${YELLOW}[DRY-RUN] Skipping destructive deletion of debug artifacts, stale .fingerprint/incremental caches, LanceDB fragments, and volatile /tmp caches.${RESET}"
+            fi
+            return 0
+        fi
+
+        # 2. Prune stale debug artifacts in CARGO_TARGET_DIR/debug (and HOME_TARGET_DIR/debug if unscoped)
         # NOTE: $CARGO_TARGET_DIR/release is strictly KEPT INTACT!
         local targets_to_prune=("$CARGO_TARGET_DIR")
-        if [ "$HOME_TARGET_DIR" != "$CARGO_TARGET_DIR" ]; then
+        if [ "$SCOPED_RUN" != true ] && [ "$HOME_TARGET_DIR" != "$CARGO_TARGET_DIR" ]; then
             targets_to_prune+=("$HOME_TARGET_DIR")
         fi
 
         for t in "${targets_to_prune[@]}"; do
             if [ -d "$t/debug" ]; then
-                if [ "$JSON_OUTPUT" != true ]; then
+                if should_log_human; then
                     echo -e "${BLUE}[GC] Pruning stale debug artifacts in $t/debug (keeping release intact)...${RESET}"
                 fi
-                # Purge incremental cache under debug
                 rm -rf "$t/debug/incremental" 2>/dev/null || true
-                # Purge .fingerprint under debug
                 rm -rf "$t/debug/.fingerprint" 2>/dev/null || true
-                # Purge object files, rlibs, rmeta, intermediate deps older than 48 hours in debug
                 find "$t/debug" -type f \( -name "*.o" -o -name "*.rlib" -o -name "*.rmeta" -o -name "*.d" -o -name "*.profraw" \) -delete 2>/dev/null || true
-                # If root is still heavily constrained, clean entire debug directory contents while leaving directory
-                if [ "$IS_ALARM" = true ]; then
+                if [ "$IS_ALARM" = true ] || [ "$AUTO_PRUNE_85_TRIGGERED" = true ]; then
                     rm -rf "$t/debug"/* 2>/dev/null || true
                 fi
                 mkdir -p "$t/debug"
             fi
         done
 
-        # 2. Delete .fingerprint and incremental caches older than 48 hours across all target dirs
-        local all_inspect_targets=(
-            "$CARGO_TARGET_DIR"
-            "$HOME_TARGET_DIR"
-            "$EXTERNAL_TARGET_DIR"
-            "$LOCAL_TARGET_DIR"
-            "$TMP_TARGET_DIR"
-        )
+        # 3. Delete .fingerprint and incremental caches older than 48 hours across target dirs
+        local all_inspect_targets=("$CARGO_TARGET_DIR")
+        if [ "$SCOPED_RUN" = true ]; then
+            if [ -d "$LOCAL_TARGET_DIR" ] && [ ! -L "$LOCAL_TARGET_DIR" ]; then
+                all_inspect_targets+=("$LOCAL_TARGET_DIR")
+            fi
+        else
+            all_inspect_targets+=(
+                "$HOME_TARGET_DIR"
+                "$EXTERNAL_TARGET_DIR"
+                "$LOCAL_TARGET_DIR"
+                "$TMP_TARGET_DIR"
+            )
+        fi
         for t in "${all_inspect_targets[@]}"; do
             if [ -d "$t" ]; then
-                # Delete incremental cache dirs older than 48 hours (2 days)
-                find "$t" -type d -name "incremental" -exec find {} -depth -mindepth 1 -type d -mtime +2 -exec rm -rf {} + \; 2>/dev/null || true
-                # Delete .fingerprint files older than 48 hours
-                find "$t" -type d -name ".fingerprint" -exec find {} -type f -mtime +2 -delete \; 2>/dev/null || true
+                find "$t" -type d -name "incremental" -exec find {} -depth -mindepth 1 -type d -mmin +2880 -exec rm -rf {} + \; 2>/dev/null || true
+                find "$t" -type d -name ".fingerprint" -exec find {} -type f -mmin +2880 -delete \; 2>/dev/null || true
             fi
         done
 
-        # 3. Compact stale LanceDB vector index caches
+        # 4. Compact stale LanceDB vector index caches
         compact_lancedb_caches
 
-        # 4. Clean volatile /tmp caches
+        # 5. Clean volatile /tmp caches
         clean_volatile_cache
 
-        # 5. Re-check statvfs after garbage collection
+        # 6. Re-check statvfs after garbage collection (preserve AUTO_PRUNE_85_TRIGGERED=true for telemetry)
+        local triggered_saved="$AUTO_PRUNE_85_TRIGGERED"
         check_disk_usage
+        AUTO_PRUNE_85_TRIGGERED="$triggered_saved"
 
-        if [ "$JSON_OUTPUT" != true ]; then
+        if should_log_human; then
             echo -e "${GREEN}✔ Garbage collection completed successfully.${RESET}"
             echo -e "  Updated Utilization:   ${MAX_UTIL_PERCENT}% (Headroom: ${ROOT_AVAIL_GB} GB available on /)"
         fi
     else
-        if [ "$JSON_OUTPUT" != true ]; then
-            echo -e "${GREEN}[OK] Disk utilization (${MAX_UTIL_PERCENT}%) is below ${DISK_ALARM_THRESHOLD_PERCENT}% threshold.${RESET}"
-            echo -e "     Routine maintenance mode: clearing volatile /tmp build files and stale 48h temp caches..."
-        fi
-        # Perform routine light hygiene
-        clean_volatile_cache
-        compact_lancedb_caches
-
-        # Also purge any incremental caches older than 48 hours even during routine runs
-        for t in "$CARGO_TARGET_DIR" "$LOCAL_TARGET_DIR"; do
-            if [ -d "$t" ]; then
-                find "$t" -type d -name "incremental" -exec find {} -depth -mindepth 1 -type d -mtime +2 -exec rm -rf {} + \; 2>/dev/null || true
-                find "$t" -type d -name ".fingerprint" -exec find {} -type f -mtime +2 -delete \; 2>/dev/null || true
+        AUTO_PRUNE_85_TRIGGERED=false
+        OFFLOAD_SCRIPT_INVOKED=false
+        OFFLOAD_CANDIDATES=0
+        OFFLOAD_OFFLOADED_COUNT=0
+        OFFLOAD_RECLAIMED_BYTES=0
+        if should_log_human; then
+            if [ "$IS_ALARM" = true ]; then
+                echo -e "${YELLOW}[ALARM] Disk utilization (${MAX_UTIL_PERCENT}%) exceeds ${DISK_ALARM_THRESHOLD_PERCENT}% alarm, but is below ${AUTO_PRUNE_THRESHOLD_PERCENT}% auto-prune threshold. Zero files pruned or offloaded.${RESET}"
+            else
+                echo -e "${GREEN}[OK] Disk utilization (${MAX_UTIL_PERCENT}%) is below ${AUTO_PRUNE_THRESHOLD_PERCENT}% auto-prune threshold. Zero files deleted or offloaded.${RESET}"
             fi
-        done
-
-        if [ "$JSON_OUTPUT" != true ]; then
-            echo -e "${GREEN}✔ Routine hygiene complete. Zero errors.${RESET}"
         fi
     fi
 }
@@ -595,7 +990,7 @@ run_garbage_collection() {
 # 6b. Zero-Copy Tiered Storage Compaction & Offloading (--clean-tiered)
 # ------------------------------------------------------------------------------
 run_clean_tiered() {
-    if [ "$JSON_OUTPUT" != true ]; then
+    if should_log_human; then
         echo ""
         echo -e "${BLUE}======================================================================${RESET}"
         echo -e "${BOLD} Hagibis Zero-Copy Storage Compaction & Tiered Offload (--clean-tiered)${RESET}"
@@ -603,26 +998,27 @@ run_clean_tiered() {
     fi
 
     # 1. Prune /var/tmp/hagibis-target and all cargo target dirs
-    local tiered_targets=(
-        "/var/tmp/hagibis-target"
-        "/tmp/target"
-        "$TMP_TARGET_DIR"
-        "$CARGO_TARGET_DIR"
-        "$LOCAL_TARGET_DIR"
-        "$EXTERNAL_TARGET_DIR"
-    )
+    local tiered_targets=("$CARGO_TARGET_DIR")
+    if [ "$SCOPED_RUN" != true ]; then
+        tiered_targets+=(
+            "/var/tmp/hagibis-target"
+            "/tmp/target"
+            "$TMP_TARGET_DIR"
+            "$LOCAL_TARGET_DIR"
+            "$EXTERNAL_TARGET_DIR"
+        )
+    fi
 
     for tgt in "${tiered_targets[@]}"; do
         if [ -d "$tgt" ]; then
-            if [ "$JSON_OUTPUT" != true ]; then
+            if should_log_human; then
                 echo -e "${BLUE}[TIERED] Pruning incremental and debug caches in $tgt...${RESET}"
             fi
-            # Purge incremental debug caches
-            rm -rf "$tgt/debug/incremental" "$tgt/release/incremental" 2>/dev/null || true
-            # Purge stale object files and profraw older than 24 hours
-            find "$tgt" -type f \( -name "*.o" -o -name "*.profraw" -o -name "*.d" \) -mtime +1 -delete 2>/dev/null || true
-            # Prune .fingerprint caches older than 24 hours
-            find "$tgt" -type d -name ".fingerprint" -exec find {} -type f -mtime +1 -delete \; 2>/dev/null || true
+            if [ "$DRY_RUN" != true ]; then
+                rm -rf "$tgt/debug/incremental" "$tgt/release/incremental" 2>/dev/null || true
+                find "$tgt" -type f \( -name "*.o" -o -name "*.profraw" -o -name "*.d" \) -mtime +1 -delete 2>/dev/null || true
+                find "$tgt" -type d -name ".fingerprint" -exec find {} -type f -mtime +1 -delete \; 2>/dev/null || true
+            fi
         fi
     done
 
@@ -642,7 +1038,7 @@ run_clean_tiered() {
     # 5. Check final statvfs capacity
     check_disk_usage
 
-    if [ "$JSON_OUTPUT" != true ]; then
+    if should_log_human; then
         echo -e "${GREEN}✔ Tiered storage compaction and offload completed successfully.${RESET}"
     fi
 }
@@ -651,41 +1047,40 @@ run_clean_tiered() {
 # 7. Prepare Fast Scratch Space on Native POSIX ext4 / NVMe & /dev/shm
 # ------------------------------------------------------------------------------
 prepare_scratch_space() {
-    if [ "$JSON_OUTPUT" != true ]; then
+    if should_log_human; then
         echo ""
         echo -e "${BLUE}======================================================================${RESET}"
         echo -e "${BOLD} Provisioning Fast POSIX Scratch Space (${FAST_SCRATCH_DIR})${RESET}"
         echo -e "${BLUE}======================================================================${RESET}"
     fi
 
-    # 1. Native /dev/shm fast tmpfs scratch
-    if [ -d "/dev/shm" ] && [ -w "/dev/shm" ]; then
-        mkdir -p "$FAST_SCRATCH_DIR/docker"
-        mkdir -p "$FAST_SCRATCH_DIR/firecracker"
-        mkdir -p "$FAST_SCRATCH_DIR/tmp"
-        mkdir -p "$FAST_SCRATCH_DIR/wasm_cache"
-        chmod 700 "$FAST_SCRATCH_DIR"
+    if [ "$DRY_RUN" != true ]; then
+        if [ -d "/dev/shm" ] && [ -w "/dev/shm" ]; then
+            mkdir -p "$FAST_SCRATCH_DIR/docker"
+            mkdir -p "$FAST_SCRATCH_DIR/firecracker"
+            mkdir -p "$FAST_SCRATCH_DIR/tmp"
+            mkdir -p "$FAST_SCRATCH_DIR/wasm_cache"
+            chmod 700 "$FAST_SCRATCH_DIR"
+        fi
+
+        mkdir -p "$HOME_SCRATCH_DIR/docker"
+        mkdir -p "$HOME_SCRATCH_DIR/firecracker"
+        mkdir -p "$HOME_SCRATCH_DIR/tmp"
+        mkdir -p "$HOME_SCRATCH_DIR/wasm_cache"
+        chmod 700 "$HOME_SCRATCH_DIR"
+        mkdir -p "$SCCACHE_DIR"
+        mkdir -p "$EXTERNAL_TARGET_DIR"
+
+        local test_lock="$FAST_SCRATCH_DIR/tmp/.posix_lock_test"
+        if command -v flock >/dev/null 2>&1; then
+            (
+                flock -n 200 || true
+            ) 200>"$test_lock"
+            rm -f "$test_lock" 2>/dev/null || true
+        fi
     fi
 
-    # 2. Ext4 NVMe user cache fallback scratch
-    mkdir -p "$HOME_SCRATCH_DIR/docker"
-    mkdir -p "$HOME_SCRATCH_DIR/firecracker"
-    mkdir -p "$HOME_SCRATCH_DIR/tmp"
-    mkdir -p "$HOME_SCRATCH_DIR/wasm_cache"
-    chmod 700 "$HOME_SCRATCH_DIR"
-    mkdir -p "$SCCACHE_DIR"
-    mkdir -p "$EXTERNAL_TARGET_DIR"
-
-    # 3. Verify POSIX flock & socket semantics to eliminate VFAT lock failures
-    local test_lock="$FAST_SCRATCH_DIR/tmp/.posix_lock_test"
-    if command -v flock >/dev/null 2>&1; then
-        (
-            flock -n 200 || true
-        ) 200>"$test_lock"
-        rm -f "$test_lock" 2>/dev/null || true
-    fi
-
-    if [ "$JSON_OUTPUT" != true ]; then
+    if should_log_human; then
         echo -e "${GREEN}  ✔ Native POSIX scratch directory provisioned successfully:${RESET}"
         echo -e "    - SHM RAM Scratch:   $FAST_SCRATCH_DIR"
         echo -e "    - Ext4 Cache Root:   $HOME_SCRATCH_DIR"
@@ -693,30 +1088,144 @@ prepare_scratch_space() {
         echo -e "    - WASM Cache:        $FAST_SCRATCH_DIR/wasm_cache"
         echo -e "    - Sccache Cache:     $SCCACHE_DIR"
         echo -e "    - Cargo Target Dir:  $CARGO_TARGET_DIR"
-        if [ -d "/media/toshiba/Lexar" ]; then
-            echo -e "    - Cold Backup Mount: /media/toshiba/Lexar (strictly cold archive)"
+        if [ -d "$AUX_ROOT" ]; then
+            echo -e "    - Cold Backup Mount: ${AUX_ROOT} (strictly cold archive)"
         fi
     fi
 }
 
 # ------------------------------------------------------------------------------
-# 8. Setup systemd User Service & Hourly Timer
+# 8. Autonomous Cron & systemd User Service / Hourly Monotonic Timer Setup
 # ------------------------------------------------------------------------------
+render_cron_block() {
+    local script_target="${SCRIPT_DIR}/build-hygiene.sh"
+    local offload_target="${SCRIPT_DIR}/offload-non-transient-artifacts.sh"
+    local target_dir_val="${CARGO_TARGET_DIR:-/var/tmp/hagibis-target}"
+    local thresh_val="${AUTO_PRUNE_THRESHOLD_PERCENT:-85}"
+
+    cat <<EOF
+# HAGIBIS-AUTONOMOUS-DISK-HYGIENE
+15 * * * * CARGO_TARGET_DIR=${target_dir_val} ${script_target} --auto-prune --auto-prune-threshold ${thresh_val} --quiet >> /var/tmp/hagibis-hygiene.log 2>&1
+45 * * * * CARGO_TARGET_DIR=${target_dir_val} ${offload_target} --threshold ${thresh_val} --dry-run --quiet --json-summary >> /var/tmp/hagibis-offload.log 2>&1
+# END HAGIBIS-AUTONOMOUS-DISK-HYGIENE
+EOF
+}
+
+print_cron_entries() {
+    if [ "$JSON_OUTPUT" = true ]; then
+        return 0
+    fi
+    render_cron_block
+}
+
+setup_cron_entries() {
+    local block_content
+    block_content="$(render_cron_block)"
+
+    local current_cron=""
+    if [ -n "$CRON_FILE" ]; then
+        if [ -f "$CRON_FILE" ]; then
+            current_cron="$(cat "$CRON_FILE")"
+        fi
+    else
+        current_cron="$(crontab -l 2>/dev/null || true)"
+    fi
+
+    local updated_cron
+    updated_cron="$(python3 - "$current_cron" "$block_content" <<'PYEOF'
+import sys
+
+existing = sys.argv[1]
+new_block = sys.argv[2].strip("\n")
+
+lines = existing.splitlines()
+filtered = []
+in_block = False
+for line in lines:
+    stripped = line.strip()
+    if stripped == "# HAGIBIS-AUTONOMOUS-DISK-HYGIENE":
+        in_block = True
+        continue
+    if stripped == "# END HAGIBIS-AUTONOMOUS-DISK-HYGIENE":
+        in_block = False
+        continue
+    if in_block:
+        continue
+    # Also drop any legacy un-delimited Hagibis disk hygiene cron lines to ensure idempotency
+    if "HAGIBIS-AUTONOMOUS-DISK-HYGIENE" in line:
+        continue
+    filtered.append(line)
+
+while filtered and filtered[-1] == "":
+    filtered.pop()
+
+if filtered:
+    out = "\n".join(filtered) + "\n\n" + new_block + "\n"
+else:
+    out = new_block + "\n"
+
+sys.stdout.write(out)
+PYEOF
+)"
+
+    if [ "$DRY_RUN" = true ]; then
+        if should_log_human; then
+            echo -e "${YELLOW}[DRY-RUN] Would install autonomous disk hygiene cron block:${RESET}"
+            printf '%s\n' "$updated_cron"
+        fi
+        return 0
+    fi
+
+    if [ -n "$CRON_FILE" ]; then
+        python3 - "$CRON_FILE" "$updated_cron" <<'PYEOF'
+import os
+import sys
+
+cron_path, content = sys.argv[1], sys.argv[2]
+parent = os.path.dirname(os.path.abspath(cron_path))
+if parent:
+    os.makedirs(parent, exist_ok=True)
+tmp_path = f"{cron_path}.tmp.{os.getpid()}"
+with open(tmp_path, "w", encoding="utf-8") as fh:
+    fh.write(content)
+    fh.flush()
+    os.fsync(fh.fileno())
+os.replace(tmp_path, cron_path)
+PYEOF
+        if should_log_human; then
+            echo -e "${GREEN}  ✔ Autonomous disk hygiene crontab written idempotently to: ${CRON_FILE}${RESET}"
+        fi
+    else
+        printf '%s' "$updated_cron" | crontab -
+        if should_log_human; then
+            echo -e "${GREEN}  ✔ Autonomous disk hygiene crontab installed idempotently via 'crontab -'.${RESET}"
+        fi
+    fi
+}
+
 setup_systemd_timer() {
-    if [ "$JSON_OUTPUT" != true ]; then
+    if should_log_human; then
         echo ""
         echo -e "${BLUE}======================================================================${RESET}"
-        echo -e "${BOLD} Installing & Enabling systemd User Service and Timer${RESET}"
+        echo -e "${BOLD} Installing & Enabling systemd User Service and Hourly Monotonic Timer${RESET}"
         echo -e "${BLUE}======================================================================${RESET}"
     fi
 
-    local user_systemd_dir="${HOME:-/home/toshiba}/.config/systemd/user"
-    mkdir -p "$user_systemd_dir"
+    local default_cfg="${HOME:-/home/toshiba}/.config"
+    local cfg_home="${XDG_CONFIG_HOME:-$default_cfg}"
+    local is_custom_xdg=false
+    if [ -n "${XDG_CONFIG_HOME:-}" ] && [ "${XDG_CONFIG_HOME%/}" != "${default_cfg%/}" ]; then
+        is_custom_xdg=true
+    fi
 
-    local service_path="$user_systemd_dir/hgb-build-hygiene.service"
-    local timer_path="$user_systemd_dir/hgb-build-hygiene.timer"
+    local user_systemd_dir="${cfg_home%/}/systemd/user"
+    mkdir -p "$user_systemd_dir" "$user_systemd_dir/timers.target.wants"
 
-    local script_target="$WORKSPACE_ROOT/scripts/build-hygiene.sh"
+    local service_path="$user_systemd_dir/hagibis-build-hygiene.service"
+    local timer_path="$user_systemd_dir/hagibis-build-hygiene.timer"
+    local wants_link="$user_systemd_dir/timers.target.wants/hagibis-build-hygiene.timer"
+
+    local script_target="${SCRIPT_DIR}/build-hygiene.sh"
     if [ -x "/home/toshiba/hagibis/scripts/build-hygiene.sh" ]; then
         script_target="/home/toshiba/hagibis/scripts/build-hygiene.sh"
     fi
@@ -729,9 +1238,9 @@ After=local-fs.target
 
 [Service]
 Type=oneshot
-Environment="CARGO_TARGET_DIR=/var/tmp/hagibis-target"
+Environment="CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-/var/tmp/hagibis-target}"
 Environment="LIBRARY_PATH=/home/toshiba/lib"
-ExecStart=/bin/bash "$script_target" --auto-prune
+ExecStart=/bin/bash "$script_target" --auto-prune --auto-prune-threshold ${AUTO_PRUNE_THRESHOLD_PERCENT}
 StandardOutput=journal
 StandardError=journal
 Nice=19
@@ -743,28 +1252,35 @@ EOF
 
     cat <<EOF > "$timer_path"
 [Unit]
-Description=Project Hagibis Automated Storage & Build Hygiene Hourly Timer
+Description=Project Hagibis Automated Storage & Build Hygiene Hourly Monotonic Timer
 Documentation=https://github.com/CharleGutierrez/hagibis
 
 [Timer]
-OnCalendar=hourly
-Persistent=true
-RandomizedDelaySec=120
+OnBootSec=5min
+OnUnitActiveSec=1h
+AccuracySec=1min
+Unit=hagibis-build-hygiene.service
 
 [Install]
 WantedBy=timers.target
 EOF
 
-    # Reload systemd user daemon and enable timer
-    systemctl --user daemon-reload
-    systemctl --user enable --now hgb-build-hygiene.timer
+    ln -sfn "../hagibis-build-hygiene.timer" "$wants_link"
 
-    if [ "$JSON_OUTPUT" != true ]; then
+    if [ "$is_custom_xdg" = false ]; then
+        # Reload systemd user daemon and enable timer for live user session
+        systemctl --user daemon-reload 2>/dev/null || true
+        systemctl --user enable --now hagibis-build-hygiene.timer 2>/dev/null || true
+    fi
+
+    if should_log_human; then
         echo -e "${GREEN}  ✔ Systemd user service installed: ${service_path}${RESET}"
         echo -e "${GREEN}  ✔ Systemd user timer installed:   ${timer_path}${RESET}"
-        echo -e "${GREEN}  ✔ Timer enabled and started.${RESET}"
-        echo ""
-        systemctl --user status hgb-build-hygiene.timer --no-pager || true
+        echo -e "${GREEN}  ✔ Timer symlink provisioned:      ${wants_link}${RESET}"
+        if [ "$is_custom_xdg" = false ]; then
+            echo ""
+            systemctl --user status hagibis-build-hygiene.timer --no-pager 2>/dev/null || true
+        fi
     fi
 }
 
@@ -915,14 +1431,35 @@ migrate_to_ext4() {
 # ------------------------------------------------------------------------------
 # Execution Flow
 # ------------------------------------------------------------------------------
-check_disk_usage
+case "$MODE" in
+    print-cron)
+        if [ "$JSON_OUTPUT" = true ]; then
+            check_disk_usage
+        fi
+        print_cron_entries
+        ;;
+    setup-cron)
+        if [ "$JSON_OUTPUT" = true ]; then
+            check_disk_usage
+        fi
+        setup_cron_entries
+        ;;
+    setup-systemd)
+        if [ "$JSON_OUTPUT" = true ]; then
+            check_disk_usage
+        fi
+        setup_systemd_timer
+        ;;
+    *)
+        check_disk_usage
+        ;;
+esac
 
 case "$MODE" in
     check)
         setup_sccache
         ;;
-    setup-systemd)
-        setup_systemd_timer
+    print-cron|setup-cron|setup-systemd)
         ;;
     migrate-ext4)
         migrate_to_ext4
@@ -934,7 +1471,7 @@ case "$MODE" in
         setup_sccache
         run_clean_tiered
         ;;
-    gc)
+    gc|self-heal-build)
         setup_sccache
         run_garbage_collection
         ;;
@@ -963,25 +1500,100 @@ case "$MODE" in
 esac
 
 if [ "$JSON_OUTPUT" = true ]; then
-    cat <<EOF
-{
-  "status": "success",
-  "root_percent": $ROOT_PERCENT,
-  "root_avail_gb": $ROOT_AVAIL_GB,
-  "home_percent": $HOME_PERCENT,
-  "home_avail_gb": $HOME_AVAIL_GB,
-  "max_util_percent": $MAX_UTIL_PERCENT,
-  "alarm_triggered": $IS_ALARM,
-  "alarm_threshold": $DISK_ALARM_THRESHOLD_PERCENT,
-  "cargo_target_dir": "$CARGO_TARGET_DIR",
-  "sccache_dir": "$SCCACHE_DIR",
-  "scratch_dir": "$LEXAR_SCRATCH_DIR",
-  "mode": "$MODE"
+    python3 - \
+        "$BUILD_HYGIENE_STATUS" \
+        "$ROOT_PERCENT" \
+        "$ROOT_AVAIL_GB" \
+        "$HOME_PERCENT" \
+        "$HOME_AVAIL_GB" \
+        "$MAX_UTIL_PERCENT" \
+        "$IS_ALARM" \
+        "$DISK_ALARM_THRESHOLD_PERCENT" \
+        "$AUTO_PRUNE_THRESHOLD_PERCENT" \
+        "$AUTO_PRUNE_85_TRIGGERED" \
+        "$OFFLOAD_SCRIPT_INVOKED" \
+        "$OFFLOAD_CANDIDATES" \
+        "$OFFLOAD_OFFLOADED_COUNT" \
+        "$OFFLOAD_RECLAIMED_BYTES" \
+        "$OFFLOAD_DRY_RUN" \
+        "$OFFLOAD_JSON_REPORT" \
+        "$CARGO_TARGET_DIR" \
+        "$SCCACHE_DIR" \
+        "$LEXAR_SCRATCH_DIR" \
+        "$MODE" <<'PYEOF'
+import json
+import sys
+
+(
+    status,
+    root_pct,
+    root_avail_gb,
+    home_pct,
+    home_avail_gb,
+    max_util_pct,
+    is_alarm,
+    alarm_thresh,
+    auto_prune_thresh,
+    auto_prune_triggered,
+    offload_invoked,
+    offload_candidates,
+    offload_offloaded_count,
+    offload_reclaimed_bytes,
+    offload_dry_run,
+    offload_json_report,
+    cargo_target_dir,
+    sccache_dir,
+    scratch_dir,
+    mode,
+) = sys.argv[1:]
+
+def to_num(val):
+    try:
+        return int(val)
+    except ValueError:
+        return float(val)
+
+def to_bool(val):
+    return val.lower() == "true"
+
+parsed_offload_report = None
+if offload_json_report.strip():
+    try:
+        parsed_offload_report = json.loads(offload_json_report)
+    except Exception:
+        parsed_offload_report = {"raw": offload_json_report}
+
+payload = {
+    "status": status,
+    "root_percent": to_num(root_pct),
+    "root_avail_gb": to_num(root_avail_gb),
+    "home_percent": to_num(home_pct),
+    "home_avail_gb": to_num(home_avail_gb),
+    "max_util_percent": to_num(max_util_pct),
+    "alarm_triggered": to_bool(is_alarm),
+    "alarm_threshold": int(alarm_thresh),
+    "auto_prune_threshold": int(auto_prune_thresh),
+    "auto_prune_85_triggered": to_bool(auto_prune_triggered),
+    "offload_script_invoked": to_bool(offload_invoked),
+    "offload_candidates": int(offload_candidates),
+    "offload_offloaded_count": int(offload_offloaded_count),
+    "offload_reclaimed_bytes": int(offload_reclaimed_bytes),
+    "offload_dry_run": to_bool(offload_dry_run),
+    "offload_report": parsed_offload_report,
+    "cargo_target_dir": cargo_target_dir,
+    "sccache_dir": sccache_dir,
+    "scratch_dir": scratch_dir,
+    "mode": mode,
 }
-EOF
-else
+print(json.dumps(payload, indent=2))
+PYEOF
+elif [ "$MODE" != "print-cron" ] && should_log_human; then
     echo ""
     echo -e "${GREEN}======================================================================${RESET}"
     echo -e "${BOLD} Hagibis Storage & Build Hygiene Cycle Complete${RESET}"
     echo -e "${GREEN}======================================================================${RESET}"
+fi
+
+if [ "$BUILD_HYGIENE_STATUS" != "success" ]; then
+    exit 1
 fi

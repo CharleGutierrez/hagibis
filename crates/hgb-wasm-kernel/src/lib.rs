@@ -84,6 +84,15 @@ pub use kernel_build_cache_manager::{
 
 pub mod wit_hardened_dual_sandbox_arbiter;
 pub mod canonical_abi_wit_component_mediator;
+pub use canonical_abi_wit_component_mediator::{
+    BoundaryAuditIncident, CanaryRegion, GuardedAllocationRecord, GuardedAllocationSeal,
+    GuardedLinearMemoryArena, GuardedShmAllocationHeader, GuardedTransitionVerdict,
+    WitBoundaryEnforcer, WitBoundaryError, WitBoundaryPolicy, WitBoundaryViolationKind,
+    WitComponentMediator, WitContractRegistry, WitContractViolation, WitInterfaceContract,
+    GUARDED_HEADER_BYTES, GUARDED_HEADER_FLAG_ACTIVE, GUARDED_POST_CANARY, GUARDED_PRE_CANARY,
+    GUARDED_REDZONE_BYTES, GUARDED_SHM_HEADER_MAGIC, GUARDED_SHM_VERSION_1,
+    MIN_GUARDED_ARENA_CAPACITY,
+};
 
 /// Tool input/output manifest exported by the WASM guest
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

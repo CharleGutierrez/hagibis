@@ -246,6 +246,63 @@ interface canonical-abi-types {
         current-value: u64,
     }
 
+    /// Classification of shared memory boundary integrity and WIT contract violations
+    enum wit-boundary-violation-kind {
+        corrupted-header-magic,
+        header-mac-mismatch,
+        canary-overrun,
+        integer-overflow-offset,
+        out-of-bounds-slice,
+        contract-method-denied,
+        component-quarantined,
+    }
+
+    /// Cryptographically sealed guarded shared memory allocation metadata
+    record guarded-allocation-seal {
+        header-magic: u64,
+        component-id: string,
+        offset: u64,
+        byte-len: u64,
+        generation: u64,
+        pre-canary: u64,
+        post-canary: u64,
+        blake3-mac-hex: string,
+    }
+
+    /// Declarative WIT interface contract authorizing a component's host-guest transitions
+    record wit-interface-contract {
+        component-id: string,
+        allowed-interfaces: list<string>,
+        allowed-methods: list<string>,
+        max-slice-bytes: u64,
+        max-active-borrows: u32,
+        required-access-mode: memory-access-mode,
+    }
+
+    /// Tamper-evident boundary audit incident captured on violation or quarantine
+    record boundary-audit-incident {
+        incident-id: u64,
+        component-id: string,
+        interface-name: string,
+        method-name: string,
+        violation-kind: wit-boundary-violation-kind,
+        offset: u64,
+        byte-len: u64,
+        evidence-blake3-hex: string,
+        quarantined: bool,
+        timestamp-ns: u64,
+        diagnostic: string,
+    }
+
+    /// Verdict returned when validating a guarded guest-host shared memory transition
+    record guarded-transition-verdict {
+        allowed: bool,
+        component-id: string,
+        seal: guarded-allocation-seal,
+        violation-count: u32,
+        quarantined: bool,
+    }
+
     /// Error variants encountered during zero-copy ABI view management
     variant abi-error {
         out-of-bounds(string),
@@ -266,6 +323,9 @@ interface canonical-abi-types {
         fuel-exhausted(string),
         epoch-interruption(string),
         linear-memory-cap-exceeded(string),
+        boundary-integrity-violation(wit-boundary-violation-kind),
+        component-quarantined(string),
+        contract-violation(string),
     }
 }
 
@@ -527,6 +587,32 @@ interface wasm-npu-streaming-pipeline {
     submit-zero-copy-batch: func(handle-id: u64, operation: string) -> result<u64, string>;
 }
 
+/// Shared memory boundary integrity and WIT interface contract enforcement interface
+interface wit-boundary-enforcer {
+    use canonical-abi-types.{
+        abi-error,
+        memory-access-mode,
+        wit-boundary-violation-kind,
+        guarded-allocation-seal,
+        wit-interface-contract,
+        boundary-audit-incident,
+        guarded-transition-verdict,
+    };
+
+    /// Register or update a component's declarative WIT interface contract
+    register-contract: func(contract: wit-interface-contract) -> result<_, abi-error>;
+
+    /// Validate a guarded guest-host shared memory transition against contract, bounds,
+    /// alignment, BLAKE3 allocation header MAC, and pre/post redzone canaries
+    validate-guarded-transition: func(component-id: string, interface-name: string, method-name: string, seal: guarded-allocation-seal, requested-mode: memory-access-mode) -> result<guarded-transition-verdict, abi-error>;
+
+    /// Inspect tamper-evident boundary audit incidents (optionally filtered by component-id)
+    inspect-boundary-audit: func(component-id: option<string>) -> list<boundary-audit-incident>;
+
+    /// Scan all live guarded allocations for canary overruns or header tampering
+    verify-all-live-canaries: func() -> result<u32, abi-error>;
+}
+
 /// The Hagibis Canonical Interop World
 world canonical-interop {
     import canonical-abi-shm;
@@ -537,6 +623,7 @@ world canonical-interop {
     import cryptographic-wit-validator;
     import io-uring-shm-bridge;
     import wasm-npu-streaming-pipeline;
+    import wit-boundary-enforcer;
     export canonical-abi-shm;
     export capability-checker;
     export dynamic-capability-manager;
@@ -545,4 +632,5 @@ world canonical-interop {
     export cryptographic-wit-validator;
     export io-uring-shm-bridge;
     export wasm-npu-streaming-pipeline;
+    export wit-boundary-enforcer;
 }

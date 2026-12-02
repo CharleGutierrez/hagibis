@@ -26,3 +26,4 @@ ed25519-dalek = "3.0.0"
 wasmtime = "18.0"
 wat = { path = "../wat" }
 anyhow = "1.0"
+libc = "0.2"

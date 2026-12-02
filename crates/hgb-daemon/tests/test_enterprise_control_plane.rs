@@ -1315,3 +1315,228 @@ async fn test_part_abc_hardening_entra_ewma_zerocopy_live_http() {
         .unwrap()
         .is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_enterprise_control_plane_hardening_4pillars_live_http() {
+    let temp = TempDir::new().expect("create temp dir");
+    let (base_url, state) = spawn_live_control_plane(&temp).await;
+    let client = reqwest::Client::new();
+
+    // --------------------------------------------------------------------------
+    // Pillar A: Lock-Free Mojo SIMD MPSC Telemetry Ring & Benchmark (0 drops)
+    // --------------------------------------------------------------------------
+    let metrics: Vec<f64> = (0..64).map(|i| 40.0 + (i as f64) * 0.5).collect();
+    let ingest_res: Value = client
+        .post(format!("{}/api/v1/telemetry/mpsc/ingest", base_url))
+        .json(&json!({
+            "producerId": 7,
+            "metrics": metrics,
+            "drain": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ingest_res["ingested_count"], 64);
+    assert_eq!(ingest_res["drained_count"], 64);
+    assert_eq!(ingest_res["executed_with_mojo"], true);
+    assert_eq!(ingest_res["open_loop_health"]["total_dropped"], 0);
+
+    let bench_res: Value = client
+        .get(format!(
+            "{}/api/v1/telemetry/mpsc/benchmark?producers=4&events=20000",
+            base_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bench_res["total_events"], 20_000);
+    assert_eq!(bench_res["total_dropped"], 0);
+    assert_eq!(bench_res["executed_with_mojo"], true);
+    assert!(bench_res["throughput_events_per_sec"].as_f64().unwrap() > 100_000.0);
+
+    // --------------------------------------------------------------------------
+    // Pillar B: Shared Memory Boundary Integrity & WIT Contract Enforcement
+    // --------------------------------------------------------------------------
+    let wit_ok_res: Value = client
+        .post(format!("{}/api/v1/wasm/wit/validate-boundary", base_url))
+        .json(&json!({
+            "componentId": "comp-wit-verified",
+            "interfaceName": "hagibis:shm/zero-copy-bridge",
+            "methodName": "submit-tensor",
+            "allowedInterfaces": ["hagibis:shm/zero-copy-bridge"],
+            "allowedMethods": ["submit-tensor"],
+            "accessMode": "read_write",
+            "allocateBytes": 128,
+            "payloadUtf8": "zero-copy-wit-canary-payload"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wit_ok_res["allowed"], true);
+    assert_eq!(wit_ok_res["quarantined"], false);
+    assert_eq!(wit_ok_res["live_canaries_verified"], 1);
+
+    // Unauthorized method invocation -> 403 Forbidden
+    let wit_method_resp = client
+        .post(format!("{}/api/v1/wasm/wit/validate-boundary", base_url))
+        .json(&json!({
+            "componentId": "comp-wit-verified",
+            "interfaceName": "hagibis:shm/zero-copy-bridge",
+            "methodName": "escalate-privilege",
+            "offset": wit_ok_res["payload_offset"],
+            "len": 16
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wit_method_resp.status(), reqwest::StatusCode::FORBIDDEN);
+    let wit_method_json: Value = wit_method_resp.json().await.unwrap();
+    assert_eq!(wit_method_json["allowed"], false);
+
+    // Integer-overflow offset attack -> immediate 403 + component quarantine
+    let wit_overflow_resp = client
+        .post(format!("{}/api/v1/wasm/wit/validate-boundary", base_url))
+        .json(&json!({
+            "componentId": "comp-wit-overflow-attacker",
+            "interfaceName": "hagibis:shm/zero-copy-bridge",
+            "methodName": "submit-tensor",
+            "allowedInterfaces": ["hagibis:shm/zero-copy-bridge"],
+            "allowedMethods": ["submit-tensor"],
+            "simulateAttack": "integer_overflow"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wit_overflow_resp.status(), reqwest::StatusCode::FORBIDDEN);
+    let wit_overflow_json: Value = wit_overflow_resp.json().await.unwrap();
+    assert_eq!(wit_overflow_json["allowed"], false);
+    assert_eq!(wit_overflow_json["quarantined"], true);
+    assert!(!wit_overflow_json["audit_incidents"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // --------------------------------------------------------------------------
+    // Pillar C: Predictive MicroVM Warm Pool Status & Sub-ms Slot Execution
+    // --------------------------------------------------------------------------
+    let prewarm_status: Value = client
+        .get(format!(
+            "{}/api/v1/microvm/warm-pool/status?prewarm=true&profile=bash_seccomp_probe&count=2",
+            base_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(prewarm_status["total_warm_slots"].as_u64().unwrap() >= 2);
+    assert_eq!(
+        prewarm_status["slots_by_profile"]["bash_seccomp_probe"],
+        2
+    );
+
+    let warm_exec: Value = client
+        .post(format!("{}/api/v1/microvm/warm-pool/execute", base_url))
+        .json(&json!({
+            "profile": "bash_seccomp_probe",
+            "code": "echo \"WARM_HTTP_OK:${HGB_WARM_HIT}:${HGB_WARM_PROFILE}\"",
+            "lang": "bash"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(warm_exec["checkout_receipt"]["warm_hit"], true);
+    let checkout_us = warm_exec["checkout_receipt"]["checkout_latency_us"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        checkout_us < 1_000,
+        "Expected warm checkout < 1000 us, got {} us",
+        checkout_us
+    );
+    assert_eq!(warm_exec["execution_report"]["exit_code"], 0);
+    assert!(warm_exec["execution_report"]["stdout"]
+        .as_str()
+        .unwrap()
+        .contains("WARM_HTTP_OK:1:bash_seccomp_probe"));
+    assert_eq!(warm_exec["workspace_reclaimed"], true);
+
+    // Record a real Markov graph transition (bash_seccomp_probe -> wasm_ast_component)
+    let transition_exec: Value = client
+        .post(format!("{}/api/v1/microvm/warm-pool/execute", base_url))
+        .json(&json!({
+            "profile": "wasm_ast_component",
+            "prevProfile": "bash_seccomp_probe",
+            "prewarmSlots": 1
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(transition_exec["checkout_receipt"]["warm_hit"], true);
+    assert_eq!(transition_exec["workspace_reclaimed"], true);
+    assert!(state.warm_pool.predictor().sqlite_edge_count().unwrap() >= 1);
+
+    let post_status: Value = client
+        .get(format!("{}/api/v1/microvm/warm-pool/status", base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(post_status["warm_hits"].as_u64().unwrap() >= 2);
+    assert!(post_status["sqlite_graph_edges"].as_u64().unwrap() >= 1);
+
+    // --------------------------------------------------------------------------
+    // Pillar D: Autonomous 85% Disk Hygiene Auto-Prune Telemetry (Dry-Run)
+    // --------------------------------------------------------------------------
+    let hygiene_res: Value = client
+        .post(format!("{}/api/v1/storage/hygiene/auto-prune", base_url))
+        .json(&json!({
+            "dryRun": true,
+            "thresholdPct": 85,
+            "usageOverridePct": 91
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hygiene_res["dry_run"], true);
+    assert_eq!(hygiene_res["report"]["auto_prune_threshold"], 85);
+    assert_eq!(hygiene_res["report"]["auto_prune_85_triggered"], true);
+    assert_eq!(hygiene_res["report"]["offload_script_invoked"], true);
+}

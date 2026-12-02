@@ -2227,6 +2227,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "ed25519-dalek",
+ "libc",
  "serde",
  "serde_json",
  "sha2 0.10.9",

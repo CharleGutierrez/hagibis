@@ -1047,3 +1047,15 @@ pub use continuous_pgo_bolt_feedback_daemon::{
     ZeroDowntimeBinarySwapper as ContinuousBinarySwapper,
 };
 
+// Weakness C & Enhancement 2: Predictive MicroVM Warm-Pooling Daemon
+pub mod predictive_microvm_warm_pool;
+pub use predictive_microvm_warm_pool::{
+    ExecutionGraphEdge, ExecutionGraphPredictor, PredictedWorkloadDemand,
+    PredictiveMicroVmWarmPool, WarmCheckoutReceipt, WarmExecutionOutcome,
+    WarmMicrovmSlot, WarmPoolConfig, WarmPoolDaemonHandle, WarmPoolDaemonStats,
+    WarmPoolStatusReport, WorkloadArrivalStats, WorkloadProfile,
+    DEFAULT_DAEMON_TICK_MS, DEFAULT_EWMA_ALPHA, DEFAULT_WARM_POOL_DB_FILENAME,
+    SUB_MILLISECOND_TARGET_US,
+};
+
+

@@ -62,6 +62,8 @@ SYMLINK_RELOCATE=false
 FORCE_OFFLOAD=false
 RESTORE_PATH=""
 VERIFY_MODE=false
+QUIET_MODE=false
+JSON_SUMMARY=false
 
 PASS_COUNT=0
 FAIL_COUNT=0
@@ -86,6 +88,8 @@ Options:
   --restore <ORIG_PATH>   Restore an offloaded archive or symlink-relocated subtree to <ORIG_PATH>
   --verify                Verify aux mount, ledger schema, symlinks, and sha256sum integrity
   --force                 Bypass root '/' threshold check (for explicit manual runs)
+  --quiet                 Suppress verbose per-file and banner logs
+  --json-summary          Emit clean machine-readable JSON summary to stdout
   -h, --help              Show this help message
 EOF
 }
@@ -155,6 +159,14 @@ while [[ $# -gt 0 ]]; do
             FORCE_OFFLOAD=true
             shift
             ;;
+        --quiet|-q)
+            QUIET_MODE=true
+            shift
+            ;;
+        --json-summary)
+            JSON_SUMMARY=true
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -166,6 +178,16 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [ "$QUIET_MODE" = true ] || [ "$JSON_SUMMARY" = true ]; then
+    BOLD=""
+    GREEN=""
+    RED=""
+    YELLOW=""
+    CYAN=""
+    DIM=""
+    RESET=""
+fi
 
 if ! [[ "$THRESHOLD" =~ ^[0-9]+$ ]] || [ "$THRESHOLD" -gt 100 ]; then
     echo -e "${RED}Error: --threshold must be an integer percentage 0..100, got '$THRESHOLD'${RESET}" >&2
@@ -186,22 +208,80 @@ if [ "$LEDGER_EXPLICIT" = false ]; then
     LEDGER_FILE="${AUX_TARGET%/}/aux_offload_ledger.jsonl"
 fi
 
-log_info()  { echo -e "  ${CYAN}ℹ${RESET} $*"; }
+log_info() {
+    if [ "$QUIET_MODE" = true ]; then
+        return 0
+    fi
+    if [ "$JSON_SUMMARY" = true ]; then
+        echo -e "  ${CYAN}ℹ${RESET} $*" >&2
+    else
+        echo -e "  ${CYAN}ℹ${RESET} $*"
+    fi
+}
 log_warn()  { echo -e "  ${YELLOW}⚠${RESET} $*" >&2; }
 log_err()   { echo -e "  ${RED}✖${RESET} $*" >&2; }
-log_pass()  {
+log_pass() {
     local name="$1"
     local detail="$2"
-    echo -e "  [${GREEN}${BOLD}PASS${RESET}] ${BOLD}${name}${RESET}"
-    echo -e "         ${DIM}↳ ${detail}${RESET}"
     PASS_COUNT=$((PASS_COUNT + 1))
+    if [ "$QUIET_MODE" = true ]; then
+        return 0
+    fi
+    if [ "$JSON_SUMMARY" = true ]; then
+        echo -e "  [${GREEN}${BOLD}PASS${RESET}] ${BOLD}${name}${RESET}" >&2
+        echo -e "         ${DIM}↳ ${detail}${RESET}" >&2
+    else
+        echo -e "  [${GREEN}${BOLD}PASS${RESET}] ${BOLD}${name}${RESET}"
+        echo -e "         ${DIM}↳ ${detail}${RESET}"
+    fi
 }
-log_fail()  {
+log_fail() {
     local name="$1"
     local detail="$2"
-    echo -e "  [${RED}${BOLD}FAIL${RESET}] ${BOLD}${name}${RESET}"
-    echo -e "         ${RED}↳ ${detail}${RESET}"
     FAIL_COUNT=$((FAIL_COUNT + 1))
+    echo -e "  [${RED}${BOLD}FAIL${RESET}] ${BOLD}${name}${RESET}" >&2
+    echo -e "         ${RED}↳ ${detail}${RESET}" >&2
+}
+
+emit_offload_json_summary() {
+    local status="$1"
+    local root_used_pct="$2"
+    local threshold_pct="$3"
+    local triggered="$4"
+    local candidates="$5"
+    local offloaded_count="$6"
+    local reclaimed_bytes="$7"
+    python3 - "$status" "$root_used_pct" "$threshold_pct" "$triggered" "$candidates" "$offloaded_count" "$reclaimed_bytes" "$AUX_TARGET" "$LEDGER_FILE" "$DRY_RUN" <<'PYEOF'
+import json
+import sys
+
+(
+    status,
+    root_pct,
+    thresh_pct,
+    triggered,
+    candidates,
+    offloaded,
+    reclaimed,
+    aux_target,
+    ledger_path,
+    dry_run,
+) = sys.argv[1:]
+
+payload = {
+    "status": status,
+    "root_usage_pct": int(root_pct),
+    "threshold_pct": int(thresh_pct),
+    "triggered": triggered.lower() == "true",
+    "candidates": int(candidates),
+    "offloaded_count": int(offloaded),
+    "reclaimed_bytes": int(reclaimed),
+    "aux_target": aux_target,
+    "ledger_path": ledger_path,
+    "dry_run": dry_run.lower() == "true",
+}
+print(json.dumps(payload))
+PYEOF
 }
 
 detect_fstype() {
@@ -963,9 +1043,19 @@ run_offload() {
         mode_label="SYMLINK_RELOCATE"
     fi
 
-    echo -e "${CYAN}${BOLD}╔═══════════════════════════════════════════════════════════════════════════╗${RESET}"
-    echo -e "${CYAN}${BOLD}║   HAGIBIS AUXILIARY ARTIFACT OFFLOAD & TIERING (${mode_label})              ║${RESET}"
-    echo -e "${CYAN}${BOLD}╚═══════════════════════════════════════════════════════════════════════════╝${RESET}"
+    if [ "$QUIET_MODE" != true ]; then
+        if [ "$JSON_SUMMARY" = true ]; then
+            {
+                echo -e "${CYAN}${BOLD}╔═══════════════════════════════════════════════════════════════════════════╗${RESET}"
+                echo -e "${CYAN}${BOLD}║   HAGIBIS AUXILIARY ARTIFACT OFFLOAD & TIERING (${mode_label})              ║${RESET}"
+                echo -e "${CYAN}${BOLD}╚═══════════════════════════════════════════════════════════════════════════╝${RESET}"
+            } >&2
+        else
+            echo -e "${CYAN}${BOLD}╔═══════════════════════════════════════════════════════════════════════════╗${RESET}"
+            echo -e "${CYAN}${BOLD}║   HAGIBIS AUXILIARY ARTIFACT OFFLOAD & TIERING (${mode_label})              ║${RESET}"
+            echo -e "${CYAN}${BOLD}╚═══════════════════════════════════════════════════════════════════════════╝${RESET}"
+        fi
+    fi
     log_info "Workspace:   ${WORKSPACE_DIR}"
     log_info "Target Dir:  ${TARGET_DIR}"
     log_info "Aux Root:    ${AUX_ROOT}"
@@ -978,17 +1068,24 @@ run_offload() {
         do_probe=false
     fi
     if ! verify_aux_mounted_and_writable "$do_probe"; then
+        if [ "$JSON_SUMMARY" = true ]; then
+            emit_offload_json_summary "error" "$root_used_pct" "$THRESHOLD" "false" "0" "0" "0"
+        fi
         return 1
     fi
 
     if [ "$root_used_pct" -lt "$THRESHOLD" ] && [ "$FORCE_OFFLOAD" = false ]; then
         log_info "Root '/' usage (${root_used_pct}%) is below threshold (${THRESHOLD}%); no offload triggered."
+        if [ "$JSON_SUMMARY" = true ]; then
+            emit_offload_json_summary "ok" "$root_used_pct" "$THRESHOLD" "false" "0" "0" "0"
+        fi
         return 0
     fi
 
     local candidate_count=0
     local processed_count=0
     local total_reclaimed=0
+    local estimated_reclaimed=0
 
     while IFS= read -r -d '' record; do
         local category kind cand_path
@@ -1014,23 +1111,36 @@ run_offload() {
                 dest_preview="${AUX_TARGET}/archives/${category}/"
                 log_info "[dry-run] Would archive [${category}] '${cand_path}' (${bytes}B) -> '${dest_preview}'"
             fi
-            total_reclaimed=$((total_reclaimed + bytes))
+            estimated_reclaimed=$((estimated_reclaimed + bytes))
             continue
         fi
 
         if [ "$SYMLINK_RELOCATE" = true ]; then
-            offload_via_symlink_relocate "$category" "$kind" "$cand_path"
+            if ! offload_via_symlink_relocate "$category" "$kind" "$cand_path"; then
+                if [ "$JSON_SUMMARY" = true ]; then
+                    emit_offload_json_summary "error" "$root_used_pct" "$THRESHOLD" "true" "$candidate_count" "$processed_count" "$total_reclaimed"
+                fi
+                return 1
+            fi
         else
-            offload_via_archive "$category" "$kind" "$cand_path"
+            if ! offload_via_archive "$category" "$kind" "$cand_path"; then
+                if [ "$JSON_SUMMARY" = true ]; then
+                    emit_offload_json_summary "error" "$root_used_pct" "$THRESHOLD" "true" "$candidate_count" "$processed_count" "$total_reclaimed"
+                fi
+                return 1
+            fi
         fi
         processed_count=$((processed_count + 1))
         total_reclaimed=$((total_reclaimed + bytes))
     done < <(discover_candidates)
 
     if [ "$DRY_RUN" = true ]; then
-        log_info "Dry-run summary: candidates=${candidate_count}, estimated_offload_bytes=${total_reclaimed}"
+        log_info "Dry-run summary: candidates=${candidate_count}, estimated_offload_bytes=${estimated_reclaimed}"
     else
         log_info "Offload summary: candidates=${candidate_count}, offloaded=${processed_count}, reclaimed_bytes=${total_reclaimed}"
+    fi
+    if [ "$JSON_SUMMARY" = true ]; then
+        emit_offload_json_summary "ok" "$root_used_pct" "$THRESHOLD" "true" "$candidate_count" "$processed_count" "$total_reclaimed"
     fi
     return 0
 }
@@ -1230,9 +1340,19 @@ run_verify() {
     PASS_COUNT=0
     FAIL_COUNT=0
 
-    echo -e "${CYAN}${BOLD}╔═══════════════════════════════════════════════════════════════════════════╗${RESET}"
-    echo -e "${CYAN}${BOLD}║   HAGIBIS AUXILIARY OFFLOAD & LEDGER VERIFICATION                         ║${RESET}"
-    echo -e "${CYAN}${BOLD}╚═══════════════════════════════════════════════════════════════════════════╝${RESET}"
+    if [ "$QUIET_MODE" != true ]; then
+        if [ "$JSON_SUMMARY" = true ]; then
+            {
+                echo -e "${CYAN}${BOLD}╔═══════════════════════════════════════════════════════════════════════════╗${RESET}"
+                echo -e "${CYAN}${BOLD}║   HAGIBIS AUXILIARY OFFLOAD & LEDGER VERIFICATION                         ║${RESET}"
+                echo -e "${CYAN}${BOLD}╚═══════════════════════════════════════════════════════════════════════════╝${RESET}"
+            } >&2
+        else
+            echo -e "${CYAN}${BOLD}╔═══════════════════════════════════════════════════════════════════════════╗${RESET}"
+            echo -e "${CYAN}${BOLD}║   HAGIBIS AUXILIARY OFFLOAD & LEDGER VERIFICATION                         ║${RESET}"
+            echo -e "${CYAN}${BOLD}╚═══════════════════════════════════════════════════════════════════════════╝${RESET}"
+        fi
+    fi
 
     # 1. Verify root usage telemetry & aux mount
     local root_pct
@@ -1241,12 +1361,18 @@ run_verify() {
         log_pass "Aux Mount & Writability" "'/'=${root_pct}%, aux_root='${AUX_ROOT}', aux_target='${AUX_TARGET}' writable"
     else
         log_fail "Aux Mount & Writability" "Auxiliary root '${AUX_ROOT}' failed mount/writability check"
+        if [ "$JSON_SUMMARY" = true ]; then
+            emit_offload_json_summary "error" "$root_pct" "$THRESHOLD" "false" "0" "0" "0"
+        fi
         return 1
     fi
 
     # 2. Verify ledger entries & sha256sum integrity
     if [ ! -f "$LEDGER_FILE" ]; then
         log_pass "Offload Ledger" "No offload ledger yet at '${LEDGER_FILE}' (clean initial state)"
+        if [ "$JSON_SUMMARY" = true ]; then
+            emit_offload_json_summary "ok" "$root_pct" "$THRESHOLD" "false" "0" "0" "0"
+        fi
         return 0
     fi
 
@@ -1338,10 +1464,22 @@ PYEOF
         log_pass "Ledger & SHA256 Integrity" "$verify_py_out"
     else
         log_fail "Ledger & SHA256 Integrity" "Verification failed: $verify_py_out"
+        if [ "$JSON_SUMMARY" = true ]; then
+            emit_offload_json_summary "error" "$root_pct" "$THRESHOLD" "false" "0" "0" "0"
+        fi
         return 1
     fi
 
-    echo -e "${GREEN}${BOLD}✓ VERIFICATION PASSED (${PASS_COUNT} checks)${RESET}"
+    if [ "$QUIET_MODE" != true ]; then
+        if [ "$JSON_SUMMARY" = true ]; then
+            echo -e "${GREEN}${BOLD}✓ VERIFICATION PASSED (${PASS_COUNT} checks)${RESET}" >&2
+        else
+            echo -e "${GREEN}${BOLD}✓ VERIFICATION PASSED (${PASS_COUNT} checks)${RESET}"
+        fi
+    fi
+    if [ "$JSON_SUMMARY" = true ]; then
+        emit_offload_json_summary "ok" "$root_pct" "$THRESHOLD" "false" "0" "0" "0"
+    fi
     return 0
 }
 
