@@ -582,30 +582,21 @@ impl ReplEditor {
             let arg = rest.trim_start();
             let mut candidates: Vec<String> = vec![
                 "list".to_string(),
+                "list --all".to_string(),
                 "current".to_string(),
-                "gemini".to_string(),
-                "gemini-2.5-flash".to_string(),
-                "gemini-2.5-pro".to_string(),
-                "gemini-2.0-flash".to_string(),
-                "gemini-2.5-flash-lite".to_string(),
-                "ollama".to_string(),
+                "auto".to_string(),
             ];
 
-            for default_model in ["qwen2.5-coder:1.5b", "qwen2.5:0.5b", "llama3.2:1b", "smollm2:1.7b", "phi3:mini"] {
-                if !candidates.contains(&default_model.to_string()) {
-                    candidates.push(default_model.to_string());
+            let inventory = hgb_core::ModelDiscoveryEngine::discover_sync_snapshot(true);
+            for entry in inventory.all_models() {
+                if !candidates.contains(&entry.id) {
+                    candidates.push(entry.id.clone());
                 }
-            }
-
-            // Dynamically add all models currently held by local Ollama!
-            let installed = hgb_core::OllamaProvider::installed_model_names();
-            for m in installed {
-                let prefixed = format!("ollama/{}", m);
-                if !candidates.contains(&prefixed) {
-                    candidates.push(prefixed);
-                }
-                if !candidates.contains(&m) {
-                    candidates.push(m);
+                if entry.origin == hgb_core::ModelOrigin::LocalOllama {
+                    let prefixed = format!("ollama/{}", entry.id);
+                    if !candidates.contains(&prefixed) {
+                        candidates.push(prefixed);
+                    }
                 }
             }
 
@@ -1433,27 +1424,31 @@ impl HagibisRepl {
             "/model" | "/models" => {
                 let trimmed_args = args.trim();
                 let lower = trimmed_args.to_lowercase();
-                if lower.is_empty() || lower == "list" || lower == "ls" || lower == "show" {
-                    self.show_models().await;
+                if lower.is_empty() || lower == "list" || lower == "ls" || lower == "show" || lower == "list --all" || lower == "--all" || lower == "all" {
+                    let show_all = lower.contains("all");
+                    self.show_models(show_all).await;
                 } else if lower == "current" || lower == "status" || lower == "get" {
                     let current = self.model.as_deref().unwrap_or("auto");
-                    let is_local = hgb_core::OllamaProvider::is_ollama_model(current);
+                    let (pkey, pdisplay) = hgb_core::classify_model_provider(current);
                     println!("  🪽 Current active model: {}", current.bold().green());
-                    if is_local {
-                        let ollama_status = if hgb_core::OllamaProvider::is_available() {
-                            "Local Ollama Engine (online, 0ms latency, zero cloud cost)".magenta()
+                    if matches!(pkey, "ollama" | "in-process" | "gguf" | "local-server") {
+                        let local_state = if hgb_core::OllamaProvider::is_available() || pkey != "ollama" {
+                            "online, 0ms latency, zero cloud cost"
                         } else {
-                            "Local Ollama Engine (⚠️ OFFLINE at 127.0.0.1:11434)".yellow()
+                            "⚠️ OFFLINE at 127.0.0.1:11434"
                         };
-                        println!("  [•] Provider: {}", ollama_status);
+                        println!("  [•] Provider: {} ({})", pdisplay.magenta(), local_state);
+                    } else if pkey == "gemini" {
+                        println!("  [•] Provider: {} ({})", pdisplay.cyan(), hgb_core::GeminiProvider::credential_status().cyan());
                     } else {
-                        println!("  [•] Provider: Google Gemini Cloud ({})", hgb_core::GeminiProvider::credential_status().cyan());
+                        println!("  [•] Provider: {}", pdisplay.cyan());
                     }
                 } else if lower == "help" || lower == "-h" || lower == "--help" {
                     println!("\n{}", "💡 Model Switch Command Usage:".bold().cyan());
-                    println!("  /model [list|ls|show]           List all available local and cloud models");
+                    println!("  /model [list|ls|show]           List autodetected local and frontier models");
+                    println!("  /model list --all               Include all frontier LLM catalogs (including unconfigured)");
                     println!("  /model [current|status]         Display currently active model");
-                    println!("  /model <name>                   Switch to specific model (e.g. /model gemini-2.5-pro)");
+                    println!("  /model <name>                   Switch to specific model (e.g. /model gpt-6.2-astra, /model gemini-3.8-flash)");
                     println!("  /model switch <name>            Explicit switch syntax");
                     println!("  /model auto                     Reset to intelligent dual-brain auto-failover\n");
                 } else {
@@ -1461,13 +1456,14 @@ impl HagibisRepl {
                     let clean = match candidate {
                         Some(c) => c,
                         None => {
-                            println!("  {} Please specify a target model name. (e.g. /model gemini-2.5-pro, /model ollama/qwen2.5:0.5b)", "⚠".yellow());
+                            println!("  {} Please specify a target model name. (e.g. /model gemini-3.8-flash, /model gpt-6.2-astra, /model ollama/qwen2.5-coder:1.5b)", "⚠".yellow());
                             println!("  {} Run '/model list' to view all installed and available models.", "ℹ".cyan());
                             return Ok(true);
                         }
                     };
 
-                    let is_local = hgb_core::OllamaProvider::is_ollama_model(&clean);
+                    let (pkey, pdisplay) = hgb_core::classify_model_provider(&clean);
+                    let is_local = hgb_core::is_local_model_id(&clean);
                     let resp = self.dispatch(HgbRequest::ModelSwitch { model: clean.clone() }).await;
 
                     match resp {
@@ -1476,14 +1472,16 @@ impl HagibisRepl {
                             let _ = hgb_core::persist_active_model(&current);
                             println!("  ✔ Model switched: {} ➔ {} (in {} ms)", previous.dimmed(), current.green().bold(), duration_ms);
                             if is_local {
-                                if hgb_core::OllamaProvider::is_available() {
-                                    println!("  [•] Provider: {}", "Local Ollama Engine (online, 0ms latency, zero cloud cost)".magenta());
+                                if hgb_core::OllamaProvider::is_available() || pkey != "ollama" {
+                                    println!("  [•] Provider: {} (0ms latency, zero cloud cost)", pdisplay.magenta());
                                 } else {
-                                    println!("  [•] Provider: {}", "Local Ollama Engine (⚠️ OFFLINE at 127.0.0.1:11434 - start with 'ollama serve')".yellow());
+                                    println!("  [•] Provider: {} (⚠️ OFFLINE at 127.0.0.1:11434 - start with 'ollama serve')", pdisplay.yellow());
                                 }
-                            } else {
+                            } else if pkey == "gemini" {
                                 let cred = hgb_core::GeminiProvider::credential_status();
-                                println!("  [•] Provider: Google Gemini Cloud ({})", cred.cyan());
+                                println!("  [•] Provider: {} ({})", pdisplay.cyan(), cred.cyan());
+                            } else {
+                                println!("  [•] Provider: {}", pdisplay.cyan());
                             }
                         }
                         HgbResponse::Error(err) => {
@@ -3401,56 +3399,128 @@ impl HagibisRepl {
         hgb_daemon::server::HagibisDaemon::handle_request(&state, enveloped_req).await
     }
 
-    pub async fn show_models(&self) {
+    pub async fn show_models(&self, show_all: bool) {
         let current = self.model.as_deref().unwrap_or("auto");
-        let cred = hgb_core::GeminiProvider::credential_status();
-        let ollama_status = if hgb_core::OllamaProvider::is_available() {
-            "Ready (127.0.0.1:11434)".green().to_string()
-        } else {
-            "Offline".dimmed().to_string()
-        };
+        let inventory = hgb_core::ModelDiscoveryEngine::discover_with_options(
+            hgb_core::ModelDiscoveryOptions {
+                include_unconfigured_frontier: show_all,
+                ..Default::default()
+            },
+        )
+        .await;
 
-        println!("\n{}", "🪽 HAGIBIS MODEL REGISTRY 🪽".bold().cyan());
+        println!("\n{}", "🪽 HAGIBIS AUTODETECTED MODEL REGISTRY 🪽".bold().cyan());
         println!("  [•] Active Model: {}", current.yellow().bold());
-        println!("  [•] Google Gemini Cloud: {}", cred.cyan());
-        println!("  [•] Local Ollama Engine: {}", ollama_status);
 
-        // 1. Local Ollama Engines (queried dynamically in real-time)
-        if let Some(prov) = hgb_core::OllamaProvider::auto_discover() {
-            if let Ok(models) = prov.list_model_details().await {
-                if !models.is_empty() {
-                    println!("\n  {}", format!("🖥️ Local Ollama Engines ({} installed, 0ms latency, zero cloud cost):", models.len()).bold().magenta());
-                    for m in &models {
-                        let is_active = current == m.name 
-                            || current == m.short_name() 
-                            || current == format!("ollama/{}", m.name)
-                            || current == format!("ollama/{}", m.short_name());
-                        let active_mark = if is_active {
-                            " [ACTIVE]".green().bold().to_string()
-                        } else {
-                            "".to_string()
-                        };
-                        println!("      • {:<34} [{}] ({}){}", format!("ollama/{}", m.name).magenta().bold(), m.param_summary().cyan(), m.formatted_size().dimmed(), active_mark);
-                    }
-                }
+        for p in &inventory.providers {
+            if !show_all && !p.available && p.cli_installed.is_none() && p.model_count == 0 {
+                continue;
+            }
+            let badge = if p.available {
+                "READY".green().bold()
+            } else {
+                "DETECTED / UNCONFIGURED".yellow().bold()
+            };
+            let cli_note = p
+                .cli_installed
+                .as_deref()
+                .map(|c| format!(" [CLI: {}]", c))
+                .unwrap_or_default();
+            println!(
+                "  [•] {:<28} [{}] {}{}",
+                p.display_name,
+                badge,
+                p.auth_or_runtime.cyan(),
+                cli_note.dimmed()
+            );
+        }
+
+        if !inventory.local_models.is_empty() {
+            println!(
+                "\n  {}",
+                format!(
+                    "🖥️ Local LLMs ({} detected, 0ms latency, zero cloud cost):",
+                    inventory.local_models.len()
+                )
+                .bold()
+                .magenta()
+            );
+            for m in &inventory.local_models {
+                let short = m.display_name.strip_suffix(":latest").unwrap_or(&m.display_name);
+                let is_active = current == m.id
+                    || current == m.display_name
+                    || current == short
+                    || current == format!("ollama/{}", short);
+                let active_mark = if is_active {
+                    " [ACTIVE]".green().bold().to_string()
+                } else {
+                    "".to_string()
+                };
+                let label = if m.ipc_label.is_empty() { &m.id } else { &m.ipc_label };
+                println!(
+                    "      • {:<42} {}{}",
+                    label.magenta().bold(),
+                    m.provider_display.dimmed(),
+                    active_mark
+                );
             }
         }
 
-        // 2. Cloud Gemini Providers
-        println!("\n  {}", "☁️ Cloud LLM Providers (Google Gemini):".bold().cyan());
-        let cloud_models = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"];
-        for cm in cloud_models {
-            let is_active = current == cm;
-            let active_mark = if is_active {
-                " [ACTIVE]".green().bold().to_string()
-            } else {
-                "".to_string()
-            };
-            println!("      • {:<34} (Google Gemini Cloud){}", cm.cyan().bold(), active_mark);
+        if !inventory.frontier_models.is_empty() {
+            println!(
+                "\n  {}",
+                format!(
+                    "☁️ Frontier LLMs ({} versions across detected/cataloged providers):",
+                    inventory.frontier_models.len()
+                )
+                .bold()
+                .cyan()
+            );
+            for m in &inventory.frontier_models {
+                let is_active = current == m.id;
+                let active_mark = if is_active {
+                    " [ACTIVE]".green().bold().to_string()
+                } else {
+                    "".to_string()
+                };
+                let avail_mark = if m.is_available {
+                    "READY".green().to_string()
+                } else {
+                    "NEEDS AUTH".yellow().to_string()
+                };
+                println!(
+                    "      • {:<30} {:<28} [{} • {}]{}",
+                    m.id.cyan().bold(),
+                    m.provider_display,
+                    avail_mark,
+                    m.tier.dimmed(),
+                    active_mark
+                );
+            }
         }
 
-        println!("\n  {}", "💡 Tip: Switch models using '/model <name>' (e.g. /model ollama/qwen2.5:0.5b)".dimmed());
-        println!();
+        if !show_all {
+            let unconfigured: Vec<&str> = inventory
+                .providers
+                .iter()
+                .filter(|p| !p.is_local && !p.available && p.cli_installed.is_none())
+                .map(|p| p.display_name.as_str())
+                .collect();
+            if !unconfigured.is_empty() {
+                println!(
+                    "\n  {} Unconfigured frontier catalogs ({}): run '{}' or '{}'",
+                    "ℹ".cyan(),
+                    unconfigured.join(", "),
+                    "/model list --all".bold(),
+                    "hgb model list --all".bold()
+                );
+            }
+        }
+
+        println!(
+            "  {}\n",
+            "💡 Tip: Switch models using '/model <name>' (e.g. /model gpt-6.2-astra, /model gemini-3.8-flash, /model ollama/qwen2.5-coder:1.5b)".dimmed()
+        );
     }
 
     pub fn render_response(&self, resp: HgbResponse) {
@@ -3499,36 +3569,59 @@ impl HagibisRepl {
                 println!("{} {} ➔ {} (in {} ms)", "✔ Model Switched:".green().bold(), previous.dimmed(), current.bold().cyan(), duration_ms);
             }
             HgbResponse::ModelList(models) => {
-                println!("{}", "🪽 AVAILABLE AI MODELS 🪽".bold().cyan());
+                println!("{}", "🪽 AVAILABLE AI MODELS (AUTODETECTED LOCAL & FRONTIER) 🪽".bold().cyan());
                 let current = self.model.as_deref().unwrap_or("auto");
                 let mut local_models = Vec::new();
-                let mut cloud_models = Vec::new();
+                let mut frontier_groups: std::collections::BTreeMap<&'static str, Vec<String>> = std::collections::BTreeMap::new();
 
                 for m in models {
-                    if m.starts_with("ollama/") || m == "in-process-gguf" || m == "ollama" {
+                    if hgb_core::is_local_model_id(&m) {
                         local_models.push(m);
                     } else {
-                        cloud_models.push(m);
+                        let (_, provider_display) = hgb_core::classify_model_provider(&m);
+                        frontier_groups.entry(provider_display).or_default().push(m);
                     }
                 }
 
                 if !local_models.is_empty() {
-                    println!("\n  {}", "🖥️ Local Ollama Engines (0ms latency, zero cloud cost):".bold().magenta());
+                    println!(
+                        "\n  {}",
+                        format!(
+                            "🖥️ Local LLM Runtimes & Installed Models ({} detected, 0ms latency, zero cloud cost):",
+                            local_models.len()
+                        )
+                        .bold()
+                        .magenta()
+                    );
                     for m in local_models {
-                        let is_active = current != "auto" && (m.contains(current) || current.contains(m.split_whitespace().next().unwrap_or("")));
+                        let first_tok = m.split_whitespace().next().unwrap_or(&m);
+                        let is_active = current != "auto" && (m.contains(current) || current.contains(first_tok));
                         let active_badge = if is_active { " [ACTIVE]".green().bold().to_string() } else { "".to_string() };
                         println!("    • {}{}", m.magenta(), active_badge);
                     }
                 }
 
-                if !cloud_models.is_empty() {
-                    println!("\n  {}", "☁️ Cloud LLM Providers (Google Gemini):".bold().cyan());
-                    for m in cloud_models {
-                        let is_active = current != "auto" && current == m;
-                        let active_badge = if is_active { " [ACTIVE]".green().bold().to_string() } else { "".to_string() };
-                        println!("    • {}{}", m.cyan(), active_badge);
+                if !frontier_groups.is_empty() {
+                    for (provider_name, provider_models) in frontier_groups {
+                        println!(
+                            "\n  {}",
+                            format!("☁️ Frontier LLM Provider — {} ({} versions):", provider_name, provider_models.len())
+                                .bold()
+                                .cyan()
+                        );
+                        for m in provider_models {
+                            let is_active = current != "auto" && current == m;
+                            let active_badge = if is_active { " [ACTIVE]".green().bold().to_string() } else { "".to_string() };
+                            println!("    • {}{}", m.cyan(), active_badge);
+                        }
                     }
                 }
+
+                println!(
+                    "\n  {}",
+                    "💡 Run 'hgb model list --all' to inspect all supported frontier LLM families (Gemini 3.8, GPT-6.2/5.4, Claude 5.5, DeepSeek V4, Grok 4.7, Mistral 4)."
+                        .dimmed()
+                );
             }
             HgbResponse::RaceResult { winner, duration_ms, patch, passed_checks } => {
                 if passed_checks {

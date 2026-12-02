@@ -4139,11 +4139,17 @@ pub async fn execute_prompt_with_history(
         if hgb_core::GeminiProvider::is_available() {
             "gemini-2.5-flash".to_string()
         } else if hgb_core::AnthropicProvider::is_available() {
-            "claude-3-5-sonnet".to_string()
-        } else if std::env::var("DEEPSEEK_API_KEY").map(|k| !k.trim().is_empty()).unwrap_or(false) {
-            "deepseek-chat".to_string()
-        } else if std::env::var("OPENAI_API_KEY").map(|k| !k.trim().is_empty()).unwrap_or(false) {
-            "gpt-4o".to_string()
+            "claude-sonnet-5-5".to_string()
+        } else if hgb_core::CodexAuthEngine::is_available() {
+            "gpt-6-astra".to_string()
+        } else if hgb_core::OpenAiCompatibleProvider::discover_deepseek().is_some() {
+            "deepseek-flash".to_string()
+        } else if hgb_core::OpenAiCompatibleProvider::discover_xai().is_some() {
+            "grok-4.7".to_string()
+        } else if hgb_core::OpenAiCompatibleProvider::discover_mistral().is_some() {
+            "mistral-large-latest".to_string()
+        } else if hgb_core::OpenAiCompatibleProvider::is_openai_available() {
+            "gpt-5.4".to_string()
         } else if hgb_core::OllamaProvider::is_available() {
             "qwen2.5-coder:1.5b".to_string()
         } else {
@@ -4247,11 +4253,9 @@ When you need to execute an action or gather info, emit:
 ```
 Otherwise, answer directly with high precision.";
 
-    // 2. Anthropic Claude Provider (Claude 3.7 / 3.5 Sonnet / Haiku / Opus)
-    let is_anthropic_model = model_pill.contains("claude")
-        || model_pill.contains("sonnet")
-        || model_pill.contains("haiku")
-        || model_pill.contains("opus");
+    // 2. Anthropic Claude Provider (Claude 5.5 / Fable 5.2 / 4.x / 3.7 / 3.5 Sonnet / Haiku / Opus)
+    let (cockpit_provider_key, _) = hgb_core::classify_model_provider(&model_pill);
+    let is_anthropic_model = cockpit_provider_key == "anthropic";
 
     if (is_anthropic_model || (!hgb_core::GeminiProvider::is_available() && !hgb_core::OllamaProvider::is_available()))
         && hgb_core::AnthropicProvider::is_available()
@@ -4327,28 +4331,28 @@ Otherwise, answer directly with high precision.";
         }
     }
 
-    // 3. OpenAI-Compatible Provider (OpenAI, DeepSeek, OpenRouter, Custom)
-    let is_openai_family = model_pill.starts_with("gpt-")
-        || model_pill.starts_with("o1")
-        || model_pill.starts_with("o3")
-        || model_pill.contains("deepseek")
-        || model_pill.contains("openrouter")
-        || model_pill.contains('/');
+    // 3. OpenAI-Compatible Provider (OpenAI, Codex, DeepSeek, xAI Grok, Mistral, Groq, NVIDIA, OpenRouter)
+    let is_local_req = hgb_core::is_local_model_id(&model_pill);
+    let is_openai_family = matches!(cockpit_provider_key, "openai" | "codex")
+        || (cockpit_provider_key == "openrouter" && !is_local_req);
 
-    let openai_prov_opt = if model_pill.contains("deepseek") {
-        hgb_core::OpenAiCompatibleProvider::discover_deepseek()
-            .or_else(|| hgb_core::OpenAiCompatibleProvider::discover_openrouter())
-            .or_else(|| hgb_core::OpenAiCompatibleProvider::auto_discover())
-    } else if model_pill.contains('/') {
-        hgb_core::OpenAiCompatibleProvider::discover_openrouter()
-            .or_else(|| hgb_core::OpenAiCompatibleProvider::auto_discover())
-    } else if is_openai_family {
-        hgb_core::OpenAiCompatibleProvider::discover_openai()
-            .or_else(|| hgb_core::OpenAiCompatibleProvider::auto_discover())
-    } else if !hgb_core::GeminiProvider::is_available() && !hgb_core::OllamaProvider::is_available() {
-        hgb_core::OpenAiCompatibleProvider::auto_discover()
-    } else {
+    let openai_prov_opt = if is_local_req {
         None
+    } else {
+        match cockpit_provider_key {
+            "deepseek" => hgb_core::OpenAiCompatibleProvider::discover_deepseek()
+                .or_else(hgb_core::OpenAiCompatibleProvider::discover_openrouter),
+            "xai" => hgb_core::OpenAiCompatibleProvider::discover_xai(),
+            "mistral" => hgb_core::OpenAiCompatibleProvider::discover_mistral(),
+            "groq" => hgb_core::OpenAiCompatibleProvider::discover_groq(),
+            "nvidia" => hgb_core::OpenAiCompatibleProvider::discover_nvidia(),
+            "openrouter" => hgb_core::OpenAiCompatibleProvider::discover_openrouter(),
+            "openai" | "codex" => hgb_core::OpenAiCompatibleProvider::discover_openai(),
+            _ if !hgb_core::GeminiProvider::is_available() && !hgb_core::OllamaProvider::is_available() => {
+                hgb_core::OpenAiCompatibleProvider::auto_discover()
+            }
+            _ => None,
+        }
     };
 
     if let Some(openai_prov) = openai_prov_opt {
@@ -4423,7 +4427,9 @@ Otherwise, answer directly with high precision.";
     }
 
     // Codex CLI Web Authentication (ChatGPT Web OAuth)
-    let is_codex_native = model_pill.starts_with("gpt-6") || model_pill.starts_with("gpt-5.6");
+    let is_codex_native = model_pill.starts_with("gpt-6")
+        || model_pill.starts_with("gpt-5.6")
+        || model_pill.contains("-codex");
     if (is_codex_native || is_openai_family) && hgb_core::CodexAuthEngine::is_available() {
         let codex = hgb_core::CodexAuthEngine::new();
         if let Ok(text) = codex.chat_completion(&model_pill, &prompt).await {
@@ -7006,95 +7012,9 @@ impl CockpitState {
         frame.render_widget(table, modal_area);
     }
 
-    /// Get available models dynamically from local Ollama and cloud
+    /// Get available models dynamically from installed local runtimes and frontier providers
     pub fn get_available_models() -> Vec<(String, String)> {
-        let mut list = Vec::new();
-
-        // 1. Smart Autonomous Task Router
-        list.push(("auto".to_string(), "✨ Smart Auto-Route (Intelligently selects optimal model per task)".to_string()));
-
-        // 2. Frontier Cloud Providers
-        list.push(("gemini-2.5-flash".to_string(), "Google Gemini Cloud (Recommended default • High speed)".to_string()));
-        list.push(("gemini-2.5-pro".to_string(), "Google Gemini Cloud (Deep reasoning frontier)".to_string()));
-
-        if hgb_core::AnthropicProvider::is_available() {
-            list.push(("claude-3-7-sonnet".to_string(), "Anthropic Claude 3.7 Sonnet (Frontier reasoning)".to_string()));
-            list.push(("claude-3-5-sonnet".to_string(), "Anthropic Claude 3.5 Sonnet (State-of-the-art coding)".to_string()));
-        }
-
-        // OpenAI GPT & Codex Models (Dual-Stack: API Key + ChatGPT Web Auth + Failover)
-        let codex_ready = hgb_core::CodexAuthEngine::is_available();
-        let openai_ready = hgb_core::OpenAiCompatibleProvider::is_openai_available();
-        let openai_status_suffix = if openai_ready {
-            " • API Key Ready"
-        } else if codex_ready {
-            " • ChatGPT Web Auth"
-        } else {
-            " • Auto-Failover"
-        };
-
-        if codex_ready {
-            list.push(("gpt-6-astra".to_string(), "OpenAI Codex GPT-6 Astra (Flagship Coding Agent • ChatGPT Web Auth)".to_string()));
-            list.push(("gpt-6.1-sol".to_string(), "OpenAI Codex GPT-6.1 Sol (Frontier Reasoning • ChatGPT Web Auth)".to_string()));
-            list.push(("gpt-5.6-sol".to_string(), "OpenAI Codex GPT-5.6 Sol (High-Throughput • ChatGPT Web Auth)".to_string()));
-        }
-
-        list.push(("gpt-4o".to_string(), format!("OpenAI GPT-4o (Omni multimodal flagship • High intelligence{})", openai_status_suffix)));
-        list.push(("gpt-4o-mini".to_string(), format!("OpenAI GPT-4o-mini (High-speed, cost-efficient multimodal{})", openai_status_suffix)));
-        list.push(("o3-mini".to_string(), format!("OpenAI o3-mini (Next-gen frontier reasoning & coding{})", openai_status_suffix)));
-        list.push(("o1".to_string(), format!("OpenAI o1 (Deep multi-step reasoning frontier{})", openai_status_suffix)));
-        list.push(("o1-mini".to_string(), format!("OpenAI o1-mini (Specialized fast coding & STEM reasoning{})", openai_status_suffix)));
-        list.push(("gpt-4-turbo".to_string(), format!("OpenAI GPT-4 Turbo (128k context window{})", openai_status_suffix)));
-        list.push(("chatgpt-4o-latest".to_string(), format!("OpenAI ChatGPT-4o Latest (Dynamic ChatGPT snapshot{})", openai_status_suffix)));
-
-        if std::env::var("DEEPSEEK_API_KEY").map(|k| !k.trim().is_empty()).unwrap_or(false) {
-            list.push(("deepseek-chat".to_string(), "DeepSeek-V3 (Sovereign high performance)".to_string()));
-            list.push(("deepseek-reasoner".to_string(), "DeepSeek-R1 (Deep chain-of-thought)".to_string()));
-        }
-
-        if std::env::var("OPENROUTER_API_KEY").map(|k| !k.trim().is_empty()).unwrap_or(false) {
-            list.push(("deepseek/deepseek-r1".to_string(), "OpenRouter DeepSeek R1".to_string()));
-        }
-
-        // 3. Local Ollama Models (Intelligently categorized: coding models first, then general models)
-        let installed = hgb_core::OllamaProvider::installed_models();
-        if !installed.is_empty() {
-            let mut code_models = Vec::new();
-            let mut general_models = Vec::new();
-
-            for tag in installed {
-                let name_lower = tag.name.to_lowercase();
-                let is_coder = name_lower.contains("code")
-                    || name_lower.contains("coder")
-                    || name_lower.contains("starcoder")
-                    || name_lower.contains("dynabook");
-
-                let desc = format!("Local Ollama ({} • {})", tag.param_summary(), tag.formatted_size());
-                if is_coder {
-                    code_models.push((tag.name, format!("💻 {}", desc)));
-                } else {
-                    general_models.push((tag.name, desc));
-                }
-            }
-
-            // Append code models first
-            list.extend(code_models);
-            // Append general models
-            list.extend(general_models);
-        } else if hgb_core::OllamaProvider::is_available() {
-            list.push(("ollama".to_string(), "Local Ollama Engine (online)".to_string()));
-        }
-
-        // Always ensure qwen2.5-coder:1.5b is present in list
-        if !list.iter().any(|(m, _)| m == "qwen2.5-coder:1.5b") {
-            list.push(("qwen2.5-coder:1.5b".to_string(), "Local Ollama (0ms latency, zero cloud cost)".to_string()));
-        }
-
-        // Deduplicate in case any model tag was added more than once
-        let mut seen = std::collections::HashSet::new();
-        list.retain(|(name, _)| seen.insert(name.clone()));
-
-        list
+        hgb_core::ModelDiscoveryEngine::discover_sync_snapshot(true).to_cockpit_items()
     }
 
     /// Render Model Picker Modal Overlay with responsive viewport windowing and live filter

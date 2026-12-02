@@ -22,6 +22,10 @@ pub enum OpenAiCompatibleFlavor {
     OpenAi,
     DeepSeek,
     OpenRouter,
+    Xai,
+    Mistral,
+    Groq,
+    NvidiaNim,
     Custom(String),
 }
 
@@ -31,6 +35,10 @@ impl OpenAiCompatibleFlavor {
             Self::OpenAi => "https://api.openai.com/v1/chat/completions",
             Self::DeepSeek => "https://api.deepseek.com/chat/completions",
             Self::OpenRouter => "https://openrouter.ai/api/v1/chat/completions",
+            Self::Xai => "https://api.x.ai/v1/chat/completions",
+            Self::Mistral => "https://api.mistral.ai/v1/chat/completions",
+            Self::Groq => "https://api.groq.com/openai/v1/chat/completions",
+            Self::NvidiaNim => "https://integrate.api.nvidia.com/v1/chat/completions",
             Self::Custom(_) => "http://127.0.0.1:8000/v1/chat/completions",
         }
     }
@@ -40,6 +48,10 @@ impl OpenAiCompatibleFlavor {
             Self::OpenAi => "openai",
             Self::DeepSeek => "deepseek",
             Self::OpenRouter => "openrouter",
+            Self::Xai => "xai",
+            Self::Mistral => "mistral",
+            Self::Groq => "groq",
+            Self::NvidiaNim => "nvidia",
             Self::Custom(name) => name.as_str(),
         }
     }
@@ -49,6 +61,10 @@ impl OpenAiCompatibleFlavor {
             Self::OpenAi => "gpt-4o",
             Self::DeepSeek => "deepseek-chat",
             Self::OpenRouter => "deepseek/deepseek-chat",
+            Self::Xai => "grok-4.7",
+            Self::Mistral => "mistral-large-latest",
+            Self::Groq => "llama-3.3-70b-versatile",
+            Self::NvidiaNim => "nvidia/nemotron-3-super-120b",
             Self::Custom(_) => "default",
         }
     }
@@ -168,37 +184,53 @@ impl OpenAiCompatibleProvider {
         }
     }
 
+    /// Construct provider configured for a specific flavor using an optional override env var (e.g. `OPENAI_BASE_URL`)
+    fn from_flavor_with_base_env(
+        flavor: OpenAiCompatibleFlavor,
+        base_env: Option<&str>,
+        api_key: impl Into<String>,
+    ) -> Self {
+        let endpoint = base_env
+            .and_then(|var| std::env::var(var).ok())
+            .map(|base| Self::normalize_chat_endpoint(&base))
+            .unwrap_or_else(|| flavor.default_endpoint().to_string());
+        let name = flavor.provider_name().to_string();
+        Self::new_with_url(flavor, api_key, endpoint, name)
+    }
+
     /// Construct provider configured for official OpenAI API
     pub fn openai(api_key: impl Into<String>) -> Self {
-        let key = api_key.into();
-        let endpoint = if let Ok(base) = std::env::var("OPENAI_BASE_URL") {
-            Self::normalize_chat_endpoint(&base)
-        } else {
-            OpenAiCompatibleFlavor::OpenAi.default_endpoint().to_string()
-        };
-        Self::new_with_url(OpenAiCompatibleFlavor::OpenAi, key, endpoint, "openai")
+        Self::from_flavor_with_base_env(OpenAiCompatibleFlavor::OpenAi, Some("OPENAI_BASE_URL"), api_key)
     }
 
     /// Construct provider configured for DeepSeek API
     pub fn deepseek(api_key: impl Into<String>) -> Self {
-        let key = api_key.into();
-        let endpoint = if let Ok(base) = std::env::var("DEEPSEEK_BASE_URL") {
-            Self::normalize_chat_endpoint(&base)
-        } else {
-            OpenAiCompatibleFlavor::DeepSeek.default_endpoint().to_string()
-        };
-        Self::new_with_url(OpenAiCompatibleFlavor::DeepSeek, key, endpoint, "deepseek")
+        Self::from_flavor_with_base_env(OpenAiCompatibleFlavor::DeepSeek, Some("DEEPSEEK_BASE_URL"), api_key)
     }
 
     /// Construct provider configured for OpenRouter API
     pub fn openrouter(api_key: impl Into<String>) -> Self {
-        let key = api_key.into();
-        let endpoint = if let Ok(base) = std::env::var("OPENROUTER_BASE_URL") {
-            Self::normalize_chat_endpoint(&base)
-        } else {
-            OpenAiCompatibleFlavor::OpenRouter.default_endpoint().to_string()
-        };
-        Self::new_with_url(OpenAiCompatibleFlavor::OpenRouter, key, endpoint, "openrouter")
+        Self::from_flavor_with_base_env(OpenAiCompatibleFlavor::OpenRouter, Some("OPENROUTER_BASE_URL"), api_key)
+    }
+
+    /// Construct provider configured for xAI Grok API
+    pub fn xai(api_key: impl Into<String>) -> Self {
+        Self::from_flavor_with_base_env(OpenAiCompatibleFlavor::Xai, Some("XAI_BASE_URL"), api_key)
+    }
+
+    /// Construct provider configured for Mistral AI API
+    pub fn mistral(api_key: impl Into<String>) -> Self {
+        Self::from_flavor_with_base_env(OpenAiCompatibleFlavor::Mistral, Some("MISTRAL_BASE_URL"), api_key)
+    }
+
+    /// Construct provider configured for Groq LPU API
+    pub fn groq(api_key: impl Into<String>) -> Self {
+        Self::from_flavor_with_base_env(OpenAiCompatibleFlavor::Groq, Some("GROQ_BASE_URL"), api_key)
+    }
+
+    /// Construct provider configured for NVIDIA NIM API
+    pub fn nvidia(api_key: impl Into<String>) -> Self {
+        Self::from_flavor_with_base_env(OpenAiCompatibleFlavor::NvidiaNim, Some("NVIDIA_BASE_URL"), api_key)
     }
 
     /// Construct provider configured for a custom endpoint
@@ -212,7 +244,23 @@ impl OpenAiCompatibleProvider {
         )
     }
 
-    /// Load an API key from persistent storage (~/.hgb/credentials.json, ~/.hgb/openai_key, or .env)
+    fn key_field_metadata(field: &str) -> (&'static str, &'static str) {
+        match field {
+            "openai_api_key" => ("openai_key", "OPENAI_API_KEY="),
+            "deepseek_api_key" => ("deepseek_key", "DEEPSEEK_API_KEY="),
+            "openrouter_api_key" => ("openrouter_key", "OPENROUTER_API_KEY="),
+            "anthropic_api_key" => ("anthropic_key", "ANTHROPIC_API_KEY="),
+            "xai_api_key" => ("xai_key", "XAI_API_KEY="),
+            "mistral_api_key" => ("mistral_key", "MISTRAL_API_KEY="),
+            "groq_api_key" => ("groq_key", "GROQ_API_KEY="),
+            "nvidia_api_key" => ("nvidia_key", "NVIDIA_API_KEY="),
+            "gemini_api_key" => ("gemini_key", "GEMINI_API_KEY="),
+            "google_api_key" => ("google_key", "GOOGLE_API_KEY="),
+            _ => ("", ""),
+        }
+    }
+
+    /// Load an API key from persistent storage (`~/.hgb/credentials.json`, direct key file, or `.env`)
     pub fn load_stored_key(field: &str) -> Option<String> {
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
         let hgb_dir = std::path::PathBuf::from(&home).join(".hgb");
@@ -232,11 +280,11 @@ impl OpenAiCompatibleProvider {
             }
         }
 
-        // 2. Check dedicated file e.g. ~/.hgb/openai_key
-        let direct_file = if field == "openai_api_key" {
-            hgb_dir.join("openai_key")
-        } else if field == "deepseek_api_key" {
-            hgb_dir.join("deepseek_key")
+        let (direct_name, env_prefix) = Self::key_field_metadata(field);
+
+        // 2. Check dedicated file e.g. ~/.hgb/openai_key or ~/.hgb/<field>.key
+        let direct_file = if !direct_name.is_empty() {
+            hgb_dir.join(direct_name)
         } else {
             hgb_dir.join(format!("{}.key", field))
         };
@@ -250,14 +298,8 @@ impl OpenAiCompatibleProvider {
         }
 
         // 3. Check workspace .env file
-        if let Ok(content) = std::fs::read_to_string(".env") {
-            let env_prefix = match field {
-                "openai_api_key" => "OPENAI_API_KEY=",
-                "deepseek_api_key" => "DEEPSEEK_API_KEY=",
-                "openrouter_api_key" => "OPENROUTER_API_KEY=",
-                _ => "",
-            };
-            if !env_prefix.is_empty() {
+        if !env_prefix.is_empty() {
+            if let Ok(content) = std::fs::read_to_string(".env") {
                 for line in content.lines() {
                     let trimmed = line.trim();
                     if let Some(rest) = trimmed.strip_prefix(env_prefix) {
@@ -271,6 +313,19 @@ impl OpenAiCompatibleProvider {
         }
 
         None
+    }
+
+    /// Resolve a non-placeholder secret key across `env_vars` first, then `load_stored_key(cred_field)`.
+    pub fn resolve_key_for(env_vars: &[&str], cred_field: &str) -> Option<String> {
+        for var in env_vars {
+            if let Ok(key) = std::env::var(var) {
+                let trimmed = key.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with("your_") {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        Self::load_stored_key(cred_field)
     }
 
     /// Save an API key permanently to ~/.hgb/credentials.json
@@ -300,16 +355,7 @@ impl OpenAiCompatibleProvider {
 
     /// Auto-discover OpenAI credentials from `OPENAI_API_KEY`, credentials file, or .env
     pub fn discover_openai() -> Option<Self> {
-        if let Ok(key) = std::env::var("OPENAI_API_KEY") {
-            let trimmed = key.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with("your_") {
-                return Some(Self::openai(trimmed));
-            }
-        }
-        if let Some(key) = Self::load_stored_key("openai_api_key") {
-            return Some(Self::openai(key));
-        }
-        None
+        Self::resolve_key_for(&["OPENAI_API_KEY"], "openai_api_key").map(Self::openai)
     }
 
     /// Check if OpenAI credentials are ready
@@ -319,51 +365,48 @@ impl OpenAiCompatibleProvider {
 
     /// Auto-discover DeepSeek credentials from `DEEPSEEK_API_KEY`, credentials file, or .env
     pub fn discover_deepseek() -> Option<Self> {
-        if let Ok(key) = std::env::var("DEEPSEEK_API_KEY") {
-            let trimmed = key.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with("your_") {
-                return Some(Self::deepseek(trimmed));
-            }
-        }
-        if let Some(key) = Self::load_stored_key("deepseek_api_key") {
-            return Some(Self::deepseek(key));
-        }
-        None
+        Self::resolve_key_for(&["DEEPSEEK_API_KEY"], "deepseek_api_key").map(Self::deepseek)
     }
 
     /// Auto-discover OpenRouter credentials from `OPENROUTER_API_KEY`, credentials file, or .env
     pub fn discover_openrouter() -> Option<Self> {
-        if let Ok(key) = std::env::var("OPENROUTER_API_KEY") {
-            let trimmed = key.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with("your_") {
-                return Some(Self::openrouter(trimmed));
-            }
-        }
-        if let Some(key) = Self::load_stored_key("openrouter_api_key") {
-            return Some(Self::openrouter(key));
-        }
-        None
+        Self::resolve_key_for(&["OPENROUTER_API_KEY"], "openrouter_api_key").map(Self::openrouter)
     }
 
-    /// Automatically discover any available OpenAI-compatible credentials (OpenAI -> DeepSeek -> OpenRouter)
+    /// Auto-discover xAI Grok credentials from `XAI_API_KEY`, credentials file, or .env
+    pub fn discover_xai() -> Option<Self> {
+        Self::resolve_key_for(&["XAI_API_KEY"], "xai_api_key").map(Self::xai)
+    }
+
+    /// Auto-discover Mistral AI credentials from `MISTRAL_API_KEY`, credentials file, or .env
+    pub fn discover_mistral() -> Option<Self> {
+        Self::resolve_key_for(&["MISTRAL_API_KEY"], "mistral_api_key").map(Self::mistral)
+    }
+
+    /// Auto-discover Groq credentials from `GROQ_API_KEY`, credentials file, or .env
+    pub fn discover_groq() -> Option<Self> {
+        Self::resolve_key_for(&["GROQ_API_KEY"], "groq_api_key").map(Self::groq)
+    }
+
+    /// Auto-discover NVIDIA NIM credentials from `NVIDIA_API_KEY`, credentials file, or .env
+    pub fn discover_nvidia() -> Option<Self> {
+        Self::resolve_key_for(&["NVIDIA_API_KEY"], "nvidia_api_key").map(Self::nvidia)
+    }
+
+    /// Automatically discover any available OpenAI-compatible credentials
     pub fn auto_discover() -> Option<Self> {
-        if let Some(prov) = Self::discover_openai() {
-            return Some(prov);
-        }
-        if let Some(prov) = Self::discover_deepseek() {
-            return Some(prov);
-        }
-        if let Some(prov) = Self::discover_openrouter() {
-            return Some(prov);
-        }
-        None
+        Self::discover_openai()
+            .or_else(Self::discover_deepseek)
+            .or_else(Self::discover_xai)
+            .or_else(Self::discover_mistral)
+            .or_else(Self::discover_groq)
+            .or_else(Self::discover_nvidia)
+            .or_else(Self::discover_openrouter)
     }
 
     /// Check if any OpenAI-compatible provider credentials are ready in the environment
     pub fn is_available() -> bool {
-        Self::discover_openai().is_some()
-            || Self::discover_deepseek().is_some()
-            || Self::discover_openrouter().is_some()
+        Self::auto_discover().is_some()
     }
 
     /// Returns a human-friendly string of active credentials
@@ -374,6 +417,18 @@ impl OpenAiCompatibleProvider {
         }
         if Self::discover_deepseek().is_some() {
             active.push("DeepSeek (Configured)");
+        }
+        if Self::discover_xai().is_some() {
+            active.push("xAI Grok (Configured)");
+        }
+        if Self::discover_mistral().is_some() {
+            active.push("Mistral AI (Configured)");
+        }
+        if Self::discover_groq().is_some() {
+            active.push("Groq (Configured)");
+        }
+        if Self::discover_nvidia().is_some() {
+            active.push("NVIDIA NIM (Configured)");
         }
         if Self::discover_openrouter().is_some() {
             active.push("OpenRouter (Configured)");
@@ -647,31 +702,27 @@ impl AnthropicProvider {
         }
     }
 
-    /// Auto-discover credentials from `ANTHROPIC_API_KEY`
+    /// Auto-discover credentials from `ANTHROPIC_API_KEY`, `~/.hgb/credentials.json`, `~/.hgb/anthropic_key`, or `.env`
     pub fn auto_discover() -> Option<Self> {
-        if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
-            let trimmed = key.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with("your_") {
-                return Some(Self::new(trimmed));
-            }
-        }
-        None
+        OpenAiCompatibleProvider::resolve_key_for(&["ANTHROPIC_API_KEY"], "anthropic_api_key")
+            .map(Self::new)
     }
 
-    /// Check if Anthropic credentials are ready in the environment
+    /// Check if Anthropic credentials are ready in the environment or stored credentials
     pub fn is_available() -> bool {
-        if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
-            let trimmed = key.trim();
-            !trimmed.is_empty() && !trimmed.starts_with("your_")
-        } else {
-            false
-        }
+        Self::auto_discover().is_some()
     }
 
     /// Current credential description
     pub fn credential_status() -> String {
+        if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
+            let trimmed = key.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with("your_") {
+                return "Anthropic API Key (ANTHROPIC_API_KEY)".to_string();
+            }
+        }
         if Self::is_available() {
-            "Anthropic API Key (ANTHROPIC_API_KEY)".to_string()
+            "Anthropic API Key (Configured)".to_string()
         } else {
             "Anthropic unconfigured (export ANTHROPIC_API_KEY)".to_string()
         }
@@ -699,7 +750,7 @@ impl AnthropicProvider {
         }
     }
 
-    /// Sanitize and resolve model aliases to standard Anthropic model IDs
+    /// Sanitize and resolve model aliases to standard Anthropic model IDs (Claude 3.5 / 3.7 / 4.x / 5.x)
     pub fn sanitize_model<'a>(model: Option<&'a str>) -> Cow<'a, str> {
         let raw = model.unwrap_or("auto").trim();
         let lower = raw.to_lowercase();
@@ -714,6 +765,18 @@ impl AnthropicProvider {
             "3.7-sonnet" | "claude-3-7-sonnet" | "claude-3.7-sonnet" => {
                 Cow::Borrowed("claude-3-7-sonnet-20250219")
             }
+            "4.5-sonnet" | "claude-4-5-sonnet" | "claude-4.5-sonnet" => Cow::Borrowed("claude-sonnet-4-5"),
+            "4.5-opus" | "claude-4-5-opus" | "claude-4.5-opus" => Cow::Borrowed("claude-opus-4-5"),
+            "4.6-sonnet" | "claude-4-6-sonnet" | "claude-4.6-sonnet" => Cow::Borrowed("claude-sonnet-4-6"),
+            "4.6-opus" | "claude-4-6-opus" | "claude-4.6-opus" => Cow::Borrowed("claude-opus-4-6"),
+            "4.7-opus" | "claude-4-7-opus" | "claude-4.7-opus" => Cow::Borrowed("claude-opus-4-7"),
+            "5-opus" | "5.0-opus" => Cow::Borrowed("claude-opus-5"),
+            "5-sonnet" | "5.0-sonnet" => Cow::Borrowed("claude-sonnet-5"),
+            "5-haiku" | "5.0-haiku" => Cow::Borrowed("claude-haiku-5"),
+            "5.5-opus" => Cow::Borrowed("claude-opus-5-5"),
+            "5.5-sonnet" => Cow::Borrowed("claude-sonnet-5-5"),
+            "5.5-haiku" => Cow::Borrowed("claude-haiku-5-5"),
+            "fable" | "5.2-fable" | "claude-fable" => Cow::Borrowed("claude-fable-5-2"),
             _ => {
                 if raw.starts_with("claude-") {
                     Cow::Borrowed(raw)

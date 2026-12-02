@@ -40,19 +40,31 @@ pub struct ModelPricingCatalog;
 impl ModelPricingCatalog {
     pub fn lookup(model_name: &str) -> ModelPricing {
         let lower = model_name.to_lowercase();
-        if lower.contains("claude-3-5-sonnet") || lower.contains("claude-3.5-sonnet") {
+        if lower.contains("claude-opus-5") || lower.contains("claude-fable") || lower.contains("claude-opus-4") {
+            ModelPricing::new(15.00, 75.00)
+        } else if lower.contains("claude-sonnet") || lower.contains("claude-3-5-sonnet") || lower.contains("claude-3.5-sonnet") {
             ModelPricing::new(3.00, 15.00)
-        } else if lower.contains("gpt-4o") {
+        } else if lower.contains("claude-haiku") {
+            ModelPricing::new(0.80, 4.00)
+        } else if lower.contains("gpt-6") || lower.contains("gpt-5.6") || lower.contains("gpt-5.4") || lower.contains("o3-pro") {
+            ModelPricing::new(5.00, 20.00)
+        } else if lower.contains("gpt-5") || lower.contains("gpt-4o") || lower.contains("gpt-4.1") || lower.contains("o3") || lower.contains("o4-mini") {
             ModelPricing::new(2.50, 10.00)
-        } else if lower.contains("groq") || lower.contains("llama-3.3-70b") {
+        } else if lower.contains("grok-4") {
+            ModelPricing::new(3.00, 15.00)
+        } else if lower.contains("mistral-large") || lower.contains("codestral") || lower.contains("devstral") {
+            ModelPricing::new(2.00, 6.00)
+        } else if lower.contains("groq") || lower.contains("llama-3.3-70b") || lower.contains("llama-4-") {
             ModelPricing::new(0.59, 0.79)
-        } else if lower.contains("gemini-2.5-flash") || lower.contains("gemini-flash") {
+        } else if lower.contains("gemini-3.8-flash") || lower.contains("gemini-3.6-flash") || lower.contains("gemini-3.5-flash") || lower.contains("gemini-3-flash") {
+            ModelPricing::new(0.50, 3.00)
+        } else if lower.contains("gemini-3.1-pro") || lower.contains("gemini-2.5-pro") || lower.contains("gemini-pro") {
+            ModelPricing::new(1.50, 6.00)
+        } else if lower.contains("gemini-2.5-flash") || lower.contains("gemini-flash") || lower.contains("gemini-") {
             ModelPricing::new(0.075, 0.30)
-        } else if lower.contains("gemini-2.5-pro") || lower.contains("gemini-pro") {
-            ModelPricing::new(1.25, 5.00)
         } else if lower.contains("nvidia") || lower.contains("deepseek") {
             ModelPricing::new(0.20, 0.40)
-        } else if lower.contains("ollama") || lower.contains("local") || lower.contains("qwen2.5-coder") {
+        } else if lower.contains("ollama") || lower.contains("local") || lower.contains("qwen2.5-coder") || lower.contains("gguf") {
             // Local offline model: Zero dollar API cost
             ModelPricing::new(0.0, 0.0)
         } else {

@@ -407,15 +407,28 @@ impl CodexAuthEngine {
     pub fn map_model_slug(requested: &str) -> &'static str {
         let lower = requested.trim().to_lowercase();
         match lower.as_str() {
+            "gpt-6.2-astra" | "gpt-6.2" => "gpt-6.2-astra",
+            "gpt-6.2-sol" => "gpt-6.2-sol",
             "gpt-6-astra" => "gpt-6-astra",
             "gpt-6.1-sol" | "gpt-6.1" => "gpt-6.1-sol",
+            "gpt-6.1-terra" => "gpt-6.1-terra",
             "gpt-6-sol" => "gpt-6-sol",
             "gpt-6-luna" => "gpt-6-luna",
             "gpt-5.6-sol" => "gpt-5.6-sol",
             "gpt-5.6-terra" => "gpt-5.6-terra",
             "gpt-5.6-luna" => "gpt-5.6-luna",
-            // Standard OpenAI aliases map cleanly to the top tier coding model on Codex
-            "gpt-4o" | "gpt-4o-mini" | "o3-mini" | "o1" | "o1-mini" | "gpt-4-turbo" | "chatgpt-4o-latest" | "auto" | "default" => "gpt-6-astra",
+            "gpt-5.6-cyber" => "gpt-5.6-cyber",
+            "gpt-5.4" => "gpt-5.4",
+            "gpt-5.3-codex" | "codex-5.3" => "gpt-5.3-codex",
+            "gpt-5.2-codex" => "gpt-5.2-codex",
+            "gpt-5.1-codex" => "gpt-5.1-codex",
+            "gpt-5" => "gpt-5",
+            "gpt-5-mini" => "gpt-5-mini",
+            "o4-mini" => "o4-mini",
+            "o3-pro" => "o3-pro",
+            "o3" => "o3",
+            // Legacy OpenAI aliases map cleanly to the flagship Codex coding model
+            "gpt-4o" | "gpt-4o-mini" | "gpt-4.1" | "gpt-4.1-mini" | "o3-mini" | "o1" | "o1-mini" | "gpt-4-turbo" | "chatgpt-4o-latest" | "auto" | "default" => "gpt-6-astra",
             _ => "gpt-6-astra",
         }
     }

@@ -191,16 +191,17 @@ impl UniversalCloudFabric {
                 base_url: "https://api.groq.com/openai/v1".to_string(),
                 default_model: "llama-3.3-70b-versatile".to_string(),
                 available_models: vec![
+                    "llama-4-maverick-17b-128e-instruct".to_string(),
+                    "llama-4-scout-17b-16e-instruct".to_string(),
                     "llama-3.3-70b-versatile".to_string(),
                     "llama-3.1-8b-instant".to_string(),
-                    "mixtral-8x7b-32768".to_string(),
                 ],
                 env_var: Some("GROQ_API_KEY".to_string()),
                 is_local: false,
             },
         );
 
-        // 3. OpenRouter Free
+        // 3. OpenRouter Free & Frontier Gateway
         providers.insert(
             ProviderId::OpenRouter,
             ProviderDescriptor {
@@ -210,7 +211,10 @@ impl UniversalCloudFabric {
                 default_model: "openrouter/free".to_string(),
                 available_models: vec![
                     "openrouter/free".to_string(),
-                    "google/gemini-2.0-flash-thinking-exp:free".to_string(),
+                    "anthropic/claude-opus-5-5".to_string(),
+                    "openai/gpt-5.4".to_string(),
+                    "google/gemini-3.1-pro-preview".to_string(),
+                    "deepseek/deepseek-r1".to_string(),
                     "meta-llama/llama-3.3-70b-instruct:free".to_string(),
                 ],
                 env_var: Some("OPENROUTER_API_KEY".to_string()),
@@ -225,11 +229,15 @@ impl UniversalCloudFabric {
                 id: ProviderId::GoogleGemini,
                 display_name: "Google AI Studio (Gemini)".to_string(),
                 base_url: "https://generativelanguage.googleapis.com/v1beta/openai/".to_string(),
-                default_model: "gemini-2.5-flash".to_string(),
+                default_model: "gemini-3.8-flash".to_string(),
                 available_models: vec![
-                    "gemini-2.5-flash".to_string(),
+                    "gemini-3.8-flash".to_string(),
+                    "gemini-3.6-flash".to_string(),
+                    "gemini-3.5-flash".to_string(),
+                    "gemini-3.1-pro-preview".to_string(),
+                    "gemini-3-flash-preview".to_string(),
                     "gemini-2.5-pro".to_string(),
-                    "gemini-2.0-flash".to_string(),
+                    "gemini-2.5-flash".to_string(),
                 ],
                 env_var: Some("GEMINI_API_KEY".to_string()),
                 is_local: false,
@@ -243,11 +251,15 @@ impl UniversalCloudFabric {
                 id: ProviderId::GitHubCopilot,
                 display_name: "GitHub Copilot Chat Bridge".to_string(),
                 base_url: "https://api.individual.githubcopilot.com".to_string(),
-                default_model: "claude-3.5-sonnet".to_string(),
+                default_model: "claude-sonnet-5-5".to_string(),
                 available_models: vec![
+                    "claude-sonnet-5-5".to_string(),
+                    "claude-sonnet-4-6".to_string(),
                     "claude-3.5-sonnet".to_string(),
+                    "gpt-5.4".to_string(),
                     "gpt-4o".to_string(),
-                    "o1-preview".to_string(),
+                    "o4-mini".to_string(),
+                    "gemini-3.1-pro-preview".to_string(),
                 ],
                 env_var: None, // Uses ~/.hgb/copilot_auth.json
                 is_local: false,
@@ -286,14 +298,10 @@ impl UniversalCloudFabric {
         list
     }
 
-    /// Resolves API key for a given provider from environment variables.
+    /// Resolves API key for a given provider from environment variables, `~/.hgb/credentials.json`, or `.env`.
     pub fn resolve_api_key(&self, id: &ProviderId) -> Option<String> {
         match id {
-            ProviderId::GoogleGemini => {
-                std::env::var("GEMINI_API_KEY")
-                    .or_else(|_| std::env::var("GOOGLE_API_KEY"))
-                    .ok()
-            }
+            ProviderId::GoogleGemini => crate::providers::gemini::GeminiProvider::resolve_api_key(),
             ProviderId::GitHubCopilot => {
                 self.copilot_engine.load_credentials().ok().flatten().map(|c| c.copilot_token)
             }
@@ -301,6 +309,18 @@ impl UniversalCloudFabric {
             _ => {
                 if let Some(desc) = self.providers.get(id) {
                     if let Some(ref env_name) = desc.env_var {
+                        let cred_field = match env_name.as_str() {
+                            "NVIDIA_API_KEY" => "nvidia_api_key",
+                            "GROQ_API_KEY" => "groq_api_key",
+                            "OPENROUTER_API_KEY" => "openrouter_api_key",
+                            _ => "",
+                        };
+                        if !cred_field.is_empty() {
+                            return crate::providers::openai_compatible::OpenAiCompatibleProvider::resolve_key_for(
+                                &[env_name.as_str()],
+                                cred_field,
+                            );
+                        }
                         return std::env::var(env_name).ok();
                     }
                 }

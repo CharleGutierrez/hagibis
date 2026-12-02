@@ -393,58 +393,28 @@ async fn handle_list_models(State(state): State<Arc<ProxyState>>) -> impl IntoRe
         .unwrap_or_default()
         .as_secs();
 
-    let mut models = vec![
-        ModelItem {
-            id: "claude-3-5-sonnet-20241022".to_string(),
-            object: "model".to_string(),
-            created: now,
-            owned_by: "anthropic".to_string(),
+    let inventory = hgb_core::ModelDiscoveryEngine::discover_with_options(
+        hgb_core::ModelDiscoveryOptions {
+            include_unconfigured_frontier: true,
+            query_live_remote_apis: false,
+            ..Default::default()
         },
-        ModelItem {
-            id: "claude-3.5-sonnet".to_string(),
-            object: "model".to_string(),
-            created: now,
-            owned_by: "anthropic".to_string(),
-        },
-        ModelItem {
-            id: "gpt-4o".to_string(),
-            object: "model".to_string(),
-            created: now,
-            owned_by: "openai".to_string(),
-        },
-        ModelItem {
-            id: "o1-preview".to_string(),
-            object: "model".to_string(),
-            created: now,
-            owned_by: "openai".to_string(),
-        },
-        ModelItem {
-            id: "gemini-2.5-flash".to_string(),
-            object: "model".to_string(),
-            created: now,
-            owned_by: "google".to_string(),
-        },
-        ModelItem {
-            id: "llama-3.3-70b-versatile".to_string(),
-            object: "model".to_string(),
-            created: now,
-            owned_by: "groq".to_string(),
-        },
-        ModelItem {
-            id: "meta/llama-3.3-70b-instruct".to_string(),
-            object: "model".to_string(),
-            created: now,
-            owned_by: "nvidia".to_string(),
-        },
-        ModelItem {
-            id: "qwen2.5-coder:7b".to_string(),
-            object: "model".to_string(),
-            created: now,
-            owned_by: "ollama".to_string(),
-        },
-    ];
+    )
+    .await;
 
-    // Append all models from fabric catalog
+    let mut models = Vec::new();
+    for entry in inventory.all_models() {
+        if !models.iter().any(|x: &ModelItem| x.id == entry.id) {
+            models.push(ModelItem {
+                id: entry.id.clone(),
+                object: "model".to_string(),
+                created: now,
+                owned_by: entry.provider_id.clone(),
+            });
+        }
+    }
+
+    // Append any additional models from fabric catalog
     for desc in state.fabric.catalog() {
         for m in desc.available_models {
             if !models.iter().any(|x| x.id == m) {

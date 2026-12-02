@@ -52,17 +52,13 @@ impl GeminiProvider {
         }
     }
 
-    /// Automatically discover available credentials (API key first, then Google OAuth session)
+    /// Automatically discover available credentials (API key first, stored creds/.env, then Google OAuth session)
     pub fn auto_discover() -> Option<Self> {
-        // 1. Check GEMINI_API_KEY environment variable
-        if let Ok(key) = std::env::var("GEMINI_API_KEY") {
-            let trimmed = key.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with("your_") {
-                return Some(Self::new_with_api_key(trimmed));
-            }
+        if let Some(key) = Self::resolve_api_key() {
+            return Some(Self::new_with_api_key(key));
         }
 
-        // 2. Check stored Google OAuth session
+        // Check stored Google OAuth session
         if GeminiOAuthManager::is_authenticated() {
             let oauth_mgr = GeminiOAuthManager::new();
             return Some(Self::new_with_oauth(oauth_mgr));
@@ -71,15 +67,23 @@ impl GeminiProvider {
         None
     }
 
-    /// Check if either API key or OAuth credentials are ready
-    pub fn is_available() -> bool {
-        if let Ok(key) = std::env::var("GEMINI_API_KEY") {
-            let trimmed = key.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with("your_") {
-                return true;
+    /// Resolve a non-placeholder Gemini / Google API key from env vars, credentials.json, or .env
+    pub fn resolve_api_key() -> Option<String> {
+        for var in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
+            if let Ok(key) = std::env::var(var) {
+                let trimmed = key.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with("your_") {
+                    return Some(trimmed.to_string());
+                }
             }
         }
-        GeminiOAuthManager::is_authenticated()
+        crate::providers::OpenAiCompatibleProvider::load_stored_key("gemini_api_key")
+            .or_else(|| crate::providers::OpenAiCompatibleProvider::load_stored_key("google_api_key"))
+    }
+
+    /// Check if either API key or OAuth credentials are ready
+    pub fn is_available() -> bool {
+        Self::resolve_api_key().is_some() || GeminiOAuthManager::is_authenticated()
     }
 
     /// Get current credential description (email or API key indicator)
@@ -90,6 +94,9 @@ impl GeminiProvider {
                 return "Google API Key (GEMINI_API_KEY)".to_string();
             }
         }
+        if Self::resolve_api_key().is_some() {
+            return "Google API Key (Configured)".to_string();
+        }
         if let Some(email) = GeminiOAuthManager::get_account_email() {
             return format!("Google OAuth ({email})");
         }
@@ -99,7 +106,7 @@ impl GeminiProvider {
         "Unauthenticated (run 'hgb login' or export GEMINI_API_KEY)".to_string()
     }
 
-    /// Normalize model aliases
+    /// Normalize model aliases (including Gemini 2.5, 3.0, 3.1, 3.5, 3.6, 3.8 & 4 frontier versions)
     pub fn sanitize_model<'a>(model: Option<&'a str>) -> std::borrow::Cow<'a, str> {
         let raw = model.unwrap_or("auto").trim();
         let lower = raw.to_lowercase();
@@ -111,6 +118,19 @@ impl GeminiProvider {
             "lite" | "flash-lite" | "gemini-flash-lite" | "gemini-2.5-flash-lite" => {
                 std::borrow::Cow::Borrowed("gemini-2.5-flash-lite")
             }
+            "gemini-3.8-flash" | "3.8-flash" => std::borrow::Cow::Borrowed("gemini-3.8-flash"),
+            "gemini-3.6-flash" | "3.6-flash" => std::borrow::Cow::Borrowed("gemini-3.6-flash"),
+            "gemini-3.5-flash" | "3.5-flash" => std::borrow::Cow::Borrowed("gemini-3.5-flash"),
+            "gemini-3.5-flash-lite" => std::borrow::Cow::Borrowed("gemini-3.5-flash-lite"),
+            "gemini-3.1-pro" | "gemini-3.1-pro-preview" | "3.1-pro" => {
+                std::borrow::Cow::Borrowed("gemini-3.1-pro-preview")
+            }
+            "gemini-3.1-flash-lite" => std::borrow::Cow::Borrowed("gemini-3.1-flash-lite"),
+            "gemini-3-flash" | "gemini-3-flash-preview" | "3-flash" => {
+                std::borrow::Cow::Borrowed("gemini-3-flash-preview")
+            }
+            "gemini-4-argon" => std::borrow::Cow::Borrowed("gemini-4-argon"),
+            "gemini-4-carbon" => std::borrow::Cow::Borrowed("gemini-4-carbon"),
             "gemini-2.0-flash" | "2.0-flash" => std::borrow::Cow::Borrowed("gemini-2.0-flash"),
             "gemini-2.0-flash-lite" => std::borrow::Cow::Borrowed("gemini-2.0-flash-lite"),
             "gemini-2.0-pro" | "gemini-2.0-pro-exp" | "2.0-pro" => std::borrow::Cow::Borrowed("gemini-2.0-pro-exp"),

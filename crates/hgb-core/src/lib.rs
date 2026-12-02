@@ -592,8 +592,8 @@ pub fn validate_and_resolve_active_model(raw_model: Option<&str>) -> Option<Stri
         _ => return None,
     };
 
-    // If it's a cloud model (Gemini), it's valid
-    if raw.contains("gemini") || raw.contains("flash") || raw.contains("pro") {
+    // Frontier / cloud models (Gemini, OpenAI/Codex, Anthropic, DeepSeek, xAI, Mistral, Groq, OpenRouter, NVIDIA)
+    if crate::model_catalog::is_known_frontier_model(raw) {
         return Some(raw.to_string());
     }
 
@@ -785,6 +785,7 @@ pub mod token_shredder;
 pub mod copilot_oauth;
 pub mod codex_oauth;
 pub mod cloud_fabric;
+pub mod model_catalog;
 
 pub use token_shredder::{
     PolicyExecutionMetrics, ShredResult, TokenPolicyConfig, TokenPolicyEngine, TokenShredder,
@@ -799,6 +800,12 @@ pub use codex_oauth::{
 pub use cloud_fabric::{
     FabricChatRequest, FabricChatResponse, FabricMessage, FailoverEvent,
     ProviderDescriptor, ProviderHealthReport, ProviderId, UniversalCloudFabric,
+};
+pub use model_catalog::{
+    canonical_frontier_specs, classify_model_provider, find_binary_in_path,
+    is_known_frontier_model, is_local_model_id, scan_offline_ollama_manifests,
+    DetectedProviderInfo, DiscoveredModelEntry, FrontierModelSpec, ModelDiscoveryEngine,
+    ModelDiscoveryOptions, ModelOrigin, SystemModelInventory,
 };
 
 // ===========================================================================

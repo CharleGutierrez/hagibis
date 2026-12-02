@@ -8,9 +8,12 @@
 use async_trait::async_trait;
 use crate::error::{HgbError, Result};
 use crate::traits::HgbProvider;
+use crate::codex_oauth::CodexAuthEngine;
 use crate::providers::gemini::GeminiProvider;
 use crate::providers::ollama::OllamaProvider;
-use crate::providers::openai_compatible::{ChatMessage, OpenAiCompatibleProvider};
+use crate::providers::openai_compatible::{
+    AnthropicMessage, AnthropicProvider, ChatMessage, OpenAiCompatibleProvider,
+};
 
 /// Unified provider router ensuring consistent model routing and project context fingerprinting
 pub struct SharedProviderRouter {
@@ -47,24 +50,29 @@ impl HgbProvider for SharedProviderRouter {
             .or_else(|| self.default_model.clone())
             .unwrap_or_else(|| "auto".to_string());
 
-        // 1. Ollama local models
-        if model_name.starts_with("ollama/")
-            || (model_name != "auto"
-                && !model_name.starts_with("gpt-")
-                && !model_name.starts_with("gemini-")
-                && OllamaProvider::is_available())
-        {
-            let actual_model = model_name.strip_prefix("ollama/").unwrap_or(&model_name);
+        let (provider_key, _) = crate::model_catalog::classify_model_provider(&model_name);
+
+        // 1. Ollama & Local models
+        if model_name != "auto" && matches!(provider_key, "ollama" | "in-process" | "gguf") && OllamaProvider::is_available() {
+            let actual_model = model_name
+                .strip_prefix("ollama/")
+                .or_else(|| model_name.strip_prefix("gguf/"))
+                .unwrap_or(&model_name);
             let prov = OllamaProvider::new(None, Some(actual_model.to_string()));
             return prov.complete(prompt, Some(actual_model)).await;
         }
 
-        // 2. OpenAI compatible / Codex
-        if model_name.starts_with("gpt-")
-            || model_name.starts_with("o1")
-            || model_name.starts_with("o3")
-            || model_name.starts_with("chatgpt")
-        {
+        // 2. OpenAI & ChatGPT Codex Web Auth
+        if matches!(provider_key, "openai" | "codex") {
+            let is_codex_native = model_name.starts_with("gpt-6")
+                || model_name.starts_with("gpt-5.6")
+                || model_name.contains("-codex");
+            if is_codex_native && CodexAuthEngine::is_available() {
+                let codex = CodexAuthEngine::new();
+                if let Ok(text) = codex.chat_completion(&model_name, prompt).await {
+                    return Ok(text);
+                }
+            }
             if let Some(prov) = OpenAiCompatibleProvider::discover_openai() {
                 let msgs = vec![
                     ChatMessage::system("You are an expert AI software engineer in Hagibis."),
@@ -72,20 +80,50 @@ impl HgbProvider for SharedProviderRouter {
                 ];
                 return prov.chat_completion(&msgs, Some(&model_name), None, None).await;
             }
+            if CodexAuthEngine::is_available() {
+                return CodexAuthEngine::new().chat_completion(&model_name, prompt).await;
+            }
         }
 
-        // 3. Gemini Cloud Provider
+        // 3. Anthropic Claude
+        if provider_key == "anthropic" {
+            if let Some(anth) = AnthropicProvider::auto_discover() {
+                let msgs = vec![AnthropicMessage::user(prompt)];
+                return anth.messages(&msgs, Some(&model_name), None, None, None).await;
+            }
+        }
+
+        // 4. DeepSeek, xAI Grok, Mistral, Groq, OpenRouter, NVIDIA NIM
+        let openai_compat_opt = match provider_key {
+            "deepseek" => OpenAiCompatibleProvider::discover_deepseek()
+                .or_else(OpenAiCompatibleProvider::discover_openrouter),
+            "xai" => OpenAiCompatibleProvider::discover_xai(),
+            "mistral" => OpenAiCompatibleProvider::discover_mistral(),
+            "groq" => OpenAiCompatibleProvider::discover_groq(),
+            "nvidia" => OpenAiCompatibleProvider::discover_nvidia(),
+            "openrouter" => OpenAiCompatibleProvider::discover_openrouter(),
+            _ => None,
+        };
+        if let Some(prov) = openai_compat_opt {
+            let msgs = vec![
+                ChatMessage::system("You are an expert AI software engineer in Hagibis."),
+                ChatMessage::user(prompt),
+            ];
+            return prov.chat_completion(&msgs, Some(&model_name), None, None).await;
+        }
+
+        // 5. Gemini Cloud Provider
         if let Some(gemini) = GeminiProvider::auto_discover() {
             return gemini.complete(prompt, Some(&model_name)).await;
         }
 
-        // 4. Ollama fallback
+        // 6. Ollama fallback
         if let Some(ollama) = OllamaProvider::auto_discover() {
             return ollama.complete(prompt, None).await;
         }
 
         Err(HgbError::Provider(
-            "No AI LLM provider is currently available. Configure GEMINI_API_KEY, OPENAI_API_KEY, or start Ollama.".to_string(),
+            "No AI LLM provider is currently available. Configure GEMINI_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, or start Ollama.".to_string(),
         ))
     }
 }

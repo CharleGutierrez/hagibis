@@ -1952,118 +1952,60 @@ impl VisualIdeServer {
     }
 
     async fn handle_get_models(State(state): State<Arc<Self>>) -> impl IntoResponse {
-        let mut list = Vec::new();
-        let cloud = state.cloud_settings.read().await;
+        let cloud = state.cloud_settings.read().await.clone();
+        let mut inventory = hgb_core::ModelDiscoveryEngine::discover_with_options(
+            hgb_core::ModelDiscoveryOptions {
+                include_unconfigured_frontier: false,
+                query_live_remote_apis: false,
+                ..Default::default()
+            },
+        )
+        .await;
 
-        // Ollama
-        let ollama_url = cloud.ollama_base_url.clone().unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
-        let client = reqwest::Client::new();
-        if let Ok(resp) = client.get(format!("{}/api/tags", ollama_url.trim_end_matches('/'))).timeout(std::time::Duration::from_millis(600)).send().await {
-            if let Ok(json) = resp.json::<serde_json::Value>().await {
-                if let Some(models) = json.get("models").and_then(|m| m.as_array()) {
-                    for m in models {
-                        if let Some(name) = m.get("name").and_then(|n| n.as_str()) {
-                            list.push(serde_json::json!({
-                                "id": name,
-                                "name": format!("{} (Local)", name),
-                                "provider": "Ollama (Local)",
-                                "is_local": true,
-                                "context_window": 32768
-                            }));
-                        }
+        let mut list = inventory.to_ide_json();
+        let mut seen: std::collections::HashSet<String> = list
+            .iter()
+            .filter_map(|v| v.get("id").and_then(|s| s.as_str()).map(String::from))
+            .collect();
+
+        // Also expose frontier models unlocked via IDE UI cloud_settings
+        let ui_unlocks: &[(bool, &[hgb_core::FrontierModelSpec])] = &[
+            (cloud.anthropic_api_key.is_some(), hgb_core::model_catalog::FRONTIER_ANTHROPIC_MODELS),
+            (cloud.openai_api_key.is_some(), hgb_core::model_catalog::FRONTIER_OPENAI_MODELS),
+            (cloud.gemini_api_key.is_some(), hgb_core::model_catalog::FRONTIER_GEMINI_MODELS),
+            (cloud.deepseek_api_key.is_some(), hgb_core::model_catalog::FRONTIER_DEEPSEEK_MODELS),
+        ];
+
+        for (enabled, specs) in ui_unlocks {
+            if *enabled {
+                for s in *specs {
+                    if seen.insert(s.id.to_string()) {
+                        list.push(serde_json::json!({
+                            "id": s.id,
+                            "name": s.display_name,
+                            "provider": s.provider_display,
+                            "provider_id": s.provider_id,
+                            "is_local": false,
+                            "is_available": true,
+                            "context_window": s.context_window,
+                            "tier": s.tier,
+                        }));
                     }
                 }
             }
         }
 
-        // Anthropic
-        if cloud.anthropic_api_key.is_some() || std::env::var("ANTHROPIC_API_KEY").is_ok() {
-            list.push(serde_json::json!({
-                "id": "claude-3-5-sonnet-20241022",
-                "name": "Claude 3.5 Sonnet (Anthropic)",
-                "provider": "Anthropic",
-                "is_local": false,
-                "context_window": 200000
-            }));
-            list.push(serde_json::json!({
-                "id": "claude-3-7-sonnet-20250219",
-                "name": "Claude 3.7 Sonnet (Anthropic)",
-                "provider": "Anthropic",
-                "is_local": false,
-                "context_window": 200000
-            }));
-        }
-
-        // OpenAI
-        if cloud.openai_api_key.is_some() || std::env::var("OPENAI_API_KEY").is_ok() {
-            list.push(serde_json::json!({
-                "id": "gpt-4o",
-                "name": "GPT-4o (OpenAI)",
-                "provider": "OpenAI",
-                "is_local": false,
-                "context_window": 128000
-            }));
-            list.push(serde_json::json!({
-                "id": "gpt-4o-mini",
-                "name": "GPT-4o Mini (OpenAI)",
-                "provider": "OpenAI",
-                "is_local": false,
-                "context_window": 128000
-            }));
-        }
-
-        // Gemini
-        if cloud.gemini_api_key.is_some() || std::env::var("GEMINI_API_KEY").is_ok() {
-            list.push(serde_json::json!({
-                "id": "gemini-1.5-pro",
-                "name": "Gemini 1.5 Pro (Google Gemini)",
-                "provider": "Gemini",
-                "is_local": false,
-                "context_window": 1000000
-            }));
-            list.push(serde_json::json!({
-                "id": "gemini-1.5-flash",
-                "name": "Gemini 1.5 Flash (Google Gemini)",
-                "provider": "Gemini",
-                "is_local": false,
-                "context_window": 1000000
-            }));
-        }
-
-        // DeepSeek
-        if cloud.deepseek_api_key.is_some() || std::env::var("DEEPSEEK_API_KEY").is_ok() {
-            list.push(serde_json::json!({
-                "id": "deepseek-chat",
-                "name": "DeepSeek-V3",
-                "provider": "DeepSeek",
-                "is_local": false,
-                "context_window": 64000
-            }));
-            list.push(serde_json::json!({
-                "id": "deepseek-reasoner",
-                "name": "DeepSeek-R1 (Reasoning)",
-                "provider": "DeepSeek",
-                "is_local": false,
-                "context_window": 64000
-            }));
-        }
-
-        // Default local entries if list is empty
+        // Fallback to full catalog if zero providers were configured anywhere
         if list.is_empty() {
-            list.push(serde_json::json!({
-                "id": "dynabook-coder:latest",
-                "name": "dynabook-coder (Local)",
-                "provider": "Ollama (Local)",
-                "is_local": true,
-                "context_window": 32768
-            }));
-            list.push(serde_json::json!({
-                "id": "qwen2.5-coder:1.5b",
-                "name": "qwen2.5-coder:1.5b (Local)",
-                "provider": "Ollama (Local)",
-                "is_local": true,
-                "context_window": 32768
-            }));
+            inventory = hgb_core::ModelDiscoveryEngine::discover_with_options(
+                hgb_core::ModelDiscoveryOptions {
+                    include_unconfigured_frontier: true,
+                    query_live_remote_apis: false,
+                    ..Default::default()
+                },
+            )
+            .await;
+            list = inventory.to_ide_json();
         }
 
         (StatusCode::OK, Json(list)).into_response()

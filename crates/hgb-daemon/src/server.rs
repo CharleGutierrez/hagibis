@@ -1375,34 +1375,20 @@ impl HagibisDaemon {
             HgbRequest::Status => {
                 let uptime_secs = state.start_time.elapsed().as_secs();
                 let current_model = state.active_model.read().await.clone();
-                let mut active_models = vec![current_model, "in-process-gguf".to_string()];
-                if hgb_core::OllamaProvider::is_available() {
-                    if let Some(prov) = hgb_core::OllamaProvider::auto_discover() {
-                        if let Ok(models) = prov.list_models().await {
-                            for m in models {
-                                active_models.push(format!("ollama/{}", m));
-                                active_models.push(m);
-                            }
-                        } else {
-                            active_models.push("ollama".to_string());
-                        }
+                let mut active_models = vec![current_model];
+                let inventory = hgb_core::ModelDiscoveryEngine::discover_with_options(
+                    hgb_core::ModelDiscoveryOptions {
+                        include_unconfigured_frontier: false,
+                        query_live_remote_apis: false,
+                        ..Default::default()
+                    },
+                )
+                .await;
+                for model_entry in inventory.all_models() {
+                    if !active_models.contains(&model_entry.id) {
+                        active_models.push(model_entry.id.clone());
                     }
                 }
-                if hgb_core::GeminiProvider::is_available() {
-                    active_models.push("gemini-2.5-flash".to_string());
-                    active_models.push("gemini-2.5-pro".to_string());
-                }
-                if hgb_core::CodexAuthEngine::is_available() {
-                    active_models.push("gpt-6-astra".to_string());
-                    active_models.push("gpt-6.1-sol".to_string());
-                    active_models.push("gpt-5.6-sol".to_string());
-                }
-                if hgb_core::OpenAiCompatibleProvider::is_openai_available() || hgb_core::CodexAuthEngine::is_available() {
-                    active_models.push("gpt-4o".to_string());
-                    active_models.push("gpt-4o-mini".to_string());
-                    active_models.push("o3-mini".to_string());
-                }
-                active_models.dedup();
                 HgbResponse::Status(DaemonStatus {
                     version: env!("CARGO_PKG_VERSION").to_string(),
                     uptime_secs,
@@ -1596,15 +1582,14 @@ impl HagibisDaemon {
 
                 let prompt_res: HgbResponse = async {
                 // Dual-Brain Check:
-                // 1. OpenAI Routing (gpt-4o, gpt-4o-mini, o3-mini, o1, etc.)
-                let is_openai = req_model.starts_with("gpt-")
-                    || req_model.starts_with("o1")
-                    || req_model.starts_with("o3")
-                    || req_model.starts_with("chatgpt")
-                    || req_model.contains("openai");
+                // 1. OpenAI & ChatGPT Codex Frontier Routing (gpt-6.2, gpt-6, gpt-5.x, gpt-5.3-codex, gpt-4.1, gpt-4o, o3, o4-mini)
+                let (model_provider_key, _) = hgb_core::classify_model_provider(&req_model);
+                let is_openai = matches!(model_provider_key, "openai" | "codex") || req_model.contains("openai");
 
                 if is_openai {
-                    let is_codex_native = req_model.starts_with("gpt-6") || req_model.starts_with("gpt-5.6");
+                    let is_codex_native = req_model.starts_with("gpt-6")
+                        || req_model.starts_with("gpt-5.6")
+                        || req_model.contains("-codex");
 
                     // 1. If it's a native ChatGPT Codex model, use Codex Web Auth engine directly
                     if is_codex_native && hgb_core::CodexAuthEngine::is_available() {
@@ -1747,10 +1732,7 @@ impl HagibisDaemon {
                 }
 
                 // 2. Anthropic Claude Routing
-                let is_anthropic = req_model.contains("claude")
-                    || req_model.contains("sonnet")
-                    || req_model.contains("haiku")
-                    || req_model.contains("opus");
+                let is_anthropic = model_provider_key == "anthropic";
 
                 if is_anthropic {
                     if let Some(anthropic_prov) = hgb_core::AnthropicProvider::auto_discover() {
@@ -1779,12 +1761,21 @@ impl HagibisDaemon {
                     }
                 }
 
-                // 3. DeepSeek Routing
-                let is_deepseek = req_model.contains("deepseek");
-                if is_deepseek {
-                    if let Some(ds_prov) = hgb_core::OpenAiCompatibleProvider::discover_deepseek().or_else(|| hgb_core::OpenAiCompatibleProvider::discover_openrouter()) {
+                // 3. OpenAI-Compatible Frontier Providers (DeepSeek V4/V3/R1, xAI Grok, Mistral, Groq, NVIDIA, OpenRouter)
+                let compat_prov_opt = match model_provider_key {
+                    "deepseek" => hgb_core::OpenAiCompatibleProvider::discover_deepseek()
+                        .or_else(hgb_core::OpenAiCompatibleProvider::discover_openrouter),
+                    "xai" => hgb_core::OpenAiCompatibleProvider::discover_xai(),
+                    "mistral" => hgb_core::OpenAiCompatibleProvider::discover_mistral(),
+                    "groq" => hgb_core::OpenAiCompatibleProvider::discover_groq(),
+                    "nvidia" => hgb_core::OpenAiCompatibleProvider::discover_nvidia(),
+                    "openrouter" => hgb_core::OpenAiCompatibleProvider::discover_openrouter(),
+                    _ => None,
+                };
+                if compat_prov_opt.is_some() || matches!(model_provider_key, "deepseek" | "xai" | "mistral" | "groq" | "nvidia" | "openrouter") {
+                    if let Some(compat_prov) = compat_prov_opt {
                         let msgs = vec![hgb_core::ChatMessage::user(&final_prompt)];
-                        if let Ok(text) = ds_prov.chat_completion(&msgs, Some(&req_model), None, None).await {
+                        if let Ok(text) = compat_prov.chat_completion(&msgs, Some(&req_model), None, None).await {
                             let duration_ms = start.elapsed().as_millis() as u64;
                             return HgbResponse::Complete {
                                 output: text,
@@ -1798,7 +1789,7 @@ impl HagibisDaemon {
                             if let Ok(text) = gemini_prov.complete(&final_prompt, None).await {
                                 let duration_ms = start.elapsed().as_millis() as u64;
                                 return HgbResponse::Complete {
-                                    output: format!("⚠️ [No DEEPSEEK_API_KEY set -> Dual-Brain Resilience Auto-Routed via Google Gemini Cloud]\n\n{}", text),
+                                    output: format!("⚠️ [No {} API key set -> Dual-Brain Resilience Auto-Routed via Google Gemini Cloud]\n\n{}", model_provider_key.to_uppercase(), text),
                                     tokens_used: final_prompt.len() / 4,
                                     duration_ms,
                                 };
@@ -1869,7 +1860,7 @@ impl HagibisDaemon {
                 }
 
                 // 5. Google Gemini Cloud routing
-                let is_gemini = req_model.contains("gemini") || req_model.contains("flash") || req_model.contains("pro") || req_model == "auto";
+                let is_gemini = model_provider_key == "gemini" || req_model == "auto" || req_model == "default";
                 if is_gemini && hgb_core::GeminiProvider::is_available() {
                     if let Some(prov) = hgb_core::GeminiProvider::auto_discover() {
                         match prov.complete(&final_prompt, Some(req_model.as_str())).await {
@@ -2162,23 +2153,8 @@ impl HagibisDaemon {
                 }
             }
             HgbRequest::ModelList => {
-                let mut models = vec!["in-process-gguf".to_string()];
-                if hgb_core::OllamaProvider::is_available() {
-                    if let Some(prov) = hgb_core::OllamaProvider::auto_discover() {
-                        if let Ok(m_list) = prov.list_model_details().await {
-                            for m in m_list {
-                                models.push(format!("ollama/{} [{}] ({})", m.name, m.param_summary(), m.formatted_size()));
-                            }
-                        } else {
-                            models.push("ollama".to_string());
-                        }
-                    }
-                }
-                if hgb_core::GeminiProvider::is_available() {
-                    models.push("gemini-2.5-flash".to_string());
-                    models.push("gemini-2.5-pro".to_string());
-                }
-                HgbResponse::ModelList(models)
+                let inventory = hgb_core::ModelDiscoveryEngine::discover_installed().await;
+                HgbResponse::ModelList(inventory.to_ipc_model_strings())
             }
             HgbRequest::VibeRace { prompt, target_dir } => {
                 let race_res = SpeculativeRaceRunner::race(&prompt, target_dir.as_deref()).await;

@@ -39,11 +39,15 @@ struct Cli {
 pub enum ModelSubcommand {
     /// Switch resident daemon's active model
     Switch {
-        /// Target model name (e.g. gemini-2.5-pro, ollama/qwen2.5-coder:1.5b)
+        /// Target model name (e.g. gemini-3.8-flash, gpt-6.2-astra, ollama/qwen2.5-coder:1.5b)
         name: String,
     },
-    /// List all available local and cloud models
-    List,
+    /// List autodetected local & frontier LLM models
+    List {
+        /// Include all new frontier LLM catalogs even before API keys are configured
+        #[arg(long)]
+        all: bool,
+    },
     /// Display currently active model
     Current,
 }
@@ -4842,10 +4846,13 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("  {} {} [{}]", status_icon, desc.display_name.bold().white(), desc.id.as_str().cyan());
                 println!("     • Base URL:      {}", desc.base_url.dimmed());
                 println!("     • Default Model: {}", desc.default_model.yellow());
+                if !desc.available_models.is_empty() {
+                    println!("     • Models:        {}", desc.available_models.join(", ").cyan());
+                }
                 if let Some(ref env_name) = desc.env_var {
-                    let has_key = std::env::var(env_name).is_ok();
+                    let has_key = fabric.resolve_api_key(&desc.id).is_some() || std::env::var(env_name).is_ok();
                     let key_status = if has_key { "CONFIGURED ✓".green() } else { "MISSING".red() };
-                    println!("     • Env Key (${}): {}", env_name, key_status);
+                    println!("     • Key (${}): {}", env_name, key_status);
                 }
                 println!();
             }
@@ -5612,9 +5619,13 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
-                Some(ModelSubcommand::List) => {
-                    let resp = repl_helper.dispatch(HgbRequest::ModelList).await;
-                    repl_helper.render_response(resp);
+                Some(ModelSubcommand::List { all }) => {
+                    if all {
+                        repl_helper.show_models(true).await;
+                    } else {
+                        let resp = repl_helper.dispatch(HgbRequest::ModelList).await;
+                        repl_helper.render_response(resp);
+                    }
                     hgb_core::play_vibe_chime(true);
                 }
                 Some(ModelSubcommand::Current) => {
