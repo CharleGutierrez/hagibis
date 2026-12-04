@@ -490,9 +490,57 @@
             .header-center { display: none; }
             :root {
                 --activity-width: 38px;
-                --sidebar-width: 200px;
-                --chat-width: 260px;
+                --sidebar-width: 260px;
+                --chat-width: 300px;
             }
+            .resizer-v { display: none !important; }
+            .sidebar {
+                position: fixed !important;
+                top: var(--header-height);
+                left: var(--activity-width);
+                bottom: var(--status-height);
+                width: min(280px, calc(100vw - var(--activity-width) - 12px)) !important;
+                z-index: 250;
+                box-shadow: 8px 0 28px rgba(0, 0, 0, 0.78);
+                transform: translateX(-110%);
+                transition: transform 0.18s ease;
+            }
+            .sidebar.drawer-open {
+                display: flex !important;
+                transform: translateX(0);
+            }
+            .chat-panel {
+                position: fixed !important;
+                top: var(--header-height);
+                right: 0;
+                bottom: var(--status-height);
+                width: min(320px, 92vw) !important;
+                z-index: 250;
+                box-shadow: -8px 0 28px rgba(0, 0, 0, 0.78);
+                transform: translateX(110%);
+                transition: transform 0.18s ease;
+            }
+            .chat-panel.drawer-open {
+                display: flex !important;
+                transform: translateX(0);
+            }
+            .cockpit-main-grid { grid-template-columns: 1fr !important; }
+        }
+        @media (max-width: 640px) {
+            :root { --activity-width: 36px; }
+            .header-actions {
+                overflow-x: auto;
+                max-width: calc(100vw - 115px);
+                scrollbar-width: none;
+            }
+            .mode-tabs {
+                overflow-x: auto;
+                flex-wrap: nowrap;
+                white-space: nowrap;
+                scrollbar-width: none;
+            }
+            .cockpit-kpi-grid { grid-template-columns: 1fr !important; }
+            .shortcuts-grid { grid-template-columns: 1fr !important; }
         }
         @media (max-height: 800px) {
             :root {
@@ -505,6 +553,139 @@
             .terminal-panel {
                 height: 140px;
             }
+        }
+
+        /* Accessibility Focus & Reduced Motion */
+        button:focus-visible,
+        [role="button"]:focus-visible,
+        input:focus-visible,
+        select:focus-visible,
+        textarea:focus-visible {
+            outline: 2px solid var(--accent-cyan) !important;
+            outline-offset: 2px;
+        }
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after {
+                animation-duration: 0.01ms !important;
+                animation-iteration-count: 1 !important;
+                transition-duration: 0.01ms !important;
+            }
+        }
+
+        #mobile-drawer-backdrop {
+            position: fixed;
+            top: var(--header-height);
+            left: 0;
+            right: 0;
+            bottom: var(--status-height);
+            background: rgba(0, 0, 0, 0.55);
+            z-index: 240;
+            display: none;
+        }
+        #mobile-drawer-backdrop.active { display: block; }
+
+        /* Feature 4: Interactive 3D Autonomous Cockpit View */
+        #cockpit-container {
+            display: none;
+            flex-direction: column;
+            gap: 12px;
+            padding: 14px;
+            overflow-y: auto;
+            height: 100%;
+            width: 100%;
+            background: radial-gradient(circle at top right, #0c1426 0%, #09090b 65%);
+        }
+        .cockpit-header-bar {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: center;
+            gap: 8px;
+            padding: 8px 12px;
+            background: rgba(15, 23, 42, 0.78);
+            border: 1px solid #1e293b;
+            border-radius: 8px;
+        }
+        .cockpit-kpi-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+            gap: 10px;
+        }
+        .cockpit-card {
+            background: rgba(15, 23, 42, 0.85);
+            border: 1px solid #1e293b;
+            border-radius: 8px;
+            padding: 10px 12px;
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }
+        .cockpit-card-title {
+            font-size: 10px;
+            text-transform: uppercase;
+            letter-spacing: 0.6px;
+            color: #94a3b8;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        .cockpit-metric { font-size: 20px; font-weight: 700; color: #f8fafc; font-family: "JetBrains Mono", monospace; }
+        .cockpit-sub { font-size: 11px; color: #94a3b8; }
+        .cockpit-main-grid {
+            display: grid;
+            grid-template-columns: 1.4fr 1fr;
+            gap: 12px;
+        }
+        #cockpit-3d-canvas {
+            width: 100%;
+            height: 300px;
+            background: radial-gradient(circle at center, #0f172a 0%, #050811 100%);
+            border: 1px solid #1e293b;
+            border-radius: 8px;
+            cursor: grab;
+            display: block;
+        }
+        #cockpit-3d-canvas:active { cursor: grabbing; }
+        #cockpit-ts-canvas {
+            width: 100%;
+            height: 165px;
+            background: #050811;
+            border: 1px solid #1e293b;
+            border-radius: 8px;
+            display: block;
+        }
+        .cockpit-controls-bar {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+            align-items: center;
+        }
+        .cockpit-adapter-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+            gap: 8px;
+        }
+        .cockpit-adapter-card {
+            background: #0b1120;
+            border: 1px solid #1e293b;
+            border-radius: 6px;
+            padding: 8px 10px;
+            font-size: 11px;
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+        }
+        .cockpit-log {
+            background: #050811;
+            border: 1px solid #1e293b;
+            border-radius: 6px;
+            padding: 8px 10px;
+            height: 135px;
+            overflow-y: auto;
+            font-size: 11px;
+            font-family: "JetBrains Mono", monospace;
+            line-height: 1.45;
+            color: #cbd5e1;
         }
         
         .dirty-dot { color: #f59e0b; font-weight: bold; margin-right: 4px; display: none; }
@@ -729,90 +910,96 @@
         <div class="logo-box">
             <span class="logo-title">🪽 HAGIBIS PWA</span>
             <span class="badge" id="pwa-status-badge" style="background:#065f46; color:#a7f3d0; border-color:#059669;" title="Standalone Progressive Web App"><i class="fa fa-cubes"></i> <span class="badge-text">PWA</span></span>
+            <span class="badge" id="offline-status-badge" style="display:none; background:#78350f; color:#fde68a; border-color:#d97706;" title="Offline Shell Mode (Local backend or CDN unreachable)"><i class="fa fa-wifi"></i> <span class="badge-text">OFFLINE</span></span>
             <span class="badge badge-extra" style="background:#1e1b4b; color:#818cf8; border-color:#4338ca;" title="Zig Myers SES Kernel"><i class="fa fa-bolt"></i> <span class="badge-text">ZIG SES</span></span>
-            <span class="badge badge-rules badge-extra" id="rules-badge" onclick="showRules()" title="Rules & Guidelines"><i class="fa fa-scroll"></i> <span class="badge-text">Rules</span></span>
+            <span class="badge badge-rules badge-extra" id="rules-badge" role="button" tabindex="0" aria-label="View Project Rules and Guidelines" onclick="showRules()" title="Rules & Guidelines"><i class="fa fa-scroll"></i> <span class="badge-text">Rules</span></span>
         </div>
 
         <!-- Center Spotlight Quick Search Bar -->
         <div class="header-center">
-            <button class="header-quick-search" onclick="openCommandPalette()" title="Search & Command Palette (Ctrl+P / F1)">
+            <button type="button" class="header-quick-search" aria-label="Search files and commands" onclick="openCommandPalette()" title="Search & Command Palette (Ctrl+P / F1)">
                 <span style="display:flex; align-items:center; gap:6px;"><i class="fa fa-magnifying-glass"></i> <span class="quick-search-placeholder">Search files & commands...</span></span>
                 <span class="quick-search-kbd">Ctrl+P</span>
             </button>
         </div>
 
         <div class="header-actions">
-            <select id="model-select" class="btn" style="background:#18181b; color:#38bdf8; border-color:#0284c7; padding: 3px 6px; font-weight:600; max-width:140px; text-overflow:ellipsis;" onchange="handleModelChange()" title="Select Active LLM Provider & Model">
+            <select id="model-select" aria-label="Select Active LLM Provider and Model" class="btn" style="background:#18181b; color:#38bdf8; border-color:#0284c7; padding: 3px 6px; font-weight:600; max-width:140px; text-overflow:ellipsis;" onchange="handleModelChange()" title="Select Active LLM Provider & Model">
                 <option value="dynabook-coder:latest">dynabook-coder</option>
                 <option value="qwen2.5-coder:1.5b">qwen2.5-coder</option>
             </select>
-            <button class="btn btn-primary" onclick="triggerInlineCtrlK()" title="Surgical In-Place Edit (Ctrl+K)"><i class="fa fa-wand-magic-sparkles"></i> <span class="btn-text">Edit</span></button>
-            <button class="btn btn-indigo" onclick="switchView('composer')" title="Composer Multi-File Agent (Ctrl+I)"><i class="fa fa-layer-group"></i> <span class="btn-text">Composer</span></button>
-            <button class="btn btn-primary" onclick="saveActiveFile()" title="Save Active File (Ctrl+S)"><i class="fa fa-save"></i> <span class="btn-text">Save</span></button>
-            <button class="btn btn-green" onclick="triggerDiff()" title="Myers SES Diff"><i class="fa fa-code-compare"></i> <span class="btn-text">Diff</span></button>
-            <button class="btn btn-green" onclick="toggleTerminal()" title="Toggle Terminal Drawer (Ctrl+` / Ctrl+J)"><i class="fa fa-terminal"></i> <span class="btn-text">Term</span></button>
-            <button class="btn" style="background:#450a0a; border-color:#991b1b; color:#fca5a5;" onclick="triggerRollback()" title="1-Click Atomic Rollback to previous checkpoint"><i class="fa fa-rotate-left"></i> <span class="btn-text-optional">Rollback</span></button>
-            <button class="btn btn-indigo" id="pwa-install-btn" style="display:none; background:#4338ca; border-color:#6366f1;" onclick="installPwaApp()" title="Install Hagibis as Native Desktop PWA"><i class="fa fa-download"></i> <span class="btn-text">Install</span></button>
-            <button class="btn" id="compact-mode-btn" onclick="toggleCompactDensity()" title="Toggle Laptop Compact Density (Maximize Screen Space)"><i class="fa fa-compress"></i></button>
-            <button class="btn" id="efficiency-mode-btn" onclick="toggleEfficiencyMode()" title="Hardware Efficiency Profile (8GB / i3-7th Gen / Low GPU Mode)" style="color:#10b981;"><i class="fa fa-bolt"></i></button>
-            <button class="btn" id="toggle-sidebar-btn" onclick="toggleSidebar()" title="Toggle Left Sidebar (Ctrl+B)"><i class="fa fa-bars"></i></button>
-            <button class="btn" id="toggle-chat-btn" onclick="toggleChatPanel()" title="Toggle AI Copilot (Ctrl+L)"><i class="fa fa-comments"></i></button>
-            <button class="btn" onclick="openSettingsModal()" title="Cloud LLM Models & API Keys Settings"><i class="fa fa-gear"></i></button>
-            <button class="btn" onclick="openShortcutsModal()" title="Keyboard Shortcuts (?)"><i class="fa fa-circle-question"></i></button>
+            <button type="button" class="btn btn-primary" aria-label="Surgical In-Place Edit" onclick="triggerInlineCtrlK()" title="Surgical In-Place Edit (Ctrl+K)"><i class="fa fa-wand-magic-sparkles"></i> <span class="btn-text">Edit</span></button>
+            <button type="button" class="btn btn-indigo" aria-label="Composer Multi-File Agent" onclick="switchView('composer')" title="Composer Multi-File Agent (Ctrl+I)"><i class="fa fa-layer-group"></i> <span class="btn-text">Composer</span></button>
+            <button type="button" class="btn" style="background:#082f49; border-color:#0284c7; color:#bae6fd;" aria-label="Open 3D Autonomous Cockpit" onclick="switchView('cockpit')" title="Interactive 3D Autonomous Cockpit"><i class="fa fa-cubes"></i> <span class="btn-text">Cockpit</span></button>
+            <button type="button" class="btn btn-primary" aria-label="Save Active File" onclick="saveActiveFile()" title="Save Active File (Ctrl+S)"><i class="fa fa-save"></i> <span class="btn-text">Save</span></button>
+            <button type="button" class="btn btn-green" aria-label="Compute Myers SES Diff" onclick="triggerDiff()" title="Myers SES Diff"><i class="fa fa-code-compare"></i> <span class="btn-text">Diff</span></button>
+            <button type="button" class="btn btn-green" aria-label="Toggle Terminal Drawer" onclick="toggleTerminal()" title="Toggle Terminal Drawer (Ctrl+` / Ctrl+J)"><i class="fa fa-terminal"></i> <span class="btn-text">Term</span></button>
+            <button type="button" class="btn" style="background:#450a0a; border-color:#991b1b; color:#fca5a5;" aria-label="Atomic Rollback to Checkpoint" onclick="triggerRollback()" title="1-Click Atomic Rollback to previous checkpoint"><i class="fa fa-rotate-left"></i> <span class="btn-text-optional">Rollback</span></button>
+            <button type="button" class="btn btn-indigo" id="pwa-install-btn" style="display:none; background:#4338ca; border-color:#6366f1;" aria-label="Install Hagibis Desktop PWA" onclick="installPwaApp()" title="Install Hagibis as Native Desktop PWA"><i class="fa fa-download"></i> <span class="btn-text">Install</span></button>
+            <button type="button" class="btn" id="compact-mode-btn" aria-label="Toggle Compact Density" onclick="toggleCompactDensity()" title="Toggle Laptop Compact Density (Maximize Screen Space)"><i class="fa fa-compress"></i></button>
+            <button type="button" class="btn" id="efficiency-mode-btn" aria-label="Toggle Hardware Efficiency Profile" onclick="toggleEfficiencyMode()" title="Hardware Efficiency Profile (8GB / i3-7th Gen / Low GPU Mode)" style="color:#10b981;"><i class="fa fa-bolt"></i></button>
+            <button type="button" class="btn" id="toggle-sidebar-btn" aria-label="Toggle Left Sidebar" onclick="toggleSidebar()" title="Toggle Left Sidebar (Ctrl+B)"><i class="fa fa-bars"></i></button>
+            <button type="button" class="btn" id="toggle-chat-btn" aria-label="Toggle AI Copilot Panel" onclick="toggleChatPanel()" title="Toggle AI Copilot (Ctrl+L)"><i class="fa fa-comments"></i></button>
+            <button type="button" class="btn" aria-label="Open Settings" onclick="openSettingsModal()" title="Cloud LLM Models & API Keys Settings"><i class="fa fa-gear"></i></button>
+            <button type="button" class="btn" aria-label="Open Keyboard Shortcuts" onclick="openShortcutsModal()" title="Keyboard Shortcuts (?)"><i class="fa fa-circle-question"></i></button>
         </div>
     </header>
 
     <div class="workspace-grid">
+        <div id="mobile-drawer-backdrop" onclick="closeMobileDrawers()" aria-hidden="true"></div>
         <!-- Modern 48px Activity Bar -->
-        <div class="activity-bar" id="activity-bar">
+        <div class="activity-bar" id="activity-bar" role="toolbar" aria-label="Workspace Activity Bar">
             <div class="activity-bar-group">
-                <button class="activity-btn active" id="act-btn-files" onclick="handleActivityClick('files')" title="Explorer (Ctrl+Shift+E)">
+                <button type="button" class="activity-btn active" id="act-btn-files" aria-label="Explorer" onclick="handleActivityClick('files')" title="Explorer (Ctrl+Shift+E)">
                     <i class="fa fa-folder-tree"></i>
                 </button>
-                <button class="activity-btn" id="act-btn-search" onclick="handleActivityClick('search')" title="Search & Replace (Ctrl+Shift+F)">
+                <button type="button" class="activity-btn" id="act-btn-search" aria-label="Search and Replace" onclick="handleActivityClick('search')" title="Search & Replace (Ctrl+Shift+F)">
                     <i class="fa fa-magnifying-glass"></i>
                 </button>
-                <button class="activity-btn" id="act-btn-git" onclick="handleActivityClick('git')" title="Source Control (Ctrl+Shift+G)">
+                <button type="button" class="activity-btn" id="act-btn-git" aria-label="Source Control" onclick="handleActivityClick('git')" title="Source Control (Ctrl+Shift+G)">
                     <i class="fa fa-code-branch"></i>
                     <span id="act-git-badge" class="activity-badge" style="display:none;">0</span>
                 </button>
-                <button class="activity-btn" id="act-btn-zig" onclick="handleActivityClick('zig')" title="Zig & Rust Native Telemetry" style="color:#c084fc;">
+                <button type="button" class="activity-btn" id="act-btn-zig" aria-label="Zig Telemetry" onclick="handleActivityClick('zig')" title="Zig & Rust Native Telemetry" style="color:#c084fc;">
                     <i class="fa fa-bolt"></i>
                 </button>
-                <button class="activity-btn" id="act-btn-composer" onclick="handleActivityClick('composer')" title="Composer Multi-File Agent (Ctrl+I)">
+                <button type="button" class="activity-btn" id="act-btn-composer" aria-label="Composer Multi-File Agent" onclick="handleActivityClick('composer')" title="Composer Multi-File Agent (Ctrl+I)">
                     <i class="fa fa-layer-group"></i>
                 </button>
-                <button class="activity-btn" id="act-btn-debug" onclick="handleActivityClick('debug')" title="Visual Debugger (DAP)">
+                <button type="button" class="activity-btn" id="act-btn-cockpit" aria-label="3D Autonomous Cockpit" onclick="switchView('cockpit')" title="Interactive 3D Autonomous Cockpit (Telemetry & Chaos)" style="color:#38bdf8;">
+                    <i class="fa fa-cubes"></i>
+                </button>
+                <button type="button" class="activity-btn" id="act-btn-debug" aria-label="Visual Debugger" onclick="handleActivityClick('debug')" title="Visual Debugger (DAP)">
                     <i class="fa fa-bug"></i>
                 </button>
-                <button class="activity-btn" id="act-btn-tests" onclick="handleActivityClick('tests')" title="Visual Test Explorer (TDD Runner)" style="color:#10b981;">
+                <button type="button" class="activity-btn" id="act-btn-tests" aria-label="Test Explorer" onclick="handleActivityClick('tests')" title="Visual Test Explorer (TDD Runner)" style="color:#10b981;">
                     <i class="fa fa-vial"></i>
                     <span id="act-tests-badge" class="activity-badge" style="display:none; background:#10b981;">0</span>
                 </button>
-                <button class="activity-btn" id="act-btn-swarm" onclick="handleActivityClick('swarm')" title="Multi-Agent Worktree Swarm">
+                <button type="button" class="activity-btn" id="act-btn-swarm" aria-label="Multi-Agent Swarm" onclick="handleActivityClick('swarm')" title="Multi-Agent Worktree Swarm">
                     <i class="fa fa-network-wired"></i>
                 </button>
-                <button class="activity-btn" id="act-btn-sim" onclick="handleActivityClick('sim')" title="Autonomous Agent Loop Simulator (Pyodide WASM)" style="color:#38bdf8;">
+                <button type="button" class="activity-btn" id="act-btn-sim" aria-label="Agent Loop Simulator" onclick="handleActivityClick('sim')" title="Autonomous Agent Loop Simulator (Pyodide WASM)" style="color:#38bdf8;">
                     <i class="fa fa-microchip"></i>
                 </button>
-                <button class="activity-btn" id="act-btn-mcp" onclick="openMcpModal()" title="MCP Tools Runner">
+                <button type="button" class="activity-btn" id="act-btn-mcp" aria-label="MCP Tools Runner" onclick="openMcpModal()" title="MCP Tools Runner">
                     <i class="fa fa-plug"></i>
                 </button>
             </div>
             <div class="activity-bar-group">
-                <button class="activity-btn" onclick="openSettingsModal()" title="Cloud LLM Models & API Keys Settings" id="act-btn-settings">
+                <button type="button" class="activity-btn" aria-label="Settings" onclick="openSettingsModal()" title="Cloud LLM Models & API Keys Settings" id="act-btn-settings">
                     <i class="fa fa-gear"></i>
                 </button>
-                <button class="activity-btn" onclick="openCommandPalette()" title="Command Palette (Ctrl+Shift+P / F1)">
+                <button type="button" class="activity-btn" aria-label="Command Palette" onclick="openCommandPalette()" title="Command Palette (Ctrl+Shift+P / F1)">
                     <i class="fa fa-terminal"></i>
                 </button>
-                <button class="activity-btn" onclick="toggleProblemsPanel()" title="Diagnostics & Problems">
+                <button type="button" class="activity-btn" aria-label="Diagnostics and Problems" onclick="toggleProblemsPanel()" title="Diagnostics & Problems">
                     <i class="fa fa-triangle-exclamation"></i>
                 </button>
-                <button class="activity-btn" onclick="openShortcutsModal()" title="Keyboard Shortcuts (?)">
+                <button type="button" class="activity-btn" aria-label="Keyboard Shortcuts" onclick="openShortcutsModal()" title="Keyboard Shortcuts (?)">
                     <i class="fa fa-circle-question"></i>
                 </button>
-                <button class="activity-btn" onclick="toggleChatPanel()" title="Toggle AI Copilot" id="act-btn-chat">
+                <button type="button" class="activity-btn" aria-label="Toggle AI Copilot" onclick="toggleChatPanel()" title="Toggle AI Copilot" id="act-btn-chat">
                     <i class="fa fa-wand-magic-sparkles"></i>
                 </button>
             </div>
@@ -1203,24 +1390,25 @@
             <!-- Multi-Tab Bar -->
             <div class="editor-tabs-bar" id="editor-tabs-bar"></div>
             
-            <div class="mode-tabs">
-                <button class="mode-btn active" id="mode-editor" onclick="switchView('editor')"><i class="fa fa-code"></i> Monaco Editor</button>
-                <button class="mode-btn" id="mode-split" onclick="toggleSplitEditor()"><i class="fa fa-table-columns"></i> Split Editor</button>
-                <button class="mode-btn" id="mode-diff" onclick="switchView('diff')"><i class="fa fa-table-columns"></i> Myers SES Diff</button>
-                <button class="mode-btn" id="mode-side" onclick="switchView('side')"><i class="fa fa-columns"></i> Side-by-Side</button>
-                <button class="mode-btn" id="mode-composer" onclick="switchView('composer')"><i class="fa fa-layer-group"></i> Composer Agent</button>
-                <button class="mode-btn" id="mode-preview" onclick="switchView('preview')"><i class="fa fa-globe"></i> Live Preview</button>
-                <button class="mode-btn" id="mode-problems" onclick="toggleProblemsPanel()"><i class="fa fa-triangle-exclamation"></i> Problems <span id="diag-count-badge" class="badge" style="background:#dc2626; color:#fff; display:none; padding:1px 5px; font-size:10px;">0</span></button>
+            <div class="mode-tabs" role="tablist" aria-label="Editor View Modes">
+                <button type="button" class="mode-btn active" id="mode-editor" aria-label="Monaco Editor" onclick="switchView('editor')"><i class="fa fa-code"></i> Monaco Editor</button>
+                <button type="button" class="mode-btn" id="mode-split" aria-label="Split Editor" onclick="toggleSplitEditor()"><i class="fa fa-table-columns"></i> Split Editor</button>
+                <button type="button" class="mode-btn" id="mode-diff" aria-label="Myers SES Diff" onclick="switchView('diff')"><i class="fa fa-table-columns"></i> Myers SES Diff</button>
+                <button type="button" class="mode-btn" id="mode-side" aria-label="Side-by-Side Diff" onclick="switchView('side')"><i class="fa fa-columns"></i> Side-by-Side</button>
+                <button type="button" class="mode-btn" id="mode-composer" aria-label="Composer Agent" onclick="switchView('composer')"><i class="fa fa-layer-group"></i> Composer Agent</button>
+                <button type="button" class="mode-btn" id="mode-preview" aria-label="Live Preview" onclick="switchView('preview')"><i class="fa fa-globe"></i> Live Preview</button>
+                <button type="button" class="mode-btn" id="mode-cockpit" aria-label="3D Autonomous Cockpit" onclick="switchView('cockpit')"><i class="fa fa-cubes"></i> 3D Cockpit</button>
+                <button type="button" class="mode-btn" id="mode-problems" aria-label="Problems Panel" onclick="toggleProblemsPanel()"><i class="fa fa-triangle-exclamation"></i> Problems <span id="diag-count-badge" class="badge" style="background:#dc2626; color:#fff; display:none; padding:1px 5px; font-size:10px;">0</span></button>
             </div>
 
             <!-- Editor Breadcrumbs Bar -->
             <div class="breadcrumbs-bar" id="breadcrumbs-bar">
-                <span class="crumb-item" onclick="loadWorkspace()"><i class="fa-solid fa-cube"></i> hagibis</span>
+                <span class="crumb-item" role="button" tabindex="0" aria-label="Reload workspace root" onclick="loadWorkspace()"><i class="fa-solid fa-cube"></i> hagibis</span>
                 <i class="fa-solid fa-chevron-right crumb-sep"></i>
                 <span class="crumb-item crumb-file" id="breadcrumb-file"><i class="fa-brands fa-rust"></i> Select a file...</span>
                 <div class="breadcrumbs-actions">
-                    <span class="crumb-action-btn" onclick="copyCurrentPath()" title="Copy Relative Path"><i class="fa-regular fa-copy"></i></span>
-                    <span class="crumb-action-btn" onclick="openSymbolsModal()" title="Jump to Symbol (@)"><i class="fa-solid fa-code-branch"></i></span>
+                    <span class="crumb-action-btn" role="button" tabindex="0" aria-label="Copy Relative Path" onclick="copyCurrentPath()" title="Copy Relative Path"><i class="fa-regular fa-copy"></i></span>
+                    <span class="crumb-action-btn" role="button" tabindex="0" aria-label="Jump to Symbol" onclick="openSymbolsModal()" title="Jump to Symbol (@)"><i class="fa-solid fa-code-branch"></i></span>
                 </div>
             </div>
 
@@ -1312,6 +1500,88 @@
                     <!-- Preview Screen Wrapper -->
                     <div id="preview-screen-wrapper" style="flex:1; display:flex; justify-content:center; align-items:stretch; background:#0e0e11; overflow:hidden; position:relative;">
                         <iframe id="live-preview-iframe" src="about:blank" style="width:100%; height:100%; border:none; background:#ffffff; transition:width 0.2s ease;" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals"></iframe>
+                    </div>
+                </div>
+
+                <!-- Feature 4: Unified Interactive 3D Autonomous Cockpit View -->
+                <div id="cockpit-container" aria-label="Interactive 3D Autonomous Cockpit">
+                    <div class="cockpit-header-bar">
+                        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                            <strong style="color:#38bdf8; font-size:13px;"><i class="fa fa-cubes"></i> Autonomous Cockpit HUD</strong>
+                            <span id="cockpit-ws-badge" class="badge" style="background:#0f172a; color:#94a3b8; border-color:#334155;">CONNECTING</span>
+                            <span id="cockpit-circuit-badge" class="badge" style="background:#064e3b; color:#6ee7b7; border-color:#059669;">CIRCUIT: CLOSED</span>
+                            <span id="cockpit-gpu-badge" class="badge" style="background:#1e1b4b; color:#c4b5fd; border-color:#4338ca;">3D Perspective Ready</span>
+                        </div>
+                        <div class="cockpit-controls-bar">
+                            <button type="button" class="btn btn-sm" aria-label="Refresh Cockpit Telemetry" onclick="refreshCockpitState()"><i class="fa fa-rotate-right"></i> Sync</button>
+                            <button type="button" class="btn btn-sm" aria-label="Reset 3D Orbit Camera" onclick="cockpitResetCamera()"><i class="fa fa-crosshairs"></i> Reset 3D</button>
+                        </div>
+                    </div>
+
+                    <div class="cockpit-kpi-grid">
+                        <div class="cockpit-card">
+                            <div class="cockpit-card-title"><span>Neural PID 500ms Exhaustion</span><span id="cockpit-mojo-badge" class="badge" style="font-size:9px;">Rust PID</span></div>
+                            <div id="cockpit-exhaust-val" class="cockpit-metric">4.0 %</div>
+                            <div id="cockpit-gov-sub" class="cockpit-sub">P99(500ms): 14.5 ms | PID: 0.00 | TPS: 0.0</div>
+                        </div>
+                        <div class="cockpit-card">
+                            <div class="cockpit-card-title"><span>Unified Warm Pool (FC + Wasm)</span><span id="cockpit-pool-hit" class="badge" style="font-size:9px;">0% Hit</span></div>
+                            <div id="cockpit-pool-slots" class="cockpit-metric">0 FC / 0 Wasm</div>
+                            <div id="cockpit-pool-sub" class="cockpit-sub">Checkout: 0.0 us | RAM: 4096 / 8192 MB</div>
+                        </div>
+                        <div class="cockpit-card">
+                            <div class="cockpit-card-title"><span>Cognition Mesh Topology</span><span id="cockpit-mesh-savings" class="badge" style="font-size:9px;">0% Saved</span></div>
+                            <div id="cockpit-mesh-peers" class="cockpit-metric">0 Peers</div>
+                            <div id="cockpit-mesh-sub" class="cockpit-sub">Q8 AST: 0 | Immunity: 0</div>
+                        </div>
+                        <div class="cockpit-card">
+                            <div class="cockpit-card-title"><span>PGO / BOLT PMU Hardware</span><span id="cockpit-pmu-source" class="badge" style="font-size:9px;">baseline</span></div>
+                            <div id="cockpit-pmu-icache" class="cockpit-metric">0.0 % I$</div>
+                            <div id="cockpit-pmu-sub" class="cockpit-sub">Branch: 0.0% | IPC: 0.00 | Cycles: 0</div>
+                        </div>
+                    </div>
+
+                    <div class="cockpit-main-grid">
+                        <div class="cockpit-card">
+                            <div class="cockpit-card-title">
+                                <span>3D Cognition Mesh, MicroVMs & Hot-WASM (Drag Orbit / Wheel Zoom / Click Pick)</span>
+                                <span id="cockpit-route-target" style="color:#38bdf8;">Target: core</span>
+                            </div>
+                            <canvas id="cockpit-3d-canvas" aria-label="Interactive 3D Cognition Mesh Topology"></canvas>
+                            <div id="cockpit-node-inspector" class="cockpit-sub" style="margin-top:4px; color:#bae6fd;">Click any 3D mesh node, MicroVM, or Hot-WASM adapter to inspect details.</div>
+                        </div>
+
+                        <div class="cockpit-card" style="gap:8px;">
+                            <div class="cockpit-card-title"><span>Actual vs 500ms-Ahead Neural Predicted Telemetry</span><span id="cockpit-thermal-sub">48.0 °C</span></div>
+                            <canvas id="cockpit-ts-canvas" aria-label="Neural Forecast Time Series Graph"></canvas>
+                            <div class="cockpit-card-title" style="margin-top:2px;"><span>Chaos Injection & Autonomous Steering</span></div>
+                            <div class="cockpit-controls-bar">
+                                <label style="font-size:11px; color:#94a3b8; display:flex; align-items:center; gap:6px;">
+                                    Intensity <input id="cockpit-chaos-intensity" type="range" min="0.1" max="1.0" step="0.05" value="0.75" aria-label="Chaos Injection Intensity">
+                                </label>
+                                <button type="button" class="btn btn-sm" style="background:#451a03; border-color:#b45309; color:#fde68a;" aria-label="Inject Latency Spike Chaos" onclick="cockpitInjectChaos('latency_spike')">Latency Spike</button>
+                                <button type="button" class="btn btn-sm" style="background:#450a0a; border-color:#991b1b; color:#fecaca;" aria-label="Inject Memory Pressure Chaos" onclick="cockpitInjectChaos('memory_pressure')">Memory Pressure</button>
+                                <button type="button" class="btn btn-sm" style="background:#450a0a; border-color:#991b1b; color:#fecaca;" aria-label="Inject Compiler Fault Chaos" onclick="cockpitInjectChaos('compiler_fault')">Compiler Fault</button>
+                            </div>
+                            <div class="cockpit-controls-bar">
+                                <button type="button" class="btn btn-sm btn-primary" aria-label="Trigger PGO BOLT Optimization" onclick="cockpitSendControl({action:'trigger_pgo_bolt', mode:'auto'})"><i class="fa fa-bolt"></i> Trigger PGO/BOLT</button>
+                                <button type="button" class="btn btn-sm btn-green" aria-label="Hot-Swap WASM Adapter" onclick="cockpitSendControl({action:'hot_swap_adapter'})"><i class="fa fa-arrows-rotate"></i> Hot-Swap WASM</button>
+                                <button type="button" class="btn btn-sm" aria-label="Rollback WASM Adapter" onclick="cockpitSendControl({action:'rollback_adapter'})"><i class="fa fa-rotate-left"></i> Rollback WASM</button>
+                                <button type="button" class="btn btn-sm btn-indigo" aria-label="Override Governor to Closed" onclick="cockpitSendControl({action:'governor_override', circuit_state:'CLOSED', cpu_governor:'performance'})">Gov: CLOSED</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="cockpit-card">
+                        <div class="cockpit-card-title"><span>Live Warm Pool Rack & hgb-hot-wasm Adapters</span><span id="cockpit-consolidation-status">idle</span></div>
+                        <div id="cockpit-adapter-rack" class="cockpit-adapter-grid">
+                            <div class="cockpit-sub">No active Hot-WASM adapters yet. Click Hot-Swap WASM to deploy or wait for daemon telemetry.</div>
+                        </div>
+                    </div>
+
+                    <div class="cockpit-card">
+                        <div class="cockpit-card-title"><span>Control Acknowledgments & Autonomous Thought Chain</span></div>
+                        <div id="cockpit-ack-log" class="cockpit-log">Awaiting telemetry stream on /ws/telemetry...</div>
                     </div>
                 </div>
                 
@@ -2252,12 +2522,57 @@
             }
         }
 
+        function isCompactViewport() {
+            return window.innerWidth <= 950;
+        }
+
+        function syncMobileDrawerBackdrop() {
+            const backdrop = document.getElementById('mobile-drawer-backdrop');
+            const sidebar = document.getElementById('sidebar');
+            const chat = document.getElementById('chat-panel') || document.querySelector('.chat-panel');
+            if (!backdrop) return;
+            const anyOpen = isCompactViewport() && (
+                (sidebar && sidebar.classList.contains('drawer-open')) ||
+                (chat && chat.classList.contains('drawer-open'))
+            );
+            backdrop.classList.toggle('active', Boolean(anyOpen));
+        }
+
+        function closeMobileDrawers() {
+            const sidebar = document.getElementById('sidebar');
+            const chat = document.getElementById('chat-panel') || document.querySelector('.chat-panel');
+            if (sidebar) {
+                sidebar.classList.remove('drawer-open');
+                if (isCompactViewport()) sidebar.style.display = 'none';
+            }
+            if (chat) {
+                chat.classList.remove('drawer-open');
+                if (isCompactViewport()) chat.style.display = 'none';
+            }
+            syncMobileDrawerBackdrop();
+        }
+
         function toggleChatPanel() {
             const chat = document.getElementById('chat-panel') || document.querySelector('.chat-panel');
             const resizer = document.getElementById('resizer-chat');
             const btn = document.getElementById('act-btn-chat');
             const hdrBtn = document.getElementById('toggle-chat-btn');
             if (!chat) return;
+            if (isCompactViewport()) {
+                const willOpen = !chat.classList.contains('drawer-open');
+                closeMobileDrawers();
+                if (willOpen) {
+                    chat.style.display = 'flex';
+                    chat.classList.add('drawer-open');
+                    if (btn) btn.classList.add('active');
+                    if (hdrBtn) hdrBtn.classList.add('btn-indigo');
+                } else {
+                    if (btn) btn.classList.remove('active');
+                    if (hdrBtn) hdrBtn.classList.remove('btn-indigo');
+                }
+                syncMobileDrawerBackdrop();
+                return;
+            }
             if (chat.style.display === 'none') {
                 chat.style.display = 'flex';
                 if (resizer) resizer.style.display = 'block';
@@ -2277,6 +2592,21 @@
             const resizer = document.getElementById('resizer-sidebar');
             const hdrBtn = document.getElementById('toggle-sidebar-btn');
             if (!sidebar) return;
+            if (isCompactViewport()) {
+                const willOpen = !sidebar.classList.contains('drawer-open');
+                closeMobileDrawers();
+                if (willOpen) {
+                    sidebar.style.display = 'flex';
+                    sidebar.classList.add('drawer-open');
+                    if (hdrBtn) hdrBtn.classList.add('btn-primary');
+                    const curActBtn = document.getElementById(`act-btn-${activeSidebarTab}`);
+                    if (curActBtn) curActBtn.classList.add('active');
+                } else {
+                    if (hdrBtn) hdrBtn.classList.remove('btn-primary');
+                }
+                syncMobileDrawerBackdrop();
+                return;
+            }
             if (sidebar.style.display === 'none') {
                 sidebar.style.display = 'flex';
                 if (resizer) resizer.style.display = 'block';
@@ -2457,17 +2787,16 @@
                 'git_generate_commit_msg': ['/api/git/generate_commit_msg', 'POST', args],
                 'git_stashes': ['/api/git/stashes', 'GET'],
                 'git_stash_action': ['/api/git/stash_action', 'POST', args],
+                'cockpit_state': ['/api/cockpit/state', 'GET'],
+                'cockpit_control': ['/api/cockpit/control', 'POST', args],
             };
             const config = routeMap[cmd];
             if (!config) throw new Error('Unknown command: ' + cmd);
             const [urlPath, method, body] = config;
-            const apiBase = (window.location.protocol === 'file:' || !window.location.host) ? 'http://127.0.0.1:5173' : '';
+            const apiBase = (window.location.protocol === 'file:' || !window.location.host) ? 'http://127.0.0.1:4173' : '';
             const url = apiBase + urlPath;
 
-            const token = new URLSearchParams(window.location.search).get('token') || sessionStorage.getItem('hgb_token') || '';
-            if (token && !sessionStorage.getItem('hgb_token')) {
-                sessionStorage.setItem('hgb_token', token);
-            }
+            const token = getAuthToken();
 
             const reqHeaders = {};
             if (body) reqHeaders['Content-Type'] = 'application/json';
@@ -2491,16 +2820,31 @@
             } catch (err) {
                 if (window.location.protocol === 'file:' && !window.__backendWarned) {
                     window.__backendWarned = true;
-                    toast.error('Cannot connect to Visual IDE backend. Launch with "hgb visual ide" or "hgb ide" to activate all controls.');
+                    toast.error('Cannot connect to Visual IDE backend. Launch with "hgb ide" to activate all controls.');
                 }
                 throw err;
             }
         }
 
+        function getAuthToken() {
+            const token = new URLSearchParams(window.location.search).get('token') || sessionStorage.getItem('hgb_token') || '';
+            if (token && !sessionStorage.getItem('hgb_token')) {
+                sessionStorage.setItem('hgb_token', token);
+            }
+            return token;
+        }
+
+        function appendAuthTokenQuery(rawUrl) {
+            const token = getAuthToken();
+            if (!token) return rawUrl;
+            const sep = rawUrl.includes('?') ? '&' : '?';
+            return `${rawUrl}${sep}token=${encodeURIComponent(token)}`;
+        }
+
         function initEditor() {
             try {
                 if (typeof require !== 'undefined') {
-                    require.config({ paths: { vs: 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs' } });
+                    require.config({ waitSeconds: 4, paths: { vs: 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs' } });
                     require(['vs/editor/editor.main'], function () {
                         editorInstance = monaco.editor.create(document.getElementById('monaco-root'), {
                             value: '// 🪽 Welcome to Hagibis Visual IDE & Cursor Studio\n// Select a file from the explorer or press Ctrl+P to search @Codebase.\n',
@@ -3324,11 +3668,17 @@
                 }
 
                 term.open(sessionContainer);
+            } else {
+                const fallbackTermOut = document.getElementById('terminal-output');
+                if (fallbackTermOut) {
+                    fallbackTermOut.style.display = 'block';
+                    fallbackTermOut.innerText = '// Offline Terminal Mode (xterm CDN unreachable). Use input bar below.\n';
+                }
             }
 
             const wsProto = (window.location.protocol === 'https:') ? 'wss:' : 'ws:';
             const host = window.location.host || '127.0.0.1:4173';
-            const wsUrl = `${wsProto}//${host}/api/terminal/pty/ws?session_id=${encodeURIComponent(id)}`;
+            const wsUrl = appendAuthTokenQuery(`${wsProto}//${host}/api/terminal/pty/ws?session_id=${encodeURIComponent(id)}`);
             let ws = null;
             try {
                 ws = new WebSocket(wsUrl);
@@ -3345,7 +3695,15 @@
                     }
                 };
                 ws.onmessage = (e) => {
-                    if (term) term.write(e.data);
+                    if (term) {
+                        term.write(e.data);
+                    } else {
+                        const fallbackTermOut = document.getElementById('terminal-output');
+                        if (fallbackTermOut) {
+                            fallbackTermOut.innerText += e.data;
+                            fallbackTermOut.scrollTop = fallbackTermOut.scrollHeight;
+                        }
+                    }
                 };
                 ws.onerror = () => {
                     const badge = document.getElementById('pty-status-badge');
@@ -3551,7 +3909,7 @@
 
             const wsProto = (window.location.protocol === 'https:') ? 'wss:' : 'ws:';
             const host = window.location.host || '127.0.0.1:4173';
-            const wsUrl = `${wsProto}//${host}/api/fs/events/ws`;
+            const wsUrl = appendAuthTokenQuery(`${wsProto}//${host}/api/fs/events/ws`);
 
             try {
                 fsEventsWs = new WebSocket(wsUrl);
@@ -4062,13 +4420,15 @@
             const sideBox = document.getElementById('side-view-container');
             const compBox = document.getElementById('composer-container');
             const previewBox = document.getElementById('preview-container');
+            const cockpitBox = document.getElementById('cockpit-container');
 
-            [document.getElementById('mode-editor'), document.getElementById('mode-diff'), document.getElementById('mode-side'), document.getElementById('mode-composer'), document.getElementById('mode-preview')].filter(Boolean).forEach(b => b.classList.remove('active'));
+            [document.getElementById('mode-editor'), document.getElementById('mode-diff'), document.getElementById('mode-side'), document.getElementById('mode-composer'), document.getElementById('mode-preview'), document.getElementById('mode-cockpit')].filter(Boolean).forEach(b => b.classList.remove('active'));
 
             diffBox.style.display = 'none';
             sideBox.style.display = 'none';
             compBox.style.display = 'none';
             if (previewBox) previewBox.style.display = 'none';
+            if (cockpitBox) cockpitBox.style.display = 'none';
             if (isUsingFallback) fallbackBox.style.display = 'none';
             else editorBox.style.display = 'none';
 
@@ -4099,6 +4459,13 @@
                 if (b) b.classList.add('active');
                 if (typeof detectAndInitLivePreview === 'function') {
                     detectAndInitLivePreview();
+                }
+            } else if (view === 'cockpit') {
+                if (cockpitBox) cockpitBox.style.display = 'flex';
+                const b = document.getElementById('mode-cockpit');
+                if (b) b.classList.add('active');
+                if (typeof initCockpitSubsystem === 'function') {
+                    initCockpitSubsystem();
                 }
             }
         }
@@ -7661,10 +8028,538 @@ sim_out = execute_scenario("${scenario}")
             }
         }
 
+        // =========================================================================
+        // Feature 4: Interactive 3D Autonomous Cockpit & ?action= PWA Deep Links
+        // =========================================================================
+        const cockpitState = {
+            initialized: false,
+            ws: null,
+            reconnectTimer: null,
+            rafId: null,
+            latestPacket: null,
+            camYaw: 0.48,
+            camPitch: 0.30,
+            camZoom: 1.0,
+            dragging: false,
+            dragX: 0,
+            dragY: 0,
+            projectedNodes: [],
+            selectedNodeId: null,
+            history: [],
+            webglSupported: false,
+        };
+
+        function appendCockpitLog(msg, color = '#cbd5e1') {
+            const box = document.getElementById('cockpit-ack-log');
+            if (!box) return;
+            const entry = document.createElement('div');
+            entry.style.color = color;
+            entry.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
+            box.prepend(entry);
+            while (box.children.length > 50) box.removeChild(box.lastChild);
+        }
+
+        function updateCockpitBadge(text, bg, fg, border) {
+            const b = document.getElementById('cockpit-ws-badge');
+            if (!b) return;
+            b.textContent = text;
+            b.style.background = bg;
+            b.style.color = fg;
+            b.style.borderColor = border;
+        }
+
+        function applyCockpitTelemetry(packet) {
+            if (!packet || typeof packet !== 'object') return;
+            cockpitState.latestPacket = packet;
+
+            const ng = packet.neural_governor || {};
+            const wp = packet.unified_warm_pool || {};
+            const cm = packet.cognition_mesh || {};
+            const pmu = packet.pgo_bolt_pmu || {};
+
+            const exhaustEl = document.getElementById('cockpit-exhaust-val');
+            if (exhaustEl) exhaustEl.textContent = `${((ng.exhaustion_prob_500ms || 0) * 100).toFixed(1)} %`;
+
+            const govSubEl = document.getElementById('cockpit-gov-sub');
+            if (govSubEl) {
+                govSubEl.textContent = `P99(500ms): ${(ng.predicted_p99_ms_500ms || 0).toFixed(1)} ms | PID: ${(ng.pid_output || 0).toFixed(2)} | TPS: ${(ng.token_velocity_tps || 0).toFixed(1)}`;
+            }
+
+            const mojoBadge = document.getElementById('cockpit-mojo-badge');
+            if (mojoBadge) mojoBadge.textContent = ng.is_mojo_accelerated ? 'MOJO SIMD' : 'Rust PID';
+
+            const circuitBadge = document.getElementById('cockpit-circuit-badge');
+            if (circuitBadge) {
+                const cState = ng.circuit_state || 'CLOSED';
+                circuitBadge.textContent = `CIRCUIT: ${cState}`;
+                const isAlert = cState === 'OPEN' || cState === 'HALF_OPEN';
+                circuitBadge.style.background = isAlert ? '#450a0a' : '#064e3b';
+                circuitBadge.style.color = isAlert ? '#fecaca' : '#6ee7b7';
+                circuitBadge.style.borderColor = isAlert ? '#dc2626' : '#059669';
+            }
+
+            const poolSlotsEl = document.getElementById('cockpit-pool-slots');
+            if (poolSlotsEl) poolSlotsEl.textContent = `${wp.firecracker_warm_slots || 0} FC / ${wp.wasm_warm_slots || 0} Wasm`;
+
+            const poolHitEl = document.getElementById('cockpit-pool-hit');
+            if (poolHitEl) poolHitEl.textContent = `${((wp.hit_ratio || 0) * 100).toFixed(1)}% Hit`;
+
+            const poolSubEl = document.getElementById('cockpit-pool-sub');
+            if (poolSubEl) {
+                poolSubEl.textContent = `Checkout: ${(wp.avg_checkout_us || 0).toFixed(1)} us | RAM: ${packet.available_ram_mb || 0} / ${packet.total_ram_mb || 0} MB`;
+            }
+
+            const meshPeersEl = document.getElementById('cockpit-mesh-peers');
+            const peerCount = cm.total_peers || (packet.cluster_mesh_nodes ? packet.cluster_mesh_nodes.length : 0);
+            if (meshPeersEl) meshPeersEl.textContent = `${peerCount} Peers`;
+
+            const meshSavingsEl = document.getElementById('cockpit-mesh-savings');
+            if (meshSavingsEl) meshSavingsEl.textContent = `${(cm.routing_cycle_savings_pct || 0).toFixed(1)}% Saved`;
+
+            const meshSubEl = document.getElementById('cockpit-mesh-sub');
+            if (meshSubEl) {
+                meshSubEl.textContent = `Q8 AST: ${cm.q8_ast_vectors_shared || 0} | Immunity: ${cm.immunity_signatures_active || 0}`;
+            }
+
+            const routeTargetEl = document.getElementById('cockpit-route-target');
+            if (routeTargetEl) {
+                routeTargetEl.textContent = `Target: ${cm.latest_route_target || 'core'}`;
+            }
+
+            const pmuIcacheEl = document.getElementById('cockpit-pmu-icache');
+            if (pmuIcacheEl) pmuIcacheEl.textContent = `${(pmu.icache_miss_pct || 0).toFixed(1)} % I$`;
+
+            const pmuSrcEl = document.getElementById('cockpit-pmu-source');
+            if (pmuSrcEl) pmuSrcEl.textContent = pmu.pmu_source || 'baseline';
+
+            const pmuSubEl = document.getElementById('cockpit-pmu-sub');
+            if (pmuSubEl) {
+                pmuSubEl.textContent = `Branch: ${(pmu.branch_mispredict_pct || 0).toFixed(1)}% | IPC: ${(pmu.ipc || 0).toFixed(2)} | Cycles: ${pmu.cycles_completed || 0}`;
+            }
+
+            const thermalSubEl = document.getElementById('cockpit-thermal-sub');
+            if (thermalSubEl) {
+                thermalSubEl.textContent = `${(packet.cpu_pkg_temp_c || 0).toFixed(1)} °C | ${packet.cpu_governor || 'schedutil'}`;
+            }
+
+            const statusEl = document.getElementById('cockpit-consolidation-status');
+            if (statusEl) {
+                statusEl.textContent = `${packet.consolidation_status || 'idle'} (${pmu.optimization_state || 'monitoring'})`;
+            }
+
+            const rackEl = document.getElementById('cockpit-adapter-rack');
+            const adapters = wp.active_wasm_adapters || [];
+            if (rackEl) {
+                if (adapters.length === 0) {
+                    rackEl.innerHTML = '<div class="cockpit-sub">No active Hot-WASM adapters yet. Click Hot-Swap WASM to deploy or wait for daemon telemetry.</div>';
+                } else {
+                    rackEl.innerHTML = adapters.map(a => `
+                        <div class="cockpit-card" style="padding:8px 10px;">
+                            <div class="cockpit-card-title">
+                                <span style="color:#38bdf8; font-weight:700;">${escapeHtmlText(a.id)}</span>
+                                <span class="badge">v${Number(a.generation || 1)}</span>
+                            </div>
+                            <div class="cockpit-sub">Role: ${escapeHtmlText(a.role)} | In-Flight: ${Number(a.in_flight || 0)} | Zero-Drop: ${Number(a.swaps_zero_drop || 0)}</div>
+                            <div class="cockpit-controls-bar" style="margin-top:4px;">
+                                <button type="button" class="btn btn-sm" aria-label="Hot-Swap ${escapeHtmlText(a.id)}" onclick="cockpitSendControl({action:'hot_swap_adapter', adapter_id:'${escapeHtmlText(a.id)}', role:'${escapeHtmlText(a.role)}'})">Swap v${Number(a.generation || 1) + 1}</button>
+                                <button type="button" class="btn btn-sm" aria-label="Rollback ${escapeHtmlText(a.id)}" onclick="cockpitSendControl({action:'rollback_adapter', adapter_id:'${escapeHtmlText(a.id)}'})">Rollback</button>
+                            </div>
+                        </div>
+                    `).join('');
+                }
+            }
+
+            const usedMem = Math.max(0, (packet.total_ram_mb || 8192) - (packet.available_ram_mb || 4096));
+            cockpitState.history.push({
+                actualMem: usedMem,
+                predMem: ng.predicted_mem_mb_500ms || usedMem,
+                predP99: ng.predicted_p99_ms_500ms || 14.5,
+                icache: pmu.icache_miss_pct || 0,
+                branch: pmu.branch_mispredict_pct || 0,
+            });
+            if (cockpitState.history.length > 64) cockpitState.history.shift();
+            drawCockpitTimeSeries();
+        }
+
+        function escapeHtmlText(str) {
+            return String(str ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        async function refreshCockpitState() {
+            try {
+                const pkt = await apiInvoke('cockpit_state');
+                applyCockpitTelemetry(pkt);
+            } catch (err) {
+                appendCockpitLog(`Sync failed: ${err.message || err}`, '#f87171');
+            }
+        }
+
+        function cockpitResetCamera() {
+            cockpitState.camYaw = 0.48;
+            cockpitState.camPitch = 0.30;
+            cockpitState.camZoom = 1.0;
+        }
+
+        function cockpitInjectChaos(kind) {
+            const slider = document.getElementById('cockpit-chaos-intensity');
+            const intensity = slider ? parseFloat(slider.value || '0.75') : 0.75;
+            cockpitSendControl({ action: 'inject_chaos', kind, intensity });
+        }
+
+        async function cockpitSendControl(payload) {
+            try {
+                const ack = await apiInvoke('cockpit_control', payload);
+                appendCockpitLog(
+                    `[ACK:${ack.ok ? 'OK' : 'ERR'}] [${ack.executed_by || 'cockpit'}] ${ack.action}: ${ack.message}`,
+                    ack.ok ? '#34d399' : '#f87171'
+                );
+                if (ack.updated_state) applyCockpitTelemetry(ack.updated_state);
+                if (ack.ok) toast.success(`${ack.action} applied`);
+                else toast.error(ack.message || 'Control action failed');
+            } catch (err) {
+                appendCockpitLog(`Control error: ${err.message || err}`, '#f87171');
+            }
+        }
+
+        function buildCockpit3dGraph() {
+            const pkt = cockpitState.latestPacket;
+            const nodes = [{
+                id: 'hagibis-core',
+                role: 'HypervisorCore',
+                x: 0,
+                y: 0,
+                z: 0,
+                color: '#38bdf8',
+                radius: 13,
+                meta: 'Neural Governor & Telemetry Control Plane',
+            }];
+            const edges = [];
+            if (!pkt) return { nodes, edges };
+
+            const peers = pkt.cluster_mesh_nodes || [];
+            peers.forEach((p, i) => {
+                const ang = (i / Math.max(1, peers.length)) * Math.PI * 2;
+                nodes.push({
+                    id: p.node_id,
+                    role: 'MeshPeer',
+                    x: Math.cos(ang) * 125,
+                    y: Math.sin(ang * 1.5) * 34,
+                    z: Math.sin(ang) * 125,
+                    color: '#a855f7',
+                    radius: 9,
+                    meta: `${p.endpoint} | ${Number(p.latency_ms || 0).toFixed(1)}ms | ${p.status} | VMs: ${p.active_microvms || 0}`,
+                });
+                edges.push({
+                    from: 'hagibis-core',
+                    to: p.node_id,
+                    active: pkt.cognition_mesh?.latest_route_target === p.node_id,
+                });
+            });
+
+            const vms = pkt.active_microvms || [];
+            vms.forEach((vm, i) => {
+                const ang = (i / Math.max(1, vms.length)) * Math.PI * 2 + 0.55;
+                nodes.push({
+                    id: vm.vm_id,
+                    role: 'FirecrackerVM',
+                    x: Math.cos(ang) * 78,
+                    y: -48 + (i % 3) * 24,
+                    z: Math.sin(ang) * 78,
+                    color: '#10b981',
+                    radius: 8,
+                    meta: `${vm.allocated_ram_mb || 0}MB | CPU ${Number(vm.cpu_util_pct || 0).toFixed(1)}% | ${vm.state} | Tool: ${vm.running_tool || 'idle'}`,
+                });
+                edges.push({ from: 'hagibis-core', to: vm.vm_id, active: vm.state === 'running' });
+            });
+
+            const adapters = pkt.unified_warm_pool?.active_wasm_adapters || [];
+            adapters.forEach((ad, i) => {
+                const ang = (i / Math.max(1, adapters.length)) * Math.PI * 2 + 1.1;
+                nodes.push({
+                    id: ad.id,
+                    role: 'HotWasmAdapter',
+                    x: Math.cos(ang) * 60,
+                    y: 48,
+                    z: Math.sin(ang) * 60,
+                    color: '#f59e0b',
+                    radius: 7,
+                    meta: `v${ad.generation} | role=${ad.role} | in_flight=${ad.in_flight} | zero_drop=${ad.swaps_zero_drop}`,
+                });
+                edges.push({ from: 'hagibis-core', to: ad.id, active: (ad.in_flight || 0) > 0 });
+            });
+
+            return { nodes, edges };
+        }
+
+        function projectCockpit3d(x, y, z, w, h) {
+            const cy = Math.cos(cockpitState.camYaw), sy = Math.sin(cockpitState.camYaw);
+            const cp = Math.cos(cockpitState.camPitch), sp = Math.sin(cockpitState.camPitch);
+            const x1 = x * cy - z * sy;
+            const z1 = x * sy + z * cy;
+            const y2 = y * cp - z1 * sp;
+            const z2 = y * sp + z1 * cp;
+            const fov = 340 * cockpitState.camZoom;
+            const dist = fov + z2 + 230;
+            const scale = dist > 20 ? fov / dist : 0.05;
+            return { sx: w / 2 + x1 * scale, sy: h / 2 + y2 * scale, z: z2, scale };
+        }
+
+        function renderCockpit3dFrame(t) {
+            const container = document.getElementById('cockpit-container');
+            const canvas = document.getElementById('cockpit-3d-canvas');
+            if (container && container.style.display !== 'none' && canvas) {
+                const ctx = canvas.getContext('2d');
+                if (ctx) {
+                    const rect = canvas.getBoundingClientRect();
+                    if (rect.width > 0 && (canvas.width !== Math.floor(rect.width) || canvas.height !== Math.floor(rect.height))) {
+                        canvas.width = Math.floor(rect.width);
+                        canvas.height = Math.floor(rect.height);
+                    }
+                    const w = canvas.width || 620, h = canvas.height || 300;
+                    ctx.clearRect(0, 0, w, h);
+
+                    const { nodes, edges } = buildCockpit3dGraph();
+                    const nodeMap = {};
+                    cockpitState.projectedNodes = nodes.map(n => {
+                        const p = projectCockpit3d(n.x, n.y, n.z, w, h);
+                        const item = { ...n, ...p };
+                        nodeMap[n.id] = item;
+                        return item;
+                    }).sort((a, b) => b.z - a.z);
+
+                    edges.forEach(e => {
+                        const a = nodeMap[e.from], b = nodeMap[e.to];
+                        if (!a || !b) return;
+                        ctx.strokeStyle = e.active ? 'rgba(56, 189, 248, 0.88)' : 'rgba(148, 163, 184, 0.28)';
+                        ctx.lineWidth = e.active ? 2 : 1;
+                        ctx.beginPath();
+                        ctx.moveTo(a.sx, a.sy);
+                        ctx.lineTo(b.sx, b.sy);
+                        ctx.stroke();
+                    });
+
+                    const immCount = cockpitState.latestPacket?.cognition_mesh?.immunity_signatures_active || 0;
+                    if (immCount > 0 && nodeMap['hagibis-core']) {
+                        const pulse = ((t || 0) * 0.04) % 95;
+                        ctx.strokeStyle = `rgba(168, 85, 247, ${Math.max(0.08, 1 - pulse / 95)})`;
+                        ctx.lineWidth = 1.6;
+                        ctx.beginPath();
+                        ctx.arc(nodeMap['hagibis-core'].sx, nodeMap['hagibis-core'].sy, 14 + pulse, 0, Math.PI * 2);
+                        ctx.stroke();
+                    }
+
+                    cockpitState.projectedNodes.forEach(n => {
+                        const r = Math.max(4, n.radius * n.scale);
+                        ctx.fillStyle = n.color;
+                        ctx.beginPath();
+                        ctx.arc(n.sx, n.sy, r, 0, Math.PI * 2);
+                        ctx.fill();
+                        if (cockpitState.selectedNodeId === n.id) {
+                            ctx.strokeStyle = '#ffffff';
+                            ctx.lineWidth = 2;
+                            ctx.beginPath();
+                            ctx.arc(n.sx, n.sy, r + 4, 0, Math.PI * 2);
+                            ctx.stroke();
+                        }
+                        ctx.fillStyle = '#e2e8f0';
+                        ctx.font = '10px "JetBrains Mono", monospace';
+                        ctx.fillText(n.id, n.sx + r + 5, n.sy + 3);
+                    });
+
+                    if (!cockpitState.dragging) cockpitState.camYaw += 0.0025;
+                }
+            }
+            cockpitState.rafId = requestAnimationFrame(renderCockpit3dFrame);
+        }
+
+        function drawCockpitTimeSeries() {
+            const canvas = document.getElementById('cockpit-ts-canvas');
+            if (!canvas) return;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return;
+            const rect = canvas.getBoundingClientRect();
+            if (rect.width > 0) {
+                canvas.width = Math.floor(rect.width);
+                canvas.height = Math.floor(rect.height);
+            }
+            const w = canvas.width || 420, h = canvas.height || 180;
+            ctx.clearRect(0, 0, w, h);
+
+            if (cockpitState.history.length < 2) {
+                ctx.fillStyle = '#64748b';
+                ctx.font = '11px monospace';
+                ctx.fillText('Awaiting time-series points...', 10, 22);
+                return;
+            }
+
+            const maxMem = Math.max(8192, ...cockpitState.history.map(s => Math.max(s.actualMem, s.predMem)));
+            const maxP99 = Math.max(100, ...cockpitState.history.map(s => s.predP99));
+
+            const plotSeries = (getter, maxVal, color, dashed) => {
+                ctx.strokeStyle = color;
+                ctx.lineWidth = 2;
+                ctx.setLineDash(dashed ? [5, 4] : []);
+                ctx.beginPath();
+                cockpitState.history.forEach((pt, idx) => {
+                    const x = (idx / (cockpitState.history.length - 1)) * (w - 16) + 8;
+                    const y = h - 14 - (Math.min(maxVal, getter(pt)) / maxVal) * (h - 32);
+                    if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+                });
+                ctx.stroke();
+                ctx.setLineDash([]);
+            };
+
+            plotSeries(s => s.actualMem, maxMem, '#38bdf8', false);
+            plotSeries(s => s.predMem, maxMem, '#f59e0b', true);
+            plotSeries(s => s.predP99, maxP99, '#10b981', false);
+
+            ctx.fillStyle = '#94a3b8';
+            ctx.font = '10px monospace';
+            ctx.fillText('Actual Mem (cyan) | 500ms Pred Mem (amber) | Pred P99 (green)', 8, 12);
+        }
+
+        function connectCockpitWebSocket() {
+            if (cockpitState.ws && (cockpitState.ws.readyState === WebSocket.OPEN || cockpitState.ws.readyState === WebSocket.CONNECTING)) {
+                return;
+            }
+            const wsProto = (window.location.protocol === 'https:') ? 'wss:' : 'ws:';
+            const host = window.location.host || '127.0.0.1:4173';
+            const wsUrl = appendAuthTokenQuery(`${wsProto}//${host}/ws/telemetry`);
+            try {
+                const ws = new WebSocket(wsUrl);
+                cockpitState.ws = ws;
+                ws.onopen = () => {
+                    updateCockpitBadge('STREAM ONLINE', '#064e3b', '#6ee7b7', '#059669');
+                    appendCockpitLog('Connected to /ws/telemetry real-time stream', '#38bdf8');
+                };
+                ws.onclose = () => {
+                    updateCockpitBadge('DISCONNECTED', '#450a0a', '#fecaca', '#991b1b');
+                    if (cockpitState.reconnectTimer) clearTimeout(cockpitState.reconnectTimer);
+                    cockpitState.reconnectTimer = setTimeout(connectCockpitWebSocket, 3000);
+                };
+                ws.onmessage = (ev) => {
+                    try {
+                        const msg = JSON.parse(ev.data);
+                        if (msg.timestamp_iso) {
+                            applyCockpitTelemetry(msg);
+                            if (msg.live_agent_thoughts && msg.live_agent_thoughts.length > 0) {
+                                const last = msg.live_agent_thoughts[msg.live_agent_thoughts.length - 1];
+                                appendCockpitLog(`[${last.agent_role}] ${last.thought_summary}`);
+                            }
+                        } else if (typeof msg.ok === 'boolean') {
+                            appendCockpitLog(`[WS ACK] ${msg.action}: ${msg.message}`, msg.ok ? '#34d399' : '#f87171');
+                            if (msg.updated_state) applyCockpitTelemetry(msg.updated_state);
+                        }
+                    } catch (_) {}
+                };
+            } catch (err) {
+                updateCockpitBadge('POLL ONLY', '#451a03', '#fde68a', '#b45309');
+            }
+        }
+
+        function initCockpitSubsystem() {
+            if (!cockpitState.initialized) {
+                cockpitState.initialized = true;
+                try {
+                    const probe = document.createElement('canvas');
+                    cockpitState.webglSupported = Boolean(probe.getContext('webgl2') || probe.getContext('webgl'));
+                } catch (_) {
+                    cockpitState.webglSupported = false;
+                }
+                const gpuBadge = document.getElementById('cockpit-gpu-badge');
+                if (gpuBadge) {
+                    gpuBadge.textContent = cockpitState.webglSupported ? 'WebGL2 + 3D Orbit Active' : '3D Perspective Canvas Active';
+                }
+
+                const canvas3d = document.getElementById('cockpit-3d-canvas');
+                if (canvas3d) {
+                    canvas3d.addEventListener('pointerdown', (e) => {
+                        cockpitState.dragging = true;
+                        cockpitState.dragX = e.clientX;
+                        cockpitState.dragY = e.clientY;
+                    });
+                    window.addEventListener('pointerup', () => { cockpitState.dragging = false; });
+                    window.addEventListener('pointermove', (e) => {
+                        if (!cockpitState.dragging) return;
+                        cockpitState.camYaw += (e.clientX - cockpitState.dragX) * 0.01;
+                        cockpitState.camPitch = Math.max(-1.3, Math.min(1.3, cockpitState.camPitch + (e.clientY - cockpitState.dragY) * 0.01));
+                        cockpitState.dragX = e.clientX;
+                        cockpitState.dragY = e.clientY;
+                    });
+                    canvas3d.addEventListener('wheel', (e) => {
+                        e.preventDefault();
+                        cockpitState.camZoom = Math.max(0.45, Math.min(2.5, cockpitState.camZoom * (e.deltaY > 0 ? 0.92 : 1.08)));
+                    }, { passive: false });
+                    canvas3d.addEventListener('click', (e) => {
+                        const rect = canvas3d.getBoundingClientRect();
+                        const px = e.clientX - rect.left, py = e.clientY - rect.top;
+                        let hit = null, best = 24;
+                        for (const n of cockpitState.projectedNodes) {
+                            const d = Math.hypot(n.sx - px, n.sy - py);
+                            if (d < best) { best = d; hit = n; }
+                        }
+                        if (hit) {
+                            cockpitState.selectedNodeId = hit.id;
+                            const insp = document.getElementById('cockpit-node-inspector');
+                            if (insp) insp.textContent = `Selected [${hit.role}] ${hit.id}: ${hit.meta}`;
+                        }
+                    });
+                }
+
+                cockpitState.rafId = requestAnimationFrame(renderCockpit3dFrame);
+            }
+            refreshCockpitState();
+            connectCockpitWebSocket();
+        }
+
+        function initAccessibilityAndDrawers() {
+            document.addEventListener('keydown', (e) => {
+                if (e.key === 'Escape') {
+                    closeMobileDrawers();
+                    return;
+                }
+                if ((e.key === 'Enter' || e.key === ' ') && e.target && e.target.getAttribute && e.target.getAttribute('role') === 'button') {
+                    e.preventDefault();
+                    e.target.click();
+                }
+            });
+            window.addEventListener('resize', () => {
+                if (!isCompactViewport()) closeMobileDrawers();
+            });
+        }
+
+        function applyInitialUrlAction() {
+            const action = (new URLSearchParams(window.location.search).get('action') || '').trim().toLowerCase();
+            if (!action) return;
+            if (action === 'terminal') {
+                const drawer = document.getElementById('terminal-drawer');
+                if (!drawer || drawer.style.display !== 'flex') toggleTerminal();
+            } else if (action === 'agent') {
+                const chat = document.getElementById('chat-panel') || document.querySelector('.chat-panel');
+                if (chat && (chat.style.display === 'none' || (isCompactViewport() && !chat.classList.contains('drawer-open')))) {
+                    toggleChatPanel();
+                }
+                const modeSel = document.getElementById('chat-mode-select');
+                if (modeSel) modeSel.value = 'agent';
+                const chatInput = document.getElementById('chat-input');
+                if (chatInput) chatInput.focus();
+            } else if (action === 'composer') {
+                switchView('composer');
+            } else if (action === 'cockpit') {
+                switchView('cockpit');
+            }
+        }
+
         // Initialize Everything
         initEditor();
         initResizers();
         initLaptopResponsiveness();
+        initAccessibilityAndDrawers();
         loadWorkspace();
         loadDiagnostics();
         loadAvailableModels().then(restoreWorkspaceSession);
@@ -7678,6 +8573,7 @@ sim_out = execute_scenario("${scenario}")
         loadCloudSettingsIntoUi();
         discoverTests();
         initServiceWorker();
+        applyInitialUrlAction();
         window.HgbWasmKernel.init();
     </script>
 </body>

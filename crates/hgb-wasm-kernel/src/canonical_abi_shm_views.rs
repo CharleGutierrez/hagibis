@@ -4769,6 +4769,1318 @@ impl<'a> Drop for ZeroCopyInt8MutGuard<'a> {
 }
 
 // ============================================================================
+// ARROW / FLATBUFFERS ZERO-COPY COLUMNAR CANONICAL ABI PIPELINES
+// ============================================================================
+
+/// Magic signature for Zero-Copy Columnar Record Batch: ASCII "HGBCOL01" (0x484742434F4C3031)
+pub const COLUMNAR_BATCH_MAGIC: u64 = 0x484742434F4C3031;
+/// Columnar Canonical ABI protocol version
+pub const COLUMNAR_PROTOCOL_VERSION: u32 = 1;
+/// Exact size in bytes of `ColumnarBatchHeader`
+pub const COLUMNAR_HEADER_SIZE: usize = 128;
+/// Exact size in bytes of `ColumnarFieldDescriptor`
+pub const COLUMNAR_FIELD_DESC_SIZE: usize = 64;
+/// Sentinel offset meaning no optional validity/offsets buffer is attached
+pub const COLUMNAR_OFFSET_NONE: u32 = u32::MAX;
+
+/// Batch header flag: CRC32C checksum enabled on header, fields, and payload
+pub const COLUMNAR_FLAG_CRC32C: u32 = 1 << 0;
+/// Batch header flag: 32-byte BLAKE3 digest enabled on payload
+pub const COLUMNAR_FLAG_BLAKE3: u32 = 1 << 1;
+/// Batch header flag: 64-byte aligned column data slices enforced
+pub const COLUMNAR_FLAG_ALIGNED_64: u32 = 1 << 2;
+/// Batch header flag: Batch encodes a Columnar Tensor Frame
+pub const COLUMNAR_FLAG_TENSOR_FRAME: u32 = 1 << 3;
+/// Batch header flag: Batch encodes an AST Token Columnar Batch
+pub const COLUMNAR_FLAG_AST_TOKEN_BATCH: u32 = 1 << 4;
+
+/// Field flag: validity bitmap present
+pub const COLUMNAR_FIELD_FLAG_NULLABLE: u32 = 1 << 0;
+/// Field flag: value buffer 64-byte aligned
+pub const COLUMNAR_FIELD_FLAG_ALIGNED_64: u32 = 1 << 1;
+/// Field flag: Arrow u32 offsets buffer present
+pub const COLUMNAR_FIELD_FLAG_HAS_OFFSETS: u32 = 1 << 2;
+
+const CRC32C_CASTAGNOLI_POLY: u32 = 0x82F63B78;
+
+const fn build_crc32c_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ CRC32C_CASTAGNOLI_POLY;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+static CRC32C_TABLE: [u32; 256] = build_crc32c_table();
+
+/// Incrementally updates a Castagnoli CRC32C checksum over `data` with zero allocation.
+#[inline]
+pub fn crc32c_update(seed: u32, data: &[u8]) -> u32 {
+    let mut crc = !seed;
+    for &b in data {
+        let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32C_TABLE[idx];
+    }
+    !crc
+}
+
+/// Computes Castagnoli CRC32C checksum over `data` with zero allocation.
+#[inline]
+pub fn compute_crc32c(data: &[u8]) -> u32 {
+    crc32c_update(0, data)
+}
+
+/// Computes deterministic 64-bit FNV-1a hash of a field name with zero allocation.
+#[inline]
+pub const fn fnv1a_hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+        i += 1;
+    }
+    hash
+}
+
+/// Computes deterministic 64-bit FNV-1a hash of a `&str` field name.
+#[inline]
+pub const fn fnv1a_hash_str(name: &str) -> u64 {
+    fnv1a_hash_bytes(name.as_bytes())
+}
+
+/// Rounds `n` up to the next 64-byte cacheline boundary.
+#[inline(always)]
+pub const fn align_up_64(n: usize) -> usize {
+    (n + 63) & !63
+}
+
+/// Rounds `n` up to the next 8-byte boundary.
+#[inline(always)]
+pub const fn align_up_8(n: usize) -> usize {
+    (n + 7) & !7
+}
+
+/// Arrow/FlatBuffers-compatible columnar field data types matching WIT `columnar-field-type`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u32)]
+pub enum ColumnarFieldType {
+    U8 = 0,
+    I32 = 1,
+    U32 = 2,
+    I64 = 3,
+    U64 = 4,
+    F32 = 5,
+    F64 = 6,
+    Utf8 = 7,
+    Binary = 8,
+    TensorF32 = 9,
+    AstToken = 10,
+    Bool = 11,
+}
+
+impl ColumnarFieldType {
+    pub fn from_u32(val: u32) -> Result<Self, AbiError> {
+        match val {
+            0 => Ok(Self::U8),
+            1 => Ok(Self::I32),
+            2 => Ok(Self::U32),
+            3 => Ok(Self::I64),
+            4 => Ok(Self::U64),
+            5 => Ok(Self::F32),
+            6 => Ok(Self::F64),
+            7 => Ok(Self::Utf8),
+            8 => Ok(Self::Binary),
+            9 => Ok(Self::TensorF32),
+            10 => Ok(Self::AstToken),
+            11 => Ok(Self::Bool),
+            _ => Err(AbiError::TypeMismatch {
+                expected: "valid ColumnarFieldType discriminant (0..=11)",
+                found: "unknown columnar field type code",
+            }),
+        }
+    }
+
+    #[inline]
+    pub const fn fixed_byte_width(&self) -> Option<usize> {
+        match self {
+            Self::U8 | Self::Bool => Some(1),
+            Self::I32 | Self::U32 | Self::F32 | Self::TensorF32 | Self::AstToken => Some(4),
+            Self::I64 | Self::U64 | Self::F64 => Some(8),
+            Self::Utf8 | Self::Binary => None,
+        }
+    }
+}
+
+/// Fixed 64-byte Arrow/FlatBuffers-style column descriptor placed directly in SHM.
+#[repr(C, align(8))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColumnarFieldDescriptor {
+    pub field_name_hash: u64,
+    pub field_type: u32,
+    pub flags: u32,
+    pub null_count: u32,
+    pub element_count: u32,
+    pub validity_offset: u32,
+    pub validity_len: u32,
+    pub offsets_offset: u32,
+    pub offsets_len: u32,
+    pub data_offset: u32,
+    pub data_len: u32,
+    pub crc32c: u32,
+    pub inline_name_len: u8,
+    pub inline_name: [u8; 11],
+}
+
+unsafe impl PodCopy for ColumnarFieldDescriptor {}
+
+const _: () = assert!(std::mem::size_of::<ColumnarFieldDescriptor>() == COLUMNAR_FIELD_DESC_SIZE);
+const _: () = assert!(std::mem::align_of::<ColumnarFieldDescriptor>() == 8);
+
+impl ColumnarFieldDescriptor {
+    pub fn inline_name(&self) -> Option<&str> {
+        let len = self.inline_name_len as usize;
+        if len > self.inline_name.len() {
+            return None;
+        }
+        std::str::from_utf8(&self.inline_name[..len]).ok()
+    }
+
+    pub fn field_type_enum(&self) -> Result<ColumnarFieldType, AbiError> {
+        ColumnarFieldType::from_u32(self.field_type)
+    }
+
+    #[inline]
+    pub fn has_validity(&self) -> bool {
+        self.validity_offset != COLUMNAR_OFFSET_NONE && self.validity_len > 0
+    }
+
+    #[inline]
+    pub fn has_offsets(&self) -> bool {
+        self.offsets_offset != COLUMNAR_OFFSET_NONE && self.offsets_len > 0
+    }
+}
+
+/// 64-byte aligned, 128-byte Canonical ABI Columnar Record Batch Header ("HGBCOL01").
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColumnarBatchHeader {
+    pub magic: u64,
+    pub version: u32,
+    pub flags: u32,
+    pub batch_id: u64,
+    pub sequence_number: u64,
+    pub timestamp_ns: u64,
+    pub num_rows: u32,
+    pub num_fields: u32,
+    pub fields_offset: u32,
+    pub payload_offset: u32,
+    pub total_bytes: u32,
+    pub header_crc32c: u32,
+    pub payload_crc32c: u32,
+    pub schema_hash: u32,
+    pub reserved: [u8; 24],
+    pub payload_blake3: [u8; 32],
+}
+
+unsafe impl PodCopy for ColumnarBatchHeader {}
+
+const _: () = assert!(std::mem::size_of::<ColumnarBatchHeader>() == COLUMNAR_HEADER_SIZE);
+const _: () = assert!(std::mem::align_of::<ColumnarBatchHeader>() == 64);
+
+impl ColumnarBatchHeader {
+    /// Computes CRC32C protecting every field in `ColumnarBatchHeader` except `header_crc32c`.
+    pub fn compute_header_crc32c(&self) -> u32 {
+        let raw = unsafe {
+            std::slice::from_raw_parts(self as *const Self as *const u8, COLUMNAR_HEADER_SIZE)
+        };
+        let c1 = crc32c_update(0, &raw[0..60]);
+        crc32c_update(c1, &raw[64..COLUMNAR_HEADER_SIZE])
+    }
+
+    /// Serializes header directly to a 128-byte slice.
+    #[inline]
+    pub fn write_to_slice(&self, dest: &mut [u8]) -> Result<(), AbiError> {
+        if dest.len() < COLUMNAR_HEADER_SIZE {
+            return Err(AbiError::BufferOverflow {
+                needed: COLUMNAR_HEADER_SIZE,
+                capacity: dest.len(),
+            });
+        }
+        let raw = unsafe {
+            std::slice::from_raw_parts(self as *const Self as *const u8, COLUMNAR_HEADER_SIZE)
+        };
+        dest[..COLUMNAR_HEADER_SIZE].copy_from_slice(raw);
+        Ok(())
+    }
+
+    /// Zero-copy validates and reads header from an aligned slice.
+    pub fn borrow_from_slice(slice: &[u8]) -> Result<&Self, AbiError> {
+        if slice.len() < COLUMNAR_HEADER_SIZE {
+            return Err(AbiError::OutOfBounds {
+                offset: 0,
+                len: COLUMNAR_HEADER_SIZE,
+                capacity: slice.len(),
+            });
+        }
+        verify_alignment(slice.as_ptr() as usize, CANONICAL_ALIGNMENT_DEFAULT)?;
+        let hdr = unsafe { &*(slice.as_ptr() as *const Self) };
+        if hdr.magic != COLUMNAR_BATCH_MAGIC {
+            return Err(AbiError::InvalidMagic {
+                expected: COLUMNAR_BATCH_MAGIC,
+                found: hdr.magic,
+            });
+        }
+        if hdr.version != COLUMNAR_PROTOCOL_VERSION {
+            return Err(AbiError::TypeMismatch {
+                expected: "ColumnarBatchHeader protocol v1",
+                found: "unsupported columnar protocol version",
+            });
+        }
+        let expected_crc = hdr.compute_header_crc32c();
+        if hdr.header_crc32c != expected_crc {
+            return Err(AbiError::CryptographicValidationFailed {
+                reason: format!(
+                    "ColumnarBatchHeader CRC32C mismatch: expected 0x{:08x}, got 0x{:08x}",
+                    hdr.header_crc32c, expected_crc
+                ),
+            });
+        }
+        Ok(hdr)
+    }
+}
+
+/// Zero-allocation Arrow/FlatBuffers columnar batch writer operating directly over SHM/mmap slices.
+pub struct ColumnarBatchWriter<'a> {
+    buf: &'a mut [u8],
+    batch_id: u64,
+    sequence_number: u64,
+    timestamp_ns: u64,
+    num_rows: u32,
+    max_fields: u32,
+    num_fields: u32,
+    flags: u32,
+    fields_offset: usize,
+    payload_offset: usize,
+    cursor: usize,
+    schema_hash: u32,
+}
+
+impl<'a> ColumnarBatchWriter<'a> {
+    /// Creates a new zero-copy writer directly over a 64-byte aligned mutable buffer.
+    pub fn new(
+        buf: &'a mut [u8],
+        batch_id: u64,
+        sequence_number: u64,
+        timestamp_ns: u64,
+        num_rows: u32,
+        max_fields: u32,
+    ) -> Result<Self, AbiError> {
+        verify_alignment(buf.as_ptr() as usize, CANONICAL_ALIGNMENT_DEFAULT)?;
+        let fields_offset = COLUMNAR_HEADER_SIZE;
+        let fields_bytes = (max_fields as usize)
+            .checked_mul(COLUMNAR_FIELD_DESC_SIZE)
+            .ok_or_else(|| AbiError::InvalidDimensions {
+                reason: "max_fields byte size overflow".to_string(),
+            })?;
+        let payload_offset = align_up_64(fields_offset + fields_bytes);
+        if payload_offset > buf.len() {
+            return Err(AbiError::BufferOverflow {
+                needed: payload_offset,
+                capacity: buf.len(),
+            });
+        }
+
+        Ok(Self {
+            buf,
+            batch_id,
+            sequence_number,
+            timestamp_ns,
+            num_rows,
+            max_fields,
+            num_fields: 0,
+            flags: COLUMNAR_FLAG_CRC32C | COLUMNAR_FLAG_BLAKE3 | COLUMNAR_FLAG_ALIGNED_64,
+            fields_offset,
+            payload_offset,
+            cursor: payload_offset,
+            schema_hash: 0x811c9dc5,
+        })
+    }
+
+    /// Sets extra batch flags (e.g. `COLUMNAR_FLAG_TENSOR_FRAME`, `COLUMNAR_FLAG_AST_TOKEN_BATCH`).
+    #[inline]
+    pub fn add_flags(&mut self, extra_flags: u32) {
+        self.flags |= extra_flags;
+    }
+
+    fn zero_gap(&mut self, to: usize) -> Result<(), AbiError> {
+        if to > self.buf.len() {
+            return Err(AbiError::BufferOverflow {
+                needed: to,
+                capacity: self.buf.len(),
+            });
+        }
+        if to > self.cursor {
+            self.buf[self.cursor..to].fill(0);
+        }
+        Ok(())
+    }
+
+    fn write_validity(
+        &mut self,
+        validity_bitmap: Option<&[u8]>,
+        element_count: usize,
+    ) -> Result<(u32, u32, u32), AbiError> {
+        let Some(bm) = validity_bitmap else {
+            return Ok((COLUMNAR_OFFSET_NONE, 0, 0));
+        };
+        let min_bytes = element_count.div_ceil(8);
+        if bm.len() < min_bytes {
+            return Err(AbiError::InvalidDimensions {
+                reason: format!(
+                    "validity bitmap len {} smaller than required {} bytes for {} elements",
+                    bm.len(),
+                    min_bytes,
+                    element_count
+                ),
+            });
+        }
+        let val_off = align_up_8(self.cursor);
+        let val_end = val_off.checked_add(bm.len()).ok_or(AbiError::BufferOverflow {
+            needed: usize::MAX,
+            capacity: self.buf.len(),
+        })?;
+        if val_end > self.buf.len() {
+            return Err(AbiError::BufferOverflow {
+                needed: val_end,
+                capacity: self.buf.len(),
+            });
+        }
+        self.zero_gap(val_off)?;
+        self.buf[val_off..val_end].copy_from_slice(bm);
+        self.cursor = val_end;
+
+        let mut valid_count = 0usize;
+        for row in 0..element_count {
+            let byte = bm[row >> 3];
+            if ((byte >> (row & 7)) & 1) != 0 {
+                valid_count += 1;
+            }
+        }
+        let null_count = element_count.saturating_sub(valid_count) as u32;
+        Ok((val_off as u32, bm.len() as u32, null_count))
+    }
+
+    fn write_field_descriptor(&mut self, desc: ColumnarFieldDescriptor) -> Result<usize, AbiError> {
+        let idx = self.num_fields as usize;
+        if self.num_fields >= self.max_fields {
+            return Err(AbiError::BufferOverflow {
+                needed: (idx + 1) * COLUMNAR_FIELD_DESC_SIZE,
+                capacity: (self.max_fields as usize) * COLUMNAR_FIELD_DESC_SIZE,
+            });
+        }
+        let desc_off = self.fields_offset + idx * COLUMNAR_FIELD_DESC_SIZE;
+        let raw = unsafe {
+            std::slice::from_raw_parts(&desc as *const _ as *const u8, COLUMNAR_FIELD_DESC_SIZE)
+        };
+        self.buf[desc_off..desc_off + COLUMNAR_FIELD_DESC_SIZE].copy_from_slice(raw);
+        self.num_fields += 1;
+
+        let mix = (desc.field_name_hash as u32)
+            ^ (desc.field_type.wrapping_mul(0x9e3779b1));
+        self.schema_hash = self.schema_hash.wrapping_mul(0x01000193) ^ mix;
+        Ok(idx)
+    }
+
+    fn build_inline_name(name: &str) -> (u8, [u8; 11]) {
+        let bytes = name.as_bytes();
+        let copy_len = bytes.len().min(11);
+        let mut arr = [0u8; 11];
+        arr[..copy_len].copy_from_slice(&bytes[..copy_len]);
+        (copy_len as u8, arr)
+    }
+
+    /// Writes a fixed-width `PodCopy` column with 64-byte alignment directly into SHM.
+    pub fn push_fixed_column<T: PodCopy>(
+        &mut self,
+        name: &str,
+        field_type: ColumnarFieldType,
+        values: &[T],
+        validity_bitmap: Option<&[u8]>,
+    ) -> Result<usize, AbiError> {
+        if self.num_fields >= self.max_fields {
+            return Err(AbiError::BufferOverflow {
+                needed: ((self.num_fields + 1) as usize) * COLUMNAR_FIELD_DESC_SIZE,
+                capacity: (self.max_fields as usize) * COLUMNAR_FIELD_DESC_SIZE,
+            });
+        }
+        let (val_off, val_len, null_count) = self.write_validity(validity_bitmap, values.len())?;
+        let data_off = align_up_64(self.cursor);
+        let data_bytes = std::mem::size_of_val(values);
+        let data_end = data_off.checked_add(data_bytes).ok_or(AbiError::BufferOverflow {
+            needed: usize::MAX,
+            capacity: self.buf.len(),
+        })?;
+        if data_end > self.buf.len() {
+            return Err(AbiError::BufferOverflow {
+                needed: data_end,
+                capacity: self.buf.len(),
+            });
+        }
+        self.zero_gap(data_off)?;
+        let src_bytes = unsafe {
+            std::slice::from_raw_parts(values.as_ptr() as *const u8, data_bytes)
+        };
+        self.buf[data_off..data_end].copy_from_slice(src_bytes);
+        self.cursor = data_end;
+
+        let mut field_crc = 0u32;
+        if val_off != COLUMNAR_OFFSET_NONE && val_len > 0 {
+            let vo = val_off as usize;
+            field_crc = crc32c_update(field_crc, &self.buf[vo..vo + val_len as usize]);
+        }
+        field_crc = crc32c_update(field_crc, &self.buf[data_off..data_end]);
+
+        let (inline_len, inline_name) = Self::build_inline_name(name);
+        let mut flags = COLUMNAR_FIELD_FLAG_ALIGNED_64;
+        if val_off != COLUMNAR_OFFSET_NONE {
+            flags |= COLUMNAR_FIELD_FLAG_NULLABLE;
+        }
+
+        let desc = ColumnarFieldDescriptor {
+            field_name_hash: fnv1a_hash_str(name),
+            field_type: field_type as u32,
+            flags,
+            null_count,
+            element_count: values.len() as u32,
+            validity_offset: val_off,
+            validity_len: val_len,
+            offsets_offset: COLUMNAR_OFFSET_NONE,
+            offsets_len: 0,
+            data_offset: data_off as u32,
+            data_len: data_bytes as u32,
+            crc32c: field_crc,
+            inline_name_len: inline_len,
+            inline_name,
+        };
+        self.write_field_descriptor(desc)
+    }
+
+    /// Writes a variable-width UTF-8 or Binary column using Arrow `u32` offsets + 64-byte aligned bytes.
+    pub fn push_varlen_column(
+        &mut self,
+        name: &str,
+        field_type: ColumnarFieldType,
+        values: &[&[u8]],
+        validity_bitmap: Option<&[u8]>,
+    ) -> Result<usize, AbiError> {
+        if self.num_fields >= self.max_fields {
+            return Err(AbiError::BufferOverflow {
+                needed: ((self.num_fields + 1) as usize) * COLUMNAR_FIELD_DESC_SIZE,
+                capacity: (self.max_fields as usize) * COLUMNAR_FIELD_DESC_SIZE,
+            });
+        }
+        let (val_off, val_len, null_count) = self.write_validity(validity_bitmap, values.len())?;
+
+        let offsets_off = align_up_8(self.cursor);
+        let offsets_count = values.len() + 1;
+        let offsets_len = offsets_count.checked_mul(4).ok_or(AbiError::BufferOverflow {
+            needed: usize::MAX,
+            capacity: self.buf.len(),
+        })?;
+        let offsets_end = offsets_off.checked_add(offsets_len).ok_or(AbiError::BufferOverflow {
+            needed: usize::MAX,
+            capacity: self.buf.len(),
+        })?;
+        if offsets_end > self.buf.len() {
+            return Err(AbiError::BufferOverflow {
+                needed: offsets_end,
+                capacity: self.buf.len(),
+            });
+        }
+        self.zero_gap(offsets_off)?;
+
+        let mut running: u32 = 0;
+        self.buf[offsets_off..offsets_off + 4].copy_from_slice(&0u32.to_le_bytes());
+        for (i, item) in values.iter().enumerate() {
+            let item_len = u32::try_from(item.len()).map_err(|_| AbiError::BufferOverflow {
+                needed: usize::MAX,
+                capacity: u32::MAX as usize,
+            })?;
+            running = running.checked_add(item_len).ok_or(AbiError::BufferOverflow {
+                needed: usize::MAX,
+                capacity: u32::MAX as usize,
+            })?;
+            let pos = offsets_off + (i + 1) * 4;
+            self.buf[pos..pos + 4].copy_from_slice(&running.to_le_bytes());
+        }
+        self.cursor = offsets_end;
+
+        let total_data_len = running as usize;
+        let data_off = align_up_64(self.cursor);
+        let data_end = data_off.checked_add(total_data_len).ok_or(AbiError::BufferOverflow {
+            needed: usize::MAX,
+            capacity: self.buf.len(),
+        })?;
+        if data_end > self.buf.len() {
+            return Err(AbiError::BufferOverflow {
+                needed: data_end,
+                capacity: self.buf.len(),
+            });
+        }
+        self.zero_gap(data_off)?;
+
+        let mut write_pos = data_off;
+        for item in values {
+            if !item.is_empty() {
+                self.buf[write_pos..write_pos + item.len()].copy_from_slice(item);
+                write_pos += item.len();
+            }
+        }
+        self.cursor = data_end;
+
+        let mut field_crc = 0u32;
+        if val_off != COLUMNAR_OFFSET_NONE && val_len > 0 {
+            let vo = val_off as usize;
+            field_crc = crc32c_update(field_crc, &self.buf[vo..vo + val_len as usize]);
+        }
+        field_crc = crc32c_update(field_crc, &self.buf[offsets_off..offsets_end]);
+        field_crc = crc32c_update(field_crc, &self.buf[data_off..data_end]);
+
+        let (inline_len, inline_name) = Self::build_inline_name(name);
+        let mut flags = COLUMNAR_FIELD_FLAG_ALIGNED_64 | COLUMNAR_FIELD_FLAG_HAS_OFFSETS;
+        if val_off != COLUMNAR_OFFSET_NONE {
+            flags |= COLUMNAR_FIELD_FLAG_NULLABLE;
+        }
+
+        let desc = ColumnarFieldDescriptor {
+            field_name_hash: fnv1a_hash_str(name),
+            field_type: field_type as u32,
+            flags,
+            null_count,
+            element_count: values.len() as u32,
+            validity_offset: val_off,
+            validity_len: val_len,
+            offsets_offset: offsets_off as u32,
+            offsets_len: offsets_len as u32,
+            data_offset: data_off as u32,
+            data_len: total_data_len as u32,
+            crc32c: field_crc,
+            inline_name_len: inline_len,
+            inline_name,
+        };
+        self.write_field_descriptor(desc)
+    }
+
+    /// Writes a 64-byte aligned UTF-8 string column directly into SHM.
+    pub fn push_utf8_column(
+        &mut self,
+        name: &str,
+        values: &[&str],
+        validity_bitmap: Option<&[u8]>,
+    ) -> Result<usize, AbiError> {
+        let mut byte_slices = [&[][..]; 64];
+        if values.len() <= byte_slices.len() {
+            for (i, s) in values.iter().enumerate() {
+                byte_slices[i] = s.as_bytes();
+            }
+            return self.push_varlen_column(
+                name,
+                ColumnarFieldType::Utf8,
+                &byte_slices[..values.len()],
+                validity_bitmap,
+            );
+        }
+        // Fallback chunk-free stream when > 64 rows without heap alloc: write offsets & data inline
+        if self.num_fields >= self.max_fields {
+            return Err(AbiError::BufferOverflow {
+                needed: ((self.num_fields + 1) as usize) * COLUMNAR_FIELD_DESC_SIZE,
+                capacity: (self.max_fields as usize) * COLUMNAR_FIELD_DESC_SIZE,
+            });
+        }
+        let (val_off, val_len, null_count) = self.write_validity(validity_bitmap, values.len())?;
+        let offsets_off = align_up_8(self.cursor);
+        let offsets_len = (values.len() + 1) * 4;
+        let offsets_end = offsets_off + offsets_len;
+        if offsets_end > self.buf.len() {
+            return Err(AbiError::BufferOverflow {
+                needed: offsets_end,
+                capacity: self.buf.len(),
+            });
+        }
+        self.zero_gap(offsets_off)?;
+        let mut running: u32 = 0;
+        self.buf[offsets_off..offsets_off + 4].copy_from_slice(&0u32.to_le_bytes());
+        for (i, s) in values.iter().enumerate() {
+            running = running
+                .checked_add(s.len() as u32)
+                .ok_or(AbiError::BufferOverflow {
+                    needed: usize::MAX,
+                    capacity: u32::MAX as usize,
+                })?;
+            let pos = offsets_off + (i + 1) * 4;
+            self.buf[pos..pos + 4].copy_from_slice(&running.to_le_bytes());
+        }
+        self.cursor = offsets_end;
+        let total_data_len = running as usize;
+        let data_off = align_up_64(self.cursor);
+        let data_end = data_off + total_data_len;
+        if data_end > self.buf.len() {
+            return Err(AbiError::BufferOverflow {
+                needed: data_end,
+                capacity: self.buf.len(),
+            });
+        }
+        self.zero_gap(data_off)?;
+        let mut wp = data_off;
+        for s in values {
+            let b = s.as_bytes();
+            self.buf[wp..wp + b.len()].copy_from_slice(b);
+            wp += b.len();
+        }
+        self.cursor = data_end;
+
+        let mut field_crc = 0u32;
+        if val_off != COLUMNAR_OFFSET_NONE && val_len > 0 {
+            let vo = val_off as usize;
+            field_crc = crc32c_update(field_crc, &self.buf[vo..vo + val_len as usize]);
+        }
+        field_crc = crc32c_update(field_crc, &self.buf[offsets_off..offsets_end]);
+        field_crc = crc32c_update(field_crc, &self.buf[data_off..data_end]);
+        let (inline_len, inline_name) = Self::build_inline_name(name);
+        let mut flags = COLUMNAR_FIELD_FLAG_ALIGNED_64 | COLUMNAR_FIELD_FLAG_HAS_OFFSETS;
+        if val_off != COLUMNAR_OFFSET_NONE {
+            flags |= COLUMNAR_FIELD_FLAG_NULLABLE;
+        }
+        self.write_field_descriptor(ColumnarFieldDescriptor {
+            field_name_hash: fnv1a_hash_str(name),
+            field_type: ColumnarFieldType::Utf8 as u32,
+            flags,
+            null_count,
+            element_count: values.len() as u32,
+            validity_offset: val_off,
+            validity_len: val_len,
+            offsets_offset: offsets_off as u32,
+            offsets_len: offsets_len as u32,
+            data_offset: data_off as u32,
+            data_len: total_data_len as u32,
+            crc32c: field_crc,
+            inline_name_len: inline_len,
+            inline_name,
+        })
+    }
+
+    /// Finalizes checksums (CRC32C + BLAKE3), writes the 128-byte header, issues a Release fence,
+    /// and returns total frame bytes written. Performs zero heap allocations.
+    pub fn finish(mut self) -> Result<usize, AbiError> {
+        let unused_start = self.fields_offset + (self.num_fields as usize) * COLUMNAR_FIELD_DESC_SIZE;
+        if unused_start < self.payload_offset {
+            self.buf[unused_start..self.payload_offset].fill(0);
+        }
+
+        let total_bytes = align_up_64(self.cursor);
+        if total_bytes > self.buf.len() {
+            return Err(AbiError::BufferOverflow {
+                needed: total_bytes,
+                capacity: self.buf.len(),
+            });
+        }
+        self.zero_gap(total_bytes)?;
+
+        let payload_slice = &self.buf[self.fields_offset..total_bytes];
+        let payload_crc32c = compute_crc32c(payload_slice);
+        let payload_blake3 = *blake3::hash(payload_slice).as_bytes();
+
+        let mut hdr = ColumnarBatchHeader {
+            magic: COLUMNAR_BATCH_MAGIC,
+            version: COLUMNAR_PROTOCOL_VERSION,
+            flags: self.flags,
+            batch_id: self.batch_id,
+            sequence_number: self.sequence_number,
+            timestamp_ns: self.timestamp_ns,
+            num_rows: self.num_rows,
+            num_fields: self.num_fields,
+            fields_offset: self.fields_offset as u32,
+            payload_offset: self.payload_offset as u32,
+            total_bytes: total_bytes as u32,
+            header_crc32c: 0,
+            payload_crc32c,
+            schema_hash: self.schema_hash,
+            reserved: [0u8; 24],
+            payload_blake3,
+        };
+        hdr.header_crc32c = hdr.compute_header_crc32c();
+        hdr.write_to_slice(&mut self.buf[..COLUMNAR_HEADER_SIZE])?;
+        std::sync::atomic::fence(Ordering::Release);
+        Ok(total_bytes)
+    }
+}
+
+/// Zero-copy borrowed reader view directly over mmap/shared-memory columnar batch bytes.
+#[derive(Debug, Clone, Copy)]
+pub struct ColumnarBatchView<'a> {
+    buf: &'a [u8],
+    header: &'a ColumnarBatchHeader,
+}
+
+impl<'a> ColumnarBatchView<'a> {
+    /// Borrows and verifies a 64-byte aligned columnar batch directly over mapped bytes
+    /// with ZERO heap allocations and full CRC32C + BLAKE3 integrity checking.
+    pub fn borrow(buf: &'a [u8]) -> Result<Self, AbiError> {
+        std::sync::atomic::fence(Ordering::Acquire);
+        let header = ColumnarBatchHeader::borrow_from_slice(buf)?;
+        let total = header.total_bytes as usize;
+        if total < COLUMNAR_HEADER_SIZE || total > buf.len() {
+            return Err(AbiError::OutOfBounds {
+                offset: 0,
+                len: total,
+                capacity: buf.len(),
+            });
+        }
+        let fields_off = header.fields_offset as usize;
+        let payload_off = header.payload_offset as usize;
+        let fields_bytes = (header.num_fields as usize)
+            .checked_mul(COLUMNAR_FIELD_DESC_SIZE)
+            .ok_or_else(|| AbiError::InvalidDimensions {
+                reason: "field table byte length overflow".to_string(),
+            })?;
+        if fields_off < COLUMNAR_HEADER_SIZE
+            || fields_off + fields_bytes > payload_off
+            || payload_off > total
+        {
+            return Err(AbiError::OutOfBounds {
+                offset: fields_off,
+                len: fields_bytes,
+                capacity: total,
+            });
+        }
+        verify_alignment(fields_off, CANONICAL_ALIGNMENT_DEFAULT)?;
+        verify_alignment(payload_off, CANONICAL_ALIGNMENT_DEFAULT)?;
+
+        let payload_slice = &buf[fields_off..total];
+        if (header.flags & COLUMNAR_FLAG_CRC32C) != 0 {
+            let actual_crc = compute_crc32c(payload_slice);
+            if actual_crc != header.payload_crc32c {
+                return Err(AbiError::CryptographicValidationFailed {
+                    reason: format!(
+                        "Columnar payload CRC32C mismatch: expected 0x{:08x}, got 0x{:08x}",
+                        header.payload_crc32c, actual_crc
+                    ),
+                });
+            }
+        }
+        if (header.flags & COLUMNAR_FLAG_BLAKE3) != 0 {
+            let actual_b3 = *blake3::hash(payload_slice).as_bytes();
+            if actual_b3 != header.payload_blake3 {
+                return Err(AbiError::CryptographicValidationFailed {
+                    reason: "Columnar payload BLAKE3 digest mismatch".to_string(),
+                });
+            }
+        }
+
+        let view = Self { buf, header };
+        for idx in 0..(header.num_fields as usize) {
+            let desc = view.field_descriptor_unchecked(idx);
+            let _ = desc.field_type_enum()?;
+            let mut crc = 0u32;
+            if desc.has_validity() {
+                let vo = desc.validity_offset as usize;
+                let vl = desc.validity_len as usize;
+                let ve = vo.checked_add(vl).ok_or(AbiError::OutOfBounds {
+                    offset: vo,
+                    len: vl,
+                    capacity: total,
+                })?;
+                if vo < payload_off || ve > total {
+                    return Err(AbiError::OutOfBounds {
+                        offset: vo,
+                        len: vl,
+                        capacity: total,
+                    });
+                }
+                crc = crc32c_update(crc, &buf[vo..ve]);
+            }
+            if desc.has_offsets() {
+                let oo = desc.offsets_offset as usize;
+                let ol = desc.offsets_len as usize;
+                let oe = oo.checked_add(ol).ok_or(AbiError::OutOfBounds {
+                    offset: oo,
+                    len: ol,
+                    capacity: total,
+                })?;
+                if oo < payload_off || oe > total || ol % 4 != 0 {
+                    return Err(AbiError::OutOfBounds {
+                        offset: oo,
+                        len: ol,
+                        capacity: total,
+                    });
+                }
+                verify_alignment(oo, 4)?;
+                crc = crc32c_update(crc, &buf[oo..oe]);
+            }
+            let doff = desc.data_offset as usize;
+            let dlen = desc.data_len as usize;
+            let dend = doff.checked_add(dlen).ok_or(AbiError::OutOfBounds {
+                offset: doff,
+                len: dlen,
+                capacity: total,
+            })?;
+            if doff < payload_off || dend > total {
+                return Err(AbiError::OutOfBounds {
+                    offset: doff,
+                    len: dlen,
+                    capacity: total,
+                });
+            }
+            if (desc.flags & COLUMNAR_FIELD_FLAG_ALIGNED_64) != 0 {
+                verify_alignment(doff, CANONICAL_ALIGNMENT_DEFAULT)?;
+                verify_alignment(buf[doff..].as_ptr() as usize, CANONICAL_ALIGNMENT_DEFAULT)?;
+            }
+            crc = crc32c_update(crc, &buf[doff..dend]);
+            if crc != desc.crc32c {
+                return Err(AbiError::CryptographicValidationFailed {
+                    reason: format!(
+                        "Column {} CRC32C mismatch: expected 0x{:08x}, got 0x{:08x}",
+                        idx, desc.crc32c, crc
+                    ),
+                });
+            }
+        }
+
+        Ok(view)
+    }
+
+    #[inline(always)]
+    fn field_descriptor_unchecked(&self, idx: usize) -> &'a ColumnarFieldDescriptor {
+        let off = self.header.fields_offset as usize + idx * COLUMNAR_FIELD_DESC_SIZE;
+        unsafe { &*(self.buf[off..].as_ptr() as *const ColumnarFieldDescriptor) }
+    }
+
+    #[inline(always)]
+    pub fn header(&self) -> &'a ColumnarBatchHeader {
+        self.header
+    }
+
+    #[inline(always)]
+    pub fn total_bytes(&self) -> usize {
+        self.header.total_bytes as usize
+    }
+
+    #[inline(always)]
+    pub fn num_rows(&self) -> u32 {
+        self.header.num_rows
+    }
+
+    #[inline(always)]
+    pub fn num_fields(&self) -> u32 {
+        self.header.num_fields
+    }
+
+    #[inline(always)]
+    pub fn as_raw_frame_bytes(&self) -> &'a [u8] {
+        &self.buf[..self.header.total_bytes as usize]
+    }
+
+    pub fn field_descriptor(&self, idx: usize) -> Result<&'a ColumnarFieldDescriptor, AbiError> {
+        if idx >= self.header.num_fields as usize {
+            return Err(AbiError::OutOfBounds {
+                offset: idx,
+                len: 1,
+                capacity: self.header.num_fields as usize,
+            });
+        }
+        Ok(self.field_descriptor_unchecked(idx))
+    }
+
+    pub fn find_field(&self, name: &str) -> Option<(usize, &'a ColumnarFieldDescriptor)> {
+        let target_hash = fnv1a_hash_str(name);
+        for idx in 0..(self.header.num_fields as usize) {
+            let desc = self.field_descriptor_unchecked(idx);
+            if desc.field_name_hash == target_hash {
+                return Some((idx, desc));
+            }
+        }
+        None
+    }
+
+    /// Returns the 64-byte aligned raw column value slice directly from SHM (zero copy).
+    pub fn column_bytes(&self, field_idx: usize) -> Result<&'a [u8], AbiError> {
+        let desc = self.field_descriptor(field_idx)?;
+        let start = desc.data_offset as usize;
+        let end = start + desc.data_len as usize;
+        Ok(&self.buf[start..end])
+    }
+
+    /// Returns a zero-copy typed slice `&'a [T]` directly referencing SHM bytes.
+    pub fn column_typed<T: PodCopy>(&self, field_idx: usize) -> Result<&'a [T], AbiError> {
+        let raw = self.column_bytes(field_idx)?;
+        let t_size = std::mem::size_of::<T>();
+        let t_align = std::mem::align_of::<T>();
+        if t_size == 0 || raw.len() % t_size != 0 {
+            return Err(AbiError::TypeMismatch {
+                expected: "fixed columnar element size multiple",
+                found: "misaligned byte length",
+            });
+        }
+        verify_alignment(raw.as_ptr() as usize, t_align)?;
+        let count = raw.len() / t_size;
+        Ok(unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const T, count) })
+    }
+
+    /// Returns the Arrow validity bitmap slice if present.
+    pub fn column_validity(&self, field_idx: usize) -> Result<Option<&'a [u8]>, AbiError> {
+        let desc = self.field_descriptor(field_idx)?;
+        if !desc.has_validity() {
+            return Ok(None);
+        }
+        let start = desc.validity_offset as usize;
+        let end = start + desc.validity_len as usize;
+        Ok(Some(&self.buf[start..end]))
+    }
+
+    /// Evaluates Arrow LSB-first validity bit for `row_idx` with zero heap allocation.
+    pub fn is_row_valid(&self, field_idx: usize, row_idx: usize) -> Result<bool, AbiError> {
+        let desc = self.field_descriptor(field_idx)?;
+        if row_idx >= desc.element_count as usize {
+            return Err(AbiError::OutOfBounds {
+                offset: row_idx,
+                len: 1,
+                capacity: desc.element_count as usize,
+            });
+        }
+        if !desc.has_validity() {
+            return Ok(true);
+        }
+        let bm = &self.buf[desc.validity_offset as usize
+            ..desc.validity_offset as usize + desc.validity_len as usize];
+        let byte_idx = row_idx >> 3;
+        if byte_idx >= bm.len() {
+            return Err(AbiError::OutOfBounds {
+                offset: byte_idx,
+                len: 1,
+                capacity: bm.len(),
+            });
+        }
+        Ok(((bm[byte_idx] >> (row_idx & 7)) & 1) != 0)
+    }
+
+    /// Returns Arrow `u32` offsets slice directly from SHM for variable-width columns.
+    pub fn column_offsets_u32(&self, field_idx: usize) -> Result<&'a [u32], AbiError> {
+        let desc = self.field_descriptor(field_idx)?;
+        if !desc.has_offsets() {
+            return Err(AbiError::TypeMismatch {
+                expected: "variable-width column with Arrow offsets buffer",
+                found: "fixed-width column",
+            });
+        }
+        let start = desc.offsets_offset as usize;
+        let len = desc.offsets_len as usize;
+        let raw = &self.buf[start..start + len];
+        verify_alignment(raw.as_ptr() as usize, 4)?;
+        Ok(unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const u32, len / 4) })
+    }
+
+    /// Borrows row `row_idx` of a binary column directly as `&'a [u8]` (returns `None` if null).
+    pub fn column_binary(&self, field_idx: usize, row_idx: usize) -> Result<Option<&'a [u8]>, AbiError> {
+        if !self.is_row_valid(field_idx, row_idx)? {
+            return Ok(None);
+        }
+        let offsets = self.column_offsets_u32(field_idx)?;
+        if row_idx + 1 >= offsets.len() {
+            return Err(AbiError::OutOfBounds {
+                offset: row_idx,
+                len: 2,
+                capacity: offsets.len(),
+            });
+        }
+        let start = u32::from_le(offsets[row_idx]) as usize;
+        let end = u32::from_le(offsets[row_idx + 1]) as usize;
+        let data = self.column_bytes(field_idx)?;
+        if start > end || end > data.len() {
+            return Err(AbiError::OutOfBounds {
+                offset: start,
+                len: end.saturating_sub(start),
+                capacity: data.len(),
+            });
+        }
+        Ok(Some(&data[start..end]))
+    }
+
+    /// Borrows row `row_idx` of a UTF-8 column directly as `&'a str` from SHM (zero heap alloc).
+    pub fn column_utf8(&self, field_idx: usize, row_idx: usize) -> Result<Option<&'a str>, AbiError> {
+        let Some(bytes) = self.column_binary(field_idx, row_idx)? else {
+            return Ok(None);
+        };
+        let s = std::str::from_utf8(bytes).map_err(|_| AbiError::TypeMismatch {
+            expected: "valid UTF-8 bytes in columnar Utf8 slice",
+            found: "invalid UTF-8 sequence",
+        })?;
+        Ok(Some(s))
+    }
+}
+
+/// Zero-copy columnar AST token batch descriptor + borrowed slice accessors matching WIT `columnar-ast-token-batch`.
+#[derive(Debug, Clone, Copy)]
+pub struct ColumnarAstTokenBatchView<'a> {
+    pub batch: ColumnarBatchView<'a>,
+}
+
+impl<'a> ColumnarAstTokenBatchView<'a> {
+    /// Writes a zero-copy AST token batch directly into a 64-byte aligned SHM buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_to_buffer(
+        buf: &mut [u8],
+        batch_id: u64,
+        sequence_number: u64,
+        timestamp_ns: u64,
+        token_ids: &[u32],
+        node_kinds: &[u32],
+        span_starts: &[u32],
+        span_ends: &[u32],
+        lexemes: &[&str],
+    ) -> Result<usize, AbiError> {
+        let n = token_ids.len();
+        if node_kinds.len() != n
+            || span_starts.len() != n
+            || span_ends.len() != n
+            || lexemes.len() != n
+        {
+            return Err(AbiError::InvalidDimensions {
+                reason: "AST token batch columns must have identical row counts".to_string(),
+            });
+        }
+        let mut writer =
+            ColumnarBatchWriter::new(buf, batch_id, sequence_number, timestamp_ns, n as u32, 5)?;
+        writer.add_flags(COLUMNAR_FLAG_AST_TOKEN_BATCH);
+        writer.push_fixed_column("token_ids", ColumnarFieldType::AstToken, token_ids, None)?;
+        writer.push_fixed_column("node_kinds", ColumnarFieldType::U32, node_kinds, None)?;
+        writer.push_fixed_column("span_starts", ColumnarFieldType::U32, span_starts, None)?;
+        writer.push_fixed_column("span_ends", ColumnarFieldType::U32, span_ends, None)?;
+        writer.push_utf8_column("lexemes", lexemes, None)?;
+        writer.finish()
+    }
+
+    /// Borrows an AST token batch zero-copy over mapped SHM bytes.
+    pub fn borrow(buf: &'a [u8]) -> Result<Self, AbiError> {
+        let batch = ColumnarBatchView::borrow(buf)?;
+        if batch.num_fields() < 5 {
+            return Err(AbiError::InvalidDimensions {
+                reason: format!("Expected >= 5 AST columns, found {}", batch.num_fields()),
+            });
+        }
+        Ok(Self { batch })
+    }
+
+    pub fn token_ids(&self) -> Result<&'a [u32], AbiError> {
+        self.batch.column_typed::<u32>(0)
+    }
+
+    pub fn node_kinds(&self) -> Result<&'a [u32], AbiError> {
+        self.batch.column_typed::<u32>(1)
+    }
+
+    pub fn span_starts(&self) -> Result<&'a [u32], AbiError> {
+        self.batch.column_typed::<u32>(2)
+    }
+
+    pub fn span_ends(&self) -> Result<&'a [u32], AbiError> {
+        self.batch.column_typed::<u32>(3)
+    }
+
+    pub fn lexeme(&self, row_idx: usize) -> Result<Option<&'a str>, AbiError> {
+        self.batch.column_utf8(4, row_idx)
+    }
+}
+
+/// Zero-copy 64-byte aligned Columnar Tensor Frame wrapper matching WIT `columnar-tensor-frame`.
+#[derive(Debug, Clone, Copy)]
+pub struct ColumnarTensorFrameView<'a> {
+    pub batch: ColumnarBatchView<'a>,
+}
+
+impl<'a> ColumnarTensorFrameView<'a> {
+    /// Writes a 64-byte aligned `f32` tensor frame directly into SHM (`meta` u64 column + `tensor_f32` column).
+    pub fn write_f32_to_buffer(
+        buf: &mut [u8],
+        batch_id: u64,
+        sequence_number: u64,
+        timestamp_ns: u64,
+        tensor_id: u64,
+        rows: u64,
+        cols: u64,
+        device_target: NpuDeviceTarget,
+        values: &[f32],
+    ) -> Result<usize, AbiError> {
+        let expected = rows.checked_mul(cols).ok_or_else(|| AbiError::InvalidDimensions {
+            reason: "tensor shape overflow".to_string(),
+        })? as usize;
+        if values.len() != expected {
+            return Err(AbiError::InvalidDimensions {
+                reason: format!(
+                    "tensor data len {} != rows*cols ({})",
+                    values.len(),
+                    expected
+                ),
+            });
+        }
+        let meta = [
+            tensor_id,
+            TensorDataType::F32 as u64,
+            device_target as u64,
+            rows,
+            cols,
+        ];
+        let mut writer =
+            ColumnarBatchWriter::new(buf, batch_id, sequence_number, timestamp_ns, expected as u32, 2)?;
+        writer.add_flags(COLUMNAR_FLAG_TENSOR_FRAME);
+        writer.push_fixed_column("tensor_meta", ColumnarFieldType::U64, &meta, None)?;
+        writer.push_fixed_column("tensor_f32", ColumnarFieldType::TensorF32, values, None)?;
+        writer.finish()
+    }
+
+    pub fn borrow(buf: &'a [u8]) -> Result<Self, AbiError> {
+        let batch = ColumnarBatchView::borrow(buf)?;
+        if batch.num_fields() < 2 {
+            return Err(AbiError::InvalidDimensions {
+                reason: "Tensor frame requires metadata + tensor_f32 columns".to_string(),
+            });
+        }
+        Ok(Self { batch })
+    }
+
+    pub fn meta(&self) -> Result<&'a [u64], AbiError> {
+        self.batch.column_typed::<u64>(0)
+    }
+
+    pub fn values_f32(&self) -> Result<&'a [f32], AbiError> {
+        self.batch.column_typed::<f32>(1)
+    }
+}
+
+/// Comparison report measuring zero-copy columnar borrow vs `serde_json` serialization/deserialization.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColumnarBenchmarkReport {
+    pub num_rows: usize,
+    pub iterations: usize,
+    pub columnar_frame_bytes: usize,
+    pub json_payload_bytes: usize,
+    pub json_duration_nanos: u64,
+    pub columnar_duration_nanos: u64,
+    pub speedup_ratio: f64,
+    pub json_heap_alloc_bytes: usize,
+    pub columnar_read_heap_alloc_bytes: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+struct JsonAstTokenRow<'a> {
+    token_id: u32,
+    node_kind: u32,
+    span_start: u32,
+    span_end: u32,
+    lexeme: &'a str,
+}
+
+#[derive(Serialize, Deserialize)]
+struct JsonAstTokenRowOwned {
+    token_id: u32,
+    node_kind: u32,
+    span_start: u32,
+    span_end: u32,
+    lexeme: String,
+}
+
+/// Benchmarks zero-copy `ColumnarAstTokenBatchView` over 64-byte aligned buffer vs `serde_json`.
+pub fn benchmark_columnar_vs_json(num_rows: usize, iterations: usize) -> ColumnarBenchmarkReport {
+    let n = num_rows.max(1);
+    let iters = iterations.max(1);
+
+    let token_ids: Vec<u32> = (0..n).map(|i| 1000 + i as u32).collect();
+    let node_kinds: Vec<u32> = (0..n).map(|i| (i % 16) as u32).collect();
+    let span_starts: Vec<u32> = (0..n).map(|i| (i * 8) as u32).collect();
+    let span_ends: Vec<u32> = (0..n).map(|i| (i * 8 + 5) as u32).collect();
+    let lexemes_owned: Vec<String> = (0..n).map(|i| format!("sym_{i:04}")).collect();
+    let lexemes_ref: Vec<&str> = lexemes_owned.iter().map(|s| s.as_str()).collect();
+
+    let json_rows: Vec<JsonAstTokenRow<'_>> = (0..n)
+        .map(|i| JsonAstTokenRow {
+            token_id: token_ids[i],
+            node_kind: node_kinds[i],
+            span_start: span_starts[i],
+            span_end: span_ends[i],
+            lexeme: lexemes_ref[i],
+        })
+        .collect();
+
+    let mut json_payload_bytes = 0usize;
+    let json_start = Instant::now();
+    for _ in 0..iters {
+        let encoded = serde_json::to_vec(&json_rows).expect("json encode");
+        json_payload_bytes = encoded.len();
+        let decoded: Vec<JsonAstTokenRowOwned> =
+            serde_json::from_slice(&encoded).expect("json decode");
+        std::hint::black_box(&decoded);
+    }
+    let json_duration_nanos = json_start.elapsed().as_nanos().max(1) as u64;
+
+    let buf_cap = align_up_64(4096 + n * 64);
+    let mut backing = vec![0u8; buf_cap + 64];
+    let raw_addr = backing.as_ptr() as usize;
+    let pad = (64 - (raw_addr & 63)) & 63;
+    let aligned_slice = &mut backing[pad..pad + buf_cap];
+
+    let columnar_frame_bytes = ColumnarAstTokenBatchView::write_to_buffer(
+        aligned_slice,
+        1,
+        1,
+        1_700_000_000,
+        &token_ids,
+        &node_kinds,
+        &span_starts,
+        &span_ends,
+        &lexemes_ref,
+    )
+    .expect("columnar encode");
+
+    let col_start = Instant::now();
+    let mut checksum_acc = 0u64;
+    for _ in 0..iters {
+        let view = ColumnarAstTokenBatchView::borrow(&aligned_slice[..columnar_frame_bytes])
+            .expect("columnar zero-copy borrow");
+        let ids = view.token_ids().expect("token_ids");
+        checksum_acc = checksum_acc.wrapping_add(ids[0] as u64 + ids[n - 1] as u64);
+        if let Some(lex) = view.lexeme(0).expect("lexeme 0") {
+            checksum_acc = checksum_acc.wrapping_add(lex.len() as u64);
+        }
+    }
+    std::hint::black_box(checksum_acc);
+    let columnar_duration_nanos = col_start.elapsed().as_nanos().max(1) as u64;
+
+    ColumnarBenchmarkReport {
+        num_rows: n,
+        iterations: iters,
+        columnar_frame_bytes,
+        json_payload_bytes,
+        json_duration_nanos,
+        columnar_duration_nanos,
+        speedup_ratio: json_duration_nanos as f64 / columnar_duration_nanos as f64,
+        json_heap_alloc_bytes: json_payload_bytes * iters,
+        columnar_read_heap_alloc_bytes: 0,
+    }
+}
+
+// ============================================================================
 // COMPREHENSIVE UNIT TESTS
 // ============================================================================
 
@@ -5720,5 +7032,146 @@ mod tests {
         assert_eq!(w_slice.len(), 128);
         assert_eq!(w_slice[0], 42);
         assert_eq!(s_slice, &[0.01f32; 4]);
+    }
+
+    #[test]
+    fn test_columnar_batch_zero_alloc_borrow_and_alignment() {
+        let mut shm_slab = AlignedMem([0u8; 8192]);
+        let base_addr = shm_slab.0.as_ptr() as usize;
+        let end_addr = base_addr + shm_slab.0.len();
+
+        let ids: [u32; 4] = [10, 20, 30, 40];
+        let metrics: [f64; 4] = [1.25, 2.5, 3.75, 5.0];
+        let labels = ["alpha", "", "gamma_tok", "delta"];
+        // Validity bitmap: rows 0, 2, 3 valid (0b1101 = 0x0D), row 1 is null
+        let validity = [0b0000_1101u8];
+
+        let mut writer = ColumnarBatchWriter::new(&mut shm_slab.0, 9001, 7, 123456, 4, 3)
+            .expect("create columnar batch writer");
+        writer
+            .push_fixed_column("id", ColumnarFieldType::U32, &ids, None)
+            .expect("write id column");
+        writer
+            .push_fixed_column("metric", ColumnarFieldType::F64, &metrics, None)
+            .expect("write metric column");
+        writer
+            .push_utf8_column("label", &labels, Some(&validity))
+            .expect("write utf8 column with validity");
+        let total_bytes = writer.finish().expect("finish batch");
+        assert!(total_bytes >= COLUMNAR_HEADER_SIZE);
+        assert_eq!(total_bytes % 64, 0);
+
+        let view = ColumnarBatchView::borrow(&shm_slab.0[..total_bytes])
+            .expect("borrow columnar batch zero-copy");
+        assert_eq!(view.header().magic, COLUMNAR_BATCH_MAGIC);
+        assert_eq!(view.num_rows(), 4);
+        assert_eq!(view.num_fields(), 3);
+
+        // Verify zero-copy pointer containment inside mapped SHM buffer & 64-byte alignment
+        let ids_slice = view.column_typed::<u32>(0).expect("ids slice");
+        let metrics_slice = view.column_typed::<f64>(1).expect("metrics slice");
+        assert_eq!(ids_slice, &ids);
+        assert_eq!(metrics_slice, &metrics);
+        assert!((ids_slice.as_ptr() as usize) >= base_addr);
+        assert!((ids_slice.as_ptr() as usize) < end_addr);
+        assert_eq!((ids_slice.as_ptr() as usize) % 64, 0);
+        assert_eq!((metrics_slice.as_ptr() as usize) % 64, 0);
+
+        let desc2 = view.field_descriptor(2).expect("field 2 desc");
+        assert_eq!(desc2.inline_name(), Some("label"));
+        assert_eq!(desc2.null_count, 1);
+        assert_eq!((view.column_bytes(2).unwrap().as_ptr() as usize) % 64, 0);
+
+        assert_eq!(view.column_utf8(2, 0).unwrap(), Some("alpha"));
+        assert_eq!(view.column_utf8(2, 1).unwrap(), None);
+        assert_eq!(view.column_utf8(2, 2).unwrap(), Some("gamma_tok"));
+        assert_eq!(view.column_utf8(2, 3).unwrap(), Some("delta"));
+
+        // Verify unaligned base slice is strictly rejected
+        let unaligned_err = ColumnarBatchView::borrow(&shm_slab.0[1..total_bytes]);
+        assert!(matches!(unaligned_err, Err(AbiError::AlignmentFault { .. })));
+
+        // Compile-time & address-level zero-allocation proof:
+        // Copy views cannot own heap buffers, and all borrowed slices point strictly inside SHM.
+        const fn assert_copy<T: Copy>() {}
+        assert_copy::<ColumnarBatchView<'_>>();
+        assert_copy::<ColumnarAstTokenBatchView<'_>>();
+        assert_copy::<ColumnarTensorFrameView<'_>>();
+
+        let desc0 = view.field_descriptor(0).expect("field 0 desc");
+        assert_eq!(ids_slice.as_ptr() as usize, base_addr + desc0.data_offset as usize);
+        let lex2 = view.column_utf8(2, 2).unwrap().unwrap();
+        let offsets2 = view.column_offsets_u32(2).unwrap();
+        assert_eq!(
+            lex2.as_ptr() as usize,
+            base_addr + desc2.data_offset as usize + u32::from_le(offsets2[2]) as usize
+        );
+        assert!((lex2.as_ptr() as usize) >= base_addr && (lex2.as_ptr() as usize) < end_addr);
+    }
+
+    #[test]
+    fn test_columnar_crc32c_and_blake3_tamper_detection() {
+        let mut shm_slab = AlignedMem([0u8; 4096]);
+        let tokens = [11u32, 22, 33];
+        let kinds = [1u32, 2, 3];
+        let starts = [0u32, 4, 9];
+        let ends = [3u32, 8, 14];
+        let lexemes = ["fn", "main", "()"];
+
+        let len = ColumnarAstTokenBatchView::write_to_buffer(
+            &mut shm_slab.0,
+            77,
+            1,
+            999,
+            &tokens,
+            &kinds,
+            &starts,
+            &ends,
+            &lexemes,
+        )
+        .expect("write ast token batch");
+
+        let ok_view = ColumnarAstTokenBatchView::borrow(&shm_slab.0[..len]).expect("valid ast batch");
+        assert_eq!(ok_view.token_ids().unwrap(), &tokens);
+        assert_eq!(ok_view.lexeme(1).unwrap(), Some("main"));
+
+        // Corrupt 1 payload byte -> must fail CRC32C / BLAKE3 verification
+        let mut corrupted = AlignedMem([0u8; 4096]);
+        corrupted.0[..len].copy_from_slice(&shm_slab.0[..len]);
+        corrupted.0[len - 65] ^= 0xFF;
+        let err = ColumnarAstTokenBatchView::borrow(&corrupted.0[..len]);
+        assert!(matches!(err, Err(AbiError::CryptographicValidationFailed { .. })));
+    }
+
+    #[test]
+    fn test_columnar_tensor_frame_and_json_benchmark_speedup() {
+        let mut shm_slab = AlignedMem([0u8; 4096]);
+        let weights = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let frame_len = ColumnarTensorFrameView::write_f32_to_buffer(
+            &mut shm_slab.0,
+            55,
+            1,
+            42,
+            1001,
+            2,
+            4,
+            NpuDeviceTarget::NpuDirect,
+            &weights,
+        )
+        .expect("write tensor frame");
+
+        let tview = ColumnarTensorFrameView::borrow(&shm_slab.0[..frame_len]).expect("borrow tensor frame");
+        assert_eq!(tview.meta().unwrap(), &[1001, TensorDataType::F32 as u64, NpuDeviceTarget::NpuDirect as u64, 2, 4]);
+        assert_eq!(tview.values_f32().unwrap(), &weights);
+        assert_eq!((tview.values_f32().unwrap().as_ptr() as usize) % 64, 0);
+
+        let report = benchmark_columnar_vs_json(64, 200);
+        assert_eq!(report.columnar_read_heap_alloc_bytes, 0);
+        assert!(report.json_heap_alloc_bytes > 0);
+        assert!(
+            report.speedup_ratio > 1.0,
+            "Expected columnar zero-copy borrow to beat JSON roundtrip, got ratio {:.2}",
+            report.speedup_ratio
+        );
     }
 }

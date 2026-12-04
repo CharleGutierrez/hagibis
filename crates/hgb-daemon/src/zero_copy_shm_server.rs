@@ -8,7 +8,7 @@
 //! - Sub-microsecond latency framing with atomic memory fences and BLAKE3 verification.
 //! - Drops IPC transfer latency to absolute zero under high agent concurrency.
 
-use std::sync::atomic::{fence, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -16,8 +16,10 @@ use serde::{Deserialize, Serialize};
 
 use hgb_core::error::{HgbError, Result};
 use hgb_storage::shm_ipc_broker::{
-    ShmChannelDescriptor, ShmIpcBroker, ZeroCopyPayloadDescriptor, DEFAULT_SHM_CAPACITY,
+    ColumnarIpcBenchReport, ShmChannelDescriptor, ShmIpcBroker, ZeroCopyColumnarDescriptor,
+    ZeroCopyPayloadDescriptor, DEFAULT_SHM_CAPACITY,
 };
+use hgb_wasm_kernel::canonical_abi_shm_views::{AbiError, ColumnarBatchView};
 
 /// High-resolution benchmark metrics for zero-copy SHM transfers
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,6 +39,7 @@ pub struct ZeroCopyShmServer {
     session_id: String,
     total_requests: AtomicU64,
     total_bytes_processed: AtomicU64,
+    total_columnar_batches: AtomicU64,
 }
 
 impl ZeroCopyShmServer {
@@ -50,6 +53,7 @@ impl ZeroCopyShmServer {
             session_id: session_id.to_string(),
             total_requests: AtomicU64::new(0),
             total_bytes_processed: AtomicU64::new(0),
+            total_columnar_batches: AtomicU64::new(0),
         })
     }
 
@@ -61,6 +65,7 @@ impl ZeroCopyShmServer {
             session_id: desc.channel_id.clone(),
             total_requests: AtomicU64::new(0),
             total_bytes_processed: AtomicU64::new(0),
+            total_columnar_batches: AtomicU64::new(0),
         })
     }
 
@@ -80,6 +85,74 @@ impl ZeroCopyShmServer {
     /// Dispatches response directly into shared memory mapping
     pub fn dispatch_zero_copy_response(&self, payload: &[u8]) -> Result<ZeroCopyPayloadDescriptor> {
         self.broker.write_payload(payload)
+    }
+
+    /// Writes a 64-byte aligned columnar batch directly into daemon SHM without JSON or heap copies
+    pub fn dispatch_columnar_batch<F>(&self, write_fn: F) -> Result<ZeroCopyColumnarDescriptor>
+    where
+        F: FnMut(&mut [u8]) -> std::result::Result<usize, AbiError>,
+    {
+        let desc = self.broker.dispatch_columnar_batch(write_fn)?;
+        self.total_columnar_batches.fetch_add(1, Ordering::Relaxed);
+        self.total_bytes_processed
+            .fetch_add(desc.length as u64, Ordering::Relaxed);
+        Ok(desc)
+    }
+
+    /// Dispatches an AST token columnar batch directly into daemon SHM
+    pub fn dispatch_ast_token_columnar_batch(
+        &self,
+        batch_id: u64,
+        token_ids: &[u32],
+        node_kinds: &[u32],
+        span_starts: &[u32],
+        span_ends: &[u32],
+        lexemes: &[&str],
+    ) -> Result<ZeroCopyColumnarDescriptor> {
+        let desc = self.broker.dispatch_ast_token_columnar_batch(
+            batch_id,
+            token_ids,
+            node_kinds,
+            span_starts,
+            span_ends,
+            lexemes,
+        )?;
+        self.total_columnar_batches.fetch_add(1, Ordering::Relaxed);
+        self.total_bytes_processed
+            .fetch_add(desc.length as u64, Ordering::Relaxed);
+        Ok(desc)
+    }
+
+    /// Borrows a 64-byte aligned columnar batch directly over mapped SHM bytes with zero heap allocation
+    pub fn borrow_columnar_batch<F, R>(
+        &self,
+        desc: &ZeroCopyColumnarDescriptor,
+        f: F,
+    ) -> Result<R>
+    where
+        F: FnOnce(ColumnarBatchView<'_>) -> Result<R>,
+    {
+        self.total_requests.fetch_add(1, Ordering::SeqCst);
+        self.total_bytes_processed
+            .fetch_add(desc.length as u64, Ordering::SeqCst);
+        self.broker.borrow_columnar_batch(desc, f)
+    }
+
+    /// Benchmarks zero-copy columnar daemon IPC vs `serde_json`
+    pub fn benchmark_columnar_vs_json(
+        &self,
+        num_rows: usize,
+        iterations: usize,
+    ) -> Result<ColumnarIpcBenchReport> {
+        self.broker.benchmark_columnar_vs_json(num_rows, iterations)
+    }
+
+    pub fn total_columnar_batches(&self) -> u64 {
+        self.total_columnar_batches.load(Ordering::Relaxed)
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
     }
 
     /// Runs a high-throughput microsecond-precision zero-copy benchmark
@@ -162,5 +235,45 @@ mod tests {
         assert!(metrics.throughput_gb_s > 0.0);
 
         let _ = std::fs::remove_file(std::path::Path::new(&server.descriptor().ring_path));
+    }
+
+    #[test]
+    fn test_zero_copy_shm_server_columnar_pipeline_and_json_win() {
+        let session_id = format!("srv_col_{}", uuid::Uuid::new_v4());
+        let server = ZeroCopyShmServer::new(&session_id, Some(2 * 1024 * 1024)).unwrap();
+        let chan_desc = server.descriptor();
+        let client = ZeroCopyShmServer::open_from_descriptor(&chan_desc).unwrap();
+
+        let tokens = [11u32, 22, 33];
+        let kinds = [1u32, 4, 9];
+        let starts = [0u32, 5, 10];
+        let ends = [4u32, 9, 15];
+        let lexemes = ["async", "fn", "serve"];
+
+        let col_desc = client
+            .dispatch_ast_token_columnar_batch(42, &tokens, &kinds, &starts, &ends, &lexemes)
+            .unwrap();
+        assert_eq!(client.total_columnar_batches(), 1);
+        assert_eq!(col_desc.offset % 64, 0);
+
+        server
+            .borrow_columnar_batch(&col_desc, |view| {
+                assert_eq!(view.num_rows(), 3);
+                assert_eq!(view.column_typed::<u32>(0).unwrap(), &tokens);
+                assert_eq!(view.column_utf8(4, 2).unwrap(), Some("serve"));
+                assert_eq!(
+                    (view.column_typed::<u32>(0).unwrap().as_ptr() as usize) % 64,
+                    0
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        let cmp = server.benchmark_columnar_vs_json(64, 150).unwrap();
+        assert!(cmp.zero_copy_verified);
+        assert_eq!(cmp.columnar_read_heap_alloc_bytes, 0);
+        assert!(cmp.speedup_ratio > 1.0);
+
+        let _ = std::fs::remove_file(std::path::Path::new(&chan_desc.ring_path));
     }
 }

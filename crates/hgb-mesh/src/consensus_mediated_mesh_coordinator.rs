@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use libp2p::identity::PublicKey;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
@@ -31,6 +32,22 @@ pub use crate::distributed_raft_state_machine::{
     RequestVoteResponse, StateSnapshot, VectorShardAllocation, VectorShardInfo,
 };
 use crate::error::{MeshError, Result};
+use crate::quorum_circuit_breaker::{
+    CircuitBreakerState, ImmunitySignature, PeerEndorsement, QuorumCircuitBreaker, QuorumVoteResult,
+};
+
+/// Replicated memory-graph namespace used to persist serialized `ImmunitySignature` records in Raft state
+pub const IMMUNITY_MEMORY_AGENT_ID: &str = "__mesh_immunity__";
+
+/// Outcome of validating and committing a cryptographic `ImmunitySignature` through Raft consensus
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImmunityCommitOutcome {
+    pub immunity_id: String,
+    pub raft_patch_commit_index: u64,
+    pub raft_breaker_commit_index: u64,
+    pub raft_immunity_record_index: u64,
+    pub quorum_vote: Option<QuorumVoteResult>,
+}
 
 /// Pluggable peer transport abstraction for asynchronous Raft consensus RPC exchange
 #[async_trait]
@@ -145,6 +162,7 @@ pub struct ConsensusMediatedMeshCoordinator {
     engine: DistributedRaftEngine,
     cluster_nodes: Arc<RwLock<HashMap<String, ClusterNodeInfo>>>,
     transports: Arc<RwLock<HashMap<String, Arc<dyn PeerConsensusTransport>>>>,
+    immunity_registry: Arc<RwLock<HashMap<String, ImmunitySignature>>>,
 }
 
 impl ConsensusMediatedMeshCoordinator {
@@ -159,6 +177,7 @@ impl ConsensusMediatedMeshCoordinator {
             engine,
             cluster_nodes: Arc::new(RwLock::new(HashMap::new())),
             transports: Arc::new(RwLock::new(HashMap::new())),
+            immunity_registry: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -176,6 +195,7 @@ impl ConsensusMediatedMeshCoordinator {
             engine,
             cluster_nodes: Arc::new(RwLock::new(HashMap::new())),
             transports: Arc::new(RwLock::new(HashMap::new())),
+            immunity_registry: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -688,6 +708,112 @@ impl ConsensusMediatedMeshCoordinator {
 
         synchronized_count
     }
+
+    // =========================================================================
+    // Autonomous Self-Healing Circuit Breaker Mesh & Immunity Consensus
+    // =========================================================================
+
+    /// Verifies an `ImmunitySignature` cryptographically and commits its `AutopoieticPatchCommit`,
+    /// `CircuitBreakerTransition`, and serialized immunity record through strict Raft consensus.
+    pub async fn commit_verified_immunity(
+        &self,
+        immunity: ImmunitySignature,
+        shared_hmac_secret: &[u8],
+        issuer_pubkey: Option<&PublicKey>,
+    ) -> Result<ImmunityCommitOutcome> {
+        immunity.verify(shared_hmac_secret, issuer_pubkey)?;
+
+        let patch_commit = immunity.to_autopoietic_patch_commit();
+        let breaker_transition = immunity.to_circuit_breaker_transition();
+        let serialized_immunity = serde_json::to_string(&immunity)
+            .map_err(|e| MeshError::Serialization(format!("Serialize ImmunitySignature: {e}")))?;
+
+        let raft_patch_commit_index = self.propose_autopoietic_patch_commit(patch_commit).await?;
+        let raft_breaker_commit_index = self
+            .propose_circuit_breaker_transition(breaker_transition)
+            .await?;
+        let raft_immunity_record_index = self
+            .propose_memory_update(AgentMemoryUpdate {
+                agent_id: IMMUNITY_MEMORY_AGENT_ID.to_string(),
+                node_id: self.node_id.clone(),
+                key: immunity.immunity_id.clone(),
+                value: serialized_immunity,
+                timestamp: immunity.timestamp_ms,
+            })
+            .await?;
+
+        let _ = self.broadcast_heartbeats().await;
+
+        {
+            let mut reg = self.immunity_registry.write().await;
+            reg.insert(immunity.immunity_id.clone(), immunity.clone());
+        }
+
+        Ok(ImmunityCommitOutcome {
+            immunity_id: immunity.immunity_id,
+            raft_patch_commit_index,
+            raft_breaker_commit_index,
+            raft_immunity_record_index,
+            quorum_vote: None,
+        })
+    }
+
+    /// Evaluates peer quorum endorsements on `QuorumCircuitBreaker`, verifies `ImmunitySignature`,
+    /// accepts it into the breaker, and commits it via Raft consensus.
+    pub async fn validate_and_commit_immunity(
+        &self,
+        immunity: ImmunitySignature,
+        breaker: &mut QuorumCircuitBreaker,
+        endorsements: &[PeerEndorsement],
+        proposed_state: CircuitBreakerState,
+        shared_hmac_secret: &[u8],
+        issuer_pubkey: Option<&PublicKey>,
+    ) -> Result<ImmunityCommitOutcome> {
+        immunity.verify(shared_hmac_secret, issuer_pubkey)?;
+
+        let vote = breaker.evaluate_quorum(proposed_state, endorsements, immunity.timestamp_ms);
+        if !vote.is_accepted() {
+            return Err(MeshError::QuorumNotReached {
+                required: breaker.min_quorum_peers,
+                achieved: vote.achieved_peers(),
+            });
+        }
+
+        breaker.accept_verified_immunity(&immunity, shared_hmac_secret, issuer_pubkey)?;
+        let mut outcome = self
+            .commit_verified_immunity(immunity, shared_hmac_secret, issuer_pubkey)
+            .await?;
+        outcome.quorum_vote = Some(vote);
+        Ok(outcome)
+    }
+
+    /// Looks up a committed `ImmunitySignature` by ID from local registry or replicated Raft state.
+    pub async fn get_committed_immunity(&self, immunity_id: &str) -> Option<ImmunitySignature> {
+        if let Some(found) = self.immunity_registry.read().await.get(immunity_id).cloned() {
+            return Some(found);
+        }
+        let state = self.engine.get_replicated_state().await;
+        state
+            .get_memory(IMMUNITY_MEMORY_AGENT_ID, immunity_id)
+            .and_then(|raw| serde_json::from_str::<ImmunitySignature>(raw).ok())
+    }
+
+    /// Lists all committed `ImmunitySignature` records present in replicated Raft state or local cache.
+    pub async fn list_committed_immunities(&self) -> Vec<ImmunitySignature> {
+        let mut merged: HashMap<String, ImmunitySignature> =
+            self.immunity_registry.read().await.clone();
+        let state = self.engine.get_replicated_state().await;
+        if let Some(entries) = state.get_agent_memory(IMMUNITY_MEMORY_AGENT_ID) {
+            for (k, raw) in entries {
+                if let Ok(sig) = serde_json::from_str::<ImmunitySignature>(raw) {
+                    merged.entry(k.clone()).or_insert(sig);
+                }
+            }
+        }
+        let mut out: Vec<ImmunitySignature> = merged.into_values().collect();
+        out.sort_by(|a, b| a.immunity_id.cmp(&b.immunity_id));
+        out
+    }
 }
 
 #[cfg(test)]
@@ -1156,5 +1282,73 @@ mod tests {
         let state_a = node_a.get_replicated_state().await;
         let state_d = node_d.get_replicated_state().await;
         assert_eq!(state_a.compute_checksum(), state_d.compute_checksum());
+    }
+
+    #[tokio::test]
+    async fn test_consensus_mediated_immunity_signature_replication() {
+        use crate::quorum_circuit_breaker::{BuilderConfigPatch, FailureModeKind};
+        use crate::secure_transport::NodeIdentity;
+
+        let (node_a, node_b, node_c) = setup_three_node_cluster().await;
+        assert!(node_a.trigger_election().await.unwrap());
+
+        let identity = NodeIdentity::generate();
+        let secret = b"consensus-immunity-test-secret-32b";
+
+        let mut breaker = QuorumCircuitBreaker::new(
+            "node-alpha",
+            "hgb-compiler",
+            vec!["node-beta".to_string(), "node-gamma".to_string()],
+        );
+        let endorsements = vec![
+            PeerEndorsement::new("node-beta", true, "AST E0308 loop verified"),
+            PeerEndorsement::new("node-gamma", true, "AST E0308 loop verified"),
+        ];
+
+        let immunity = ImmunitySignature::sign_with_identity(
+            &identity,
+            secret,
+            FailureModeKind::CompilationError,
+            "ast_fp_e0308_loop",
+            "diff_b3_remediation",
+            "hgb-compiler",
+            BuilderConfigPatch {
+                rustflags_add: vec!["-C codegen-units=1".to_string()],
+                feature_flags_disable: vec!["experimental-jit".to_string()],
+                codegen_units_override: Some(1),
+                ..Default::default()
+            },
+            "node-alpha",
+            1_733_200_005_000,
+        )
+        .unwrap();
+        let immunity_id = immunity.immunity_id.clone();
+
+        let outcome = node_a
+            .validate_and_commit_immunity(
+                immunity,
+                &mut breaker,
+                &endorsements,
+                CircuitBreakerState::PermTripped,
+                secret,
+                Some(&identity.public_key()),
+            )
+            .await
+            .expect("Immunity commit must succeed with quorum");
+
+        assert!(outcome.quorum_vote.unwrap().is_accepted());
+        assert!(outcome.raft_immunity_record_index >= 3);
+
+        for node in [&node_a, &node_b, &node_c] {
+            let replicated = node
+                .get_committed_immunity(&immunity_id)
+                .await
+                .expect("ImmunitySignature must replicate across Raft cluster");
+            replicated
+                .verify(secret, Some(&identity.public_key()))
+                .expect("Replicated signature must remain valid");
+            assert_eq!(replicated.builder_patch.codegen_units_override, Some(1));
+            assert!(node.get_autopoietic_patch(&immunity_id).await.is_some());
+        }
     }
 }

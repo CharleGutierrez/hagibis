@@ -17,7 +17,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -104,6 +106,9 @@ pub struct WebGpuCockpitState {
     pub broadcast_tx: broadcast::Sender<String>,
     pub is_running: AtomicBool,
     pub workspace_root: PathBuf,
+    auth_token: RwLock<Option<String>>,
+    bind_non_loopback: AtomicBool,
+    allowed_port: AtomicU64,
 }
 
 impl WebGpuCockpitState {
@@ -121,6 +126,62 @@ impl WebGpuCockpitState {
             broadcast_tx,
             is_running: AtomicBool::new(true),
             workspace_root,
+            auth_token: RwLock::new(None),
+            bind_non_loopback: AtomicBool::new(false),
+            allowed_port: AtomicU64::new(0),
+        }
+    }
+
+    pub fn with_auth_token(self, token: Option<String>) -> Self {
+        Self {
+            auth_token: RwLock::new(token),
+            ..self
+        }
+    }
+
+    pub fn with_bind_non_loopback(self, non_loopback: bool) -> Self {
+        self.bind_non_loopback.store(non_loopback, Ordering::SeqCst);
+        if non_loopback {
+            let needs_token = self.auth_token.try_read().map(|g| g.is_none()).unwrap_or(true);
+            if needs_token {
+                return Self {
+                    auth_token: RwLock::new(Some(uuid::Uuid::new_v4().to_string())),
+                    ..self
+                };
+            }
+        }
+        self
+    }
+
+    pub fn with_port(self, port: u16) -> Self {
+        self.allowed_port.store(port as u64, Ordering::SeqCst);
+        self
+    }
+
+    pub async fn set_auth_token(&self, token: Option<String>) {
+        *self.auth_token.write().await = token;
+    }
+
+    pub async fn auth_token(&self) -> Option<String> {
+        self.auth_token.read().await.clone()
+    }
+
+    pub fn is_allowed_origin(origin: &str, allowed_port: u16) -> bool {
+        let Ok(parsed) = reqwest::Url::parse(origin) else {
+            return false;
+        };
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+            return false;
+        }
+        match parsed.host_str() {
+            Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1") => {
+                if let Some(port) = parsed.port() {
+                    allowed_port == 0 || port == allowed_port
+                } else {
+                    true
+                }
+            }
+            _ => false,
         }
     }
 
@@ -189,7 +250,7 @@ impl WebGpuCockpitState {
     }
 }
 
-/// Create Axum router for the WebGPU Desktop Cockpit
+/// Create Axum router for the WebGPU Desktop Cockpit with strict CORS and optional Bearer/X-Hgb-Token auth
 pub fn create_webgpu_cockpit_router(state: Arc<WebGpuCockpitState>) -> Router {
     Router::new()
         .route("/cockpit/gpu", get(serve_webgpu_cockpit_html))
@@ -198,7 +259,148 @@ pub fn create_webgpu_cockpit_router(state: Arc<WebGpuCockpitState>) -> Router {
         .route("/cockpit/ws", get(handle_cockpit_websocket))
         .route("/cockpit/api/snapshot", get(handle_get_snapshot))
         .route("/cockpit/api/steer", post(handle_steer_command))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            cockpit_auth_middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            cockpit_cors_middleware,
+        ))
         .with_state(state)
+}
+
+fn inject_cockpit_security_headers(headers: &mut HeaderMap) {
+    headers.insert(
+        "Content-Security-Policy",
+        "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: ws: wss:;"
+            .parse()
+            .unwrap(),
+    );
+    headers.insert("X-Content-Type-Options", "nosniff".parse().unwrap());
+    headers.insert("X-Frame-Options", "DENY".parse().unwrap());
+}
+
+async fn cockpit_cors_middleware(
+    State(state): State<Arc<WebGpuCockpitState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let origin_header = req
+        .headers()
+        .get("origin")
+        .and_then(|h| h.to_str().ok())
+        .map(|s| s.to_string());
+    let allowed_port = state.allowed_port.load(Ordering::SeqCst) as u16;
+
+    if let Some(ref origin) = origin_header {
+        if !WebGpuCockpitState::is_allowed_origin(origin, allowed_port) {
+            let mut resp = Response::new(axum::body::Body::from(
+                "Forbidden: Invalid CORS Origin",
+            ));
+            *resp.status_mut() = StatusCode::FORBIDDEN;
+            inject_cockpit_security_headers(resp.headers_mut());
+            return resp;
+        }
+    }
+
+    if req.method() == Method::OPTIONS {
+        let mut resp = Response::new(axum::body::Body::empty());
+        let headers = resp.headers_mut();
+        if let Some(ref origin) = origin_header {
+            if let Ok(val) = origin.parse() {
+                headers.insert("Access-Control-Allow-Origin", val);
+                headers.insert("Vary", "Origin".parse().unwrap());
+            }
+        }
+        headers.insert(
+            "Access-Control-Allow-Methods",
+            "GET, POST, OPTIONS".parse().unwrap(),
+        );
+        headers.insert(
+            "Access-Control-Allow-Headers",
+            "Authorization, Content-Type, X-Hgb-Token, Accept, Origin"
+                .parse()
+                .unwrap(),
+        );
+        headers.insert("Access-Control-Allow-Credentials", "true".parse().unwrap());
+        inject_cockpit_security_headers(headers);
+        return resp;
+    }
+
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    if let Some(ref origin) = origin_header {
+        if WebGpuCockpitState::is_allowed_origin(origin, allowed_port) {
+            if let Ok(val) = origin.parse() {
+                headers.insert("Access-Control-Allow-Origin", val);
+                headers.insert("Vary", "Origin".parse().unwrap());
+            }
+        }
+    }
+    inject_cockpit_security_headers(headers);
+    resp
+}
+
+async fn cockpit_auth_middleware(
+    State(state): State<Arc<WebGpuCockpitState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    if path == "/cockpit/gpu"
+        || path == "/cockpit/manifest.json"
+        || path == "/cockpit/sw.js"
+        || req.method() == Method::OPTIONS
+    {
+        return next.run(req).await;
+    }
+
+    let token_opt = state.auth_token.read().await.clone();
+    let require_auth = token_opt.is_some() || state.bind_non_loopback.load(Ordering::SeqCst);
+
+    if require_auth {
+        let auth_hdr = req.headers().get("authorization").and_then(|h| h.to_str().ok());
+        let custom_hdr = req.headers().get("x-hgb-token").and_then(|h| h.to_str().ok());
+        let query_token = req.uri().query().and_then(|q| {
+            q.split('&').find_map(|pair| {
+                let mut parts = pair.splitn(2, '=');
+                if parts.next() == Some("token") {
+                    parts.next()
+                } else {
+                    None
+                }
+            })
+        });
+
+        let provided = auth_hdr
+            .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")))
+            .or(custom_hdr)
+            .or(query_token);
+
+        let authorized = match token_opt {
+            Some(ref expected) => provided == Some(expected.as_str()),
+            None => false,
+        };
+
+        if !authorized {
+            let mut resp = Response::new(axum::body::Body::from(
+                serde_json::json!({
+                    "error": "Authentication required for WebGPU cockpit telemetry/steer API.",
+                    "auth_required": true
+                })
+                .to_string(),
+            ));
+            *resp.status_mut() = StatusCode::UNAUTHORIZED;
+            resp.headers_mut().insert(
+                axum::http::header::CONTENT_TYPE,
+                "application/json".parse().unwrap(),
+            );
+            return resp;
+        }
+    }
+
+    next.run(req).await
 }
 
 /// Serve PWA manifest.json
@@ -229,8 +431,11 @@ const CACHE_NAME = 'hgb-cockpit-v1';
 const ASSETS = ['/cockpit/gpu', '/cockpit/manifest.json'];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS)));
-  self.skipWaiting();
+  e.waitUntil(
+    caches.open(CACHE_NAME)
+      .then((cache) => Promise.allSettled(ASSETS.map((u) => cache.add(u))))
+      .then(() => self.skipWaiting())
+  );
 });
 
 self.addEventListener('activate', (e) => {
@@ -540,8 +745,10 @@ pub const WEBGPU_COCKPIT_HTML: &str = r##"<!DOCTYPE html>
     requestAnimationFrame(render);
 
     // WebSocket connection
+    const hgbToken = new URLSearchParams(window.location.search).get('token') || sessionStorage.getItem('hgb_token') || '';
+    if (hgbToken) sessionStorage.setItem('hgb_token', hgbToken);
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/cockpit/ws`);
+    const ws = new WebSocket(`${proto}//${window.location.host}/cockpit/ws${hgbToken ? '?token=' + encodeURIComponent(hgbToken) : ''}`);
 
     ws.onmessage = (event) => {
       try {
@@ -561,11 +768,20 @@ pub const WEBGPU_COCKPIT_HTML: &str = r##"<!DOCTYPE html>
 
     // Steering buttons
     async function sendSteer(cmd, payload = {}) {
-      await fetch('/cockpit/api/steer', {
+      const headers = { 'Content-Type': 'application/json' };
+      if (hgbToken) {
+        headers['Authorization'] = 'Bearer ' + hgbToken;
+        headers['X-Hgb-Token'] = hgbToken;
+      }
+      const res = await fetch('/cockpit/api/steer', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ command: cmd, payload, sender: 'WebGpuCockpitUI' })
       });
+      try {
+        const ack = await res.json();
+        document.getElementById('thoughtLog').textContent = `[ACK] ${ack.command}: ${ack.message}`;
+      } catch (_) {}
     }
 
     document.getElementById('btnSpawn').onclick = () => sendSteer('spawn_microvm');
@@ -627,5 +843,61 @@ mod tests {
 
         // Verify router builds cleanly without panics
         let _service = router.into_make_service();
+    }
+
+    #[tokio::test]
+    async fn test_webgpu_cockpit_cors_and_token_enforcement() {
+        let temp_dir = tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = Arc::new(
+            WebGpuCockpitState::new(temp_dir.path().to_path_buf())
+                .with_port(port)
+                .with_auth_token(Some("webgpu-secret".into())),
+        );
+        let router = create_webgpu_cockpit_router(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{}", port);
+
+        // Evil origin rejected with 403
+        let evil = client
+            .get(format!("{}/cockpit/api/snapshot", base))
+            .header("Origin", "https://attacker.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evil.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Unauthenticated steer rejected with 401
+        let unauth = client
+            .post(format!("{}/cockpit/api/steer", base))
+            .json(&serde_json::json!({
+                "command": "trigger_pgo",
+                "payload": {},
+                "sender": "test"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Authenticated with X-Hgb-Token succeeds
+        let ok = client
+            .post(format!("{}/cockpit/api/steer", base))
+            .header("X-Hgb-Token", "webgpu-secret")
+            .header("Origin", format!("http://127.0.0.1:{}", port))
+            .json(&serde_json::json!({
+                "command": "trigger_pgo",
+                "payload": {},
+                "sender": "test"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), reqwest::StatusCode::OK);
     }
 }

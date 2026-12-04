@@ -1,7 +1,7 @@
 {
   "name": "Hagibis PWA Studio & Cursor IDE",
   "short_name": "Hagibis",
-  "description": "Sovereign AI-Native Cursor IDE & PWA Studio with Local PTY, Myers SES Diff, and Devin Autonomous Tool Loop",
+  "description": "Sovereign AI-Native Cursor IDE & PWA Studio with Local PTY, Myers SES Diff, Autonomous 3D Cockpit, and Devin Tool Loop",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
@@ -41,6 +41,12 @@
       "name": "Composer Multi-File",
       "short_name": "Composer",
       "url": "/?action=composer",
+      "icons": [{ "src": "/icon.svg", "sizes": "any" }]
+    },
+    {
+      "name": "3D Autonomous Cockpit",
+      "short_name": "Cockpit",
+      "url": "/?action=cockpit",
       "icons": [{ "src": "/icon.svg", "sizes": "any" }]
     }
   ]

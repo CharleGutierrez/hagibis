@@ -42,10 +42,22 @@ TEST_PID_QUARANTINE=false
 LLM_MODEL="${LLM_MODEL:-deepseek-coder}"
 LLM_PROVIDER="${LLM_PROVIDER:-auto}"
 CIRCUIT_BREAKER_FILE="${CIRCUIT_BREAKER_FILE:-/tmp/hgb_healer_circuit_breaker.json}"
+_HGB_STATE_DIR_OVERRIDE=false
+if [ -n "${HGB_STATE_DIR:-}" ]; then
+    _HGB_STATE_DIR_OVERRIDE=true
+fi
+_HGB_IMMUNITY_DIR_EXPLICIT="${HGB_IMMUNITY_DIR:-}"
 HGB_STATE_DIR="${HGB_STATE_DIR:-${HOME:-/tmp}/.hagibis}"
 HGB_FINGERPRINT_STATE="${HGB_FINGERPRINT_STATE:-${HGB_STATE_DIR}/healer_fingerprints.json}"
 HGB_PID_STATE="${HGB_PID_STATE:-${HGB_STATE_DIR}/healer_pid_state.json}"
 HGB_QUARANTINE_DIR="${HGB_QUARANTINE_DIR:-${WORKSPACE_ROOT}/.hgb/quarantine}"
+HGB_IMMUNITY_DIR="${HGB_IMMUNITY_DIR:-}"
+HGB_IMMUNITY_LEDGER="${HGB_IMMUNITY_LEDGER:-}"
+HGB_PREEMPTIVE_PATCHES_JSON="${HGB_PREEMPTIVE_PATCHES_JSON:-}"
+HGB_BUILDER_OVERRIDES_ENV="${HGB_BUILDER_OVERRIDES_ENV:-}"
+HGB_MESH_HMAC_SECRET="${HGB_MESH_HMAC_SECRET:-hagibis-cognition-mesh-default-32b}"
+HGB_MESH_NODE_ID="${HGB_MESH_NODE_ID:-$(hostname -s 2>/dev/null || echo hgb-local-healer)}"
+HGB_MESH_PEERS="${HGB_MESH_PEERS:-}"
 PID_KP="${PID_KP:-2.0}"
 PID_KI="${PID_KI:-0.5}"
 PID_KD="${PID_KD:-1.0}"
@@ -477,6 +489,596 @@ except Exception: pass
 with open(cb_file, 'w') as f:
     json.dump(data, f, indent=2)
 " 2>/dev/null || true
+
+    # 6. Autonomous Self-Healing Circuit Breaker Mesh: sign & propagate ImmunitySignature
+    local diff_hash
+    diff_hash=$(compute_string_hashes "${fingerprint}:${skill_or_crate}:${error_code}")
+    diff_hash="${diff_hash##*:}"
+    propagate_mesh_immunity_record \
+        "CompilationError" \
+        "$fingerprint" \
+        "$diff_hash" \
+        "$skill_or_crate" \
+        "-C codegen-units=1" \
+        "" \
+        "1" \
+        "$skill_or_crate" || true
+    apply_mesh_immunity_overrides || true
+}
+
+# ------------------------------------------------------------------------------
+# Autonomous Self-Healing Circuit Breaker Mesh: Immunity Signature Propagation & Application
+# ------------------------------------------------------------------------------
+resolve_immunity_paths() {
+    if [ -n "${_HGB_IMMUNITY_DIR_EXPLICIT:-}" ]; then
+        HGB_IMMUNITY_DIR="$_HGB_IMMUNITY_DIR_EXPLICIT"
+    elif [ "$_HGB_STATE_DIR_OVERRIDE" = true ]; then
+        HGB_IMMUNITY_DIR="${HGB_STATE_DIR}/mesh_immunity"
+    else
+        HGB_IMMUNITY_DIR="${WORKSPACE_ROOT}/.hgb/mesh_immunity"
+    fi
+
+    if [ -z "${HGB_IMMUNITY_LEDGER:-}" ]; then
+        HGB_IMMUNITY_LEDGER="${HGB_IMMUNITY_DIR}/immunity_ledger.json"
+    fi
+    if [ -z "${HGB_PREEMPTIVE_PATCHES_JSON:-}" ]; then
+        HGB_PREEMPTIVE_PATCHES_JSON="${HGB_IMMUNITY_DIR}/preemptive_builder_patches.json"
+    fi
+    if [ -z "${HGB_BUILDER_OVERRIDES_ENV:-}" ]; then
+        HGB_BUILDER_OVERRIDES_ENV="${HGB_IMMUNITY_DIR}/builder_overrides.env"
+    fi
+}
+
+propagate_mesh_immunity_record() {
+    local failure_mode="${1:-CompilationError}"
+    local fingerprint="${2:-}"
+    local diff_hash="${3:-}"
+    local target_component="${4:-hgb-workspace}"
+    local rustflags_add="${5:-}"
+    local disable_features="${6:-}"
+    local codegen_units="${7:-}"
+    local quarantine_targets="${8:-$target_component}"
+
+    resolve_immunity_paths
+    mkdir -p "$HGB_IMMUNITY_DIR" "$(dirname "$HGB_OTEL_SINK")"
+
+    if [ -z "$fingerprint" ]; then
+        local fp_input="${failure_mode}|${target_component}|${TARGET_FILE:-workspace}"
+        local hashes
+        hashes=$(compute_string_hashes "$fp_input")
+        fingerprint="${hashes##*:}"
+    fi
+    if [ -z "$diff_hash" ]; then
+        local d_hashes
+        d_hashes=$(compute_string_hashes "remediation:${fingerprint}:${target_component}")
+        diff_hash="${d_hashes##*:}"
+    fi
+
+    local propagated_json
+    propagated_json=$(python3 - "$HGB_IMMUNITY_LEDGER" "$HGB_PREEMPTIVE_PATCHES_JSON" "$HGB_MESH_HMAC_SECRET" "$HGB_MESH_NODE_ID" \
+        "$failure_mode" "$fingerprint" "$diff_hash" "$target_component" "$rustflags_add" "$disable_features" "$codegen_units" "$quarantine_targets" <<'PYEOF'
+import hashlib, hmac, json, os, sys, tempfile, time
+
+# Pure-Python RFC-compliant BLAKE3 (supports arbitrary byte lengths via Merkle tree)
+_BLAKE3_IV = [
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+]
+_MSG_PERM = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+_CHUNK_START = 1 << 0
+_CHUNK_END = 1 << 1
+_PARENT = 1 << 2
+_ROOT = 1 << 3
+
+def _rotr(x, n):
+    return ((x >> n) | (x << (32 - n))) & 0xFFFFFFFF
+
+def _g(st, a, b, c, d, mx, my):
+    st[a] = (st[a] + st[b] + mx) & 0xFFFFFFFF
+    st[d] = _rotr(st[d] ^ st[a], 16)
+    st[c] = (st[c] + st[d]) & 0xFFFFFFFF
+    st[b] = _rotr(st[b] ^ st[c], 12)
+    st[a] = (st[a] + st[b] + my) & 0xFFFFFFFF
+    st[d] = _rotr(st[d] ^ st[a], 8)
+    st[c] = (st[c] + st[d]) & 0xFFFFFFFF
+    st[b] = _rotr(st[b] ^ st[c], 7)
+
+def _compress(cv, block_bytes, counter, block_len, flags):
+    msg = [int.from_bytes(block_bytes[i*4:(i+1)*4], 'little') for i in range(16)]
+    st = list(cv) + _BLAKE3_IV[:4] + [counter & 0xFFFFFFFF, (counter >> 32) & 0xFFFFFFFF, block_len, flags]
+    m = msg
+    for r in range(7):
+        _g(st, 0, 4, 8, 12, m[0], m[1])
+        _g(st, 1, 5, 9, 13, m[2], m[3])
+        _g(st, 2, 6, 10, 14, m[4], m[5])
+        _g(st, 3, 7, 11, 15, m[6], m[7])
+        _g(st, 0, 5, 10, 15, m[8], m[9])
+        _g(st, 1, 6, 11, 12, m[10], m[11])
+        _g(st, 2, 7, 8, 13, m[12], m[13])
+        _g(st, 3, 4, 9, 14, m[14], m[15])
+        if r < 6:
+            m = [m[i] for i in _MSG_PERM]
+    for i in range(8):
+        st[i] ^= st[i + 8]
+        st[i + 8] ^= cv[i]
+    return st
+
+def _words_to_bytes(words):
+    return b''.join(w.to_bytes(4, 'little') for w in words[:8])
+
+def _parent_cv(left_cv, right_cv, flags):
+    block = _words_to_bytes(left_cv) + _words_to_bytes(right_cv)
+    return _compress(_BLAKE3_IV, block, 0, 64, _PARENT | flags)[:8]
+
+def blake3_hex(data: bytes) -> str:
+    if len(data) == 0:
+        out = _compress(_BLAKE3_IV, b'\x00' * 64, 0, 0, _CHUNK_START | _CHUNK_END | _ROOT)
+        return _words_to_bytes(out).hex()
+    cv_stack = []
+    chunk_idx = 0
+    pos = 0
+    while pos < len(data):
+        chunk = data[pos:pos + 1024]
+        pos += len(chunk)
+        is_last_chunk = (pos == len(data))
+        cv = list(_BLAKE3_IV)
+        if len(chunk) == 0:
+            break
+        n_blocks = (len(chunk) + 63) // 64
+        for bi in range(n_blocks):
+            blk = chunk[bi*64:(bi+1)*64]
+            blen = len(blk)
+            if blen < 64:
+                blk = blk + b'\x00' * (64 - blen)
+            fl = 0
+            if bi == 0:
+                fl |= _CHUNK_START
+            if bi == n_blocks - 1:
+                fl |= _CHUNK_END
+            if is_last_chunk and chunk_idx == 0 and bi == n_blocks - 1:
+                fl |= _ROOT
+            out = _compress(cv, blk, chunk_idx, blen, fl)
+            cv = out[:8]
+        if is_last_chunk and chunk_idx == 0:
+            return _words_to_bytes(cv).hex()
+        cv_stack.append(cv)
+        chunk_idx += 1
+        total = chunk_idx
+        if not is_last_chunk:
+            while (total & 1) == 0:
+                right = cv_stack.pop()
+                left = cv_stack.pop()
+                cv_stack.append(_parent_cv(left, right, 0))
+                total >>= 1
+    while len(cv_stack) > 1:
+        right = cv_stack.pop()
+        left = cv_stack.pop()
+        fl = _ROOT if len(cv_stack) == 0 else 0
+        cv_stack.append(_parent_cv(left, right, fl))
+    return _words_to_bytes(cv_stack[0]).hex()
+
+def atomic_write_json(path, obj):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix='.tmp_imm_', dir=parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(obj, f, indent=2)
+            f.write('\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+ledger_path, patches_path, secret_str, node_id, mode, fp, diff_h, comp, rflags, dfeats, cgu_str, qtargets = sys.argv[1:13]
+secret = secret_str.encode('utf-8')
+now_ms = int(time.time() * 1000)
+
+valid_modes = {'CompilationError', 'MemoryLeak', 'ThermalRunaway', 'AbiMismatch'}
+if mode not in valid_modes:
+    raise SystemExit(f"Unsupported failure mode: {mode}")
+
+rustflags_list = [x for x in [s.strip() for s in rflags.split(',')] if x]
+disable_list = [x for x in [s.strip() for s in dfeats.split(',')] if x]
+quarantine_list = [x for x in [s.strip() for s in qtargets.split(',')] if x]
+cgu_val = int(cgu_str) if cgu_str.strip().isdigit() else None
+
+env_overrides = {'HGB_IMMUNITY_GUARD': comp}
+if cgu_val is not None:
+    env_overrides['CARGO_INCREMENTAL'] = '0'
+
+builder_patch = {
+    'rustflags_add': rustflags_list,
+    'feature_flags_disable': disable_list,
+    'codegen_units_override': cgu_val,
+    'env_overrides': env_overrides,
+    'quarantine_targets': quarantine_list,
+}
+
+canonical_obj = {
+    'builder_patch': builder_patch,
+    'error_or_callsite_fingerprint': fp,
+    'failure_mode': mode,
+    'issuer_node_id': node_id,
+    'remediation_diff_hash': diff_h,
+    'target_component': comp,
+    'timestamp_ms': now_ms,
+}
+canonical_bytes = json.dumps(canonical_obj, separators=(',', ':'), sort_keys=True).encode('utf-8')
+b3_digest = blake3_hex(canonical_bytes)
+mac_bytes = hmac.new(secret, canonical_bytes, hashlib.sha256).digest()
+immunity_id = f"imm-{b3_digest[:16]}"
+
+sig_record = {
+    'immunity_id': immunity_id,
+    'failure_mode': mode,
+    'error_or_callsite_fingerprint': fp,
+    'remediation_diff_hash': diff_h,
+    'target_component': comp,
+    'builder_patch': builder_patch,
+    'issuer_node_id': node_id,
+    'timestamp_ms': now_ms,
+    'blake3_digest': b3_digest,
+    'hmac_sha256': list(mac_bytes),
+    'ed25519_signature': [],
+    'issuer_pubkey_protobuf': None,
+}
+
+ledger = {'version': 1, 'updated_at_ms': now_ms, 'signatures': []}
+if os.path.exists(ledger_path):
+    try:
+        with open(ledger_path, 'r', encoding='utf-8') as f:
+            loaded = json.load(f)
+            if isinstance(loaded, dict) and isinstance(loaded.get('signatures'), list):
+                ledger = loaded
+    except Exception:
+        pass
+
+sigs = [s for s in ledger.get('signatures', []) if s.get('immunity_id') != immunity_id]
+sigs.append(sig_record)
+ledger['version'] = 1
+ledger['updated_at_ms'] = now_ms
+ledger['signatures'] = sigs
+atomic_write_json(ledger_path, ledger)
+
+patches_disk = {
+    'version': 1,
+    'updated_at_ms': now_ms,
+    'active_patches': [{'immunity': s, 'applied_at_ms': now_ms} for s in sigs],
+    'merged_overrides_by_target': {},
+}
+for s in sigs:
+    tgt = s['target_component']
+    m = patches_disk['merged_overrides_by_target'].setdefault(tgt, {
+        'rustflags_add': [],
+        'feature_flags_disable': [],
+        'codegen_units_override': None,
+        'env_overrides': {},
+        'quarantine_targets': [],
+    })
+    bp = s['builder_patch']
+    for fl in bp.get('rustflags_add', []):
+        if fl not in m['rustflags_add']:
+            m['rustflags_add'].append(fl)
+    for ft in bp.get('feature_flags_disable', []):
+        if ft not in m['feature_flags_disable']:
+            m['feature_flags_disable'].append(ft)
+    if bp.get('codegen_units_override') is not None:
+        cur = m['codegen_units_override']
+        m['codegen_units_override'] = bp['codegen_units_override'] if cur is None else min(cur, bp['codegen_units_override'])
+    m['env_overrides'].update(bp.get('env_overrides', {}))
+    for qt in bp.get('quarantine_targets', []):
+        if qt not in m['quarantine_targets']:
+            m['quarantine_targets'].append(qt)
+
+atomic_write_json(patches_path, patches_disk)
+print(json.dumps(sig_record))
+PYEOF
+)
+
+    local imm_id imm_b3
+    imm_id=$(python3 -c "import json, sys; print(json.loads(sys.argv[1])['immunity_id'])" "$propagated_json")
+    imm_b3=$(python3 -c "import json, sys; print(json.loads(sys.argv[1])['blake3_digest'])" "$propagated_json")
+
+    log_ok "✔ [IMMUNITY PROPAGATED] Signed ImmunitySignature committed to atomic ledger:"
+    log_info "   - Immunity ID:    $imm_id"
+    log_info "   - Failure Mode:   $failure_mode"
+    log_info "   - Target:         $target_component"
+    log_info "   - BLAKE3 Digest:  $imm_b3"
+    log_info "   - Ledger Path:    $HGB_IMMUNITY_LEDGER"
+    log_info "   - Patches Store:  $HGB_PREEMPTIVE_PATCHES_JSON"
+
+    # Emit OTel immunity propagation event & push to configured HTTP/webhook peers if any
+    python3 -c "
+import json, sys, time
+ev = {
+    'timestamp_ms': int(time.time() * 1000),
+    'service': 'hgb-autonomous-compiler-healer',
+    'name': 'mesh_immunity_propagated',
+    'immunity': json.loads(sys.argv[1]),
+}
+with open(sys.argv[2], 'a', encoding='utf-8') as f:
+    f.write(json.dumps(ev) + '\n')
+" "$propagated_json" "$HGB_OTEL_SINK" 2>/dev/null || true
+
+    if [ -n "${HGB_MESH_PEERS:-}" ] && command -v curl >/dev/null 2>&1; then
+        IFS=',' read -ra PEER_URLS <<< "$HGB_MESH_PEERS"
+        for peer_url in "${PEER_URLS[@]}"; do
+            if [[ "$peer_url" =~ ^https?:// ]]; then
+                curl -s -S -o /dev/null -X POST \
+                    -H "Content-Type: application/json" \
+                    -d "$propagated_json" \
+                    --connect-timeout 1 \
+                    --max-time 3 \
+                    "$peer_url" 2>/dev/null || true
+            fi
+        done
+    fi
+}
+
+apply_mesh_immunity_overrides() {
+    resolve_immunity_paths
+    mkdir -p "$HGB_IMMUNITY_DIR"
+
+    if [ ! -f "$HGB_IMMUNITY_LEDGER" ]; then
+        log_warn "No immunity ledger found at $HGB_IMMUNITY_LEDGER; writing clean empty builder_overrides.env."
+    fi
+
+    local apply_summary
+    apply_summary=$(python3 - "$HGB_IMMUNITY_LEDGER" "$HGB_PREEMPTIVE_PATCHES_JSON" "$HGB_BUILDER_OVERRIDES_ENV" "$HGB_MESH_HMAC_SECRET" <<'PYEOF'
+import hashlib, hmac, json, os, shlex, sys, tempfile, time
+
+_BLAKE3_IV = [
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+]
+_MSG_PERM = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+_CHUNK_START = 1 << 0
+_CHUNK_END = 1 << 1
+_PARENT = 1 << 2
+_ROOT = 1 << 3
+
+def _rotr(x, n):
+    return ((x >> n) | (x << (32 - n))) & 0xFFFFFFFF
+
+def _g(st, a, b, c, d, mx, my):
+    st[a] = (st[a] + st[b] + mx) & 0xFFFFFFFF
+    st[d] = _rotr(st[d] ^ st[a], 16)
+    st[c] = (st[c] + st[d]) & 0xFFFFFFFF
+    st[b] = _rotr(st[b] ^ st[c], 12)
+    st[a] = (st[a] + st[b] + my) & 0xFFFFFFFF
+    st[d] = _rotr(st[d] ^ st[a], 8)
+    st[c] = (st[c] + st[d]) & 0xFFFFFFFF
+    st[b] = _rotr(st[b] ^ st[c], 7)
+
+def _compress(cv, block_bytes, counter, block_len, flags):
+    msg = [int.from_bytes(block_bytes[i*4:(i+1)*4], 'little') for i in range(16)]
+    st = list(cv) + _BLAKE3_IV[:4] + [counter & 0xFFFFFFFF, (counter >> 32) & 0xFFFFFFFF, block_len, flags]
+    m = msg
+    for r in range(7):
+        _g(st, 0, 4, 8, 12, m[0], m[1])
+        _g(st, 1, 5, 9, 13, m[2], m[3])
+        _g(st, 2, 6, 10, 14, m[4], m[5])
+        _g(st, 3, 7, 11, 15, m[6], m[7])
+        _g(st, 0, 5, 10, 15, m[8], m[9])
+        _g(st, 1, 6, 11, 12, m[10], m[11])
+        _g(st, 2, 7, 8, 13, m[12], m[13])
+        _g(st, 3, 4, 9, 14, m[14], m[15])
+        if r < 6:
+            m = [m[i] for i in _MSG_PERM]
+    for i in range(8):
+        st[i] ^= st[i + 8]
+        st[i + 8] ^= cv[i]
+    return st
+
+def _words_to_bytes(words):
+    return b''.join(w.to_bytes(4, 'little') for w in words[:8])
+
+def _parent_cv(left_cv, right_cv, flags):
+    block = _words_to_bytes(left_cv) + _words_to_bytes(right_cv)
+    return _compress(_BLAKE3_IV, block, 0, 64, _PARENT | flags)[:8]
+
+def blake3_hex(data: bytes) -> str:
+    if len(data) == 0:
+        out = _compress(_BLAKE3_IV, b'\x00' * 64, 0, 0, _CHUNK_START | _CHUNK_END | _ROOT)
+        return _words_to_bytes(out).hex()
+    cv_stack = []
+    chunk_idx = 0
+    pos = 0
+    while pos < len(data):
+        chunk = data[pos:pos + 1024]
+        pos += len(chunk)
+        is_last_chunk = (pos == len(data))
+        cv = list(_BLAKE3_IV)
+        if len(chunk) == 0:
+            break
+        n_blocks = (len(chunk) + 63) // 64
+        for bi in range(n_blocks):
+            blk = chunk[bi*64:(bi+1)*64]
+            blen = len(blk)
+            if blen < 64:
+                blk = blk + b'\x00' * (64 - blen)
+            fl = 0
+            if bi == 0:
+                fl |= _CHUNK_START
+            if bi == n_blocks - 1:
+                fl |= _CHUNK_END
+            if is_last_chunk and chunk_idx == 0 and bi == n_blocks - 1:
+                fl |= _ROOT
+            out = _compress(cv, blk, chunk_idx, blen, fl)
+            cv = out[:8]
+        if is_last_chunk and chunk_idx == 0:
+            return _words_to_bytes(cv).hex()
+        cv_stack.append(cv)
+        chunk_idx += 1
+        total = chunk_idx
+        if not is_last_chunk:
+            while (total & 1) == 0:
+                right = cv_stack.pop()
+                left = cv_stack.pop()
+                cv_stack.append(_parent_cv(left, right, 0))
+                total >>= 1
+    while len(cv_stack) > 1:
+        right = cv_stack.pop()
+        left = cv_stack.pop()
+        fl = _ROOT if len(cv_stack) == 0 else 0
+        cv_stack.append(_parent_cv(left, right, fl))
+    return _words_to_bytes(cv_stack[0]).hex()
+
+def atomic_write_text(path, text):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix='.tmp_env_', dir=parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+ledger_path, patches_path, env_path, secret_str = sys.argv[1:5]
+secret = secret_str.encode('utf-8')
+
+signatures = []
+if os.path.exists(ledger_path):
+    with open(ledger_path, 'r', encoding='utf-8') as f:
+        data = json.load(f)
+    signatures = data.get('signatures', [])
+
+verified = []
+rejected = []
+rustflags = []
+disabled_features = []
+quarantine_targets = []
+codegen_units = None
+env_overrides = {}
+
+for sig in signatures:
+    canonical_obj = {
+        'builder_patch': sig.get('builder_patch', {}),
+        'error_or_callsite_fingerprint': sig.get('error_or_callsite_fingerprint', ''),
+        'failure_mode': sig.get('failure_mode', ''),
+        'issuer_node_id': sig.get('issuer_node_id', ''),
+        'remediation_diff_hash': sig.get('remediation_diff_hash', ''),
+        'target_component': sig.get('target_component', ''),
+        'timestamp_ms': sig.get('timestamp_ms', 0),
+    }
+    canonical_bytes = json.dumps(canonical_obj, separators=(',', ':'), sort_keys=True).encode('utf-8')
+    expected_b3 = blake3_hex(canonical_bytes)
+    actual_b3 = sig.get('blake3_digest', '')
+    expected_mac = list(hmac.new(secret, canonical_bytes, hashlib.sha256).digest())
+    actual_mac = sig.get('hmac_sha256', [])
+
+    b3_ok = hmac.compare_digest(expected_b3, actual_b3)
+    mac_ok = len(expected_mac) == len(actual_mac) and hmac.compare_digest(bytes(expected_mac), bytes(actual_mac))
+
+    if not (b3_ok and mac_ok):
+        rejected.append(sig.get('immunity_id', 'unknown'))
+        continue
+
+    verified.append(sig)
+    bp = sig.get('builder_patch', {})
+    for fl in bp.get('rustflags_add', []):
+        if fl not in rustflags:
+            rustflags.append(fl)
+    for ft in bp.get('feature_flags_disable', []):
+        if ft not in disabled_features:
+            disabled_features.append(ft)
+    for qt in bp.get('quarantine_targets', []):
+        if qt not in quarantine_targets:
+            quarantine_targets.append(qt)
+    if bp.get('codegen_units_override') is not None:
+        cgu = int(bp['codegen_units_override'])
+        codegen_units = cgu if codegen_units is None else min(codegen_units, cgu)
+    for k, v in sorted(bp.get('env_overrides', {}).items()):
+        env_overrides[k] = str(v)
+
+if rejected:
+    raise SystemExit(f"Cryptographic immunity signature verification failed for: {', '.join(rejected)}")
+
+now_ms = int(time.time() * 1000)
+if os.path.exists(patches_path) or verified:
+    patches_disk = {
+        'version': 1,
+        'updated_at_ms': now_ms,
+        'active_patches': [{'immunity': s, 'applied_at_ms': now_ms} for s in verified],
+        'merged_overrides_by_target': {},
+    }
+    for s in verified:
+        tgt = s['target_component']
+        m = patches_disk['merged_overrides_by_target'].setdefault(tgt, {
+            'rustflags_add': [],
+            'feature_flags_disable': [],
+            'codegen_units_override': None,
+            'env_overrides': {},
+            'quarantine_targets': [],
+        })
+        bp = s['builder_patch']
+        for fl in bp.get('rustflags_add', []):
+            if fl not in m['rustflags_add']:
+                m['rustflags_add'].append(fl)
+        for ft in bp.get('feature_flags_disable', []):
+            if ft not in m['feature_flags_disable']:
+                m['feature_flags_disable'].append(ft)
+        if bp.get('codegen_units_override') is not None:
+            cur = m['codegen_units_override']
+            m['codegen_units_override'] = bp['codegen_units_override'] if cur is None else min(cur, bp['codegen_units_override'])
+        m['env_overrides'].update(bp.get('env_overrides', {}))
+        for qt in bp.get('quarantine_targets', []):
+            if qt not in m['quarantine_targets']:
+                m['quarantine_targets'].append(qt)
+    parent = os.path.dirname(os.path.abspath(patches_path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_p = tempfile.mkstemp(prefix='.tmp_patches_', dir=parent)
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        json.dump(patches_disk, f, indent=2)
+        f.write('\n')
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_p, patches_path)
+
+lines = [
+    "# Hagibis Autonomous Mesh Immunity Builder Overrides",
+    f"# Generated at epoch_ms={now_ms} from {ledger_path}",
+    "export HGB_IMMUNITY_APPLIED=1",
+    f"export HGB_IMMUNITY_VERIFIED_COUNT={len(verified)}",
+]
+if rustflags:
+    lines.append(f"export RUSTFLAGS={shlex.quote(' '.join(rustflags))}")
+if codegen_units is not None:
+    lines.append(f"export HGB_CODEGEN_UNITS_OVERRIDE={codegen_units}")
+if disabled_features:
+    lines.append(f"export HGB_DISABLED_FEATURES={shlex.quote(','.join(disabled_features))}")
+if quarantine_targets:
+    lines.append(f"export HGB_QUARANTINED_TARGETS={shlex.quote(','.join(quarantine_targets))}")
+for k, v in sorted(env_overrides.items()):
+    if k.replace('_', '').isalnum():
+        lines.append(f"export {k}={shlex.quote(v)}")
+
+atomic_write_text(env_path, '\n'.join(lines) + '\n')
+print(json.dumps({
+    'verified_count': len(verified),
+    'rustflags': rustflags,
+    'disabled_features': disabled_features,
+    'codegen_units_override': codegen_units,
+    'quarantine_targets': quarantine_targets,
+    'env_path': env_path,
+}))
+PYEOF
+)
+
+    local v_count
+    v_count=$(python3 -c "import json, sys; print(json.loads(sys.argv[1])['verified_count'])" "$apply_summary")
+    log_ok "✔ [MESH IMMUNITY APPLIED] Verified $v_count ImmunitySignature(s) and updated builder_overrides.env:"
+    log_info "   - Env Overrides: $HGB_BUILDER_OVERRIDES_ENV"
+    log_info "   - Summary:       $apply_summary"
 }
 
 # ------------------------------------------------------------------------------
@@ -1421,6 +2023,12 @@ Options:
   --verify-audit <path>   Verify cryptographic SHA-256 and BLAKE3 integrity of source file against audit manifest
   --verify-formal <path>  Execute formal invariant verification (MemorySafety, BoundsPreserved, NoArithmeticPanic, NullPointerFreedom)
   --verify-smt <path>     Execute Neural-Symbolic SMT-LIB2 invariant verification (ArrayBounds, DivZero, NonNull, LoopConvergence)
+  --propagate-immunity    Sign and broadcast an ImmunitySignature record to the mesh immunity ledger
+  --apply-mesh-immunity   Verify signed mesh ImmunitySignatures and write preemptive_builder_patches.json & builder_overrides.env
+  --immunity-dir <dir>    Explicit override directory for mesh immunity ledger and builder overrides
+  --immunity-target <id>  Target component/crate identifier for --propagate-immunity (default: hgb-workspace)
+  --immunity-mode <kind>  Failure mode for --propagate-immunity: CompilationError, MemoryLeak, ThermalRunaway, AbiMismatch
+  --immunity-rustflags <s> Extra RUSTFLAGS for --propagate-immunity builder patch
   --audit-mode            Execute security static analysis audit across workspace crates
   --static-analysis <path> Execute security static analysis audit on target file or directory
   --fuzz-mode <target>    Execute dynamic fuzzing and invariant verification harness on target
@@ -1445,6 +2053,12 @@ VERIFY_SMT_TARGET=""
 AUDIT_MODE=false
 STATIC_ANALYSIS_TARGET=""
 FUZZ_MODE_TARGET=""
+PROPAGATE_IMMUNITY_MODE=false
+APPLY_MESH_IMMUNITY_MODE=false
+IMMUNITY_TARGET="hgb-workspace"
+IMMUNITY_FAILURE_MODE="CompilationError"
+IMMUNITY_RUSTFLAGS=""
+IMMUNITY_FINGERPRINT=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -1539,6 +2153,35 @@ while [[ $# -gt 0 ]]; do
             ;;
         --quarantine-dir)
             HGB_QUARANTINE_DIR="$2"
+            shift 2
+            ;;
+        --propagate-immunity)
+            PROPAGATE_IMMUNITY_MODE=true
+            shift
+            ;;
+        --apply-mesh-immunity)
+            APPLY_MESH_IMMUNITY_MODE=true
+            shift
+            ;;
+        --immunity-dir)
+            _HGB_IMMUNITY_DIR_EXPLICIT="$2"
+            HGB_IMMUNITY_DIR="$2"
+            shift 2
+            ;;
+        --immunity-target)
+            IMMUNITY_TARGET="$2"
+            shift 2
+            ;;
+        --immunity-mode)
+            IMMUNITY_FAILURE_MODE="$2"
+            shift 2
+            ;;
+        --immunity-rustflags)
+            IMMUNITY_RUSTFLAGS="$2"
+            shift 2
+            ;;
+        --immunity-fingerprint)
+            IMMUNITY_FINGERPRINT="$2"
             shift 2
             ;;
         --otel-sink)
@@ -1649,6 +2292,24 @@ fi
 if [ -n "$FUZZ_MODE_TARGET" ]; then
     run_dynamic_fuzzing_engine "$FUZZ_MODE_TARGET" 5
     exit $?
+fi
+
+if [ "$PROPAGATE_IMMUNITY_MODE" = true ] || [ "$APPLY_MESH_IMMUNITY_MODE" = true ]; then
+    if [ "$PROPAGATE_IMMUNITY_MODE" = true ]; then
+        propagate_mesh_immunity_record \
+            "$IMMUNITY_FAILURE_MODE" \
+            "$IMMUNITY_FINGERPRINT" \
+            "" \
+            "$IMMUNITY_TARGET" \
+            "$IMMUNITY_RUSTFLAGS" \
+            "" \
+            "" \
+            "$IMMUNITY_TARGET"
+    fi
+    if [ "$APPLY_MESH_IMMUNITY_MODE" = true ]; then
+        apply_mesh_immunity_overrides
+    fi
+    exit 0
 fi
 
 # ------------------------------------------------------------------------------

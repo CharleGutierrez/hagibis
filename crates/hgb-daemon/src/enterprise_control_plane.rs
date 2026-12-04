@@ -12,8 +12,10 @@
 //!      with Ed25519 + BLAKE3 `ProvenanceMerkleLedger` sign-off and ORDS outbox persistence
 //! 3. **eBPF / AF_XDP Mesh & Mojo Neural Compaction Telemetry** (`/api/v1/mesh/*`, `/api/v1/mojo/*`)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
@@ -35,6 +37,12 @@ use hgb_core::adaptive_pid_circuit_breaker::{
     AdaptivePidCircuitBreaker, CircuitBreakerConfig,
 };
 use hgb_core::error::{HgbError, Result};
+use hgb_core::mojo_governor_bridge::{
+    MojoGovernorBridge, NeuralGovernorForecast, NeuralTelemetrySample,
+};
+use hgb_core::pgo_bolt_feedback_loop::{
+    ContinuousPgoBoltFeedbackPipeline, PgoBoltConfig, RealHostPmuSampler, ToolchainCapabilities,
+};
 use hgb_core::polyglot_mcp_bridge::{GraphQlExecutionRequest, PolyglotMcpBridge};
 use hgb_core::power_platform_bridge::{
     ApprovalCallbackRequest, ChaosInjectBridgeRequest, CircuitBreakerRecordInput,
@@ -42,9 +50,21 @@ use hgb_core::power_platform_bridge::{
     PowerPlatformControlPlane, ResourceTelemetrySample, StatusCardActionRequest,
     VectorSearchBridgeRequest,
 };
+use hgb_mesh::cognition_mesh::{
+    CognitionMeshConfig, CognitionMeshRouter, DEFAULT_COGNITION_VECTOR_DIM,
+};
 use hgb_mesh::ebpf_af_xdp_transport::{MicroVmXdpMeshRouter, UmemConfig};
+use hgb_mesh::quorum_circuit_breaker::{
+    BuilderConfigPatch, CircuitBreakerState, FailureModeKind,
+};
 use hgb_mesh::raft_persistent_log::{
     SelfHealingCoordinationRequest, SwarmSelfHealingCluster,
+};
+use hgb_nextgen::telemetry_websocket_hub::{
+    AgentThoughtStep, CockpitControlAck, CockpitControlHandler, CockpitControlRequest,
+    CognitionMeshHudState, HotWasmAdapterHudState, NeuralGovernorHudState, PgoBoltPmuHudState,
+    TelemetryBroadcastPacket, TelemetryWebSocketHub, UnifiedWarmPoolHudState,
+    DEFAULT_TELEMETRY_WS_PORT,
 };
 use hgb_npu_router::mojo_accelerator_bridge::{
     global_mojo_accelerator, MojoNpuAcceleratorBridge,
@@ -73,6 +93,8 @@ use crate::firecracker_microvm_runner::FirecrackerMicroVmRunner;
 use crate::predictive_microvm_warm_pool::{
     PredictiveMicroVmWarmPool, WarmPoolConfig, WorkloadProfile,
 };
+use crate::wasm_edge_hotloader::{AdapterRole, HotSwapHandoffConfig, WasmEdgeHotLoader};
+use crate::zero_copy_shm_server::ZeroCopyShmServer;
 
 /// Dedicated default HTTP port for Enterprise Power Platform & Oracle APEX REST Control Plane
 pub const DEFAULT_ENTERPRISE_CONTROL_PORT: u16 = 8085;
@@ -99,7 +121,455 @@ pub struct EnterpriseControlPlane {
     pub mpsc_telemetry_pipeline: Arc<TokioMutex<MojoSimdMpscTelemetryPipeline>>,
     pub wit_mediator: Arc<WitComponentMediator>,
     pub warm_pool: Arc<PredictiveMicroVmWarmPool>,
+    pub zero_copy_shm_server: Arc<ZeroCopyShmServer>,
+    pub mojo_governor: Arc<TokioMutex<MojoGovernorBridge>>,
+    pub neural_telemetry_window: Arc<TokioMutex<VecDeque<NeuralTelemetrySample>>>,
+    pub neural_pid_state: Arc<TokioMutex<(f64, f64, Option<NeuralGovernorForecast>)>>,
+    pub hot_wasm_loader: Arc<WasmEdgeHotLoader>,
+    pub cognition_mesh: Arc<TokioMutex<CognitionMeshRouter>>,
+    pub pgo_bolt_pipeline: Arc<ContinuousPgoBoltFeedbackPipeline>,
+    pub telemetry_hub: Arc<TelemetryWebSocketHub>,
+    pub latest_route_target: Arc<StdMutex<Option<String>>>,
     consumed_incident_nonces: StdMutex<HashSet<String>>,
+}
+
+const DEFAULT_ADAPTER_V1_WAT: &str = r#"
+(module
+    (memory (export "memory") 1)
+    (global $counter (mut i32) (i32.const 1))
+    (func (export "hgb_health_check") (result i32) i32.const 0)
+    (func (export "inc") (param i32) (result i32)
+        (global.set $counter (i32.add (global.get $counter) (local.get 0)))
+        (global.get $counter)
+    )
+    (func (export "get_counter") (result i32)
+        (global.get $counter)
+    )
+    (func (export "hgb_export_state") (param $out i32) (param $max i32) (result i32)
+        (i32.store (local.get $out) (global.get $counter))
+        (i32.const 4)
+    )
+    (func (export "hgb_import_state") (param $ptr i32) (param $len i32) (result i32)
+        (global.set $counter (i32.load (local.get $ptr)))
+        (i32.const 0)
+    )
+    (func (export "hgb_quiesce") (param i64) (result i32) i32.const 0)
+)
+"#;
+
+const DEFAULT_ADAPTER_V2_WAT: &str = r#"
+(module
+    (memory (export "memory") 1)
+    (global $counter (mut i32) (i32.const 1))
+    (func (export "hgb_health_check") (result i32) i32.const 0)
+    (func (export "inc") (param i32) (result i32)
+        (global.set $counter (i32.add (global.get $counter) (i32.mul (local.get 0) (i32.const 2))))
+        (global.get $counter)
+    )
+    (func (export "get_counter") (result i32)
+        (global.get $counter)
+    )
+    (func (export "hgb_export_state") (param $out i32) (param $max i32) (result i32)
+        (i32.store (local.get $out) (global.get $counter))
+        (i32.const 4)
+    )
+    (func (export "hgb_import_state") (param $ptr i32) (param $len i32) (result i32)
+        (global.set $counter (i32.load (local.get $ptr)))
+        (i32.const 0)
+    )
+    (func (export "hgb_quiesce") (param i64) (result i32) i32.const 0)
+)
+"#;
+
+struct LevelUpSubsystems {
+    zero_copy_shm_server: Arc<ZeroCopyShmServer>,
+    mojo_governor: Arc<TokioMutex<MojoGovernorBridge>>,
+    neural_telemetry_window: Arc<TokioMutex<VecDeque<NeuralTelemetrySample>>>,
+    neural_pid_state: Arc<TokioMutex<(f64, f64, Option<NeuralGovernorForecast>)>>,
+    hot_wasm_loader: Arc<WasmEdgeHotLoader>,
+    cognition_mesh: Arc<TokioMutex<CognitionMeshRouter>>,
+    pgo_bolt_pipeline: Arc<ContinuousPgoBoltFeedbackPipeline>,
+    telemetry_hub: Arc<TelemetryWebSocketHub>,
+    latest_route_target: Arc<StdMutex<Option<String>>>,
+}
+
+/// Evaluates a rolling 8-sample neural telemetry window with the Mojo Neural PID governor.
+async fn evaluate_neural_window_step(
+    mojo_governor: &TokioMutex<MojoGovernorBridge>,
+    neural_telemetry_window: &TokioMutex<VecDeque<NeuralTelemetrySample>>,
+    neural_pid_state: &TokioMutex<(f64, f64, Option<NeuralGovernorForecast>)>,
+    sample: NeuralTelemetrySample,
+    cur_mem_mb: f64,
+    mem_limit_mb: f64,
+    setpoint_p99_ms: f64,
+) -> std::result::Result<NeuralGovernorForecast, String> {
+    let slice = {
+        let mut win = neural_telemetry_window.lock().await;
+        win.push_back(sample);
+        while win.len() > 8 {
+            win.pop_front();
+        }
+        win.iter().copied().collect::<Vec<_>>()
+    };
+
+    let gov = mojo_governor.lock().await;
+    let mut st = neural_pid_state.lock().await;
+    let (pid_state, neural_state, forecast_slot) = &mut *st;
+    let forecast = gov
+        .evaluate_predictive_neural_pid(
+            &slice,
+            cur_mem_mb.max(128.0),
+            mem_limit_mb.max(cur_mem_mb + 256.0),
+            sample.p99_latency_ms,
+            setpoint_p99_ms,
+            0.45,
+            0.12,
+            0.08,
+            0.25,
+            pid_state,
+            neural_state,
+        )
+        .map_err(|e| e.to_string())?;
+    *forecast_slot = Some(forecast.clone());
+    Ok(forecast)
+}
+
+/// Converts a `WasmEdgeHotLoader` status snapshot into HUD adapter descriptors.
+fn hot_wasm_adapter_hud_states(hot_wasm_loader: &WasmEdgeHotLoader) -> Vec<HotWasmAdapterHudState> {
+    let snap = hot_wasm_loader.hotswap_status_snapshot();
+    snap.adapters
+        .into_iter()
+        .map(|a| HotWasmAdapterHudState {
+            id: a.adapter_id,
+            role: a.role.as_str().to_string(),
+            generation: a.active_generation,
+            in_flight: a.active_in_flight,
+            swaps_zero_drop: snap.total_zero_drop_swaps,
+        })
+        .collect()
+}
+
+/// Real `hgb-daemon` Cockpit control handler wiring UI/WebSocket commands directly into
+/// live PowerPlatform chaos drills, Mojo Neural PID, PGO/BOLT PMU optimizer, and Hot-WASM adapters.
+struct DaemonCockpitControlHandler {
+    power_platform: Arc<PowerPlatformControlPlane>,
+    mojo_governor: Arc<TokioMutex<MojoGovernorBridge>>,
+    neural_telemetry_window: Arc<TokioMutex<VecDeque<NeuralTelemetrySample>>>,
+    neural_pid_state: Arc<TokioMutex<(f64, f64, Option<NeuralGovernorForecast>)>>,
+    hot_wasm_loader: Arc<WasmEdgeHotLoader>,
+    warm_pool: Arc<PredictiveMicroVmWarmPool>,
+    cognition_mesh: Arc<TokioMutex<CognitionMeshRouter>>,
+    pgo_bolt_pipeline: Arc<ContinuousPgoBoltFeedbackPipeline>,
+    latest_route_target: Arc<StdMutex<Option<String>>>,
+}
+
+#[async_trait::async_trait]
+impl CockpitControlHandler for DaemonCockpitControlHandler {
+    async fn handle_control(
+        &self,
+        req: CockpitControlRequest,
+        hub: &TelemetryWebSocketHub,
+    ) -> CockpitControlAck {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let action_name = req.action.trim().to_ascii_lowercase();
+        let mut pkt = hub.get_latest().await;
+        pkt.timestamp_iso = chrono::Utc::now().to_rfc3339();
+        pkt.epoch_ms = now_ms;
+
+        let (ok, message) = match action_name.as_str() {
+            "inject_chaos" => {
+                let kind = req
+                    .param_str(&req.kind, "kind")
+                    .unwrap_or("latency_spike")
+                    .to_ascii_lowercase();
+                let intensity = req
+                    .param_f64(req.intensity, "intensity")
+                    .unwrap_or(0.75)
+                    .clamp(0.1, 1.0);
+                let fault_mode = if kind == "compiler_fault" {
+                    "adversarial_utf8".to_string()
+                } else {
+                    kind.clone()
+                };
+
+                let pp_res = self.power_platform.inject_chaos_drill(ChaosInjectBridgeRequest {
+                    target_component: "cockpit_daemon_mesh".to_string(),
+                    fault_mode,
+                    intensity,
+                    isolated_microvm: true,
+                    duration_ms: 250,
+                });
+
+                let sample = match kind.as_str() {
+                    "latency_spike" => NeuralTelemetrySample {
+                        ast_token_velocity: 1400.0 + 2200.0 * intensity,
+                        mem_alloc_trend_mb_s: 32.0 * intensity,
+                        queue_depth: 10.0 + 36.0 * intensity,
+                        cpu_load: 0.60 + 0.35 * intensity,
+                        p99_latency_ms: 95.0 + 180.0 * intensity,
+                        thermal_c: 58.0 + 18.0 * intensity,
+                    },
+                    "memory_pressure" => NeuralTelemetrySample {
+                        ast_token_velocity: 2100.0 + 1600.0 * intensity,
+                        mem_alloc_trend_mb_s: 90.0 + 150.0 * intensity,
+                        queue_depth: 18.0 + 28.0 * intensity,
+                        cpu_load: 0.72 + 0.22 * intensity,
+                        p99_latency_ms: 70.0 + 120.0 * intensity,
+                        thermal_c: 62.0 + 14.0 * intensity,
+                    },
+                    _ => NeuralTelemetrySample {
+                        ast_token_velocity: 3200.0 * intensity,
+                        mem_alloc_trend_mb_s: 60.0 * intensity,
+                        queue_depth: 22.0,
+                        cpu_load: 0.85,
+                        p99_latency_ms: 145.0,
+                        thermal_c: 71.0,
+                    },
+                };
+
+                let cur_mem = (pkt.total_ram_mb.saturating_sub(pkt.available_ram_mb)) as f64;
+                let forecast = evaluate_neural_window_step(
+                    &self.mojo_governor,
+                    &self.neural_telemetry_window,
+                    &self.neural_pid_state,
+                    sample,
+                    cur_mem.max(1024.0),
+                    pkt.total_ram_mb.max(4096) as f64,
+                    100.0,
+                )
+                .await;
+
+                match (pp_res.map_err(|e| e.to_string()), forecast) {
+                    (Ok(_receipt), Ok(f)) => {
+                        pkt.neural_governor = NeuralGovernorHudState {
+                            exhaustion_prob_500ms: f.exhaustion_prob_500ms,
+                            predicted_mem_mb_500ms: f.predicted_mem_mb_500ms,
+                            predicted_p99_ms_500ms: f.predicted_p99_ms_500ms,
+                            token_velocity_tps: sample.ast_token_velocity,
+                            mem_alloc_trend_mb_s: sample.mem_alloc_trend_mb_s,
+                            circuit_state: if f.proactive_throttle_active {
+                                "OPEN".to_string()
+                            } else if f.exhaustion_prob_500ms >= 0.45 {
+                                "HALF_OPEN".to_string()
+                            } else {
+                                "CLOSED".to_string()
+                            },
+                            pid_output: f.fused_control_output,
+                            is_mojo_accelerated: f.is_mojo_accelerated,
+                        };
+                        pkt.consolidation_status = format!("daemon_chaos_{}", kind);
+                        (
+                            true,
+                            format!(
+                                "Executed real chaos drill '{}' (intensity={:.2}); neural_500ms_exhaust={:.3}, mojo={}",
+                                kind, intensity, f.exhaustion_prob_500ms, f.is_mojo_accelerated
+                            ),
+                        )
+                    }
+                    (Err(e), _) | (_, Err(e)) => {
+                        (false, format!("Chaos drill failed in daemon: {}", e))
+                    }
+                }
+            }
+            "trigger_pgo_bolt" => {
+                let mode = req
+                    .param_str(&req.mode, "mode")
+                    .unwrap_or("dry_run")
+                    .to_string();
+                let dry_run = mode != "apply" && mode != "live";
+                match self
+                    .pgo_bolt_pipeline
+                    .sample_host_pmu_and_evaluate(45.0, 2, 2, (now_ms / 1000) as u64, true)
+                {
+                    Ok((sample, policy, decision)) => {
+                        let toolchain = ToolchainCapabilities::detect();
+                        let _ = self
+                            .pgo_bolt_pipeline
+                            .write_trigger_manifest(&sample, &policy, &decision, &toolchain);
+                        let invoke = self.pgo_bolt_pipeline.trigger_runtime_pgo_bolt(dry_run, true);
+                        pkt.pgo_bolt_pmu = PgoBoltPmuHudState {
+                            icache_miss_pct: sample.icache_miss_rate_pct,
+                            branch_mispredict_pct: sample.branch_mispredict_pct,
+                            ipc: sample.ipc,
+                            pmu_source: sample.pmu_source.clone(),
+                            optimization_state: format!("{:?}", policy.action),
+                            cycles_completed: pkt.pgo_bolt_pmu.cycles_completed + 1,
+                        };
+                        let status_str = invoke
+                            .map(|r| r.status)
+                            .unwrap_or_else(|e| format!("ERR:{}", e));
+                        (
+                            true,
+                            format!(
+                                "Sampled PMU ({}, IPC={:.2}, I$={:.2}%) -> Mojo policy {:?}; trigger={}",
+                                sample.pmu_source,
+                                sample.ipc,
+                                sample.icache_miss_rate_pct,
+                                policy.action,
+                                status_str
+                            ),
+                        )
+                    }
+                    Err(e) => (false, format!("PMU/PGO evaluation failed: {}", e)),
+                }
+            }
+            "hot_swap_adapter" => {
+                let adapter_id = req
+                    .param_str(&req.adapter_id, "adapter_id")
+                    .unwrap_or("npu_semantic_router")
+                    .to_string();
+                let role_str = req
+                    .param_str(&req.role, "role")
+                    .unwrap_or("router-logic");
+                let role = parse_adapter_role(role_str);
+                let wat_bytes = req
+                    .payload
+                    .get("wat")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(DEFAULT_ADAPTER_V2_WAT);
+
+                match self
+                    .hot_wasm_loader
+                    .hot_swap_atomic_with_handoff(
+                        &adapter_id,
+                        role,
+                        wat_bytes.as_bytes(),
+                        None,
+                        Some(HotSwapHandoffConfig::default()),
+                    )
+                    .await
+                {
+                    Ok(receipt) => {
+                        pkt.unified_warm_pool.active_wasm_adapters =
+                            hot_wasm_adapter_hud_states(&self.hot_wasm_loader);
+                        (
+                            true,
+                            format!(
+                                "Zero-drop Hot-WASM swap completed: adapter='{}' v{}->v{} ({} us)",
+                                receipt.adapter_id,
+                                receipt.previous_generation.unwrap_or(0),
+                                receipt.active_generation,
+                                receipt.swap_duration_us
+                            ),
+                        )
+                    }
+                    Err(e) => (false, format!("Hot-WASM swap failed for '{}': {}", adapter_id, e)),
+                }
+            }
+            "rollback_adapter" => {
+                let adapter_id = req
+                    .param_str(&req.adapter_id, "adapter_id")
+                    .unwrap_or("npu_semantic_router")
+                    .to_string();
+                match self
+                    .hot_wasm_loader
+                    .rollback_generation(&adapter_id, Some(HotSwapHandoffConfig::default()))
+                    .await
+                {
+                    Ok(receipt) => {
+                        pkt.unified_warm_pool.active_wasm_adapters =
+                            hot_wasm_adapter_hud_states(&self.hot_wasm_loader);
+                        (
+                            true,
+                            format!(
+                                "Rolled back adapter '{}' v{}->v{}",
+                                receipt.adapter_id,
+                                receipt.previous_generation.unwrap_or(0),
+                                receipt.active_generation
+                            ),
+                        )
+                    }
+                    Err(e) => (false, format!("Rollback failed for '{}': {}", adapter_id, e)),
+                }
+            }
+            "governor_override" => {
+                let circuit_opt = req.param_str(&req.circuit_state, "circuit_state");
+                let gov_opt = req.param_str(&req.cpu_governor, "cpu_governor");
+                if let Some(c) = circuit_opt {
+                    let up = c.to_ascii_uppercase();
+                    if matches!(up.as_str(), "CLOSED" | "HALF_OPEN" | "OPEN" | "RECOVERY") {
+                        pkt.neural_governor.circuit_state = up;
+                    } else {
+                        return CockpitControlAck {
+                            ok: false,
+                            action: action_name,
+                            message: format!("Invalid circuit_state '{}'", c),
+                            executed_by: "hgb_daemon_control_plane".to_string(),
+                            timestamp_ms: now_ms,
+                            updated_state: None,
+                        };
+                    }
+                }
+                if let Some(g) = gov_opt {
+                    pkt.cpu_governor = g.to_string();
+                }
+                (
+                    true,
+                    format!(
+                        "Daemon governor state updated: circuit={}, cpu_governor={}",
+                        pkt.neural_governor.circuit_state, pkt.cpu_governor
+                    ),
+                )
+            }
+            other => (false, format!("Unknown cockpit control action '{}'", other)),
+        };
+
+        let wp_metrics = self.warm_pool.unified_metrics();
+        pkt.unified_warm_pool.firecracker_warm_slots = wp_metrics.microvm_warm_slots;
+        pkt.unified_warm_pool.wasm_warm_slots = wp_metrics.wasm_warm_slots;
+        pkt.unified_warm_pool.avg_checkout_us = wp_metrics.avg_combined_checkout_us;
+        pkt.unified_warm_pool.hit_ratio = wp_metrics.combined_hit_ratio;
+
+        {
+            let cm = self.cognition_mesh.lock().await;
+            let ad = cm.build_local_advertisement().await;
+            let imm_count = cm.immunity_store().list_entries().len();
+            pkt.cognition_mesh.q8_ast_vectors_shared = ad.known_fix_count + ad.module_sketches.len() as u64;
+            pkt.cognition_mesh.immunity_signatures_active = imm_count;
+            pkt.cognition_mesh.latest_route_target = self
+                .latest_route_target
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+        }
+
+        let idx = pkt.live_agent_thoughts.len() + 1;
+        pkt.live_agent_thoughts.push(AgentThoughtStep {
+            step_index: idx,
+            agent_role: "DaemonControlPlane".to_string(),
+            thought_summary: message.clone(),
+            active_tool: Some(action_name.clone()),
+            status: if ok { "ok".to_string() } else { "error".to_string() },
+        });
+        if pkt.live_agent_thoughts.len() > 64 {
+            let overflow = pkt.live_agent_thoughts.len() - 64;
+            pkt.live_agent_thoughts.drain(0..overflow);
+        }
+
+        if ok {
+            let _ = hub.broadcast_update(pkt.clone()).await;
+        }
+        CockpitControlAck {
+            ok,
+            action: action_name,
+            message,
+            executed_by: "hgb_daemon_control_plane".to_string(),
+            timestamp_ms: now_ms,
+            updated_state: if ok { Some(pkt) } else { None },
+        }
+    }
+}
+
+fn parse_adapter_role(raw: &str) -> AdapterRole {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "plugin" => AdapterRole::Plugin,
+        "storage" | "storage-adapter" | "storage_adapter" => AdapterRole::StorageAdapter,
+        "router" | "router-logic" | "router_logic" => AdapterRole::RouterLogic,
+        _ => AdapterRole::MicroKernel,
+    }
 }
 
 fn init_hardening_subsystems(
@@ -126,7 +596,8 @@ fn init_hardening_subsystems(
         .with_pool_base_dir(rt.join("warm_pool_jails"))
         .with_min_warm_slots_per_profile(1)
         .with_max_warm_slots_per_profile(4)
-        .with_initial_profiles(vec![WorkloadProfile::WasmAstComponent]);
+        .with_initial_profiles(vec![WorkloadProfile::WasmAstComponent])
+        .with_wasm_initial_profiles(vec![WorkloadProfile::WasmAstComponent]);
     let warm_pool = match firecracker_runner {
         Some(runner) => PredictiveMicroVmWarmPool::with_runner(wp_cfg, Arc::clone(runner))?,
         None => PredictiveMicroVmWarmPool::new(wp_cfg)?,
@@ -137,6 +608,136 @@ fn init_hardening_subsystems(
         Arc::new(wit_mediator),
         Arc::new(warm_pool),
     ))
+}
+
+fn init_level_up_subsystems(
+    ws: &Path,
+    rt: &Path,
+    power_platform: &Arc<PowerPlatformControlPlane>,
+    warm_pool: &Arc<PredictiveMicroVmWarmPool>,
+) -> Result<LevelUpSubsystems> {
+    let shm_channel = format!(
+        "ecp_col_{}_{}",
+        std::process::id(),
+        &Uuid::new_v4().simple().to_string()[..8]
+    );
+    let zero_copy_shm_server = Arc::new(ZeroCopyShmServer::new(&shm_channel, Some(2 * 1024 * 1024))?);
+
+    let mojo_bridge = MojoGovernorBridge::discover();
+    let mut win = VecDeque::with_capacity(8);
+    let seed_sample = NeuralTelemetrySample {
+        ast_token_velocity: 420.0,
+        mem_alloc_trend_mb_s: 4.0,
+        queue_depth: 1.0,
+        cpu_load: 0.25,
+        p99_latency_ms: 14.0,
+        thermal_c: 48.0,
+    };
+    win.push_back(seed_sample);
+    let mut integral = 0.0f64;
+    let mut prev_error = 0.0f64;
+    let initial_forecast = mojo_bridge
+        .evaluate_predictive_neural_pid(
+            &[seed_sample],
+            4096.0,
+            8192.0,
+            seed_sample.p99_latency_ms,
+            100.0,
+            0.45,
+            0.12,
+            0.08,
+            0.25,
+            &mut integral,
+            &mut prev_error,
+        )
+        .ok();
+    let mojo_governor = Arc::new(TokioMutex::new(mojo_bridge));
+    let neural_telemetry_window = Arc::new(TokioMutex::new(win));
+    let neural_pid_state = Arc::new(TokioMutex::new((integral, prev_error, initial_forecast)));
+
+    let hot_wasm_loader = Arc::new(WasmEdgeHotLoader::new(ws)?);
+    let _ = hot_wasm_loader.register_adapter(
+        "auth_plugin",
+        AdapterRole::Plugin,
+        DEFAULT_ADAPTER_V1_WAT.as_bytes(),
+        None,
+        None,
+        None,
+    );
+    let _ = hot_wasm_loader.register_adapter(
+        "lancedb_storage_adapter",
+        AdapterRole::StorageAdapter,
+        DEFAULT_ADAPTER_V1_WAT.as_bytes(),
+        None,
+        None,
+        None,
+    );
+    let _ = hot_wasm_loader.register_adapter(
+        "npu_semantic_router",
+        AdapterRole::RouterLogic,
+        DEFAULT_ADAPTER_V1_WAT.as_bytes(),
+        None,
+        None,
+        None,
+    );
+
+    let mesh_cfg = CognitionMeshConfig {
+        node_id: "hgbd-local-cognition".to_string(),
+        bind_addr: "127.0.0.1:0".to_string(),
+        vector_dimension: DEFAULT_COGNITION_VECTOR_DIM,
+        sparse_sketch_k: 24,
+        shared_hmac_secret: b"hagibis-cognition-mesh-default-32b".to_vec(),
+        storage_dir: rt.join("cognition_mesh"),
+        request_timeout_ms: 2500,
+    };
+    let cognition_router = CognitionMeshRouter::new(mesh_cfg)
+        .map_err(|e| HgbError::Network(format!("CognitionMeshRouter init failed: {}", e)))?;
+    let cognition_mesh = Arc::new(TokioMutex::new(cognition_router));
+
+    let pgo_base = rt.join("pgo_pipeline");
+    let pgo_cfg = PgoBoltConfig {
+        target_binary_name: "hgbd".to_string(),
+        active_symlink_path: pgo_base.join("active/hgbd"),
+        shadow_build_dir: pgo_base.join("shadow_build"),
+        profile_storage_dir: pgo_base.join("profiles"),
+        backup_storage_dir: pgo_base.join("backups"),
+        merged_profdata_path: pgo_base.join("profiles/merged.profdata"),
+        ..PgoBoltConfig::default()
+    };
+    let pgo_bolt_pipeline = Arc::new(ContinuousPgoBoltFeedbackPipeline::new(pgo_cfg));
+
+    let latest_route_target = Arc::new(StdMutex::new(None));
+    let ws_port = std::env::var("HGB_TELEMETRY_WS_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_TELEMETRY_WS_PORT);
+
+    let handler = Arc::new(DaemonCockpitControlHandler {
+        power_platform: Arc::clone(power_platform),
+        mojo_governor: Arc::clone(&mojo_governor),
+        neural_telemetry_window: Arc::clone(&neural_telemetry_window),
+        neural_pid_state: Arc::clone(&neural_pid_state),
+        hot_wasm_loader: Arc::clone(&hot_wasm_loader),
+        warm_pool: Arc::clone(warm_pool),
+        cognition_mesh: Arc::clone(&cognition_mesh),
+        pgo_bolt_pipeline: Arc::clone(&pgo_bolt_pipeline),
+        latest_route_target: Arc::clone(&latest_route_target),
+    });
+    let telemetry_hub = Arc::new(
+        TelemetryWebSocketHub::new(ws_port).with_control_handler(handler),
+    );
+
+    Ok(LevelUpSubsystems {
+        zero_copy_shm_server,
+        mojo_governor,
+        neural_telemetry_window,
+        neural_pid_state,
+        hot_wasm_loader,
+        cognition_mesh,
+        pgo_bolt_pipeline,
+        telemetry_hub,
+        latest_route_target,
+    })
 }
 
 fn init_raft_swarm_cluster(rt: &Path) -> Result<SwarmSelfHealingCluster> {
@@ -229,6 +830,7 @@ impl EnterpriseControlPlane {
         let pid_governor = Arc::new(AdaptivePidCircuitBreaker::new(CircuitBreakerConfig::default()));
         let (mpsc_telemetry_pipeline, wit_mediator, warm_pool) =
             init_hardening_subsystems(&ws, &rt, &firecracker_runner)?;
+        let level_up = init_level_up_subsystems(&ws, &rt, &power_platform, &warm_pool)?;
 
         Ok(Self {
             workspace_root: ws,
@@ -246,6 +848,15 @@ impl EnterpriseControlPlane {
             mpsc_telemetry_pipeline,
             wit_mediator,
             warm_pool,
+            zero_copy_shm_server: level_up.zero_copy_shm_server,
+            mojo_governor: level_up.mojo_governor,
+            neural_telemetry_window: level_up.neural_telemetry_window,
+            neural_pid_state: level_up.neural_pid_state,
+            hot_wasm_loader: level_up.hot_wasm_loader,
+            cognition_mesh: level_up.cognition_mesh,
+            pgo_bolt_pipeline: level_up.pgo_bolt_pipeline,
+            telemetry_hub: level_up.telemetry_hub,
+            latest_route_target: level_up.latest_route_target,
             consumed_incident_nonces: StdMutex::new(HashSet::new()),
         })
     }
@@ -281,6 +892,8 @@ impl EnterpriseControlPlane {
         let (mpsc_telemetry_pipeline, wit_mediator, warm_pool) =
             init_hardening_subsystems(&ws, &rt, &firecracker_runner)
                 .expect("init hardening subsystems");
+        let level_up = init_level_up_subsystems(&ws, &rt, &power_platform, &warm_pool)
+            .expect("init level-up subsystems");
 
         Self {
             workspace_root: ws,
@@ -298,6 +911,15 @@ impl EnterpriseControlPlane {
             mpsc_telemetry_pipeline,
             wit_mediator,
             warm_pool,
+            zero_copy_shm_server: level_up.zero_copy_shm_server,
+            mojo_governor: level_up.mojo_governor,
+            neural_telemetry_window: level_up.neural_telemetry_window,
+            neural_pid_state: level_up.neural_pid_state,
+            hot_wasm_loader: level_up.hot_wasm_loader,
+            cognition_mesh: level_up.cognition_mesh,
+            pgo_bolt_pipeline: level_up.pgo_bolt_pipeline,
+            telemetry_hub: level_up.telemetry_hub,
+            latest_route_target: level_up.latest_route_target,
             consumed_incident_nonces: StdMutex::new(HashSet::new()),
         }
     }
@@ -306,6 +928,69 @@ impl EnterpriseControlPlane {
     pub fn with_eviction_daemon(mut self, eviction_daemon: Arc<TieredStorageEvictionDaemon>) -> Self {
         self.eviction_daemon = eviction_daemon;
         self
+    }
+
+    /// Collects a live `TelemetryBroadcastPacket` across Mojo Neural PID, Unified Warm Pool,
+    /// `hgb-hot-wasm`, `hgb-cognition-mesh`, and Host PMU PGO/BOLT and pushes it to `telemetry_hub`.
+    pub async fn collect_cockpit_packet(&self) -> TelemetryBroadcastPacket {
+        let mut pkt = self.telemetry_hub.get_latest().await;
+        pkt.timestamp_iso = chrono::Utc::now().to_rfc3339();
+        pkt.epoch_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+
+        let pmu = RealHostPmuSampler::sample_host_pmu();
+        pkt.cpu_pkg_temp_c = pmu.cpu_temp_c as f32;
+        if !pmu.cpu_governor.is_empty() {
+            pkt.cpu_governor = pmu.cpu_governor.clone();
+        }
+        pkt.pgo_bolt_pmu.icache_miss_pct = pmu.icache_miss_rate_pct;
+        pkt.pgo_bolt_pmu.branch_mispredict_pct = pmu.branch_mispredict_pct;
+        pkt.pgo_bolt_pmu.ipc = pmu.ipc;
+        pkt.pgo_bolt_pmu.pmu_source = pmu.pmu_source;
+        pkt.pgo_bolt_pmu.optimization_state = format!("{:?}", self.pgo_bolt_pipeline.current_state());
+
+        let wp_metrics = self.warm_pool.unified_metrics();
+        pkt.unified_warm_pool = UnifiedWarmPoolHudState {
+            firecracker_warm_slots: wp_metrics.microvm_warm_slots,
+            wasm_warm_slots: wp_metrics.wasm_warm_slots,
+            avg_checkout_us: wp_metrics.avg_combined_checkout_us,
+            hit_ratio: wp_metrics.combined_hit_ratio,
+            active_wasm_adapters: hot_wasm_adapter_hud_states(&self.hot_wasm_loader),
+        };
+
+        {
+            let st = self.neural_pid_state.lock().await;
+            let win = self.neural_telemetry_window.lock().await;
+            if let Some(ref f) = st.2 {
+                pkt.neural_governor.exhaustion_prob_500ms = f.exhaustion_prob_500ms;
+                pkt.neural_governor.predicted_mem_mb_500ms = f.predicted_mem_mb_500ms;
+                pkt.neural_governor.predicted_p99_ms_500ms = f.predicted_p99_ms_500ms;
+                pkt.neural_governor.pid_output = f.fused_control_output;
+                pkt.neural_governor.is_mojo_accelerated = f.is_mojo_accelerated;
+            }
+            if let Some(last) = win.back() {
+                pkt.neural_governor.token_velocity_tps = last.ast_token_velocity;
+                pkt.neural_governor.mem_alloc_trend_mb_s = last.mem_alloc_trend_mb_s;
+            }
+        }
+
+        {
+            let cm = self.cognition_mesh.lock().await;
+            let ad = cm.build_local_advertisement().await;
+            let imm_count = cm.immunity_store().list_entries().len();
+            pkt.cognition_mesh = CognitionMeshHudState {
+                total_peers: 1 + self.xdp_mesh_router.telemetry().registered_vms,
+                q8_ast_vectors_shared: ad.known_fix_count + ad.module_sketches.len() as u64,
+                routing_cycle_savings_pct: if ad.known_fix_count > 0 { 80.0 } else { 0.0 },
+                immunity_signatures_active: imm_count,
+                latest_route_target: self.latest_route_target.lock().ok().and_then(|g| g.clone()),
+            };
+        }
+
+        let _ = self.telemetry_hub.broadcast_update(pkt.clone()).await;
+        pkt
     }
 }
 
@@ -913,6 +1598,20 @@ pub fn create_enterprise_control_plane_router(enterprise: Arc<EnterpriseControlP
             "/api/v1/storage/hygiene/auto-prune",
             post(handle_storage_hygiene_auto_prune),
         )
+        // Level-Up Industrial Engine Upgrades (Columnar ABI, Neural PID 500ms, Unified Pool, Hot-WASM, Cognition/Immunity Mesh, PMU PGO/BOLT, 3D Cockpit)
+        .route("/api/v1/abi/columnar-bench", post(handle_abi_columnar_bench))
+        .route("/api/v1/governor/neural-predict", post(handle_governor_neural_predict))
+        .route("/api/v1/microvm/warm-pool/unified", get(handle_warm_pool_unified))
+        .route("/api/v1/microvm/warm-pool/wasm-exec", post(handle_warm_pool_wasm_exec))
+        .route("/api/v1/hot-wasm/status", get(handle_hot_wasm_status))
+        .route("/api/v1/hot-wasm/swap", post(handle_hot_wasm_swap))
+        .route("/api/v1/hot-wasm/rollback", post(handle_hot_wasm_rollback))
+        .route("/api/v1/mesh/cognition/route", post(handle_mesh_cognition_route))
+        .route("/api/v1/mesh/immunity/propagate", post(handle_mesh_immunity_propagate))
+        .route("/api/v1/pgo-bolt/pmu-status", get(handle_pgo_bolt_pmu_status))
+        .route("/api/v1/pgo-bolt/trigger", post(handle_pgo_bolt_trigger))
+        .route("/api/v1/cockpit/snapshot", get(handle_cockpit_snapshot))
+        .route("/api/v1/cockpit/control", post(handle_cockpit_control_bridge))
         .with_state(enterprise)
 }
 
@@ -3265,4 +3964,493 @@ async fn handle_storage_hygiene_auto_prune(
             Json(json!({ "error": format!("Failed to spawn build-hygiene.sh: {}", e) })),
         ),
     }
+}
+
+// ==============================================================================
+// 4. Level-Up Industrial Execution Engine Endpoints
+// ==============================================================================
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ColumnarBenchRequest {
+    #[serde(default = "default_col_rows", alias = "numRows")]
+    pub num_rows: usize,
+    #[serde(default = "default_col_iters")]
+    pub iterations: usize,
+}
+
+fn default_col_rows() -> usize {
+    64
+}
+fn default_col_iters() -> usize {
+    25
+}
+
+async fn handle_abi_columnar_bench(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<ColumnarBenchRequest>,
+) -> (StatusCode, Json<Value>) {
+    let token_ids = [101u32, 202, 303, 404];
+    let node_kinds = [1u32, 2, 3, 4];
+    let span_starts = [0u32, 10, 20, 30];
+    let span_ends = [9u32, 19, 29, 39];
+    let lexemes = ["fn", "govern", "neural", "shm"];
+
+    let desc = match state.zero_copy_shm_server.dispatch_ast_token_columnar_batch(
+        state.zero_copy_shm_server.total_columnar_batches() + 1,
+        &token_ids,
+        &node_kinds,
+        &span_starts,
+        &span_ends,
+        &lexemes,
+    ) {
+        Ok(d) => d,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Columnar SHM dispatch failed: {}", e) })),
+            )
+        }
+    };
+
+    let borrowed_rows = match state
+        .zero_copy_shm_server
+        .borrow_columnar_batch(&desc, |view| Ok(view.num_rows()))
+    {
+        Ok(n) => n,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Columnar SHM borrow failed: {}", e) })),
+            )
+        }
+    };
+
+    match state
+        .zero_copy_shm_server
+        .benchmark_columnar_vs_json(req.num_rows.clamp(8, 2048), req.iterations.clamp(5, 500))
+    {
+        Ok(bench) => (
+            StatusCode::OK,
+            Json(json!({
+                "session_id": state.zero_copy_shm_server.session_id(),
+                "total_columnar_batches": state.zero_copy_shm_server.total_columnar_batches(),
+                "borrowed_rows": borrowed_rows,
+                "descriptor": desc,
+                "benchmark": bench,
+            })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Columnar benchmark failed: {}", e) })),
+        ),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NeuralPredictRequest {
+    pub ast_token_velocity: f64,
+    pub mem_alloc_trend_mb_s: f64,
+    pub queue_depth: f64,
+    pub cpu_load: f64,
+    pub p99_latency_ms: f64,
+    #[serde(default = "default_cpu_temp")]
+    pub thermal_c: f64,
+    #[serde(default = "default_cur_mem_mb")]
+    pub current_mem_mb: f64,
+    #[serde(default = "default_mem_limit_mb")]
+    pub mem_limit_mb: f64,
+    #[serde(default = "default_p99_setpoint")]
+    pub setpoint_p99_ms: f64,
+}
+
+fn default_cur_mem_mb() -> f64 {
+    4096.0
+}
+fn default_mem_limit_mb() -> f64 {
+    8192.0
+}
+fn default_p99_setpoint() -> f64 {
+    100.0
+}
+
+async fn handle_governor_neural_predict(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<NeuralPredictRequest>,
+) -> (StatusCode, Json<Value>) {
+    let sample = NeuralTelemetrySample {
+        ast_token_velocity: req.ast_token_velocity,
+        mem_alloc_trend_mb_s: req.mem_alloc_trend_mb_s,
+        queue_depth: req.queue_depth,
+        cpu_load: req.cpu_load,
+        p99_latency_ms: req.p99_latency_ms,
+        thermal_c: req.thermal_c,
+    };
+
+    match evaluate_neural_window_step(
+        &state.mojo_governor,
+        &state.neural_telemetry_window,
+        &state.neural_pid_state,
+        sample,
+        req.current_mem_mb,
+        req.mem_limit_mb,
+        req.setpoint_p99_ms,
+    )
+    .await
+    {
+        Ok(forecast) => (StatusCode::OK, Json(serde_json::to_value(forecast).unwrap_or_default())),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Neural PID prediction failed: {}", e) })),
+        ),
+    }
+}
+
+async fn handle_warm_pool_unified(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+) -> (StatusCode, Json<Value>) {
+    let metrics = state.warm_pool.unified_metrics();
+    (StatusCode::OK, Json(serde_json::to_value(metrics).unwrap_or_default()))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct WarmPoolWasmExecRequest {
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub entrypoint: Option<String>,
+    #[serde(default)]
+    pub args: Vec<i32>,
+    #[serde(default = "default_true")]
+    pub recycle: bool,
+    #[serde(default)]
+    pub prewarm: Option<usize>,
+}
+
+async fn handle_warm_pool_wasm_exec(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<WarmPoolWasmExecRequest>,
+) -> (StatusCode, Json<Value>) {
+    let profile = req
+        .profile
+        .as_deref()
+        .map(WorkloadProfile::from_key)
+        .unwrap_or(WorkloadProfile::WasmAstComponent);
+    if let Some(n) = req.prewarm.filter(|&k| k > 0) {
+        let _ = state
+            .warm_pool
+            .prewarm_wasm_profile_pool(&profile, n.clamp(1, 4))
+            .await;
+    }
+
+    let entry = req.entrypoint.as_deref().unwrap_or_else(|| {
+        if req.args.is_empty() {
+            "run"
+        } else {
+            "bump_state"
+        }
+    });
+    match state
+        .warm_pool
+        .execute_warm_wasm_slot(&profile, entry, &req.args, None, None, req.recycle)
+        .await
+    {
+        Ok(outcome) => (StatusCode::OK, Json(serde_json::to_value(outcome).unwrap_or_default())),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Warm Wasmtime execution failed: {}", e) })),
+        ),
+    }
+}
+
+async fn handle_hot_wasm_status(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+) -> (StatusCode, Json<Value>) {
+    let snap = state.hot_wasm_loader.hotswap_status_snapshot();
+    (StatusCode::OK, Json(serde_json::to_value(snap).unwrap_or_default()))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HotWasmSwapRequest {
+    pub adapter_id: String,
+    #[serde(default = "default_router_role")]
+    pub role: String,
+    #[serde(default)]
+    pub wat_or_base64: Option<String>,
+    #[serde(default)]
+    pub expected_blake3: Option<String>,
+}
+
+fn default_router_role() -> String {
+    "router-logic".to_string()
+}
+
+async fn handle_hot_wasm_swap(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<HotWasmSwapRequest>,
+) -> (StatusCode, Json<Value>) {
+    let role = parse_adapter_role(&req.role);
+    let source = req.wat_or_base64.as_deref().unwrap_or(DEFAULT_ADAPTER_V2_WAT);
+    match state
+        .hot_wasm_loader
+        .hot_swap_atomic_with_handoff(
+            &req.adapter_id,
+            role,
+            source.as_bytes(),
+            req.expected_blake3.as_deref(),
+            Some(HotSwapHandoffConfig::default()),
+        )
+        .await
+    {
+        Ok(receipt) => (StatusCode::OK, Json(serde_json::to_value(receipt).unwrap_or_default())),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("Hot-WASM swap failed: {}", e) })),
+        ),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HotWasmRollbackRequest {
+    pub adapter_id: String,
+}
+
+async fn handle_hot_wasm_rollback(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<HotWasmRollbackRequest>,
+) -> (StatusCode, Json<Value>) {
+    match state
+        .hot_wasm_loader
+        .rollback_generation(&req.adapter_id, Some(HotSwapHandoffConfig::default()))
+        .await
+    {
+        Ok(receipt) => (StatusCode::OK, Json(serde_json::to_value(receipt).unwrap_or_default())),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("Hot-WASM rollback failed: {}", e) })),
+        ),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CognitionRouteRequest {
+    pub query: String,
+    #[serde(default)]
+    pub ast_context: Option<String>,
+    #[serde(default)]
+    pub target_component: Option<String>,
+    #[serde(default = "default_top_k")]
+    pub top_k: usize,
+    #[serde(default)]
+    pub seed_fix_summary: Option<String>,
+}
+
+async fn handle_mesh_cognition_route(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<CognitionRouteRequest>,
+) -> (StatusCode, Json<Value>) {
+    let cm = state.cognition_mesh.lock().await;
+    if let Some(ref summary) = req.seed_fix_summary {
+        let comp = req.target_component.as_deref().unwrap_or("hgb-core");
+        let _ = cm
+            .record_historical_fix(
+                format!("fix-{}", Uuid::new_v4().simple()),
+                format!("fp-{}", comp),
+                "E0308",
+                comp,
+                summary,
+                format!("diff-{}", comp),
+                true,
+                250_000,
+            )
+            .await;
+    }
+
+    match cm
+        .route_error_or_query(
+            &req.query,
+            req.ast_context.as_deref(),
+            req.target_component.as_deref(),
+            req.top_k.max(1),
+        )
+        .await
+    {
+        Ok(decision) => {
+            if let Ok(mut target_guard) = state.latest_route_target.lock() {
+                *target_guard = Some(decision.selected_peer.clone());
+            }
+            (StatusCode::OK, Json(serde_json::to_value(decision).unwrap_or_default()))
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Cognition mesh route failed: {}", e) })),
+        ),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MeshImmunityPropagateRequest {
+    pub target_component: String,
+    pub fingerprint: String,
+    #[serde(default)]
+    pub remediation_diff_hash: Option<String>,
+    #[serde(default)]
+    pub failure_mode: Option<String>,
+    #[serde(default)]
+    pub rustflags_add: Vec<String>,
+    #[serde(default)]
+    pub codegen_units_override: Option<u32>,
+}
+
+async fn handle_mesh_immunity_propagate(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<MeshImmunityPropagateRequest>,
+) -> (StatusCode, Json<Value>) {
+    let mode = match req
+        .failure_mode
+        .as_deref()
+        .unwrap_or("CompilationError")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "memoryleak" | "memory_leak" => FailureModeKind::MemoryLeak,
+        "thermalrunaway" | "thermal_runaway" => FailureModeKind::ThermalRunaway,
+        "abimismatch" | "abi_mismatch" => FailureModeKind::AbiMismatch,
+        _ => FailureModeKind::CompilationError,
+    };
+
+    let patch = BuilderConfigPatch {
+        rustflags_add: req.rustflags_add,
+        feature_flags_disable: Vec::new(),
+        codegen_units_override: req.codegen_units_override,
+        env_overrides: std::collections::BTreeMap::new(),
+        quarantine_targets: vec![req.target_component.clone()],
+    };
+
+    let cm = state.cognition_mesh.lock().await;
+    let diff_hash = req
+        .remediation_diff_hash
+        .unwrap_or_else(|| blake3::hash(req.fingerprint.as_bytes()).to_hex().to_string());
+    let immunity = match cm.sign_immunity_signature(
+        mode,
+        req.fingerprint,
+        diff_hash,
+        req.target_component,
+        patch,
+    ) {
+        Ok(sig) => sig,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Immunity signature signing failed: {}", e) })),
+            )
+        }
+    };
+
+    match cm
+        .trip_and_propagate_immunity(immunity, &[], CircuitBreakerState::LocalOpen)
+        .await
+    {
+        Ok(report) => (StatusCode::OK, Json(serde_json::to_value(report).unwrap_or_default())),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Immunity propagation failed: {}", e) })),
+        ),
+    }
+}
+
+async fn handle_pgo_bolt_pmu_status(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+) -> (StatusCode, Json<Value>) {
+    let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
+    match state
+        .pgo_bolt_pipeline
+        .sample_host_pmu_and_evaluate(35.0, 1, 2, now_secs, false)
+    {
+        Ok((sample, policy, decision)) => {
+            let toolchain = ToolchainCapabilities::detect();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "pmu_sample": sample,
+                    "mojo_policy": policy,
+                    "trigger_decision": decision,
+                    "toolchain": toolchain,
+                })),
+            )
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Host PMU evaluation failed: {}", e) })),
+        ),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PgoBoltTriggerRequest {
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub force: bool,
+}
+
+async fn handle_pgo_bolt_trigger(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<PgoBoltTriggerRequest>,
+) -> (StatusCode, Json<Value>) {
+    let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
+    match state
+        .pgo_bolt_pipeline
+        .sample_host_pmu_and_evaluate(42.0, 2, 2, now_secs, req.force)
+    {
+        Ok((sample, policy, decision)) => {
+            let toolchain = ToolchainCapabilities::detect();
+            let manifest_path = state
+                .pgo_bolt_pipeline
+                .write_trigger_manifest(&sample, &policy, &decision, &toolchain)
+                .ok()
+                .map(|p| p.to_string_lossy().to_string());
+            match state
+                .pgo_bolt_pipeline
+                .trigger_runtime_pgo_bolt(req.dry_run, true)
+            {
+                Ok(invocation) => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "pmu_sample": sample,
+                        "mojo_policy": policy,
+                        "manifest_path": manifest_path,
+                        "invocation": invocation,
+                    })),
+                ),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("PGO/BOLT trigger failed: {}", e) })),
+                ),
+            }
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("PMU sampling failed: {}", e) })),
+        ),
+    }
+}
+
+async fn handle_cockpit_snapshot(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+) -> (StatusCode, Json<Value>) {
+    let pkt = state.collect_cockpit_packet().await;
+    (StatusCode::OK, Json(serde_json::to_value(pkt).unwrap_or_default()))
+}
+
+async fn handle_cockpit_control_bridge(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<CockpitControlRequest>,
+) -> (StatusCode, Json<Value>) {
+    let ack = state.telemetry_hub.dispatch_control(req).await;
+    let status = if ack.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (status, Json(serde_json::to_value(ack).unwrap_or_default()))
 }

@@ -1,14 +1,18 @@
-// 🪽 Hagibis Sovereign PWA Studio Service Worker (Optimized Cache-First & Offline Monaco + Wasm Microkernel)
-const CACHE_NAME = 'hgb-pwa-v4';
-const MAX_CACHE_ENTRIES = 140;
+// 🪽 Hagibis Sovereign PWA Studio Service Worker (Resilient Per-Asset Precache & Offline Fallbacks)
+const CACHE_NAME = 'hgb-pwa-v5';
+const CDN_CACHE_NAME = 'hgb-pwa-cdn-v5';
+const MAX_CACHE_ENTRIES = 160;
 
-const STATIC_ASSETS = [
+const LOCAL_SHELL_ASSETS = [
     '/',
+    '/cockpit',
     '/manifest.json',
     '/manifest.webmanifest',
     '/icon.svg',
-    // --- Hybrid WebAssembly Microkernel Asset ---
-    '/hgb_kernel.wasm',
+    '/hgb_kernel.wasm'
+];
+
+const OPTIONAL_CDN_ASSETS = [
     'https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css',
     'https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.min.css',
     'https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.min.js',
@@ -30,14 +34,57 @@ async function trimCache(cacheName, maxEntries) {
     } catch (_) {}
 }
 
+function buildOfflineCdnFallback(pathname) {
+    if (pathname.endsWith('.css')) {
+        return new Response('/* Hagibis offline CSS fallback */', {
+            status: 200,
+            headers: { 'Content-Type': 'text/css; charset=utf-8' }
+        });
+    }
+    if (pathname.endsWith('.js')) {
+        return new Response('/* Hagibis offline JS fallback */', {
+            status: 200,
+            headers: { 'Content-Type': 'application/javascript; charset=utf-8' }
+        });
+    }
+    return new Response(JSON.stringify({ offline: true, fallback: true }), {
+        status: 503,
+        headers: { 'Content-Type': 'application/json' }
+    });
+}
+
 self.addEventListener('install', (event) => {
-    event.waitUntil(
-        caches.open(CACHE_NAME).then((cache) => {
-            return cache.addAll(STATIC_ASSETS).catch((err) => {
-                console.warn('PWA precache partial notice:', err);
-            });
-        }).then(() => self.skipWaiting())
-    );
+    event.waitUntil((async () => {
+        const shellCache = await caches.open(CACHE_NAME);
+        await Promise.allSettled(
+            LOCAL_SHELL_ASSETS.map(async (url) => {
+                try {
+                    const resp = await fetch(url, { cache: 'reload' });
+                    if (resp && resp.ok) {
+                        await shellCache.put(url, resp);
+                    }
+                } catch (err) {
+                    console.warn('Shell precache notice:', url, err);
+                }
+            })
+        );
+
+        const cdnCache = await caches.open(CDN_CACHE_NAME);
+        await Promise.allSettled(
+            OPTIONAL_CDN_ASSETS.map(async (url) => {
+                try {
+                    const resp = await fetch(url, { mode: 'cors' });
+                    if (resp && (resp.ok || resp.type === 'opaque')) {
+                        await cdnCache.put(url, resp);
+                    }
+                } catch (err) {
+                    console.warn('Optional CDN precache skipped offline:', url, err);
+                }
+            })
+        );
+
+        await self.skipWaiting();
+    })());
 });
 
 self.addEventListener('activate', (event) => {
@@ -45,7 +92,7 @@ self.addEventListener('activate', (event) => {
         caches.keys().then((keys) => {
             return Promise.all(
                 keys.map((key) => {
-                    if (key !== CACHE_NAME) {
+                    if (key !== CACHE_NAME && key !== CDN_CACHE_NAME) {
                         return caches.delete(key);
                     }
                 })
@@ -58,65 +105,94 @@ self.addEventListener('fetch', (event) => {
     const url = new URL(event.request.url);
 
     // Bypass caching for dynamic Axum API routes, WebSockets, or mutations
-    if (url.pathname.startsWith('/api/') || event.request.method !== 'GET') {
+    if (
+        url.pathname.startsWith('/api/') ||
+        url.pathname.startsWith('/ws/') ||
+        url.pathname.startsWith('/cockpit/ws') ||
+        event.request.method !== 'GET'
+    ) {
         return;
     }
 
-    const isCdnAsset = url.hostname.includes('cdnjs.cloudflare.com') || url.hostname.includes('cdn.jsdelivr.net');
+    const isCdnAsset =
+        url.hostname.includes('cdnjs.cloudflare.com') ||
+        url.hostname.includes('cdn.jsdelivr.net') ||
+        url.hostname.includes('cdn.jsdelivr');
     const isWasmKernel = url.pathname === '/hgb_kernel.wasm';
 
-    // Strategy A: Cache-First for Wasm Kernel and CDN static assets (0ms local load & 100% offline)
-    if (isCdnAsset || isWasmKernel) {
-        event.respondWith(
-            caches.match(event.request).then((cachedResponse) => {
-                if (cachedResponse) {
-                    // Stale-while-revalidate in background
-                    fetch(event.request).then((networkResponse) => {
-                        if (networkResponse && networkResponse.status === 200) {
-                            caches.open(CACHE_NAME).then((cache) => {
-                                cache.put(event.request, networkResponse.clone());
-                            });
-                        }
-                    }).catch(() => {});
-                    return cachedResponse;
-                }
-                // Not in cache yet: fetch and cache
-                return fetch(event.request).then((networkResponse) => {
-                    if (networkResponse && networkResponse.status === 200) {
-                        const responseClone = networkResponse.clone();
-                        caches.open(CACHE_NAME).then((cache) => {
-                            cache.put(event.request, responseClone);
-                            trimCache(CACHE_NAME, MAX_CACHE_ENTRIES);
-                        });
+    // Strategy A: Resilient Cache-First for optional CDN assets (offline fallback if unreachable)
+    if (isCdnAsset) {
+        event.respondWith((async () => {
+            const cdnCache = await caches.open(CDN_CACHE_NAME);
+            const cached = await cdnCache.match(event.request);
+            if (cached) {
+                fetch(event.request).then((networkResp) => {
+                    if (networkResp && (networkResp.ok || networkResp.type === 'opaque')) {
+                        cdnCache.put(event.request, networkResp.clone());
                     }
-                    return networkResponse;
-                });
-            })
-        );
+                }).catch(() => {});
+                return cached;
+            }
+            try {
+                const networkResp = await fetch(event.request);
+                if (networkResp && (networkResp.ok || networkResp.type === 'opaque')) {
+                    await cdnCache.put(event.request, networkResp.clone());
+                    trimCache(CDN_CACHE_NAME, MAX_CACHE_ENTRIES);
+                }
+                return networkResp;
+            } catch (_) {
+                return buildOfflineCdnFallback(url.pathname);
+            }
+        })());
         return;
     }
 
-    // Strategy B: Network-first with instant cache fallback for HTML shell and local routes
-    event.respondWith(
-        fetch(event.request)
-            .then((networkResponse) => {
-                if (networkResponse && networkResponse.status === 200) {
-                    const responseClone = networkResponse.clone();
-                    caches.open(CACHE_NAME).then((cache) => {
-                        cache.put(event.request, responseClone);
-                    });
+    // Strategy B: Cache-First for local Wasm microkernel
+    if (isWasmKernel) {
+        event.respondWith((async () => {
+            const shellCache = await caches.open(CACHE_NAME);
+            const cached = await shellCache.match(event.request);
+            if (cached) return cached;
+            try {
+                const networkResp = await fetch(event.request);
+                if (networkResp && networkResp.ok) {
+                    await shellCache.put(event.request, networkResp.clone());
                 }
-                return networkResponse;
-            })
-            .catch(() => {
-                return caches.match(event.request).then((cachedResponse) => {
-                    if (cachedResponse) {
-                        return cachedResponse;
-                    }
-                    if (event.request.headers.get('accept')?.includes('text/html')) {
-                        return caches.match('/');
-                    }
+                return networkResp;
+            } catch (_) {
+                return new Response(new Uint8Array(0), {
+                    status: 503,
+                    headers: { 'Content-Type': 'application/wasm' }
                 });
-            })
-    );
+            }
+        })());
+        return;
+    }
+
+    // Strategy C: Network-first with cache fallback for HTML shell & local routes
+    event.respondWith((async () => {
+        const shellCache = await caches.open(CACHE_NAME);
+        try {
+            const networkResp = await fetch(event.request);
+            if (networkResp && networkResp.ok) {
+                await shellCache.put(event.request, networkResp.clone());
+            }
+            return networkResp;
+        } catch (_) {
+            const cached = await shellCache.match(event.request);
+            if (cached) return cached;
+            if (event.request.headers.get('accept')?.includes('text/html')) {
+                const rootCached = await shellCache.match('/');
+                if (rootCached) return rootCached;
+                return new Response(
+                    '<!doctype html><html><body style="background:#09090b;color:#f4f4f5;font-family:monospace;padding:24px;"><h2>Hagibis Studio Offline</h2><p>Local server unreachable. Start <code>hgb ide</code> to reconnect backend APIs.</p></body></html>',
+                    { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+                );
+            }
+            return new Response(JSON.stringify({ offline: true, error: 'Local server unreachable' }), {
+                status: 503,
+                headers: { 'Content-Type': 'application/json' }
+            });
+        }
+    })());
 });

@@ -30,9 +30,21 @@ pub mod distributed_raft_state_machine;
 pub mod consensus_mediated_mesh_coordinator;
 pub mod ebpf_af_xdp_transport;
 pub mod raft_persistent_log;
+pub mod cognition_mesh;
 
 // Public re-exports
 pub use error::{MeshError, Result};
+pub use cognition_mesh::{
+    compute_ast_embedding, extract_ast_semantic_text, AstVectorAdvertisement,
+    AuthenticatedWireFrame, CodebaseModuleEmbeddingRecord, CodebaseModuleKnowledgePayload,
+    CognitionMeshConfig, CognitionMeshRouter, CognitionStorageSyncBundle, CognitionWireMessage,
+    CognitionWireProtocol, FixKnowledgePayload, HistoricalFixKnowledgeRecord, ImmunityAckPayload,
+    ImmunityBroadcastPayload, ImmunityKnowledgePayload, ImmunityPropagationReport,
+    ModuleVectorAdvertisement, ProposeImmunityReplyPayload, SemanticRouteDecision,
+    SemanticRouteQuery, SemanticRouteRemoteResult, TcpCognitionPeerServer,
+    TcpConsensusTransport, TcpMeshServerHandle, DEFAULT_COGNITION_VECTOR_DIM,
+    DEFAULT_SPARSE_SKETCH_K, HGBC_WIRE_MAGIC, MAX_COGNITION_WIRE_FRAME_BYTES,
+};
 pub use ebpf_af_xdp_transport::{
     crc32c, ipv4_header_checksum, probe_kernel_af_xdp_support, BpfInsn, EbpfVerificationReport,
     EbpfVerifier, EbpfVmExecutor, EbpfXdpProgram, HagibisMeshFrame, KernelAfXdpProbeReport,
@@ -46,8 +58,9 @@ pub use ebpf_af_xdp_transport::{
 };
 pub use distributed_raft_state_machine::*;
 pub use consensus_mediated_mesh_coordinator::{
-    ConsensusCoordinatorConfig, ConsensusMediatedMeshCoordinator, InMemoryConsensusTransport,
-    PartitionableConsensusTransport, PeerConsensusTransport,
+    ConsensusCoordinatorConfig, ConsensusMediatedMeshCoordinator, ImmunityCommitOutcome,
+    InMemoryConsensusTransport, PartitionableConsensusTransport, PeerConsensusTransport,
+    IMMUNITY_MEMORY_AGENT_ID,
 };
 pub use pbft_consensus::*;
 pub use multi_agent_mesh_orchestrator::{
@@ -58,13 +71,16 @@ pub use multi_agent_mesh_orchestrator::{
     WasmComponentGuestRunner,
 };
 pub use quorum_circuit_breaker::{
-    CircuitBreakerState, PeerEndorsement, QuorumCircuitBreaker, QuorumVoteResult,
+    BuilderConfigPatch, CircuitBreakerState, FailureModeKind, ImmunitySignature, PeerEndorsement,
+    PreemptiveBuilderPatchEntry, PreemptiveBuilderPatchStore, QuorumCircuitBreaker,
+    QuorumVoteResult,
 };
 pub use distributed_vector_fabric::{
-    AgentEpisodicMemoryCluster, DistributedRagSearchResult, EpisodicMemoryRecord,
-    LanceDbShard, LanceVecHeader, MeshNodeInfo, MeshVectorShardRouter,
-    MockableMeshTransport, NodeStatus as MeshNodeStatus, P2pRagQueryEngine,
-    ShardRebalanceDelta, VectorFabricError, VectorFabricQuorum,
+    simd_cosine_similarity, simd_dot_product, AgentEpisodicMemoryCluster,
+    DistributedRagSearchResult, EpisodicMemoryRecord, LanceDbShard, LanceVecHeader, MeshNodeInfo,
+    MeshVectorShardRouter, MockableMeshTransport, NodeStatus as MeshNodeStatus, P2pRagQueryEngine,
+    QuantizedAstEmbedding, ShardRebalanceDelta, SparseSketchEntry, VectorFabricError,
+    VectorFabricQuorum,
 };
 pub use edge_websocket_quic_federation::{
     EdgeFederationConfig, EdgeTunnelEnvelope, EdgeTunnelMessageType,

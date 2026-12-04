@@ -929,7 +929,7 @@ pub async fn spawn_cockpit_hud_server(state: Arc<DaemonState>, port: u16) -> tok
     })
 }
 
-/// Spawn the periodic telemetry publisher broadcasting to active HUD subscribers
+/// Spawn the periodic telemetry publisher broadcasting to active HUD subscribers and Cockpit TelemetryWebSocketHub
 pub fn spawn_telemetry_publisher(state: Arc<DaemonState>, interval: std::time::Duration) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
@@ -937,6 +937,7 @@ pub fn spawn_telemetry_publisher(state: Arc<DaemonState>, interval: std::time::D
             ticker.tick().await;
             let telemetry = state.collect_hud_telemetry().await;
             let _ = state.hud_broadcast.send(telemetry);
+            let _ = state.enterprise_control.collect_cockpit_packet().await;
         }
     })
 }
@@ -1174,6 +1175,20 @@ impl HagibisDaemon {
         let _hud_server_handle = spawn_cockpit_hud_server(Arc::clone(&self.state), hud_port).await;
         let _telemetry_pub_handle = spawn_telemetry_publisher(Arc::clone(&self.state), std::time::Duration::from_millis(500));
         println!("🛰️ Cockpit PWA WebSocket HUD active on ws://127.0.0.1:{}/ws/cockpit_hud", hud_port);
+
+        // Start Unified 3D Autonomous Cockpit PWA + /ws/telemetry Hub wired to DaemonCockpitControlHandler
+        let telemetry_ws_hub = Arc::clone(&self.state.enterprise_control.telemetry_hub);
+        let telemetry_ws_addr = telemetry_ws_hub.listen_addr();
+        let telemetry_ws_router = telemetry_ws_hub.router();
+        let _cockpit_ws_handle = tokio::spawn(async move {
+            if let Ok(listener) = tokio::net::TcpListener::bind(telemetry_ws_addr).await {
+                let _ = axum::serve(listener, telemetry_ws_router).await;
+            }
+        });
+        println!(
+            "🕹️ Autonomous 3D Cockpit PWA & /ws/telemetry active on http://{}",
+            telemetry_ws_addr
+        );
 
         // Start dedicated Enterprise Control Plane HTTP server (MS Power Platform + Oracle APEX 23ai)
         let enterprise_port = std::env::var("HGB_ENTERPRISE_PORT")

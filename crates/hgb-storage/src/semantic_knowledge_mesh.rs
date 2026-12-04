@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -30,7 +30,7 @@ use hgb_core::error::{HgbError, Result};
 use hgb_core::deterministic_semantic_embedding;
 
 use crate::zero_copy_lancedb_mmap::{
-    ZeroCopyLanceDbMmapEngine, ZeroCopyMetric, ZeroCopyQueryOptions,
+    cosine_similarity_simd, ZeroCopyLanceDbMmapEngine, ZeroCopyMetric, ZeroCopyQueryOptions,
 };
 
 /// Default embedding vector dimension (768-D dense float vector)
@@ -41,6 +41,9 @@ pub const PARTITION_ARCH: &str = "arch_history";
 pub const PARTITION_CODE_DEP: &str = "code_deps";
 pub const PARTITION_TELEMETRY: &str = "telemetry";
 pub const PARTITION_MCP_TOOL: &str = "mcp_tools";
+pub const PARTITION_AST_MODULE: &str = "ast_modules";
+pub const PARTITION_HISTORICAL_FIX: &str = "historical_fixes";
+pub const PARTITION_MESH_IMMUNITY: &str = "mesh_immunity";
 
 // ==============================================================================
 // 1. Data Models & Relational Entities
@@ -193,6 +196,193 @@ pub struct SemanticMeshStats {
     pub forward_graph_roots: usize,
 }
 
+/// Compact sparse top-k coordinate entry matching `hgb-mesh::distributed_vector_fabric::SparseSketchEntry`
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SparseSketchEntry {
+    pub index: u16,
+    pub value: i8,
+}
+
+/// Compressed Q8 AST embedding matching `hgb-mesh::distributed_vector_fabric::QuantizedAstEmbedding`
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct QuantizedAstEmbedding {
+    pub dimension: usize,
+    pub scale: f32,
+    pub q8_values: Vec<i8>,
+    pub sparse_top_k: Vec<SparseSketchEntry>,
+    pub ast_digest_blake3: String,
+}
+
+impl QuantizedAstEmbedding {
+    pub fn quantize_with_digest(
+        embedding: &[f32],
+        sparse_k: usize,
+        ast_digest_blake3: impl Into<String>,
+    ) -> Self {
+        let dim = embedding.len();
+        let max_abs = embedding.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+        let scale = if max_abs > 1e-12 { max_abs / 127.0 } else { 1.0 };
+
+        let mut q8_values = Vec::with_capacity(dim);
+        let mut ranked: Vec<(u16, i8, u8)> = Vec::with_capacity(dim);
+        for (idx, &val) in embedding.iter().enumerate() {
+            let q = (val / scale).round().clamp(-127.0, 127.0) as i8;
+            q8_values.push(q);
+            if q != 0 && idx <= u16::MAX as usize {
+                ranked.push((idx as u16, q, q.unsigned_abs()));
+            }
+        }
+        ranked.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        let sparse_top_k = ranked
+            .into_iter()
+            .take(sparse_k.min(dim))
+            .map(|(index, value, _)| SparseSketchEntry { index, value })
+            .collect();
+
+        let digest_str = ast_digest_blake3.into();
+        let mut out = Self {
+            dimension: dim,
+            scale,
+            q8_values,
+            sparse_top_k,
+            ast_digest_blake3: digest_str,
+        };
+        if out.ast_digest_blake3.is_empty() {
+            out.ast_digest_blake3 = out.compute_embedding_blake3();
+        }
+        out
+    }
+
+    pub fn compute_embedding_blake3(&self) -> String {
+        let mut bytes = Vec::with_capacity(16 + self.q8_values.len() + self.sparse_top_k.len() * 3);
+        bytes.extend_from_slice(&(self.dimension as u64).to_le_bytes());
+        bytes.extend_from_slice(&self.scale.to_le_bytes());
+        for &q in &self.q8_values {
+            bytes.push(q as u8);
+        }
+        for entry in &self.sparse_top_k {
+            bytes.extend_from_slice(&entry.index.to_le_bytes());
+            bytes.push(entry.value as u8);
+        }
+        blake3::hash(&bytes).to_hex().to_string()
+    }
+
+    pub fn decompress_to_f32(&self) -> Vec<f32> {
+        if !self.q8_values.is_empty() {
+            return self
+                .q8_values
+                .iter()
+                .map(|&q| (q as f32) * self.scale)
+                .collect();
+        }
+        let mut out = vec![0.0f32; self.dimension];
+        for entry in &self.sparse_top_k {
+            let idx = entry.index as usize;
+            if idx < self.dimension {
+                out[idx] = (entry.value as f32) * self.scale;
+            }
+        }
+        out
+    }
+
+    pub fn cosine_similarity_f32(&self, query_f32: &[f32]) -> f32 {
+        if query_f32.len() != self.dimension || self.dimension == 0 {
+            return 0.0;
+        }
+        let decompressed = self.decompress_to_f32();
+        cosine_similarity_simd(&decompressed, query_f32)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CodebaseModuleKnowledgePayload {
+    pub module_id: String,
+    pub crate_name: String,
+    pub ast_digest_blake3: String,
+    pub source_summary: String,
+    pub quantized_embedding: QuantizedAstEmbedding,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FixKnowledgePayload {
+    pub fix_id: String,
+    pub ast_error_fingerprint: String,
+    pub error_code: String,
+    pub target_module: String,
+    pub remediation_summary: String,
+    pub remediation_diff_hash: String,
+    pub quantized_embedding: QuantizedAstEmbedding,
+    pub success: bool,
+    pub cycle_savings_estimate: u64,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImmunityKnowledgePayload {
+    pub immunity_id: String,
+    pub failure_mode: String,
+    pub error_or_callsite_fingerprint: String,
+    pub remediation_diff_hash: String,
+    pub target_component: String,
+    pub builder_patch_json: String,
+    pub issuer_node_id: String,
+    pub timestamp_ms: u64,
+    pub blake3_digest: String,
+}
+
+/// Wire- and JSON-compatible exchange bundle matching `hgb-mesh::cognition_mesh::CognitionStorageSyncBundle`
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SemanticMeshSyncBundle {
+    pub schema_version: u32,
+    pub source_node_id: String,
+    pub vector_dimension: usize,
+    pub module_records: Vec<CodebaseModuleKnowledgePayload>,
+    pub fix_records: Vec<FixKnowledgePayload>,
+    pub immunity_records: Vec<ImmunityKnowledgePayload>,
+    pub exported_at_ms: u64,
+    pub bundle_blake3: String,
+}
+
+impl SemanticMeshSyncBundle {
+    pub fn compute_bundle_blake3(&self) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(&self.schema_version.to_le_bytes());
+        h.update(self.source_node_id.as_bytes());
+        h.update(&(self.vector_dimension as u64).to_le_bytes());
+        for m in &self.module_records {
+            h.update(m.module_id.as_bytes());
+            h.update(m.ast_digest_blake3.as_bytes());
+        }
+        for f in &self.fix_records {
+            h.update(f.fix_id.as_bytes());
+            h.update(f.ast_error_fingerprint.as_bytes());
+            h.update(f.remediation_diff_hash.as_bytes());
+        }
+        for i in &self.immunity_records {
+            h.update(i.immunity_id.as_bytes());
+            h.update(i.blake3_digest.as_bytes());
+        }
+        h.finalize().to_hex().to_string()
+    }
+
+    pub fn verify_integrity(&self) -> bool {
+        self.compute_bundle_blake3() == self.bundle_blake3
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HistoricalFixSearchHit {
+    pub record: FixKnowledgePayload,
+    pub similarity_score: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AstModuleSearchHit {
+    pub record: CodebaseModuleKnowledgePayload,
+    pub similarity_score: f32,
+}
+
 // ==============================================================================
 // 2. Mesh Configuration & Initialization
 // ==============================================================================
@@ -295,7 +485,49 @@ impl SemanticKnowledgeMesh {
              CREATE INDEX IF NOT EXISTS idx_telem_anomaly ON runtime_telemetry(anomaly_flag);
              CREATE INDEX IF NOT EXISTS idx_telem_vec ON runtime_telemetry(vector_id);
 
-             CREATE INDEX IF NOT EXISTS idx_tool_vec ON mcp_tool_catalog(vector_id);"
+             CREATE INDEX IF NOT EXISTS idx_tool_vec ON mcp_tool_catalog(vector_id);
+
+             CREATE TABLE IF NOT EXISTS ast_module_knowledge (
+                 module_id TEXT PRIMARY KEY,
+                 crate_name TEXT NOT NULL,
+                 ast_digest_blake3 TEXT NOT NULL,
+                 source_summary TEXT NOT NULL,
+                 q8_json TEXT NOT NULL,
+                 updated_at_ms INTEGER NOT NULL,
+                 vector_id TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS historical_fix_knowledge (
+                 fix_id TEXT PRIMARY KEY,
+                 ast_error_fingerprint TEXT NOT NULL,
+                 error_code TEXT NOT NULL,
+                 target_module TEXT NOT NULL,
+                 remediation_summary TEXT NOT NULL,
+                 remediation_diff_hash TEXT NOT NULL,
+                 q8_json TEXT NOT NULL,
+                 success INTEGER NOT NULL,
+                 cycle_savings_estimate INTEGER NOT NULL,
+                 timestamp_ms INTEGER NOT NULL,
+                 vector_id TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS mesh_immunity_records (
+                 immunity_id TEXT PRIMARY KEY,
+                 failure_mode TEXT NOT NULL,
+                 error_or_callsite_fingerprint TEXT NOT NULL,
+                 remediation_diff_hash TEXT NOT NULL,
+                 target_component TEXT NOT NULL,
+                 builder_patch_json TEXT NOT NULL,
+                 issuer_node_id TEXT NOT NULL,
+                 timestamp_ms INTEGER NOT NULL,
+                 blake3_digest TEXT NOT NULL,
+                 vector_id TEXT NOT NULL
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_ast_mod_vec ON ast_module_knowledge(vector_id);
+             CREATE INDEX IF NOT EXISTS idx_hist_fix_vec ON historical_fix_knowledge(vector_id);
+             CREATE INDEX IF NOT EXISTS idx_hist_fix_fp ON historical_fix_knowledge(ast_error_fingerprint);
+             CREATE INDEX IF NOT EXISTS idx_immunity_target ON mesh_immunity_records(target_component);"
         ).map_err(|e| HgbError::Storage(format!("Failed to init SQLite schema: {e}")))?;
 
         let lance_path = config.storage_dir.join("semantic_vector_mesh.lance_mmap");
@@ -1176,6 +1408,531 @@ impl SemanticKnowledgeMesh {
             forward_graph_roots: fwd_roots,
         })
     }
+
+    // ==========================================================================
+    // 7.5. Distributed Vector-Cognitive Mesh (`hgb-mesh`) Bidirectional Bridge
+    // ==========================================================================
+
+    fn now_epoch_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+    }
+
+    /// Inserts a codebase module with compressed Q8 AST embedding into LanceDB mmap & SQLite WAL
+    pub fn insert_ast_module_knowledge(
+        &self,
+        module_id: &str,
+        crate_name: &str,
+        source_summary: &str,
+        custom_q8: Option<&QuantizedAstEmbedding>,
+    ) -> Result<String> {
+        let ast_digest_blake3 = blake3::hash(source_summary.as_bytes()).to_hex().to_string();
+        let (q8, dense) = match custom_q8 {
+            Some(q) => {
+                if q.dimension != self.config.vector_dimension {
+                    return Err(HgbError::InvalidInput(format!(
+                        "Q8 dimension {} does not match mesh dimension {}",
+                        q.dimension, self.config.vector_dimension
+                    )));
+                }
+                (q.clone(), q.decompress_to_f32())
+            }
+            None => {
+                let d = deterministic_semantic_embedding(source_summary, self.config.vector_dimension);
+                let q = QuantizedAstEmbedding::quantize_with_digest(&d, 24, &ast_digest_blake3);
+                (q, d)
+            }
+        };
+
+        let vector_id = format!("astmod:{module_id}");
+        self.vector_engine.insert_vector(
+            &vector_id,
+            &dense,
+            source_summary,
+            PARTITION_AST_MODULE,
+            "local",
+        )?;
+
+        let q8_json = serde_json::to_string(&q8)
+            .map_err(|e| HgbError::Serialization(format!("Serialize Q8 module vector: {e}")))?;
+        let now_ms = Self::now_epoch_ms();
+
+        let conn = self.conn.lock().map_err(|_| HgbError::Execution("Mutex poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO ast_module_knowledge
+                (module_id, crate_name, ast_digest_blake3, source_summary, q8_json, updated_at_ms, vector_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(module_id) DO UPDATE SET
+                crate_name = excluded.crate_name,
+                ast_digest_blake3 = excluded.ast_digest_blake3,
+                source_summary = excluded.source_summary,
+                q8_json = excluded.q8_json,
+                updated_at_ms = excluded.updated_at_ms,
+                vector_id = excluded.vector_id",
+            params![
+                module_id,
+                crate_name,
+                q8.ast_digest_blake3,
+                source_summary,
+                q8_json,
+                now_ms as i64,
+                vector_id
+            ],
+        )
+        .map_err(|e| HgbError::Storage(format!("Insert ast_module_knowledge failed: {e}")))?;
+
+        Ok(vector_id)
+    }
+
+    /// Inserts a historical compiler/runtime fix record into LanceDB mmap & SQLite WAL
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_historical_fix_knowledge(
+        &self,
+        fix_id: &str,
+        ast_error_fingerprint: &str,
+        error_code: &str,
+        target_module: &str,
+        remediation_summary: &str,
+        remediation_diff_hash: &str,
+        success: bool,
+        cycle_savings_estimate: u64,
+        timestamp_ms: u64,
+        custom_q8: Option<&QuantizedAstEmbedding>,
+    ) -> Result<String> {
+        let text = format!("{error_code} {target_module} {ast_error_fingerprint} {remediation_summary}");
+        let (q8, dense) = match custom_q8 {
+            Some(q) => {
+                if q.dimension != self.config.vector_dimension {
+                    return Err(HgbError::InvalidInput(format!(
+                        "Q8 dimension {} does not match mesh dimension {}",
+                        q.dimension, self.config.vector_dimension
+                    )));
+                }
+                (q.clone(), q.decompress_to_f32())
+            }
+            None => {
+                let d = deterministic_semantic_embedding(&text, self.config.vector_dimension);
+                let q = QuantizedAstEmbedding::quantize_with_digest(&d, 24, ast_error_fingerprint);
+                (q, d)
+            }
+        };
+
+        let vector_id = format!("histfix:{fix_id}");
+        self.vector_engine.insert_vector(
+            &vector_id,
+            &dense,
+            &text,
+            PARTITION_HISTORICAL_FIX,
+            "local",
+        )?;
+
+        let q8_json = serde_json::to_string(&q8)
+            .map_err(|e| HgbError::Serialization(format!("Serialize Q8 fix vector: {e}")))?;
+
+        let conn = self.conn.lock().map_err(|_| HgbError::Execution("Mutex poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO historical_fix_knowledge
+                (fix_id, ast_error_fingerprint, error_code, target_module, remediation_summary,
+                 remediation_diff_hash, q8_json, success, cycle_savings_estimate, timestamp_ms, vector_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(fix_id) DO UPDATE SET
+                ast_error_fingerprint = excluded.ast_error_fingerprint,
+                error_code = excluded.error_code,
+                target_module = excluded.target_module,
+                remediation_summary = excluded.remediation_summary,
+                remediation_diff_hash = excluded.remediation_diff_hash,
+                q8_json = excluded.q8_json,
+                success = excluded.success,
+                cycle_savings_estimate = excluded.cycle_savings_estimate,
+                timestamp_ms = excluded.timestamp_ms,
+                vector_id = excluded.vector_id",
+            params![
+                fix_id,
+                ast_error_fingerprint,
+                error_code,
+                target_module,
+                remediation_summary,
+                remediation_diff_hash,
+                q8_json,
+                if success { 1i64 } else { 0i64 },
+                cycle_savings_estimate as i64,
+                timestamp_ms as i64,
+                vector_id
+            ],
+        )
+        .map_err(|e| HgbError::Storage(format!("Insert historical_fix_knowledge failed: {e}")))?;
+
+        Ok(vector_id)
+    }
+
+    /// Inserts a replicated mesh immunity record into LanceDB mmap & SQLite WAL
+    pub fn insert_mesh_immunity_record(&self, record: &ImmunityKnowledgePayload) -> Result<String> {
+        let vector_id = format!("immunity:{}", record.immunity_id);
+        let text = format!(
+            "{} {} {} {}",
+            record.failure_mode,
+            record.target_component,
+            record.error_or_callsite_fingerprint,
+            record.builder_patch_json
+        );
+        let vec = deterministic_semantic_embedding(&text, self.config.vector_dimension);
+        self.vector_engine.insert_vector(
+            &vector_id,
+            &vec,
+            &text,
+            PARTITION_MESH_IMMUNITY,
+            &record.issuer_node_id,
+        )?;
+
+        let conn = self.conn.lock().map_err(|_| HgbError::Execution("Mutex poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO mesh_immunity_records
+                (immunity_id, failure_mode, error_or_callsite_fingerprint, remediation_diff_hash,
+                 target_component, builder_patch_json, issuer_node_id, timestamp_ms, blake3_digest, vector_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(immunity_id) DO UPDATE SET
+                failure_mode = excluded.failure_mode,
+                builder_patch_json = excluded.builder_patch_json,
+                blake3_digest = excluded.blake3_digest,
+                vector_id = excluded.vector_id",
+            params![
+                record.immunity_id,
+                record.failure_mode,
+                record.error_or_callsite_fingerprint,
+                record.remediation_diff_hash,
+                record.target_component,
+                record.builder_patch_json,
+                record.issuer_node_id,
+                record.timestamp_ms as i64,
+                record.blake3_digest,
+                vector_id
+            ],
+        )
+        .map_err(|e| HgbError::Storage(format!("Insert mesh_immunity_records failed: {e}")))?;
+
+        Ok(vector_id)
+    }
+
+    /// Searches historical fix knowledge records using ZeroCopyLanceDbMmapEngine + SQLite join
+    pub fn query_historical_fixes(
+        &self,
+        error_or_query_text: &str,
+        top_k: usize,
+    ) -> Result<Vec<HistoricalFixSearchHit>> {
+        let query_vec = deterministic_semantic_embedding(error_or_query_text, self.config.vector_dimension);
+        let report = self.vector_engine.search(
+            &query_vec,
+            &ZeroCopyQueryOptions {
+                top_k: top_k.max(1),
+                min_similarity: self.config.default_min_similarity,
+                partition_filter: Some(PARTITION_HISTORICAL_FIX.to_string()),
+                edge_node_filter: None,
+                federate_with_edge: false,
+            },
+        );
+
+        let conn = self.conn.lock().map_err(|_| HgbError::Execution("Mutex poisoned".into()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT fix_id, ast_error_fingerprint, error_code, target_module, remediation_summary,
+                        remediation_diff_hash, q8_json, success, cycle_savings_estimate, timestamp_ms
+                 FROM historical_fix_knowledge WHERE vector_id = ?1",
+            )
+            .map_err(|e| HgbError::Storage(e.to_string()))?;
+
+        let mut hits = Vec::new();
+        for h in report.hits {
+            if let Ok(mut rows) = stmt.query(params![&h.id]) {
+                if let Ok(Some(row)) = rows.next() {
+                    let q8_raw: String = row.get(6).unwrap_or_default();
+                    if let Ok(q8) = serde_json::from_str::<QuantizedAstEmbedding>(&q8_raw) {
+                        hits.push(HistoricalFixSearchHit {
+                            record: FixKnowledgePayload {
+                                fix_id: row.get(0).unwrap_or_default(),
+                                ast_error_fingerprint: row.get(1).unwrap_or_default(),
+                                error_code: row.get(2).unwrap_or_default(),
+                                target_module: row.get(3).unwrap_or_default(),
+                                remediation_summary: row.get(4).unwrap_or_default(),
+                                remediation_diff_hash: row.get(5).unwrap_or_default(),
+                                quantized_embedding: q8,
+                                success: row.get::<_, i64>(7).unwrap_or(0) != 0,
+                                cycle_savings_estimate: row.get::<_, i64>(8).unwrap_or(0) as u64,
+                                timestamp_ms: row.get::<_, i64>(9).unwrap_or(0) as u64,
+                            },
+                            similarity_score: h.score,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(hits)
+    }
+
+    /// Searches AST module knowledge records using ZeroCopyLanceDbMmapEngine + SQLite join
+    pub fn query_ast_modules(
+        &self,
+        query_text: &str,
+        top_k: usize,
+    ) -> Result<Vec<AstModuleSearchHit>> {
+        let query_vec = deterministic_semantic_embedding(query_text, self.config.vector_dimension);
+        let report = self.vector_engine.search(
+            &query_vec,
+            &ZeroCopyQueryOptions {
+                top_k: top_k.max(1),
+                min_similarity: self.config.default_min_similarity,
+                partition_filter: Some(PARTITION_AST_MODULE.to_string()),
+                edge_node_filter: None,
+                federate_with_edge: false,
+            },
+        );
+
+        let conn = self.conn.lock().map_err(|_| HgbError::Execution("Mutex poisoned".into()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT module_id, crate_name, ast_digest_blake3, source_summary, q8_json, updated_at_ms
+                 FROM ast_module_knowledge WHERE vector_id = ?1",
+            )
+            .map_err(|e| HgbError::Storage(e.to_string()))?;
+
+        let mut hits = Vec::new();
+        for h in report.hits {
+            if let Ok(mut rows) = stmt.query(params![&h.id]) {
+                if let Ok(Some(row)) = rows.next() {
+                    let q8_raw: String = row.get(4).unwrap_or_default();
+                    if let Ok(q8) = serde_json::from_str::<QuantizedAstEmbedding>(&q8_raw) {
+                        hits.push(AstModuleSearchHit {
+                            record: CodebaseModuleKnowledgePayload {
+                                module_id: row.get(0).unwrap_or_default(),
+                                crate_name: row.get(1).unwrap_or_default(),
+                                ast_digest_blake3: row.get(2).unwrap_or_default(),
+                                source_summary: row.get(3).unwrap_or_default(),
+                                quantized_embedding: q8,
+                                updated_at_ms: row.get::<_, i64>(5).unwrap_or(0) as u64,
+                            },
+                            similarity_score: h.score,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(hits)
+    }
+
+    /// Lists all replicated mesh immunity records persisted in SQLite
+    pub fn list_mesh_immunity_records(&self) -> Result<Vec<ImmunityKnowledgePayload>> {
+        let conn = self.conn.lock().map_err(|_| HgbError::Execution("Mutex poisoned".into()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT immunity_id, failure_mode, error_or_callsite_fingerprint, remediation_diff_hash,
+                        target_component, builder_patch_json, issuer_node_id, timestamp_ms, blake3_digest
+                 FROM mesh_immunity_records ORDER BY immunity_id ASC",
+            )
+            .map_err(|e| HgbError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(ImmunityKnowledgePayload {
+                    immunity_id: row.get(0)?,
+                    failure_mode: row.get(1)?,
+                    error_or_callsite_fingerprint: row.get(2)?,
+                    remediation_diff_hash: row.get(3)?,
+                    target_component: row.get(4)?,
+                    builder_patch_json: row.get(5)?,
+                    issuer_node_id: row.get(6)?,
+                    timestamp_ms: row.get::<_, i64>(7)? as u64,
+                    blake3_digest: row.get(8)?,
+                })
+            })
+            .map_err(|e| HgbError::Storage(e.to_string()))?;
+        Ok(rows.flatten().collect())
+    }
+
+    /// Exports all stored AST module, historical fix, and mesh immunity records into a
+    /// BLAKE3-verified bundle directly consumable by `hgb-mesh::cognition_mesh::CognitionMeshRouter`
+    pub fn export_cognition_sync_bundle(&self, source_node_id: &str) -> Result<SemanticMeshSyncBundle> {
+        let conn = self.conn.lock().map_err(|_| HgbError::Execution("Mutex poisoned".into()))?;
+
+        let mut module_records = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT module_id, crate_name, ast_digest_blake3, source_summary, q8_json, updated_at_ms
+                     FROM ast_module_knowledge ORDER BY module_id ASC",
+                )
+                .map_err(|e| HgbError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                })
+                .map_err(|e| HgbError::Storage(e.to_string()))?;
+            for r in rows.flatten() {
+                if let Ok(q8) = serde_json::from_str::<QuantizedAstEmbedding>(&r.4) {
+                    module_records.push(CodebaseModuleKnowledgePayload {
+                        module_id: r.0,
+                        crate_name: r.1,
+                        ast_digest_blake3: r.2,
+                        source_summary: r.3,
+                        quantized_embedding: q8,
+                        updated_at_ms: r.5 as u64,
+                    });
+                }
+            }
+        }
+
+        let mut fix_records = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT fix_id, ast_error_fingerprint, error_code, target_module, remediation_summary,
+                            remediation_diff_hash, q8_json, success, cycle_savings_estimate, timestamp_ms
+                     FROM historical_fix_knowledge ORDER BY fix_id ASC",
+                )
+                .map_err(|e| HgbError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, i64>(7)?,
+                        row.get::<_, i64>(8)?,
+                        row.get::<_, i64>(9)?,
+                    ))
+                })
+                .map_err(|e| HgbError::Storage(e.to_string()))?;
+            for r in rows.flatten() {
+                if let Ok(q8) = serde_json::from_str::<QuantizedAstEmbedding>(&r.6) {
+                    fix_records.push(FixKnowledgePayload {
+                        fix_id: r.0,
+                        ast_error_fingerprint: r.1,
+                        error_code: r.2,
+                        target_module: r.3,
+                        remediation_summary: r.4,
+                        remediation_diff_hash: r.5,
+                        quantized_embedding: q8,
+                        success: r.7 != 0,
+                        cycle_savings_estimate: r.8 as u64,
+                        timestamp_ms: r.9 as u64,
+                    });
+                }
+            }
+        }
+
+        let mut immunity_records = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT immunity_id, failure_mode, error_or_callsite_fingerprint, remediation_diff_hash,
+                            target_component, builder_patch_json, issuer_node_id, timestamp_ms, blake3_digest
+                     FROM mesh_immunity_records ORDER BY immunity_id ASC",
+                )
+                .map_err(|e| HgbError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(ImmunityKnowledgePayload {
+                        immunity_id: row.get(0)?,
+                        failure_mode: row.get(1)?,
+                        error_or_callsite_fingerprint: row.get(2)?,
+                        remediation_diff_hash: row.get(3)?,
+                        target_component: row.get(4)?,
+                        builder_patch_json: row.get(5)?,
+                        issuer_node_id: row.get(6)?,
+                        timestamp_ms: row.get::<_, i64>(7)? as u64,
+                        blake3_digest: row.get(8)?,
+                    })
+                })
+                .map_err(|e| HgbError::Storage(e.to_string()))?;
+            for r in rows.flatten() {
+                immunity_records.push(r);
+            }
+        }
+
+        let mut bundle = SemanticMeshSyncBundle {
+            schema_version: 1,
+            source_node_id: source_node_id.to_string(),
+            vector_dimension: self.config.vector_dimension,
+            module_records,
+            fix_records,
+            immunity_records,
+            exported_at_ms: Self::now_epoch_ms(),
+            bundle_blake3: String::new(),
+        };
+        bundle.bundle_blake3 = bundle.compute_bundle_blake3();
+        Ok(bundle)
+    }
+
+    pub fn export_cognition_sync_bundle_json(&self, source_node_id: &str) -> Result<String> {
+        let bundle = self.export_cognition_sync_bundle(source_node_id)?;
+        serde_json::to_string_pretty(&bundle)
+            .map_err(|e| HgbError::Serialization(e.to_string()))
+    }
+
+    /// Imports a `SemanticMeshSyncBundle` (or JSON exported by `CognitionMeshRouter`) into
+    /// SQLite WAL + ZeroCopyLanceDbMmapEngine, verifying BLAKE3 integrity and dimension parity.
+    pub fn import_cognition_sync_bundle(&self, bundle: &SemanticMeshSyncBundle) -> Result<usize> {
+        if !bundle.verify_integrity() {
+            return Err(HgbError::Storage(format!(
+                "SemanticMeshSyncBundle BLAKE3 mismatch: expected {}, got {}",
+                bundle.compute_bundle_blake3(),
+                bundle.bundle_blake3
+            )));
+        }
+        if bundle.vector_dimension != self.config.vector_dimension {
+            return Err(HgbError::InvalidInput(format!(
+                "Bundle vector_dimension {} != mesh dimension {}",
+                bundle.vector_dimension, self.config.vector_dimension
+            )));
+        }
+
+        let mut imported = 0usize;
+        for m in &bundle.module_records {
+            self.insert_ast_module_knowledge(
+                &m.module_id,
+                &m.crate_name,
+                &m.source_summary,
+                Some(&m.quantized_embedding),
+            )?;
+            imported += 1;
+        }
+        for f in &bundle.fix_records {
+            self.insert_historical_fix_knowledge(
+                &f.fix_id,
+                &f.ast_error_fingerprint,
+                &f.error_code,
+                &f.target_module,
+                &f.remediation_summary,
+                &f.remediation_diff_hash,
+                f.success,
+                f.cycle_savings_estimate,
+                f.timestamp_ms,
+                Some(&f.quantized_embedding),
+            )?;
+            imported += 1;
+        }
+        for i in &bundle.immunity_records {
+            self.insert_mesh_immunity_record(i)?;
+            imported += 1;
+        }
+        Ok(imported)
+    }
+
+    pub fn import_cognition_sync_bundle_json(&self, json: &str) -> Result<usize> {
+        let bundle: SemanticMeshSyncBundle = serde_json::from_str(json)
+            .map_err(|e| HgbError::Serialization(e.to_string()))?;
+        self.import_cognition_sync_bundle(&bundle)
+    }
 }
 
 // ==============================================================================
@@ -1457,5 +2214,75 @@ mod tests {
         assert!(prompt.contains("Dependency Blast Radius Subgraph"));
         assert!(prompt.contains("[ANOMALY DETECTED]"));
         assert!(prompt.contains("hgb-storage.raft_commit_lag_ms = 520.0000"));
+    }
+
+    #[test]
+    fn test_cognition_sync_bundle_roundtrip_and_historical_fix_query() {
+        let (_dir_a, mesh_a) = create_test_mesh();
+        let (_dir_b, mesh_b) = create_test_mesh();
+
+        mesh_a
+            .insert_ast_module_knowledge(
+                "crates/hgb-mesh/src/cognition_mesh.rs",
+                "hgb-mesh",
+                "pub struct CognitionMeshRouter { shard_router: MeshVectorShardRouter }",
+                None,
+            )
+            .expect("insert ast module");
+
+        mesh_a
+            .insert_historical_fix_knowledge(
+                "fix-e0308-borrow",
+                "fp_e0308_001",
+                "E0308",
+                "crates/hgb-mesh/src/cognition_mesh.rs",
+                "Dereference Box<syn::Type> using &*pat_ty.ty before passing to trait helper",
+                "b3_diff_001",
+                true,
+                210_000,
+                1_733_200_100_000,
+                None,
+            )
+            .expect("insert historical fix");
+
+        mesh_a
+            .insert_mesh_immunity_record(&ImmunityKnowledgePayload {
+                immunity_id: "imm-deadbeef00112233".to_string(),
+                failure_mode: "CompilationError".to_string(),
+                error_or_callsite_fingerprint: "fp_e0308_001".to_string(),
+                remediation_diff_hash: "b3_diff_001".to_string(),
+                target_component: "hgb-mesh".to_string(),
+                builder_patch_json: r#"{"codegen_units_override":1}"#.to_string(),
+                issuer_node_id: "node-alpha".to_string(),
+                timestamp_ms: 1_733_200_105_000,
+                blake3_digest: "b3_imm_digest".to_string(),
+            })
+            .expect("insert immunity");
+
+        let bundle_json = mesh_a
+            .export_cognition_sync_bundle_json("node-alpha")
+            .expect("export bundle json");
+        let imported = mesh_b
+            .import_cognition_sync_bundle_json(&bundle_json)
+            .expect("import bundle json");
+        assert_eq!(imported, 3);
+
+        let fix_hits = mesh_b
+            .query_historical_fixes("E0308 Box<syn::Type> pat_ty.ty trait helper", 3)
+            .expect("query historical fixes");
+        assert!(!fix_hits.is_empty());
+        assert_eq!(fix_hits[0].record.fix_id, "fix-e0308-borrow");
+        assert!(fix_hits[0].similarity_score > 0.25);
+
+        let mod_hits = mesh_b
+            .query_ast_modules("CognitionMeshRouter MeshVectorShardRouter", 3)
+            .expect("query ast modules");
+        assert!(!mod_hits.is_empty());
+        assert_eq!(mod_hits[0].record.crate_name, "hgb-mesh");
+
+        // Tamper detection check
+        let mut tampered = mesh_a.export_cognition_sync_bundle("node-alpha").unwrap();
+        tampered.fix_records[0].remediation_diff_hash = "tampered".to_string();
+        assert!(mesh_b.import_cognition_sync_bundle(&tampered).is_err());
     }
 }

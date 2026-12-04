@@ -129,7 +129,7 @@ impl LocalProxyFabric {
                                     if let Ok(n) = socket.read(&mut buf).await {
                                         if n > 0 {
                                             let req_text = String::from_utf8_lossy(&buf[..n]);
-                                            let response_bytes = Self::dispatch_http_request(&req_text, &res_name, &store_ref).await;
+                                            let response_bytes = Self::dispatch_http_request(&req_text, &res_name, port, &store_ref).await;
                                             let _ = socket.write_all(&response_bytes).await;
                                         }
                                     }
@@ -154,10 +154,41 @@ impl LocalProxyFabric {
         })
     }
 
+    /// Validate whether a CORS Origin header belongs to a trusted local loopback origin
+    pub fn is_allowed_origin(origin: &str) -> bool {
+        let Ok(parsed) = reqwest::Url::parse(origin) else {
+            return false;
+        };
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+            return false;
+        }
+        matches!(
+            parsed.host_str(),
+            Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")
+        )
+    }
+
+    fn extract_origin_header(raw_req: &str) -> Option<String> {
+        let header_section = raw_req
+            .split("\r\n\r\n")
+            .next()
+            .or_else(|| raw_req.split("\n\n").next())
+            .unwrap_or("");
+        for line in header_section.lines().skip(1) {
+            if let Some((name, val)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("origin") {
+                    return Some(val.trim().to_string());
+                }
+            }
+        }
+        None
+    }
+
     /// Dispatch incoming raw HTTP/1.1 request to CRUD storage operations
     async fn dispatch_http_request(
         raw_req: &str,
         resource_name: &str,
+        server_port: u16,
         store: &Arc<RwLock<HashMap<String, Value>>>,
     ) -> Vec<u8> {
         let first_line = raw_req.lines().next().unwrap_or("");
@@ -165,14 +196,30 @@ impl LocalProxyFabric {
         let method = parts.next().unwrap_or("GET");
         let path = parts.next().unwrap_or("/");
 
+        let origin_opt = Self::extract_origin_header(raw_req);
+        if let Some(ref origin) = origin_opt {
+            if !Self::is_allowed_origin(origin) {
+                let err_body = json!({ "error": "Forbidden: Invalid CORS Origin" }).to_string();
+                return Self::build_http_response(403, "Forbidden", &err_body, None, server_port);
+            }
+        }
+
         // Handle CORS Preflight
         if method == "OPTIONS" {
+            let allow_origin = origin_opt
+                .as_deref()
+                .map(String::from)
+                .unwrap_or_else(|| format!("http://127.0.0.1:{}", server_port));
             return format!(
                 "HTTP/1.1 200 OK\r\n\
-                Access-Control-Allow-Origin: *\r\n\
-                Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n\
-                Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
-                Content-Length: 0\r\n\r\n"
+Access-Control-Allow-Origin: {}\r\n\
+Vary: Origin\r\n\
+Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n\
+Access-Control-Allow-Headers: Content-Type, Authorization, X-Hgb-Token\r\n\
+X-Content-Type-Options: nosniff\r\n\
+X-Frame-Options: DENY\r\n\
+Content-Length: 0\r\n\r\n",
+                allow_origin
             )
             .into_bytes();
         }
@@ -193,9 +240,11 @@ impl LocalProxyFabric {
             (false, None)
         };
 
+        let origin_ref = origin_opt.as_deref();
+
         if !is_match {
             let err_body = json!({ "error": "Not Found", "requested_path": path }).to_string();
-            return Self::build_http_response(404, "Not Found", &err_body);
+            return Self::build_http_response(404, "Not Found", &err_body, origin_ref, server_port);
         }
 
         match (method, item_id) {
@@ -203,16 +252,16 @@ impl LocalProxyFabric {
             ("GET", None) => {
                 let items: Vec<Value> = store.read().await.values().cloned().collect();
                 let body = serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string());
-                Self::build_http_response(200, "OK", &body)
+                Self::build_http_response(200, "OK", &body, origin_ref, server_port)
             }
             // GET /api/{resource}/{id}
             ("GET", Some(id)) => {
                 let guard = store.read().await;
                 if let Some(item) = guard.get(id) {
-                    Self::build_http_response(200, "OK", &item.to_string())
+                    Self::build_http_response(200, "OK", &item.to_string(), origin_ref, server_port)
                 } else {
                     let err = json!({ "error": "Entity not found", "id": id }).to_string();
-                    Self::build_http_response(404, "Not Found", &err)
+                    Self::build_http_response(404, "Not Found", &err, origin_ref, server_port)
                 }
             }
             // POST /api/{resource}
@@ -229,7 +278,7 @@ impl LocalProxyFabric {
                 }
 
                 store.write().await.insert(id, new_item.clone());
-                Self::build_http_response(201, "Created", &new_item.to_string())
+                Self::build_http_response(201, "Created", &new_item.to_string(), origin_ref, server_port)
             }
             // PUT /api/{resource}/{id}
             ("PUT", Some(id)) => {
@@ -246,10 +295,10 @@ impl LocalProxyFabric {
                         }
                         ex_obj.insert("updated_at".to_string(), json!(Utc::now().to_rfc3339()));
                     }
-                    Self::build_http_response(200, "OK", &existing.to_string())
+                    Self::build_http_response(200, "OK", &existing.to_string(), origin_ref, server_port)
                 } else {
                     let err = json!({ "error": "Entity not found", "id": id }).to_string();
-                    Self::build_http_response(404, "Not Found", &err)
+                    Self::build_http_response(404, "Not Found", &err, origin_ref, server_port)
                 }
             }
             // DELETE /api/{resource}/{id}
@@ -257,28 +306,47 @@ impl LocalProxyFabric {
                 let mut guard = store.write().await;
                 if guard.remove(id).is_some() {
                     let ok_body = json!({ "status": "deleted", "id": id }).to_string();
-                    Self::build_http_response(200, "OK", &ok_body)
+                    Self::build_http_response(200, "OK", &ok_body, origin_ref, server_port)
                 } else {
                     let err = json!({ "error": "Entity not found", "id": id }).to_string();
-                    Self::build_http_response(404, "Not Found", &err)
+                    Self::build_http_response(404, "Not Found", &err, origin_ref, server_port)
                 }
             }
             _ => {
                 let err = json!({ "error": "Method Not Allowed", "method": method }).to_string();
-                Self::build_http_response(405, "Method Not Allowed", &err)
+                Self::build_http_response(405, "Method Not Allowed", &err, origin_ref, server_port)
             }
         }
     }
 
-    fn build_http_response(status: u16, reason: &str, body: &str) -> Vec<u8> {
+    fn build_http_response(
+        status: u16,
+        reason: &str,
+        body: &str,
+        allowed_origin: Option<&str>,
+        server_port: u16,
+    ) -> Vec<u8> {
+        let cors_header = if status == 403 {
+            String::new()
+        } else {
+            let origin_val = allowed_origin
+                .map(String::from)
+                .unwrap_or_else(|| format!("http://127.0.0.1:{}", server_port));
+            format!(
+                "Access-Control-Allow-Origin: {}\r\nVary: Origin\r\n",
+                origin_val
+            )
+        };
         format!(
             "HTTP/1.1 {} {}\r\n\
-            Content-Type: application/json\r\n\
-            Access-Control-Allow-Origin: *\r\n\
-            Content-Length: {}\r\n\
-            Connection: close\r\n\r\n{}",
+Content-Type: application/json\r\n\
+{}X-Content-Type-Options: nosniff\r\n\
+X-Frame-Options: DENY\r\n\
+Content-Length: {}\r\n\
+Connection: close\r\n\r\n{}",
             status,
             reason,
+            cors_header,
             body.len(),
             body
         )
@@ -339,5 +407,46 @@ fn extract_http_body(raw: &str) -> &str {
         &raw[pos + 2..]
     } else {
         ""
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_local_proxy_fabric_rejects_evil_origin_and_avoids_wildcard() {
+        let server = LocalProxyFabric::start(LocalProxyFabricConfig::default())
+            .await
+            .expect("start proxy fabric");
+        let client = reqwest::Client::new();
+        let url = format!("{}/api/items", server.base_url());
+
+        // Evil origin rejected with 403 Forbidden
+        let evil_res = client
+            .get(&url)
+            .header("Origin", "https://evil.example.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evil_res.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Allowed localhost origin echoed cleanly without wildcard '*'
+        let ok_res = client
+            .request(reqwest::Method::OPTIONS, &url)
+            .header("Origin", "http://localhost:4173")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_res.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            ok_res
+                .headers()
+                .get("Access-Control-Allow-Origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("http://localhost:4173")
+        );
+
+        server.stop();
     }
 }

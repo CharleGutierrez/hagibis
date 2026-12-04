@@ -44,6 +44,10 @@ DO_VERIFY=false
 PGO_ONLY=false
 BOLT_ONLY=false
 CI_MODE=false
+ONCE_MODE=false
+JSON_OUTPUT=false
+STATUS_MODE=false
+DRY_RUN=false
 
 # Auto-detect CI environment
 if [ "${CI:-false}" = "true" ] || [ "${GITHUB_ACTIONS:-false}" = "true" ] || [ ! -t 1 ]; then
@@ -64,6 +68,10 @@ Targets:
 
 Options:
   --ci              Headless automated CI mode (non-interactive, GitHub Actions log grouping)
+  --once            Run single PMU-sampled evaluation / optimization cycle (for hgbd)
+  --status          Report toolchain & live PMU status (supports --json)
+  --json            Emit structured JSON output for --once / --status
+  --dry-run         Sample PMU & report optimization plan without compiling binaries
   --workload-profile Execute representative masterclass live simulations profiling pass
   --verify          Verify ELF headers, relocations, basic-block alignment & smoke tests
   --pgo-only        Execute PGO + Fat LTO compilation only, skipping BOLT passes
@@ -81,6 +89,18 @@ for arg in "$@"; do
             ;;
         --ci|--headless|--non-interactive)
             CI_MODE=true
+            ;;
+        --once)
+            ONCE_MODE=true
+            ;;
+        --json)
+            JSON_OUTPUT=true
+            ;;
+        --status)
+            STATUS_MODE=true
+            ;;
+        --dry-run)
+            DRY_RUN=true
             ;;
         --workload-profile|--profile|workload-profile)
             WORKLOAD_PROFILE=true
@@ -150,10 +170,119 @@ fi
 
 LLVM_BOLT="$(command -v llvm-bolt 2>/dev/null || find /usr/lib/llvm-*/bin/ -name llvm-bolt 2>/dev/null | sort -V | tail -n 1 || true)"
 
+locate_perf_tool() {
+    local cand
+    if command -v perf >/dev/null 2>&1; then
+        cand="$(command -v perf)"
+        if "$cand" --version >/dev/null 2>&1; then
+            echo "$cand"
+            return 0
+        fi
+    fi
+    while IFS= read -r cand; do
+        if [ -x "$cand" ] && "$cand" --version >/dev/null 2>&1; then
+            echo "$cand"
+            return 0
+        fi
+    done < <(find /usr/lib -maxdepth 3 -type f -name perf 2>/dev/null | sort -V)
+    return 1
+}
+
+PERF_BIN="$(locate_perf_tool || true)"
+
+sample_host_pmu_json() {
+    python3 - "$PERF_BIN" <<'PY'
+import glob, json, os, subprocess, sys, time
+perf_bin = sys.argv[1]
+out = {
+    'timestamp': time.time(),
+    'pmu_source': 'linux_procfs_sysfs',
+    'has_hardware_pmu_counters': False,
+    'instructions_retired': 0,
+    'cpu_cycles': 0,
+    'ipc': 0.0,
+    'l1_icache_load_misses': 0,
+    'icache_miss_rate_pct': 0.0,
+    'branch_misses': 0,
+    'branch_mispredict_pct': 0.0,
+    'cpu_temp_c': 0.0,
+    'perf_bin': perf_bin or None,
+}
+max_t = 0.0
+for zp in glob.glob('/sys/class/thermal/thermal_zone*/temp'):
+    try:
+        c = float(open(zp).read().strip()) / 1000.0
+        if 0.0 < c < 150.0 and c > max_t: max_t = c
+    except Exception: pass
+out['cpu_temp_c'] = round(max_t, 2)
+if perf_bin:
+    for ev in [
+        'instructions,cycles,L1-icache-load-misses,branch-misses,branch-instructions',
+        'instructions:u,cycles:u,L1-icache-load-misses:u,branch-misses:u,branch-instructions:u',
+    ]:
+        try:
+            p = subprocess.run([perf_bin, 'stat', '-x,', '-e', ev, '--', '/bin/sh', '-c', 'i=0; while [ $i -lt 250 ]; do i=$((i+1)); done'], capture_output=True, text=True, timeout=3)
+            if p.returncode != 0: continue
+            inst = cyc = icm = brm = bri = 0
+            for line in p.stderr.splitlines():
+                cols = line.split(',')
+                if len(cols) < 3: continue
+                try: val = int(cols[0].strip())
+                except ValueError: continue
+                n = cols[2].strip()
+                if n.startswith('instructions'): inst = val
+                elif n.startswith('cycles'): cyc = val
+                elif n.startswith('L1-icache-load-misses'): icm = val
+                elif n.startswith('branch-misses'): brm = val
+                elif n.startswith('branch-instructions'): bri = val
+            if inst > 0 and cyc > 0:
+                out['has_hardware_pmu_counters'] = True
+                out['pmu_source'] = 'linux_perf_stat_pmu'
+                out['instructions_retired'] = inst
+                out['cpu_cycles'] = cyc
+                out['ipc'] = round(inst / cyc, 4)
+                out['l1_icache_load_misses'] = icm
+                out['icache_miss_rate_pct'] = round((icm / inst) * 100.0, 4)
+                out['branch_misses'] = brm
+                out['branch_mispredict_pct'] = round((brm / (bri if bri > 0 else inst)) * 100.0, 4)
+                break
+        except Exception: pass
+print(json.dumps(out))
+PY
+}
+
 READELF_BIN="$(command -v readelf 2>/dev/null || command -v llvm-readobj 2>/dev/null || true)"
 if [ -z "$READELF_BIN" ] && [ -n "$RUSTC_SYSROOT" ] && [ -n "$RUSTC_HOST" ]; then
     cand="$RUSTC_SYSROOT/lib/rustlib/$RUSTC_HOST/bin/llvm-readobj"
     if [ -x "$cand" ]; then READELF_BIN="$cand --elf-output-style=GNU"; fi
+fi
+
+if [ "$STATUS_MODE" = true ] || [ "$DRY_RUN" = true ]; then
+    PMU_JSON="$(sample_host_pmu_json)"
+    if [ "$JSON_OUTPUT" = true ]; then
+        python3 - "$TARGET_CHOICE" "$LLVM_PROFDATA" "$LLVM_BOLT" "$PERF_BIN" "$DRY_RUN" "$PMU_JSON" <<'PY'
+import json, sys
+print(json.dumps({
+    'mode': 'dry_run' if sys.argv[5] == 'true' else 'status',
+    'target': sys.argv[1],
+    'dry_run': sys.argv[5] == 'true',
+    'toolchain': {
+        'llvm_profdata': sys.argv[2] or None,
+        'has_llvm_profdata': bool(sys.argv[2]),
+        'llvm_bolt': sys.argv[3] or None,
+        'has_llvm_bolt': bool(sys.argv[3]),
+        'perf': sys.argv[4] or None,
+        'has_perf': bool(sys.argv[4]),
+    },
+    'pmu_sample': json.loads(sys.argv[6]),
+}))
+PY
+    else
+        echo "Target: $TARGET_CHOICE | DryRun: $DRY_RUN"
+        echo "LLVM Profdata: ${LLVM_PROFDATA:-not found} | LLVM BOLT: ${LLVM_BOLT:-not found} | Perf: ${PERF_BIN:-not found}"
+        echo "PMU: $PMU_JSON"
+    fi
+    exit 0
 fi
 
 echo "========================================================================"
@@ -315,11 +444,11 @@ optimize_binary() {
             # Check for cached BOLT trace in CI
             if [ -s "$CACHED_FDATA" ]; then
                 cp -f "$CACHED_FDATA" "$FDATA_FILE" 2>/dev/null || true
-            elif command -v perf >/dev/null 2>&1; then
+            elif [ -n "$PERF_BIN" ] && [ -x "$PERF_BIN" ]; then
                 local SAMPLE_ARGS="--help"
                 if [ "$BIN_NAME" = "hgb-wasm-kernel" ]; then SAMPLE_ARGS="--simd-test"; fi
                 # Run perf record with graceful fallback for virtualized CI containers
-                if perf record -b -e cycles:u -j any,u -o "$PERF_DATA" -- "$PGO_BIN" $SAMPLE_ARGS >/dev/null 2>&1; then
+                if "$PERF_BIN" record -b -e cycles:u -j any,u -o "$PERF_DATA" -- "$PGO_BIN" $SAMPLE_ARGS >/dev/null 2>&1; then
                     if command -v perf2bolt >/dev/null 2>&1 && [ -f "$PERF_DATA" ]; then
                         perf2bolt -p "$PERF_DATA" -o "$FDATA_FILE" "$PGO_BIN" 2>/dev/null || true
                         if [ -s "$FDATA_FILE" ]; then
@@ -359,15 +488,52 @@ optimize_binary() {
         fi
     fi
 
-    # Mirror to workspace target/release for compatibility
+    # Mirror to workspace target/release with atomic swap & post-swap smoke rollback
     if [ "$TARGET_DIR" != "target" ] && [ "$TARGET_DIR" != "$WORKSPACE_ROOT/target" ]; then
-        mkdir -p "$WORKSPACE_ROOT/target/release"
-        cp -f "$PGO_BIN" "$WORKSPACE_ROOT/target/release/$BIN_NAME" 2>/dev/null || true
+        mkdir -p "$WORKSPACE_ROOT/target/release" "$DATA_DIR/backups"
+        local dest_bin="$WORKSPACE_ROOT/target/release/$BIN_NAME"
+        local backup_bin="$DATA_DIR/backups/$BIN_NAME.prev"
+        if [ -e "$dest_bin" ]; then
+            cp -L -f "$dest_bin" "$backup_bin" 2>/dev/null || true
+        fi
+        local tmp_dest="${dest_bin}.tmp.$$"
+        cp -f "$PGO_BIN" "$tmp_dest" 2>/dev/null || true
+        chmod +x "$tmp_dest" 2>/dev/null || true
+        mv -f "$tmp_dest" "$dest_bin" 2>/dev/null || true
+        if [ -x "$dest_bin" ]; then
+            if ! "$dest_bin" --help >/dev/null 2>&1 && ! "$dest_bin" --version >/dev/null 2>&1; then
+                if [ -x "$backup_bin" ]; then
+                    mv -f "$backup_bin" "$dest_bin" 2>/dev/null || true
+                    echo "⚠ Post-swap smoke check failed for $BIN_NAME; rolled back to previous binary." >&2
+                fi
+            fi
+        fi
     fi
 
     echo "✔ Successfully produced hardened binary: $PGO_BIN ($(stat -c%s "$PGO_BIN" 2>/dev/null || echo "0") bytes)"
     ci_group_end
 }
+
+if [ "$ONCE_MODE" = true ] && [ "$JSON_OUTPUT" = true ]; then
+    PMU_JSON="$(sample_host_pmu_json)"
+    python3 - "$TARGET_CHOICE" "$LLVM_PROFDATA" "$LLVM_BOLT" "$PERF_BIN" "$PMU_JSON" <<'PY'
+import json, sys
+print(json.dumps({
+    'mode': 'once',
+    'target': sys.argv[1],
+    'toolchain': {
+        'llvm_profdata': sys.argv[2] or None,
+        'has_llvm_profdata': bool(sys.argv[2]),
+        'llvm_bolt': sys.argv[3] or None,
+        'has_llvm_bolt': bool(sys.argv[3]),
+        'perf': sys.argv[4] or None,
+        'has_perf': bool(sys.argv[4]),
+    },
+    'pmu_sample': json.loads(sys.argv[5]),
+}))
+PY
+    exit 0
+fi
 
 # Execute optimization per chosen target
 case "$TARGET_CHOICE" in
@@ -400,4 +566,3 @@ echo " 🎉 PGO + BOLT Super-Optimization Completed Successfully!"
 echo " Targets: hgb, hgbd, and hgb-wasm-kernel"
 echo " CI Mode: $CI_MODE"
 echo "========================================================================"
-```

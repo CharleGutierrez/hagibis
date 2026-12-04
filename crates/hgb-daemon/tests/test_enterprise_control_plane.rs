@@ -1540,3 +1540,337 @@ async fn test_enterprise_control_plane_hardening_4pillars_live_http() {
     assert_eq!(hygiene_res["report"]["auto_prune_85_triggered"], true);
     assert_eq!(hygiene_res["report"]["offload_script_invoked"], true);
 }
+
+#[tokio::test]
+async fn test_level_up_industrial_engine_endpoints_and_cockpit_ws() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let temp = TempDir::new().unwrap();
+    let (base_url, state) = spawn_live_control_plane(&temp).await;
+    let client = reqwest::Client::new();
+
+    // 1. Upgrade 1 — Zero-Copy Columnar Canonical ABI SHM Pipeline & Benchmark
+    let abi_res: Value = client
+        .post(format!("{}/api/v1/abi/columnar-bench", base_url))
+        .json(&json!({ "num_rows": 32, "iterations": 12 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(abi_res["borrowed_rows"], 4);
+    assert!(abi_res["total_columnar_batches"].as_u64().unwrap() >= 1);
+    assert_eq!(abi_res["benchmark"]["columnar_read_heap_alloc_bytes"], 0);
+    assert!(abi_res["benchmark"]["speedup_ratio"].as_f64().unwrap() > 0.0);
+
+    // 2. Upgrade 2 — Predictive Neural PID Governor (500ms GRU exhaustion forecast)
+    let gov_res: Value = client
+        .post(format!("{}/api/v1/governor/neural-predict", base_url))
+        .json(&json!({
+            "ast_token_velocity": 3600.0,
+            "mem_alloc_trend_mb_s": 140.0,
+            "queue_depth": 42.0,
+            "cpu_load": 0.92,
+            "p99_latency_ms": 220.0,
+            "thermal_c": 78.0,
+            "current_mem_mb": 7200.0,
+            "mem_limit_mb": 8192.0,
+            "setpoint_p99_ms": 100.0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let exhaust_prob = gov_res["exhaustion_prob_500ms"].as_f64().unwrap();
+    assert!((0.0..=1.0).contains(&exhaust_prob));
+    assert!(gov_res["predicted_mem_mb_500ms"].as_f64().unwrap() > 0.0);
+    assert_eq!(gov_res["is_mojo_accelerated"], true);
+
+    // 3. Upgrade 3 — Unified Ephemeral MicroVM & Wasmtime Pooling-Allocator Warm Pool
+    let wp_before: Value = client
+        .get(format!("{}/api/v1/microvm/warm-pool/unified", base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wp_before["wasm_pooling_allocator_active"], true);
+
+    let wasm_exec_res: Value = client
+        .post(format!("{}/api/v1/microvm/warm-pool/wasm-exec", base_url))
+        .json(&json!({
+            "profile": "wasm_ast_component",
+            "entrypoint": "bump_state",
+            "args": [6],
+            "recycle": true,
+            "prewarm": 1
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wasm_exec_res["exit_code"], 6);
+    assert_eq!(wasm_exec_res["recycled"], true);
+    assert_eq!(wasm_exec_res["clean_zero_state_verified"], true);
+
+    let wasm_reset_verify: Value = client
+        .post(format!("{}/api/v1/microvm/warm-pool/wasm-exec", base_url))
+        .json(&json!({
+            "profile": "wasm_ast_component",
+            "entrypoint": "read_state",
+            "args": [],
+            "recycle": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wasm_reset_verify["exit_code"], 0);
+    assert_eq!(wasm_reset_verify["clean_zero_state_verified"], true);
+
+    // 4. Feature 3 — Zero-Drop hgb-hot-wasm Component Hot-Swap + State Handoff + Rollback
+    let hw_status: Value = client
+        .get(format!("{}/api/v1/hot-wasm/status", base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let adapters = hw_status["adapters"].as_array().unwrap();
+    assert!(adapters.iter().any(|a| a["adapter_id"] == "auth_plugin" && a["active_generation"] == 1));
+
+    let swap_res: Value = client
+        .post(format!("{}/api/v1/hot-wasm/swap", base_url))
+        .json(&json!({
+            "adapter_id": "auth_plugin",
+            "role": "plugin"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(swap_res["adapter_id"], "auth_plugin");
+    assert_eq!(swap_res["previous_generation"], 1);
+    assert_eq!(swap_res["active_generation"], 2);
+    assert_eq!(swap_res["zero_dropped_requests"], true);
+    assert_eq!(swap_res["health_check_passed"], true);
+
+    let rb_res: Value = client
+        .post(format!("{}/api/v1/hot-wasm/rollback", base_url))
+        .json(&json!({ "adapter_id": "auth_plugin" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rb_res["adapter_id"], "auth_plugin");
+    assert_eq!(rb_res["previous_generation"], 2);
+    assert_eq!(rb_res["active_generation"], 1);
+    assert_eq!(rb_res["zero_dropped_requests"], true);
+
+    // 5. Upgrade 4 & Feature 1 — Distributed Vector-Cognitive Mesh & Signed Immunity Propagation
+    let route_res: Value = client
+        .post(format!("{}/api/v1/mesh/cognition/route", base_url))
+        .json(&json!({
+            "query": "E0308 mismatched types expected &str found String",
+            "ast_context": "fn parse(val: String) -> &str { val.as_str() }",
+            "target_component": "hgb-core",
+            "top_k": 3,
+            "seed_fix_summary": "Borrow String slice via .as_str() at callsite"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(route_res["selected_peer"], "hgbd-local-cognition");
+    assert!(route_res["similarity_score"].as_f64().unwrap() > 0.0);
+
+    let imm_res: Value = client
+        .post(format!("{}/api/v1/mesh/immunity/propagate", base_url))
+        .json(&json!({
+            "target_component": "hgb-core",
+            "fingerprint": "b3_e0308_borrow_mismatch",
+            "failure_mode": "CompilationError",
+            "rustflags_add": ["-Ccodegen-units=1"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(imm_res["quorum_accepted"], true);
+    assert_eq!(imm_res["local_patch_store_updated"], true);
+    assert!(
+        !state
+            .cognition_mesh
+            .lock()
+            .await
+            .immunity_store()
+            .list_entries()
+            .is_empty()
+    );
+
+    // 6. Feature 2 — Live Hardware PMU Sampling & Mojo NPU PGO/BOLT Feedback Loop
+    let pmu_res: Value = client
+        .get(format!("{}/api/v1/pgo-bolt/pmu-status", base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!pmu_res["pmu_sample"]["pmu_source"].as_str().unwrap().is_empty());
+    assert!(pmu_res["pmu_sample"]["ipc"].as_f64().unwrap() > 0.0);
+
+    let pgo_trigger_res: Value = client
+        .post(format!("{}/api/v1/pgo-bolt/trigger", base_url))
+        .json(&json!({ "dry_run": true, "force": true }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let manifest_path = pgo_trigger_res["manifest_path"].as_str().unwrap();
+    assert!(std::path::Path::new(manifest_path).exists());
+    assert_eq!(pgo_trigger_res["invocation"]["dry_run"], true);
+    assert_eq!(pgo_trigger_res["invocation"]["status"], "DRY_RUN_READY");
+
+    // 7. Feature 4 — Unified 3D Cockpit Snapshot HTTP + Control + Live /ws/telemetry WebSocket
+    let snap_res: Value = client
+        .get(format!("{}/api/v1/cockpit/snapshot", base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        snap_res["cognition_mesh"]["latest_route_target"],
+        "hgbd-local-cognition"
+    );
+    assert!(
+        snap_res["unified_warm_pool"]["active_wasm_adapters"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 3
+    );
+
+    let ctrl_res: Value = client
+        .post(format!("{}/api/v1/cockpit/control", base_url))
+        .json(&json!({
+            "action": "trigger_pgo_bolt",
+            "mode": "dry_run"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ctrl_res["ok"], true);
+    assert_eq!(ctrl_res["executed_by"], "hgb_daemon_control_plane");
+
+    let ws_router = Arc::clone(&state.telemetry_hub).router();
+    let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ws_listener, ws_router).await;
+    });
+
+    let ws_url = format!("ws://{}/ws/telemetry", ws_addr);
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+
+    // First message is initial TelemetryBroadcastPacket
+    let first_msg = tokio::time::timeout(std::time::Duration::from_secs(5), ws_stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let first_json: Value = match first_msg {
+        WsMessage::Text(txt) => serde_json::from_str(&txt).unwrap(),
+        other => panic!("Unexpected initial WS frame: {:?}", other),
+    };
+    assert!(first_json.get("neural_governor").is_some());
+    assert!(first_json.get("pgo_bolt_pmu").is_some());
+
+    // Send live inject_chaos command over WebSocket and verify daemon execution ack
+    ws_stream
+        .send(WsMessage::Text(
+            json!({
+                "action": "inject_chaos",
+                "kind": "latency_spike",
+                "intensity": 0.85
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+
+    let mut ack_received: Option<Value> = None;
+    for _ in 0..5 {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), ws_stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let WsMessage::Text(txt) = frame {
+            let parsed: Value = serde_json::from_str(&txt).unwrap();
+            if parsed.get("executed_by").is_some() {
+                ack_received = Some(parsed);
+                break;
+            }
+        }
+    }
+    let ack = ack_received.expect("Expected CockpitControlAck over /ws/telemetry");
+    assert_eq!(ack["ok"], true);
+    assert_eq!(ack["executed_by"], "hgb_daemon_control_plane");
+
+    // Clean up ephemeral SHM segment created for this test
+    let _ = std::fs::remove_file(&state.zero_copy_shm_server.descriptor().ring_path);
+}

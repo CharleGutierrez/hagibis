@@ -12,7 +12,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -27,6 +27,7 @@ fn get_checkpoint_mgr() -> &'static Mutex<SwarmCheckpointManager> {
 #[derive(Clone)]
 pub struct VisualIdeServer {
     pub port: u16,
+    pub bind_addr: IpAddr,
     pub workspace_root: PathBuf,
     pub auth_token: Option<String>,
     pub lsp: Arc<crate::lsp_engine::LspEngine>,
@@ -38,6 +39,7 @@ pub struct VisualIdeServer {
     pub cloud_settings: Arc<tokio::sync::RwLock<crate::cloud_settings::CloudSettings>>,
     pub agent_loop: Arc<crate::agent_loop::AgentLoopEngine>,
     pub test_cache: Arc<tokio::sync::RwLock<Option<(std::time::SystemTime, Vec<TestCaseItem>)>>>,
+    pub telemetry_hub: Arc<crate::telemetry_websocket_hub::TelemetryWebSocketHub>,
 }
 
 #[derive(Serialize)]
@@ -440,11 +442,17 @@ impl VisualIdeServer {
         let cloud_settings = Arc::new(tokio::sync::RwLock::new(crate::cloud_settings::CloudSettings::load_from_disk(None)));
         let agent_loop = Arc::new(crate::agent_loop::AgentLoopEngine::new(workspace_root.clone()));
         let test_cache = Arc::new(tokio::sync::RwLock::new(None));
+        let default_token = Some(uuid::Uuid::new_v4().to_string());
+        let telemetry_hub = Arc::new(
+            crate::telemetry_websocket_hub::TelemetryWebSocketHub::new(port)
+                .with_auth_token(default_token.clone()),
+        );
 
         Self {
             port,
+            bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
             workspace_root,
-            auth_token: Some(uuid::Uuid::new_v4().to_string()),
+            auth_token: default_token,
             lsp,
             semantic_index,
             dap,
@@ -454,38 +462,49 @@ impl VisualIdeServer {
             cloud_settings,
             agent_loop,
             test_cache,
+            telemetry_hub,
         }
     }
 
     pub fn with_auth_token(mut self, token: Option<String>) -> Self {
+        self.telemetry_hub.try_set_auth_token(token.clone());
         self.auth_token = token;
         self
     }
 
-    pub async fn run(&self) -> Result<(), Box<dyn std::error::Error>> {
-        // Kick off background semantic indexing
-        let sem_idx = self.semantic_index.clone();
-        tokio::spawn(async move {
-            let _ = sem_idx.index_workspace().await;
-        });
+    /// Configure bind IP address; non-loopback bindings enforce an auth token automatically
+    pub fn with_bind_addr(mut self, addr: IpAddr) -> Self {
+        self.bind_addr = addr;
+        if !addr.is_loopback() && self.auth_token.is_none() {
+            self.auth_token = Some(uuid::Uuid::new_v4().to_string());
+        }
+        self
+    }
 
-        // Kick off background live filesystem watcher
-        let watcher_mutex = self.fs_watcher.clone();
-        tokio::spawn(async move {
-            let mut w = watcher_mutex.lock().await;
-            if let Err(e) = w.start_watching() {
-                eprintln!("Workspace filesystem watcher notice: {}", e);
-            }
-        });
+    /// Attach a custom or daemon-backed `TelemetryWebSocketHub`
+    pub fn with_telemetry_hub(
+        mut self,
+        hub: Arc<crate::telemetry_websocket_hub::TelemetryWebSocketHub>,
+    ) -> Self {
+        self.telemetry_hub = hub;
+        self
+    }
 
-        let app = Router::new()
+    /// Build the Axum router including Visual IDE APIs, strict CORS/Auth middleware,
+    /// and the unified Interactive 3D Autonomous Cockpit endpoints.
+    pub fn router(self: Arc<Self>) -> Router {
+        Router::new()
             .route("/", get(Self::serve_index))
+            .route("/cockpit", get(Self::serve_cockpit_page))
             .route("/manifest.json", get(Self::serve_manifest))
             .route("/manifest.webmanifest", get(Self::serve_manifest))
             .route("/sw.js", get(Self::serve_sw))
             .route("/icon.svg", get(Self::serve_icon))
             .route("/hgb_kernel.wasm", get(Self::serve_wasm_kernel))
             .route("/api/wasm_kernel/health", get(Self::handle_wasm_kernel_health))
+            .route("/ws/telemetry", get(Self::handle_telemetry_ws))
+            .route("/api/cockpit/state", get(Self::handle_cockpit_state))
+            .route("/api/cockpit/control", post(Self::handle_cockpit_control))
             .route("/api/workspace", get(Self::handle_workspace))
             .route("/api/file", get(Self::handle_get_file))
             .route("/api/save_file", post(Self::handle_save_file))
@@ -588,16 +607,34 @@ impl VisualIdeServer {
             .route("/api/git/stashes", get(Self::handle_git_stashes))
             .route("/api/git/stash_action", post(Self::handle_git_stash_action))
             .layer(axum::middleware::from_fn_with_state(
-                Arc::new(self.clone()),
+                self.clone(),
                 Self::auth_middleware,
             ))
             .layer(axum::middleware::from_fn_with_state(
-                Arc::new(self.clone()),
+                self.clone(),
                 Self::cors_middleware,
             ))
-            .with_state(Arc::new(self.clone()));
+            .with_state(self)
+    }
 
-        let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
+    pub async fn run(&self) -> Result<(), Box<dyn std::error::Error>> {
+        // Kick off background semantic indexing
+        let sem_idx = self.semantic_index.clone();
+        tokio::spawn(async move {
+            let _ = sem_idx.index_workspace().await;
+        });
+
+        // Kick off background live filesystem watcher
+        let watcher_mutex = self.fs_watcher.clone();
+        tokio::spawn(async move {
+            let mut w = watcher_mutex.lock().await;
+            if let Err(e) = w.start_watching() {
+                eprintln!("Workspace filesystem watcher notice: {}", e);
+            }
+        });
+
+        let app = Arc::new(self.clone()).router();
+        let addr = SocketAddr::new(self.bind_addr, self.port);
         println!("🚀 Hagibis Visual IDE listening on http://{}", addr);
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         axum::serve(listener, app).await?;
@@ -696,6 +733,7 @@ impl VisualIdeServer {
             if let Some(ref origin) = origin_header {
                 if let Ok(val) = origin.parse() {
                     headers.insert("Access-Control-Allow-Origin", val);
+                    headers.insert("Vary", "Origin".parse().unwrap());
                 }
             }
             headers.insert("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, DELETE".parse().unwrap());
@@ -722,6 +760,7 @@ impl VisualIdeServer {
             if Self::is_allowed_origin(origin, state.port) {
                 if let Ok(val) = origin.parse() {
                     headers.insert("Access-Control-Allow-Origin", val);
+                    headers.insert("Vary", "Origin".parse().unwrap());
                 }
             }
         }
@@ -739,26 +778,29 @@ impl VisualIdeServer {
     ) -> axum::response::Response {
         let path = req.uri().path();
 
-        // Landing page, PWA static assets, wasm kernel, and OPTIONS preflight do not require authentication
-        if path == "/" 
-            || path == "/hgb_kernel.wasm" 
-            || path == "/api/wasm_kernel/health" 
-            || path == "/manifest.json" 
-            || path == "/manifest.webmanifest" 
-            || path == "/sw.js" 
-            || path == "/icon.svg" 
-            || path == "/api/auth/verify" 
-            || req.method() == axum::http::Method::OPTIONS 
+        // Landing page, Cockpit shell, PWA static assets, wasm kernel, and OPTIONS preflight do not require authentication
+        if path == "/"
+            || path == "/cockpit"
+            || path == "/hgb_kernel.wasm"
+            || path == "/api/wasm_kernel/health"
+            || path == "/manifest.json"
+            || path == "/manifest.webmanifest"
+            || path == "/sw.js"
+            || path == "/icon.svg"
+            || path == "/api/auth/verify"
+            || req.method() == axum::http::Method::OPTIONS
         {
             return next.run(req).await;
         }
 
-        if let Some(ref token) = state.auth_token {
+        let require_auth = state.auth_token.is_some() || !state.bind_addr.is_loopback();
+
+        if require_auth {
             let auth_hdr = req.headers().get("authorization").and_then(|h| h.to_str().ok());
             let custom_hdr = req.headers().get("x-hgb-token").and_then(|h| h.to_str().ok());
             let query_token = req.uri().query().and_then(|q| {
                 q.split('&').find_map(|pair| {
-                    let mut parts = pair.split('=');
+                    let mut parts = pair.splitn(2, '=');
                     if parts.next() == Some("token") {
                         parts.next()
                     } else {
@@ -772,23 +814,56 @@ impl VisualIdeServer {
                 .or(custom_hdr)
                 .or(query_token);
 
-            if provided != Some(token.as_str()) {
+            let authorized = match state.auth_token {
+                Some(ref token) => provided == Some(token.as_str()),
+                None => false,
+            };
+
+            if !authorized {
                 let mut resp = axum::response::Response::new(
                     axum::body::Body::from(
                         serde_json::to_string(&serde_json::json!({
-                            "error": "Authentication required. Provide valid Bearer token or ?token= parameter.",
+                            "error": "Authentication required. Provide valid Bearer token, X-Hgb-Token, or ?token= parameter.",
                             "auth_required": true
                         })).unwrap()
                     )
                 );
                 *resp.status_mut() = StatusCode::UNAUTHORIZED;
                 resp.headers_mut().insert(axum::http::header::CONTENT_TYPE, "application/json".parse().unwrap());
-                resp.headers_mut().insert(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".parse().unwrap());
                 return resp;
             }
         }
 
         next.run(req).await
+    }
+
+    async fn serve_cockpit_page() -> impl IntoResponse {
+        Html(crate::telemetry_websocket_hub::COCKPIT_PWA_HTML)
+    }
+
+    async fn handle_telemetry_ws(
+        State(state): State<Arc<Self>>,
+        ws: WebSocketUpgrade,
+    ) -> impl IntoResponse {
+        state.telemetry_hub.clone().handle_socket_upgrade(ws).await
+    }
+
+    async fn handle_cockpit_state(State(state): State<Arc<Self>>) -> impl IntoResponse {
+        let packet = state.telemetry_hub.get_latest().await;
+        (StatusCode::OK, Json(packet)).into_response()
+    }
+
+    async fn handle_cockpit_control(
+        State(state): State<Arc<Self>>,
+        Json(req): Json<crate::telemetry_websocket_hub::CockpitControlRequest>,
+    ) -> impl IntoResponse {
+        let ack = state.telemetry_hub.dispatch_control(req).await;
+        let status = if ack.ok {
+            StatusCode::OK
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        (status, Json(ack)).into_response()
     }
 
     async fn serve_index(headers: axum::http::HeaderMap) -> impl IntoResponse {
@@ -865,7 +940,6 @@ impl VisualIdeServer {
                     (axum::http::header::CONTENT_TYPE, "application/wasm"),
                     (axum::http::header::CONTENT_ENCODING, "gzip"),
                     (axum::http::header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-                    (axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
                 ],
                 gzip_data.clone(),
             ).into_response()
@@ -874,7 +948,6 @@ impl VisualIdeServer {
                 [
                     (axum::http::header::CONTENT_TYPE, "application/wasm"),
                     (axum::http::header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-                    (axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
                 ],
                 HGB_KERNEL_WASM.to_vec(),
             ).into_response()
@@ -912,7 +985,11 @@ impl VisualIdeServer {
                 if is_ignored_workspace_dir(&name) {
                     continue;
                 }
-                let is_dir = entry.file_type().await?.is_dir();
+                let ftype = entry.file_type().await?;
+                if ftype.is_symlink() {
+                    continue;
+                }
+                let is_dir = ftype.is_dir();
                 let children = if is_dir {
                     Some(Box::pin(walk_dir(&path, depth + 1)).await?)
                 } else {
@@ -938,8 +1015,15 @@ impl VisualIdeServer {
     }
 
     pub fn verify_contained_path(&self, requested_path: &Path) -> Result<PathBuf, String> {
-        let canonical_root = self.workspace_root.canonicalize()
-            .unwrap_or_else(|_| self.workspace_root.clone());
+        let canonical_root = self.workspace_root.canonicalize().unwrap_or_else(|_| {
+            if self.workspace_root.is_relative() {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(&self.workspace_root))
+                    .unwrap_or_else(|_| self.workspace_root.clone())
+            } else {
+                self.workspace_root.clone()
+            }
+        });
 
         let resolved_target = if requested_path.is_relative() {
             canonical_root.join(requested_path)
@@ -973,10 +1057,42 @@ impl VisualIdeServer {
                 ))
             }
         } else {
-            // For new files/folders that don't exist yet, check that canonical ancestor lies inside workspace_root
+            // Check for dangling symlinks along any prefix and verify canonical ancestor stays inside workspace_root
             let mut ancestor = normalized.clone();
             let mut sub_parts = Vec::new();
             while !ancestor.exists() {
+                if let Ok(meta) = std::fs::symlink_metadata(&ancestor) {
+                    if meta.file_type().is_symlink() {
+                        if let Ok(link_target) = std::fs::read_link(&ancestor) {
+                            let resolved_link = if link_target.is_relative() {
+                                ancestor.parent().unwrap_or(&canonical_root).join(link_target)
+                            } else {
+                                link_target
+                            };
+                            let mut norm_link = PathBuf::new();
+                            for comp in resolved_link.components() {
+                                match comp {
+                                    std::path::Component::Prefix(p) => norm_link.push(std::path::Component::Prefix(p)),
+                                    std::path::Component::RootDir => norm_link.push(std::path::Component::RootDir),
+                                    std::path::Component::CurDir => {}
+                                    std::path::Component::ParentDir => { norm_link.pop(); }
+                                    std::path::Component::Normal(c) => norm_link.push(c),
+                                }
+                            }
+                            if !norm_link.starts_with(&canonical_root) {
+                                return Err(format!(
+                                    "Path traversal forbidden: symlink {:?} escapes workspace root {:?}",
+                                    ancestor, canonical_root
+                                ));
+                            }
+                        } else {
+                            return Err(format!(
+                                "Path traversal forbidden: unreadable symlink {:?}",
+                                ancestor
+                            ));
+                        }
+                    }
+                }
                 if let Some(name) = ancestor.file_name() {
                     sub_parts.push(name.to_os_string());
                 }
@@ -1132,13 +1248,17 @@ impl VisualIdeServer {
         (StatusCode::OK, Json(response)).into_response()
     }
 
-    async fn handle_tab_commit(Json(payload): Json<TabCommitPayload>) -> impl IntoResponse {
+    async fn handle_tab_commit(State(state): State<Arc<Self>>, Json(payload): Json<TabCommitPayload>) -> impl IntoResponse {
+        let target = match state.verify_contained_path(Path::new(&payload.path)) {
+            Ok(p) => p,
+            Err(e) => return (StatusCode::FORBIDDEN, e).into_response(),
+        };
         // O(1) DualBufferOverlay Tab acceptance pointer swap
         let mut overlay = DualBufferOverlay::new(&payload.path, &payload.original);
         overlay.set_speculative_content(&payload.speculative);
         let committed = overlay.commit_tab_acceptance();
 
-        match fs::write(&payload.path, &committed).await {
+        match fs::write(&target, &committed).await {
             Ok(_) => (StatusCode::OK, Json(serde_json::json!({
                 "status": "committed",
                 "path": payload.path,
@@ -1245,7 +1365,11 @@ impl VisualIdeServer {
                 if is_ignored_workspace_dir(&name) {
                     continue;
                 }
-                if entry.file_type().await?.is_dir() {
+                let ftype = entry.file_type().await?;
+                if ftype.is_symlink() {
+                    continue;
+                }
+                if ftype.is_dir() {
                     Box::pin(search_dir(&path, q, out)).await?;
                 } else {
                     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
@@ -1507,12 +1631,20 @@ impl VisualIdeServer {
         }))).into_response()
     }
 
-    async fn handle_composer(Json(payload): Json<ComposerPayload>) -> impl IntoResponse {
+    async fn handle_composer(State(state): State<Arc<Self>>, Json(payload): Json<ComposerPayload>) -> impl IntoResponse {
+        let mut verified_files = Vec::with_capacity(payload.files.len());
+        for file_path in &payload.files {
+            match state.verify_contained_path(Path::new(file_path)) {
+                Ok(p) => verified_files.push((file_path.clone(), p)),
+                Err(e) => return (StatusCode::FORBIDDEN, e).into_response(),
+            }
+        }
+
         let mut file_plans = Vec::new();
         let client = reqwest::Client::new();
 
-        for file_path in payload.files {
-            let orig = fs::read_to_string(&file_path).await.unwrap_or_default();
+        for (file_path, verified_path) in verified_files {
+            let orig = fs::read_to_string(&verified_path).await.unwrap_or_default();
             let file_prompt = format!(
                 "You are Hagibis Composer. File: {}\nOriginal Code:\n```\n{}\n```\nTask: {}\nProvide the complete updated code for this file incorporating the changes. Output ONLY the code enclosed in ``` fenced block.",
                 file_path, orig, payload.prompt
@@ -1879,24 +2011,32 @@ impl VisualIdeServer {
         }))).into_response()
     }
 
-    async fn handle_composer_commit(Json(plans): Json<Vec<ComposerFilePlan>>) -> impl IntoResponse {
+    async fn handle_composer_commit(State(state): State<Arc<Self>>, Json(plans): Json<Vec<ComposerFilePlan>>) -> impl IntoResponse {
+        let mut verified_plans = Vec::with_capacity(plans.len());
+        for plan in plans {
+            let target = match state.verify_contained_path(Path::new(&plan.path)) {
+                Ok(p) => p,
+                Err(e) => return (StatusCode::FORBIDDEN, e).into_response(),
+            };
+            verified_plans.push((plan, target));
+        }
+
         // Automatic Time-Travel Checkpoint snapshot before mutation
         if let Ok(mut mgr) = get_checkpoint_mgr().lock() {
-            for plan in &plans {
-                let p = PathBuf::from(&plan.path);
-                let _ = mgr.snapshot_file(&p);
+            for (_, target) in &verified_plans {
+                let _ = mgr.snapshot_file(target);
             }
             let _ = mgr.create_checkpoint("Auto-checkpoint before Composer commit", HashMap::new(), HashMap::new());
         }
 
         let mut results = Vec::new();
-        for plan in plans {
+        for (plan, target) in verified_plans {
             let mut overlay = DualBufferOverlay::new(&plan.path, &plan.original_content);
             overlay.set_speculative_content(&plan.modified_content);
             let committed = overlay.commit_tab_acceptance();
             let bytes = committed.len();
 
-            if fs::write(&plan.path, &committed).await.is_ok() {
+            if fs::write(&target, &committed).await.is_ok() {
                 results.push(serde_json::json!({
                     "status": "committed",
                     "path": plan.path,
@@ -1923,14 +2063,20 @@ impl VisualIdeServer {
         (StatusCode::OK, Json(list)).into_response()
     }
 
-    async fn handle_create_checkpoint(Json(payload): Json<CreateCheckpointPayload>) -> impl IntoResponse {
+    async fn handle_create_checkpoint(State(state): State<Arc<Self>>, Json(payload): Json<CreateCheckpointPayload>) -> impl IntoResponse {
+        let mut verified_files = Vec::with_capacity(payload.files.len());
+        for f in &payload.files {
+            match state.verify_contained_path(Path::new(f)) {
+                Ok(p) => verified_files.push(p),
+                Err(e) => return (StatusCode::FORBIDDEN, e).into_response(),
+            }
+        }
         let mut mgr = match get_checkpoint_mgr().lock() {
             Ok(m) => m,
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         };
-        for f in &payload.files {
-            let p = PathBuf::from(f);
-            let _ = mgr.snapshot_file(&p);
+        for p in &verified_files {
+            let _ = mgr.snapshot_file(p);
         }
         let ckpt = mgr.create_checkpoint(&payload.label, HashMap::new(), HashMap::new());
         (StatusCode::OK, Json(serde_json::json!({ "checkpoint_id": ckpt.checkpoint_id }))).into_response()
@@ -2036,6 +2182,9 @@ impl VisualIdeServer {
     }
 
     async fn handle_git_diff(State(state): State<Arc<Self>>, Json(payload): Json<GitDiffPayload>) -> impl IntoResponse {
+        if let Err(e) = state.verify_contained_path(Path::new(&payload.path)) {
+            return (StatusCode::FORBIDDEN, e).into_response();
+        }
         match crate::ide_agent_engine::IdeAgentEngine::compute_file_git_diff(&payload.path, &state.workspace_root).await {
             Ok(diff) => (StatusCode::OK, Json(diff)).into_response(),
             Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
@@ -2050,6 +2199,9 @@ impl VisualIdeServer {
     }
 
     async fn handle_diagnostics(State(state): State<Arc<Self>>, Json(payload): Json<DiagnosticsPayload>) -> impl IntoResponse {
+        if let Err(e) = state.verify_contained_path(Path::new(&payload.path)) {
+            return (StatusCode::FORBIDDEN, e).into_response();
+        }
         match crate::ide_agent_engine::IdeAgentEngine::query_file_diagnostics(&payload.path, &state.workspace_root).await {
             Ok(diags) => (StatusCode::OK, Json(diags)).into_response(),
             Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
@@ -2057,6 +2209,11 @@ impl VisualIdeServer {
     }
 
     async fn handle_autonomous_agent(State(state): State<Arc<Self>>, Json(payload): Json<AutonomousAgentPayload>) -> impl IntoResponse {
+        for f in &payload.files {
+            if let Err(e) = state.verify_contained_path(Path::new(f)) {
+                return (StatusCode::FORBIDDEN, e).into_response();
+            }
+        }
         match crate::ide_agent_engine::IdeAgentEngine::run_autonomous_agent(
             &payload.task,
             payload.files,
@@ -2111,7 +2268,14 @@ impl VisualIdeServer {
         (StatusCode::OK, Json(summaries)).into_response()
     }
 
+    fn is_safe_session_id(id: &str) -> bool {
+        !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    }
+
     async fn handle_load_chat_session(State(state): State<Arc<Self>>, Query(query): Query<SessionQuery>) -> impl IntoResponse {
+        if !Self::is_safe_session_id(&query.id) {
+            return (StatusCode::FORBIDDEN, "Invalid chat session id").into_response();
+        }
         let file = state.workspace_root.join(".hgb").join("chat_sessions").join(format!("{}.json", query.id));
         if !file.exists() {
             return (StatusCode::NOT_FOUND, "Chat session not found").into_response();
@@ -2126,6 +2290,9 @@ impl VisualIdeServer {
     }
 
     async fn handle_save_chat_session(State(state): State<Arc<Self>>, Json(session): Json<ChatSession>) -> impl IntoResponse {
+        if !Self::is_safe_session_id(&session.id) {
+            return (StatusCode::FORBIDDEN, "Invalid chat session id").into_response();
+        }
         let dir = state.workspace_root.join(".hgb").join("chat_sessions");
         let _ = fs::create_dir_all(&dir).await;
         let file = dir.join(format!("{}.json", session.id));
@@ -2139,6 +2306,9 @@ impl VisualIdeServer {
     }
 
     async fn handle_delete_chat_session(State(state): State<Arc<Self>>, Json(payload): Json<SessionQuery>) -> impl IntoResponse {
+        if !Self::is_safe_session_id(&payload.id) {
+            return (StatusCode::FORBIDDEN, "Invalid chat session id").into_response();
+        }
         let file = state.workspace_root.join(".hgb").join("chat_sessions").join(format!("{}.json", payload.id));
         if file.exists() {
             let _ = fs::remove_file(&file).await;
@@ -2214,7 +2384,11 @@ impl VisualIdeServer {
                 if is_ignored_workspace_dir(&name) {
                     continue;
                 }
-                let is_dir = entry.file_type().await?.is_dir();
+                let ftype = entry.file_type().await?;
+                if ftype.is_symlink() {
+                    continue;
+                }
+                let is_dir = ftype.is_dir();
                 if is_dir {
                     Box::pin(search_files(&path, re, matches, files_matched)).await?;
                 } else {
@@ -2299,7 +2473,11 @@ impl VisualIdeServer {
                 if is_ignored_workspace_dir(&name) {
                     continue;
                 }
-                let is_dir = entry.file_type().await?.is_dir();
+                let ftype = entry.file_type().await?;
+                if ftype.is_symlink() {
+                    continue;
+                }
+                let is_dir = ftype.is_dir();
                 if is_dir {
                     Box::pin(collect_candidates(&path, re, repl, filter, out)).await?;
                 } else {
@@ -2467,6 +2645,11 @@ impl VisualIdeServer {
     }
 
     async fn handle_git_stage(State(state): State<Arc<Self>>, Json(payload): Json<GitStagePayload>) -> impl IntoResponse {
+        if payload.path != "." {
+            if let Err(e) = state.verify_contained_path(Path::new(&payload.path)) {
+                return (StatusCode::FORBIDDEN, e).into_response();
+            }
+        }
         let output = tokio::process::Command::new("git")
             .args(["add", "-A", "--", &payload.path])
             .current_dir(&state.workspace_root)
@@ -2481,6 +2664,11 @@ impl VisualIdeServer {
     }
 
     async fn handle_git_unstage(State(state): State<Arc<Self>>, Json(payload): Json<GitStagePayload>) -> impl IntoResponse {
+        if payload.path != "." {
+            if let Err(e) = state.verify_contained_path(Path::new(&payload.path)) {
+                return (StatusCode::FORBIDDEN, e).into_response();
+            }
+        }
         let output = tokio::process::Command::new("git")
             .args(["restore", "--staged", "--", &payload.path])
             .current_dir(&state.workspace_root)
@@ -2836,13 +3024,13 @@ impl VisualIdeServer {
     ) -> impl IntoResponse {
         let is_valid = match &state.auth_token {
             Some(t) => t == &payload.token,
-            None => true,
+            None => state.bind_addr.is_loopback(),
         };
 
         if is_valid {
-            (StatusCode::OK, Json(serde_json::json!({ "valid": true, "message": "Authentication verified" }))).into_response()
+            (StatusCode::OK, Json(serde_json::json!({ "valid": true, "authenticated": true, "message": "Authentication verified" }))).into_response()
         } else {
-            (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "valid": false, "error": "Invalid auth token" }))).into_response()
+            (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "valid": false, "authenticated": false, "error": "Invalid auth token" }))).into_response()
         }
     }
 
@@ -3158,7 +3346,10 @@ impl VisualIdeServer {
         State(state): State<Arc<Self>>,
         Json(req): Json<InlineEditStreamRequest>,
     ) -> impl IntoResponse {
-        let full_path = state.workspace_root.join(req.path.trim_start_matches('/'));
+        let full_path = match state.verify_contained_path(Path::new(&req.path)) {
+            Ok(p) => p,
+            Err(e) => return (StatusCode::FORBIDDEN, e).into_response(),
+        };
         let orig_content = match fs::read_to_string(&full_path).await {
             Ok(c) => c,
             Err(_) => String::new(),
@@ -3335,6 +3526,11 @@ impl VisualIdeServer {
                     if name.starts_with('.') || name == "target" || name == "node_modules" {
                         continue;
                     }
+                    if let Ok(ft) = entry.file_type().await {
+                        if ft.is_symlink() {
+                            continue;
+                        }
+                    }
                     if path.is_dir() {
                         stack.push(path);
                     } else if path.is_file() {
@@ -3360,7 +3556,10 @@ impl VisualIdeServer {
         State(state): State<Arc<Self>>,
         Json(req): Json<GitConflictResolveReq>,
     ) -> impl IntoResponse {
-        let full_path = state.workspace_root.join(req.path.trim_start_matches('/'));
+        let full_path = match state.verify_contained_path(Path::new(&req.path)) {
+            Ok(p) => p,
+            Err(e) => return (StatusCode::FORBIDDEN, e).into_response(),
+        };
         let content = match fs::read_to_string(&full_path).await {
             Ok(c) => c,
             Err(e) => return (
@@ -3688,7 +3887,10 @@ impl VisualIdeServer {
     ) -> impl IntoResponse {
         let mut file_content = String::new();
         if let Some(ref fp) = payload.file_path {
-            let full = state.workspace_root.join(fp.trim_start_matches('/'));
+            let full = match state.verify_contained_path(Path::new(fp)) {
+                Ok(p) => p,
+                Err(e) => return (StatusCode::FORBIDDEN, e).into_response(),
+            };
             if let Ok(c) = fs::read_to_string(&full).await {
                 file_content = c;
             }
@@ -4163,11 +4365,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_visual_ide_composer_plan() {
-        let tmp = tempfile::NamedTempFile::new().unwrap();
-        let path = tmp.path().to_string_lossy().to_string();
+        let ws = tempfile::tempdir().unwrap();
+        let server = Arc::new(VisualIdeServer::new(4178, ws.path().to_path_buf()));
+        let file = ws.path().join("sample.rs");
+        let path = file.to_string_lossy().to_string();
         tokio::fs::write(&path, "fn sample() {}").await.unwrap();
 
-        let resp = VisualIdeServer::handle_composer(Json(ComposerPayload {
+        let resp = VisualIdeServer::handle_composer(State(server), Json(ComposerPayload {
             prompt: "Add logging statement".to_string(),
             files: vec![path.clone()],
         })).await;
@@ -4544,5 +4748,37 @@ mod tests {
 
         let traversal_nested = server.verify_contained_path(Path::new("subdir/../../secret.key"));
         assert!(traversal_nested.is_err(), "Must reject nested traversal outside root");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_dangling_symlink_and_tab_commit_confinement() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let outside_dir = tempfile::tempdir().expect("outside");
+        let outside_target = outside_dir.path().join("nonexistent_escape.txt");
+        let symlink_path = temp_dir.path().join("escape_link");
+        std::os::unix::fs::symlink(&outside_target, &symlink_path).expect("symlink");
+
+        let server = Arc::new(VisualIdeServer::new(4173, temp_dir.path().to_path_buf()));
+        assert!(
+            server.verify_contained_path(Path::new("escape_link")).is_err(),
+            "Dangling symlink escaping workspace must be rejected"
+        );
+        assert!(
+            server.verify_contained_path(Path::new("escape_link/nested.txt")).is_err(),
+            "Path beneath dangling escaping symlink must be rejected"
+        );
+
+        let resp = VisualIdeServer::handle_tab_commit(
+            State(server),
+            Json(TabCommitPayload {
+                path: "../../outside.rs".to_string(),
+                original: "a".to_string(),
+                speculative: "b".to_string(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 }

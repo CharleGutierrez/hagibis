@@ -337,6 +337,298 @@ pub fn simd_l2_distance_sq(a: &[f32], b: &[f32]) -> f32 {
     total
 }
 
+/// 8-way unrolled AVX2 / Neon auto-vectorized SIMD dot product
+#[inline]
+pub fn simd_dot_product(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len(), "Vector dimensionality mismatch");
+    let len = a.len().min(b.len());
+    let chunks = len / 8;
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let mut s4 = 0.0f32;
+    let mut s5 = 0.0f32;
+    let mut s6 = 0.0f32;
+    let mut s7 = 0.0f32;
+
+    for i in 0..chunks {
+        let base = i * 8;
+        s0 += a[base] * b[base];
+        s1 += a[base + 1] * b[base + 1];
+        s2 += a[base + 2] * b[base + 2];
+        s3 += a[base + 3] * b[base + 3];
+        s4 += a[base + 4] * b[base + 4];
+        s5 += a[base + 5] * b[base + 5];
+        s6 += a[base + 6] * b[base + 6];
+        s7 += a[base + 7] * b[base + 7];
+    }
+
+    let mut total = (s0 + s1) + (s2 + s3) + (s4 + s5) + (s6 + s7);
+    for i in (chunks * 8)..len {
+        total += a[i] * b[i];
+    }
+    total
+}
+
+/// Compact sparse top-k coordinate entry for low-bandwidth AST gossip sketches
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SparseSketchEntry {
+    pub index: u16,
+    pub value: i8,
+}
+
+/// Compressed Q8 (int8) quantized AST vector embedding with scale factor and sparse top-k sketch.
+///
+/// Enables 4x wire/memory compression (`f32` -> `i8` + `scale`) and ultra-compact sparse top-k
+/// sketch transfer for P2P cognitive gossip while preserving high-accuracy cosine/dot scoring.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct QuantizedAstEmbedding {
+    pub dimension: usize,
+    pub scale: f32,
+    pub q8_values: Vec<i8>,
+    pub sparse_top_k: Vec<SparseSketchEntry>,
+    pub ast_digest_blake3: String,
+}
+
+impl QuantizedAstEmbedding {
+    /// Quantize a dense `f32` embedding into symmetric `Q8` int8 (`[-127, 127]`) plus sparse top-k sketch
+    pub fn quantize(embedding: &[f32], sparse_k: usize) -> Self {
+        let dim = embedding.len();
+        let max_abs = embedding
+            .iter()
+            .fold(0.0f32, |acc, &v| acc.max(v.abs()));
+        let scale = if max_abs > 1e-12 { max_abs / 127.0 } else { 1.0 };
+
+        let mut q8_values = Vec::with_capacity(dim);
+        let mut ranked: Vec<(u16, i8, u8)> = Vec::with_capacity(dim);
+
+        for (idx, &val) in embedding.iter().enumerate() {
+            let q = (val / scale).round().clamp(-127.0, 127.0) as i8;
+            q8_values.push(q);
+            if q != 0 && idx <= u16::MAX as usize {
+                ranked.push((idx as u16, q, q.unsigned_abs()));
+            }
+        }
+
+        ranked.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        let sparse_top_k: Vec<SparseSketchEntry> = ranked
+            .into_iter()
+            .take(sparse_k.min(dim))
+            .map(|(index, value, _)| SparseSketchEntry { index, value })
+            .collect();
+
+        let mut out = Self {
+            dimension: dim,
+            scale,
+            q8_values,
+            sparse_top_k,
+            ast_digest_blake3: String::new(),
+        };
+        out.ast_digest_blake3 = out.compute_embedding_blake3();
+        out
+    }
+
+    /// Quantize with an explicit canonical AST BLAKE3 digest bound to source/error context
+    pub fn quantize_with_digest(
+        embedding: &[f32],
+        sparse_k: usize,
+        ast_digest_blake3: impl Into<String>,
+    ) -> Self {
+        let mut q = Self::quantize(embedding, sparse_k);
+        let provided = ast_digest_blake3.into();
+        if !provided.is_empty() {
+            q.ast_digest_blake3 = provided;
+        }
+        q
+    }
+
+    /// Computes deterministic BLAKE3 digest over dimension, scale, Q8 values, and sparse top-k sketch
+    pub fn compute_embedding_blake3(&self) -> String {
+        let mut bytes = Vec::with_capacity(16 + self.q8_values.len() + self.sparse_top_k.len() * 3);
+        bytes.extend_from_slice(&(self.dimension as u64).to_le_bytes());
+        bytes.extend_from_slice(&self.scale.to_le_bytes());
+        for &q in &self.q8_values {
+            bytes.push(q as u8);
+        }
+        for entry in &self.sparse_top_k {
+            bytes.extend_from_slice(&entry.index.to_le_bytes());
+            bytes.push(entry.value as u8);
+        }
+        to_hex_string(&blake3_hash(&bytes))
+    }
+
+    /// Returns a compact wire sketch stripping dense `q8_values` while preserving `sparse_top_k`
+    pub fn to_compact_wire_sketch(&self) -> Self {
+        Self {
+            dimension: self.dimension,
+            scale: self.scale,
+            q8_values: Vec::new(),
+            sparse_top_k: self.sparse_top_k.clone(),
+            ast_digest_blake3: self.ast_digest_blake3.clone(),
+        }
+    }
+
+    /// Whether this embedding carries only the sparse top-k wire sketch
+    pub fn is_sketch_only(&self) -> bool {
+        self.q8_values.is_empty() && !self.sparse_top_k.is_empty()
+    }
+
+    /// Decompress Q8 (or sparse top-k sketch fallback) back into dense `f32` vector
+    pub fn decompress_to_f32(&self) -> Vec<f32> {
+        if !self.q8_values.is_empty() {
+            return self
+                .q8_values
+                .iter()
+                .map(|&q| (q as f32) * self.scale)
+                .collect();
+        }
+        let mut out = vec![0.0f32; self.dimension];
+        for entry in &self.sparse_top_k {
+            let idx = entry.index as usize;
+            if idx < self.dimension {
+                out[idx] = (entry.value as f32) * self.scale;
+            }
+        }
+        out
+    }
+
+    /// SIMD dot product against a dense `f32` query vector
+    pub fn dot_product_f32(&self, query_f32: &[f32]) -> f32 {
+        if query_f32.len() != self.dimension || self.dimension == 0 {
+            return 0.0;
+        }
+        if !self.q8_values.is_empty() {
+            let decompressed = self.decompress_to_f32();
+            simd_dot_product(&decompressed, query_f32)
+        } else {
+            let mut dot = 0.0f32;
+            for entry in &self.sparse_top_k {
+                let idx = entry.index as usize;
+                if idx < query_f32.len() {
+                    dot += ((entry.value as f32) * self.scale) * query_f32[idx];
+                }
+            }
+            dot
+        }
+    }
+
+    /// Cosine similarity against a dense `f32` query vector (uses SIMD cosine when dense Q8 is present)
+    pub fn cosine_similarity_f32(&self, query_f32: &[f32]) -> f32 {
+        if query_f32.len() != self.dimension || self.dimension == 0 {
+            return 0.0;
+        }
+        if !self.q8_values.is_empty() {
+            let decompressed = self.decompress_to_f32();
+            simd_cosine_similarity(&decompressed, query_f32)
+        } else {
+            let mut dot = 0.0f32;
+            let mut norm_sparse_sq = 0.0f32;
+            for entry in &self.sparse_top_k {
+                let idx = entry.index as usize;
+                if idx < query_f32.len() {
+                    let v = (entry.value as f32) * self.scale;
+                    dot += v * query_f32[idx];
+                    norm_sparse_sq += v * v;
+                }
+            }
+            let norm_q_sq: f32 = query_f32.iter().map(|&x| x * x).sum();
+            let denom = norm_sparse_sq.sqrt() * norm_q_sq.sqrt();
+            if denom > 1e-9 {
+                (dot / denom).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        }
+    }
+
+    /// Integer-domain Q8 cosine similarity (falls back to sparse sketch cosine if either side is sketch-only)
+    pub fn cosine_similarity_q8(&self, other: &QuantizedAstEmbedding) -> f32 {
+        if self.dimension != other.dimension || self.dimension == 0 {
+            return 0.0;
+        }
+        if !self.q8_values.is_empty() && !other.q8_values.is_empty() {
+            let mut dot = 0i64;
+            let mut na = 0i64;
+            let mut nb = 0i64;
+            for (&a, &b) in self.q8_values.iter().zip(other.q8_values.iter()) {
+                let ai = a as i64;
+                let bi = b as i64;
+                dot += ai * bi;
+                na += ai * ai;
+                nb += bi * bi;
+            }
+            let denom = (na as f64).sqrt() * (nb as f64).sqrt();
+            if denom > 1e-9 {
+                ((dot as f64) / denom).clamp(-1.0, 1.0) as f32
+            } else {
+                0.0
+            }
+        } else if !self.q8_values.is_empty() {
+            let dense = self.decompress_to_f32();
+            other.cosine_similarity_f32(&dense)
+        } else if !other.q8_values.is_empty() {
+            let dense = other.decompress_to_f32();
+            self.cosine_similarity_f32(&dense)
+        } else {
+            self.sparse_sketch_cosine(other)
+        }
+    }
+
+    /// Sparse top-k sketch cosine similarity for compact wire gossip comparison
+    pub fn sparse_sketch_cosine(&self, other: &QuantizedAstEmbedding) -> f32 {
+        if self.dimension != other.dimension || self.dimension == 0 {
+            return 0.0;
+        }
+        let other_map: HashMap<u16, i32> = other
+            .sparse_top_k
+            .iter()
+            .map(|e| (e.index, e.value as i32))
+            .collect();
+        let mut dot = 0i64;
+        let mut na = 0i64;
+        for e in &self.sparse_top_k {
+            let av = e.value as i64;
+            na += av * av;
+            if let Some(&bv) = other_map.get(&e.index) {
+                dot += av * (bv as i64);
+            }
+        }
+        let nb: i64 = other
+            .sparse_top_k
+            .iter()
+            .map(|e| {
+                let v = e.value as i64;
+                v * v
+            })
+            .sum();
+        let denom = (na as f64).sqrt() * (nb as f64).sqrt();
+        if denom > 1e-9 {
+            ((dot as f64) / denom).clamp(-1.0, 1.0) as f32
+        } else {
+            0.0
+        }
+    }
+
+    /// Converts decompressed embedding into a `VectorRecord` for LanceDB `.vec` shard persistence
+    pub fn to_vector_record(
+        &self,
+        id: impl Into<String>,
+        text: impl Into<String>,
+        partition: impl Into<String>,
+    ) -> VectorRecord {
+        VectorRecord::new(id, self.decompress_to_f32())
+            .with_text(text)
+            .with_partition(partition)
+            .with_metadata(serde_json::json!({
+                "quantized_q8": true,
+                "scale": self.scale,
+                "sparse_k": self.sparse_top_k.len(),
+                "ast_digest_blake3": self.ast_digest_blake3,
+            }))
+    }
+}
+
 /// Vector record stored in Lance columnar format
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VectorRecord {
@@ -1644,5 +1936,42 @@ mod tests {
 
         assert_eq!(recalled.len(), 1);
         assert!(recalled[0].text.contains("Refactor compiler AST parser"));
+    }
+
+    #[test]
+    fn test_quantized_ast_embedding_q8_and_sparse_sketch() {
+        let mut emb = vec![0.0f32; 128];
+        for (i, v) in emb.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.17).sin() * if i % 7 == 0 { 1.8 } else { 0.35 };
+        }
+        let norm: f32 = emb.iter().map(|x| x * x).sum::<f32>().sqrt();
+        for v in &mut emb {
+            *v /= norm;
+        }
+
+        let q = QuantizedAstEmbedding::quantize(&emb, 16);
+        assert_eq!(q.dimension, 128);
+        assert_eq!(q.q8_values.len(), 128);
+        assert_eq!(q.sparse_top_k.len(), 16);
+        assert_eq!(q.ast_digest_blake3.len(), 64);
+
+        let decompressed = q.decompress_to_f32();
+        assert_eq!(decompressed.len(), 128);
+
+        let cos_full = q.cosine_similarity_f32(&emb);
+        assert!(cos_full > 0.995, "Q8 roundtrip cosine should exceed 0.995, got {cos_full}");
+
+        let dot_q = q.dot_product_f32(&emb);
+        let dot_exact = simd_dot_product(&emb, &emb);
+        assert!((dot_q - dot_exact).abs() < 0.05);
+
+        let sketch = q.to_compact_wire_sketch();
+        assert!(sketch.is_sketch_only());
+        assert!(sketch.q8_values.is_empty());
+        let cos_sketch = sketch.cosine_similarity_f32(&emb);
+        assert!(cos_sketch > 0.65, "Top-16 sketch cosine should stay high, got {cos_sketch}");
+
+        let cos_q8 = q.cosine_similarity_q8(&q);
+        assert!(cos_q8 > 0.999);
     }
 }

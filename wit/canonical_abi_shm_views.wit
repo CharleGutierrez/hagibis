@@ -303,6 +303,98 @@ interface canonical-abi-types {
         quarantined: bool,
     }
 
+    /// Arrow/FlatBuffers-compatible primitive and nested columnar field types
+    enum columnar-field-type {
+        u8-type,
+        i32-type,
+        u32-type,
+        i64-type,
+        u64-type,
+        f32-type,
+        f64-type,
+        utf8-type,
+        binary-type,
+        tensor-f32-type,
+        ast-token-type,
+        bool-type,
+    }
+
+    /// Arrow-compatible LSB-first bit-packed validity bitmap over shared memory
+    record validity-bitmap {
+        bit-count: u32,
+        null-count: u32,
+        data-slice: canonical-memory-slice,
+    }
+
+    /// Arrow-compatible u32 offsets buffer for variable-length UTF-8/binary columns
+    record offsets-buffer {
+        offset-count: u32,
+        data-slice: canonical-memory-slice,
+    }
+
+    /// 64-byte aligned value data slice for zero-copy SIMD / NPU columnar access
+    record columnar-value-slice {
+        alignment-bytes: u32,
+        byte-len: u64,
+        data-slice: canonical-memory-slice,
+    }
+
+    /// Fixed-width descriptor for a single Arrow/FlatBuffers column inside a record batch
+    record columnar-field-descriptor {
+        field-name-hash: u64,
+        field-type: columnar-field-type,
+        flags: u32,
+        null-count: u32,
+        element-count: u32,
+        validity: option<validity-bitmap>,
+        offsets: option<offsets-buffer>,
+        values: columnar-value-slice,
+        crc32c: u32,
+    }
+
+    /// 128-byte, 64-byte aligned zero-copy Columnar Record Batch Header ("HGBCOL01")
+    record columnar-record-batch-header {
+        magic: u64,
+        version: u32,
+        flags: u32,
+        batch-id: u64,
+        sequence-number: u64,
+        timestamp-ns: u64,
+        num-rows: u32,
+        num-fields: u32,
+        fields-offset: u32,
+        payload-offset: u32,
+        total-bytes: u32,
+        header-crc32c: u32,
+        payload-crc32c: u32,
+        schema-hash: u32,
+        payload-blake3: list<u8>,
+    }
+
+    /// Zero-copy 64-byte aligned columnar tensor frame for NPU/SIMD pipelines
+    record columnar-tensor-frame {
+        header: columnar-record-batch-header,
+        tensor-id: u64,
+        dtype: tensor-data-type,
+        shape: list<u64>,
+        strides: list<u64>,
+        device-target: npu-device-target,
+        aligned-data: columnar-value-slice,
+    }
+
+    /// Zero-copy columnar AST token batch eliminating JSON/string serialization
+    record columnar-ast-token-batch {
+        header: columnar-record-batch-header,
+        token-count: u32,
+        token-ids: columnar-value-slice,
+        node-kinds: columnar-value-slice,
+        span-starts: columnar-value-slice,
+        span-ends: columnar-value-slice,
+        lexeme-offsets: offsets-buffer,
+        lexeme-utf8: columnar-value-slice,
+        validity: option<validity-bitmap>,
+    }
+
     /// Error variants encountered during zero-copy ABI view management
     variant abi-error {
         out-of-bounds(string),
@@ -613,6 +705,37 @@ interface wit-boundary-enforcer {
     verify-all-live-canaries: func() -> result<u32, abi-error>;
 }
 
+/// Zero-copy Arrow/FlatBuffers columnar IPC pipeline bypassing JSON/serde serialization
+interface columnar-abi-pipeline {
+    use canonical-abi-types.{
+        abi-error,
+        canonical-memory-slice,
+        columnar-record-batch-header,
+        columnar-field-descriptor,
+        columnar-tensor-frame,
+        columnar-ast-token-batch,
+    };
+
+    /// Dispatch a 64-byte aligned columnar record batch over shared memory
+    dispatch-columnar-batch: func(
+        header: columnar-record-batch-header,
+        fields: list<columnar-field-descriptor>,
+        backing-slice: canonical-memory-slice,
+    ) -> result<u64, abi-error>;
+
+    /// Zero-copy borrow a columnar record batch header and field table from mapped SHM
+    borrow-columnar-batch: func(backing-slice: canonical-memory-slice) -> result<columnar-record-batch-header, abi-error>;
+
+    /// Dispatch a 64-byte aligned columnar tensor frame to NPU/SIMD pipelines
+    dispatch-tensor-frame: func(frame: columnar-tensor-frame) -> result<u64, abi-error>;
+
+    /// Dispatch a zero-copy columnar AST token batch
+    dispatch-ast-token-batch: func(batch: columnar-ast-token-batch) -> result<u64, abi-error>;
+
+    /// Verify CRC32C and BLAKE3 frame integrity across a mapped columnar batch slice
+    verify-batch-integrity: func(backing-slice: canonical-memory-slice) -> result<bool, abi-error>;
+}
+
 /// The Hagibis Canonical Interop World
 world canonical-interop {
     import canonical-abi-shm;
@@ -624,6 +747,7 @@ world canonical-interop {
     import io-uring-shm-bridge;
     import wasm-npu-streaming-pipeline;
     import wit-boundary-enforcer;
+    import columnar-abi-pipeline;
     export canonical-abi-shm;
     export capability-checker;
     export dynamic-capability-manager;
@@ -633,4 +757,5 @@ world canonical-interop {
     export io-uring-shm-bridge;
     export wasm-npu-streaming-pipeline;
     export wit-boundary-enforcer;
+    export columnar-abi-pipeline;
 }

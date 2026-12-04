@@ -2064,6 +2064,7 @@ dependencies = [
 name = "hgb-daemon"
 version = "1.0.0"
 dependencies = [
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "bincode",

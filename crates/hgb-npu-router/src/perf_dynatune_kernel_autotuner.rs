@@ -30,6 +30,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use hgb_core::pgo_bolt_feedback_loop::{
+    global_mojo_npu_pgo_policy, HostPmuTelemetrySample, MojoPgoPolicyAction,
+    MojoPgoPolicyEvaluation, RealHostPmuSampler, ToolchainCapabilities,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
@@ -1190,6 +1194,99 @@ impl WasmKernelSpecializer {
             tk = tuning.tile_size_k,
         )
     }
+
+    /// Combines static hardware profile with real host PMU counters via Mojo NPU
+    /// `hgb_mojo_eval_pmu_pgo_policy` to dynamically specialize tile size and unroll factor.
+    pub fn select_tuning_parameters_from_pmu(
+        workload: WorkloadKind,
+        profile: &HostHardwareProfile,
+        pmu: &HostPmuTelemetrySample,
+        p99_latency_ms: f64,
+        queue_depth: usize,
+        has_merged_profdata: bool,
+        has_bolt_tool: bool,
+    ) -> (KernelTuningParameters, MojoPgoPolicyEvaluation) {
+        let mut tuning = Self::select_tuning_parameters(workload, profile);
+        let policy = global_mojo_npu_pgo_policy().evaluate_pmu_policy(
+            pmu,
+            p99_latency_ms,
+            queue_depth,
+            has_merged_profdata,
+            has_bolt_tool,
+        );
+
+        let mojo_unroll = (policy.recommended_unroll_factor.max(2) as usize).min(16);
+        let mojo_tile = (policy.recommended_tile_size.max(16) as usize).min(64);
+        tuning.unroll_factor = tuning.unroll_factor.min(mojo_unroll).max(2);
+        tuning.tile_size_m = tuning.tile_size_m.min(mojo_tile).max(16);
+        tuning.tile_size_n = tuning.tile_size_n.min(mojo_tile).max(16);
+        tuning.tile_size_k = tuning.tile_size_k.min(mojo_tile).max(16);
+        if pmu.icache_miss_rate_pct >= 12.0 || policy.action == MojoPgoPolicyAction::ApplyBoltLayout {
+            tuning.prefetch_distance_cache_lines = tuning.prefetch_distance_cache_lines.min(2);
+        }
+
+        (tuning, policy)
+    }
+
+    /// Samples live Linux PMU counters, routes through Mojo NPU policy kernel, and compiles
+    /// a hardware-specialized WebAssembly v1 kernel with live-adapted tiling/unrolling.
+    pub fn autotune_from_live_pmu(
+        workload: WorkloadKind,
+        profile: &HostHardwareProfile,
+        p99_latency_ms: f64,
+        queue_depth: usize,
+    ) -> Result<DynatunePmuAutotuneDecision> {
+        let pmu_sample = RealHostPmuSampler::sample_host_pmu();
+        let toolchain = ToolchainCapabilities::detect();
+        let (tuning, mojo_policy) = Self::select_tuning_parameters_from_pmu(
+            workload,
+            profile,
+            &pmu_sample,
+            p99_latency_ms,
+            queue_depth,
+            toolchain.has_llvm_profdata,
+            toolchain.has_llvm_bolt,
+        );
+
+        let wasm_bytecode = Self::generate_wasm_v1_bytecode(workload, &tuning);
+        let wat_disassembly = Self::generate_wat_disassembly(workload, &tuning);
+        let compilation_fingerprint = blake3::hash(&wasm_bytecode).to_hex().to_string();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+
+        let specialized_kernel = SpecializedWasmKernel {
+            workload_kind: workload,
+            tuning_parameters: tuning.clone(),
+            wasm_bytecode,
+            wat_disassembly,
+            estimated_throughput_gflops: profile.single_core_gemm_gflops,
+            compilation_fingerprint,
+            compilation_timestamp_ms: now_ms,
+        };
+        specialized_kernel.validate_wasm_bytecode()?;
+
+        Ok(DynatunePmuAutotuneDecision {
+            workload_kind: workload,
+            pmu_sample,
+            mojo_policy,
+            toolchain,
+            tuning_parameters: tuning,
+            specialized_kernel,
+        })
+    }
+}
+
+/// Complete live PMU -> Mojo NPU -> WASM JIT autotuning decision report
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DynatunePmuAutotuneDecision {
+    pub workload_kind: WorkloadKind,
+    pub pmu_sample: HostPmuTelemetrySample,
+    pub mojo_policy: MojoPgoPolicyEvaluation,
+    pub toolchain: ToolchainCapabilities,
+    pub tuning_parameters: KernelTuningParameters,
+    pub specialized_kernel: SpecializedWasmKernel,
 }
 
 /// Helper to write variable-length unsigned integers (LEB128)
@@ -1338,5 +1435,43 @@ mod tests {
         let sig_path = file_path.with_extension("blake3");
         fs::write(&sig_path, b"corrupted_bad_hash_signature").unwrap();
         assert!(HostHardwareProfile::load_from_disk(&file_path).is_err());
+    }
+
+    #[test]
+    fn test_live_pmu_mojo_npu_dynatune_autotuning() {
+        let profile = HardwareMicroBenchmarker::run_boot_profiling();
+        let decision = WasmKernelSpecializer::autotune_from_live_pmu(
+            WorkloadKind::GemmFp32,
+            &profile,
+            45.0,
+            2,
+        )
+        .expect("live PMU autotuning");
+
+        assert!(!decision.pmu_sample.pmu_source.is_empty());
+        assert!(decision.mojo_policy.is_mojo_accelerated);
+        assert!(decision.specialized_kernel.validate_wasm_bytecode().unwrap());
+
+        // Under high L1-icache thrashing & thermal pressure, Mojo policy recommends BOLT + smaller tile
+        let mut stressed_pmu = decision.pmu_sample.clone();
+        stressed_pmu.icache_miss_rate_pct = 16.0;
+        stressed_pmu.branch_mispredict_pct = 9.5;
+        stressed_pmu.ipc = 0.7;
+        stressed_pmu.cpu_temp_c = 86.0;
+
+        let (stressed_tuning, stressed_policy) =
+            WasmKernelSpecializer::select_tuning_parameters_from_pmu(
+                WorkloadKind::GemmFp32,
+                &profile,
+                &stressed_pmu,
+                210.0,
+                14,
+                true,
+                true,
+            );
+        assert!(stressed_policy.is_mojo_accelerated);
+        assert_eq!(stressed_policy.action, MojoPgoPolicyAction::ApplyBoltLayout);
+        assert_eq!(stressed_tuning.unroll_factor, 2);
+        assert_eq!(stressed_tuning.tile_size_m, 16);
     }
 }

@@ -29,6 +29,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
+use wasmtime::{
+    Caller, Config as WasmtimeConfig, Engine, Instance, InstanceAllocationStrategy, InstancePre,
+    Linker, Module, OptLevel, PoolingAllocationConfig, Store, StoreLimits, StoreLimitsBuilder, Val,
+};
 
 use hgb_core::error::{HgbError, Result};
 use hgb_core::firecracker_microvm_pipeline::{
@@ -54,6 +58,39 @@ pub const DEFAULT_DAEMON_TICK_MS: u64 = 50;
 
 /// Target sub-millisecond checkout SLA threshold in microseconds
 pub const SUB_MILLISECOND_TARGET_US: u64 = 1_000;
+
+/// Default instruction fuel budget allocated to pre-warmed Wasmtime slots
+pub const DEFAULT_WASM_SLOT_FUEL_LIMIT: u64 = 15_000_000;
+
+/// Default linear memory page cap for pre-warmed Wasmtime slots (256 * 64 KiB = 16 MiB)
+pub const DEFAULT_WASM_SLOT_MAX_PAGES: u32 = 256;
+
+/// Default epoch deadline ticks for Wasmtime epoch interruption
+pub const DEFAULT_WASM_EPOCH_DEADLINE_TICKS: u64 = 500;
+
+/// Default zero-state WAT module pre-warmed for Wasmtime sandbox slots when no custom module is registered
+pub const DEFAULT_ZERO_STATE_WASM_WAT: &str = r#"
+(module
+    (memory (export "memory") 1)
+    (global $invocations (export "invocations") (mut i32) (i32.const 0))
+    (func (export "ping") (result i32)
+        i32.const 1
+    )
+    (func (export "run") (result i32)
+        (global.set $invocations (i32.add (global.get $invocations) (i32.const 1)))
+        (i32.store (i32.const 0) (global.get $invocations))
+        (i32.const 42)
+    )
+    (func (export "bump_state") (param i32) (result i32)
+        (global.set $invocations (i32.add (global.get $invocations) (local.get 0)))
+        (i32.store (i32.const 0) (global.get $invocations))
+        (global.get $invocations)
+    )
+    (func (export "read_state") (result i32)
+        (i32.load (i32.const 0))
+    )
+)
+"#;
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -933,6 +970,14 @@ pub struct WarmPoolConfig {
     pub provision_runner_jails: bool,
     pub verify_overlay_during_prewarm: bool,
     pub cleanup_pool_dir_on_drop: bool,
+    pub enable_wasm_pooling: bool,
+    pub wasm_fuel_limit: u64,
+    pub wasm_max_memory_pages: u32,
+    pub wasm_epoch_deadline_ticks: u64,
+    pub min_wasm_slots_per_profile: usize,
+    pub max_wasm_slots_per_profile: usize,
+    pub max_total_wasm_slots: usize,
+    pub wasm_initial_profiles: Vec<WorkloadProfile>,
 }
 
 impl WarmPoolConfig {
@@ -953,6 +998,14 @@ impl WarmPoolConfig {
             provision_runner_jails: true,
             verify_overlay_during_prewarm: true,
             cleanup_pool_dir_on_drop: true,
+            enable_wasm_pooling: true,
+            wasm_fuel_limit: DEFAULT_WASM_SLOT_FUEL_LIMIT,
+            wasm_max_memory_pages: DEFAULT_WASM_SLOT_MAX_PAGES,
+            wasm_epoch_deadline_ticks: DEFAULT_WASM_EPOCH_DEADLINE_TICKS,
+            min_wasm_slots_per_profile: 2,
+            max_wasm_slots_per_profile: 8,
+            max_total_wasm_slots: 64,
+            wasm_initial_profiles: vec![WorkloadProfile::WasmAstComponent],
         }
     }
 
@@ -995,6 +1048,199 @@ impl WarmPoolConfig {
         self.predictive_top_k = top_k;
         self
     }
+
+    pub fn with_wasm_pooling(mut self, enabled: bool) -> Self {
+        self.enable_wasm_pooling = enabled;
+        self
+    }
+
+    pub fn with_wasm_fuel_limit(mut self, fuel_limit: u64) -> Self {
+        self.wasm_fuel_limit = fuel_limit.max(1_000);
+        self
+    }
+
+    pub fn with_wasm_max_memory_pages(mut self, max_pages: u32) -> Self {
+        self.wasm_max_memory_pages = max_pages.clamp(1, 2048);
+        self
+    }
+
+    pub fn with_wasm_epoch_deadline_ticks(mut self, ticks: u64) -> Self {
+        self.wasm_epoch_deadline_ticks = ticks.max(1);
+        self
+    }
+
+    pub fn with_min_wasm_slots_per_profile(mut self, count: usize) -> Self {
+        self.min_wasm_slots_per_profile = count;
+        self
+    }
+
+    pub fn with_max_wasm_slots_per_profile(mut self, count: usize) -> Self {
+        self.max_wasm_slots_per_profile = count.max(1);
+        self
+    }
+
+    pub fn with_max_total_wasm_slots(mut self, count: usize) -> Self {
+        self.max_total_wasm_slots = count.max(1);
+        self
+    }
+
+    pub fn with_wasm_initial_profiles(mut self, profiles: Vec<WorkloadProfile>) -> Self {
+        self.wasm_initial_profiles = profiles;
+        self
+    }
+}
+
+/// Execution runtime backed by the unified ephemeral sandbox warm pool
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UnifiedSandboxRuntime {
+    FirecrackerMicroVm,
+    WasmComponent,
+}
+
+impl UnifiedSandboxRuntime {
+    pub fn as_key(&self) -> &'static str {
+        match self {
+            Self::FirecrackerMicroVm => "firecracker_microvm",
+            Self::WasmComponent => "wasm_component",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "wasm_component" | "wasm" | "wasmtime" => Self::WasmComponent,
+            _ => Self::FirecrackerMicroVm,
+        }
+    }
+
+    pub fn preferred_for_profile(profile: &WorkloadProfile) -> Self {
+        match profile {
+            WorkloadProfile::WasmAstComponent => Self::WasmComponent,
+            _ => Self::FirecrackerMicroVm,
+        }
+    }
+}
+
+impl fmt::Display for UnifiedSandboxRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.as_key())
+    }
+}
+
+/// Captured global value stored inside a clean Wasmtime zero-state snapshot
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum WasmGlobalSnapshotVal {
+    I32(i32),
+    I64(i64),
+    F32(u32),
+    F64(u64),
+}
+
+impl WasmGlobalSnapshotVal {
+    fn from_val(val: Val) -> Option<Self> {
+        match val {
+            Val::I32(v) => Some(Self::I32(v)),
+            Val::I64(v) => Some(Self::I64(v)),
+            Val::F32(v) => Some(Self::F32(v)),
+            Val::F64(v) => Some(Self::F64(v)),
+            _ => None,
+        }
+    }
+
+    fn to_val(&self) -> Val {
+        match self {
+            Self::I32(v) => Val::I32(*v),
+            Self::I64(v) => Val::I64(*v),
+            Self::F32(v) => Val::F32(*v),
+            Self::F64(v) => Val::F64(*v),
+        }
+    }
+}
+
+/// Serializable metadata describing a pre-warmed Wasmtime sandbox slot and its clean snapshot image
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WasmWarmSlotMetadata {
+    pub module_hash: String,
+    pub module_name: String,
+    pub memory_pages: u32,
+    pub clean_snapshot_bytes: usize,
+    pub clean_snapshot_blake3: String,
+    pub fuel_budget: u64,
+    pub pooling_allocator_active: bool,
+    pub reset_count: u64,
+    pub exported_functions: Vec<String>,
+    pub has_unexported_globals: bool,
+}
+
+/// Unified pre-warmed sandbox slot covering both Firecracker/Landlock microVMs and Wasmtime slots
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnifiedWarmSlot {
+    pub slot_id: String,
+    pub runtime: UnifiedSandboxRuntime,
+    pub profile: WorkloadProfile,
+    pub created_at_ms: u64,
+    pub prewarm_duration_us: u64,
+    pub microvm_slot: Option<WarmMicrovmSlot>,
+    pub wasm_slot: Option<WasmWarmSlotMetadata>,
+}
+
+/// Receipt returned immediately by `checkout_unified_slot` or `try_checkout_unified_slot_fast`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnifiedCheckoutReceipt {
+    pub slot: UnifiedWarmSlot,
+    pub runtime: UnifiedSandboxRuntime,
+    pub warm_hit: bool,
+    pub checkout_latency_us: u64,
+    pub snapshot_reset_us: u64,
+    pub predicted_neighbors: Vec<PredictedWorkloadDemand>,
+    pub predictive_prewarm_triggered: Vec<WorkloadProfile>,
+}
+
+/// Outcome returned from executing a Wasm entrypoint on a pre-warmed Wasmtime slot
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WasmSlotExecutionOutcome {
+    pub checkout_receipt: UnifiedCheckoutReceipt,
+    pub entrypoint: String,
+    pub exit_code: i32,
+    pub return_values: Vec<i64>,
+    pub output_payload: Vec<u8>,
+    pub fuel_consumed: u64,
+    pub execution_latency_us: u64,
+    pub snapshot_reset_us: u64,
+    pub total_latency_us: u64,
+    pub trap_intercepted: bool,
+    pub error_diagnostic: Option<String>,
+    pub recycled: bool,
+    pub clean_zero_state_verified: bool,
+}
+
+/// Unified telemetry metrics covering both Firecracker microVM and Wasmtime warm pools
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnifiedWarmPoolMetrics {
+    pub microvm_warm_slots: usize,
+    pub wasm_warm_slots: usize,
+    pub total_warm_slots: usize,
+    pub slots_by_profile: HashMap<String, usize>,
+    pub wasm_slots_by_profile: HashMap<String, usize>,
+    pub microvm_warm_hits: u64,
+    pub microvm_cold_misses: u64,
+    pub wasm_warm_hits: u64,
+    pub wasm_cold_misses: u64,
+    pub total_warm_hits: u64,
+    pub total_cold_misses: u64,
+    pub microvm_hit_ratio: f64,
+    pub wasm_hit_ratio: f64,
+    pub combined_hit_ratio: f64,
+    pub avg_microvm_checkout_us: f64,
+    pub avg_wasm_checkout_us: f64,
+    pub avg_combined_checkout_us: f64,
+    pub avg_wasm_snapshot_reset_us: f64,
+    pub wasm_snapshot_resets_total: u64,
+    pub wasm_pooling_allocator_active: bool,
+    pub predictive_prewarms_microvm: u64,
+    pub predictive_prewarms_wasm: u64,
+    pub top_predictions: Vec<PredictedWorkloadDemand>,
+    pub sqlite_graph_edges: usize,
+    pub daemon_running: bool,
 }
 
 /// Pre-warmed Firecracker / RAM-CoW microVM execution slot ready for sub-millisecond checkout
@@ -1097,8 +1343,70 @@ impl Drop for WarmPoolDaemonHandle {
 }
 
 // ============================================================================
-// 4. Real Pre-Warmed Predictive MicroVM Pool & Daemon
+// 4. Real Pre-Warmed Unified MicroVM + Wasmtime Pool & Daemon
 // ============================================================================
+
+struct WasmSlotHostState {
+    limits: StoreLimits,
+    logs: Vec<String>,
+    kv: HashMap<String, Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+struct WasmZeroStateSnapshot {
+    module_hash: String,
+    initial_pages: u32,
+    memory_bytes: Vec<u8>,
+    globals: Vec<(String, WasmGlobalSnapshotVal)>,
+    blake3_digest: String,
+    has_unexported_globals: bool,
+    exported_functions: Vec<String>,
+}
+
+impl WasmZeroStateSnapshot {
+    fn compute_digest(
+        module_hash: &str,
+        initial_pages: u32,
+        memory_bytes: &[u8],
+        globals: &[(String, WasmGlobalSnapshotVal)],
+    ) -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"hgb-wasm-zero-state-v1:");
+        hasher.update(module_hash.as_bytes());
+        hasher.update(&initial_pages.to_le_bytes());
+        hasher.update(&(memory_bytes.len() as u64).to_le_bytes());
+        hasher.update(memory_bytes);
+        for (name, val) in globals {
+            hasher.update(name.as_bytes());
+            match val {
+                WasmGlobalSnapshotVal::I32(v) => hasher.update(&v.to_le_bytes()),
+                WasmGlobalSnapshotVal::I64(v) => hasher.update(&v.to_le_bytes()),
+                WasmGlobalSnapshotVal::F32(v) => hasher.update(&v.to_le_bytes()),
+                WasmGlobalSnapshotVal::F64(v) => hasher.update(&v.to_le_bytes()),
+            };
+        }
+        hasher.finalize().to_hex().to_string()
+    }
+}
+
+struct CompiledWasmEntry {
+    module_hash: String,
+    module_name: String,
+    #[allow(dead_code)]
+    module: Module,
+    instance_pre: InstancePre<WasmSlotHostState>,
+    snapshot: Arc<WasmZeroStateSnapshot>,
+}
+
+struct PooledWasmSlot {
+    metadata: UnifiedWarmSlot,
+    store: Store<WasmSlotHostState>,
+    instance: Instance,
+    compiled: Arc<CompiledWasmEntry>,
+    is_clean_zero_state: bool,
+    last_trapped: bool,
+    reset_count: u64,
+}
 
 struct PoolSlotStorage {
     queues: HashMap<WorkloadProfile, VecDeque<WarmMicrovmSlot>>,
@@ -1118,6 +1426,309 @@ impl PoolSlotStorage {
     }
 }
 
+struct WasmPoolSlotStorage {
+    queues: HashMap<WorkloadProfile, VecDeque<PooledWasmSlot>>,
+    last_checked_out_profile: Option<WorkloadProfile>,
+}
+
+impl WasmPoolSlotStorage {
+    fn new() -> Self {
+        Self {
+            queues: HashMap::new(),
+            last_checked_out_profile: None,
+        }
+    }
+
+    fn total_len(&self) -> usize {
+        self.queues.values().map(|q| q.len()).sum()
+    }
+}
+
+fn read_leb128_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+    let mut result = 0u32;
+    let mut shift = 0u32;
+    for _ in 0..5 {
+        let byte = *bytes.get(*pos)?;
+        *pos += 1;
+        result |= u32::from(byte & 0x7f).checked_shl(shift)?;
+        if byte & 0x80 == 0 {
+            return Some(result);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn count_wasm_defined_globals(wasm_bytes: &[u8]) -> usize {
+    if wasm_bytes.len() < 8 || &wasm_bytes[0..4] != b"\0asm" {
+        return 0;
+    }
+    let mut pos = 8usize;
+    while pos < wasm_bytes.len() {
+        let section_id = wasm_bytes[pos];
+        pos += 1;
+        let Some(section_len) = read_leb128_u32(wasm_bytes, &mut pos) else {
+            return usize::MAX;
+        };
+        let end = match pos.checked_add(section_len as usize) {
+            Some(e) if e <= wasm_bytes.len() => e,
+            _ => return usize::MAX,
+        };
+        if section_id == 6 {
+            let mut sub_pos = pos;
+            return read_leb128_u32(wasm_bytes, &mut sub_pos)
+                .map(|c| c as usize)
+                .unwrap_or(usize::MAX);
+        }
+        pos = end;
+    }
+    0
+}
+
+fn build_wasm_engine(config: &WarmPoolConfig) -> Result<(Engine, bool)> {
+    let mut wt_cfg = WasmtimeConfig::new();
+    wt_cfg.consume_fuel(true);
+    wt_cfg.epoch_interruption(true);
+    wt_cfg.cranelift_opt_level(OptLevel::Speed);
+    wt_cfg.wasm_simd(true);
+    wt_cfg.wasm_bulk_memory(true);
+    wt_cfg.wasm_multi_value(true);
+    wt_cfg.parallel_compilation(true);
+
+    let mut pooling_active = false;
+    if config.enable_wasm_pooling {
+        let slots = (config.max_total_wasm_slots.max(16) as u32).min(128);
+        let mut pool_cfg = PoolingAllocationConfig::default();
+        pool_cfg.total_core_instances(slots);
+        pool_cfg.total_memories(slots);
+        pool_cfg.total_tables(slots);
+        pool_cfg.max_memories_per_module(2);
+        pool_cfg.max_tables_per_module(4);
+        pool_cfg.table_elements(4096);
+        pool_cfg.memory_pages(config.wasm_max_memory_pages.max(16) as u64);
+        pool_cfg.linear_memory_keep_resident(64 * 1024);
+        wt_cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool_cfg));
+        pooling_active = true;
+    }
+
+    match Engine::new(&wt_cfg) {
+        Ok(engine) => Ok((engine, pooling_active)),
+        Err(err) => {
+            if pooling_active {
+                let mut fallback = WasmtimeConfig::new();
+                fallback.consume_fuel(true);
+                fallback.epoch_interruption(true);
+                fallback.cranelift_opt_level(OptLevel::Speed);
+                fallback.wasm_simd(true);
+                fallback.wasm_bulk_memory(true);
+                fallback.wasm_multi_value(true);
+                fallback.parallel_compilation(true);
+                fallback.allocation_strategy(InstanceAllocationStrategy::OnDemand);
+                let eng = Engine::new(&fallback).map_err(|e2| {
+                    HgbError::Execution(format!(
+                        "Failed to initialize Wasmtime Engine (pooling err: {}; fallback err: {})",
+                        err, e2
+                    ))
+                })?;
+                Ok((eng, false))
+            } else {
+                Err(HgbError::Execution(format!(
+                    "Failed to initialize Wasmtime Engine: {}",
+                    err
+                )))
+            }
+        }
+    }
+}
+
+fn build_wasm_slot_linker(engine: &Engine) -> Result<Linker<WasmSlotHostState>> {
+    let mut linker = Linker::new(engine);
+
+    linker
+        .func_wrap(
+            "env",
+            "hgb_host_log",
+            |mut caller: Caller<'_, WasmSlotHostState>, ptr: i32, len: i32| {
+                if ptr >= 0 && len >= 0 {
+                    if let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) {
+                        let start = ptr as usize;
+                        let end = start.saturating_add(len as usize);
+                        let msg_opt = {
+                            let data = mem.data(&caller);
+                            if end <= data.len() {
+                                std::str::from_utf8(&data[start..end])
+                                    .ok()
+                                    .map(|s| s.to_string())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(msg) = msg_opt {
+                            caller.data_mut().logs.push(msg);
+                        }
+                    }
+                }
+            },
+        )
+        .map_err(|e| HgbError::Execution(format!("Failed to bind env.hgb_host_log: {}", e)))?;
+
+    linker
+        .func_wrap(
+            "env",
+            "hgb_fs_read",
+            |_caller: Caller<'_, WasmSlotHostState>,
+             _path_ptr: i32,
+             _path_len: i32,
+             _out_ptr: i32,
+             _max_out: i32|
+             -> i32 { -1 },
+        )
+        .map_err(|e| HgbError::Execution(format!("Failed to bind env.hgb_fs_read: {}", e)))?;
+
+    linker
+        .func_wrap(
+            "env",
+            "hgb_fs_write",
+            |_caller: Caller<'_, WasmSlotHostState>,
+             _path_ptr: i32,
+             _path_len: i32,
+             _data_ptr: i32,
+             _data_len: i32|
+             -> i32 { -1 },
+        )
+        .map_err(|e| HgbError::Execution(format!("Failed to bind env.hgb_fs_write: {}", e)))?;
+
+    linker
+        .func_wrap(
+            "env",
+            "hgb_net_fetch",
+            |_caller: Caller<'_, WasmSlotHostState>,
+             _url_ptr: i32,
+             _url_len: i32,
+             _out_ptr: i32,
+             _max_out: i32|
+             -> i32 { -1 },
+        )
+        .map_err(|e| HgbError::Execution(format!("Failed to bind env.hgb_net_fetch: {}", e)))?;
+
+    linker
+        .func_wrap(
+            "env",
+            "hgb_state_get",
+            |mut caller: Caller<'_, WasmSlotHostState>,
+             key_ptr: i32,
+             key_len: i32,
+             out_ptr: i32,
+             max_out: i32|
+             -> i32 {
+                if key_ptr < 0 || key_len < 0 || out_ptr < 0 || max_out < 0 {
+                    return -1;
+                }
+                let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+                    return -1;
+                };
+                let ks = key_ptr as usize;
+                let ke = ks.saturating_add(key_len as usize);
+                let key = {
+                    let data = mem.data(&caller);
+                    if ke > data.len() {
+                        return -1;
+                    }
+                    String::from_utf8_lossy(&data[ks..ke]).to_string()
+                };
+                let Some(val) = caller.data().kv.get(&key).cloned() else {
+                    return -2;
+                };
+                let copy_len = val.len().min(max_out as usize);
+                let os = out_ptr as usize;
+                let oe = os.saturating_add(copy_len);
+                let data_mut = mem.data_mut(&mut caller);
+                if oe > data_mut.len() {
+                    return -1;
+                }
+                data_mut[os..oe].copy_from_slice(&val[..copy_len]);
+                copy_len as i32
+            },
+        )
+        .map_err(|e| HgbError::Execution(format!("Failed to bind env.hgb_state_get: {}", e)))?;
+
+    linker
+        .func_wrap(
+            "env",
+            "hgb_state_set",
+            |mut caller: Caller<'_, WasmSlotHostState>,
+             key_ptr: i32,
+             key_len: i32,
+             val_ptr: i32,
+             val_len: i32|
+             -> i32 {
+                if key_ptr < 0 || key_len < 0 || val_ptr < 0 || val_len < 0 {
+                    return -1;
+                }
+                let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+                    return -1;
+                };
+                let ks = key_ptr as usize;
+                let ke = ks.saturating_add(key_len as usize);
+                let vs = val_ptr as usize;
+                let ve = vs.saturating_add(val_len as usize);
+                let (key, val) = {
+                    let data = mem.data(&caller);
+                    if ke > data.len() || ve > data.len() {
+                        return -1;
+                    }
+                    (
+                        String::from_utf8_lossy(&data[ks..ke]).to_string(),
+                        data[vs..ve].to_vec(),
+                    )
+                };
+                caller.data_mut().kv.insert(key, val);
+                0
+            },
+        )
+        .map_err(|e| HgbError::Execution(format!("Failed to bind env.hgb_state_set: {}", e)))?;
+
+    linker
+        .func_wrap(
+            "env",
+            "hgb_state_inc",
+            |mut caller: Caller<'_, WasmSlotHostState>,
+             key_ptr: i32,
+             key_len: i32,
+             delta: i64|
+             -> i64 {
+                if key_ptr < 0 || key_len < 0 {
+                    return -1;
+                }
+                let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+                    return -1;
+                };
+                let ks = key_ptr as usize;
+                let ke = ks.saturating_add(key_len as usize);
+                let key = {
+                    let data = mem.data(&caller);
+                    if ke > data.len() {
+                        return -1;
+                    }
+                    String::from_utf8_lossy(&data[ks..ke]).to_string()
+                };
+                let cur = caller
+                    .data()
+                    .kv
+                    .get(&key)
+                    .and_then(|b| b.get(..8))
+                    .map(|s| i64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+                    .unwrap_or(0);
+                let next = cur.saturating_add(delta);
+                caller.data_mut().kv.insert(key, next.to_le_bytes().to_vec());
+                next
+            },
+        )
+        .map_err(|e| HgbError::Execution(format!("Failed to bind env.hgb_state_inc: {}", e)))?;
+
+    Ok(linker)
+}
+
 struct PredictiveMicroVmWarmPoolInner {
     config: WarmPoolConfig,
     predictor: ExecutionGraphPredictor,
@@ -1133,6 +1744,24 @@ struct PredictiveMicroVmWarmPoolInner {
     total_warm_checkout_us: AtomicU64,
     total_cold_prewarm_us: AtomicU64,
     cold_prewarm_count: AtomicU64,
+    // Unified Wasmtime engine, pooled slot queues, and runtime metrics
+    wasm_engine: Engine,
+    wasm_pooling_active: bool,
+    wasm_linker: Linker<WasmSlotHostState>,
+    wasm_profile_modules: RwLock<HashMap<String, Arc<CompiledWasmEntry>>>,
+    wasm_hash_modules: RwLock<HashMap<String, Arc<CompiledWasmEntry>>>,
+    wasm_storage: Mutex<WasmPoolSlotStorage>,
+    checked_out_wasm_slots: Mutex<HashMap<String, PooledWasmSlot>>,
+    pending_wasm_predictive: Mutex<VecDeque<WorkloadProfile>>,
+    in_flight_wasm_prewarms: Mutex<HashMap<WorkloadProfile, usize>>,
+    runtime_affinity: RwLock<HashMap<String, UnifiedSandboxRuntime>>,
+    wasm_warm_hits: AtomicU64,
+    wasm_cold_misses: AtomicU64,
+    total_wasm_checkout_us: AtomicU64,
+    total_wasm_snapshot_reset_us: AtomicU64,
+    wasm_snapshot_resets_total: AtomicU64,
+    predictive_prewarms_microvm: AtomicU64,
+    predictive_prewarms_wasm: AtomicU64,
 }
 
 impl Drop for PredictiveMicroVmWarmPoolInner {
@@ -1143,7 +1772,7 @@ impl Drop for PredictiveMicroVmWarmPoolInner {
     }
 }
 
-/// Real predictive microVM warm-pooling engine integrated with `FirecrackerMicroVmRunner`
+/// Real predictive microVM + Wasmtime unified warm-pooling engine integrated with `FirecrackerMicroVmRunner`
 #[derive(Clone)]
 pub struct PredictiveMicroVmWarmPool {
     inner: Arc<PredictiveMicroVmWarmPoolInner>,
@@ -1185,8 +1814,10 @@ impl PredictiveMicroVmWarmPool {
     ) -> Result<Self> {
         fs::create_dir_all(&config.pool_base_dir)?;
         let predictor = ExecutionGraphPredictor::open_with_alpha(&config.db_path, config.ewma_alpha)?;
+        let (wasm_engine, wasm_pooling_active) = build_wasm_engine(&config)?;
+        let wasm_linker = build_wasm_slot_linker(&wasm_engine)?;
 
-        let inner = PredictiveMicroVmWarmPoolInner {
+        let inner = Arc::new(PredictiveMicroVmWarmPoolInner {
             config,
             predictor,
             runner,
@@ -1201,11 +1832,34 @@ impl PredictiveMicroVmWarmPool {
             total_warm_checkout_us: AtomicU64::new(0),
             total_cold_prewarm_us: AtomicU64::new(0),
             cold_prewarm_count: AtomicU64::new(0),
-        };
+            wasm_engine,
+            wasm_pooling_active,
+            wasm_linker,
+            wasm_profile_modules: RwLock::new(HashMap::new()),
+            wasm_hash_modules: RwLock::new(HashMap::new()),
+            wasm_storage: Mutex::new(WasmPoolSlotStorage::new()),
+            checked_out_wasm_slots: Mutex::new(HashMap::new()),
+            pending_wasm_predictive: Mutex::new(VecDeque::new()),
+            in_flight_wasm_prewarms: Mutex::new(HashMap::new()),
+            runtime_affinity: RwLock::new(HashMap::new()),
+            wasm_warm_hits: AtomicU64::new(0),
+            wasm_cold_misses: AtomicU64::new(0),
+            total_wasm_checkout_us: AtomicU64::new(0),
+            total_wasm_snapshot_reset_us: AtomicU64::new(0),
+            wasm_snapshot_resets_total: AtomicU64::new(0),
+            predictive_prewarms_microvm: AtomicU64::new(0),
+            predictive_prewarms_wasm: AtomicU64::new(0),
+        });
 
-        Ok(Self {
-            inner: Arc::new(inner),
-        })
+        let pool = Self { inner };
+        // Register the built-in zero-state Wasm module for WasmAstComponent so Wasm slots are immediately ready
+        pool.register_wasm_module(
+            &WorkloadProfile::WasmAstComponent,
+            "default_zero_state_wasm_ast",
+            DEFAULT_ZERO_STATE_WASM_WAT.as_bytes(),
+        )?;
+
+        Ok(pool)
     }
 
     pub fn predictor(&self) -> &ExecutionGraphPredictor {
@@ -1218,6 +1872,21 @@ impl PredictiveMicroVmWarmPool {
 
     pub fn config(&self) -> &WarmPoolConfig {
         &self.inner.config
+    }
+
+    /// Access the shared Wasmtime `Engine` configured with Cranelift optimization, fuel metering, and epoch interruption
+    pub fn wasm_engine(&self) -> &Engine {
+        &self.inner.wasm_engine
+    }
+
+    /// Returns true if Wasmtime's `PoolingAllocationConfig` allocator is active
+    pub fn is_wasm_pooling_active(&self) -> bool {
+        self.inner.wasm_pooling_active
+    }
+
+    /// Bump the shared Wasmtime engine epoch counter (used by epoch interruption deadlines)
+    pub fn increment_wasm_epoch(&self) {
+        self.inner.wasm_engine.increment_epoch();
     }
 
     /// Pre-warm a single genuine isolated microVM slot for `profile` without holding pool locks
@@ -1554,23 +2223,84 @@ impl PredictiveMicroVmWarmPool {
         inner: &Arc<PredictiveMicroVmWarmPoolInner>,
         checked_out: &WorkloadProfile,
     ) -> (Vec<PredictedWorkloadDemand>, Vec<WorkloadProfile>) {
+        Self::schedule_predictive_prewarm_for_runtime(
+            inner,
+            checked_out,
+            UnifiedSandboxRuntime::FirecrackerMicroVm,
+        )
+    }
+
+    fn schedule_predictive_prewarm_for_runtime(
+        inner: &Arc<PredictiveMicroVmWarmPoolInner>,
+        checked_out: &WorkloadProfile,
+        runtime: UnifiedSandboxRuntime,
+    ) -> (Vec<PredictedWorkloadDemand>, Vec<WorkloadProfile>) {
+        if let Ok(mut aff) = inner.runtime_affinity.write() {
+            aff.insert(checked_out.as_key(), runtime);
+        }
+
         let predicted = inner
             .predictor
             .predict_next_workloads(checked_out, inner.config.predictive_top_k);
-        let mut to_trigger = Vec::with_capacity(1 + predicted.len());
-        to_trigger.push(checked_out.clone());
-        for pred in &predicted {
-            if !to_trigger.contains(&pred.profile) {
-                to_trigger.push(pred.profile.clone());
-            }
-        }
-
         let predictive_only: Vec<WorkloadProfile> =
             predicted.iter().map(|p| p.profile.clone()).collect();
 
-        if let Ok(mut q) = inner.pending_predictive.lock() {
-            for prof in &to_trigger {
-                q.push_back(prof.clone());
+        let mut microvm_trigger = Vec::new();
+        let mut wasm_trigger = Vec::new();
+
+        match runtime {
+            UnifiedSandboxRuntime::FirecrackerMicroVm => {
+                microvm_trigger.push(checked_out.clone());
+            }
+            UnifiedSandboxRuntime::WasmComponent => {
+                wasm_trigger.push(checked_out.clone());
+            }
+        }
+
+        let registered_wasm: HashSet<String> = inner
+            .wasm_profile_modules
+            .read()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        let affinity_snapshot: HashMap<String, UnifiedSandboxRuntime> = inner
+            .runtime_affinity
+            .read()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+
+        for pred in &predicted {
+            let key = pred.profile.as_key();
+            let has_wasm = registered_wasm.contains(&key)
+                || matches!(pred.profile, WorkloadProfile::WasmAstComponent)
+                || affinity_snapshot.get(&key) == Some(&UnifiedSandboxRuntime::WasmComponent);
+            let has_microvm = inner.config.initial_profiles.contains(&pred.profile)
+                || !matches!(pred.profile, WorkloadProfile::WasmAstComponent)
+                || affinity_snapshot.get(&key) == Some(&UnifiedSandboxRuntime::FirecrackerMicroVm);
+
+            if has_wasm && !wasm_trigger.contains(&pred.profile) {
+                wasm_trigger.push(pred.profile.clone());
+                inner.predictive_prewarms_wasm.fetch_add(1, Ordering::Relaxed);
+            }
+            if has_microvm && !microvm_trigger.contains(&pred.profile) {
+                microvm_trigger.push(pred.profile.clone());
+                inner
+                    .predictive_prewarms_microvm
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        if !microvm_trigger.is_empty() {
+            if let Ok(mut q) = inner.pending_predictive.lock() {
+                for prof in &microvm_trigger {
+                    q.push_back(prof.clone());
+                }
+            }
+        }
+        if !wasm_trigger.is_empty() {
+            if let Ok(mut q) = inner.pending_wasm_predictive.lock() {
+                for prof in &wasm_trigger {
+                    q.push_back(prof.clone());
+                }
             }
         }
 
@@ -1578,13 +2308,999 @@ impl PredictiveMicroVmWarmPool {
             inner.replenish_notify.notify_one();
         } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let inner_bg = Arc::clone(inner);
-            let profiles_bg = to_trigger.clone();
+            let microvm_bg = microvm_trigger;
+            let wasm_bg = wasm_trigger;
             handle.spawn(async move {
-                let _ = Self::replenish_profiles_batch(&inner_bg, &profiles_bg).await;
+                if !microvm_bg.is_empty() {
+                    let _ = Self::replenish_profiles_batch(&inner_bg, &microvm_bg).await;
+                }
+                if !wasm_bg.is_empty() {
+                    let _ = Self::replenish_wasm_profiles_batch(&inner_bg, &wasm_bg).await;
+                }
             });
         }
 
         (predicted, predictive_only)
+    }
+
+    // ------------------------------------------------------------------------
+    // Wasmtime Pooling, Pre-Instantiation & Zero-State Snapshot Execution
+    // ------------------------------------------------------------------------
+
+    /// Register and precompile `.wasm` or `.wat` bytecode for a `WorkloadProfile` into the unified Wasmtime pool
+    pub fn register_wasm_module(
+        &self,
+        profile: &WorkloadProfile,
+        module_name: &str,
+        wasm_or_wat: &[u8],
+    ) -> Result<WasmWarmSlotMetadata> {
+        let compiled = Self::compile_wasm_entry(&self.inner, module_name, wasm_or_wat)?;
+        {
+            let mut map = self
+                .inner
+                .wasm_profile_modules
+                .write()
+                .map_err(map_lock_err("wasm profile modules"))?;
+            map.insert(profile.as_key(), Arc::clone(&compiled));
+        }
+        if let Ok(mut aff) = self.inner.runtime_affinity.write() {
+            aff.insert(profile.as_key(), UnifiedSandboxRuntime::WasmComponent);
+        }
+        // Invalidate stale pre-warmed Wasm slots for this profile so new checkouts use the new module
+        let _ = self.drain_wasm_profile_slots(profile);
+
+        Ok(WasmWarmSlotMetadata {
+            module_hash: compiled.module_hash.clone(),
+            module_name: compiled.module_name.clone(),
+            memory_pages: compiled.snapshot.initial_pages,
+            clean_snapshot_bytes: compiled.snapshot.memory_bytes.len(),
+            clean_snapshot_blake3: compiled.snapshot.blake3_digest.clone(),
+            fuel_budget: self.inner.config.wasm_fuel_limit,
+            pooling_allocator_active: self.inner.wasm_pooling_active,
+            reset_count: 0,
+            exported_functions: compiled.snapshot.exported_functions.clone(),
+            has_unexported_globals: compiled.snapshot.has_unexported_globals,
+        })
+    }
+
+    fn compile_wasm_entry(
+        inner: &Arc<PredictiveMicroVmWarmPoolInner>,
+        module_name: &str,
+        wasm_or_wat: &[u8],
+    ) -> Result<Arc<CompiledWasmEntry>> {
+        let wasm_bytes = wat::parse_bytes(wasm_or_wat)
+            .map_err(|e| HgbError::Execution(format!("WAT/WASM parse error: {}", e)))?;
+        let module_hash = blake3::hash(&wasm_bytes).to_hex().to_string();
+
+        if let Ok(cache) = inner.wasm_hash_modules.read() {
+            if let Some(entry) = cache.get(&module_hash) {
+                return Ok(Arc::clone(entry));
+            }
+        }
+
+        let module = Module::new(&inner.wasm_engine, &wasm_bytes).map_err(|e| {
+            HgbError::Execution(format!("Wasmtime module compilation failed: {}", e))
+        })?;
+        let instance_pre = inner.wasm_linker.instantiate_pre(&module).map_err(|e| {
+            HgbError::Execution(format!("Wasmtime InstancePre linking failed: {}", e))
+        })?;
+
+        // Instantiate once in a clean store to capture the pristine zero-state snapshot image
+        let max_bytes = (inner.config.wasm_max_memory_pages as usize) * 65_536;
+        let limits = StoreLimitsBuilder::new().memory_size(max_bytes).build();
+        let mut store = Store::new(
+            &inner.wasm_engine,
+            WasmSlotHostState {
+                limits,
+                logs: Vec::new(),
+                kv: HashMap::new(),
+            },
+        );
+        store.limiter(|d| &mut d.limits);
+        store
+            .set_fuel(inner.config.wasm_fuel_limit)
+            .map_err(|e| HgbError::Execution(format!("Failed to set Wasmtime fuel: {}", e)))?;
+        store.set_epoch_deadline(inner.config.wasm_epoch_deadline_ticks);
+
+        let instance = instance_pre.instantiate(&mut store).map_err(|e| {
+            HgbError::Execution(format!("Wasmtime zero-state snapshot instantiation failed: {}", e))
+        })?;
+
+        let (initial_pages, memory_bytes) =
+            if let Some(mem) = instance.get_memory(&mut store, "memory") {
+                (mem.size(&store) as u32, mem.data(&store).to_vec())
+            } else {
+                (0u32, Vec::new())
+            };
+
+        let mut mutable_globals = Vec::new();
+        let mut exported_globals_total = 0usize;
+        let mut exported_functions = Vec::new();
+        let mut global_handles = Vec::new();
+        for export in instance.exports(&mut store) {
+            let name = export.name().to_string();
+            match export.into_extern() {
+                wasmtime::Extern::Global(g) => {
+                    exported_globals_total += 1;
+                    global_handles.push((name, g));
+                }
+                wasmtime::Extern::Func(_) => {
+                    exported_functions.push(name);
+                }
+                _ => {}
+            }
+        }
+        for (gname, global) in global_handles {
+            if matches!(global.ty(&store).mutability(), wasmtime::Mutability::Var) {
+                let val = global.get(&mut store);
+                if let Some(gval) = WasmGlobalSnapshotVal::from_val(val) {
+                    mutable_globals.push((gname, gval));
+                }
+            }
+        }
+
+        let defined_globals = count_wasm_defined_globals(&wasm_bytes);
+        let has_unexported_globals = defined_globals > exported_globals_total;
+        let blake3_digest = WasmZeroStateSnapshot::compute_digest(
+            &module_hash,
+            initial_pages,
+            &memory_bytes,
+            &mutable_globals,
+        );
+
+        let entry = Arc::new(CompiledWasmEntry {
+            module_hash: module_hash.clone(),
+            module_name: module_name.to_string(),
+            module,
+            instance_pre,
+            snapshot: Arc::new(WasmZeroStateSnapshot {
+                module_hash,
+                initial_pages,
+                memory_bytes,
+                globals: mutable_globals,
+                blake3_digest,
+                has_unexported_globals,
+                exported_functions,
+            }),
+        });
+
+        if let Ok(mut cache) = inner.wasm_hash_modules.write() {
+            cache.insert(entry.module_hash.clone(), Arc::clone(&entry));
+        }
+        Ok(entry)
+    }
+
+    fn resolve_compiled_wasm_for_profile(
+        inner: &Arc<PredictiveMicroVmWarmPoolInner>,
+        profile: &WorkloadProfile,
+    ) -> Result<Arc<CompiledWasmEntry>> {
+        if let Ok(map) = inner.wasm_profile_modules.read() {
+            if let Some(entry) = map.get(&profile.as_key()) {
+                return Ok(Arc::clone(entry));
+            }
+        }
+        let compiled = Self::compile_wasm_entry(
+            inner,
+            &format!("default_{}", profile.slug()),
+            DEFAULT_ZERO_STATE_WASM_WAT.as_bytes(),
+        )?;
+        if let Ok(mut map) = inner.wasm_profile_modules.write() {
+            map.entry(profile.as_key())
+                .or_insert_with(|| Arc::clone(&compiled));
+        }
+        Ok(compiled)
+    }
+
+    fn build_pooled_wasm_slot(
+        inner: &Arc<PredictiveMicroVmWarmPoolInner>,
+        profile: &WorkloadProfile,
+        compiled: Arc<CompiledWasmEntry>,
+    ) -> Result<PooledWasmSlot> {
+        let start = Instant::now();
+        let seq = inner.slot_seq.fetch_add(1, Ordering::Relaxed);
+        let short_uuid = &Uuid::new_v4().simple().to_string()[..8];
+        let slot_id = format!("wasm_{}_{}_{}", profile.slug(), seq, short_uuid);
+
+        let max_bytes = (inner.config.wasm_max_memory_pages as usize) * 65_536;
+        let limits = StoreLimitsBuilder::new().memory_size(max_bytes).build();
+        let mut store = Store::new(
+            &inner.wasm_engine,
+            WasmSlotHostState {
+                limits,
+                logs: Vec::new(),
+                kv: HashMap::new(),
+            },
+        );
+        store.limiter(|d| &mut d.limits);
+        store
+            .set_fuel(inner.config.wasm_fuel_limit)
+            .map_err(|e| HgbError::Execution(format!("Failed to set Wasm slot fuel: {}", e)))?;
+        store.set_epoch_deadline(inner.config.wasm_epoch_deadline_ticks);
+
+        let instance = compiled.instance_pre.instantiate(&mut store).map_err(|e| {
+            HgbError::Execution(format!("Pooled Wasmtime instantiation failed: {}", e))
+        })?;
+
+        let prewarm_duration_us = start.elapsed().as_micros().max(1) as u64;
+        inner
+            .total_cold_prewarm_us
+            .fetch_add(prewarm_duration_us, Ordering::Relaxed);
+        inner.cold_prewarm_count.fetch_add(1, Ordering::Relaxed);
+
+        let wasm_meta = WasmWarmSlotMetadata {
+            module_hash: compiled.module_hash.clone(),
+            module_name: compiled.module_name.clone(),
+            memory_pages: compiled.snapshot.initial_pages,
+            clean_snapshot_bytes: compiled.snapshot.memory_bytes.len(),
+            clean_snapshot_blake3: compiled.snapshot.blake3_digest.clone(),
+            fuel_budget: inner.config.wasm_fuel_limit,
+            pooling_allocator_active: inner.wasm_pooling_active,
+            reset_count: 0,
+            exported_functions: compiled.snapshot.exported_functions.clone(),
+            has_unexported_globals: compiled.snapshot.has_unexported_globals,
+        };
+
+        let metadata = UnifiedWarmSlot {
+            slot_id,
+            runtime: UnifiedSandboxRuntime::WasmComponent,
+            profile: profile.clone(),
+            created_at_ms: now_epoch_ms(),
+            prewarm_duration_us,
+            microvm_slot: None,
+            wasm_slot: Some(wasm_meta),
+        };
+
+        Ok(PooledWasmSlot {
+            metadata,
+            store,
+            instance,
+            compiled,
+            is_clean_zero_state: true,
+            last_trapped: false,
+            reset_count: 0,
+        })
+    }
+
+    fn reset_pooled_wasm_slot_to_clean_snapshot(
+        inner: &Arc<PredictiveMicroVmWarmPoolInner>,
+        pooled: &mut PooledWasmSlot,
+    ) -> Result<u64> {
+        let start = Instant::now();
+        let snap = &pooled.compiled.snapshot;
+
+        let current_pages = pooled
+            .instance
+            .get_memory(&mut pooled.store, "memory")
+            .map(|m| m.size(&pooled.store) as u32)
+            .unwrap_or(0);
+
+        let must_reinstantiate =
+            pooled.last_trapped || snap.has_unexported_globals || current_pages != snap.initial_pages;
+
+        if must_reinstantiate {
+            let max_bytes = (inner.config.wasm_max_memory_pages as usize) * 65_536;
+            let limits = StoreLimitsBuilder::new().memory_size(max_bytes).build();
+            let mut store = Store::new(
+                &inner.wasm_engine,
+                WasmSlotHostState {
+                    limits,
+                    logs: Vec::new(),
+                    kv: HashMap::new(),
+                },
+            );
+            store.limiter(|d| &mut d.limits);
+            store
+                .set_fuel(inner.config.wasm_fuel_limit)
+                .map_err(|e| HgbError::Execution(format!("Failed to reset Wasm fuel: {}", e)))?;
+            store.set_epoch_deadline(inner.config.wasm_epoch_deadline_ticks);
+
+            let instance = pooled.compiled.instance_pre.instantiate(&mut store).map_err(|e| {
+                HgbError::Execution(format!("Pooled Wasmtime re-instantiation failed: {}", e))
+            })?;
+            pooled.store = store;
+            pooled.instance = instance;
+        } else {
+            if let Some(mem) = pooled.instance.get_memory(&mut pooled.store, "memory") {
+                let data = mem.data_mut(&mut pooled.store);
+                if data.len() >= snap.memory_bytes.len() {
+                    data[..snap.memory_bytes.len()].copy_from_slice(&snap.memory_bytes);
+                } else {
+                    mem.write(&mut pooled.store, 0, &snap.memory_bytes)
+                        .map_err(|e| HgbError::Execution(format!("Memory snapshot restore failed: {}", e)))?;
+                }
+            }
+            for (gname, gval) in &snap.globals {
+                if let Some(global) = pooled.instance.get_global(&mut pooled.store, gname) {
+                    let _ = global.set(&mut pooled.store, gval.to_val());
+                }
+            }
+            let host = pooled.store.data_mut();
+            host.logs.clear();
+            host.kv.clear();
+            pooled
+                .store
+                .set_fuel(inner.config.wasm_fuel_limit)
+                .map_err(|e| HgbError::Execution(format!("Failed to reset Wasm fuel: {}", e)))?;
+            pooled
+                .store
+                .set_epoch_deadline(inner.config.wasm_epoch_deadline_ticks);
+        }
+
+        pooled.is_clean_zero_state = true;
+        pooled.last_trapped = false;
+        pooled.reset_count += 1;
+        if let Some(ref mut meta) = pooled.metadata.wasm_slot {
+            meta.reset_count = pooled.reset_count;
+        }
+
+        let reset_us = start.elapsed().as_micros().max(1) as u64;
+        inner
+            .total_wasm_snapshot_reset_us
+            .fetch_add(reset_us, Ordering::Relaxed);
+        inner
+            .wasm_snapshot_resets_total
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(reset_us)
+    }
+
+    fn verify_pooled_wasm_clean_state(pooled: &mut PooledWasmSlot) -> bool {
+        let snap = &pooled.compiled.snapshot;
+        let (pages, bytes) = if let Some(mem) = pooled.instance.get_memory(&mut pooled.store, "memory") {
+            (mem.size(&pooled.store) as u32, mem.data(&pooled.store).to_vec())
+        } else {
+            (0u32, Vec::new())
+        };
+        if pages != snap.initial_pages {
+            return false;
+        }
+        let mut globals = Vec::with_capacity(snap.globals.len());
+        for (gname, _) in &snap.globals {
+            if let Some(global) = pooled.instance.get_global(&mut pooled.store, gname) {
+                let val = global.get(&mut pooled.store);
+                if let Some(gval) = WasmGlobalSnapshotVal::from_val(val) {
+                    globals.push((gname.clone(), gval));
+                }
+            }
+        }
+        let current_digest = WasmZeroStateSnapshot::compute_digest(
+            &snap.module_hash,
+            pages,
+            &bytes,
+            &globals,
+        );
+        current_digest == snap.blake3_digest
+    }
+
+    /// Pre-warm a single genuine zero-state Wasmtime sandbox slot for `profile`
+    pub async fn prewarm_wasm_slot_for_profile(
+        &self,
+        profile: &WorkloadProfile,
+    ) -> Result<UnifiedWarmSlot> {
+        let compiled = Self::resolve_compiled_wasm_for_profile(&self.inner, profile)?;
+        let pooled = Self::build_pooled_wasm_slot(&self.inner, profile, compiled)?;
+        let slot_meta = pooled.metadata.clone();
+        if let Ok(mut map) = self.inner.checked_out_wasm_slots.lock() {
+            map.insert(slot_meta.slot_id.clone(), pooled);
+        }
+        Ok(slot_meta)
+    }
+
+    /// Pre-warm `count` Wasmtime sandbox slots for `profile` into the unified warm pool
+    pub async fn prewarm_wasm_profile_pool(
+        &self,
+        profile: &WorkloadProfile,
+        count: usize,
+    ) -> Result<usize> {
+        let compiled = Self::resolve_compiled_wasm_for_profile(&self.inner, profile)?;
+        let mut added = 0;
+        for _ in 0..count {
+            let can_add = {
+                let storage = self
+                    .inner
+                    .wasm_storage
+                    .lock()
+                    .map_err(map_lock_err("wasm warm pool storage"))?;
+                let current_profile = storage
+                    .queues
+                    .get(profile)
+                    .map(|q| q.len())
+                    .unwrap_or(0);
+                current_profile < self.inner.config.max_wasm_slots_per_profile
+                    && storage.total_len() < self.inner.config.max_total_wasm_slots
+            };
+            if !can_add {
+                break;
+            }
+            let pooled = Self::build_pooled_wasm_slot(&self.inner, profile, Arc::clone(&compiled))?;
+            if Self::insert_wasm_slot(&self.inner, pooled) {
+                added += 1;
+            } else {
+                break;
+            }
+        }
+        Ok(added)
+    }
+
+    /// Pre-warm both Firecracker microVM and Wasmtime initial pools
+    pub async fn prewarm_unified_initial_pool(&self) -> Result<(usize, usize)> {
+        let microvm_added = self.prewarm_initial_pool().await?;
+        let mut wasm_added = 0;
+        for profile in &self.inner.config.wasm_initial_profiles {
+            let existing = self.wasm_slots_count_for(profile);
+            let needed = self
+                .inner
+                .config
+                .min_wasm_slots_per_profile
+                .saturating_sub(existing);
+            if needed > 0 {
+                wasm_added += self.prewarm_wasm_profile_pool(profile, needed).await?;
+            }
+        }
+        Ok((microvm_added, wasm_added))
+    }
+
+    fn insert_wasm_slot(
+        inner: &Arc<PredictiveMicroVmWarmPoolInner>,
+        pooled: PooledWasmSlot,
+    ) -> bool {
+        if let Ok(mut storage) = inner.wasm_storage.lock() {
+            let profile_len = storage
+                .queues
+                .get(&pooled.metadata.profile)
+                .map(|q| q.len())
+                .unwrap_or(0);
+            if profile_len < inner.config.max_wasm_slots_per_profile
+                && storage.total_len() < inner.config.max_total_wasm_slots
+            {
+                storage
+                    .queues
+                    .entry(pooled.metadata.profile.clone())
+                    .or_default()
+                    .push_back(pooled);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Non-blocking sub-millisecond fast-path unified checkout across Firecracker microVMs or Wasmtime sandboxes
+    pub fn try_checkout_unified_slot_fast(
+        &self,
+        profile: &WorkloadProfile,
+        runtime: UnifiedSandboxRuntime,
+    ) -> Option<UnifiedCheckoutReceipt> {
+        match runtime {
+            UnifiedSandboxRuntime::FirecrackerMicroVm => {
+                let receipt = self.try_checkout_warm_slot_fast(profile)?;
+                let unified = UnifiedWarmSlot {
+                    slot_id: receipt.slot.slot_id.clone(),
+                    runtime: UnifiedSandboxRuntime::FirecrackerMicroVm,
+                    profile: receipt.slot.profile.clone(),
+                    created_at_ms: receipt.slot.created_at_ms,
+                    prewarm_duration_us: receipt.slot.prewarm_duration_us,
+                    microvm_slot: Some(receipt.slot),
+                    wasm_slot: None,
+                };
+                Some(UnifiedCheckoutReceipt {
+                    slot: unified,
+                    runtime: UnifiedSandboxRuntime::FirecrackerMicroVm,
+                    warm_hit: receipt.warm_hit,
+                    checkout_latency_us: receipt.checkout_latency_us,
+                    snapshot_reset_us: 0,
+                    predicted_neighbors: receipt.predicted_neighbors,
+                    predictive_prewarm_triggered: receipt.predictive_prewarm_triggered,
+                })
+            }
+            UnifiedSandboxRuntime::WasmComponent => {
+                let start = Instant::now();
+                let mut pooled = {
+                    let mut storage = self.inner.wasm_storage.lock().ok()?;
+                    let slot = storage.queues.get_mut(profile)?.pop_front()?;
+                    storage.last_checked_out_profile = Some(profile.clone());
+                    slot
+                };
+
+                let snapshot_reset_us = if !pooled.is_clean_zero_state {
+                    Self::reset_pooled_wasm_slot_to_clean_snapshot(&self.inner, &mut pooled).ok()?
+                } else {
+                    0
+                };
+
+                let slot_meta = pooled.metadata.clone();
+                if let Ok(mut checked) = self.inner.checked_out_wasm_slots.lock() {
+                    checked.insert(slot_meta.slot_id.clone(), pooled);
+                }
+
+                self.inner.wasm_warm_hits.fetch_add(1, Ordering::Relaxed);
+                let checkout_latency_us = start.elapsed().as_micros() as u64;
+                self.inner
+                    .total_wasm_checkout_us
+                    .fetch_add(checkout_latency_us, Ordering::Relaxed);
+
+                let (predicted_neighbors, triggered) = Self::schedule_predictive_prewarm_for_runtime(
+                    &self.inner,
+                    profile,
+                    UnifiedSandboxRuntime::WasmComponent,
+                );
+
+                Some(UnifiedCheckoutReceipt {
+                    slot: slot_meta,
+                    runtime: UnifiedSandboxRuntime::WasmComponent,
+                    warm_hit: true,
+                    checkout_latency_us,
+                    snapshot_reset_us,
+                    predicted_neighbors,
+                    predictive_prewarm_triggered: triggered,
+                })
+            }
+        }
+    }
+
+    /// Unified sub-millisecond slot checkout serving BOTH Firecracker microVMs and Wasmtime sandboxes
+    pub async fn checkout_unified_slot(
+        &self,
+        profile: &WorkloadProfile,
+        runtime: UnifiedSandboxRuntime,
+    ) -> Result<UnifiedCheckoutReceipt> {
+        let start = Instant::now();
+        if let Some(receipt) = self.try_checkout_unified_slot_fast(profile, runtime) {
+            return Ok(receipt);
+        }
+
+        match runtime {
+            UnifiedSandboxRuntime::FirecrackerMicroVm => {
+                let receipt = self.checkout_warm_slot(profile).await?;
+                let unified = UnifiedWarmSlot {
+                    slot_id: receipt.slot.slot_id.clone(),
+                    runtime: UnifiedSandboxRuntime::FirecrackerMicroVm,
+                    profile: receipt.slot.profile.clone(),
+                    created_at_ms: receipt.slot.created_at_ms,
+                    prewarm_duration_us: receipt.slot.prewarm_duration_us,
+                    microvm_slot: Some(receipt.slot),
+                    wasm_slot: None,
+                };
+                Ok(UnifiedCheckoutReceipt {
+                    slot: unified,
+                    runtime: UnifiedSandboxRuntime::FirecrackerMicroVm,
+                    warm_hit: receipt.warm_hit,
+                    checkout_latency_us: receipt.checkout_latency_us,
+                    snapshot_reset_us: 0,
+                    predicted_neighbors: receipt.predicted_neighbors,
+                    predictive_prewarm_triggered: receipt.predictive_prewarm_triggered,
+                })
+            }
+            UnifiedSandboxRuntime::WasmComponent => {
+                self.inner.wasm_cold_misses.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut storage) = self.inner.wasm_storage.lock() {
+                    storage.last_checked_out_profile = Some(profile.clone());
+                }
+
+                let compiled = Self::resolve_compiled_wasm_for_profile(&self.inner, profile)?;
+                let pooled = Self::build_pooled_wasm_slot(&self.inner, profile, compiled)?;
+                let slot_meta = pooled.metadata.clone();
+                if let Ok(mut checked) = self.inner.checked_out_wasm_slots.lock() {
+                    checked.insert(slot_meta.slot_id.clone(), pooled);
+                }
+
+                let (predicted_neighbors, triggered) = Self::schedule_predictive_prewarm_for_runtime(
+                    &self.inner,
+                    profile,
+                    UnifiedSandboxRuntime::WasmComponent,
+                );
+                let checkout_latency_us = start.elapsed().as_micros() as u64;
+
+                Ok(UnifiedCheckoutReceipt {
+                    slot: slot_meta,
+                    runtime: UnifiedSandboxRuntime::WasmComponent,
+                    warm_hit: false,
+                    checkout_latency_us,
+                    snapshot_reset_us: 0,
+                    predicted_neighbors,
+                    predictive_prewarm_triggered: triggered,
+                })
+            }
+        }
+    }
+
+    /// Checkout a pre-warmed Wasmtime slot in microseconds, execute the guest entrypoint,
+    /// record execution telemetry into SQLite WAL, and optionally reset + recycle back to the pool.
+    pub async fn execute_warm_wasm_slot(
+        &self,
+        profile: &WorkloadProfile,
+        entrypoint: &str,
+        i32_args: &[i32],
+        input_payload: Option<&[u8]>,
+        prev_profile: Option<&WorkloadProfile>,
+        recycle: bool,
+    ) -> Result<WasmSlotExecutionOutcome> {
+        let checkout_receipt = self
+            .checkout_unified_slot(profile, UnifiedSandboxRuntime::WasmComponent)
+            .await?;
+        self.execute_checked_out_wasm_inner(
+            checkout_receipt,
+            entrypoint,
+            i32_args,
+            input_payload,
+            prev_profile,
+            recycle,
+        )
+        .await
+    }
+
+    /// Execute a guest entrypoint on an already checked-out unified Wasmtime slot
+    pub async fn execute_on_checked_out_wasm_slot(
+        &self,
+        receipt: UnifiedCheckoutReceipt,
+        entrypoint: &str,
+        i32_args: &[i32],
+        input_payload: Option<&[u8]>,
+        prev_profile: Option<&WorkloadProfile>,
+        recycle: bool,
+    ) -> Result<WasmSlotExecutionOutcome> {
+        if receipt.runtime != UnifiedSandboxRuntime::WasmComponent {
+            return Err(HgbError::InvalidInput(
+                "execute_on_checked_out_wasm_slot requires a WasmComponent slot".to_string(),
+            ));
+        }
+        self.execute_checked_out_wasm_inner(
+            receipt,
+            entrypoint,
+            i32_args,
+            input_payload,
+            prev_profile,
+            recycle,
+        )
+        .await
+    }
+
+    async fn execute_checked_out_wasm_inner(
+        &self,
+        checkout_receipt: UnifiedCheckoutReceipt,
+        entrypoint: &str,
+        i32_args: &[i32],
+        input_payload: Option<&[u8]>,
+        prev_profile: Option<&WorkloadProfile>,
+        recycle: bool,
+    ) -> Result<WasmSlotExecutionOutcome> {
+        let total_start = Instant::now();
+        let slot_id = checkout_receipt.slot.slot_id.clone();
+        let profile = checkout_receipt.slot.profile.clone();
+
+        let mut pooled = {
+            let mut checked = self
+                .inner
+                .checked_out_wasm_slots
+                .lock()
+                .map_err(map_lock_err("checked_out_wasm_slots"))?;
+            checked.remove(&slot_id).ok_or_else(|| {
+                HgbError::NotFound(format!("Checked-out Wasm slot '{}' not found", slot_id))
+            })?
+        };
+
+        let mut reset_us = checkout_receipt.snapshot_reset_us;
+        if !pooled.is_clean_zero_state {
+            reset_us += Self::reset_pooled_wasm_slot_to_clean_snapshot(&self.inner, &mut pooled)?;
+        }
+        let clean_zero_state_verified = Self::verify_pooled_wasm_clean_state(&mut pooled);
+
+        let (exit_code, return_values, output_payload, fuel_consumed, exec_us, trap_intercepted, error_diagnostic) =
+            Self::run_entrypoint_on_pooled_slot(&self.inner, &mut pooled, entrypoint, i32_args, input_payload);
+
+        let recycled = if recycle {
+            if let Ok(recycle_reset_us) =
+                Self::reset_pooled_wasm_slot_to_clean_snapshot(&self.inner, &mut pooled)
+            {
+                reset_us += recycle_reset_us;
+                Self::insert_wasm_slot(&self.inner, pooled)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let observed_us = exec_us.max(checkout_receipt.checkout_latency_us).max(1);
+        self.inner.predictor.record_execution(
+            prev_profile,
+            &profile,
+            observed_us,
+            Some(checkout_receipt.checkout_latency_us),
+            checkout_receipt.warm_hit,
+            now_epoch_ms(),
+        )?;
+
+        let (_, _) = Self::schedule_predictive_prewarm_for_runtime(
+            &self.inner,
+            &profile,
+            UnifiedSandboxRuntime::WasmComponent,
+        );
+
+        let total_latency_us = checkout_receipt.checkout_latency_us + total_start.elapsed().as_micros() as u64;
+
+        Ok(WasmSlotExecutionOutcome {
+            checkout_receipt,
+            entrypoint: entrypoint.to_string(),
+            exit_code,
+            return_values,
+            output_payload,
+            fuel_consumed,
+            execution_latency_us: exec_us,
+            snapshot_reset_us: reset_us,
+            total_latency_us,
+            trap_intercepted,
+            error_diagnostic,
+            recycled,
+            clean_zero_state_verified,
+        })
+    }
+
+    /// Execute arbitrary `.wasm` or `.wat` bytecode on a unified Wasmtime pooled slot
+    pub async fn execute_wasm_bytes_on_unified_slot(
+        &self,
+        profile: &WorkloadProfile,
+        wasm_or_wat: &[u8],
+        entrypoint: &str,
+        i32_args: &[i32],
+        input_payload: Option<&[u8]>,
+        prev_profile: Option<&WorkloadProfile>,
+    ) -> Result<WasmSlotExecutionOutcome> {
+        let total_start = Instant::now();
+        let compiled = Self::compile_wasm_entry(&self.inner, &format!("adhoc_{}", profile.slug()), wasm_or_wat)?;
+
+        // If a pre-warmed slot in the pool already matches this module hash, use the warm fast-path!
+        let existing_matches = self
+            .inner
+            .wasm_profile_modules
+            .read()
+            .ok()
+            .and_then(|m| m.get(&profile.as_key()).map(|e| e.module_hash == compiled.module_hash))
+            .unwrap_or(false);
+
+        if existing_matches {
+            return self
+                .execute_warm_wasm_slot(profile, entrypoint, i32_args, input_payload, prev_profile, true)
+                .await;
+        }
+
+        // Otherwise instantiate cleanly on the shared pooling Engine
+        let checkout_start = Instant::now();
+        let mut pooled = Self::build_pooled_wasm_slot(&self.inner, profile, compiled)?;
+        let checkout_us = checkout_start.elapsed().as_micros() as u64;
+        self.inner.wasm_cold_misses.fetch_add(1, Ordering::Relaxed);
+        let (predicted_neighbors, triggered) = Self::schedule_predictive_prewarm_for_runtime(
+            &self.inner,
+            profile,
+            UnifiedSandboxRuntime::WasmComponent,
+        );
+        let checkout_receipt = UnifiedCheckoutReceipt {
+            slot: pooled.metadata.clone(),
+            runtime: UnifiedSandboxRuntime::WasmComponent,
+            warm_hit: false,
+            checkout_latency_us: checkout_us,
+            snapshot_reset_us: 0,
+            predicted_neighbors,
+            predictive_prewarm_triggered: triggered,
+        };
+
+        let clean_zero_state_verified = Self::verify_pooled_wasm_clean_state(&mut pooled);
+        let (exit_code, return_values, output_payload, fuel_consumed, exec_us, trap_intercepted, error_diagnostic) =
+            Self::run_entrypoint_on_pooled_slot(&self.inner, &mut pooled, entrypoint, i32_args, input_payload);
+
+        let observed_us = exec_us.max(checkout_us).max(1);
+        self.inner.predictor.record_execution(
+            prev_profile,
+            profile,
+            observed_us,
+            Some(checkout_us),
+            false,
+            now_epoch_ms(),
+        )?;
+
+        Ok(WasmSlotExecutionOutcome {
+            checkout_receipt,
+            entrypoint: entrypoint.to_string(),
+            exit_code,
+            return_values,
+            output_payload,
+            fuel_consumed,
+            execution_latency_us: exec_us,
+            snapshot_reset_us: 0,
+            total_latency_us: total_start.elapsed().as_micros() as u64,
+            trap_intercepted,
+            error_diagnostic,
+            recycled: false,
+            clean_zero_state_verified,
+        })
+    }
+
+    fn run_entrypoint_on_pooled_slot(
+        inner: &Arc<PredictiveMicroVmWarmPoolInner>,
+        pooled: &mut PooledWasmSlot,
+        entrypoint: &str,
+        i32_args: &[i32],
+        input_payload: Option<&[u8]>,
+    ) -> (i32, Vec<i64>, Vec<u8>, u64, u64, bool, Option<String>) {
+        let exec_start = Instant::now();
+        let fuel_budget = inner.config.wasm_fuel_limit;
+        let payload = input_payload.unwrap_or(&[]);
+
+        pooled.is_clean_zero_state = false;
+
+        let res: std::result::Result<(i32, Vec<i64>, Vec<u8>), String> = (|| {
+            if i32_args.len() == 1 {
+                if let Ok(func) = pooled.instance.get_typed_func::<i32, i32>(&mut pooled.store, entrypoint) {
+                    let out = func.call(&mut pooled.store, i32_args[0]).map_err(|e| e.to_string())?;
+                    return Ok((out, vec![out as i64], payload.to_vec()));
+                }
+            }
+            if i32_args.len() == 2 && payload.is_empty() {
+                if let Ok(func) = pooled.instance.get_typed_func::<(i32, i32), i32>(&mut pooled.store, entrypoint) {
+                    let out = func
+                        .call(&mut pooled.store, (i32_args[0], i32_args[1]))
+                        .map_err(|e| e.to_string())?;
+                    return Ok((out, vec![out as i64], Vec::new()));
+                }
+            }
+            if !payload.is_empty() {
+                if let Ok(func) = pooled.instance.get_typed_func::<(i32, i32), i32>(&mut pooled.store, entrypoint) {
+                    let mem = pooled
+                        .instance
+                        .get_memory(&mut pooled.store, "memory")
+                        .ok_or_else(|| "Module missing exported 'memory' for input payload".to_string())?;
+                    let ptr = Self::write_guest_bytes(&mut pooled.store, &pooled.instance, &mem, payload)?;
+                    let out = func
+                        .call(&mut pooled.store, (ptr, payload.len() as i32))
+                        .map_err(|e| e.to_string())?;
+                    return Ok((out, vec![out as i64], payload.to_vec()));
+                }
+            }
+            if let Ok(func) = pooled.instance.get_typed_func::<(), i32>(&mut pooled.store, entrypoint) {
+                let out = func.call(&mut pooled.store, ()).map_err(|e| e.to_string())?;
+                return Ok((out, vec![out as i64], payload.to_vec()));
+            }
+            if let Ok(func) = pooled.instance.get_typed_func::<(), ()>(&mut pooled.store, entrypoint) {
+                func.call(&mut pooled.store, ()).map_err(|e| e.to_string())?;
+                return Ok((0, Vec::new(), payload.to_vec()));
+            }
+            Err(format!("Exported entrypoint '{}' not found or signature mismatch", entrypoint))
+        })();
+
+        let remaining_fuel = pooled.store.get_fuel().unwrap_or(0);
+        let fuel_consumed = fuel_budget.saturating_sub(remaining_fuel);
+        let exec_us = exec_start.elapsed().as_micros().max(1) as u64;
+
+        match res {
+            Ok((code, vals, out_bytes)) => {
+                pooled.last_trapped = false;
+                (code, vals, out_bytes, fuel_consumed, exec_us, false, None)
+            }
+            Err(diag) => {
+                pooled.last_trapped = true;
+                (-1, Vec::new(), Vec::new(), fuel_consumed, exec_us, true, Some(diag))
+            }
+        }
+    }
+
+    fn write_guest_bytes(
+        store: &mut Store<WasmSlotHostState>,
+        instance: &Instance,
+        mem: &wasmtime::Memory,
+        bytes: &[u8],
+    ) -> std::result::Result<i32, String> {
+        if let Ok(alloc) = instance.get_typed_func::<i32, i32>(&mut *store, "hgb_alloc") {
+            let ptr = alloc.call(&mut *store, bytes.len() as i32).map_err(|e| e.to_string())?;
+            mem.write(&mut *store, ptr as usize, bytes).map_err(|e| e.to_string())?;
+            return Ok(ptr);
+        }
+        if let Ok(realloc) = instance.get_typed_func::<(i32, i32, i32, i32), i32>(&mut *store, "cabi_realloc") {
+            let ptr = realloc
+                .call(&mut *store, (0, 0, 1, bytes.len() as i32))
+                .map_err(|e| e.to_string())?;
+            mem.write(&mut *store, ptr as usize, bytes).map_err(|e| e.to_string())?;
+            return Ok(ptr);
+        }
+        let cur_len = mem.data_size(&*store);
+        let scratch = if cur_len >= 65_536 && bytes.len() <= 16_384 {
+            0x8000usize
+        } else {
+            let pages_needed = ((bytes.len() + 65_535) / 65_536).max(1) as u64;
+            let old_len = mem.data_size(&*store);
+            mem.grow(&mut *store, pages_needed).map_err(|e| e.to_string())?;
+            old_len
+        };
+        mem.write(&mut *store, scratch, bytes).map_err(|e| e.to_string())?;
+        Ok(scratch as i32)
+    }
+
+    /// Explicitly reset a checked-out Wasmtime slot back to its clean zero-state snapshot and return it to the warm queue
+    pub async fn recycle_wasm_slot(&self, slot: &UnifiedWarmSlot) -> Result<bool> {
+        if slot.runtime != UnifiedSandboxRuntime::WasmComponent {
+            return Ok(false);
+        }
+        let mut pooled = {
+            let mut checked = self
+                .inner
+                .checked_out_wasm_slots
+                .lock()
+                .map_err(map_lock_err("checked_out_wasm_slots"))?;
+            let Some(p) = checked.remove(&slot.slot_id) else {
+                return Ok(false);
+            };
+            p
+        };
+        Self::reset_pooled_wasm_slot_to_clean_snapshot(&self.inner, &mut pooled)?;
+        Ok(Self::insert_wasm_slot(&self.inner, pooled))
+    }
+
+    /// Reclaim any checked-out unified slot (either FirecrackerMicroVm jail or WasmComponent slot)
+    pub async fn reclaim_unified_slot(&self, slot: &UnifiedWarmSlot) -> bool {
+        match slot.runtime {
+            UnifiedSandboxRuntime::FirecrackerMicroVm => {
+                if let Some(ref vm_slot) = slot.microvm_slot {
+                    self.reclaim_slot(vm_slot).await
+                } else {
+                    false
+                }
+            }
+            UnifiedSandboxRuntime::WasmComponent => {
+                if let Ok(mut checked) = self.inner.checked_out_wasm_slots.lock() {
+                    checked.remove(&slot.slot_id).is_some()
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Inspect current linear memory bytes, BLAKE3 digest, and reset count of a pooled or checked-out Wasm slot
+    pub fn inspect_wasm_slot_snapshot(&self, slot_id: &str) -> Option<(Vec<u8>, String, u64)> {
+        if let Ok(mut checked) = self.inner.checked_out_wasm_slots.lock() {
+            if let Some(pooled) = checked.get_mut(slot_id) {
+                let bytes = pooled
+                    .instance
+                    .get_memory(&mut pooled.store, "memory")
+                    .map(|m| m.data(&pooled.store).to_vec())
+                    .unwrap_or_default();
+                let digest = blake3::hash(&bytes).to_hex().to_string();
+                return Some((bytes, digest, pooled.reset_count));
+            }
+        }
+        if let Ok(mut storage) = self.inner.wasm_storage.lock() {
+            for q in storage.queues.values_mut() {
+                for pooled in q.iter_mut() {
+                    if pooled.metadata.slot_id == slot_id {
+                        let bytes = pooled
+                            .instance
+                            .get_memory(&mut pooled.store, "memory")
+                            .map(|m| m.data(&pooled.store).to_vec())
+                            .unwrap_or_default();
+                        let digest = blake3::hash(&bytes).to_hex().to_string();
+                        return Some((bytes, digest, pooled.reset_count));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Count ready Wasmtime slots currently buffered for `profile`
+    pub fn wasm_slots_count_for(&self, profile: &WorkloadProfile) -> usize {
+        self.inner
+            .wasm_storage
+            .lock()
+            .ok()
+            .and_then(|s| s.queues.get(profile).map(|q| q.len()))
+            .unwrap_or(0)
+    }
+
+    /// Drain all currently queued Wasmtime warm slots for `profile`
+    pub fn drain_wasm_profile_slots(&self, profile: &WorkloadProfile) -> Vec<UnifiedWarmSlot> {
+        if let Ok(mut storage) = self.inner.wasm_storage.lock() {
+            if let Some(q) = storage.queues.get_mut(profile) {
+                return q.drain(..).map(|p| p.metadata).collect();
+            }
+        }
+        Vec::new()
     }
 
     /// Checkout a pre-warmed slot in `< 1ms`, record transition into SQLite WAL, execute real payload
@@ -1701,7 +3417,7 @@ impl PredictiveMicroVmWarmPool {
         ok
     }
 
-    /// Execute one demand-driven replenishment sweep across active profiles & graph predictions
+    /// Execute one demand-driven replenishment sweep across active profiles & graph predictions (MicroVM + Wasmtime)
     pub async fn replenish_once(&self) -> Result<usize> {
         let (added, _) = Self::replenish_cycle_inner(&self.inner, None).await?;
         Ok(added)
@@ -1739,6 +3455,56 @@ impl PredictiveMicroVmWarmPool {
                 .unwrap_or(inner.config.min_warm_slots_per_profile)
                 .clamp(1, inner.config.max_warm_slots_per_profile);
             let added = Self::replenish_single_profile(inner, profile, target).await?;
+            total_added += added;
+            if idx > 0 {
+                predictive_added += added;
+            }
+        }
+        Ok((total_added, predictive_added))
+    }
+
+    async fn replenish_wasm_profiles_batch(
+        inner: &Arc<PredictiveMicroVmWarmPoolInner>,
+        profiles: &[WorkloadProfile],
+    ) -> Result<(usize, usize)> {
+        let mut unique = Vec::new();
+        for p in profiles {
+            if !unique.contains(p) {
+                unique.push(p.clone());
+            }
+        }
+        let mut total_added = 0;
+        let mut predictive_added = 0;
+        let last_profile = inner
+            .wasm_storage
+            .lock()
+            .ok()
+            .and_then(|s| s.last_checked_out_profile.clone());
+
+        let mut base_profiles = inner.config.wasm_initial_profiles.clone();
+        if let Ok(reg) = inner.wasm_profile_modules.read() {
+            for k in reg.keys() {
+                let p = WorkloadProfile::from_key(k);
+                if !base_profiles.contains(&p) {
+                    base_profiles.push(p);
+                }
+            }
+        }
+
+        let demand_targets = inner.predictor.compute_target_slots(
+            inner.config.min_wasm_slots_per_profile,
+            inner.config.max_wasm_slots_per_profile,
+            &base_profiles,
+            last_profile.as_ref(),
+        );
+
+        for (idx, profile) in unique.iter().enumerate() {
+            let target = demand_targets
+                .get(profile)
+                .copied()
+                .unwrap_or(inner.config.min_wasm_slots_per_profile)
+                .clamp(1, inner.config.max_wasm_slots_per_profile);
+            let added = Self::replenish_single_wasm_profile(inner, profile, target).await?;
             total_added += added;
             if idx > 0 {
                 predictive_added += added;
@@ -1805,10 +3571,70 @@ impl PredictiveMicroVmWarmPool {
         Ok(added)
     }
 
+    async fn replenish_single_wasm_profile(
+        inner: &Arc<PredictiveMicroVmWarmPoolInner>,
+        profile: &WorkloadProfile,
+        target: usize,
+    ) -> Result<usize> {
+        let mut added = 0;
+        let compiled = Self::resolve_compiled_wasm_for_profile(inner, profile)?;
+        loop {
+            let reserved = {
+                let storage = inner
+                    .wasm_storage
+                    .lock()
+                    .map_err(map_lock_err("wasm warm pool storage"))?;
+                let mut inflight = inner
+                    .in_flight_wasm_prewarms
+                    .lock()
+                    .map_err(map_lock_err("in-flight wasm prewarm map"))?;
+
+                let current_profile = storage
+                    .queues
+                    .get(profile)
+                    .map(|q| q.len())
+                    .unwrap_or(0);
+                let inflight_profile = inflight.get(profile).copied().unwrap_or(0);
+                let total_inflight: usize = inflight.values().sum();
+                let capped_target = target.min(inner.config.max_wasm_slots_per_profile);
+
+                if current_profile + inflight_profile < capped_target
+                    && storage.total_len() + total_inflight < inner.config.max_total_wasm_slots
+                {
+                    *inflight.entry(profile.clone()).or_insert(0) += 1;
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if !reserved {
+                break;
+            }
+
+            let res = Self::build_pooled_wasm_slot(inner, profile, Arc::clone(&compiled));
+
+            if let Ok(mut inflight) = inner.in_flight_wasm_prewarms.lock() {
+                if let Some(cnt) = inflight.get_mut(profile) {
+                    *cnt = cnt.saturating_sub(1);
+                }
+            }
+
+            let slot = res?;
+            if Self::insert_wasm_slot(inner, slot) {
+                added += 1;
+            } else {
+                break;
+            }
+        }
+        Ok(added)
+    }
+
     async fn replenish_cycle_inner(
         inner: &Arc<PredictiveMicroVmWarmPoolInner>,
         shutdown_rx: Option<&watch::Receiver<bool>>,
     ) -> Result<(usize, usize)> {
+        // 1. Firecracker / Landlock MicroVM replenishment
         let mut pending = Vec::new();
         if let Ok(mut q) = inner.pending_predictive.lock() {
             while let Some(p) = q.pop_front() {
@@ -1854,6 +3680,80 @@ impl PredictiveMicroVmWarmPool {
                 predictive_added += added;
             }
         }
+
+        // 2. Wasmtime component zero-state slot replenishment
+        let mut pending_wasm = Vec::new();
+        if let Ok(mut q) = inner.pending_wasm_predictive.lock() {
+            while let Some(p) = q.pop_front() {
+                pending_wasm.push(p);
+            }
+        }
+
+        let mut wasm_base_profiles = inner.config.wasm_initial_profiles.clone();
+        if let Ok(reg) = inner.wasm_profile_modules.read() {
+            for k in reg.keys() {
+                let prof = WorkloadProfile::from_key(k);
+                if !wasm_base_profiles.contains(&prof) {
+                    wasm_base_profiles.push(prof);
+                }
+            }
+        }
+        let last_wasm_profile = inner
+            .wasm_storage
+            .lock()
+            .ok()
+            .and_then(|s| s.last_checked_out_profile.clone());
+
+        let mut wasm_targets = inner.predictor.compute_target_slots(
+            inner.config.min_wasm_slots_per_profile,
+            inner.config.max_wasm_slots_per_profile,
+            &wasm_base_profiles,
+            last_wasm_profile.as_ref().or(last_profile.as_ref()),
+        );
+        // Filter wasm_targets to profiles with Wasm affinity/registration or pending predictive Wasm requests
+        let affinity_snap: HashMap<String, UnifiedSandboxRuntime> = inner
+            .runtime_affinity
+            .read()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+        let reg_wasm_keys: HashSet<String> = inner
+            .wasm_profile_modules
+            .read()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+
+        wasm_targets.retain(|prof, _| {
+            let key = prof.as_key();
+            inner.config.wasm_initial_profiles.contains(prof)
+                || reg_wasm_keys.contains(&key)
+                || affinity_snap.get(&key) == Some(&UnifiedSandboxRuntime::WasmComponent)
+        });
+
+        let mut wasm_predictive_set = HashSet::new();
+        for p in pending_wasm {
+            let entry = wasm_targets.entry(p.clone()).or_insert(0);
+            *entry = (*entry)
+                .max(inner.config.min_wasm_slots_per_profile.max(1))
+                .min(inner.config.max_wasm_slots_per_profile);
+            wasm_predictive_set.insert(p);
+        }
+
+        let mut wasm_ordered: Vec<(WorkloadProfile, usize)> = wasm_targets.into_iter().collect();
+        wasm_ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.as_key().cmp(&b.0.as_key())));
+
+        for (profile, target) in wasm_ordered {
+            if let Some(rx) = shutdown_rx {
+                if *rx.borrow() {
+                    break;
+                }
+            }
+            let added = Self::replenish_single_wasm_profile(inner, &profile, target).await?;
+            total_added += added;
+            if wasm_predictive_set.contains(&profile) {
+                predictive_added += added;
+            }
+        }
+
         Ok((total_added, predictive_added))
     }
 
@@ -1884,6 +3784,8 @@ impl PredictiveMicroVmWarmPool {
                     stats.clean_shutdown = true;
                     break;
                 }
+
+                inner.wasm_engine.increment_epoch();
 
                 if let Ok((added, pred_added)) =
                     Self::replenish_cycle_inner(&inner, Some(&shutdown_rx)).await
@@ -1991,6 +3893,124 @@ impl PredictiveMicroVmWarmPool {
                 .to_string(),
         }
     }
+
+    /// Snapshot unified metrics tracking separate and combined Firecracker + Wasmtime warm pools
+    pub fn unified_metrics(&self) -> UnifiedWarmPoolMetrics {
+        let mut slots_by_profile = HashMap::new();
+        let mut microvm_warm_slots = 0usize;
+        if let Ok(storage) = self.inner.storage.lock() {
+            for (profile, q) in &storage.queues {
+                let len = q.len();
+                microvm_warm_slots += len;
+                slots_by_profile.insert(profile.as_key(), len);
+            }
+        }
+
+        let mut wasm_slots_by_profile = HashMap::new();
+        let mut wasm_warm_slots = 0usize;
+        if let Ok(storage) = self.inner.wasm_storage.lock() {
+            for (profile, q) in &storage.queues {
+                let len = q.len();
+                wasm_warm_slots += len;
+                wasm_slots_by_profile.insert(profile.as_key(), len);
+            }
+        }
+
+        let microvm_warm_hits = self.inner.warm_hits.load(Ordering::Relaxed);
+        let microvm_cold_misses = self.inner.cold_misses.load(Ordering::Relaxed);
+        let wasm_warm_hits = self.inner.wasm_warm_hits.load(Ordering::Relaxed);
+        let wasm_cold_misses = self.inner.wasm_cold_misses.load(Ordering::Relaxed);
+
+        let total_warm_hits = microvm_warm_hits + wasm_warm_hits;
+        let total_cold_misses = microvm_cold_misses + wasm_cold_misses;
+
+        let microvm_total = microvm_warm_hits + microvm_cold_misses;
+        let wasm_total = wasm_warm_hits + wasm_cold_misses;
+        let combined_total = total_warm_hits + total_cold_misses;
+
+        let microvm_hit_ratio = if microvm_total > 0 {
+            microvm_warm_hits as f64 / microvm_total as f64
+        } else {
+            0.0
+        };
+        let wasm_hit_ratio = if wasm_total > 0 {
+            wasm_warm_hits as f64 / wasm_total as f64
+        } else {
+            0.0
+        };
+        let combined_hit_ratio = if combined_total > 0 {
+            total_warm_hits as f64 / combined_total as f64
+        } else {
+            0.0
+        };
+
+        let microvm_us = self.inner.total_warm_checkout_us.load(Ordering::Relaxed);
+        let wasm_us = self.inner.total_wasm_checkout_us.load(Ordering::Relaxed);
+
+        let avg_microvm_checkout_us = if microvm_warm_hits > 0 {
+            microvm_us as f64 / microvm_warm_hits as f64
+        } else {
+            0.0
+        };
+        let avg_wasm_checkout_us = if wasm_warm_hits > 0 {
+            wasm_us as f64 / wasm_warm_hits as f64
+        } else {
+            0.0
+        };
+        let avg_combined_checkout_us = if total_warm_hits > 0 {
+            (microvm_us + wasm_us) as f64 / total_warm_hits as f64
+        } else {
+            0.0
+        };
+
+        let resets = self.inner.wasm_snapshot_resets_total.load(Ordering::Relaxed);
+        let reset_us = self.inner.total_wasm_snapshot_reset_us.load(Ordering::Relaxed);
+        let avg_wasm_snapshot_reset_us = if resets > 0 {
+            reset_us as f64 / resets as f64
+        } else {
+            0.0
+        };
+
+        let sqlite_graph_edges = self
+            .inner
+            .predictor
+            .sqlite_edge_count()
+            .unwrap_or_else(|_| self.inner.predictor.edge_count());
+
+        UnifiedWarmPoolMetrics {
+            microvm_warm_slots,
+            wasm_warm_slots,
+            total_warm_slots: microvm_warm_slots + wasm_warm_slots,
+            slots_by_profile,
+            wasm_slots_by_profile,
+            microvm_warm_hits,
+            microvm_cold_misses,
+            wasm_warm_hits,
+            wasm_cold_misses,
+            total_warm_hits,
+            total_cold_misses,
+            microvm_hit_ratio,
+            wasm_hit_ratio,
+            combined_hit_ratio,
+            avg_microvm_checkout_us,
+            avg_wasm_checkout_us,
+            avg_combined_checkout_us,
+            avg_wasm_snapshot_reset_us,
+            wasm_snapshot_resets_total: resets,
+            wasm_pooling_allocator_active: self.inner.wasm_pooling_active,
+            predictive_prewarms_microvm: self
+                .inner
+                .predictive_prewarms_microvm
+                .load(Ordering::Relaxed),
+            predictive_prewarms_wasm: self
+                .inner
+                .predictive_prewarms_wasm
+                .load(Ordering::Relaxed),
+            top_predictions: self.inner.predictor.global_top_predictions(5),
+            sqlite_graph_edges,
+            daemon_running: self.inner.daemon_active.load(Ordering::Acquire),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2088,5 +4108,73 @@ mod tests {
 
         assert!(pool.reclaim_slot(&receipt.slot).await);
         assert!(!receipt.slot.jail_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn test_unit_wasmtime_warm_slot_sub_ms_and_zero_state_reset() {
+        let tmp = TempDir::new().expect("tempdir");
+        let pool_dir = tmp.path().join("wasm_pool_shm");
+        let cfg = WarmPoolConfig::new(tmp.path())
+            .with_pool_base_dir(&pool_dir)
+            .with_min_wasm_slots_per_profile(2)
+            .with_max_wasm_slots_per_profile(4)
+            .with_wasm_initial_profiles(vec![WorkloadProfile::WasmAstComponent]);
+
+        let pool = PredictiveMicroVmWarmPool::new(cfg).expect("init unified warm pool");
+        let warmed = pool
+            .prewarm_wasm_profile_pool(&WorkloadProfile::WasmAstComponent, 2)
+            .await
+            .expect("prewarm wasm slots");
+        assert_eq!(warmed, 2);
+
+        // Mutate state in first invocation and recycle
+        let out1 = pool
+            .execute_warm_wasm_slot(
+                &WorkloadProfile::WasmAstComponent,
+                "bump_state",
+                &[17],
+                None,
+                None,
+                true,
+            )
+            .await
+            .expect("execute bump_state");
+        assert!(out1.checkout_receipt.warm_hit);
+        assert!(out1.checkout_receipt.checkout_latency_us < SUB_MILLISECOND_TARGET_US);
+        assert_eq!(out1.exit_code, 17);
+        assert!(out1.recycled);
+        assert!(out1.clean_zero_state_verified);
+
+        // Drain the other prewarmed slot so we hit the recycled slot, and verify zero-state reset!
+        let out2 = pool
+            .execute_warm_wasm_slot(
+                &WorkloadProfile::WasmAstComponent,
+                "read_state",
+                &[],
+                None,
+                None,
+                true,
+            )
+            .await
+            .expect("execute read_state 1");
+        assert_eq!(out2.exit_code, 0);
+
+        let out3 = pool
+            .execute_warm_wasm_slot(
+                &WorkloadProfile::WasmAstComponent,
+                "read_state",
+                &[],
+                None,
+                None,
+                true,
+            )
+            .await
+            .expect("execute read_state 2");
+        assert_eq!(out3.exit_code, 0);
+
+        let metrics = pool.unified_metrics();
+        assert_eq!(metrics.wasm_warm_hits, 3);
+        assert!(metrics.wasm_snapshot_resets_total >= 3);
+        assert!(metrics.avg_wasm_checkout_us < SUB_MILLISECOND_TARGET_US as f64);
     }
 }

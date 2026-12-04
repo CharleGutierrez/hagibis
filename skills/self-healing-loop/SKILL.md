@@ -138,3 +138,20 @@ The evolutionary cycle integrates `crates/hgb-daemon/src/autonomous_evolutionary
    - **Adaptive Loop Throttling**: Applies dynamic cognitive throttling multipliers (e.g., 50% backpressure) when kernel CPU scheduler congestion is detected.
    - **Socket Backlog Reclamation**: Actively drains and purges lingering socket buffers during high TCP connection pressure.
 
+---
+
+## 9. Distributed Vector-Cognitive Mesh (`hgb-cognition-mesh`) & Circuit Breaker Immunity Propagation
+
+The `self-healing-loop` integrates with the distributed P2P consensus mesh (`crates/hgb-mesh/src/cognition_mesh.rs`, `quorum_circuit_breaker.rs`, `consensus_mediated_mesh_coordinator.rs`) and semantic knowledge store (`crates/hgb-storage/src/semantic_knowledge_mesh.rs`) to share fix intelligence and preemptively harden peer builders:
+
+1. **Compressed AST Cognitive Routing (`CognitionMeshRouter` & `QuantizedAstEmbedding`)**:
+   - Extracts AST structural tokens (`extract_ast_semantic_text`) and encodes modules/diagnostics into `Q8`-quantized embeddings + sparse top-k sketches persisted in `LanceDbShard` and synced via `CognitionStorageSyncBundle`.
+   - When a compiler diagnostic or optimization query arrives, `route_error_or_query(...)` routes over authenticated Tokio TCP (`TcpCognitionPeerServer` / `CognitionWireProtocol` with BLAKE3 + HMAC-SHA256 + Ed25519 `SecureEnvelope` and replay-safe `NonceValidator`) to the peer with the strongest semantic match and historical build weight vector.
+2. **Cryptographic Immunity Signatures (`ImmunitySignature`, `FailureModeKind`)**:
+   - When `autonomous-compiler-healer.sh` trips a consecutive AST fingerprint circuit breaker (or detects sustained leaks / thermal runaways / ABI mismatches), it synthesizes and signs an `ImmunitySignature` containing `BuilderConfigPatch` (`rustflags_add`, `feature_flags_disable`, `codegen_units_override`, `env_overrides`, `quarantine_targets`).
+   - Peers commit the immunity record via Raft consensus (`ConsensusMediatedMeshCoordinator`) and broadcast it atomically to `immunity_ledger.json`, `preemptive_builder_patches.json` (`PreemptiveBuilderPatchStore`), and `builder_overrides.env`.
+3. **CLI Integration (`scripts/autonomous-compiler-healer.sh`)**:
+   - `--propagate-immunity`: Signs and broadcasts an `ImmunitySignature` into `HGB_IMMUNITY_LEDGER` / `preemptive_builder_patches.json`.
+   - `--apply-mesh-immunity`: Verifies all signed `ImmunitySignature` entries and materializes deterministic `builder_overrides.env` compiler guardrails for downstream builds.
+
+

@@ -17,6 +17,7 @@
 #      - hgb_mojo_canonical_abi_cosine_zero_copy
 #      - hgb_mojo_canonical_abi_batch_dot_zero_copy
 #      - hgb_mojo_canonical_abi_eval_i8_zero_copy
+#      - hgb_mojo_eval_pmu_pgo_policy
 # ==============================================================================
 
 from std.memory import Pointer
@@ -346,3 +347,95 @@ def hgb_mojo_canonical_abi_eval_i8_zero_copy(
         out_best_idx,
         out_best_score,
     )
+
+
+@export("hgb_mojo_eval_pmu_pgo_policy")
+def hgb_mojo_eval_pmu_pgo_policy(
+    pmu_metrics_ptr: Pointer[Float32, ImmOrigin],
+    metric_count: Int,
+    has_merged_profdata: Int32,
+    has_bolt_tool: Int32,
+    out_action: Pointer[Int32, MutOrigin],
+    out_urgency_score: Pointer[Float32, MutOrigin],
+    out_unroll_factor: Pointer[Int32, MutOrigin],
+    out_tile_size: Pointer[Int32, MutOrigin],
+) abi("C") -> Int32:
+    """Evaluates Linux PMU counters via 8-wide SIMD scoring to drive PGO/BOLT & JIT tiling.
+
+    pmu_metrics_ptr layout (6 Float32 values):
+        [icache_miss_pct, branch_mispredict_pct, ipc, p99_latency_ms, queue_depth, cpu_temp_c]
+
+    out_action:
+        0 = NONE, 1 = INSTRUMENT_PGO, 2 = APPLY_PGO_PROFILE, 3 = APPLY_BOLT_LAYOUT
+    """
+    if metric_count < 6:
+        return -1
+    if (
+        Int(pmu_metrics_ptr) == 0
+        or Int(out_action) == 0
+        or Int(out_urgency_score) == 0
+        or Int(out_unroll_factor) == 0
+        or Int(out_tile_size) == 0
+    ):
+        return -2
+
+    var icache = max(pmu_metrics_ptr[unsafe_offset=0], Float32(0.0))
+    var branch = max(pmu_metrics_ptr[unsafe_offset=1], Float32(0.0))
+    var ipc = max(pmu_metrics_ptr[unsafe_offset=2], Float32(0.0))
+    var p99 = max(pmu_metrics_ptr[unsafe_offset=3], Float32(0.0))
+    var qdepth = max(pmu_metrics_ptr[unsafe_offset=4], Float32(0.0))
+    var temp_c = pmu_metrics_ptr[unsafe_offset=5]
+
+    var norms = SIMD[DType.float32, 8](
+        min(icache / Float32(12.0), Float32(2.5)),
+        min(branch / Float32(8.0), Float32(2.5)),
+        min(max((Float32(1.5) - ipc) / Float32(1.5), Float32(0.0)), Float32(2.0)),
+        min(p99 / Float32(180.0), Float32(2.5)),
+        min(qdepth / Float32(10.0), Float32(2.5)),
+        min(max((temp_c - Float32(65.0)) / Float32(30.0), Float32(0.0)), Float32(1.5)),
+        Float32(0.0),
+        Float32(0.0),
+    )
+    var weights = SIMD[DType.float32, 8](
+        Float32(0.30),
+        Float32(0.25),
+        Float32(0.15),
+        Float32(0.20),
+        Float32(0.10),
+        Float32(0.05),
+        Float32(0.0),
+        Float32(0.0),
+    )
+    var urgency = (norms * weights).reduce_add()
+
+    var unroll_factor: Int32 = 8
+    var tile_size: Int32 = 64
+    if temp_c >= TEMP_CRITICAL:
+        unroll_factor = 2
+        tile_size = 16
+    elif temp_c >= TEMP_WARNING or icache >= Float32(12.0) or ipc < Float32(1.0):
+        unroll_factor = 4
+        tile_size = 32
+
+    var trigger_hit = (
+        urgency >= Float32(0.48)
+        or icache >= Float32(12.0)
+        or branch >= Float32(8.0)
+        or p99 >= Float32(180.0)
+        or (qdepth >= Float32(10.0) and p99 >= Float32(108.0))
+    )
+
+    var action: Int32 = 0
+    if trigger_hit:
+        if (icache >= Float32(10.0) or branch >= Float32(7.0)) and has_bolt_tool != 0:
+            action = 3 # APPLY_BOLT_LAYOUT
+        elif has_merged_profdata != 0:
+            action = 2 # APPLY_PGO_PROFILE
+        else:
+            action = 1 # INSTRUMENT_PGO
+
+    out_action[unsafe_offset=0] = action
+    out_urgency_score[unsafe_offset=0] = urgency
+    out_unroll_factor[unsafe_offset=0] = unroll_factor
+    out_tile_size[unsafe_offset=0] = tile_size
+    return 0

@@ -30,8 +30,8 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::canonical_abi_shm_views::{
-    verify_alignment, AbiError, CachePadded, CanonicalMemorySlice, MemoryAccessMode, PodCopy,
-    CANONICAL_ALIGNMENT_DEFAULT,
+    verify_alignment, AbiError, CachePadded, CanonicalMemorySlice, ColumnarBatchView,
+    MemoryAccessMode, PodCopy, CANONICAL_ALIGNMENT_DEFAULT, COLUMNAR_HEADER_SIZE,
 };
 pub use crate::spsc_ring_buffer::{calculate_adler32, AtomicCasOutcome};
 
@@ -61,6 +61,10 @@ pub const CHECKSUM_FLAG_MASK: u32 = 0x000F;
 pub const FLAG_CACHE_PADDED: u32 = 0x0020;
 /// Flag: Payload buffer is 64-byte aligned
 pub const FLAG_PAYLOAD_ALIGNED_64: u32 = 0x0040;
+/// Flag: Payload contains a 64-byte aligned ColumnarBatchHeader frame
+pub const FLAG_PAYLOAD_COLUMNAR: u32 = 0x0080;
+/// Flag: Aborted slot reservation (skipped by consumer to keep turnstile live)
+const FLAG_COLUMNAR_ABORTED: u32 = 0x0100;
 
 // ============================================================================
 // CHECKSUM ALGORITHMS
@@ -884,6 +888,165 @@ impl MpscRingBuffer {
         })
     }
 
+    /// Writes a 64-byte aligned ColumnarBatch directly into the reserved MPSC ring slot
+    /// with zero intermediate heap allocation or JSON serialization.
+    pub fn try_push_columnar_batch<F>(&self, producer_id: u64, write_fn: F) -> Result<u64, AbiError>
+    where
+        F: FnOnce(&mut [u8]) -> Result<usize, AbiError>,
+    {
+        let slot_cap = self.descriptor.element_size as usize;
+        if slot_cap < 16 + COLUMNAR_HEADER_SIZE {
+            return Err(AbiError::BufferOverflow {
+                needed: 16 + COLUMNAR_HEADER_SIZE,
+                capacity: slot_cap,
+            });
+        }
+
+        let capacity = self.descriptor.capacity as u64;
+        let mask = capacity - 1;
+        let mut ticket = self.tail.load(Ordering::Relaxed);
+        loop {
+            let head = self.head.load(Ordering::Relaxed);
+            if ticket.wrapping_sub(head) >= capacity {
+                let head_acq = self.head.load(Ordering::Acquire);
+                if ticket.wrapping_sub(head_acq) >= capacity {
+                    return Err(AbiError::RingFull {
+                        capacity: capacity as usize,
+                    });
+                }
+            }
+            match self.tail.compare_exchange_weak(
+                ticket,
+                ticket.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => {
+                    ticket = actual;
+                    std::hint::spin_loop();
+                }
+            }
+        }
+
+        let slot_idx = (ticket & mask) as usize;
+        let slot_seq = self.slot_sequence(slot_idx);
+        while slot_seq.load(Ordering::Acquire) != ticket {
+            std::hint::spin_loop();
+        }
+
+        let payload_ptr = self.slot_payload_ptr(slot_idx);
+        let pad = (64 - (payload_ptr as usize & 63)) & 63;
+        if pad >= slot_cap {
+            let aborted = MpscRingElementHeader::new(
+                ticket,
+                producer_id,
+                0,
+                FLAG_CHECKSUM_NONE | FLAG_COLUMNAR_ABORTED,
+                current_time_nanos(),
+                0,
+            );
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    aborted.to_bytes().as_ptr(),
+                    self.slot_header_ptr(slot_idx),
+                    MpscRingElementHeader::SIZE,
+                );
+            }
+            slot_seq.store(ticket.wrapping_add(1), Ordering::Release);
+            return Err(AbiError::BufferOverflow {
+                needed: pad + COLUMNAR_HEADER_SIZE,
+                capacity: slot_cap,
+            });
+        }
+
+        let slot_slice = unsafe { std::slice::from_raw_parts_mut(payload_ptr, slot_cap) };
+        slot_slice[..pad].fill(0);
+
+        let written = match write_fn(&mut slot_slice[pad..]) {
+            Ok(w) if pad + w <= slot_cap => w,
+            Ok(w) => {
+                let aborted = MpscRingElementHeader::new(
+                    ticket,
+                    producer_id,
+                    0,
+                    FLAG_CHECKSUM_NONE | FLAG_COLUMNAR_ABORTED,
+                    current_time_nanos(),
+                    0,
+                );
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        aborted.to_bytes().as_ptr(),
+                        self.slot_header_ptr(slot_idx),
+                        MpscRingElementHeader::SIZE,
+                    );
+                }
+                slot_seq.store(ticket.wrapping_add(1), Ordering::Release);
+                return Err(AbiError::BufferOverflow {
+                    needed: pad + w,
+                    capacity: slot_cap,
+                });
+            }
+            Err(e) => {
+                let aborted = MpscRingElementHeader::new(
+                    ticket,
+                    producer_id,
+                    0,
+                    FLAG_CHECKSUM_NONE | FLAG_COLUMNAR_ABORTED,
+                    current_time_nanos(),
+                    0,
+                );
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        aborted.to_bytes().as_ptr(),
+                        self.slot_header_ptr(slot_idx),
+                        MpscRingElementHeader::SIZE,
+                    );
+                }
+                slot_seq.store(ticket.wrapping_add(1), Ordering::Release);
+                return Err(e);
+            }
+        };
+
+        let total_len = pad + written;
+        let checksum = calculate_blake3_u32(&slot_slice[..total_len]);
+        let header = MpscRingElementHeader::new(
+            ticket,
+            producer_id,
+            total_len as u32,
+            FLAG_CHECKSUM_BLAKE3 | FLAG_PAYLOAD_ALIGNED_64 | FLAG_PAYLOAD_COLUMNAR,
+            current_time_nanos(),
+            checksum,
+        );
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                header.to_bytes().as_ptr(),
+                self.slot_header_ptr(slot_idx),
+                MpscRingElementHeader::SIZE,
+            );
+        }
+        slot_seq.store(ticket.wrapping_add(1), Ordering::Release);
+        Ok(ticket)
+    }
+
+    /// Borrows the next queued columnar batch slot zero-copy via `MpscPopView`.
+    pub fn try_pop_columnar_view(&self) -> Result<MpscPopView<'_>, AbiError> {
+        loop {
+            let view = self.try_pop_view()?;
+            if (view.header().flags & FLAG_COLUMNAR_ABORTED) != 0 {
+                view.commit();
+                continue;
+            }
+            if (view.header().flags & FLAG_PAYLOAD_COLUMNAR) == 0 {
+                return Err(AbiError::TypeMismatch {
+                    expected: "FLAG_PAYLOAD_COLUMNAR slot",
+                    found: "non-columnar MPSC slot",
+                });
+            }
+            return Ok(view);
+        }
+    }
+
     /// Dequeue and return WIT-compliant `MpscPopResult`
     pub fn pop_result(&self) -> Result<MpscPopResult, AbiError> {
         let (header, payload) = self.try_pop()?;
@@ -1255,6 +1418,21 @@ impl<'a> MpscPopView<'a> {
     #[inline(always)]
     pub fn payload(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.payload_ptr, self.payload_len) }
+    }
+
+    /// Borrows a 64-byte aligned `ColumnarBatchView` directly from the MPSC ring slot
+    /// with zero heap allocation or copying.
+    pub fn as_columnar_batch(&self) -> Result<ColumnarBatchView<'_>, AbiError> {
+        let pad = (64 - (self.payload_ptr as usize & 63)) & 63;
+        let slice = self.payload();
+        if pad >= slice.len() {
+            return Err(AbiError::OutOfBounds {
+                offset: pad,
+                len: COLUMNAR_HEADER_SIZE,
+                capacity: slice.len(),
+            });
+        }
+        ColumnarBatchView::borrow(&slice[pad..])
     }
 
     #[inline(always)]
@@ -3022,5 +3200,37 @@ mod mojo_simd_mpsc_unit_tests {
         assert_eq!(total, 256);
         assert_eq!(pipeline.total_dropped(), 0);
         assert_eq!(pipeline.total_drained(), 256);
+    }
+
+    #[test]
+    fn test_mpsc_zero_copy_columnar_batch_push_and_borrow() {
+        use crate::canonical_abi_shm_views::{ColumnarBatchWriter, ColumnarFieldType};
+
+        let ring = MpscRingBuffer::new(8, 2048, 7007).expect("create columnar MPSC ring");
+        let vals: [f32; 4] = [1.5, 2.5, 3.5, 4.5];
+        let seqs: [u64; 4] = [100, 101, 102, 103];
+
+        let ticket = ring
+            .try_push_columnar_batch(42, |slot_buf| {
+                assert_eq!((slot_buf.as_ptr() as usize) % 64, 0);
+                let mut w = ColumnarBatchWriter::new(slot_buf, 7007, 1, 555_000, 4, 2)?;
+                w.push_fixed_column("vals", ColumnarFieldType::F32, &vals, None)?;
+                w.push_fixed_column("seqs", ColumnarFieldType::U64, &seqs, None)?;
+                w.finish()
+            })
+            .expect("push columnar batch directly into MPSC slot");
+        assert_eq!(ticket, 0);
+
+        let pop_view = ring.try_pop_columnar_view().expect("pop columnar view");
+        let batch = pop_view.as_columnar_batch().expect("borrow columnar batch");
+        assert_eq!(batch.num_rows(), 4);
+        assert_eq!(batch.column_typed::<f32>(0).unwrap(), &vals);
+        assert_eq!(batch.column_typed::<u64>(1).unwrap(), &seqs);
+        assert_eq!(
+            (batch.column_typed::<f32>(0).unwrap().as_ptr() as usize) % 64,
+            0
+        );
+        pop_view.commit();
+        assert!(ring.is_empty());
     }
 }

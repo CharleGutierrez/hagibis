@@ -58,3 +58,18 @@ Reviewed source at `58ad20e` on 25 October 2026. This is a source review plus fo
 | 8 | Inspect mobile, keyboard, screen reader and contrast | Layout remains usable at phone/tablet widths; all actions have accessible names and focus states. |
 
 Source review references: `crates/hgb-cli/src/main.rs`, `crates/hgb-cli/src/desktop_ide.rs`, `crates/hgb-nextgen/src/visual_ide.rs`, and `crates/hgb-nextgen/dist/{index.html,manifest.json,sw.js}`.
+
+---
+
+## Verification & Remediation Status Addendum (Updated 2026-12-03)
+
+| Audit Finding | Resolution Implemented | Verification Evidence |
+| --- | --- | --- |
+| **Critical**: Wildcard CORS, optional auth, unjailed file paths | Restricted CORS in `VisualIdeServer`, `TelemetryWebSocketHub`, and `LocalProxyFabric` to validated loopback origins (rejects untrusted origins with `403`); enabled default UUID auth token + non-loopback enforcement; canonicalized workspace path confinement in `verify_contained_path` (`403` on traversal and symlink escapes). | `cargo test -p hgb-nextgen --test cockpit_pwa_security_test` (3/3 passed) & `cargo test -p hgb-nextgen --lib visual_ide` (23/23 passed). |
+| **High**: `desktop-ide` port mismatch (`38472` vs `4173`) & lifecycle | Unified `DesktopLaunchConfig::default().port = 4173` matching `hgb ide`, added `probe_server_ready` TCP readiness check and explicit server ownership guidance. | `cargo test -p hgb-cli --lib desktop_ide` (5/5 passed). |
+| **High**: `?action=` PWA shortcuts ignored on boot | Implemented `applyInitialUrlAction()` in `dist/index.html` routing `?action=terminal`, `?action=agent`, `?action=composer`, and `?action=cockpit`; added `/?action=cockpit` to `dist/manifest.json`. | Verified in `cockpit_pwa_security_test::test_pwa_manifest_shortcuts_resilient_sw_and_3d_cockpit_html`. |
+| **High**: Brittle CDN `cache.addAll` in `sw.js` | Split `LOCAL_SHELL_ASSETS` and `OPTIONAL_CDN_ASSETS` with `Promise.allSettled` per-asset precaching, `buildOfflineCdnFallback`, and offline terminal fallback in `dist/index.html`. | `node --check crates/hgb-nextgen/dist/sw.js` (exit 0) & `cockpit_pwa_security_test`. |
+| **Medium**: Laptop-only CSS widths & zero `aria-label` attributes | Added responsive drawer layout (`@media (max-width: 950px)` / `<= 640px`), `closeMobileDrawers()`, focus-visible outlines, `prefers-reduced-motion`, keyboard `[role="button"]` Enter/Space delegation, and 61 `aria-label` attributes. | Inspected `crates/hgb-nextgen/dist/index.html` (`61` `aria-label=` matches) & `node --check` on inline `<script>` (`rc=0`). |
+| **Medium**: Silent profile directory / browser spawn errors in `desktop_ide.rs` | Propagated `fs::create_dir_all` and `Command::spawn` `std::io::Error`s cleanly with contextual paths/commands. | `desktop_ide::tests::test_custom_browser_spawn_error_propagates` & `test_profile_dir_creation_error_propagates` passed. |
+| **Feature 4**: Interactive 3D Autonomous Cockpit PWA | Extended `TelemetryBroadcastPacket` with `NeuralGovernorHudState`, `UnifiedWarmPoolHudState`, `HotWasmAdapterHudState`, `CognitionMeshHudState`, `PgoBoltPmuHudState`; wired `CockpitControlHandler` over HTTP & `/ws/telemetry` plus interactive 3D Canvas topology (`cockpit-3d-canvas`) and time-series graphs (`cockpit-ts-canvas`). | `telemetry_websocket_hub::tests` (4/4 passed) & `cockpit_pwa_security_test` (3/3 passed). |
+

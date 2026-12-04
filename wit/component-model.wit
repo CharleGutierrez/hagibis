@@ -111,9 +111,87 @@ interface zero-copy-tensor-buffers {
     compute-vector-cosine-similarity: func(tensor-a-id: u32, tensor-b-id: u32) -> result<float32, string>;
 }
 
+/// Zero-downtime component lifecycle, state handoff, and live hot-swap interface
+interface hot-swap-lifecycle {
+    /// Typed runtime role for registered hot-swappable WebAssembly components
+    enum adapter-role {
+        plugin,
+        storage-adapter,
+        router-logic,
+        kernel,
+    }
+
+    /// Runtime lifecycle state of an active or draining component generation
+    enum lifecycle-phase {
+        active,
+        staging,
+        quiescing,
+        drained,
+        rolled-back,
+        retired,
+    }
+
+    /// Descriptor capturing serialized guest/host state handed off across generations
+    record state-handoff-descriptor {
+        adapter-id: string,
+        role: adapter-role,
+        from-generation: u64,
+        to-generation: u64,
+        state-format: string,
+        state-blake3: string,
+        payload-bytes: u32,
+        state-payload: list<u8>,
+        captured-at-epoch-ms: u64,
+    }
+
+    /// Generation metadata exported by a hot-swappable component slot
+    record generation-metadata {
+        adapter-id: string,
+        role: adapter-role,
+        generation: u64,
+        blake3-hash: string,
+        phase: lifecycle-phase,
+        active-in-flight: u64,
+        total-invocations: u64,
+        loaded-at-epoch-ms: u64,
+    }
+
+    /// Health probe response emitted during staged verification before atomic swap
+    record health-check-result {
+        healthy: bool,
+        status-code: s32,
+        diagnostic: string,
+        latency-us: u64,
+    }
+
+    /// Quiesce drain report emitted after waiting for in-flight calls on a retired generation
+    record quiesce-report {
+        generation: u64,
+        drained-cleanly: bool,
+        remaining-in-flight: u64,
+        drain-duration-us: u64,
+    }
+
+    /// Signal an outgoing generation to quiesce and drain active in-flight invocations
+    quiesce: func(grace-timeout-ms: u64) -> result<quiesce-report, string>;
+
+    /// Export serialized state from the live generation prior to swap completion
+    export-state: func() -> result<state-handoff-descriptor, string>;
+
+    /// Import serialized state into a verified staged generation before activation
+    import-state: func(handoff: state-handoff-descriptor) -> result<bool, string>;
+
+    /// Probe readiness and trap-freedom of a staged generation in isolation
+    health-check: func() -> result<health-check-result, string>;
+
+    /// Inspect current generation, role, and active invocation metadata
+    generation-info: func() -> generation-metadata;
+}
+
 /// World definition for WASI 0.2 Hagibis Component Runtime
 world hagibis-component-runtime {
     export micro-kernel-execution;
     export typed-memory-views;
     export zero-copy-tensor-buffers;
+    export hot-swap-lifecycle;
 }
