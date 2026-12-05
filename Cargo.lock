@@ -1931,22 +1931,29 @@ dependencies = [
  "async-trait",
  "blake3",
  "chrono",
+ "curve25519-dalek 5.0.0",
  "ed25519-dalek",
  "hex",
  "hgb-core",
  "hgb-wasm-kernel",
  "libc",
  "quote",
+ "rand 0.8.8",
  "regex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "syn 2.0.119",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
  "uuid",
+ "wasmparser 0.121.2",
+ "wasmtime",
+ "wat",
+ "zeroize",
 ]
 
 [[package]]
@@ -2114,6 +2121,7 @@ dependencies = [
  "blake3",
  "chrono",
  "hgb-core",
+ "hgb-storage",
  "libc",
  "libp2p",
  "proc-macro2",
@@ -2235,6 +2243,7 @@ dependencies = [
  "sha2 0.10.9",
  "wasmtime",
  "wat",
+ "wit-parser",
 ]
 
 [[package]]

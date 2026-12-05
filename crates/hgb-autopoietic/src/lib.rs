@@ -17,6 +17,8 @@ pub mod static_analysis_fuzzer_healer;
 pub mod provenance_merkle_ledger;
 pub mod pid_hysteresis_quarantine;
 pub mod enterprise_compliance_governor;
+pub mod pq_dilithium;
+pub mod zk_semantic_equivalence;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -47,8 +49,16 @@ pub use cryptographic_patch_attestation::{
     AttestationEngine, AttestationError, AttestationProofToken, CircuitBreakerConfig,
     CircuitState, DeterministicPatchReceipt, GitRollbackCircuitBreaker, HealingCycleRecord,
     MerkleChunk, MerkleInclusionProof, PatchMerkleTree, PatchStaticAnalyzer,
-    RollbackIncidentEvent, RollbackReceipt, SecurityPolicy, SecurityViolation,
-    ViolationSeverity,
+    PortablePatchProvenanceEnvelope, RollbackIncidentEvent, RollbackReceipt, SecurityPolicy,
+    SecurityViolation, ViolationSeverity,
+};
+pub use pq_dilithium::{
+    HybridPqSignature, HybridPqSigningKey, HybridPqVerifyingKey, MlDsa44KeyPair,
+    MlDsa44PublicKey, MlDsa44Signature, PqCryptoError,
+};
+pub use zk_semantic_equivalence::{
+    EquivalenceProofMode, ZkEquivalenceError, ZkSemanticEquivalenceProof,
+    ZkSemanticEquivalenceProver, ZkSemanticEquivalenceVerifier,
 };
 pub use patch_healer_integration::{
     AutonomousHealerOrchestrator, HealerRemediationCertificate, HealingPipelineResult,

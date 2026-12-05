@@ -24,6 +24,10 @@ use wasmtime::{
     Caller, Instance, InstancePre, Linker, Module, Store, StoreLimits, StoreLimitsBuilder,
 };
 
+use hgb_autopoietic::{
+    AttestationEngine, EquivalenceProofMode, HybridPqVerifyingKey,
+    PortablePatchProvenanceEnvelope, ZkSemanticEquivalenceProver,
+};
 use hgb_core::error::{HgbError, Result};
 use hgb_core::wasm_component_runner::{WasmComponentRunner, WasmComponentRunnerConfig};
 use hgb_wasm_kernel::{
@@ -137,6 +141,9 @@ pub struct HotSwapHandoffConfig {
     pub retain_rollback_generations: usize,
     pub policy: Option<SandboxPolicy>,
     pub wit_interface: Option<String>,
+    pub provenance_envelope: Option<PortablePatchProvenanceEnvelope>,
+    pub trusted_pq_verifying_key: Option<HybridPqVerifyingKey>,
+    pub enforce_pq_zk_provenance: bool,
 }
 
 impl Default for HotSwapHandoffConfig {
@@ -148,6 +155,9 @@ impl Default for HotSwapHandoffConfig {
             retain_rollback_generations: 4,
             policy: None,
             wit_interface: None,
+            provenance_envelope: None,
+            trusted_pq_verifying_key: None,
+            enforce_pq_zk_provenance: false,
         }
     }
 }
@@ -155,6 +165,39 @@ impl Default for HotSwapHandoffConfig {
 impl HotSwapHandoffConfig {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Construct a hot-swap handoff config enforcing ML-DSA-44 + Ed25519 signature and
+    /// Ristretto255 zero-knowledge semantic equivalence provenance verification.
+    pub fn with_pq_zk_provenance(
+        envelope: PortablePatchProvenanceEnvelope,
+        trusted_pq_verifying_key: HybridPqVerifyingKey,
+    ) -> Self {
+        Self {
+            provenance_envelope: Some(envelope),
+            trusted_pq_verifying_key: Some(trusted_pq_verifying_key),
+            enforce_pq_zk_provenance: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_provenance_envelope(
+        mut self,
+        envelope: PortablePatchProvenanceEnvelope,
+    ) -> Self {
+        self.provenance_envelope = Some(envelope);
+        self.enforce_pq_zk_provenance = true;
+        self
+    }
+
+    pub fn with_trusted_pq_verifying_key(mut self, vk: HybridPqVerifyingKey) -> Self {
+        self.trusted_pq_verifying_key = Some(vk);
+        self
+    }
+
+    pub fn with_enforce_pq_zk_provenance(mut self, enforce: bool) -> Self {
+        self.enforce_pq_zk_provenance = enforce;
+        self
     }
 
     pub fn with_quiesce_grace_timeout_ms(mut self, timeout_ms: u64) -> Self {
@@ -1594,7 +1637,7 @@ impl WasmEdgeHotLoader {
         let start = Instant::now();
         let now_ms = now_epoch_ms();
 
-        // Step 1: Parse, BLAKE3-verify, and compile new bytecode BEFORE touching live generation
+        // Step 1: Parse, BLAKE3-verify, and validate PQ + ZK provenance BEFORE touching live generation
         let (wasm_bytes, actual_hash, _) =
             match Self::parse_and_verify_bytecode(adapter_id, new_wasm_bytes_or_wat, expected_hash) {
                 Ok(v) => v,
@@ -1603,6 +1646,21 @@ impl WasmEdgeHotLoader {
                     return Err(e);
                 }
             };
+
+        let existing_slot = self.slots.read().unwrap().get(adapter_id).cloned();
+
+        if cfg.enforce_pq_zk_provenance || cfg.provenance_envelope.is_some() {
+            if let Err(e) = Self::verify_pq_zk_provenance_gate(
+                adapter_id,
+                &wasm_bytes,
+                &actual_hash,
+                existing_slot.as_ref(),
+                cfg,
+            ) {
+                self.total_aborted_swaps.fetch_add(1, Ordering::Relaxed);
+                return Err(e);
+            }
+        }
 
         let module = match Module::new(self.runner.engine(), &wasm_bytes) {
             Ok(m) => m,
@@ -1625,7 +1683,6 @@ impl WasmEdgeHotLoader {
             }
         };
 
-        let existing_slot = self.slots.read().unwrap().get(adapter_id).cloned();
         let effective_policy = cfg.policy.clone().unwrap_or_else(|| {
             existing_slot
                 .as_ref()
@@ -1912,6 +1969,128 @@ impl WasmEdgeHotLoader {
         }
 
         Ok(receipt)
+    }
+
+    fn verify_pq_zk_provenance_gate(
+        adapter_id: &str,
+        wasm_bytes: &[u8],
+        actual_hash: &str,
+        existing_slot: Option<&Arc<AdapterSlotEntry>>,
+        cfg: &HotSwapHandoffConfig,
+    ) -> Result<()> {
+        let envelope = cfg.provenance_envelope.as_ref().ok_or_else(|| {
+            HgbError::Security(format!(
+                "Missing PortablePatchProvenanceEnvelope for PQ/ZK-enforced hot-swap on '{}'",
+                adapter_id
+            ))
+        })?;
+
+        if envelope.patched_blake3 != actual_hash {
+            return Err(HgbError::Security(format!(
+                "PQ/ZK provenance patched_blake3 mismatch for '{}': envelope={}, actual={}",
+                adapter_id, envelope.patched_blake3, actual_hash
+            )));
+        }
+
+        AttestationEngine::verify_pq_zk_provenance(
+            envelope,
+            wasm_bytes,
+            cfg.trusted_pq_verifying_key.as_ref(),
+        )
+        .map_err(|e| {
+            HgbError::Security(format!(
+                "PQ/ZK provenance gate rejected '{}' before swap: {}",
+                adapter_id, e
+            ))
+        })?;
+
+        if let Some(slot_entry) = existing_slot {
+            let active_kernel = Arc::clone(&slot_entry.active.read().unwrap());
+            let mode = envelope.zk_equivalence_proof.mode;
+            let require_diff = matches!(
+                mode,
+                EquivalenceProofMode::WasmBytecode | EquivalenceProofMode::RustAstAndWasm
+            );
+
+            if require_diff {
+                if envelope.orig_blake3 != active_kernel.blake3_hash {
+                    return Err(HgbError::Security(format!(
+                        "Provenance orig_blake3 '{}' does not match active generation WASM digest '{}' for '{}'",
+                        envelope.orig_blake3, active_kernel.blake3_hash, adapter_id
+                    )));
+                }
+                ZkSemanticEquivalenceProver::verify_wasm_differential_equivalence(
+                    &active_kernel.bytecode,
+                    wasm_bytes,
+                    &envelope.zk_equivalence_proof.probe_seed,
+                )
+                .map_err(|e| {
+                    HgbError::Security(format!(
+                        "Differential WASM semantic equivalence check failed for '{}': {}",
+                        adapter_id, e
+                    ))
+                })?;
+            } else if ZkSemanticEquivalenceProver::are_wasm_interfaces_comparable(
+                &active_kernel.bytecode,
+                wasm_bytes,
+            ) {
+                ZkSemanticEquivalenceProver::verify_wasm_differential_equivalence(
+                    &active_kernel.bytecode,
+                    wasm_bytes,
+                    &envelope.zk_equivalence_proof.probe_seed,
+                )
+                .map_err(|e| {
+                    HgbError::Security(format!(
+                        "Differential WASM semantic equivalence check failed for '{}': {}",
+                        adapter_id, e
+                    ))
+                })?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Zero-downtime hot-swap strictly gated by NIST FIPS 204 ML-DSA-44 + Ed25519 signature
+    /// verification and Ristretto255 zero-knowledge semantic equivalence proof.
+    pub async fn hot_swap_atomic_with_provenance(
+        &self,
+        adapter_id: &str,
+        role: AdapterRole,
+        new_wasm_bytes_or_wat: &[u8],
+        envelope: PortablePatchProvenanceEnvelope,
+        trusted_vk: HybridPqVerifyingKey,
+    ) -> Result<HotSwapReceipt> {
+        let expected_hash = envelope.patched_blake3.clone();
+        let cfg = HotSwapHandoffConfig::with_pq_zk_provenance(envelope, trusted_vk);
+        self.hot_swap_atomic_with_handoff(
+            adapter_id,
+            role,
+            new_wasm_bytes_or_wat,
+            Some(expected_hash.as_str()),
+            Some(cfg),
+        )
+        .await
+    }
+
+    /// Synchronous blocking variant of `hot_swap_atomic_with_provenance`.
+    pub fn hot_swap_atomic_with_provenance_blocking(
+        &self,
+        adapter_id: &str,
+        role: AdapterRole,
+        new_wasm_bytes_or_wat: &[u8],
+        envelope: PortablePatchProvenanceEnvelope,
+        trusted_vk: HybridPqVerifyingKey,
+    ) -> Result<HotSwapReceipt> {
+        let expected_hash = envelope.patched_blake3.clone();
+        let cfg = HotSwapHandoffConfig::with_pq_zk_provenance(envelope, trusted_vk);
+        self.hot_swap_atomic_with_handoff_blocking(
+            adapter_id,
+            role,
+            new_wasm_bytes_or_wat,
+            Some(expected_hash.as_str()),
+            Some(cfg),
+        )
     }
 
     /// Synchronous blocking variant of `hot_swap_atomic_with_handoff` for non-async callers

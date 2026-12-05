@@ -21,6 +21,8 @@
 #      - hgb_mojo_npu_online_predict_and_learn
 #      - hgb_mojo_npu_shm_spsc_consume_and_route
 #      - hgb_mojo_npu_omniroute_pareto_score
+#      - hgb_mojo_component_abi_tensor_dispatch
+#      - hgb_mojo_component_abi_neural_route
 # ==============================================================================
 
 from std.memory import Pointer
@@ -869,3 +871,333 @@ def hgb_mojo_npu_omniroute_pareto_score(
         out_scores_ptr[unsafe_offset=i] = score
 
     return Int32(n)
+
+
+# ==============================================================================
+# WASI 0.2 COMPONENT MODEL CANONICAL ABI ZERO-COPY KERNELS
+# ==============================================================================
+
+comptime CABI_NEURAL_ROUTE_DESC_MAGIC: UInt32 = 0x48474E52
+comptime CABI_OP_DOT_PRODUCT: UInt32 = 0
+comptime CABI_OP_COSINE_SIMILARITY: UInt32 = 1
+comptime CABI_OP_RELU_INPLACE: UInt32 = 2
+comptime CABI_OP_NEURAL_ROUTE_COSINE: UInt32 = 3
+comptime CABI_OP_NEURAL_ROUTE_DOT: UInt32 = 4
+
+
+@always_inline
+def _cabi_validate_range(
+    mem_cap: UInt64,
+    offset: UInt32,
+    elem_count: UInt32,
+    elem_bytes: UInt64,
+    align_mask: UInt32,
+) -> Int32:
+    if (offset & align_mask) != 0:
+        return -4
+    var off64 = UInt64(offset)
+    var byte_len = UInt64(elem_count) * elem_bytes
+    if off64 > mem_cap or byte_len > (mem_cap - off64):
+        return -5
+    return 0
+
+
+@always_inline
+def _cabi_ranges_overlap(
+    a_off: UInt32,
+    a_bytes: UInt64,
+    b_off: UInt32,
+    b_bytes: UInt64,
+) -> Bool:
+    var a0 = UInt64(a_off)
+    var a1 = a0 + a_bytes
+    var b0 = UInt64(b_off)
+    var b1 = b0 + b_bytes
+    return a0 < b1 and a1 > b0
+
+
+@always_inline
+def _cabi_read_u32(base_addr: Int, offset: Int) -> UInt32:
+    return Pointer[UInt32, ImmOrigin](unsafe_from_address=base_addr + offset)[]
+
+
+@always_inline
+def _cabi_write_i32(base_addr: Int, offset: Int, val: Int32):
+    Pointer[Int32, MutOrigin](unsafe_from_address=base_addr + offset)[] = val
+
+
+@always_inline
+def _cabi_write_f32(base_addr: Int, offset: Int, val: Float32):
+    Pointer[Float32, MutOrigin](unsafe_from_address=base_addr + offset)[] = val
+
+
+@always_inline
+def _cabi_execute_neural_route_slices(
+    base_addr: Int,
+    mem_cap: UInt64,
+    metric_kind: UInt32,
+    q_ptr: UInt32,
+    q_len: UInt32,
+    c_ptr: UInt32,
+    c_len: UInt32,
+    num_candidates: UInt32,
+    dim: UInt32,
+    out_scores_ptr: UInt32,
+    out_scores_len: UInt32,
+    best_result_offset: Int,
+) -> Int32:
+    if metric_kind != 0 and metric_kind != 1:
+        return -1
+    if dim == 0 or num_candidates == 0:
+        return -3
+    if q_len != dim or UInt64(c_len) != UInt64(num_candidates) * UInt64(dim):
+        return -3
+    if out_scores_len < num_candidates:
+        return -3
+
+    var rc_q = _cabi_validate_range(mem_cap, q_ptr, q_len, 4, 3)
+    if rc_q != 0:
+        return rc_q
+    var rc_c = _cabi_validate_range(mem_cap, c_ptr, c_len, 4, 3)
+    if rc_c != 0:
+        return rc_c
+    var rc_o = _cabi_validate_range(mem_cap, out_scores_ptr, out_scores_len, 4, 3)
+    if rc_o != 0:
+        return rc_o
+
+    if ((base_addr + Int(q_ptr)) & 3) != 0 or ((base_addr + Int(c_ptr)) & 3) != 0 or ((base_addr + Int(out_scores_ptr)) & 3) != 0:
+        return -4
+
+    var q_bytes = UInt64(q_len) * 4
+    var c_bytes = UInt64(c_len) * 4
+    var o_bytes = UInt64(num_candidates) * 4
+    if _cabi_ranges_overlap(out_scores_ptr, o_bytes, q_ptr, q_bytes) or _cabi_ranges_overlap(out_scores_ptr, o_bytes, c_ptr, c_bytes):
+        return -6
+
+    var q_f32 = Pointer[Float32, ImmOrigin](unsafe_from_address=base_addr + Int(q_ptr))
+    var c_f32 = Pointer[Float32, ImmOrigin](unsafe_from_address=base_addr + Int(c_ptr))
+    var o_f32 = Pointer[Float32, MutOrigin](unsafe_from_address=base_addr + Int(out_scores_ptr))
+
+    var rows_i = Int(num_candidates)
+    var dim_i = Int(dim)
+    var best_idx: Int32 = -1
+    var best_score: Float32 = -1e30
+
+    for r in range(rows_i):
+        var row_ptr = c_f32.unsafe_offset(r * dim_i)
+        var score: Float32
+        if metric_kind == 1:
+            score = _dot_f32_simd_impl(q_f32, row_ptr, dim_i)
+        else:
+            score = _cosine_similarity_simd_impl(q_f32, row_ptr, dim_i)
+        o_f32[unsafe_offset=r] = score
+        if score > best_score:
+            best_score = score
+            best_idx = Int32(r)
+
+    if best_result_offset >= 0:
+        _cabi_write_i32(base_addr, best_result_offset, best_idx)
+        _cabi_write_f32(
+            base_addr,
+            best_result_offset + 4,
+            best_score if best_idx >= 0 else Float32(0.0),
+        )
+
+    return Int32(rows_i)
+
+
+@export("hgb_mojo_component_abi_neural_route")
+def hgb_mojo_component_abi_neural_route(
+    mem_base: Pointer[UInt8, MutOrigin],
+    mem_cap: UInt64,
+    desc_offset: UInt32,
+) abi("C") -> Int32:
+    """WASI 0.2 Canonical ABI zero-copy SIMD neural router operating directly in linear memory.
+
+    Reads the 48-byte `NeuralRouteDescriptor` at `desc_offset`, validates bounds/alignment
+    of all Canonical ABI `(ptr, len)` slices inside `[0, mem_cap)`, writes scores directly
+    into `out_scores_ptr`, and updates `out_best_idx` (+40) & `out_best_score` (+44) in-place.
+    """
+    if Int(mem_base) == 0:
+        return -2
+    var rc_desc = _cabi_validate_range(mem_cap, desc_offset, 12, 4, 3)
+    if rc_desc != 0:
+        return rc_desc
+
+    var base_addr = Int(mem_base)
+    var d_off = Int(desc_offset)
+    if ((base_addr + d_off) & 3) != 0:
+        return -4
+
+    var magic = _cabi_read_u32(base_addr, d_off + 0)
+    if magic != CABI_NEURAL_ROUTE_DESC_MAGIC:
+        return -1
+
+    var metric_kind = _cabi_read_u32(base_addr, d_off + 4)
+    var query_ptr = _cabi_read_u32(base_addr, d_off + 8)
+    var query_len = _cabi_read_u32(base_addr, d_off + 12)
+    var candidates_ptr = _cabi_read_u32(base_addr, d_off + 16)
+    var candidates_len = _cabi_read_u32(base_addr, d_off + 20)
+    var num_candidates = _cabi_read_u32(base_addr, d_off + 24)
+    var dim = _cabi_read_u32(base_addr, d_off + 28)
+    var out_scores_ptr = _cabi_read_u32(base_addr, d_off + 32)
+    var out_scores_len = _cabi_read_u32(base_addr, d_off + 36)
+
+    return _cabi_execute_neural_route_slices(
+        base_addr,
+        mem_cap,
+        metric_kind,
+        query_ptr,
+        query_len,
+        candidates_ptr,
+        candidates_len,
+        num_candidates,
+        dim,
+        out_scores_ptr,
+        out_scores_len,
+        d_off + 40,
+    )
+
+
+@export("hgb_mojo_component_abi_tensor_dispatch")
+def hgb_mojo_component_abi_tensor_dispatch(
+    mem_base: Pointer[UInt8, MutOrigin],
+    mem_cap: UInt64,
+    op_code: UInt32,
+    slices_ptr: UInt32,
+    slices_len: UInt32,
+    param_rows: UInt32,
+    param_dim: UInt32,
+) abi("C") -> Int32:
+    """WASI 0.2 Canonical ABI zero-copy SIMD tensor dispatch over `list<(ptr, len)>` descriptors.
+
+    `slices_ptr` points inside `mem_base` to `slices_len` `CabiSlice` pairs `(ptr: u32, len: u32)`:
+      - op_code 0 (dot_product): slice[0]=vec_a, slice[1]=vec_b, slice[2]=out_scalar[>=1]
+      - op_code 1 (cosine_similarity): slice[0]=vec_a, slice[1]=vec_b, slice[2]=out_scalar[>=1]
+      - op_code 2 (relu_inplace): slice[0]=vec_inplace
+      - op_code 3 (neural_route_cosine): slice[0]=query, slice[1]=candidates, slice[2]=out_scores,
+        optional slice[3]=[best_idx: i32, best_score: f32]
+      - op_code 4 (neural_route_dot): same layout as op_code 3 using SIMD dot product
+    """
+    if Int(mem_base) == 0:
+        return -2
+
+    var rc_slices = _cabi_validate_range(mem_cap, slices_ptr, slices_len, 8, 3)
+    if rc_slices != 0:
+        return rc_slices
+
+    var base_addr = Int(mem_base)
+    var s_off = Int(slices_ptr)
+    if ((base_addr + s_off) & 3) != 0:
+        return -4
+
+    if op_code == CABI_OP_DOT_PRODUCT or op_code == CABI_OP_COSINE_SIMILARITY:
+        if slices_len < 3:
+            return -3
+        var a_ptr = _cabi_read_u32(base_addr, s_off + 0)
+        var a_len = _cabi_read_u32(base_addr, s_off + 4)
+        var b_ptr = _cabi_read_u32(base_addr, s_off + 8)
+        var b_len = _cabi_read_u32(base_addr, s_off + 12)
+        var o_ptr = _cabi_read_u32(base_addr, s_off + 16)
+        var o_len = _cabi_read_u32(base_addr, s_off + 20)
+
+        if a_len == 0 or a_len != b_len or o_len < 1:
+            return -3
+        var rc_a = _cabi_validate_range(mem_cap, a_ptr, a_len, 4, 3)
+        if rc_a != 0:
+            return rc_a
+        var rc_b = _cabi_validate_range(mem_cap, b_ptr, b_len, 4, 3)
+        if rc_b != 0:
+            return rc_b
+        var rc_o = _cabi_validate_range(mem_cap, o_ptr, o_len, 4, 3)
+        if rc_o != 0:
+            return rc_o
+
+        if ((base_addr + Int(a_ptr)) & 3) != 0 or ((base_addr + Int(b_ptr)) & 3) != 0 or ((base_addr + Int(o_ptr)) & 3) != 0:
+            return -4
+
+        var pa = Pointer[Float32, ImmOrigin](unsafe_from_address=base_addr + Int(a_ptr))
+        var pb = Pointer[Float32, ImmOrigin](unsafe_from_address=base_addr + Int(b_ptr))
+        var dim_i = Int(a_len)
+        var val: Float32
+        if op_code == CABI_OP_DOT_PRODUCT:
+            val = _dot_f32_simd_impl(pa, pb, dim_i)
+        else:
+            val = _cosine_similarity_simd_impl(pa, pb, dim_i)
+        _cabi_write_f32(base_addr, Int(o_ptr), val)
+        return 0
+
+    if op_code == CABI_OP_RELU_INPLACE:
+        if slices_len < 1:
+            return -3
+        var v_ptr = _cabi_read_u32(base_addr, s_off + 0)
+        var v_len = _cabi_read_u32(base_addr, s_off + 4)
+        if v_len == 0:
+            return -3
+        var rc_v = _cabi_validate_range(mem_cap, v_ptr, v_len, 4, 3)
+        if rc_v != 0:
+            return rc_v
+        if ((base_addr + Int(v_ptr)) & 3) != 0:
+            return -4
+
+        var pv = Pointer[Float32, MutOrigin](unsafe_from_address=base_addr + Int(v_ptr))
+        var n_i = Int(v_len)
+        var zero_v = SIMD[DType.float32, SIMD_LANES](0.0)
+        var i = 0
+        while i + SIMD_LANES <= n_i:
+            var chunk = pv.unsafe_offset(i)
+            var vec = chunk.unsafe_load[width=SIMD_LANES]()
+            chunk.unsafe_store[width=SIMD_LANES](max(vec, zero_v))
+            i += SIMD_LANES
+        while i < n_i:
+            pv[unsafe_offset=i] = max(pv[unsafe_offset=i], Float32(0.0))
+            i += 1
+        return 0
+
+    if op_code == CABI_OP_NEURAL_ROUTE_COSINE or op_code == CABI_OP_NEURAL_ROUTE_DOT:
+        if slices_len < 3:
+            return -3
+        var q_ptr = _cabi_read_u32(base_addr, s_off + 0)
+        var q_len = _cabi_read_u32(base_addr, s_off + 4)
+        var c_ptr = _cabi_read_u32(base_addr, s_off + 8)
+        var c_len = _cabi_read_u32(base_addr, s_off + 12)
+        var o_ptr = _cabi_read_u32(base_addr, s_off + 16)
+        var o_len = _cabi_read_u32(base_addr, s_off + 20)
+
+        var best_result_offset: Int = -1
+        if slices_len >= 4:
+            var r_ptr = _cabi_read_u32(base_addr, s_off + 24)
+            var r_len = _cabi_read_u32(base_addr, s_off + 28)
+            if r_len < 2:
+                return -3
+            var rc_r = _cabi_validate_range(mem_cap, r_ptr, r_len, 4, 3)
+            if rc_r != 0:
+                return rc_r
+            if ((base_addr + Int(r_ptr)) & 3) != 0:
+                return -4
+            var r_bytes = UInt64(r_len) * 4
+            if (
+                _cabi_ranges_overlap(r_ptr, r_bytes, q_ptr, UInt64(q_len) * 4)
+                or _cabi_ranges_overlap(r_ptr, r_bytes, c_ptr, UInt64(c_len) * 4)
+                or _cabi_ranges_overlap(r_ptr, r_bytes, o_ptr, UInt64(o_len) * 4)
+            ):
+                return -6
+            best_result_offset = Int(r_ptr)
+
+        var metric_kind: UInt32 = 1 if op_code == CABI_OP_NEURAL_ROUTE_DOT else 0
+        return _cabi_execute_neural_route_slices(
+            base_addr,
+            mem_cap,
+            metric_kind,
+            q_ptr,
+            q_len,
+            c_ptr,
+            c_len,
+            param_rows,
+            param_dim,
+            o_ptr,
+            o_len,
+            best_result_offset,
+        )
+
+    return -1

@@ -24,6 +24,9 @@
 #      - hgb_mojo_predictive_hysteresis_step
 #      - hgb_mojo_governor_transformer_otel_step
 #      - hgb_mojo_governor_ar_hysteresis_step
+#      - hgb_mojo_neural_pid_rl_init_weights
+#      - hgb_mojo_neural_pid_rl_step
+#      - hgb_mojo_neural_pid_rl_train_step
 # ==============================================================================
 
 from std.memory import Pointer, stack_allocation
@@ -1605,3 +1608,608 @@ def hgb_mojo_governor_ar_hysteresis_step(
     out_metrics_ptr[unsafe_offset=4] = ar_pid_u
     out_metrics_ptr[unsafe_offset=5] = mse_acc
     return next_state
+
+
+# ==============================================================================
+# 8. Actor-Critic Reinforcement Learning Hybrid Neural-PID Governor
+# ==============================================================================
+# Weight buffer layout (RL_WEIGHTS_LEN = 256 Float64s, byte-exact across Mojo/Python/Rust):
+#   [  0.. 64): W_actor_h (8x8 row-major)
+#   [ 64.. 72): b_actor_h (8)
+#   [ 72..112): W_actor_out (5x8 row-major -> kp_mod, ki_mod, kd_mod, npu_logit, prune_logit)
+#   [112..117): b_actor_out (5)
+#   [117..122): log_std (5)
+#   [122..186): W_critic_h (8x8 row-major)
+#   [186..194): b_critic_h (8)
+#   [194..202): w_critic_v (8)
+#   [202]     : b_critic_v (1)
+#   [203..227): W_pred (3x8 row-major -> pred_dthermal_norm, pred_dmem_norm, risk_logit)
+#   [227..230): b_pred (3)
+#   [230..238): meta (running_reward_ema, updates_count, episode_steps,
+#                     policy_grad_ema, critic_loss_ema, pred_mse_ema, actor_lr, critic_lr)
+#   [238]     : RL_WEIGHTS_MAGIC (1380732493.0)
+#   [239..256): reserved (17 floats)
+#
+# RL state buffer layout (RL_STATE_LEN = 16 Float64s):
+#   [0]=pid_integral, [1]=pid_prev_error, [2]=pid_filtered_deriv, [3]=prev_u,
+#   [4]=prev_npu_freq_scale, [5]=prev_context_prune_ratio, [6]=risk_ema,
+#   [7]=step_count, [8]=last_reward, [9]=prev_state_value, [10]=last_action_regime,
+#   [11..16)=reserved
+#
+# Output metrics buffer layout (RL_OUT_METRICS_LEN = 12 Float64s):
+#   [0]=eff_kp, [1]=eff_ki, [2]=eff_kd, [3]=fused_u,
+#   [4]=target_npu_freq_scale [0.25, 1.0], [5]=target_context_prune_ratio [0.0, 0.70],
+#   [6]=pred_thermal_next_c, [7]=pred_mem_next_pct, [8]=throttle_risk_prob,
+#   [9]=throttle_lead_ms, [10]=state_value V(s_t), [11]=action_regime (0..3)
+
+comptime RL_WEIGHTS_LEN: Int = 256
+comptime RL_STATE_LEN: Int = 16
+comptime RL_OUT_METRICS_LEN: Int = 12
+comptime RL_TRAIN_METRICS_LEN: Int = 6
+comptime RL_WEIGHTS_MAGIC: Float64 = 1380732493.0
+
+comptime RL_OFF_W_ACTOR_H: Int = 0
+comptime RL_OFF_B_ACTOR_H: Int = 64
+comptime RL_OFF_W_ACTOR_OUT: Int = 72
+comptime RL_OFF_B_ACTOR_OUT: Int = 112
+comptime RL_OFF_LOG_STD: Int = 117
+comptime RL_OFF_W_CRITIC_H: Int = 122
+comptime RL_OFF_B_CRITIC_H: Int = 186
+comptime RL_OFF_W_CRITIC_V: Int = 194
+comptime RL_OFF_B_CRITIC_V: Int = 202
+comptime RL_OFF_W_PRED: Int = 203
+comptime RL_OFF_B_PRED: Int = 227
+comptime RL_OFF_META: Int = 230
+comptime RL_OFF_MAGIC: Int = 238
+
+
+def _rl_seed_prior_weights(weights_ptr: Pointer[Float64, MutOrigin]):
+    """Seeds offline-RL-converged Actor-Critic + Forward Dynamics prior weights."""
+    weights_ptr.unsafe_offset(0).unsafe_store[width=8](SIMD[DType.float64, 8](0.07876276, -0.02623028, 0.05885622, 0.1074986, 0.07001056, 0.05762259, 0.2909275, -0.22306891))
+    weights_ptr.unsafe_offset(8).unsafe_store[width=8](SIMD[DType.float64, 8](0.23157446, -0.12752519, 0.23527517, -0.18170341, 0.52555435, -0.22130182, 0.32334171, 0.22018445))
+    weights_ptr.unsafe_offset(16).unsafe_store[width=8](SIMD[DType.float64, 8](-1.06257358, -0.16448533, 0.12902372, 0.34298566, -0.28492115, 0.34103889, 0.13450359, 0.18933634))
+    weights_ptr.unsafe_offset(24).unsafe_store[width=8](SIMD[DType.float64, 8](-0.10114052, -0.2117212, -0.00305405, -0.29924424, 0.3970224, 0.0731657, 0.5502356, -0.45572671))
+    weights_ptr.unsafe_offset(32).unsafe_store[width=8](SIMD[DType.float64, 8](0.51763871, -0.0963603, -0.00486603, 0.12972287, 0.50364146, -0.52515474, 0.40390926, 0.01551982))
+    weights_ptr.unsafe_offset(40).unsafe_store[width=8](SIMD[DType.float64, 8](-0.40815738, -0.56840695, -0.30603215, 0.41971922, -0.12741659, 0.509331, 0.01592206, 0.27873499))
+    weights_ptr.unsafe_offset(48).unsafe_store[width=8](SIMD[DType.float64, 8](0.52719598, 0.61815663, 0.61229133, -0.18737087, 0.11846083, 0.10666409, -0.74193294, 0.20908797))
+    weights_ptr.unsafe_offset(56).unsafe_store[width=8](SIMD[DType.float64, 8](-0.01955748, 0.57739927, 0.01109895, -0.16508731, 0.27610927, -0.02880764, 0.40861451, 0.80361793))
+    weights_ptr.unsafe_offset(64).unsafe_store[width=8](SIMD[DType.float64, 8](0.00479027, -0.39556442, 0.31124454, -0.08611011, -0.36704288, 0.11161753, -0.16242465, -0.05890808))
+    weights_ptr.unsafe_offset(72).unsafe_store[width=8](SIMD[DType.float64, 8](0.00143524, -0.12879158, 0.07191811, -0.02313638, -0.00275888, 0.00485544, -0.0719616, -0.0596823))
+    weights_ptr.unsafe_offset(80).unsafe_store[width=8](SIMD[DType.float64, 8](0.09244499, 0.14733731, -0.11034063, -0.0033486, 0.03079101, -0.0814477, 0.16793346, 0.18869311))
+    weights_ptr.unsafe_offset(88).unsafe_store[width=8](SIMD[DType.float64, 8](-0.0191476, 0.026643, -0.04658845, 0.00766022, 0.02848621, 0.07405715, 0.00095937, -0.04804081))
+    weights_ptr.unsafe_offset(96).unsafe_store[width=8](SIMD[DType.float64, 8](-0.14841716, -0.72803437, 0.74753921, -0.21860235, -0.83164842, 0.49674025, -0.46095141, -0.32329102))
+    weights_ptr.unsafe_offset(104).unsafe_store[width=8](SIMD[DType.float64, 8](0.1033302, 0.5768583, -0.43855284, 0.3041039, 0.5877962, -0.24111355, 0.20694498, 0.27898776))
+    weights_ptr.unsafe_offset(112).unsafe_store[width=8](SIMD[DType.float64, 8](-0.16375349, 0.25280729, -0.01260453, 1.36443114, -1.52886948, -0.2, -0.2, -0.2))
+    weights_ptr.unsafe_offset(120).unsafe_store[width=8](SIMD[DType.float64, 8](-0.2, -0.2, -0.81663793, 0.26483237, 0.45568603, -0.93173993, -1.02172832, 0.92071675))
+    weights_ptr.unsafe_offset(128).unsafe_store[width=8](SIMD[DType.float64, 8](-0.36099915, -4.97659988, -1.17264193, -0.04104361, 0.14087271, 0.10076787, -1.10826583, 0.33061641))
+    weights_ptr.unsafe_offset(136).unsafe_store[width=8](SIMD[DType.float64, 8](-1.58524513, -4.98854069, -2.92561218, 0.0578045, 0.64053143, -0.53648211, -0.9377366, -0.58047843))
+    weights_ptr.unsafe_offset(144).unsafe_store[width=8](SIMD[DType.float64, 8](-0.04281024, -4.98825425, -2.49228134, 1.60760687, 0.37604394, -0.45589826, 0.03320534, -0.82509275))
+    weights_ptr.unsafe_offset(152).unsafe_store[width=8](SIMD[DType.float64, 8](0.69546852, 2.96604687, -1.6796942, -0.47758695, -0.76504734, 1.5416465, -0.92212468, -1.27489911))
+    weights_ptr.unsafe_offset(160).unsafe_store[width=8](SIMD[DType.float64, 8](-1.83883589, -1.95613064, 0.24709142, 0.49872638, 0.45383781, -0.23116283, -1.05484763, 0.80223147))
+    weights_ptr.unsafe_offset(168).unsafe_store[width=8](SIMD[DType.float64, 8](-1.1813865, -4.56155926, 1.85045418, -0.3498057, -0.58793747, -0.1218139, 1.72712872, 0.57400608))
+    weights_ptr.unsafe_offset(176).unsafe_store[width=8](SIMD[DType.float64, 8](1.77564597, 4.98927288, -0.77630107, 1.94655108, -0.11084961, 0.02804364, -0.4723925, -1.01894522))
+    weights_ptr.unsafe_offset(184).unsafe_store[width=8](SIMD[DType.float64, 8](-0.46507531, -2.82722136, 3.73022742, 4.19187004, 4.23908847, -2.25979671, -0.18092012, 2.87135304))
+    weights_ptr.unsafe_offset(192).unsafe_store[width=8](SIMD[DType.float64, 8](-4.99975182, -1.38343926, 5.0, 5.0, 5.0, -5.0, 2.58015268, 3.75541907))
+    weights_ptr.unsafe_offset(200).unsafe_store[width=8](SIMD[DType.float64, 8](-5.0, 3.02524204, -11.91348658, 0.12317058, -0.02744547, 0.16305853, -0.11298571, 0.02725631))
+    weights_ptr.unsafe_offset(208).unsafe_store[width=8](SIMD[DType.float64, 8](-0.10791848, 0.02839587, 0.07684437, 0.11307181, -0.01138922, 0.20369539, -0.23259483, 0.18323331))
+    weights_ptr.unsafe_offset(216).unsafe_store[width=8](SIMD[DType.float64, 8](0.12459825, 0.01261102, 0.0458342, 0.24594572, 1.71818844, -1.53050052, -1.0451987, 3.83137101))
+    weights_ptr.unsafe_offset(224).unsafe_store[width=8](SIMD[DType.float64, 8](-1.17620238, 0.55834315, 1.51147055, -0.00323625, 0.05515139, -2.52331167, 0.0, 1200.0))
+    weights_ptr.unsafe_offset(232).unsafe_store[width=8](SIMD[DType.float64, 8](0.0, 0.0, 0.0, 0.0, 0.005, 0.02, 1380732493.0, 0.0))
+    weights_ptr.unsafe_offset(240).unsafe_store[width=8](SIMD[DType.float64, 8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+    weights_ptr.unsafe_offset(248).unsafe_store[width=8](SIMD[DType.float64, 8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+
+
+@always_inline
+def _rl_normalize_state(
+    thermal_c: Float64,
+    dthermal_dt: Float64,
+    mem_psi_pct: Float64,
+    dmem_dt: Float64,
+    cpu_load_pct: Float64,
+    npu_freq_scale: Float64,
+    token_pressure_ratio: Float64,
+    error_rate: Float64,
+) -> SIMD[DType.float64, 8]:
+    return SIMD[DType.float64, 8](
+        _clamp_f64((thermal_c - 45.0) / 40.0, -0.5, 1.8),
+        _clamp_f64(dthermal_dt / 6.0, -2.0, 2.0),
+        _clamp_f64(mem_psi_pct / 85.0, 0.0, 1.5),
+        _clamp_f64(dmem_dt / 12.0, -2.0, 2.0),
+        _clamp_f64(cpu_load_pct / 100.0, 0.0, 1.5),
+        _clamp_f64((npu_freq_scale - 0.25) / 0.75, 0.0, 1.2),
+        _clamp_f64(token_pressure_ratio, 0.0, 2.0),
+        _clamp_f64(error_rate / 0.25, 0.0, 2.0),
+    )
+
+
+@always_inline
+def _rl_hidden_forward(
+    x: SIMD[DType.float64, 8],
+    weights_ptr: Pointer[Float64, MutOrigin],
+    w_off: Int,
+    b_off: Int,
+) -> SIMD[DType.float64, 8]:
+    var z = SIMD[DType.float64, 8](0.0)
+    for r in range(8):
+        var row = weights_ptr.unsafe_offset(w_off + r * 8).unsafe_load[width=8]()
+        z[r] = weights_ptr[unsafe_offset=b_off + r] + (row * x).reduce_add()
+    return _tanh_simd8(z)
+
+
+@always_inline
+def _rl_critic_value(
+    hc: SIMD[DType.float64, 8],
+    weights_ptr: Pointer[Float64, MutOrigin],
+) -> Float64:
+    var wv = weights_ptr.unsafe_offset(RL_OFF_W_CRITIC_V).unsafe_load[width=8]()
+    return weights_ptr[unsafe_offset=RL_OFF_B_CRITIC_V] + (wv * hc).reduce_add()
+
+
+@export("hgb_mojo_neural_pid_rl_init_weights")
+def hgb_mojo_neural_pid_rl_init_weights(
+    weights_ptr: Pointer[Float64, MutOrigin],
+    weights_len: Int32,
+) abi("C") -> Int32:
+    """Initializes a 256-Float64 Actor-Critic RL weight buffer with offline-converged priors."""
+    if Int(weights_len) < RL_WEIGHTS_LEN:
+        return -1
+    if Int(weights_ptr) == 0:
+        return -2
+    _rl_seed_prior_weights(weights_ptr)
+    return 0
+
+
+@export("hgb_mojo_neural_pid_rl_step")
+def hgb_mojo_neural_pid_rl_step(
+    thermal_c: Float64,
+    dthermal_dt: Float64,
+    mem_psi_pct: Float64,
+    dmem_dt: Float64,
+    cpu_load_pct: Float64,
+    npu_freq_scale: Float64,
+    token_pressure_ratio: Float64,
+    error_rate: Float64,
+    weights_ptr: Pointer[Float64, MutOrigin],
+    weights_len: Int32,
+    kp: Float64,
+    ki: Float64,
+    kd: Float64,
+    setpoint: Float64,
+    dt_secs: Float64,
+    in_out_rl_state_ptr: Pointer[Float64, MutOrigin],
+    out_metrics_ptr: Pointer[Float64, MutOrigin],
+) abi("C") -> Int32:
+    """Executes one Actor-Critic Hybrid Neural-PID step over 8 OTel telemetry inputs.
+
+    Returns action regime:
+        0 = NOMINAL
+        1 = PREEMPTIVE_SCALE_AND_PRUNE
+        2 = THERMAL_THROTTLE_GUARD
+        3 = EMERGENCY_COOLDOWN
+    """
+    if Int(weights_len) < RL_WEIGHTS_LEN:
+        return -1
+    if (
+        Int(weights_ptr) == 0
+        or Int(in_out_rl_state_ptr) == 0
+        or Int(out_metrics_ptr) == 0
+    ):
+        return -2
+
+    if weights_ptr[unsafe_offset=RL_OFF_MAGIC] != RL_WEIGHTS_MAGIC:
+        _rl_seed_prior_weights(weights_ptr)
+
+    var x = _rl_normalize_state(
+        thermal_c,
+        dthermal_dt,
+        mem_psi_pct,
+        dmem_dt,
+        cpu_load_pct,
+        npu_freq_scale,
+        token_pressure_ratio,
+        error_rate,
+    )
+
+    var ha = _rl_hidden_forward(x, weights_ptr, RL_OFF_W_ACTOR_H, RL_OFF_B_ACTOR_H)
+    var mu = stack_allocation[5, Float64]()
+    for k in range(5):
+        var w_row = weights_ptr.unsafe_offset(RL_OFF_W_ACTOR_OUT + k * 8).unsafe_load[width=8]()
+        var raw_k = weights_ptr[unsafe_offset=RL_OFF_B_ACTOR_OUT + k] + (w_row * ha).reduce_add()
+        mu[unsafe_offset=k] = 2.4 * tanh(_clamp_f64(raw_k / 2.4, -20.0, 20.0))
+
+    var pred_out = stack_allocation[3, Float64]()
+    for k in range(3):
+        var wp_row = weights_ptr.unsafe_offset(RL_OFF_W_PRED + k * 8).unsafe_load[width=8]()
+        pred_out[unsafe_offset=k] = weights_ptr[unsafe_offset=RL_OFF_B_PRED + k] + (wp_row * ha).reduce_add()
+
+    var hc = _rl_hidden_forward(x, weights_ptr, RL_OFF_W_CRITIC_H, RL_OFF_B_CRITIC_H)
+    var state_value = _rl_critic_value(hc, weights_ptr)
+
+    var safe_kp = kp if kp > 0.01 else 2.0
+    var safe_ki = ki if ki >= 0.0 else 0.5
+    var safe_kd = kd if kd >= 0.0 else 1.0
+    var eff_kp = max(0.05, safe_kp * _clamp_f64(1.0 + 0.75 * tanh(_clamp_f64(mu[unsafe_offset=0], -20.0, 20.0)), 0.25, 2.0))
+    var eff_ki = max(0.0, safe_ki * _clamp_f64(1.0 + 0.65 * tanh(_clamp_f64(mu[unsafe_offset=1], -20.0, 20.0)), 0.25, 2.0))
+    var eff_kd = max(0.0, safe_kd * _clamp_f64(1.0 + 0.85 * tanh(_clamp_f64(mu[unsafe_offset=2], -20.0, 20.0)), 0.25, 2.0))
+    var target_npu_freq_scale = _clamp_f64(0.25 + 0.75 * _sigmoid_f64(mu[unsafe_offset=3]), 0.25, 1.0)
+    var target_context_prune_ratio = _clamp_f64(0.70 * _sigmoid_f64(mu[unsafe_offset=4]), 0.0, 0.70)
+
+    var pred_thermal_next_c = _clamp_f64(thermal_c + 10.0 * pred_out[unsafe_offset=0], 20.0, 130.0)
+    var pred_mem_next_pct = _clamp_f64(mem_psi_pct + 15.0 * pred_out[unsafe_offset=1], 0.0, 100.0)
+    var inst_risk_prob = _sigmoid_f64(pred_out[unsafe_offset=2])
+
+    var step_count = in_out_rl_state_ptr[unsafe_offset=7]
+    var prev_risk_ema = in_out_rl_state_ptr[unsafe_offset=6]
+    var risk_ema = (0.65 * inst_risk_prob + 0.35 * prev_risk_ema) if step_count > 0.0 else inst_risk_prob
+    var throttle_risk_prob = _clamp_f64(max(inst_risk_prob, 0.5 * inst_risk_prob + 0.5 * risk_ema), 0.0, 1.0)
+
+    var dt = dt_secs if dt_secs > 0.0001 else 0.001
+    var curr_norm = max(thermal_c / 82.0, mem_psi_pct / 85.0)
+    var pred_t_slope = max(0.0, (pred_thermal_next_c - thermal_c) / 82.0)
+    var pred_m_slope = max(0.0, (pred_mem_next_pct - mem_psi_pct) / 85.0)
+    var kin_t_slope = max(0.0, dthermal_dt * dt / 82.0)
+    var kin_m_slope = max(0.0, dmem_dt * dt / 85.0)
+    var eff_slope = max(max(pred_t_slope, pred_m_slope), max(kin_t_slope, kin_m_slope))
+
+    var throttle_lead_ms: Float64
+    if curr_norm >= 1.0:
+        throttle_lead_ms = 0.0
+    elif eff_slope > 1e-5:
+        var steps_to_breach = max(0.0, (1.0 - curr_norm) / eff_slope)
+        throttle_lead_ms = _clamp_f64(steps_to_breach * dt * 1000.0, 25.0, 10000.0)
+    else:
+        throttle_lead_ms = _clamp_f64(10000.0 * (1.0 - 0.65 * throttle_risk_prob), 100.0, 10000.0)
+
+    var measured_pressure = max(
+        thermal_c / 82.0,
+        max(
+            mem_psi_pct / 85.0,
+            0.45 * _clamp_f64(cpu_load_pct / 100.0, 0.0, 1.5)
+            + 0.35 * _clamp_f64(token_pressure_ratio, 0.0, 2.0)
+            + 0.20 * _clamp_f64(error_rate, 0.0, 1.0),
+        ),
+    )
+    var pred_pressure = max(pred_thermal_next_c / 82.0, pred_mem_next_pct / 85.0)
+    var proc_signal = max(measured_pressure, 0.40 * measured_pressure + 0.60 * pred_pressure)
+    var sp = _clamp_f64(setpoint, 0.10, 0.95)
+    var err = proc_signal - sp
+
+    var integ = in_out_rl_state_ptr[unsafe_offset=0]
+    if err <= 0.0 and integ > 0.0:
+        integ = max(0.0, integ + eff_ki * err * dt)
+    else:
+        integ = _clamp_f64(integ + eff_ki * err * dt, -2.0, 2.0)
+
+    var prev_err = in_out_rl_state_ptr[unsafe_offset=1]
+    var prev_filt_d = in_out_rl_state_ptr[unsafe_offset=2]
+    var raw_d = (err - prev_err) / dt
+    var alpha_d = dt / (0.25 + dt)
+    var filt_d = alpha_d * raw_d + (1.0 - alpha_d) * prev_filt_d
+    var neural_ff = (
+        1.8 * (1.0 - target_npu_freq_scale)
+        + 2.2 * target_context_prune_ratio
+        + 1.2 * max(0.0, throttle_risk_prob - 0.40)
+    )
+    var fused_u = (eff_kp * err) + integ + (eff_kd * filt_d) + neural_ff
+
+    var regime: Int32
+    if (
+        thermal_c >= 85.0
+        or mem_psi_pct >= 88.0
+        or pred_thermal_next_c >= 86.0
+        or pred_mem_next_pct >= 90.0
+        or (throttle_risk_prob >= 0.90 and target_npu_freq_scale <= 0.35)
+    ):
+        regime = 3 # EMERGENCY_COOLDOWN
+    elif (
+        thermal_c >= 80.5
+        or mem_psi_pct >= 83.0
+        or pred_thermal_next_c >= 81.5
+        or pred_mem_next_pct >= 84.5
+        or throttle_risk_prob >= 0.78
+    ):
+        regime = 2 # THERMAL_THROTTLE_GUARD
+    elif (
+        target_npu_freq_scale <= 0.80
+        or target_context_prune_ratio >= 0.15
+        or throttle_risk_prob >= 0.42
+    ):
+        regime = 1 # PREEMPTIVE_SCALE_AND_PRUNE
+    else:
+        regime = 0 # NOMINAL
+
+    in_out_rl_state_ptr[unsafe_offset=0] = integ
+    in_out_rl_state_ptr[unsafe_offset=1] = err
+    in_out_rl_state_ptr[unsafe_offset=2] = filt_d
+    in_out_rl_state_ptr[unsafe_offset=3] = fused_u
+    in_out_rl_state_ptr[unsafe_offset=4] = target_npu_freq_scale
+    in_out_rl_state_ptr[unsafe_offset=5] = target_context_prune_ratio
+    in_out_rl_state_ptr[unsafe_offset=6] = risk_ema
+    in_out_rl_state_ptr[unsafe_offset=7] = step_count + 1.0
+    in_out_rl_state_ptr[unsafe_offset=9] = state_value
+    in_out_rl_state_ptr[unsafe_offset=10] = Float64(regime)
+
+    out_metrics_ptr[unsafe_offset=0] = eff_kp
+    out_metrics_ptr[unsafe_offset=1] = eff_ki
+    out_metrics_ptr[unsafe_offset=2] = eff_kd
+    out_metrics_ptr[unsafe_offset=3] = fused_u
+    out_metrics_ptr[unsafe_offset=4] = target_npu_freq_scale
+    out_metrics_ptr[unsafe_offset=5] = target_context_prune_ratio
+    out_metrics_ptr[unsafe_offset=6] = pred_thermal_next_c
+    out_metrics_ptr[unsafe_offset=7] = pred_mem_next_pct
+    out_metrics_ptr[unsafe_offset=8] = throttle_risk_prob
+    out_metrics_ptr[unsafe_offset=9] = throttle_lead_ms
+    out_metrics_ptr[unsafe_offset=10] = state_value
+    out_metrics_ptr[unsafe_offset=11] = Float64(regime)
+    return regime
+
+
+@export("hgb_mojo_neural_pid_rl_train_step")
+def hgb_mojo_neural_pid_rl_train_step(
+    state_ptr: Pointer[Float64, ImmOrigin],
+    action_ptr: Pointer[Float64, ImmOrigin],
+    reward: Float64,
+    next_state_ptr: Pointer[Float64, ImmOrigin],
+    done: Int32,
+    gamma: Float64,
+    actor_lr: Float64,
+    critic_lr: Float64,
+    l2_decay: Float64,
+    grad_clip: Float64,
+    weights_ptr: Pointer[Float64, MutOrigin],
+    weights_len: Int32,
+    out_train_metrics_ptr: Pointer[Float64, MutOrigin],
+) abi("C") -> Int32:
+    """Executes one online Advantage Actor-Critic (TD(0) critic + Gaussian policy gradient)
+    weight update with L2 weight decay, global L2 gradient clipping, and online forward
+    dynamics predictor SGD directly on `weights_ptr` [256 Float64s].
+    """
+    if Int(weights_len) < RL_WEIGHTS_LEN:
+        return -1
+    if (
+        Int(state_ptr) == 0
+        or Int(action_ptr) == 0
+        or Int(next_state_ptr) == 0
+        or Int(weights_ptr) == 0
+    ):
+        return -2
+
+    if weights_ptr[unsafe_offset=RL_OFF_MAGIC] != RL_WEIGHTS_MAGIC:
+        _rl_seed_prior_weights(weights_ptr)
+
+    var s0 = state_ptr[unsafe_offset=0]
+    var s1 = state_ptr[unsafe_offset=1]
+    var s2 = state_ptr[unsafe_offset=2]
+    var s3 = state_ptr[unsafe_offset=3]
+    var s4 = state_ptr[unsafe_offset=4]
+    var s5 = state_ptr[unsafe_offset=5]
+    var s6 = state_ptr[unsafe_offset=6]
+    var s7 = state_ptr[unsafe_offset=7]
+
+    var ns0 = next_state_ptr[unsafe_offset=0]
+    var ns1 = next_state_ptr[unsafe_offset=1]
+    var ns2 = next_state_ptr[unsafe_offset=2]
+    var ns3 = next_state_ptr[unsafe_offset=3]
+    var ns4 = next_state_ptr[unsafe_offset=4]
+    var ns5 = next_state_ptr[unsafe_offset=5]
+    var ns6 = next_state_ptr[unsafe_offset=6]
+    var ns7 = next_state_ptr[unsafe_offset=7]
+
+    var x = _rl_normalize_state(s0, s1, s2, s3, s4, s5, s6, s7)
+    var x_next = _rl_normalize_state(ns0, ns1, ns2, ns3, ns4, ns5, ns6, ns7)
+
+    # 1. TD(0) Critic evaluation & gradient update
+    var hc = _rl_hidden_forward(x, weights_ptr, RL_OFF_W_CRITIC_H, RL_OFF_B_CRITIC_H)
+    var v_s = _rl_critic_value(hc, weights_ptr)
+    var hc_next = _rl_hidden_forward(x_next, weights_ptr, RL_OFF_W_CRITIC_H, RL_OFF_B_CRITIC_H)
+    var v_next = _rl_critic_value(hc_next, weights_ptr)
+
+    var gamma_eff = 0.0 if done != 0 else _clamp_f64(gamma, 0.0, 0.999)
+    var target_v = reward + gamma_eff * v_next
+    var delta = target_v - v_s
+
+    var safe_l2 = max(0.0, l2_decay)
+    var safe_clip = grad_clip if grad_clip > 1e-6 else 1.5
+    var safe_critic_lr = max(0.0, critic_lr)
+    var safe_actor_lr = max(0.0, actor_lr)
+
+    var g_wcv = stack_allocation[8, Float64]()
+    var g_bch = stack_allocation[8, Float64]()
+    var g_wch = stack_allocation[64, Float64]()
+    var g_bcv = -delta
+    var c_sq: Float64 = g_bcv * g_bcv
+
+    for j in range(8):
+        var gwv = -delta * hc[j] + safe_l2 * weights_ptr[unsafe_offset=RL_OFF_W_CRITIC_V + j]
+        g_wcv[unsafe_offset=j] = gwv
+        c_sq += gwv * gwv
+
+        var d_hc = -delta * weights_ptr[unsafe_offset=RL_OFF_W_CRITIC_V + j]
+        var d_zc = d_hc * (1.0 - hc[j] * hc[j])
+        g_bch[unsafe_offset=j] = d_zc
+        c_sq += d_zc * d_zc
+        var row_off = j * 8
+        for c in range(8):
+            var gwh = d_zc * x[c] + safe_l2 * weights_ptr[unsafe_offset=RL_OFF_W_CRITIC_H + row_off + c]
+            g_wch[unsafe_offset=row_off + c] = gwh
+            c_sq += gwh * gwh
+
+    var c_norm = sqrt(c_sq)
+    var c_scale = min(1.0, safe_clip / max(c_norm, 1e-12))
+    if safe_critic_lr > 0.0:
+        weights_ptr[unsafe_offset=RL_OFF_B_CRITIC_V] = _clamp_f64(
+            weights_ptr[unsafe_offset=RL_OFF_B_CRITIC_V] - safe_critic_lr * c_scale * g_bcv,
+            -50.0,
+            50.0,
+        )
+        for j in range(8):
+            weights_ptr[unsafe_offset=RL_OFF_W_CRITIC_V + j] = _clamp_f64(
+                weights_ptr[unsafe_offset=RL_OFF_W_CRITIC_V + j] - safe_critic_lr * c_scale * g_wcv[unsafe_offset=j],
+                -5.0,
+                5.0,
+            )
+            weights_ptr[unsafe_offset=RL_OFF_B_CRITIC_H + j] = _clamp_f64(
+                weights_ptr[unsafe_offset=RL_OFF_B_CRITIC_H + j] - safe_critic_lr * c_scale * g_bch[unsafe_offset=j],
+                -5.0,
+                5.0,
+            )
+            var row_off = j * 8
+            for c in range(8):
+                weights_ptr[unsafe_offset=RL_OFF_W_CRITIC_H + row_off + c] = _clamp_f64(
+                    weights_ptr[unsafe_offset=RL_OFF_W_CRITIC_H + row_off + c]
+                    - safe_critic_lr * c_scale * g_wch[unsafe_offset=row_off + c],
+                    -5.0,
+                    5.0,
+                )
+
+    # 2. Actor Policy Gradient update (advantage A = delta)
+    var ha = _rl_hidden_forward(x, weights_ptr, RL_OFF_W_ACTOR_H, RL_OFF_B_ACTOR_H)
+    var mu = stack_allocation[5, Float64]()
+    for k in range(5):
+        var w_row = weights_ptr.unsafe_offset(RL_OFF_W_ACTOR_OUT + k * 8).unsafe_load[width=8]()
+        var raw_k = weights_ptr[unsafe_offset=RL_OFF_B_ACTOR_OUT + k] + (w_row * ha).reduce_add()
+        mu[unsafe_offset=k] = 2.4 * tanh(_clamp_f64(raw_k / 2.4, -20.0, 20.0))
+
+    var adv = _clamp_f64(delta, -4.0, 4.0)
+    var g_raw = stack_allocation[5, Float64]()
+    var g_ls = stack_allocation[5, Float64]()
+    var a_sq: Float64 = 0.0
+    for k in range(5):
+        var ls = _clamp_f64(weights_ptr[unsafe_offset=RL_OFF_LOG_STD + k], -1.8, -0.15)
+        var std = exp(ls)
+        var var_k = max(std * std, 0.02)
+        var diff = action_ptr[unsafe_offset=k] - mu[unsafe_offset=k]
+        var g_mu = adv * diff / var_k
+        var ratio = mu[unsafe_offset=k] / 2.4
+        var gr = g_mu * (1.0 - ratio * ratio)
+        var gls = adv * ((diff * diff) / var_k - 1.0) + 0.002
+        g_raw[unsafe_offset=k] = gr
+        g_ls[unsafe_offset=k] = gls
+        a_sq += gr * gr + gls * gls
+
+    var g_wao = stack_allocation[40, Float64]()
+    for k in range(5):
+        var base = k * 8
+        var gr = g_raw[unsafe_offset=k]
+        for j in range(8):
+            var gv = gr * ha[j] - safe_l2 * weights_ptr[unsafe_offset=RL_OFF_W_ACTOR_OUT + base + j]
+            g_wao[unsafe_offset=base + j] = gv
+            a_sq += gv * gv
+
+    var g_bah = stack_allocation[8, Float64]()
+    var g_wah = stack_allocation[64, Float64]()
+    for r in range(8):
+        var d_ha: Float64 = 0.0
+        for k in range(5):
+            d_ha += g_raw[unsafe_offset=k] * weights_ptr[unsafe_offset=RL_OFF_W_ACTOR_OUT + k * 8 + r]
+        var d_za = d_ha * (1.0 - ha[r] * ha[r])
+        g_bah[unsafe_offset=r] = d_za
+        a_sq += d_za * d_za
+        var row_off = r * 8
+        for c in range(8):
+            var gv = d_za * x[c] - safe_l2 * weights_ptr[unsafe_offset=RL_OFF_W_ACTOR_H + row_off + c]
+            g_wah[unsafe_offset=row_off + c] = gv
+            a_sq += gv * gv
+
+    var actor_grad_norm = sqrt(a_sq)
+    var a_scale = min(1.0, safe_clip / max(actor_grad_norm, 1e-12))
+    if safe_actor_lr > 0.0:
+        for k in range(5):
+            weights_ptr[unsafe_offset=RL_OFF_B_ACTOR_OUT + k] = _clamp_f64(
+                weights_ptr[unsafe_offset=RL_OFF_B_ACTOR_OUT + k] + safe_actor_lr * a_scale * g_raw[unsafe_offset=k],
+                -4.0,
+                4.0,
+            )
+            weights_ptr[unsafe_offset=RL_OFF_LOG_STD + k] = _clamp_f64(
+                weights_ptr[unsafe_offset=RL_OFF_LOG_STD + k] + 0.1 * safe_actor_lr * a_scale * g_ls[unsafe_offset=k],
+                -1.8,
+                -0.15,
+            )
+            var base = k * 8
+            for j in range(8):
+                weights_ptr[unsafe_offset=RL_OFF_W_ACTOR_OUT + base + j] = _clamp_f64(
+                    weights_ptr[unsafe_offset=RL_OFF_W_ACTOR_OUT + base + j]
+                    + safe_actor_lr * a_scale * g_wao[unsafe_offset=base + j],
+                    -4.0,
+                    4.0,
+                )
+        for r in range(8):
+            weights_ptr[unsafe_offset=RL_OFF_B_ACTOR_H + r] = _clamp_f64(
+                weights_ptr[unsafe_offset=RL_OFF_B_ACTOR_H + r] + safe_actor_lr * a_scale * g_bah[unsafe_offset=r],
+                -4.0,
+                4.0,
+            )
+            var row_off = r * 8
+            for c in range(8):
+                weights_ptr[unsafe_offset=RL_OFF_W_ACTOR_H + row_off + c] = _clamp_f64(
+                    weights_ptr[unsafe_offset=RL_OFF_W_ACTOR_H + row_off + c]
+                    + safe_actor_lr * a_scale * g_wah[unsafe_offset=row_off + c],
+                    -4.0,
+                    4.0,
+                )
+
+    # 3. Online Forward Dynamics & Risk Predictor SGD (stop-grad into ha)
+    var pred_out = stack_allocation[3, Float64]()
+    for k in range(3):
+        var wp_row = weights_ptr.unsafe_offset(RL_OFF_W_PRED + k * 8).unsafe_load[width=8]()
+        pred_out[unsafe_offset=k] = weights_ptr[unsafe_offset=RL_OFF_B_PRED + k] + (wp_row * ha).reduce_add()
+
+    var target_dt = _clamp_f64((ns0 - s0) / 10.0, -2.0, 2.0)
+    var target_dm = _clamp_f64((ns2 - s2) / 15.0, -2.0, 2.0)
+    var unmitigated_risk = (
+        ns0 >= 75.0
+        or ns2 >= 76.0
+        or (s0 + 0.75 * s1 >= 76.0)
+        or (s2 + 0.75 * s3 >= 78.0)
+        or (s4 >= 78.0 and s6 >= 0.72)
+    )
+    var target_risk = 1.0 if unmitigated_risk else 0.0
+    var errs = stack_allocation[3, Float64]()
+    errs[unsafe_offset=0] = target_dt - pred_out[unsafe_offset=0]
+    errs[unsafe_offset=1] = target_dm - pred_out[unsafe_offset=1]
+    errs[unsafe_offset=2] = target_risk - _sigmoid_f64(pred_out[unsafe_offset=2])
+
+    var pred_lr = min(0.05, max(0.005, safe_critic_lr * 1.5))
+    for k in range(3):
+        var ek = errs[unsafe_offset=k]
+        weights_ptr[unsafe_offset=RL_OFF_B_PRED + k] = _clamp_f64(
+            weights_ptr[unsafe_offset=RL_OFF_B_PRED + k] + pred_lr * ek,
+            -5.0,
+            5.0,
+        )
+        var base = RL_OFF_W_PRED + k * 8
+        for j in range(8):
+            weights_ptr[unsafe_offset=base + j] = _clamp_f64(
+                weights_ptr[unsafe_offset=base + j]
+                + pred_lr * ek * ha[j]
+                - safe_l2 * weights_ptr[unsafe_offset=base + j],
+                -5.0,
+                5.0,
+            )
+
+    var pred_mse = (
+        errs[unsafe_offset=0] * errs[unsafe_offset=0]
+        + errs[unsafe_offset=1] * errs[unsafe_offset=1]
+        + errs[unsafe_offset=2] * errs[unsafe_offset=2]
+    ) / 3.0
+    var critic_loss = 0.5 * delta * delta
+    var prev_updates = weights_ptr[unsafe_offset=RL_OFF_META + 1]
+    weights_ptr[unsafe_offset=RL_OFF_META + 0] = (
+        (0.98 * weights_ptr[unsafe_offset=RL_OFF_META + 0] + 0.02 * reward)
+        if prev_updates > 0.0
+        else reward
+    )
+    weights_ptr[unsafe_offset=RL_OFF_META + 1] = prev_updates + 1.0
+    weights_ptr[unsafe_offset=RL_OFF_META + 3] = 0.95 * weights_ptr[unsafe_offset=RL_OFF_META + 3] + 0.05 * actor_grad_norm
+    weights_ptr[unsafe_offset=RL_OFF_META + 4] = 0.95 * weights_ptr[unsafe_offset=RL_OFF_META + 4] + 0.05 * critic_loss
+    weights_ptr[unsafe_offset=RL_OFF_META + 5] = 0.95 * weights_ptr[unsafe_offset=RL_OFF_META + 5] + 0.05 * pred_mse
+
+    if Int(out_train_metrics_ptr) != 0:
+        out_train_metrics_ptr[unsafe_offset=0] = delta
+        out_train_metrics_ptr[unsafe_offset=1] = v_s
+        out_train_metrics_ptr[unsafe_offset=2] = v_next
+        out_train_metrics_ptr[unsafe_offset=3] = actor_grad_norm
+        out_train_metrics_ptr[unsafe_offset=4] = critic_loss
+        out_train_metrics_ptr[unsafe_offset=5] = pred_mse
+
+    return 0

@@ -22,6 +22,13 @@ blake3 = { workspace = true }
 sha2 = { workspace = true }
 regex = { workspace = true }
 ed25519-dalek = "3.0.0"
+curve25519-dalek = "5.0.0"
+wasmtime = "18.0"
+wasmparser = "0.121.2"
+wat = { path = "../wat" }
+rand = "0.8.8"
+zeroize = "1.8"
+subtle = "2.6.1"
 hex = "0.4.3"
 libc = "0.2"
 

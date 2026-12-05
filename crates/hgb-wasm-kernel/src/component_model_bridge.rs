@@ -939,6 +939,151 @@ impl WasiComponentModelBridge {
 
         Self::simd_matmul_f32(&a_slice, &b_slice, out_slice, m, k, n)
     }
+
+    // ========================================================================
+    // WASI 0.2 CANONICAL ABI ZERO-COPY ARENA HELPERS (`component_abi_ipc`)
+    // ========================================================================
+
+    /// Initialize the bridge's linear memory as a WASI 0.2 Canonical ABI arena (`CabiArenaHeader`).
+    pub fn init_cabi_arena(&mut self) -> Result<crate::component_abi_ipc::CabiArenaHeader, ComponentTrap> {
+        crate::component_abi_ipc::init_cabi_arena_header(
+            &mut self.memory.buffer,
+            crate::component_abi_ipc::CABI_ARENA_FLAG_SIMD_64,
+            1,
+        )
+        .map_err(map_abi_trap)
+    }
+
+    /// Invoke Canonical ABI `cabi_realloc` directly inside this bridge's linear memory.
+    pub fn cabi_realloc(
+        &mut self,
+        old_ptr: u32,
+        old_size: u32,
+        align: u32,
+        new_size: u32,
+    ) -> Result<u32, ComponentTrap> {
+        crate::component_abi_ipc::cabi_slice_realloc(
+            &mut self.memory.buffer,
+            old_ptr,
+            old_size,
+            align,
+            new_size,
+        )
+        .map_err(map_abi_trap)
+    }
+
+    /// Invoke Canonical ABI `cabi_post` directly inside this bridge's linear memory.
+    pub fn cabi_post(&mut self, ptr: u32, byte_size: u32, align: u32) -> Result<(), ComponentTrap> {
+        crate::component_abi_ipc::cabi_slice_post(&mut self.memory.buffer, ptr, byte_size, align)
+            .map_err(map_abi_trap)
+    }
+
+    /// Lower `&[f32]` once into this bridge's Canonical ABI linear memory (`(ptr, len)`).
+    pub fn lower_cabi_f32_slice(
+        &mut self,
+        values: &[f32],
+        align: u32,
+    ) -> Result<crate::component_abi_ipc::CabiSlice, ComponentTrap> {
+        let eff_align = align.max(4);
+        let byte_len = u32::try_from(values.len().saturating_mul(4)).map_err(|_| {
+            ComponentTrap::OutOfBoundsMemoryAccess {
+                offset: 0,
+                requested_len: usize::MAX,
+                capacity: self.memory.byte_size(),
+            }
+        })?;
+        let ptr = self.cabi_realloc(0, 0, eff_align, byte_len)?;
+        if !values.is_empty() {
+            let dst = self.memory.get_f32_slice_mut(ptr as usize, values.len())?;
+            dst.copy_from_slice(values);
+        }
+        Ok(crate::component_abi_ipc::CabiSlice::new(
+            ptr,
+            values.len() as u32,
+        ))
+    }
+
+    /// Zero-copy lift of `CabiSlice` directly as `&[f32]` inside linear memory.
+    pub fn lift_cabi_f32_slice(
+        &self,
+        slice: crate::component_abi_ipc::CabiSlice,
+    ) -> Result<&[f32], ComponentTrap> {
+        self.memory
+            .get_f32_slice(slice.ptr as usize, slice.len as usize)
+    }
+
+    /// Execute in-place SIMD neural routing directly over `NeuralRouteDescriptor` in linear memory.
+    pub fn dispatch_cabi_neural_route_in_place(
+        &mut self,
+        desc_offset: u32,
+    ) -> Result<crate::component_abi_ipc::NeuralRouteResult, ComponentTrap> {
+        crate::component_abi_ipc::execute_neural_route_in_place(
+            &mut self.memory.buffer,
+            desc_offset,
+        )
+        .map_err(map_abi_trap)
+    }
+
+    /// Create an IPC-capable POSIX `mmap` `CanonicalLinearArena` sized to match this bridge.
+    pub fn create_shared_cabi_arena(
+        &self,
+        capacity_bytes: usize,
+    ) -> Result<crate::component_abi_ipc::CanonicalLinearArena, ComponentTrap> {
+        let cap = capacity_bytes.max(self.memory.byte_size());
+        crate::component_abi_ipc::CanonicalLinearArena::new_anonymous(cap).map_err(map_abi_trap)
+    }
+
+    /// Validate a WIT schema contract via `wit_parser::Resolve`.
+    pub fn validate_wit_schema(
+        wit_source: &str,
+    ) -> Result<crate::component_abi_ipc::WitSchemaReport, ComponentTrap> {
+        crate::component_abi_ipc::validate_component_model_wit(wit_source).map_err(map_abi_trap)
+    }
+}
+
+/// Alias matching Component Model Bridge naming conventions.
+pub type ComponentModelBridge = WasiComponentModelBridge;
+
+fn map_abi_trap(err: crate::canonical_abi_shm_views::AbiError) -> ComponentTrap {
+    use crate::canonical_abi_shm_views::AbiError;
+    match err {
+        AbiError::OutOfBounds {
+            offset,
+            len,
+            capacity,
+        } => ComponentTrap::OutOfBoundsMemoryAccess {
+            offset,
+            requested_len: len,
+            capacity,
+        },
+        AbiError::AlignmentFault {
+            ptr_or_offset,
+            required_alignment,
+        } => ComponentTrap::MemoryAlignmentFault {
+            ptr: ptr_or_offset,
+            alignment: required_alignment,
+        },
+        AbiError::LinearMemoryCapExceeded {
+            requested_bytes,
+            cap_bytes,
+        } => ComponentTrap::OutOfBoundsMemoryAccess {
+            offset: 0,
+            requested_len: requested_bytes,
+            capacity: cap_bytes,
+        },
+        AbiError::BorrowConflict {
+            conflict_view_id,
+            reason,
+            ..
+        } => ComponentTrap::MemoryBorrowConflict {
+            view_id: conflict_view_id as u32,
+            reason,
+        },
+        other => ComponentTrap::GuestExecutionTrapped {
+            trap_code: 500,
+            message: other.to_string(),
+        },
+    }
 }
 
 // ============================================================================

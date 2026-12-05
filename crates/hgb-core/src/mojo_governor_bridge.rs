@@ -115,6 +115,42 @@ type ArHysteresisStepFn = unsafe extern "C" fn(
     in_out_ar_state_ptr: *mut f64,
     out_metrics_ptr: *mut f64,
 ) -> i32;
+type NeuralPidRlInitWeightsFn =
+    unsafe extern "C" fn(weights_ptr: *mut f64, weights_len: i32) -> i32;
+type NeuralPidRlStepFn = unsafe extern "C" fn(
+    thermal_c: f64,
+    dthermal_dt: f64,
+    mem_psi_pct: f64,
+    dmem_dt: f64,
+    cpu_load_pct: f64,
+    npu_freq_scale: f64,
+    token_pressure_ratio: f64,
+    error_rate: f64,
+    weights_ptr: *mut f64,
+    weights_len: i32,
+    kp: f64,
+    ki: f64,
+    kd: f64,
+    setpoint: f64,
+    dt_secs: f64,
+    in_out_rl_state_ptr: *mut f64,
+    out_metrics_ptr: *mut f64,
+) -> i32;
+type NeuralPidRlTrainStepFn = unsafe extern "C" fn(
+    state_ptr: *const f64,
+    action_ptr: *const f64,
+    reward: f64,
+    next_state_ptr: *const f64,
+    done: i32,
+    gamma: f64,
+    actor_lr: f64,
+    critic_lr: f64,
+    l2_decay: f64,
+    grad_clip: f64,
+    weights_ptr: *mut f64,
+    weights_len: i32,
+    out_train_metrics_ptr: *mut f64,
+) -> i32;
 
 struct DlHandle {
     handle: *mut libc::c_void,
@@ -144,6 +180,9 @@ struct MojoGovernorSymbols {
     predictive_hysteresis_step_fn: Option<PredictiveHysteresisStepFn>,
     transformer_otel_step_fn: Option<TransformerOtelStepFn>,
     ar_hysteresis_step_fn: Option<ArHysteresisStepFn>,
+    neural_pid_rl_init_weights_fn: Option<NeuralPidRlInitWeightsFn>,
+    neural_pid_rl_step_fn: Option<NeuralPidRlStepFn>,
+    neural_pid_rl_train_step_fn: Option<NeuralPidRlTrainStepFn>,
 }
 
 /// Action commanded by the hardware governor
@@ -385,6 +424,256 @@ pub struct ArHysteresisStepResult {
     pub is_mojo_accelerated: bool,
 }
 
+// ============================================================================
+// Actor-Critic Reinforcement Learning Hybrid Neural-PID Constants & Types
+// ============================================================================
+
+pub const RL_WEIGHTS_LEN: usize = 256;
+pub const RL_STATE_LEN: usize = 16;
+pub const RL_OUT_METRICS_LEN: usize = 12;
+pub const RL_TRAIN_METRICS_LEN: usize = 6;
+pub const RL_WEIGHTS_MAGIC: f64 = 1380732493.0;
+
+const RL_OFF_W_ACTOR_H: usize = 0;
+const RL_OFF_B_ACTOR_H: usize = 64;
+const RL_OFF_W_ACTOR_OUT: usize = 72;
+const RL_OFF_B_ACTOR_OUT: usize = 112;
+const RL_OFF_LOG_STD: usize = 117;
+const RL_OFF_W_CRITIC_H: usize = 122;
+const RL_OFF_B_CRITIC_H: usize = 186;
+const RL_OFF_W_CRITIC_V: usize = 194;
+const RL_OFF_B_CRITIC_V: usize = 202;
+const RL_OFF_W_PRED: usize = 203;
+const RL_OFF_B_PRED: usize = 227;
+const RL_OFF_META: usize = 230;
+const RL_OFF_MAGIC: usize = 238;
+
+/// Offline-RL converged 256-Float64 Actor-Critic + Forward Dynamics prior weights
+/// shared byte-for-byte across Mojo, Python, and Rust.
+pub const DEFAULT_CONVERGED_RL_WEIGHTS: [f64; RL_WEIGHTS_LEN] = [
+    0.07876276, -0.02623028, 0.05885622, 0.1074986, 0.07001056, 0.05762259, 0.2909275, -0.22306891,
+    0.23157446, -0.12752519, 0.23527517, -0.18170341, 0.52555435, -0.22130182, 0.32334171, 0.22018445,
+    -1.06257358, -0.16448533, 0.12902372, 0.34298566, -0.28492115, 0.34103889, 0.13450359, 0.18933634,
+    -0.10114052, -0.2117212, -0.00305405, -0.29924424, 0.3970224, 0.0731657, 0.5502356, -0.45572671,
+    0.51763871, -0.0963603, -0.00486603, 0.12972287, 0.50364146, -0.52515474, 0.40390926, 0.01551982,
+    -0.40815738, -0.56840695, -0.30603215, 0.41971922, -0.12741659, 0.509331, 0.01592206, 0.27873499,
+    0.52719598, 0.61815663, 0.61229133, -0.18737087, 0.11846083, 0.10666409, -0.74193294, 0.20908797,
+    -0.01955748, 0.57739927, 0.01109895, -0.16508731, 0.27610927, -0.02880764, 0.40861451, 0.80361793,
+    0.00479027, -0.39556442, 0.31124454, -0.08611011, -0.36704288, 0.11161753, -0.16242465, -0.05890808,
+    0.00143524, -0.12879158, 0.07191811, -0.02313638, -0.00275888, 0.00485544, -0.0719616, -0.0596823,
+    0.09244499, 0.14733731, -0.11034063, -0.0033486, 0.03079101, -0.0814477, 0.16793346, 0.18869311,
+    -0.0191476, 0.026643, -0.04658845, 0.00766022, 0.02848621, 0.07405715, 0.00095937, -0.04804081,
+    -0.14841716, -0.72803437, 0.74753921, -0.21860235, -0.83164842, 0.49674025, -0.46095141, -0.32329102,
+    0.1033302, 0.5768583, -0.43855284, 0.3041039, 0.5877962, -0.24111355, 0.20694498, 0.27898776,
+    -0.16375349, 0.25280729, -0.01260453, 1.36443114, -1.52886948, -0.2, -0.2, -0.2,
+    -0.2, -0.2, -0.81663793, 0.26483237, 0.45568603, -0.93173993, -1.02172832, 0.92071675,
+    -0.36099915, -4.97659988, -1.17264193, -0.04104361, 0.14087271, 0.10076787, -1.10826583, 0.33061641,
+    -1.58524513, -4.98854069, -2.92561218, 0.0578045, 0.64053143, -0.53648211, -0.9377366, -0.58047843,
+    -0.04281024, -4.98825425, -2.49228134, 1.60760687, 0.37604394, -0.45589826, 0.03320534, -0.82509275,
+    0.69546852, 2.96604687, -1.6796942, -0.47758695, -0.76504734, 1.5416465, -0.92212468, -1.27489911,
+    -1.83883589, -1.95613064, 0.24709142, 0.49872638, 0.45383781, -0.23116283, -1.05484763, 0.80223147,
+    -1.1813865, -4.56155926, 1.85045418, -0.3498057, -0.58793747, -0.1218139, 1.72712872, 0.57400608,
+    1.77564597, 4.98927288, -0.77630107, 1.94655108, -0.11084961, 0.02804364, -0.4723925, -1.01894522,
+    -0.46507531, -2.82722136, 3.73022742, 4.19187004, 4.23908847, -2.25979671, -0.18092012, 2.87135304,
+    -4.99975182, -1.38343926, 5.0, 5.0, 5.0, -5.0, 2.58015268, 3.75541907,
+    -5.0, 3.02524204, -11.91348658, 0.12317058, -0.02744547, 0.16305853, -0.11298571, 0.02725631,
+    -0.10791848, 0.02839587, 0.07684437, 0.11307181, -0.01138922, 0.20369539, -0.23259483, 0.18323331,
+    0.12459825, 0.01261102, 0.0458342, 0.24594572, 1.71818844, -1.53050052, -1.0451987, 3.83137101,
+    -1.17620238, 0.55834315, 1.51147055, -0.00323625, 0.05515139, -2.52331167, 0.0, 1200.0,
+    0.0, 0.0, 0.0, 0.0, 0.005, 0.02, 1380732493.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+];
+
+/// 8-feature OpenTelemetry telemetry sample consumed by the Actor-Critic Hybrid Neural-PID.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NeuralPidRlTelemetrySample {
+    pub thermal_c: f64,
+    pub dthermal_dt: f64,
+    pub mem_psi_pct: f64,
+    pub dmem_dt: f64,
+    pub cpu_load_pct: f64,
+    pub npu_freq_scale: f64,
+    pub token_pressure_ratio: f64,
+    pub error_rate: f64,
+}
+
+impl Default for NeuralPidRlTelemetrySample {
+    fn default() -> Self {
+        Self {
+            thermal_c: 50.0,
+            dthermal_dt: 0.0,
+            mem_psi_pct: 40.0,
+            dmem_dt: 0.0,
+            cpu_load_pct: 25.0,
+            npu_freq_scale: 1.0,
+            token_pressure_ratio: 0.30,
+            error_rate: 0.0,
+        }
+    }
+}
+
+impl NeuralPidRlTelemetrySample {
+    #[inline]
+    pub fn to_array(&self) -> [f64; 8] {
+        [
+            self.thermal_c,
+            self.dthermal_dt,
+            self.mem_psi_pct,
+            self.dmem_dt,
+            self.cpu_load_pct,
+            self.npu_freq_scale,
+            self.token_pressure_ratio,
+            self.error_rate,
+        ]
+    }
+}
+
+/// Persistent Actor-Critic RL weights (256 floats) + PID/RL step state buffer (16 floats).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NeuralPidRlWeightState {
+    pub weights: Vec<f64>,
+    pub rl_state: [f64; RL_STATE_LEN],
+}
+
+impl Default for NeuralPidRlWeightState {
+    fn default() -> Self {
+        Self::converged()
+    }
+}
+
+impl NeuralPidRlWeightState {
+    /// Initializes with offline-RL converged prior weights.
+    pub fn converged() -> Self {
+        let mut rl_state = [0.0f64; RL_STATE_LEN];
+        rl_state[4] = 1.0;
+        Self {
+            weights: DEFAULT_CONVERGED_RL_WEIGHTS.to_vec(),
+            rl_state,
+        }
+    }
+
+    /// Initializes with fresh deterministic pseudo-random Xavier weights (for training from scratch).
+    pub fn random(seed: u64) -> Self {
+        struct SplitMix(u64);
+        impl SplitMix {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+            fn next_f64(&mut self) -> f64 {
+                ((self.next_u64() >> 11) as f64) / ((1u64 << 53) as f64)
+            }
+            fn gauss(&mut self, std: f64) -> f64 {
+                let u1 = self.next_f64().max(1e-12);
+                let u2 = self.next_f64();
+                std * (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+            }
+        }
+
+        let mut rng = SplitMix(seed.wrapping_add(1));
+        let mut w = vec![0.0f64; RL_WEIGHTS_LEN];
+        for i in 0..64 {
+            w[RL_OFF_W_ACTOR_H + i] = rng.gauss(0.35);
+            w[RL_OFF_W_CRITIC_H + i] = rng.gauss(0.35);
+        }
+        for i in 0..40 {
+            w[RL_OFF_W_ACTOR_OUT + i] = rng.gauss(0.04);
+        }
+        for i in 0..8 {
+            w[RL_OFF_W_CRITIC_V + i] = rng.gauss(0.08);
+        }
+        for i in 0..24 {
+            w[RL_OFF_W_PRED + i] = rng.gauss(0.06);
+        }
+        w[RL_OFF_B_ACTOR_OUT + 3] = 1.6;
+        w[RL_OFF_B_ACTOR_OUT + 4] = -1.6;
+        for k in 0..5 {
+            w[RL_OFF_LOG_STD + k] = -0.20;
+        }
+        w[RL_OFF_META + 6] = 0.008;
+        w[RL_OFF_META + 7] = 0.03;
+        w[RL_OFF_MAGIC] = RL_WEIGHTS_MAGIC;
+
+        let mut rl_state = [0.0f64; RL_STATE_LEN];
+        rl_state[4] = 1.0;
+        Self {
+            weights: w,
+            rl_state,
+        }
+    }
+
+    pub fn ensure_valid_len(&mut self) {
+        if self.weights.len() < RL_WEIGHTS_LEN {
+            self.weights = DEFAULT_CONVERGED_RL_WEIGHTS.to_vec();
+        } else if (self.weights[RL_OFF_MAGIC] - RL_WEIGHTS_MAGIC).abs() > 1e-6 {
+            self.weights[..RL_WEIGHTS_LEN].copy_from_slice(&DEFAULT_CONVERGED_RL_WEIGHTS);
+        }
+    }
+
+    pub fn reset_episode_state(&mut self) {
+        self.rl_state = [0.0f64; RL_STATE_LEN];
+        self.rl_state[4] = 1.0;
+    }
+
+    pub fn updates_count(&self) -> f64 {
+        self.weights.get(RL_OFF_META + 1).copied().unwrap_or(0.0)
+    }
+}
+
+/// Output guidance produced by `hgb_mojo_neural_pid_rl_step`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NeuralPidRlDecision {
+    pub eff_kp: f64,
+    pub eff_ki: f64,
+    pub eff_kd: f64,
+    pub fused_u: f64,
+    pub target_npu_freq_scale: f64,
+    pub target_context_prune_ratio: f64,
+    pub pred_thermal_next_c: f64,
+    pub pred_mem_next_pct: f64,
+    pub throttle_risk_prob: f64,
+    pub throttle_lead_ms: f64,
+    pub state_value: f64,
+    pub action_regime: i32,
+    pub action_regime_label: String,
+    pub preemptive_triggered: bool,
+    pub reward: f64,
+    pub is_mojo_accelerated: bool,
+}
+
+/// Online TD(0) Actor-Critic training step metrics emitted by `hgb_mojo_neural_pid_rl_train_step`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NeuralPidRlTrainMetrics {
+    pub td_error: f64,
+    pub v_s: f64,
+    pub v_next: f64,
+    pub actor_grad_norm: f64,
+    pub critic_loss: f64,
+    pub pred_mse: f64,
+    pub is_mojo_accelerated: bool,
+}
+
+/// Summary report returned by `train_neural_pid_rl_episode`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NeuralPidRlEpisodeReport {
+    pub episodes_trained: usize,
+    pub initial_avg_reward: f64,
+    pub final_avg_reward: f64,
+    pub static_pid_avg_reward: f64,
+    pub initial_breaches: usize,
+    pub final_breaches: usize,
+    pub static_pid_breaches: usize,
+    pub rl_preempt_step: Option<usize>,
+    pub static_pid_react_step: Option<usize>,
+    pub mean_td_error: f64,
+    pub final_pred_mse: f64,
+    pub is_mojo_accelerated: bool,
+}
+
 /// Dynamic bridge to Mojo Governor shared library
 #[derive(Clone)]
 pub struct MojoGovernorBridge {
@@ -571,6 +860,32 @@ impl MojoGovernorBridge {
             None
         };
 
+        let rl_init_sym = b"hgb_mojo_neural_pid_rl_init_weights\0";
+        let rl_init_ptr = libc::dlsym(handle, rl_init_sym.as_ptr() as *const libc::c_char);
+        let neural_pid_rl_init_weights_fn: Option<NeuralPidRlInitWeightsFn> =
+            if !rl_init_ptr.is_null() {
+                Some(std::mem::transmute(rl_init_ptr))
+            } else {
+                None
+            };
+
+        let rl_step_sym = b"hgb_mojo_neural_pid_rl_step\0";
+        let rl_step_ptr = libc::dlsym(handle, rl_step_sym.as_ptr() as *const libc::c_char);
+        let neural_pid_rl_step_fn: Option<NeuralPidRlStepFn> = if !rl_step_ptr.is_null() {
+            Some(std::mem::transmute(rl_step_ptr))
+        } else {
+            None
+        };
+
+        let rl_train_sym = b"hgb_mojo_neural_pid_rl_train_step\0";
+        let rl_train_ptr = libc::dlsym(handle, rl_train_sym.as_ptr() as *const libc::c_char);
+        let neural_pid_rl_train_step_fn: Option<NeuralPidRlTrainStepFn> =
+            if !rl_train_ptr.is_null() {
+                Some(std::mem::transmute(rl_train_ptr))
+            } else {
+                None
+            };
+
         MojoGovernorSymbols {
             _handle: dl_handle,
             pid_hysteresis_step_fn,
@@ -582,6 +897,9 @@ impl MojoGovernorBridge {
             predictive_hysteresis_step_fn,
             transformer_otel_step_fn,
             ar_hysteresis_step_fn,
+            neural_pid_rl_init_weights_fn,
+            neural_pid_rl_step_fn,
+            neural_pid_rl_train_step_fn,
         }
     }
 
@@ -2223,6 +2541,1046 @@ impl MojoGovernorBridge {
             is_mojo_accelerated: false,
         }
     }
+
+    #[inline(always)]
+    pub fn has_neural_pid_rl(&self) -> bool {
+        self.symbols.as_ref().is_some_and(|s| {
+            s.neural_pid_rl_step_fn.is_some() && s.neural_pid_rl_train_step_fn.is_some()
+        })
+    }
+
+    /// Initialize `state.weights` via Mojo `hgb_mojo_neural_pid_rl_init_weights` when available,
+    /// falling back to the converged Rust prior array while resetting episode tracking state.
+    pub fn init_neural_pid_rl_weights(&self, state: &mut NeuralPidRlWeightState) -> Result<bool> {
+        if state.weights.len() < RL_WEIGHTS_LEN {
+            state.weights.resize(RL_WEIGHTS_LEN, 0.0);
+        }
+        state.reset_episode_state();
+        if let Some(f) = self
+            .symbols
+            .as_ref()
+            .and_then(|s| s.neural_pid_rl_init_weights_fn)
+        {
+            let rc = unsafe { f(state.weights.as_mut_ptr(), state.weights.len() as i32) };
+            if rc == 0 {
+                return Ok(true);
+            }
+        }
+        state.weights[..RL_WEIGHTS_LEN].copy_from_slice(&DEFAULT_CONVERGED_RL_WEIGHTS);
+        Ok(false)
+    }
+
+    #[inline]
+    fn rl_regime_label(code: i32) -> &'static str {
+        match code {
+            0 => "NOMINAL",
+            1 => "PREEMPTIVE_SCALE_AND_PRUNE",
+            2 => "THERMAL_THROTTLE_GUARD",
+            3 => "EMERGENCY_COOLDOWN",
+            _ => "NOMINAL",
+        }
+    }
+
+    #[inline]
+    fn rl_sigmoid(v: f64) -> f64 {
+        1.0 / (1.0 + (-v.clamp(-40.0, 40.0)).exp())
+    }
+
+    #[inline]
+    fn rl_normalize_state(s: &[f64; 8]) -> [f64; 8] {
+        [
+            ((s[0] - 45.0) / 40.0).clamp(-0.5, 1.8),
+            (s[1] / 6.0).clamp(-2.0, 2.0),
+            (s[2] / 85.0).clamp(0.0, 1.5),
+            (s[3] / 12.0).clamp(-2.0, 2.0),
+            (s[4] / 100.0).clamp(0.0, 1.5),
+            ((s[5] - 0.25) / 0.75).clamp(0.0, 1.2),
+            s[6].clamp(0.0, 2.0),
+            (s[7] / 0.25).clamp(0.0, 2.0),
+        ]
+    }
+
+    fn rl_forward_actor_pred(x: &[f64; 8], w: &[f64]) -> ([f64; 8], [f64; 5], [f64; 3]) {
+        let mut ha = [0.0f64; 8];
+        for r in 0..8 {
+            let mut acc = w[RL_OFF_B_ACTOR_H + r];
+            let base = RL_OFF_W_ACTOR_H + r * 8;
+            for c in 0..8 {
+                acc += w[base + c] * x[c];
+            }
+            ha[r] = acc.clamp(-20.0, 20.0).tanh();
+        }
+        let mut mu = [0.0f64; 5];
+        for k in 0..5 {
+            let mut acc = w[RL_OFF_B_ACTOR_OUT + k];
+            let base = RL_OFF_W_ACTOR_OUT + k * 8;
+            for j in 0..8 {
+                acc += w[base + j] * ha[j];
+            }
+            mu[k] = 2.4 * (acc / 2.4).clamp(-20.0, 20.0).tanh();
+        }
+        let mut pred_out = [0.0f64; 3];
+        for k in 0..3 {
+            let mut acc = w[RL_OFF_B_PRED + k];
+            let base = RL_OFF_W_PRED + k * 8;
+            for j in 0..8 {
+                acc += w[base + j] * ha[j];
+            }
+            pred_out[k] = acc;
+        }
+        (ha, mu, pred_out)
+    }
+
+    fn rl_forward_critic(x: &[f64; 8], w: &[f64]) -> ([f64; 8], f64) {
+        let mut hc = [0.0f64; 8];
+        for r in 0..8 {
+            let mut acc = w[RL_OFF_B_CRITIC_H + r];
+            let base = RL_OFF_W_CRITIC_H + r * 8;
+            for c in 0..8 {
+                acc += w[base + c] * x[c];
+            }
+            hc[r] = acc.clamp(-20.0, 20.0).tanh();
+        }
+        let mut v = w[RL_OFF_B_CRITIC_V];
+        for j in 0..8 {
+            v += w[RL_OFF_W_CRITIC_V + j] * hc[j];
+        }
+        (hc, v)
+    }
+
+    pub fn compute_rl_step_reward(
+        state: &[f64; 8],
+        next_state: &[f64; 8],
+        target_npu_freq_scale: f64,
+        target_context_prune_ratio: f64,
+        prev_npu_freq_scale: f64,
+        prev_context_prune_ratio: f64,
+        u_val: f64,
+        prev_u: f64,
+    ) -> f64 {
+        let next_thermal = next_state[0];
+        let next_mem = next_state[2];
+        let w = ((state[4] - 12.0) / 85.0).clamp(0.05, 1.0);
+        let npu = target_npu_freq_scale.clamp(0.25, 1.0);
+        let prn = target_context_prune_ratio.clamp(0.0, 0.70);
+        let throughput = 1.25 * npu * (0.50 + 0.50 * w) + 0.70 * (1.0 - prn);
+        let cool = next_thermal < 68.0 && next_mem < 66.0;
+        let excessive_prune = (if cool { 4.8 } else { 0.12 }) * (prn * prn);
+        let underclock = (if cool { 4.0 } else { 0.05 }) * (1.0 - npu) * (1.0 - npu);
+        let pre_warn =
+            0.06 * (next_thermal - 74.0).max(0.0) + 0.06 * (next_mem - 74.0).max(0.0);
+        let therm_breach = if next_thermal >= 82.0 {
+            2.5 + 0.45 * (next_thermal - 82.0)
+        } else {
+            0.0
+        };
+        let mem_breach = if next_mem >= 85.0 {
+            2.3 + 0.40 * (next_mem - 85.0)
+        } else {
+            0.0
+        };
+        let osc = 0.35
+            * ((npu - prev_npu_freq_scale).powi(2) + (prn - prev_context_prune_ratio).powi(2))
+            + 0.02 * (u_val - prev_u).abs();
+        throughput - (therm_breach + mem_breach + pre_warn + osc + excessive_prune + underclock)
+    }
+
+    /// Evaluates one Actor-Critic Hybrid Neural-PID RL step via compiled Mojo C-ABI
+    /// (`hgb_mojo_neural_pid_rl_step`), falling back to exact pure-Rust parity when `.so` is absent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_neural_pid_rl_step(
+        &self,
+        sample: &NeuralPidRlTelemetrySample,
+        weight_state: &mut NeuralPidRlWeightState,
+        kp: f64,
+        ki: f64,
+        kd: f64,
+        setpoint: f64,
+        dt_secs: f64,
+    ) -> Result<NeuralPidRlDecision> {
+        weight_state.ensure_valid_len();
+        let prev_npu = weight_state.rl_state[4];
+        let prev_prune = weight_state.rl_state[5];
+        let prev_u = weight_state.rl_state[3];
+        let s_arr = sample.to_array();
+
+        if let Some(ref sym) = self.symbols {
+            if let Some(rl_fn) = sym.neural_pid_rl_step_fn {
+                let mut out_m = [0.0f64; RL_OUT_METRICS_LEN];
+                let regime = unsafe {
+                    rl_fn(
+                        sample.thermal_c,
+                        sample.dthermal_dt,
+                        sample.mem_psi_pct,
+                        sample.dmem_dt,
+                        sample.cpu_load_pct,
+                        sample.npu_freq_scale,
+                        sample.token_pressure_ratio,
+                        sample.error_rate,
+                        weight_state.weights.as_mut_ptr(),
+                        weight_state.weights.len() as i32,
+                        kp,
+                        ki,
+                        kd,
+                        setpoint,
+                        dt_secs,
+                        weight_state.rl_state.as_mut_ptr(),
+                        out_m.as_mut_ptr(),
+                    )
+                };
+                if regime < 0 {
+                    return Err(HgbError::Execution(format!(
+                        "hgb_mojo_neural_pid_rl_step returned error {}",
+                        regime
+                    )));
+                }
+                let reward = Self::compute_rl_step_reward(
+                    &s_arr,
+                    &s_arr,
+                    out_m[4],
+                    out_m[5],
+                    prev_npu,
+                    prev_prune,
+                    out_m[3],
+                    prev_u,
+                );
+                weight_state.rl_state[8] = reward;
+                let preemptive = regime >= 1
+                    || out_m[4] <= 0.80
+                    || out_m[5] >= 0.15
+                    || out_m[8] >= 0.42;
+                return Ok(NeuralPidRlDecision {
+                    eff_kp: out_m[0],
+                    eff_ki: out_m[1],
+                    eff_kd: out_m[2],
+                    fused_u: out_m[3],
+                    target_npu_freq_scale: out_m[4],
+                    target_context_prune_ratio: out_m[5],
+                    pred_thermal_next_c: out_m[6],
+                    pred_mem_next_pct: out_m[7],
+                    throttle_risk_prob: out_m[8],
+                    throttle_lead_ms: out_m[9],
+                    state_value: out_m[10],
+                    action_regime: regime,
+                    action_regime_label: Self::rl_regime_label(regime).to_string(),
+                    preemptive_triggered: preemptive,
+                    reward,
+                    is_mojo_accelerated: true,
+                });
+            }
+        }
+
+        Ok(Self::eval_neural_pid_rl_step_fallback(
+            sample,
+            weight_state,
+            kp,
+            ki,
+            kd,
+            setpoint,
+            dt_secs,
+        ))
+    }
+
+    /// Pure-Rust parity implementation for `hgb_mojo_neural_pid_rl_step`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_neural_pid_rl_step_fallback(
+        sample: &NeuralPidRlTelemetrySample,
+        weight_state: &mut NeuralPidRlWeightState,
+        kp: f64,
+        ki: f64,
+        kd: f64,
+        setpoint: f64,
+        dt_secs: f64,
+    ) -> NeuralPidRlDecision {
+        weight_state.ensure_valid_len();
+        let prev_npu = weight_state.rl_state[4];
+        let prev_prune = weight_state.rl_state[5];
+        let prev_u = weight_state.rl_state[3];
+
+        let s_arr = sample.to_array();
+        let x = Self::rl_normalize_state(&s_arr);
+        let (_, mu, pred_out) = Self::rl_forward_actor_pred(&x, &weight_state.weights);
+        let (_, state_value) = Self::rl_forward_critic(&x, &weight_state.weights);
+
+        let safe_kp = if kp > 0.01 { kp } else { 2.0 };
+        let safe_ki = if ki >= 0.0 { ki } else { 0.5 };
+        let safe_kd = if kd >= 0.0 { kd } else { 1.0 };
+        let eff_kp = (safe_kp * (1.0 + 0.75 * mu[0].clamp(-20.0, 20.0).tanh()).clamp(0.25, 2.0)).max(0.05);
+        let eff_ki = (safe_ki * (1.0 + 0.65 * mu[1].clamp(-20.0, 20.0).tanh()).clamp(0.25, 2.0)).max(0.0);
+        let eff_kd = (safe_kd * (1.0 + 0.85 * mu[2].clamp(-20.0, 20.0).tanh()).clamp(0.25, 2.0)).max(0.0);
+        let target_npu = (0.25 + 0.75 * Self::rl_sigmoid(mu[3])).clamp(0.25, 1.0);
+        let target_prune = (0.70 * Self::rl_sigmoid(mu[4])).clamp(0.0, 0.70);
+
+        let pred_thermal = (sample.thermal_c + 10.0 * pred_out[0]).clamp(20.0, 130.0);
+        let pred_mem = (sample.mem_psi_pct + 15.0 * pred_out[1]).clamp(0.0, 100.0);
+        let inst_risk = Self::rl_sigmoid(pred_out[2]);
+
+        let step_count = weight_state.rl_state[7];
+        let prev_risk_ema = weight_state.rl_state[6];
+        let risk_ema = if step_count > 0.0 {
+            0.65 * inst_risk + 0.35 * prev_risk_ema
+        } else {
+            inst_risk
+        };
+        let risk_prob = inst_risk.max(0.5 * inst_risk + 0.5 * risk_ema).clamp(0.0, 1.0);
+
+        let dt = if dt_secs > 0.0001 { dt_secs } else { 0.001 };
+        let curr_norm = (sample.thermal_c / 82.0).max(sample.mem_psi_pct / 85.0);
+        let eff_slope = ((pred_thermal - sample.thermal_c) / 82.0)
+            .max(0.0)
+            .max(((pred_mem - sample.mem_psi_pct) / 85.0).max(0.0))
+            .max((sample.dthermal_dt * dt / 82.0).max(0.0))
+            .max((sample.dmem_dt * dt / 85.0).max(0.0));
+        let throttle_lead_ms = if curr_norm >= 1.0 {
+            0.0
+        } else if eff_slope > 1e-5 {
+            (((1.0 - curr_norm).max(0.0) / eff_slope) * dt * 1000.0).clamp(25.0, 10000.0)
+        } else {
+            (10000.0 * (1.0 - 0.65 * risk_prob)).clamp(100.0, 10000.0)
+        };
+
+        let measured_pressure = (sample.thermal_c / 82.0)
+            .max(sample.mem_psi_pct / 85.0)
+            .max(
+                0.45 * (sample.cpu_load_pct / 100.0).clamp(0.0, 1.5)
+                    + 0.35 * sample.token_pressure_ratio.clamp(0.0, 2.0)
+                    + 0.20 * sample.error_rate.clamp(0.0, 1.0),
+            );
+        let pred_pressure = (pred_thermal / 82.0).max(pred_mem / 85.0);
+        let proc_signal = measured_pressure.max(0.40 * measured_pressure + 0.60 * pred_pressure);
+        let sp = setpoint.clamp(0.10, 0.95);
+        let err = proc_signal - sp;
+
+        let mut integ = weight_state.rl_state[0];
+        if err <= 0.0 && integ > 0.0 {
+            integ = (integ + eff_ki * err * dt).max(0.0);
+        } else {
+            integ = (integ + eff_ki * err * dt).clamp(-2.0, 2.0);
+        }
+        let raw_d = (err - weight_state.rl_state[1]) / dt;
+        let alpha_d = dt / (0.25 + dt);
+        let filt_d = alpha_d * raw_d + (1.0 - alpha_d) * weight_state.rl_state[2];
+        let neural_ff =
+            1.8 * (1.0 - target_npu) + 2.2 * target_prune + 1.2 * (risk_prob - 0.40).max(0.0);
+        let fused_u = (eff_kp * err) + integ + (eff_kd * filt_d) + neural_ff;
+
+        let action_regime = if sample.thermal_c >= 85.0
+            || sample.mem_psi_pct >= 88.0
+            || pred_thermal >= 86.0
+            || pred_mem >= 90.0
+            || (risk_prob >= 0.90 && target_npu <= 0.35)
+        {
+            3
+        } else if sample.thermal_c >= 80.5
+            || sample.mem_psi_pct >= 83.0
+            || pred_thermal >= 81.5
+            || pred_mem >= 84.5
+            || risk_prob >= 0.78
+        {
+            2
+        } else if target_npu <= 0.80 || target_prune >= 0.15 || risk_prob >= 0.42 {
+            1
+        } else {
+            0
+        };
+
+        let reward = Self::compute_rl_step_reward(
+            &s_arr,
+            &s_arr,
+            target_npu,
+            target_prune,
+            prev_npu,
+            prev_prune,
+            fused_u,
+            prev_u,
+        );
+
+        weight_state.rl_state[0] = integ;
+        weight_state.rl_state[1] = err;
+        weight_state.rl_state[2] = filt_d;
+        weight_state.rl_state[3] = fused_u;
+        weight_state.rl_state[4] = target_npu;
+        weight_state.rl_state[5] = target_prune;
+        weight_state.rl_state[6] = risk_ema;
+        weight_state.rl_state[7] = step_count + 1.0;
+        weight_state.rl_state[8] = reward;
+        weight_state.rl_state[9] = state_value;
+        weight_state.rl_state[10] = action_regime as f64;
+
+        let preemptive = action_regime >= 1
+            || target_npu <= 0.80
+            || target_prune >= 0.15
+            || risk_prob >= 0.42;
+
+        NeuralPidRlDecision {
+            eff_kp,
+            eff_ki,
+            eff_kd,
+            fused_u,
+            target_npu_freq_scale: target_npu,
+            target_context_prune_ratio: target_prune,
+            pred_thermal_next_c: pred_thermal,
+            pred_mem_next_pct: pred_mem,
+            throttle_risk_prob: risk_prob,
+            throttle_lead_ms,
+            state_value,
+            action_regime,
+            action_regime_label: Self::rl_regime_label(action_regime).to_string(),
+            preemptive_triggered: preemptive,
+            reward,
+            is_mojo_accelerated: false,
+        }
+    }
+
+    /// Executes one online TD(0) Actor-Critic training step (via Mojo C-ABI or pure-Rust parity).
+    #[allow(clippy::too_many_arguments)]
+    pub fn train_neural_pid_rl_step(
+        &self,
+        state: &NeuralPidRlTelemetrySample,
+        action: &[f64; 5],
+        reward: f64,
+        next_state: &NeuralPidRlTelemetrySample,
+        done: bool,
+        gamma: f64,
+        actor_lr: f64,
+        critic_lr: f64,
+        l2_decay: f64,
+        grad_clip: f64,
+        weight_state: &mut NeuralPidRlWeightState,
+    ) -> Result<NeuralPidRlTrainMetrics> {
+        weight_state.ensure_valid_len();
+        let s_arr = state.to_array();
+        let ns_arr = next_state.to_array();
+
+        if let Some(ref sym) = self.symbols {
+            if let Some(tr_fn) = sym.neural_pid_rl_train_step_fn {
+                let mut out_tm = [0.0f64; RL_TRAIN_METRICS_LEN];
+                let rc = unsafe {
+                    tr_fn(
+                        s_arr.as_ptr(),
+                        action.as_ptr(),
+                        reward,
+                        ns_arr.as_ptr(),
+                        if done { 1 } else { 0 },
+                        gamma,
+                        actor_lr,
+                        critic_lr,
+                        l2_decay,
+                        grad_clip,
+                        weight_state.weights.as_mut_ptr(),
+                        weight_state.weights.len() as i32,
+                        out_tm.as_mut_ptr(),
+                    )
+                };
+                if rc < 0 {
+                    return Err(HgbError::Execution(format!(
+                        "hgb_mojo_neural_pid_rl_train_step returned error {}",
+                        rc
+                    )));
+                }
+                return Ok(NeuralPidRlTrainMetrics {
+                    td_error: out_tm[0],
+                    v_s: out_tm[1],
+                    v_next: out_tm[2],
+                    actor_grad_norm: out_tm[3],
+                    critic_loss: out_tm[4],
+                    pred_mse: out_tm[5],
+                    is_mojo_accelerated: true,
+                });
+            }
+        }
+
+        Ok(Self::train_neural_pid_rl_step_fallback(
+            &s_arr,
+            action,
+            reward,
+            &ns_arr,
+            done,
+            gamma,
+            actor_lr,
+            critic_lr,
+            l2_decay,
+            grad_clip,
+            weight_state,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn train_neural_pid_rl_step_fallback(
+        state: &[f64; 8],
+        action: &[f64; 5],
+        reward: f64,
+        next_state: &[f64; 8],
+        done: bool,
+        gamma: f64,
+        actor_lr: f64,
+        critic_lr: f64,
+        l2_decay: f64,
+        grad_clip: f64,
+        weight_state: &mut NeuralPidRlWeightState,
+    ) -> NeuralPidRlTrainMetrics {
+        weight_state.ensure_valid_len();
+        let w = &mut weight_state.weights;
+        let x = Self::rl_normalize_state(state);
+        let x_next = Self::rl_normalize_state(next_state);
+
+        let (hc, v_s) = Self::rl_forward_critic(&x, w);
+        let (_, v_next) = Self::rl_forward_critic(&x_next, w);
+        let gamma_eff = if done { 0.0 } else { gamma.clamp(0.0, 0.999) };
+        let target_v = reward + gamma_eff * v_next;
+        let delta = target_v - v_s;
+
+        let safe_l2 = l2_decay.max(0.0);
+        let safe_clip = if grad_clip > 1e-6 { grad_clip } else { 1.5 };
+        let safe_critic_lr = critic_lr.max(0.0);
+        let safe_actor_lr = actor_lr.max(0.0);
+
+        let mut g_wcv = [0.0f64; 8];
+        let mut g_bch = [0.0f64; 8];
+        let mut g_wch = [0.0f64; 64];
+        let g_bcv = -delta;
+        let mut c_sq = g_bcv * g_bcv;
+        for j in 0..8 {
+            let gwv = -delta * hc[j] + safe_l2 * w[RL_OFF_W_CRITIC_V + j];
+            g_wcv[j] = gwv;
+            c_sq += gwv * gwv;
+            let d_zc = (-delta * w[RL_OFF_W_CRITIC_V + j]) * (1.0 - hc[j] * hc[j]);
+            g_bch[j] = d_zc;
+            c_sq += d_zc * d_zc;
+            let row_off = j * 8;
+            for c in 0..8 {
+                let gwh = d_zc * x[c] + safe_l2 * w[RL_OFF_W_CRITIC_H + row_off + c];
+                g_wch[row_off + c] = gwh;
+                c_sq += gwh * gwh;
+            }
+        }
+        let c_scale = (safe_clip / c_sq.sqrt().max(1e-12)).min(1.0);
+        if safe_critic_lr > 0.0 {
+            w[RL_OFF_B_CRITIC_V] =
+                (w[RL_OFF_B_CRITIC_V] - safe_critic_lr * c_scale * g_bcv).clamp(-50.0, 50.0);
+            for j in 0..8 {
+                w[RL_OFF_W_CRITIC_V + j] = (w[RL_OFF_W_CRITIC_V + j]
+                    - safe_critic_lr * c_scale * g_wcv[j])
+                    .clamp(-5.0, 5.0);
+                w[RL_OFF_B_CRITIC_H + j] = (w[RL_OFF_B_CRITIC_H + j]
+                    - safe_critic_lr * c_scale * g_bch[j])
+                    .clamp(-5.0, 5.0);
+                let row_off = j * 8;
+                for c in 0..8 {
+                    w[RL_OFF_W_CRITIC_H + row_off + c] = (w[RL_OFF_W_CRITIC_H + row_off + c]
+                        - safe_critic_lr * c_scale * g_wch[row_off + c])
+                        .clamp(-5.0, 5.0);
+                }
+            }
+        }
+
+        let (ha, mu, pred_out) = Self::rl_forward_actor_pred(&x, w);
+        let adv = delta.clamp(-4.0, 4.0);
+        let mut g_raw = [0.0f64; 5];
+        let mut g_ls = [0.0f64; 5];
+        let mut a_sq = 0.0f64;
+        for k in 0..5 {
+            let std = w[RL_OFF_LOG_STD + k].clamp(-1.8, -0.15).exp();
+            let var_k = (std * std).max(0.02);
+            let diff = action[k] - mu[k];
+            let g_mu = adv * diff / var_k;
+            let ratio = mu[k] / 2.4;
+            let gr = g_mu * (1.0 - ratio * ratio);
+            let gls = adv * ((diff * diff) / var_k - 1.0) + 0.002;
+            g_raw[k] = gr;
+            g_ls[k] = gls;
+            a_sq += gr * gr + gls * gls;
+        }
+        let mut g_wao = [0.0f64; 40];
+        for k in 0..5 {
+            let base = k * 8;
+            for j in 0..8 {
+                let gv = g_raw[k] * ha[j] - safe_l2 * w[RL_OFF_W_ACTOR_OUT + base + j];
+                g_wao[base + j] = gv;
+                a_sq += gv * gv;
+            }
+        }
+        let mut g_bah = [0.0f64; 8];
+        let mut g_wah = [0.0f64; 64];
+        for r in 0..8 {
+            let mut d_ha = 0.0f64;
+            for k in 0..5 {
+                d_ha += g_raw[k] * w[RL_OFF_W_ACTOR_OUT + k * 8 + r];
+            }
+            let d_za = d_ha * (1.0 - ha[r] * ha[r]);
+            g_bah[r] = d_za;
+            a_sq += d_za * d_za;
+            let row_off = r * 8;
+            for c in 0..8 {
+                let gv = d_za * x[c] - safe_l2 * w[RL_OFF_W_ACTOR_H + row_off + c];
+                g_wah[row_off + c] = gv;
+                a_sq += gv * gv;
+            }
+        }
+        let actor_grad_norm = a_sq.sqrt();
+        let a_scale = (safe_clip / actor_grad_norm.max(1e-12)).min(1.0);
+        if safe_actor_lr > 0.0 {
+            for k in 0..5 {
+                w[RL_OFF_B_ACTOR_OUT + k] = (w[RL_OFF_B_ACTOR_OUT + k]
+                    + safe_actor_lr * a_scale * g_raw[k])
+                    .clamp(-4.0, 4.0);
+                w[RL_OFF_LOG_STD + k] = (w[RL_OFF_LOG_STD + k]
+                    + 0.1 * safe_actor_lr * a_scale * g_ls[k])
+                    .clamp(-1.8, -0.15);
+                let base = k * 8;
+                for j in 0..8 {
+                    w[RL_OFF_W_ACTOR_OUT + base + j] = (w[RL_OFF_W_ACTOR_OUT + base + j]
+                        + safe_actor_lr * a_scale * g_wao[base + j])
+                        .clamp(-4.0, 4.0);
+                }
+            }
+            for r in 0..8 {
+                w[RL_OFF_B_ACTOR_H + r] = (w[RL_OFF_B_ACTOR_H + r]
+                    + safe_actor_lr * a_scale * g_bah[r])
+                    .clamp(-4.0, 4.0);
+                let row_off = r * 8;
+                for c in 0..8 {
+                    w[RL_OFF_W_ACTOR_H + row_off + c] = (w[RL_OFF_W_ACTOR_H + row_off + c]
+                        + safe_actor_lr * a_scale * g_wah[row_off + c])
+                        .clamp(-4.0, 4.0);
+                }
+            }
+        }
+
+        let target_dt = ((next_state[0] - state[0]) / 10.0).clamp(-2.0, 2.0);
+        let target_dm = ((next_state[2] - state[2]) / 15.0).clamp(-2.0, 2.0);
+        let unmitigated = next_state[0] >= 75.0
+            || next_state[2] >= 76.0
+            || (state[0] + 0.75 * state[1] >= 76.0)
+            || (state[2] + 0.75 * state[3] >= 78.0)
+            || (state[4] >= 78.0 && state[6] >= 0.72);
+        let target_risk = if unmitigated { 1.0 } else { 0.0 };
+        let errs = [
+            target_dt - pred_out[0],
+            target_dm - pred_out[1],
+            target_risk - Self::rl_sigmoid(pred_out[2]),
+        ];
+        let pred_lr = (safe_critic_lr * 1.5).max(0.005).min(0.05);
+        for (k, &ek) in errs.iter().enumerate() {
+            w[RL_OFF_B_PRED + k] = (w[RL_OFF_B_PRED + k] + pred_lr * ek).clamp(-5.0, 5.0);
+            let base = RL_OFF_W_PRED + k * 8;
+            for j in 0..8 {
+                w[base + j] = (w[base + j] + pred_lr * ek * ha[j] - safe_l2 * w[base + j])
+                    .clamp(-5.0, 5.0);
+            }
+        }
+        let pred_mse = (errs[0] * errs[0] + errs[1] * errs[1] + errs[2] * errs[2]) / 3.0;
+        let critic_loss = 0.5 * delta * delta;
+        let prev_updates = w[RL_OFF_META + 1];
+        w[RL_OFF_META] = if prev_updates > 0.0 {
+            0.98 * w[RL_OFF_META] + 0.02 * reward
+        } else {
+            reward
+        };
+        w[RL_OFF_META + 1] = prev_updates + 1.0;
+        w[RL_OFF_META + 3] = 0.95 * w[RL_OFF_META + 3] + 0.05 * actor_grad_norm;
+        w[RL_OFF_META + 4] = 0.95 * w[RL_OFF_META + 4] + 0.05 * critic_loss;
+        w[RL_OFF_META + 5] = 0.95 * w[RL_OFF_META + 5] + 0.05 * pred_mse;
+
+        NeuralPidRlTrainMetrics {
+            td_error: delta,
+            v_s,
+            v_next,
+            actor_grad_norm,
+            critic_loss,
+            pred_mse,
+            is_mojo_accelerated: false,
+        }
+    }
+
+    /// Trains `weight_state` over `batches` multi-scenario Actor-Critic RL episodes
+    /// modeling thermal RC dynamics, NPU scaling, and context token pruning, and compares
+    /// against a reactive static PID baseline.
+    pub fn train_neural_pid_rl_episode(
+        &self,
+        batches: usize,
+        weight_state: &mut NeuralPidRlWeightState,
+        seed: u64,
+    ) -> Result<NeuralPidRlEpisodeReport> {
+        weight_state.ensure_valid_len();
+
+        #[derive(Clone)]
+        struct PlantSim {
+            sc_idx: usize,
+            t: usize,
+            tc: f64,
+            dt_c: f64,
+            mp: f64,
+            dm: f64,
+            cpu: f64,
+            npu: f64,
+            tok: f64,
+            err: f64,
+            hf: f64,
+            p_npu: f64,
+            p_prn: f64,
+        }
+
+        impl PlantSim {
+            fn new(sc_idx: usize) -> Self {
+                Self {
+                    sc_idx,
+                    t: 0,
+                    tc: 50.0,
+                    dt_c: 0.0,
+                    mp: 40.0,
+                    dm: 0.0,
+                    cpu: 22.0,
+                    npu: 0.94,
+                    tok: 0.28,
+                    err: 0.005,
+                    hf: 0.20,
+                    p_npu: 0.94,
+                    p_prn: 0.04,
+                }
+            }
+            fn workload(&self) -> f64 {
+                let tf = self.t as f64;
+                match self.sc_idx {
+                    0 => 0.20 + 0.04 * (tf * 0.2).sin(), // calm
+                    1 => (0.20 + 0.80 * ((tf - 4.0) / 14.0).clamp(0.0, 1.0)).clamp(0.15, 1.0), // ramp
+                    2 => if (6..=22).contains(&self.t) { 0.98 } else { 0.18 }, // spike
+                    3 => (0.35 + 0.55 * ((tf - 3.0) / 12.0).clamp(0.0, 1.0)).clamp(0.20, 0.95), // mem_ramp
+                    _ => (0.55 + 0.45 * (tf * 0.35).sin()).clamp(0.10, 1.0), // osc
+                }
+            }
+            fn state(&self) -> [f64; 8] {
+                [self.tc, self.dt_c, self.mp, self.dm, self.cpu, self.npu, self.tok, self.err]
+            }
+            fn step(&mut self, npu_in: f64, prn_in: f64) -> ([f64; 8], f64) {
+                let dt = 0.25;
+                let w = self.workload();
+                let npu = npu_in.clamp(0.25, 1.0);
+                let prn = prn_in.clamp(0.0, 0.70);
+                let cpu = (12.0 + 85.0 * w).clamp(5.0, 100.0);
+                let p_heat = 0.28 * (cpu / 100.0) + 0.88 * npu.powf(1.45) * (0.25 + 0.75 * (cpu / 100.0));
+                self.hf = 0.60 * self.hf + 0.40 * p_heat;
+                let ntc = (self.tc + dt * (36.0 * self.hf - 0.60 * (self.tc - 42.0))).clamp(30.0, 105.0);
+                let dt_c = (ntc - self.tc) / dt;
+                let mem_boost = if self.sc_idx == 3 { 1.35 } else { 1.0 };
+                let ntok = (self.tok + dt * mem_boost * (0.26 * w + 0.12 * npu)
+                    - self.tok * (0.55 * prn)
+                    - 0.03 * dt)
+                    .clamp(0.08, 1.6);
+                let t_mem = 22.0 + 32.0 * w + 46.0 * ntok;
+                let nmp = (self.mp + dt * 2.5 * (t_mem - self.mp)).clamp(15.0, 99.0);
+                let dm = (nmp - self.mp) / dt;
+                let nerr = (0.004
+                    + 0.015 * w
+                    + 0.1 * (ntc - 82.0).max(0.0) / 10.0
+                    + 0.1 * (nmp - 85.0).max(0.0) / 10.0)
+                    .clamp(0.0, 0.6);
+                let prev = self.state();
+                let next = [ntc, dt_c, nmp, dm, cpu, npu, ntok, nerr];
+                let r = MojoGovernorBridge::compute_rl_step_reward(
+                    &prev, &next, npu, prn, self.p_npu, self.p_prn, 0.0, 0.0,
+                );
+                self.tc = ntc;
+                self.dt_c = dt_c;
+                self.mp = nmp;
+                self.dm = dm;
+                self.cpu = cpu;
+                self.npu = npu;
+                self.tok = ntok;
+                self.err = nerr;
+                self.p_npu = npu;
+                self.p_prn = prn;
+                self.t += 1;
+                (next, r)
+            }
+        }
+
+        struct Rng(u64);
+        impl Rng {
+            fn next_f64(&mut self) -> f64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                (((z ^ (z >> 31)) >> 11) as f64) / ((1u64 << 53) as f64)
+            }
+            fn gauss(&mut self, std: f64) -> f64 {
+                let u1 = self.next_f64().max(1e-12);
+                let u2 = self.next_f64();
+                std * (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+            }
+        }
+
+        let eval_static = || -> (f64, usize, Option<usize>) {
+            let mut tot = 0.0;
+            let mut br = 0usize;
+            let mut react_step = None;
+            for sc in 0..5 {
+                let mut pl = PlantSim::new(sc);
+                let mut s = pl.state();
+                for t in 0..40 {
+                    let react = ((s[0] - 82.0) / 10.0).max(0.0).max(((s[2] - 85.0) / 10.0).max(0.0));
+                    let npu = (1.0 - 0.75 * react).clamp(0.25, 1.0);
+                    let prn = (0.70 * react).clamp(0.0, 0.70);
+                    if sc == 1 && react_step.is_none() && (npu <= 0.80 || prn >= 0.15) {
+                        react_step = Some(t);
+                    }
+                    let (sn, r) = pl.step(npu, prn);
+                    tot += r;
+                    if sn[0] >= 82.0 || sn[2] >= 85.0 {
+                        br += 1;
+                    }
+                    s = sn;
+                }
+            }
+            (tot / 5.0, br, react_step)
+        };
+
+        let eval_rl = |bridge: &MojoGovernorBridge, ws: &NeuralPidRlWeightState| -> (f64, usize, Option<usize>) {
+            let mut local_ws = ws.clone();
+            let mut tot = 0.0;
+            let mut br = 0usize;
+            let mut preempt_step = None;
+            for sc in 0..5 {
+                local_ws.reset_episode_state();
+                let mut pl = PlantSim::new(sc);
+                let mut s = pl.state();
+                for t in 0..40 {
+                    let sample = NeuralPidRlTelemetrySample {
+                        thermal_c: s[0],
+                        dthermal_dt: s[1],
+                        mem_psi_pct: s[2],
+                        dmem_dt: s[3],
+                        cpu_load_pct: s[4],
+                        npu_freq_scale: s[5],
+                        token_pressure_ratio: s[6],
+                        error_rate: s[7],
+                    };
+                    let dec = bridge
+                        .eval_neural_pid_rl_step(&sample, &mut local_ws, 2.0, 0.5, 1.0, 0.68, 0.25)
+                        .unwrap();
+                    if sc == 1 && preempt_step.is_none() && dec.preemptive_triggered {
+                        preempt_step = Some(t);
+                    }
+                    let (sn, r) = pl.step(dec.target_npu_freq_scale, dec.target_context_prune_ratio);
+                    tot += r;
+                    if sn[0] >= 82.0 || sn[2] >= 85.0 {
+                        br += 1;
+                    }
+                    s = sn;
+                }
+            }
+            (tot / 5.0, br, preempt_step)
+        };
+
+        let (static_r, static_br, static_react) = eval_static();
+        let (init_r, init_br, _) = eval_rl(self, weight_state);
+
+        let mut rng = Rng(seed.wrapping_add(7));
+        let gamma = 0.94;
+        let lam = 0.90;
+        let sc_list = [0usize, 0, 1, 2, 3, 4];
+        let mut best_r = init_r;
+        let mut best_w = weight_state.weights.clone();
+        let mut td_sum = 0.0f64;
+        let mut td_cnt = 0usize;
+        let mut last_pred_mse = 0.0f64;
+        let mut used_mojo = false;
+
+        for b in 0..batches.max(1) {
+            let mut batch_trajs: Vec<(Vec<([f64; 8], [f64; 5], f64, [f64; 8], bool)>, Vec<f64>)> = Vec::new();
+            let mut all_advs: Vec<f64> = Vec::new();
+            for &sc in &sc_list {
+                let mut pl = PlantSim::new(sc);
+                let mut s = pl.state();
+                let mut traj = Vec::with_capacity(40);
+                let mut v_seq = Vec::with_capacity(40);
+                let mut vn_seq = Vec::with_capacity(40);
+                for t in 0..40 {
+                    let x = Self::rl_normalize_state(&s);
+                    let (_, mu, _) = Self::rl_forward_actor_pred(&x, &weight_state.weights);
+                    let (_, vs) = Self::rl_forward_critic(&x, &weight_state.weights);
+                    let mut a = [0.0f64; 5];
+                    for k in 0..5 {
+                        a[k] = mu[k] + rng.gauss(0.85);
+                    }
+                    let npu = (0.25 + 0.75 * Self::rl_sigmoid(a[3])).clamp(0.25, 1.0);
+                    let prn = (0.70 * Self::rl_sigmoid(a[4])).clamp(0.0, 0.70);
+                    let (sn, r) = pl.step(npu, prn);
+                    let (_, vn) = Self::rl_forward_critic(&Self::rl_normalize_state(&sn), &weight_state.weights);
+                    traj.push((s, a, r, sn, t == 39));
+                    v_seq.push(vs);
+                    vn_seq.push(vn);
+                    s = sn;
+                }
+                let mut gae = 0.0;
+                let mut ep_advs = vec![0.0f64; traj.len()];
+                for j in (0..traj.len()).rev() {
+                    let done_j = traj[j].4;
+                    let d = traj[j].2 + (if done_j { 0.0 } else { gamma * vn_seq[j] }) - v_seq[j];
+                    gae = d + if done_j { 0.0 } else { gamma * lam * gae };
+                    ep_advs[j] = gae;
+                }
+                all_advs.extend_from_slice(&ep_advs);
+                batch_trajs.push((traj, ep_advs));
+            }
+
+            let ma = all_advs.iter().sum::<f64>() / all_advs.len().max(1) as f64;
+            let var_a = all_advs.iter().map(|z| (z - ma) * (z - ma)).sum::<f64>() / all_advs.len().max(1) as f64;
+            let sa = var_a.sqrt().max(0.3);
+
+            let mut g_w = vec![0.0f64; RL_WEIGHTS_LEN];
+            let mut cnt = 0usize;
+            for (traj, ep_advs) in &batch_trajs {
+                for (step_idx, (si, ai, ri, sni, di)) in traj.iter().enumerate() {
+                    let x = Self::rl_normalize_state(si);
+                    let xn = Self::rl_normalize_state(sni);
+                    let (hc, vs) = Self::rl_forward_critic(&x, &weight_state.weights);
+                    let (_, vn) = Self::rl_forward_critic(&xn, &weight_state.weights);
+                    let delta = (*ri + if *di { 0.0 } else { gamma * vn }) - vs;
+                    td_sum += delta.abs();
+                    td_cnt += 1;
+                    for j in 0..8 {
+                        g_w[RL_OFF_W_CRITIC_V + j] += -delta * hc[j] + 1e-4 * weight_state.weights[RL_OFF_W_CRITIC_V + j];
+                    }
+                    g_w[RL_OFF_B_CRITIC_V] += -delta;
+                    for r in 0..8 {
+                        let dz = -delta * weight_state.weights[RL_OFF_W_CRITIC_V + r] * (1.0 - hc[r] * hc[r]);
+                        g_w[RL_OFF_B_CRITIC_H + r] += dz;
+                        for c in 0..8 {
+                            g_w[RL_OFF_W_CRITIC_H + r * 8 + c] += dz * x[c] + 1e-4 * weight_state.weights[RL_OFF_W_CRITIC_H + r * 8 + c];
+                        }
+                    }
+
+                    let (ha, mu, pr) = Self::rl_forward_actor_pred(&x, &weight_state.weights);
+                    if b >= 5 {
+                        let adv = ((ep_advs[step_idx] - ma) / sa).clamp(-3.0, 3.0);
+                        let mut gm = [0.0f64; 5];
+                        for k in 0..5 {
+                            gm[k] = adv * ((ai[k] - mu[k]) / 0.72) * (1.0 - (mu[k] / 2.4).powi(2));
+                            g_w[RL_OFF_B_ACTOR_OUT + k] += gm[k];
+                            for j in 0..8 {
+                                g_w[RL_OFF_W_ACTOR_OUT + k * 8 + j] += gm[k] * ha[j] - 1e-3 * weight_state.weights[RL_OFF_W_ACTOR_OUT + k * 8 + j];
+                            }
+                        }
+                        for r in 0..8 {
+                            let mut d_ha = 0.0;
+                            for k in 0..5 {
+                                d_ha += gm[k] * weight_state.weights[RL_OFF_W_ACTOR_OUT + k * 8 + r];
+                            }
+                            let dza = d_ha * (1.0 - ha[r] * ha[r]);
+                            g_w[RL_OFF_B_ACTOR_H + r] += dza;
+                            for c in 0..8 {
+                                g_w[RL_OFF_W_ACTOR_H + r * 8 + c] += dza * x[c] - 1e-3 * weight_state.weights[RL_OFF_W_ACTOR_H + r * 8 + c];
+                            }
+                        }
+                    }
+
+                    let unmitigated = sni[0] >= 75.0
+                        || sni[2] >= 76.0
+                        || (si[0] + 0.75 * si[1] >= 76.0)
+                        || (si[2] + 0.75 * si[3] >= 78.0)
+                        || (si[4] >= 78.0 && si[6] >= 0.72);
+                    let errs = [
+                        ((sni[0] - si[0]) / 10.0).clamp(-2.0, 2.0) - pr[0],
+                        ((sni[2] - si[2]) / 15.0).clamp(-2.0, 2.0) - pr[1],
+                        (if unmitigated { 1.0 } else { 0.0 }) - Self::rl_sigmoid(pr[2]),
+                    ];
+                    last_pred_mse = (errs[0] * errs[0] + errs[1] * errs[1] + errs[2] * errs[2]) / 3.0;
+                    for (k, &ek) in errs.iter().enumerate() {
+                        g_w[RL_OFF_B_PRED + k] += ek;
+                        for j in 0..8 {
+                            g_w[RL_OFF_W_PRED + k * 8 + j] += ek * ha[j] - 1e-4 * weight_state.weights[RL_OFF_W_PRED + k * 8 + j];
+                        }
+                    }
+                    cnt += 1;
+                }
+            }
+
+            let inv = 1.0 / cnt.max(1) as f64;
+            let c_lr = 0.22;
+            let a_lr = if b >= 5 { 0.18 * (1.0 - (b as f64) / (batches.max(1) as f64)).max(0.25) } else { 0.0 };
+            let p_lr = 0.30;
+            for idx in RL_OFF_W_CRITIC_H..=RL_OFF_B_CRITIC_V {
+                let lim = if idx == RL_OFF_B_CRITIC_V { 25.0 } else { 5.0 };
+                weight_state.weights[idx] = (weight_state.weights[idx] - c_lr * (g_w[idx] * inv).clamp(-2.0, 2.0)).clamp(-lim, lim);
+            }
+            if a_lr > 0.0 {
+                for idx in RL_OFF_W_ACTOR_H..(RL_OFF_B_ACTOR_OUT + 5) {
+                    weight_state.weights[idx] = (weight_state.weights[idx] + a_lr * (g_w[idx] * inv).clamp(-2.0, 2.0)).clamp(-4.0, 4.0);
+                }
+            }
+            for idx in RL_OFF_W_PRED..(RL_OFF_B_PRED + 3) {
+                weight_state.weights[idx] = (weight_state.weights[idx] + p_lr * (g_w[idx] * inv).clamp(-2.0, 2.0)).clamp(-5.0, 5.0);
+            }
+            weight_state.weights[RL_OFF_META + 1] += cnt as f64;
+
+            if (b + 1) % (batches.max(10) / 10).max(1) == 0 || b + 1 == batches {
+                let (ev_r, _, _) = eval_rl(self, weight_state);
+                if ev_r > best_r && b >= 20 {
+                    best_r = ev_r;
+                    best_w = weight_state.weights.clone();
+                }
+            }
+        }
+
+        weight_state.weights = best_w;
+
+        // Apply one real online TD(0) refinement transition via Mojo C-ABI when loaded
+        if self.has_neural_pid_rl() {
+            let s0 = NeuralPidRlTelemetrySample {
+                thermal_c: 73.0,
+                dthermal_dt: 4.8,
+                mem_psi_pct: 72.0,
+                dmem_dt: 7.5,
+                cpu_load_pct: 84.0,
+                npu_freq_scale: 0.92,
+                token_pressure_ratio: 0.78,
+                error_rate: 0.02,
+            };
+            let s1 = NeuralPidRlTelemetrySample {
+                thermal_c: 73.8,
+                dthermal_dt: 3.2,
+                mem_psi_pct: 72.6,
+                dmem_dt: 2.4,
+                cpu_load_pct: 84.0,
+                npu_freq_scale: 0.65,
+                token_pressure_ratio: 0.62,
+                error_rate: 0.02,
+            };
+            if let Ok(tm) = self.train_neural_pid_rl_step(
+                &s0,
+                &[-0.1, 0.2, 0.0, 0.15, -0.4],
+                0.75,
+                &s1,
+                false,
+                0.94,
+                0.002,
+                0.015,
+                1e-4,
+                1.5,
+                weight_state,
+            ) {
+                used_mojo = tm.is_mojo_accelerated;
+            }
+        }
+
+        let (final_r, final_br, rl_preempt) = eval_rl(self, weight_state);
+        Ok(NeuralPidRlEpisodeReport {
+            episodes_trained: batches.max(1) * sc_list.len(),
+            initial_avg_reward: init_r,
+            final_avg_reward: final_r,
+            static_pid_avg_reward: static_r,
+            initial_breaches: init_br,
+            final_breaches: final_br,
+            static_pid_breaches: static_br,
+            rl_preempt_step: rl_preempt,
+            static_pid_react_step: static_react,
+            mean_td_error: td_sum / td_cnt.max(1) as f64,
+            final_pred_mse: last_pred_mse,
+            is_mojo_accelerated: used_mojo || self.has_neural_pid_rl(),
+        })
+    }
 }
 
 /// Output of `hgb_mojo_predictive_hysteresis_step` (`0=CLOSED, 1=HALF_OPEN, 2=OPEN, 3=RECOVERY`).
@@ -2298,6 +3656,37 @@ pub fn mojo_evaluate_predictive_neural_pid(
         integral,
         prev_error,
     )
+}
+
+/// Evaluates one step of the Actor-Critic Hybrid Neural-PID RL governor using the global bridge.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_neural_pid_rl_step(
+    sample: &NeuralPidRlTelemetrySample,
+    weight_state: &mut NeuralPidRlWeightState,
+    kp: f64,
+    ki: f64,
+    kd: f64,
+    setpoint: f64,
+    dt_secs: f64,
+) -> Result<NeuralPidRlDecision> {
+    global_mojo_governor().eval_neural_pid_rl_step(
+        sample,
+        weight_state,
+        kp,
+        ki,
+        kd,
+        setpoint,
+        dt_secs,
+    )
+}
+
+/// Trains a `NeuralPidRlWeightState` across `batches` multi-scenario RL episodes using the global bridge.
+pub fn train_neural_pid_rl_episode(
+    batches: usize,
+    weight_state: &mut NeuralPidRlWeightState,
+    seed: u64,
+) -> Result<NeuralPidRlEpisodeReport> {
+    global_mojo_governor().train_neural_pid_rl_episode(batches, weight_state, seed)
 }
 
 #[cfg(test)]

@@ -35,6 +35,9 @@ from telemetry_governor_bridge import (
     MojoGovernorBridge,
     MojoTransformerOtelBridge,
     ArHysteresisTelemetryTracker,
+    NeuralPidRlGovernor,
+    NeuralPidRlTrainer,
+    ZeroCopySpscTelemetryRing,
     ShmMojoSpscBridge,
     TuningDecision,
     P99_SLA_THRESHOLD_MS,
@@ -474,12 +477,127 @@ class TestArHysteresisTelemetryTracker(unittest.TestCase):
             t_bridge.close()
 
 
+class TestNeuralPidRlGovernorAndTrainer(unittest.TestCase):
+    """Validates real Actor-Critic Hybrid Neural-PID RL training & preemptive control."""
+
+    def test_neural_pid_rl_step_preemptive_scaling_pruning_and_online_td_update(self):
+        gov = NeuralPidRlGovernor(force_fallback=True)
+
+        calm = gov.step(50.0, 0.0, 40.0, 0.0, 22.0, 0.95, 0.25, 0.005)
+        self.assertEqual(calm["action_regime"], 0)
+        self.assertEqual(calm["action_regime_label"], "NOMINAL")
+        self.assertFalse(calm["preemptive_triggered"])
+        self.assertGreater(calm["target_npu_freq_scale"], 0.80)
+        self.assertLess(calm["target_context_prune_ratio"], 0.15)
+        self.assertGreater(calm["state_value"], 0.0)
+
+        # Ramp state strictly BEFORE static 82C / 80% thresholds
+        ramp = gov.step(73.0, 4.8, 72.0, 7.5, 84.0, 0.92, 0.78, 0.02)
+        self.assertGreaterEqual(ramp["action_regime"], 1)
+        self.assertTrue(ramp["preemptive_triggered"])
+        self.assertLessEqual(ramp["target_npu_freq_scale"], 0.75)
+        self.assertGreaterEqual(ramp["target_context_prune_ratio"], 0.18)
+        self.assertGreater(ramp["predicted_thermal_next_c"], 73.0)
+        self.assertGreater(ramp["predicted_mem_next_pct"], 72.0)
+        self.assertGreaterEqual(ramp["throttle_risk_prob"], 0.45)
+        self.assertGreater(ramp["throttle_lead_ms"], 0.0)
+        self.assertLess(ramp["throttle_lead_ms"], 5000.0)
+        self.assertLess(ramp["state_value"], calm["state_value"])
+
+        # Online TD(0) Actor-Critic weight update with exploratory action
+        before_w = gov.get_weights()
+        s_t = [73.0, 4.8, 72.0, 7.5, 84.0, 0.92, 0.78, 0.02]
+        s_next = [74.1, 3.2, 73.1, 3.8, 84.0, ramp["target_npu_freq_scale"], 0.62, 0.02]
+        mu = gov.actor_mu(s_t)
+        exploratory_action = [mu[0] + 0.2, mu[1] - 0.15, mu[2] + 0.1, mu[3] - 0.35, mu[4] + 0.35]
+        tm = gov.train_step(s_t, exploratory_action, 0.65, s_next, done=False)
+        after_w = gov.get_weights()
+        self.assertGreater(tm["actor_grad_norm"], 0.0)
+        self.assertGreaterEqual(tm["critic_loss"], 0.0)
+        self.assertGreaterEqual(tm["pred_mse"], 0.0)
+        self.assertNotEqual(before_w, after_w)
+
+        # TelemetryGovernorBridge integration + optional Mojo C-ABI parity
+        t_bridge = TelemetryGovernorBridge()
+        try:
+            b_res = t_bridge.evaluate_neural_pid_rl_step(
+                thermal_c=73.0,
+                dthermal_dt=4.8,
+                mem_psi_pct=72.0,
+                dmem_dt=7.5,
+                cpu_load_pct=84.0,
+                npu_freq_scale=0.92,
+                token_pressure_ratio=0.78,
+                error_rate=0.02,
+            )
+            self.assertTrue(b_res["preemptive_triggered"])
+            if t_bridge.neural_pid_rl_governor.is_available:
+                self.assertTrue(b_res["mojo_accelerated"])
+                self.assertAlmostEqual(b_res["target_npu_freq_scale"], ramp["target_npu_freq_scale"], places=7)
+                self.assertAlmostEqual(b_res["target_context_prune_ratio"], ramp["target_context_prune_ratio"], places=7)
+                self.assertAlmostEqual(b_res["state_value"], ramp["state_value"], places=6)
+        finally:
+            t_bridge.close()
+
+    def test_neural_pid_rl_offline_training_improves_reward_and_beats_static_pid(self):
+        trainer = NeuralPidRlTrainer(seed=42)
+        report = trainer.train_offline_rl(batches=180, force_fallback=True)
+        self.assertGreater(report["final_avg_reward"], report["initial_avg_reward"])
+        self.assertGreater(report["final_avg_reward"], report["static_pid_avg_reward"])
+        self.assertLess(report["final_breaches"], report["static_pid_breaches"])
+        self.assertIsNotNone(report["rl_preempt_step"])
+        self.assertIsNotNone(report["static_pid_react_step"])
+        self.assertLess(report["rl_preempt_step"], report["static_pid_react_step"])
+
+    def test_neural_pid_rl_historical_otel_trace_ingestion_jsonl_and_spsc_ring(self):
+        trainer = NeuralPidRlTrainer(seed=11)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            jsonl_path = os.path.join(tmpdir, "otel_history.jsonl")
+            with open(jsonl_path, "w", encoding="utf-8") as fh:
+                for step in range(16):
+                    row = {
+                        "thermal_c": 52.0 + step * 1.6,
+                        "mem_psi_pct": 44.0 + step * 2.1,
+                        "cpu_load_pct": 30.0 + step * 3.8,
+                        "npu_freq_scale": 0.92,
+                        "token_pressure_ratio": 0.30 + step * 0.04,
+                        "error_rate": 0.01 if step < 12 else 0.08,
+                    }
+                    fh.write(json.dumps(row) + "\n")
+            jsonl_traces = trainer.load_traces_from_jsonl(jsonl_path)
+            self.assertEqual(len(jsonl_traces), 16)
+
+            ring_path = os.path.join(tmpdir, "spsc_hist.ring")
+            ring = ZeroCopySpscTelemetryRing(path=ring_path, capacity=32)
+            try:
+                for step in range(8):
+                    ring.push_span(
+                        "infer_span",
+                        duration_ms=25.0 + step * 22.0,
+                        status="OK" if step < 6 else "ERROR",
+                        queue_depth=step * 2,
+                        active_workers=4,
+                    )
+                spsc_traces = trainer.load_traces_from_spsc_ring(ring)
+                self.assertEqual(len(spsc_traces), 8)
+            finally:
+                ring.close()
+
+            gov = NeuralPidRlGovernor(weights=trainer.init_random_weights(seed=11), force_fallback=True)
+            w_before = gov.get_weights()
+            fit = trainer.train_from_traces(jsonl_traces + spsc_traces, governor=gov, epochs=3)
+            self.assertGreater(fit["transitions"], 40)
+            self.assertLess(fit["final_pred_mse"], 1.0)
+            self.assertNotEqual(w_before, gov.get_weights())
+
+
 def run_suite():
     suite = unittest.TestLoader().loadTestsFromTestCase(TestW3cTraceContext)
     suite.addTests(unittest.TestLoader().loadTestsFromTestCase(TestTelemetryGovernorBridge))
     suite.addTests(unittest.TestLoader().loadTestsFromTestCase(TestMojoGovernorBridgeIntegration))
     suite.addTests(unittest.TestLoader().loadTestsFromTestCase(TestMojoTransformerOtelCircuitBreaker))
     suite.addTests(unittest.TestLoader().loadTestsFromTestCase(TestArHysteresisTelemetryTracker))
+    suite.addTests(unittest.TestLoader().loadTestsFromTestCase(TestNeuralPidRlGovernorAndTrainer))
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)
     return result.wasSuccessful()

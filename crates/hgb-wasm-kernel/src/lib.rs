@@ -62,10 +62,23 @@ pub use hardened_dual_sandbox::{
 
 pub mod component_model_bridge;
 pub use component_model_bridge::{
-    CanonicalAbiFunction, CanonicalValue, ComponentHeaderInfo, ComponentTrap, MemoryRegionType,
-    PinnedTensorDescriptor, TensorDataType as BridgeTensorDataType, TypedMemoryView, WasmBinaryKind,
-    WasiComponentModelBridge, ZeroCopyLinearMemory, WASM_COMPONENT_VERSION, WASM_CORE_VERSION,
-    WASM_MAGIC, WASM_PAGE_SIZE,
+    CanonicalAbiFunction, CanonicalValue, ComponentHeaderInfo, ComponentModelBridge,
+    ComponentTrap, MemoryRegionType, PinnedTensorDescriptor, TensorDataType as BridgeTensorDataType,
+    TypedMemoryView, WasmBinaryKind, WasiComponentModelBridge, ZeroCopyLinearMemory,
+    WASM_COMPONENT_VERSION, WASM_CORE_VERSION, WASM_MAGIC, WASM_PAGE_SIZE,
+};
+
+pub mod component_abi_ipc;
+pub use component_abi_ipc::{
+    BorrowedTensorHandle, CabiArenaHeader, CabiFreeBlock, CabiSlice, CabiTensorElementKind,
+    CanonicalLinearArena, MojoComponentAbiFfi, NeuralRouteDescriptor, NeuralRouteResult,
+    OtelSpanFrameView, WasmtimeCanonicalComponent, WitSchemaReport, CANONICAL_ABI_GUEST_WAT,
+    CABI_ABI_VERSION, CABI_ARENA_DATA_START, CABI_ARENA_HEADER_SIZE, CABI_ARENA_MAGIC,
+    CABI_FREE_BLOCK_MAGIC, CABI_METRIC_COSINE, CABI_METRIC_DOT_PRODUCT,
+    CABI_OP_COSINE_SIMILARITY, CABI_OP_DOT_PRODUCT, CABI_OP_NEURAL_ROUTE_COSINE,
+    CABI_OP_NEURAL_ROUTE_DOT, CABI_OP_RELU_INPLACE, NEURAL_ROUTE_DESC_MAGIC, cabi_slice_post,
+    cabi_slice_realloc, execute_neural_route_in_place, init_cabi_arena_header,
+    read_cabi_arena_header, validate_cabi_slice_range, validate_component_model_wit,
 };
 
 pub mod wasi_nn_gpu;

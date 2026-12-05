@@ -209,6 +209,19 @@ pub struct DistributedOffloadReceipt {
     pub completed_at: u64,
 }
 
+/// Learned AST optimization path and vector embedding entry replicated across the swarm
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AstOptimizationPathEntry {
+    pub path_id: String,
+    pub ast_pattern: String,
+    pub optimization_pass: String,
+    pub speedup_ratio: f64,
+    pub embedding: Vec<f32>,
+    pub partition: String,
+    pub source_node_id: String,
+    pub timestamp_ms: u64,
+}
+
 /// Strongly typed Raft command payloads applied to the replicated state machine
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum RaftCommand {
@@ -259,6 +272,17 @@ pub enum RaftCommand {
     /// Commit completion receipt for a distributed offload task
     CommitDistributedOffloadReceipt {
         receipt: DistributedOffloadReceipt,
+    },
+    /// Upsert a learned AST optimization path and embedding into replicated state & LanceDB
+    UpsertAstOptimizationVector {
+        path_id: String,
+        ast_pattern: String,
+        optimization_pass: String,
+        speedup_ratio: f64,
+        embedding: Vec<f32>,
+        partition: String,
+        source_node_id: String,
+        timestamp_ms: u64,
     },
 }
 
@@ -422,6 +446,56 @@ pub struct AppendEntriesResponse {
     pub reason: Option<String>,
 }
 
+/// Canonical Raft InstallSnapshot RPC arguments for chunked snapshot transfer
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InstallSnapshotRequest {
+    /// Leader's current term
+    pub term: u64,
+    /// Leader identifier so followers can redirect clients
+    pub leader_id: String,
+    /// Snapshot replaces all entries up through and including this index
+    pub last_included_index: u64,
+    /// Term of `last_included_index`
+    pub last_included_term: u64,
+    /// Byte offset where chunk is positioned in the serialized snapshot payload
+    pub offset: u64,
+    /// Raw bytes of the snapshot chunk starting at `offset`
+    pub data: Vec<u8>,
+    /// True if this is the final chunk of the snapshot transfer
+    pub done: bool,
+    /// SHA-256 hex digest of the complete snapshot payload bytes
+    pub snapshot_digest: String,
+}
+
+/// Canonical Raft InstallSnapshot RPC response returned by followers
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InstallSnapshotResponse {
+    /// Follower's current term, for leader to update itself
+    pub term: u64,
+    /// True if chunk (and final installation when `done == true`) succeeded
+    pub success: bool,
+    /// Next expected byte offset on follower
+    pub next_offset: u64,
+    /// Highest snapshot log index installed on follower
+    pub last_included_index: u64,
+    /// Diagnostic reason if chunk or snapshot installation was rejected
+    pub reason: Option<String>,
+}
+
+/// Serialized payload carried across chunked `InstallSnapshotRequest` frames
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RaftInstallSnapshotPayload {
+    pub state_snapshot: StateSnapshot,
+    /// Optional serialized `LanceDatasetSnapshotBundle` bytes for on-disk LanceDB restore
+    pub lancedb_bundle_bytes: Option<Vec<u8>>,
+}
+
+/// Callback invoked when a committed log entry is applied to the state machine
+pub type CommandAppliedCallback = Arc<dyn Fn(&DistributedLogEntry) -> Result<()> + Send + Sync>;
+
+/// Callback invoked when a chunked `InstallSnapshot` transfer completes with a LanceDB bundle
+pub type SnapshotRestoreCallback = Arc<dyn Fn(&[u8]) -> Result<()> + Send + Sync>;
+
 /// Replicated state machine representation containing mesh memory, shards, breakers, and cluster nodes
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct MeshConsensusState {
@@ -441,6 +515,8 @@ pub struct MeshConsensusState {
     pub active_offload_tasks: HashMap<String, DistributedOffloadProposal>,
     /// Completed distributed offload receipts: task_id -> DistributedOffloadReceipt
     pub completed_offload_receipts: HashMap<String, DistributedOffloadReceipt>,
+    /// Learned AST optimization paths & vector embeddings: path_id -> AstOptimizationPathEntry
+    pub ast_optimization_paths: HashMap<String, AstOptimizationPathEntry>,
     /// Index of highest applied log entry
     pub last_applied_index: u64,
     /// Term of highest applied log entry
@@ -554,6 +630,30 @@ impl MeshConsensusState {
                 self.active_offload_tasks.remove(&receipt.task_id);
                 self.completed_offload_receipts.insert(receipt.task_id.clone(), receipt.clone());
             }
+            RaftCommand::UpsertAstOptimizationVector {
+                path_id,
+                ast_pattern,
+                optimization_pass,
+                speedup_ratio,
+                embedding,
+                partition,
+                source_node_id,
+                timestamp_ms,
+            } => {
+                self.ast_optimization_paths.insert(
+                    path_id.clone(),
+                    AstOptimizationPathEntry {
+                        path_id: path_id.clone(),
+                        ast_pattern: ast_pattern.clone(),
+                        optimization_pass: optimization_pass.clone(),
+                        speedup_ratio: *speedup_ratio,
+                        embedding: embedding.clone(),
+                        partition: partition.clone(),
+                        source_node_id: source_node_id.clone(),
+                        timestamp_ms: *timestamp_ms,
+                    },
+                );
+            }
         }
 
         self.last_applied_index = index;
@@ -595,6 +695,10 @@ impl MeshConsensusState {
         let receipts_sorted: BTreeMap<_, _> = self.completed_offload_receipts.iter()
             .map(|(k, v)| (k.clone(), v.clone())).collect();
         canonical.insert("completed_offload_receipts", serde_json::to_value(receipts_sorted).unwrap_or_default());
+
+        let ast_sorted: BTreeMap<_, _> = self.ast_optimization_paths.iter()
+            .map(|(k, v)| (k.clone(), v.clone())).collect();
+        canonical.insert("ast_optimization_paths", serde_json::to_value(ast_sorted).unwrap_or_default());
 
         let serialized = serde_json::to_string(&canonical).unwrap_or_default();
         compute_sha256_hex(serialized.as_bytes())
@@ -649,6 +753,16 @@ impl MeshConsensusState {
     pub fn get_all_autopoietic_patches(&self) -> &HashMap<String, AutopoieticPatchInfo> {
         &self.autopoietic_patches
     }
+
+    /// Gets a learned AST optimization path entry by ID
+    pub fn get_ast_optimization_path(&self, path_id: &str) -> Option<&AstOptimizationPathEntry> {
+        self.ast_optimization_paths.get(path_id)
+    }
+
+    /// Gets all learned AST optimization path entries
+    pub fn get_all_ast_optimization_paths(&self) -> &HashMap<String, AstOptimizationPathEntry> {
+        &self.ast_optimization_paths
+    }
 }
 
 /// Compact snapshot of the replicated state machine
@@ -699,6 +813,16 @@ pub enum ElectionStepResult {
     },
 }
 
+#[derive(Debug, Clone)]
+struct PendingSnapshotTransfer {
+    term: u64,
+    leader_id: String,
+    last_included_index: u64,
+    last_included_term: u64,
+    snapshot_digest: String,
+    buffer: Vec<u8>,
+}
+
 /// Canonical Raft Consensus Node
 pub struct RaftNode {
     /// Local node identifier
@@ -747,6 +871,12 @@ pub struct RaftNode {
     pub last_included_term: u64,
     /// Snapshots captured by this node
     pub snapshots: Vec<StateSnapshot>,
+
+    // Chunked InstallSnapshot transfer buffer & callbacks
+    pending_snapshot: Option<PendingSnapshotTransfer>,
+    command_applied_callback: Option<CommandAppliedCallback>,
+    snapshot_restore_callback: Option<SnapshotRestoreCallback>,
+    pub last_apply_error: Option<String>,
 }
 
 impl RaftNode {
@@ -778,6 +908,33 @@ impl RaftNode {
             last_included_index: 0,
             last_included_term: 0,
             snapshots: Vec::new(),
+            pending_snapshot: None,
+            command_applied_callback: None,
+            snapshot_restore_callback: None,
+            last_apply_error: None,
+        }
+    }
+
+    /// Registers a synchronous callback invoked whenever a committed entry is applied
+    pub fn set_command_applied_callback(&mut self, callback: CommandAppliedCallback) {
+        self.command_applied_callback = Some(callback);
+    }
+
+    /// Registers a callback invoked when chunked `InstallSnapshot` finishes with a LanceDB bundle
+    pub fn set_snapshot_restore_callback(&mut self, callback: SnapshotRestoreCallback) {
+        self.snapshot_restore_callback = Some(callback);
+    }
+
+    /// Dynamically registers a cluster peer and initializes leader tracking indices if active leader
+    pub fn register_peer(&mut self, peer_id: impl Into<String>) {
+        let peer_id = peer_id.into();
+        if peer_id == self.node_id {
+            return;
+        }
+        self.peers.insert(peer_id.clone());
+        if self.role == RaftRole::Leader {
+            self.next_index.entry(peer_id.clone()).or_insert(1);
+            self.match_index.entry(peer_id).or_insert(0);
         }
     }
 
@@ -1264,15 +1421,370 @@ impl RaftNode {
                     }
                 }
 
-                self.applied_history.push(entry);
+                self.applied_history.push(entry.clone());
                 self.last_applied = next_idx;
                 applied_indices.push(next_idx);
+
+                if let Some(ref cb) = self.command_applied_callback {
+                    if let Err(e) = cb(&entry) {
+                        tracing::error!(index = entry.index, error = %e, "Raft command apply callback failed");
+                        self.last_apply_error = Some(e.to_string());
+                    } else {
+                        self.last_apply_error = None;
+                    }
+                }
             } else {
                 break;
             }
         }
 
         applied_indices
+    }
+
+    /// Returns true when the peer's `next_index` falls inside the compacted prefix and requires `InstallSnapshot`
+    pub fn peer_needs_snapshot(&self, peer_id: &str) -> bool {
+        if self.role != RaftRole::Leader || self.last_included_index == 0 {
+            return false;
+        }
+        let next_idx = *self
+            .next_index
+            .get(peer_id)
+            .unwrap_or(&(self.last_log_index() + 1));
+        next_idx <= self.last_included_index
+    }
+
+    /// Leader helper building chunked `InstallSnapshotRequest` frames for the current state snapshot
+    pub fn build_install_snapshot_chunks(
+        &mut self,
+        chunk_bytes: usize,
+    ) -> Result<Vec<InstallSnapshotRequest>> {
+        self.build_install_snapshot_chunks_with_bundle(chunk_bytes, None)
+    }
+
+    /// Leader helper building chunked `InstallSnapshotRequest` frames carrying an optional LanceDB dataset bundle
+    pub fn build_install_snapshot_chunks_with_bundle(
+        &mut self,
+        chunk_bytes: usize,
+        lancedb_bundle_bytes: Option<Vec<u8>>,
+    ) -> Result<Vec<InstallSnapshotRequest>> {
+        if self.role != RaftRole::Leader {
+            return Err(MeshError::NotLeader);
+        }
+
+        let state_snapshot = self.create_snapshot()?;
+        let last_included_index = state_snapshot.last_included_index;
+        let last_included_term = state_snapshot.last_included_term;
+        let payload = RaftInstallSnapshotPayload {
+            state_snapshot,
+            lancedb_bundle_bytes,
+        };
+        let payload_bytes = serde_json::to_vec(&payload)
+            .map_err(|e| MeshError::Serialization(format!("Serialize InstallSnapshot payload: {e}")))?;
+        let snapshot_digest = compute_sha256_hex(&payload_bytes);
+
+        let step = chunk_bytes.max(1);
+        let total = payload_bytes.len();
+        let mut chunks = Vec::new();
+        let mut offset = 0usize;
+
+        while offset < total {
+            let end = std::cmp::min(offset + step, total);
+            let done = end == total;
+            chunks.push(InstallSnapshotRequest {
+                term: self.current_term,
+                leader_id: self.node_id.clone(),
+                last_included_index,
+                last_included_term,
+                offset: offset as u64,
+                data: payload_bytes[offset..end].to_vec(),
+                done,
+                snapshot_digest: snapshot_digest.clone(),
+            });
+            offset = end;
+        }
+
+        if chunks.is_empty() {
+            chunks.push(InstallSnapshotRequest {
+                term: self.current_term,
+                leader_id: self.node_id.clone(),
+                last_included_index,
+                last_included_term,
+                offset: 0,
+                data: Vec::new(),
+                done: true,
+                snapshot_digest,
+            });
+        }
+
+        Ok(chunks)
+    }
+
+    /// Follower handler for chunked `InstallSnapshotRequest` RPCs (§7).
+    /// Accumulates sequential byte chunks, verifies digests and snapshot checksums on `done == true`,
+    /// invokes the optional LanceDB snapshot restore callback, discards conflicting log prefix, and
+    /// advances `commit_index` / `last_applied`.
+    pub fn install_snapshot_chunk(
+        &mut self,
+        req: InstallSnapshotRequest,
+    ) -> InstallSnapshotResponse {
+        if req.term < self.current_term {
+            return InstallSnapshotResponse {
+                term: self.current_term,
+                success: false,
+                next_offset: 0,
+                last_included_index: self.last_included_index,
+                reason: Some(format!(
+                    "Leader term {} < local term {}",
+                    req.term, self.current_term
+                )),
+            };
+        }
+
+        if req.term > self.current_term {
+            self.current_term = req.term;
+            self.role = RaftRole::Follower;
+            self.voted_for = None;
+            self.votes_received.clear();
+        }
+        if self.role == RaftRole::Candidate && req.term >= self.current_term {
+            self.role = RaftRole::Follower;
+        }
+        self.current_leader = Some(req.leader_id.clone());
+        self.election_timer_ticks = 0;
+
+        if req.offset == 0 {
+            self.pending_snapshot = Some(PendingSnapshotTransfer {
+                term: req.term,
+                leader_id: req.leader_id.clone(),
+                last_included_index: req.last_included_index,
+                last_included_term: req.last_included_term,
+                snapshot_digest: req.snapshot_digest.clone(),
+                buffer: req.data,
+            });
+        } else {
+            let Some(pending) = self.pending_snapshot.as_mut() else {
+                return InstallSnapshotResponse {
+                    term: self.current_term,
+                    success: false,
+                    next_offset: 0,
+                    last_included_index: self.last_included_index,
+                    reason: Some(format!(
+                        "Unexpected snapshot chunk at offset {} with no active transfer",
+                        req.offset
+                    )),
+                };
+            };
+
+            if pending.term != req.term
+                || pending.leader_id != req.leader_id
+                || pending.last_included_index != req.last_included_index
+                || pending.last_included_term != req.last_included_term
+            {
+                return InstallSnapshotResponse {
+                    term: self.current_term,
+                    success: false,
+                    next_offset: 0,
+                    last_included_index: self.last_included_index,
+                    reason: Some("Snapshot chunk metadata mismatch against pending transfer".to_string()),
+                };
+            }
+
+            let expected_offset = pending.buffer.len() as u64;
+            if req.offset != expected_offset {
+                return InstallSnapshotResponse {
+                    term: self.current_term,
+                    success: false,
+                    next_offset: expected_offset,
+                    last_included_index: self.last_included_index,
+                    reason: Some(format!(
+                        "Snapshot chunk offset mismatch: expected {}, got {}",
+                        expected_offset, req.offset
+                    )),
+                };
+            }
+
+            pending.buffer.extend_from_slice(&req.data);
+            if !req.snapshot_digest.is_empty() {
+                pending.snapshot_digest = req.snapshot_digest;
+            }
+        }
+
+        if !req.done {
+            let next_offset = self
+                .pending_snapshot
+                .as_ref()
+                .map(|p| p.buffer.len() as u64)
+                .unwrap_or(0);
+            return InstallSnapshotResponse {
+                term: self.current_term,
+                success: true,
+                next_offset,
+                last_included_index: self.last_included_index,
+                reason: None,
+            };
+        }
+
+        let Some(pending) = self.pending_snapshot.take() else {
+            return InstallSnapshotResponse {
+                term: self.current_term,
+                success: false,
+                next_offset: 0,
+                last_included_index: self.last_included_index,
+                reason: Some("Missing pending snapshot buffer on done".to_string()),
+            };
+        };
+
+        let total_len = pending.buffer.len() as u64;
+        if !pending.snapshot_digest.is_empty() {
+            let actual_digest = compute_sha256_hex(&pending.buffer);
+            if actual_digest != pending.snapshot_digest {
+                return InstallSnapshotResponse {
+                    term: self.current_term,
+                    success: false,
+                    next_offset: 0,
+                    last_included_index: self.last_included_index,
+                    reason: Some(format!(
+                        "Snapshot payload SHA-256 mismatch: expected {}, got {}",
+                        pending.snapshot_digest, actual_digest
+                    )),
+                };
+            }
+        }
+
+        let payload: RaftInstallSnapshotPayload = match serde_json::from_slice(&pending.buffer) {
+            Ok(p) => p,
+            Err(_) => match serde_json::from_slice::<StateSnapshot>(&pending.buffer) {
+                Ok(state_snapshot) => RaftInstallSnapshotPayload {
+                    state_snapshot,
+                    lancedb_bundle_bytes: None,
+                },
+                Err(e) => {
+                    return InstallSnapshotResponse {
+                        term: self.current_term,
+                        success: false,
+                        next_offset: 0,
+                        last_included_index: self.last_included_index,
+                        reason: Some(format!("Failed to decode InstallSnapshot payload: {e}")),
+                    };
+                }
+            },
+        };
+
+        if !payload.state_snapshot.verify_checksum() {
+            return InstallSnapshotResponse {
+                term: self.current_term,
+                success: false,
+                next_offset: 0,
+                last_included_index: self.last_included_index,
+                reason: Some("StateSnapshot checksum verification failed".to_string()),
+            };
+        }
+
+        if payload.state_snapshot.last_included_index != req.last_included_index
+            || payload.state_snapshot.last_included_term != req.last_included_term
+        {
+            return InstallSnapshotResponse {
+                term: self.current_term,
+                success: false,
+                next_offset: 0,
+                last_included_index: self.last_included_index,
+                reason: Some("Snapshot header index/term mismatch against StateSnapshot".to_string()),
+            };
+        }
+
+        if req.last_included_index > 0 && req.last_included_index <= self.last_applied {
+            return InstallSnapshotResponse {
+                term: self.current_term,
+                success: true,
+                next_offset: total_len,
+                last_included_index: self.last_applied,
+                reason: None,
+            };
+        }
+
+        // Invoke LanceDB atomic restore callback before mutating local Raft state
+        if let Some(ref bundle_bytes) = payload.lancedb_bundle_bytes {
+            if let Some(ref cb) = self.snapshot_restore_callback {
+                if let Err(e) = cb(bundle_bytes) {
+                    return InstallSnapshotResponse {
+                        term: self.current_term,
+                        success: false,
+                        next_offset: 0,
+                        last_included_index: self.last_included_index,
+                        reason: Some(format!("LanceDB snapshot restore failed: {e}")),
+                    };
+                }
+            }
+        }
+
+        // Discard conflicting log prefix up to last_included_index per Raft §7
+        let keep_suffix = self
+            .get_entry_term(req.last_included_index)
+            .map(|t| t == req.last_included_term)
+            .unwrap_or(false);
+
+        if keep_suffix && req.last_included_index > self.last_included_index {
+            let drain_count = (req.last_included_index - self.last_included_index) as usize;
+            if drain_count <= self.log.len() {
+                self.log.drain(0..drain_count);
+            } else {
+                self.log.clear();
+            }
+        } else {
+            self.log.clear();
+        }
+
+        self.replicated_state = payload.state_snapshot.state.clone();
+        for peer in self.replicated_state.cluster_nodes.keys() {
+            if peer != &self.node_id {
+                self.peers.insert(peer.clone());
+            }
+        }
+        self.last_included_index = req.last_included_index;
+        self.last_included_term = req.last_included_term;
+        self.last_applied = req.last_included_index;
+        self.commit_index = std::cmp::max(self.commit_index, req.last_included_index);
+        self.snapshots.push(payload.state_snapshot);
+
+        InstallSnapshotResponse {
+            term: self.current_term,
+            success: true,
+            next_offset: total_len,
+            last_included_index: req.last_included_index,
+            reason: None,
+        }
+    }
+
+    /// Leader handler for `InstallSnapshotResponse`, updating follower `match_index` and `next_index`
+    pub fn handle_install_snapshot_response(
+        &mut self,
+        peer_id: &str,
+        resp: &InstallSnapshotResponse,
+    ) -> Result<bool> {
+        if resp.term > self.current_term {
+            self.current_term = resp.term;
+            self.role = RaftRole::Follower;
+            self.voted_for = None;
+            self.votes_received.clear();
+            return Ok(false);
+        }
+
+        if self.role != RaftRole::Leader {
+            return Ok(false);
+        }
+
+        if resp.success && resp.last_included_index > 0 {
+            let prev_match = *self.match_index.get(peer_id).unwrap_or(&0);
+            let new_match = std::cmp::max(prev_match, resp.last_included_index);
+            self.match_index.insert(peer_id.to_string(), new_match);
+
+            let prev_next = *self.next_index.get(peer_id).unwrap_or(&1);
+            let new_next = std::cmp::max(prev_next, resp.last_included_index + 1);
+            self.next_index.insert(peer_id.to_string(), new_next);
+            return Ok(true);
+        }
+
+        Ok(resp.success)
     }
 
     /// Captures a state snapshot up to `last_applied`
@@ -1494,6 +2006,40 @@ impl DistributedRaftEngine {
     pub async fn install_snapshot(&self, snapshot: StateSnapshot) -> Result<()> {
         let mut node = self.node.write().await;
         node.install_snapshot(snapshot)
+    }
+
+    /// Handles a chunked `InstallSnapshotRequest` RPC
+    pub async fn install_snapshot_chunk(
+        &self,
+        req: InstallSnapshotRequest,
+    ) -> InstallSnapshotResponse {
+        let mut node = self.node.write().await;
+        node.install_snapshot_chunk(req)
+    }
+
+    /// Builds chunked `InstallSnapshotRequest` frames as Leader
+    pub async fn build_install_snapshot_chunks(
+        &self,
+        chunk_bytes: usize,
+    ) -> Result<Vec<InstallSnapshotRequest>> {
+        let mut node = self.node.write().await;
+        node.build_install_snapshot_chunks(chunk_bytes)
+    }
+
+    /// Processes a follower's `InstallSnapshotResponse` as Leader
+    pub async fn handle_install_snapshot_response(
+        &self,
+        peer_id: &str,
+        resp: &InstallSnapshotResponse,
+    ) -> Result<bool> {
+        let mut node = self.node.write().await;
+        node.handle_install_snapshot_response(peer_id, resp)
+    }
+
+    /// Returns true if the given peer lags behind `last_included_index` and needs `InstallSnapshot`
+    pub async fn peer_needs_snapshot(&self, peer_id: &str) -> bool {
+        let node = self.node.read().await;
+        node.peer_needs_snapshot(peer_id)
     }
 
     /// Immediately triggers an election cycle
@@ -2139,6 +2685,107 @@ mod tests {
         assert_eq!(
             state.get_memory("agent-async", "test"),
             Some(&"async_val".to_string())
+        );
+    }
+
+    #[test]
+    fn test_chunked_install_snapshot_and_ast_optimization_vector_command() {
+        let mut leader = RaftNode::new("leader-1", vec!["follower-1".to_string()]);
+        leader.current_term = 2;
+        leader.role = RaftRole::Leader;
+        leader.become_leader();
+
+        for i in 1..=4u64 {
+            leader
+                .propose(RaftCommand::UpsertAstOptimizationVector {
+                    path_id: format!("opt-path-{i}"),
+                    ast_pattern: format!("for_loop_simd_lane_{i}"),
+                    optimization_pass: "avx2_loop_vectorize".to_string(),
+                    speedup_ratio: 1.5 + (i as f64) * 0.25,
+                    embedding: vec![i as f32 * 0.1, 0.5, 0.25, 0.125],
+                    partition: "ast_opt".to_string(),
+                    source_node_id: "leader-1".to_string(),
+                    timestamp_ms: 1710000000 + i,
+                })
+                .unwrap();
+        }
+
+        // Quorum replicate to follower-1 so leader commits & applies
+        let ae_resp = AppendEntriesResponse {
+            term: 2,
+            success: true,
+            match_index: 4,
+            reason: None,
+        };
+        let committed = leader
+            .handle_append_entries_response("follower-1", &ae_resp)
+            .unwrap();
+        assert_eq!(committed, vec![1, 2, 3, 4]);
+        leader.compact_log(4).unwrap();
+
+        // Register a fresh lagging peer-2 -> needs snapshot
+        leader.register_peer("follower-2");
+        assert!(leader.peer_needs_snapshot("follower-2"));
+
+        // Build small 128-byte chunks to force multi-chunk transfer
+        let bundle_marker = b"mock-lancedb-bundle-marker".to_vec();
+        let chunks = leader
+            .build_install_snapshot_chunks_with_bundle(128, Some(bundle_marker.clone()))
+            .unwrap();
+        assert!(chunks.len() > 2, "must emit multiple chunks");
+
+        // Follower-2 has conflicting uncommitted log entry at index 1 in term 1
+        let mut follower_2 = RaftNode::new("follower-2", vec!["leader-1".to_string(), "follower-1".to_string()]);
+        follower_2.log.push(DistributedLogEntry::new(
+            1,
+            1,
+            RaftCommand::UpdateMemoryGraph {
+                agent_id: "stale".to_string(),
+                node_id: "follower-2".to_string(),
+                key: "k".to_string(),
+                value: "v".to_string(),
+                timestamp: 1,
+            },
+        ));
+        let restored_bytes = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let restored_clone = Arc::clone(&restored_bytes);
+        follower_2.set_snapshot_restore_callback(Arc::new(move |bytes| {
+            *restored_clone.lock().unwrap() = bytes.to_vec();
+            Ok(())
+        }));
+
+        let mut last_resp = None;
+        for chunk in chunks {
+            let is_done = chunk.done;
+            let resp = follower_2.install_snapshot_chunk(chunk);
+            assert!(resp.success, "chunk rejected: {:?}", resp.reason);
+            if is_done {
+                assert_eq!(resp.last_included_index, 4);
+            }
+            last_resp = Some(resp);
+        }
+
+        let final_resp = last_resp.unwrap();
+        assert!(leader
+            .handle_install_snapshot_response("follower-2", &final_resp)
+            .unwrap());
+        assert!(!leader.peer_needs_snapshot("follower-2"));
+        assert_eq!(follower_2.commit_index, 4);
+        assert_eq!(follower_2.last_applied, 4);
+        assert_eq!(follower_2.last_included_index, 4);
+        assert!(follower_2.log.is_empty(), "conflicting log prefix must be discarded");
+        assert_eq!(*restored_bytes.lock().unwrap(), bundle_marker);
+        assert_eq!(
+            follower_2.replicated_state.compute_checksum(),
+            leader.replicated_state.compute_checksum()
+        );
+        assert_eq!(
+            follower_2
+                .replicated_state
+                .get_ast_optimization_path("opt-path-3")
+                .unwrap()
+                .optimization_pass,
+            "avx2_loop_vectorize"
         );
     }
 }

@@ -32,6 +32,7 @@ pub mod ebpf_af_xdp_transport;
 pub mod raft_persistent_log;
 pub mod cognition_mesh;
 pub mod lockfree_telemetry_ring;
+pub mod lancedb_raft_swarm;
 
 // Public re-exports
 pub use error::{MeshError, Result};
@@ -142,6 +143,15 @@ pub use raft_persistent_log::{
     ReplicationOutcome, SelfHealingCoordinationRequest, SqliteRaftLogStore, SwarmNodeRecord,
     SwarmSelfHealingCluster, HEALING_EMBEDDING_DIM, LANCE_RAFT_FOOTER_MAGIC,
     LANCE_RAFT_FORMAT_VERSION, LANCE_RAFT_MAGIC,
+};
+pub use lancedb_raft_swarm::{
+    AstOptimizationCommitReceipt, AstOptimizationProposal, AstVectorHit, AstVectorQueryRequest,
+    LanceDbRaftSwarmConfig, LanceDbRaftSwarmNode, SwarmNodeStatus, SwarmRpcRequest,
+    SwarmRpcResponse, DEFAULT_SNAPSHOT_CHUNK_BYTES, LANCE_RAFT_WIRE_MAGIC,
+    MAX_SWARM_WIRE_FRAME_BYTES,
+};
+pub use hgb_storage::lancedb_vector_engine::{
+    LanceDatasetSnapshotBundle, LanceSnapshotFragmentBlob,
 };
 
 #[cfg(test)]

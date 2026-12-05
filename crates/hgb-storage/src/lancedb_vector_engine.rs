@@ -333,7 +333,7 @@ pub struct SearchResult {
 // ============================================================================
 
 /// Metadata summary of a persisted columnar fragment
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FragmentMeta {
     pub fragment_id: u64,
     pub record_count: usize,
@@ -343,7 +343,7 @@ pub struct FragmentMeta {
 }
 
 /// Statistics and centroid vector for an IVF partition
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PartitionMeta {
     pub name: String,
     pub record_count: usize,
@@ -351,7 +351,7 @@ pub struct PartitionMeta {
 }
 
 /// Version manifest describing a snapshot of the Lance dataset
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LanceManifest {
     pub version: u64,
     pub created_at: u64,
@@ -364,18 +364,88 @@ pub struct LanceManifest {
 }
 
 /// Commit entry in `_commits/`
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum CommitAction {
     Append { fragment_id: u64, record_count: usize },
     Delete { record_ids: Vec<String> },
     Compact { new_fragment_id: u64, retired_fragments: Vec<u64> },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CommitLogEntry {
     pub version: u64,
     pub timestamp: u64,
     pub action: CommitAction,
+}
+
+/// Serialized fragment binary payload (`*.vec` + `*.col`) inside a `LanceDatasetSnapshotBundle`
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LanceSnapshotFragmentBlob {
+    pub fragment_id: u64,
+    pub record_count: usize,
+    pub vector_file: String,
+    pub column_file: String,
+    pub vector_bytes: Vec<u8>,
+    pub column_bytes: Vec<u8>,
+}
+
+/// Complete, BLAKE3-authenticated on-disk snapshot bundle of a `LanceDbVectorEngine` dataset.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LanceDatasetSnapshotBundle {
+    pub schema_version: u32,
+    pub version: u64,
+    pub dimension: usize,
+    pub default_metric: DistanceMetric,
+    pub manifest_json: String,
+    pub fragments: Vec<LanceSnapshotFragmentBlob>,
+    pub commit_entries: Vec<CommitLogEntry>,
+    pub exported_at_ms: u64,
+    pub bundle_blake3: String,
+}
+
+impl LanceDatasetSnapshotBundle {
+    /// Computes deterministic cryptographic BLAKE3 digest across all manifest, fragment, and commit bytes.
+    pub fn compute_blake3(&self) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(b"HGB-LANCE-SNAPSHOT-V1");
+        h.update(&self.schema_version.to_le_bytes());
+        h.update(&self.version.to_le_bytes());
+        h.update(&(self.dimension as u64).to_le_bytes());
+        let metric_code: u8 = match self.default_metric {
+            DistanceMetric::Cosine => 0,
+            DistanceMetric::L2 => 1,
+            DistanceMetric::Dot => 2,
+        };
+        h.update(&[metric_code]);
+        h.update(&(self.manifest_json.len() as u64).to_le_bytes());
+        h.update(self.manifest_json.as_bytes());
+        h.update(&(self.fragments.len() as u64).to_le_bytes());
+        for frag in &self.fragments {
+            h.update(&frag.fragment_id.to_le_bytes());
+            h.update(&(frag.record_count as u64).to_le_bytes());
+            h.update(&(frag.vector_file.len() as u64).to_le_bytes());
+            h.update(frag.vector_file.as_bytes());
+            h.update(&(frag.column_file.len() as u64).to_le_bytes());
+            h.update(frag.column_file.as_bytes());
+            h.update(&(frag.vector_bytes.len() as u64).to_le_bytes());
+            h.update(&frag.vector_bytes);
+            h.update(&(frag.column_bytes.len() as u64).to_le_bytes());
+            h.update(&frag.column_bytes);
+        }
+        h.update(&(self.commit_entries.len() as u64).to_le_bytes());
+        for c in &self.commit_entries {
+            let cj = serde_json::to_vec(c).unwrap_or_default();
+            h.update(&(cj.len() as u64).to_le_bytes());
+            h.update(&cj);
+        }
+        h.update(&self.exported_at_ms.to_le_bytes());
+        h.finalize().to_hex().to_string()
+    }
+
+    /// Validates that `bundle_blake3` matches the computed cryptographic digest.
+    pub fn verify_integrity(&self) -> bool {
+        self.compute_blake3() == self.bundle_blake3
+    }
 }
 
 // ============================================================================
@@ -774,9 +844,11 @@ impl LanceDbVectorEngine {
         let mut total_doc_len = 0usize;
 
         if has_lexical {
-            for frag in &inner.fragments {
-                for rec in &frag.records {
-                    if inner.manifest.tombstones.contains(&rec.id) {
+            for (frag_idx, frag) in inner.fragments.iter().enumerate() {
+                for (idx, rec) in frag.records.iter().enumerate() {
+                    if inner.manifest.tombstones.contains(&rec.id)
+                        || inner.record_index.get(&rec.id) != Some(&(frag_idx, idx))
+                    {
                         continue;
                     }
                     if let Some(ref allowed) = allowed_partitions {
@@ -785,14 +857,14 @@ impl LanceDbVectorEngine {
                         }
                     }
                     let terms = tokenize(&rec.text);
-                    let unique_terms: HashSet<String> = terms.into_iter().collect();
+                    let unique_terms: HashSet<String> = terms.iter().cloned().collect();
                     for t in unique_terms {
                         if query_terms.contains(&t) {
                             *doc_freq.entry(t).or_insert(0) += 1;
                         }
                     }
                     total_docs += 1;
-                    total_doc_len += tokenize(&rec.text).len();
+                    total_doc_len += terms.len();
                 }
             }
         }
@@ -806,10 +878,12 @@ impl LanceDbVectorEngine {
         // Vector scan loop across all memory-mapped fragments
         let mut candidates: Vec<SearchResult> = Vec::new();
 
-        for frag in &inner.fragments {
+        for (frag_idx, frag) in inner.fragments.iter().enumerate() {
             for (idx, rec) in frag.records.iter().enumerate() {
-                // Check tombstone
-                if inner.manifest.tombstones.contains(&rec.id) {
+                // Check tombstone and verify this is the latest upserted version of rec.id
+                if inner.manifest.tombstones.contains(&rec.id)
+                    || inner.record_index.get(&rec.id) != Some(&(frag_idx, idx))
+                {
                     continue;
                 }
 
@@ -987,20 +1061,28 @@ impl LanceDbVectorEngine {
             HgbError::Execution("LanceDbVectorEngine lock poisoned".to_string())
         })?;
 
-        // Collect all active non-tombstoned records
+        let dimension = inner.manifest.dimension;
+
+        // Collect all active non-tombstoned latest records (reading vectors from mmap if needed)
         let mut active_records = Vec::new();
-        for frag in &inner.fragments {
-            for rec in &frag.records {
-                if !inner.manifest.tombstones.contains(&rec.id) {
-                    active_records.push(rec.clone());
+        for (frag_idx, frag) in inner.fragments.iter().enumerate() {
+            for (rec_idx, rec) in frag.records.iter().enumerate() {
+                if inner.manifest.tombstones.contains(&rec.id)
+                    || inner.record_index.get(&rec.id) != Some(&(frag_idx, rec_idx))
+                {
+                    continue;
                 }
+                let mut r = rec.clone();
+                if r.vector.is_empty() {
+                    r.vector = frag.get_vector(rec_idx, dimension).to_vec();
+                }
+                active_records.push(r);
             }
         }
 
         let next_version = inner.manifest.version + 1;
         let fragment_id = next_version;
         let count = active_records.len();
-        let dimension = inner.manifest.dimension;
 
         let vec_filename = format!("fragment_{:010}.vec", fragment_id);
         let col_filename = format!("fragment_{:010}.col", fragment_id);
@@ -1091,19 +1173,22 @@ impl LanceDbVectorEngine {
             .join(format!("commit_{:010}.log", next_version));
         let commit_json = serde_json::to_vec(&commit_entry)
             .map_err(|e| HgbError::Serialization(e.to_string()))?;
-        fs::write(&commit_log_path, commit_json)?;
+        Self::atomic_write_bytes(&commit_log_path, &commit_json)?;
 
-        // Write new manifest
+        // Write new manifest atomically
         let manifest_path = inner
             .base_dir
             .join("_versions")
             .join(format!("{:010}.manifest", next_version));
         let manifest_bytes = serde_json::to_vec_pretty(&inner.manifest)
             .map_err(|e| HgbError::Serialization(e.to_string()))?;
-        fs::write(&manifest_path, manifest_bytes)?;
+        Self::atomic_write_bytes(&manifest_path, &manifest_bytes)?;
 
-        // Update latest version pointer
-        fs::write(inner.base_dir.join("_latest_version"), format!("{}\n", next_version))?;
+        // Update latest version pointer atomically
+        Self::atomic_write_bytes(
+            &inner.base_dir.join("_latest_version"),
+            format!("{}\n", next_version).as_bytes(),
+        )?;
 
         // Rebuild record index
         inner.record_index.clear();
@@ -1125,6 +1210,317 @@ impl LanceDbVectorEngine {
     pub fn manifest(&self) -> LanceManifest {
         let inner = self.inner.read().unwrap();
         inner.manifest.clone()
+    }
+
+    /// Configured vector dimensionality of this dataset
+    pub fn dimension(&self) -> usize {
+        let inner = self.inner.read().unwrap();
+        inner.manifest.dimension
+    }
+
+    /// Configured default distance metric of this dataset
+    pub fn default_metric(&self) -> DistanceMetric {
+        let inner = self.inner.read().unwrap();
+        inner.manifest.default_metric
+    }
+
+    /// On-disk root directory of this Lance dataset
+    pub fn base_dir(&self) -> PathBuf {
+        let inner = self.inner.read().unwrap();
+        inner.base_dir.clone()
+    }
+
+    /// Returns all active (non-tombstoned, latest-version) vector records with dense vectors populated.
+    pub fn all_records(&self) -> Vec<VectorRecord> {
+        let inner = match self.inner.read() {
+            Ok(g) => g,
+            Err(_) => return Vec::new(),
+        };
+        let dim = inner.manifest.dimension;
+        let mut records = Vec::with_capacity(inner.record_index.len());
+        for (frag_idx, frag) in inner.fragments.iter().enumerate() {
+            for (rec_idx, rec) in frag.records.iter().enumerate() {
+                if inner.manifest.tombstones.contains(&rec.id)
+                    || inner.record_index.get(&rec.id) != Some(&(frag_idx, rec_idx))
+                {
+                    continue;
+                }
+                let mut full = rec.clone();
+                if full.vector.is_empty() {
+                    full.vector = frag.get_vector(rec_idx, dim).to_vec();
+                }
+                records.push(full);
+            }
+        }
+        records
+    }
+
+    /// Exports a consistent compacted/live on-disk snapshot bundle (`_versions/*.manifest`,
+    /// `data/*.vec`, `data/*.col`, and `_commits/*.log`) authenticated by a BLAKE3 digest.
+    pub fn export_snapshot_bundle(&self) -> Result<LanceDatasetSnapshotBundle> {
+        let needs_compact = {
+            let inner = self.inner.read().map_err(|_| {
+                HgbError::Execution("LanceDbVectorEngine lock poisoned".to_string())
+            })?;
+            let raw_record_count: usize = inner.fragments.iter().map(|f| f.records.len()).sum();
+            !inner.manifest.tombstones.is_empty()
+                || inner.manifest.fragments.len() > 1
+                || raw_record_count != inner.record_index.len()
+        };
+
+        if needs_compact {
+            self.compact()?;
+        }
+
+        let inner = self.inner.read().map_err(|_| {
+            HgbError::Execution("LanceDbVectorEngine lock poisoned".to_string())
+        })?;
+
+        let version = inner.manifest.version;
+        let manifest_path = inner
+            .base_dir
+            .join("_versions")
+            .join(format!("{:010}.manifest", version));
+        let manifest_json = if manifest_path.exists() {
+            fs::read_to_string(&manifest_path)?
+        } else {
+            serde_json::to_string_pretty(&inner.manifest)
+                .map_err(|e| HgbError::Serialization(e.to_string()))?
+        };
+
+        let mut fragment_blobs = Vec::with_capacity(inner.manifest.fragments.len());
+        for frag_meta in &inner.manifest.fragments {
+            let vec_path = inner.base_dir.join("data").join(&frag_meta.vector_file);
+            let col_path = inner.base_dir.join("data").join(&frag_meta.column_file);
+            let vector_bytes = fs::read(&vec_path)?;
+            let column_bytes = fs::read(&col_path)?;
+            fragment_blobs.push(LanceSnapshotFragmentBlob {
+                fragment_id: frag_meta.fragment_id,
+                record_count: frag_meta.record_count,
+                vector_file: frag_meta.vector_file.clone(),
+                column_file: frag_meta.column_file.clone(),
+                vector_bytes,
+                column_bytes,
+            });
+        }
+
+        let mut commit_files: Vec<PathBuf> = Vec::new();
+        let commits_dir = inner.base_dir.join("_commits");
+        if commits_dir.exists() {
+            for entry in fs::read_dir(&commits_dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) == Some("log") {
+                    commit_files.push(path);
+                }
+            }
+        }
+        commit_files.sort();
+
+        let mut commit_entries = Vec::with_capacity(commit_files.len());
+        for cpath in commit_files {
+            let bytes = fs::read(&cpath)?;
+            let entry: CommitLogEntry = serde_json::from_slice(&bytes)
+                .map_err(|e| HgbError::Serialization(format!("Invalid commit entry {}: {}", cpath.display(), e)))?;
+            commit_entries.push(entry);
+        }
+
+        let mut bundle = LanceDatasetSnapshotBundle {
+            schema_version: 1,
+            version,
+            dimension: inner.manifest.dimension,
+            default_metric: inner.manifest.default_metric,
+            manifest_json,
+            fragments: fragment_blobs,
+            commit_entries,
+            exported_at_ms: chrono::Utc::now().timestamp_millis() as u64,
+            bundle_blake3: String::new(),
+        };
+        bundle.bundle_blake3 = bundle.compute_blake3();
+        Ok(bundle)
+    }
+
+    /// Validates `bundle_blake3`, atomically stages manifest + fragment + commit files onto disk,
+    /// updates `_latest_version`, and reloads `inner` state in-place, returning the restored live record count.
+    pub fn install_snapshot_bundle(&self, bundle: &LanceDatasetSnapshotBundle) -> Result<usize> {
+        if !bundle.verify_integrity() {
+            return Err(HgbError::Verification(format!(
+                "LanceDatasetSnapshotBundle BLAKE3 mismatch: expected {}, actual {}",
+                bundle.compute_blake3(),
+                bundle.bundle_blake3
+            )));
+        }
+        if bundle.dimension == 0 {
+            return Err(HgbError::InvalidInput(
+                "Snapshot bundle dimension must be greater than zero".to_string(),
+            ));
+        }
+
+        let manifest: LanceManifest = serde_json::from_str(&bundle.manifest_json)
+            .map_err(|e| HgbError::Serialization(format!("Invalid snapshot manifest JSON: {}", e)))?;
+
+        if manifest.version != bundle.version
+            || manifest.dimension != bundle.dimension
+            || manifest.default_metric != bundle.default_metric
+            || manifest.fragments.len() != bundle.fragments.len()
+        {
+            return Err(HgbError::InvalidInput(
+                "Snapshot bundle metadata disagrees with manifest_json".to_string(),
+            ));
+        }
+
+        for (meta, blob) in manifest.fragments.iter().zip(bundle.fragments.iter()) {
+            if !Self::is_safe_filename(&blob.vector_file)
+                || !Self::is_safe_filename(&blob.column_file)
+                || blob.vector_file != meta.vector_file
+                || blob.column_file != meta.column_file
+                || blob.fragment_id != meta.fragment_id
+                || blob.record_count != meta.record_count
+            {
+                return Err(HgbError::InvalidInput(
+                    "Snapshot fragment metadata mismatch or unsafe filename".to_string(),
+                ));
+            }
+            let expected_vec_bytes = 64 + meta.record_count * bundle.dimension * 4;
+            if blob.vector_bytes.len() < expected_vec_bytes {
+                return Err(HgbError::Storage("Snapshot vector blob truncated".to_string()));
+            }
+            let vec_magic = u64::from_le_bytes(blob.vector_bytes[0..8].try_into().unwrap());
+            if vec_magic != LANCE_VEC_MAGIC {
+                return Err(HgbError::Storage(format!(
+                    "Invalid snapshot vector file magic: {:#x}",
+                    vec_magic
+                )));
+            }
+            let vec_dim = u32::from_le_bytes(blob.vector_bytes[12..16].try_into().unwrap()) as usize;
+            if vec_dim != bundle.dimension {
+                return Err(HgbError::InvalidInput(format!(
+                    "Snapshot vector dimension {} does not match bundle dimension {}",
+                    vec_dim, bundle.dimension
+                )));
+            }
+            if blob.column_bytes.len() < 72 {
+                return Err(HgbError::Storage("Snapshot column blob truncated".to_string()));
+            }
+            let col_magic = u64::from_le_bytes(blob.column_bytes[0..8].try_into().unwrap());
+            if col_magic != LANCE_COL_MAGIC {
+                return Err(HgbError::Storage(format!(
+                    "Invalid snapshot column file magic: {:#x}",
+                    col_magic
+                )));
+            }
+        }
+
+        let mut inner = self.inner.write().map_err(|_| {
+            HgbError::Execution("LanceDbVectorEngine lock poisoned".to_string())
+        })?;
+
+        if bundle.dimension != inner.manifest.dimension {
+            return Err(HgbError::InvalidInput(format!(
+                "Snapshot bundle dimension {} does not match engine dimension {}",
+                bundle.dimension, inner.manifest.dimension
+            )));
+        }
+
+        let base_dir = inner.base_dir.clone();
+        let versions_dir = base_dir.join("_versions");
+        let commits_dir = base_dir.join("_commits");
+        let data_dir = base_dir.join("data");
+        fs::create_dir_all(&versions_dir)?;
+        fs::create_dir_all(&commits_dir)?;
+        fs::create_dir_all(&data_dir)?;
+
+        // Stage and atomically install all fragment blobs
+        for blob in &bundle.fragments {
+            Self::atomic_write_bytes(&data_dir.join(&blob.vector_file), &blob.vector_bytes)?;
+            Self::atomic_write_bytes(&data_dir.join(&blob.column_file), &blob.column_bytes)?;
+        }
+
+        // Stage and atomically install commit entries (clearing stale commit logs above installed version)
+        if commits_dir.exists() {
+            for entry in fs::read_dir(&commits_dir)? {
+                let path = entry?.path();
+                if path.extension().and_then(|s| s.to_str()) == Some("log") {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+        for entry in &bundle.commit_entries {
+            let commit_path = commits_dir.join(format!("commit_{:010}.log", entry.version));
+            let commit_bytes = serde_json::to_vec(entry)
+                .map_err(|e| HgbError::Serialization(e.to_string()))?;
+            Self::atomic_write_bytes(&commit_path, &commit_bytes)?;
+        }
+
+        // Stage and atomically install manifest and _latest_version pointer
+        let manifest_path = versions_dir.join(format!("{:010}.manifest", manifest.version));
+        Self::atomic_write_bytes(&manifest_path, bundle.manifest_json.as_bytes())?;
+        Self::atomic_write_bytes(
+            &base_dir.join("_latest_version"),
+            format!("{}\n", manifest.version).as_bytes(),
+        )?;
+
+        // Release old memory mappings before reopening newly installed fragments
+        inner.fragments.clear();
+        inner.record_index.clear();
+
+        let mut new_fragments = Vec::with_capacity(manifest.fragments.len());
+        let mut new_record_index = HashMap::new();
+        for (frag_idx, frag_meta) in manifest.fragments.iter().enumerate() {
+            let vec_path = data_dir.join(&frag_meta.vector_file);
+            let col_path = data_dir.join(&frag_meta.column_file);
+            let vec_file = File::open(&vec_path)?;
+            let vec_mmap = unsafe { Mmap::map(&vec_file)? };
+            let records = Self::read_columnar_records(&col_path)?;
+            for (rec_idx, rec) in records.iter().enumerate() {
+                if !manifest.tombstones.contains(&rec.id) {
+                    new_record_index.insert(rec.id.clone(), (frag_idx, rec_idx));
+                }
+            }
+            new_fragments.push(MmapFragment {
+                meta: frag_meta.clone(),
+                _vec_file: vec_file,
+                vec_mmap,
+                records,
+            });
+        }
+
+        let live_count = new_record_index.len();
+        inner.manifest = manifest;
+        inner.fragments = new_fragments;
+        inner.record_index = new_record_index;
+
+        Ok(live_count)
+    }
+
+    fn is_safe_filename(name: &str) -> bool {
+        !name.is_empty()
+            && !name.contains('/')
+            && !name.contains('\\')
+            && !name.contains("..")
+            && Path::new(name).file_name().and_then(|s| s.to_str()) == Some(name)
+    }
+
+    fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
+        let parent = target.parent().ok_or_else(|| {
+            HgbError::Storage(format!("Missing parent directory for {}", target.display()))
+        })?;
+        let file_name = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| HgbError::Storage(format!("Invalid target path {}", target.display())))?;
+        let temp_path = parent.join(format!(".{}.{}.tmp", file_name, uuid::Uuid::new_v4()));
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&temp_path)?;
+            f.write_all(bytes)?;
+            f.flush()?;
+        }
+        fs::rename(&temp_path, target)?;
+        Ok(())
     }
 
     // ========================================================================
@@ -1702,5 +2098,70 @@ mod tests {
 
         let cos = cosine_similarity(&a, &a);
         assert!((cos - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_lancedb_snapshot_bundle_export_restore_and_tamper_rejection() {
+        let src_dir = tempdir().expect("src tempdir");
+        let dst_dir = tempdir().expect("dst tempdir");
+
+        let src_engine = LanceDbVectorEngine::open_or_create(src_dir.path(), 4, DistanceMetric::Cosine)
+            .expect("open src");
+        src_engine
+            .upsert(vec![
+                VectorRecord::new("opt-1", vec![1.0, 0.0, 0.0, 0.0])
+                    .with_text("loop unroll SIMD pass")
+                    .with_partition("ast_opt")
+                    .with_metadata(json!({"pass": "simd_unroll", "speedup": 2.4})),
+                VectorRecord::new("opt-2", vec![0.0, 1.0, 0.0, 0.0])
+                    .with_text("dead branch elimination")
+                    .with_partition("ast_opt")
+                    .with_metadata(json!({"pass": "dce", "speedup": 1.35})),
+            ])
+            .expect("upsert batch 1");
+        src_engine
+            .upsert(vec![VectorRecord::new("opt-3", vec![0.9, 0.1, 0.0, 0.0])
+                .with_text("vectorized reduction kernel")
+                .with_partition("ast_opt")])
+            .expect("upsert batch 2");
+        src_engine.delete("opt-2").expect("delete opt-2");
+
+        let bundle = src_engine
+            .export_snapshot_bundle()
+            .expect("export snapshot bundle");
+        assert!(bundle.verify_integrity());
+        assert_eq!(bundle.fragments.len(), 1);
+        assert_eq!(bundle.fragments[0].record_count, 2);
+
+        // Tampered bundle must fail BLAKE3 validation without altering destination
+        let dst_engine = LanceDbVectorEngine::open_or_create(dst_dir.path(), 4, DistanceMetric::Cosine)
+            .expect("open dst");
+        let mut tampered = bundle.clone();
+        tampered.bundle_blake3 = "0".repeat(64);
+        assert!(dst_engine.install_snapshot_bundle(&tampered).is_err());
+        assert_eq!(dst_engine.count(), 0);
+
+        // Valid bundle restores atomically and survives disk reopen
+        let restored_count = dst_engine
+            .install_snapshot_bundle(&bundle)
+            .expect("install snapshot bundle");
+        assert_eq!(restored_count, 2);
+        assert_eq!(dst_engine.count(), 2);
+        assert_eq!(dst_engine.all_records().len(), 2);
+
+        let hits = dst_engine
+            .query(&SearchQuery::new(vec![1.0, 0.0, 0.0, 0.0], 2))
+            .expect("query restored");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].id, "opt-1");
+        assert_eq!(hits[1].id, "opt-3");
+
+        // Reopen from disk and compact again to verify vectors remain intact after disk load
+        let reopened = LanceDbVectorEngine::open(dst_dir.path()).expect("reopen");
+        assert_eq!(reopened.compact().expect("recompact"), 2);
+        let hits_after = reopened
+            .query(&SearchQuery::new(vec![1.0, 0.0, 0.0, 0.0], 2))
+            .expect("query after recompact");
+        assert_eq!(hits_after[0].id, "opt-1");
     }
 }

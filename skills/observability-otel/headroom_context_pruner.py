@@ -29,12 +29,14 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 try:
     from telemetry_governor_bridge import (
         MEMORY_COMPACTION_THRESHOLD_PCT,
+        NeuralPidRlGovernor,
         OtelSpan,
         OtelSpanMetricsCollector,
         _probe_memory_utilization_pct,
     )
 except ImportError:
     MEMORY_COMPACTION_THRESHOLD_PCT = 80.0
+    NeuralPidRlGovernor = None  # type: ignore
     OtelSpan = None  # type: ignore
     OtelSpanMetricsCollector = None  # type: ignore
 
@@ -262,6 +264,11 @@ class HeadroomPolicy:
     thermal_c: float = 55.0
     memory_psi_pct: float = 45.0
     pressure_shrink_factor: float = 0.65
+    preemptive_prune_ratio: float = 0.0
+    recommended_npu_freq_scale: float = 1.0
+    rl_state_value: float = 0.0
+    rl_throttle_risk_prob: float = 0.0
+    preemptive_triggered: bool = False
 
 
 @dataclass
@@ -280,6 +287,11 @@ class HeadroomPressureReport:
     thermal_triggered: bool
     memory_psi_triggered: bool
     applied_shrink_factor: float
+    preemptive_pruned: bool = False
+    recommended_npu_freq_scale: float = 1.0
+    rl_state_value: float = 0.0
+    applied_prune_ratio: float = 0.0
+    throttle_risk_prob: float = 0.0
 
 
 @dataclass
@@ -296,6 +308,9 @@ class HeadroomCompactionResult:
     context_merkle_digest: str
     governed_at_iso: str
     lancedb_prune_by_partition: Dict[str, List[str]] = field(default_factory=dict)
+    npu_freq_scale: float = 1.0
+    rl_state_value: float = 0.0
+    preemptive_pruned: bool = False
 
     def to_lancedb_prune_manifest(self) -> Dict[str, Any]:
         return {
@@ -303,6 +318,9 @@ class HeadroomCompactionResult:
             "lancedb_prune_by_partition": dict(self.lancedb_prune_by_partition),
             "deduplicated_refs": [asdict(r) for r in self.deduplicated_refs],
             "pressure_triggered": self.pressure_report.pressure_triggered,
+            "preemptive_pruned": self.preemptive_pruned,
+            "npu_freq_scale": self.npu_freq_scale,
+            "rl_state_value": self.rl_state_value,
             "effective_budget_tokens": self.pressure_report.effective_budget_tokens,
             "context_merkle_digest": self.context_merkle_digest,
             "governed_at_iso": self.governed_at_iso,
@@ -383,9 +401,24 @@ class HeadroomContextGovernor:
     def compute_effective_budget(policy: HeadroomPolicy) -> HeadroomPressureReport:
         mem_triggered = policy.memory_psi_pct > MEMORY_COMPACTION_THRESHOLD_PCT
         thermal_triggered = policy.thermal_c > THERMAL_PRESSURE_THRESHOLD_C
-        pressure_triggered = mem_triggered or thermal_triggered
+        preemptive_pruned = bool(
+            getattr(policy, "preemptive_triggered", False)
+            or float(getattr(policy, "preemptive_prune_ratio", 0.0)) >= 0.12
+        )
+        pressure_triggered = mem_triggered or thermal_triggered or preemptive_pruned
 
-        shrink = max(0.15, min(1.0, float(policy.pressure_shrink_factor))) if pressure_triggered else 1.0
+        prune_ratio = max(0.0, min(0.70, float(getattr(policy, "preemptive_prune_ratio", 0.0))))
+        rl_shrink = max(0.25, min(1.0, 1.0 - prune_ratio))
+
+        if mem_triggered or thermal_triggered:
+            shrink = max(0.15, min(1.0, float(policy.pressure_shrink_factor)))
+            if preemptive_pruned:
+                shrink = min(shrink, rl_shrink)
+        elif preemptive_pruned:
+            shrink = min(max(0.15, min(1.0, float(policy.pressure_shrink_factor))), rl_shrink)
+        else:
+            shrink = 1.0
+
         effective_budget = int(round(policy.max_context_tokens * shrink))
         headroom_ratio = max(0.0, min(0.85, float(policy.target_headroom_ratio)))
         target_retained = int(math.floor(effective_budget * (1.0 - headroom_ratio)))
@@ -397,6 +430,11 @@ class HeadroomContextGovernor:
             thermal_triggered=thermal_triggered,
             memory_psi_triggered=mem_triggered,
             applied_shrink_factor=shrink,
+            preemptive_pruned=preemptive_pruned,
+            recommended_npu_freq_scale=float(getattr(policy, "recommended_npu_freq_scale", 1.0)),
+            rl_state_value=float(getattr(policy, "rl_state_value", 0.0)),
+            applied_prune_ratio=prune_ratio if preemptive_pruned else 0.0,
+            throttle_risk_prob=float(getattr(policy, "rl_throttle_risk_prob", 0.0)),
         )
 
     @staticmethod
@@ -451,24 +489,128 @@ class HeadroomContextGovernor:
         policy.thermal_c = float(temp_c)
         return policy
 
+    @staticmethod
+    def build_policy_from_neural_pid(
+        telemetry_sample: Any,
+        neural_pid_governor: Optional[Any] = None,
+        base_budget: Optional[int] = 8192,
+        base_policy: Optional[HeadroomPolicy] = None,
+    ) -> HeadroomPolicy:
+        """Builds a preemptive HeadroomPolicy driven by the Actor-Critic Hybrid Neural-PID RL
+        governor before static thermal (>78C/82C) or memory PSI (>80%) thresholds breach.
+        """
+        policy = HeadroomPolicy(**asdict(base_policy)) if base_policy is not None else HeadroomPolicy()
+        if base_budget is not None:
+            policy.max_context_tokens = max(128, int(base_budget))
+
+        gov = neural_pid_governor
+        if gov is None:
+            if NeuralPidRlGovernor is None:
+                raise RuntimeError("NeuralPidRlGovernor unavailable from telemetry_governor_bridge")
+            gov = NeuralPidRlGovernor()
+
+        if isinstance(telemetry_sample, dict):
+            tc = float(telemetry_sample.get("thermal_c", telemetry_sample.get("cpu.temp_c", policy.thermal_c)))
+            mp = float(telemetry_sample.get("mem_psi_pct", telemetry_sample.get("mem.pct", policy.memory_psi_pct)))
+            guidance = gov.step(telemetry_sample)
+        elif isinstance(telemetry_sample, (list, tuple)) and len(telemetry_sample) >= 8:
+            tc = float(telemetry_sample[0])
+            mp = float(telemetry_sample[2])
+            guidance = gov.step(*telemetry_sample[:8])
+        else:
+            tc = float(getattr(telemetry_sample, "thermal_c", policy.thermal_c))
+            mp = float(getattr(telemetry_sample, "mem_psi_pct", policy.memory_psi_pct))
+            guidance = gov.step(
+                tc,
+                float(getattr(telemetry_sample, "dthermal_dt", 0.0)),
+                mp,
+                float(getattr(telemetry_sample, "dmem_dt", 0.0)),
+                float(getattr(telemetry_sample, "cpu_load_pct", 25.0)),
+                float(getattr(telemetry_sample, "npu_freq_scale", 1.0)),
+                float(getattr(telemetry_sample, "token_pressure_ratio", 0.30)),
+                float(getattr(telemetry_sample, "error_rate", 0.0)),
+            )
+
+        prune_ratio = max(0.0, min(0.70, float(guidance["target_context_prune_ratio"])))
+        npu_scale = max(0.25, min(1.0, float(guidance["target_npu_freq_scale"])))
+        rl_val = float(guidance["state_value"])
+        risk_prob = float(guidance["throttle_risk_prob"])
+        preemptive = bool(guidance.get("preemptive_triggered", False))
+
+        policy.thermal_c = tc
+        policy.memory_psi_pct = mp
+        policy.recommended_npu_freq_scale = npu_scale
+        policy.rl_state_value = rl_val
+        policy.rl_throttle_risk_prob = risk_prob
+
+        if preemptive:
+            base_hr = max(0.0, min(0.85, float(policy.target_headroom_ratio)))
+            policy.target_headroom_ratio = round(min(0.80, base_hr + 0.50 * prune_ratio), 4)
+            policy.pressure_shrink_factor = round(
+                max(0.25, min(float(policy.pressure_shrink_factor), 1.0 - prune_ratio)),
+                4,
+            )
+            policy.preemptive_prune_ratio = round(prune_ratio, 4)
+            policy.preemptive_triggered = True
+        else:
+            policy.preemptive_prune_ratio = 0.0
+            policy.preemptive_triggered = False
+
+        return policy
+
     def govern_lancedb_records(
         self,
         records: Sequence[Dict[str, Any]],
         policy: HeadroomPolicy,
         collector: Optional[Any] = None,
+        neural_pid_governor: Optional[Any] = None,
+        telemetry_sample: Optional[Any] = None,
     ) -> HeadroomCompactionResult:
         """Converts `skills/vector-lancedb` VectorRecord dicts into ContextChunks and governs them."""
         chunks = [ContextChunk.from_lancedb_record(rec) for rec in records]
-        return self.govern_context(chunks, policy, collector=collector)
+        return self.govern_context(
+            chunks,
+            policy,
+            collector=collector,
+            neural_pid_governor=neural_pid_governor,
+            telemetry_sample=telemetry_sample,
+        )
 
     def govern_context(
         self,
         chunks: Sequence[ContextChunk],
         policy: HeadroomPolicy,
         collector: Optional[Any] = None,
+        neural_pid_governor: Optional[Any] = None,
+        telemetry_sample: Optional[Any] = None,
     ) -> HeadroomCompactionResult:
         t0 = time.perf_counter()
-        pressure_report = self.compute_effective_budget(policy)
+        active_policy = policy
+        if neural_pid_governor is not None or telemetry_sample is not None:
+            sample = (
+                telemetry_sample
+                if telemetry_sample is not None
+                else {
+                    "thermal_c": policy.thermal_c,
+                    "mem_psi_pct": policy.memory_psi_pct,
+                    "token_pressure_ratio": min(
+                        1.5,
+                        sum(
+                            c.token_count if c.token_count > 0 else estimate_structured_tokens(c.content, c.kind)
+                            for c in chunks
+                        )
+                        / max(1.0, float(policy.max_context_tokens)),
+                    ),
+                }
+            )
+            active_policy = self.build_policy_from_neural_pid(
+                sample,
+                neural_pid_governor=neural_pid_governor,
+                base_budget=None,
+                base_policy=policy,
+            )
+
+        pressure_report = self.compute_effective_budget(active_policy)
         target_limit = pressure_report.target_retained_tokens
 
         if not chunks:
@@ -486,6 +628,9 @@ class HeadroomContextGovernor:
                 context_merkle_digest=digest,
                 governed_at_iso=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 lancedb_prune_by_partition={},
+                npu_freq_scale=pressure_report.recommended_npu_freq_scale,
+                rl_state_value=pressure_report.rl_state_value,
+                preemptive_pruned=pressure_report.preemptive_pruned,
             )
             self._emit_otel_span(collector, res, (time.perf_counter() - t0) * 1000.0)
             return res
@@ -526,7 +671,7 @@ class HeadroomContextGovernor:
         )
 
         # Stage 2: Cosine deduplication
-        dedup_threshold = max(0.5, min(1.0, float(policy.semantic_dedup_threshold)))
+        dedup_threshold = max(0.5, min(1.0, float(active_policy.semantic_dedup_threshold)))
         canonicals: List[Tuple[ContextChunk, Optional[List[float]]]] = []
         deduplicated_refs: List[DeduplicatedReference] = []
         evicted_chunk_ids: List[str] = []
@@ -697,6 +842,9 @@ class HeadroomContextGovernor:
             context_merkle_digest=digest,
             governed_at_iso=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             lancedb_prune_by_partition=prune_by_partition,
+            npu_freq_scale=pressure_report.recommended_npu_freq_scale,
+            rl_state_value=pressure_report.rl_state_value,
+            preemptive_pruned=pressure_report.preemptive_pruned,
         )
         self._emit_otel_span(collector, result, (time.perf_counter() - t0) * 1000.0)
         return result
@@ -720,6 +868,9 @@ class HeadroomContextGovernor:
                     "headroom.pressure_triggered": result.pressure_report.pressure_triggered,
                     "headroom.thermal_triggered": result.pressure_report.thermal_triggered,
                     "headroom.memory_psi_triggered": result.pressure_report.memory_psi_triggered,
+                    "headroom.preemptive_pruned": result.preemptive_pruned,
+                    "headroom.npu_freq_scale": result.npu_freq_scale,
+                    "headroom.rl_state_value": result.rl_state_value,
                     "headroom.lancedb_prune_count": len(result.lancedb_prune_ids),
                     "headroom.dedup_count": len(result.deduplicated_refs),
                     "headroom.structural_summaries_count": len(result.structural_summaries),

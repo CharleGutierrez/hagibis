@@ -30,6 +30,7 @@ import math
 import json
 import uuid
 import re
+import random
 import mmap
 import struct
 import zlib
@@ -886,8 +887,63 @@ class MojoGovernorBridge:
                     ctypes.POINTER(ctypes.c_double),
                 ]
                 ar_fn.restype = ctypes.c_int32
+
+            if hasattr(self._lib, "hgb_mojo_neural_pid_rl_init_weights"):
+                init_fn = self._lib.hgb_mojo_neural_pid_rl_init_weights
+                init_fn.argtypes = [ctypes.POINTER(ctypes.c_double), ctypes.c_int32]
+                init_fn.restype = ctypes.c_int32
+
+            if hasattr(self._lib, "hgb_mojo_neural_pid_rl_step"):
+                rl_step_fn = self._lib.hgb_mojo_neural_pid_rl_step
+                rl_step_fn.argtypes = [
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_int32,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.POINTER(ctypes.c_double),
+                ]
+                rl_step_fn.restype = ctypes.c_int32
+
+            if hasattr(self._lib, "hgb_mojo_neural_pid_rl_train_step"):
+                rl_train_fn = self._lib.hgb_mojo_neural_pid_rl_train_step
+                rl_train_fn.argtypes = [
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_double,
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_int32,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_int32,
+                    ctypes.POINTER(ctypes.c_double),
+                ]
+                rl_train_fn.restype = ctypes.c_int32
         except Exception:
             self._lib = None
+
+    @property
+    def is_rl_available(self) -> bool:
+        return (
+            self._lib is not None
+            and hasattr(self._lib, "hgb_mojo_neural_pid_rl_step")
+            and hasattr(self._lib, "hgb_mojo_neural_pid_rl_train_step")
+        )
 
     @property
     def is_available(self) -> bool:
@@ -2238,6 +2294,1321 @@ DEFAULT_OTEL_ROUTE_PROTOS: List[List[float]] = [
 ]
 
 
+# ==============================================================================
+# 5b. Actor-Critic Reinforcement Learning Hybrid Neural-PID Governor & Trainer
+# ==============================================================================
+
+RL_WEIGHTS_LEN: int = 256
+RL_STATE_LEN: int = 16
+RL_OUT_METRICS_LEN: int = 12
+RL_TRAIN_METRICS_LEN: int = 6
+RL_WEIGHTS_MAGIC: float = 1380732493.0
+
+RL_OFF_W_ACTOR_H: int = 0
+RL_OFF_B_ACTOR_H: int = 64
+RL_OFF_W_ACTOR_OUT: int = 72
+RL_OFF_B_ACTOR_OUT: int = 112
+RL_OFF_LOG_STD: int = 117
+RL_OFF_W_CRITIC_H: int = 122
+RL_OFF_B_CRITIC_H: int = 186
+RL_OFF_W_CRITIC_V: int = 194
+RL_OFF_B_CRITIC_V: int = 202
+RL_OFF_W_PRED: int = 203
+RL_OFF_B_PRED: int = 227
+RL_OFF_META: int = 230
+RL_OFF_MAGIC: int = 238
+
+RL_REGIME_LABELS: Dict[int, str] = {
+    0: "NOMINAL",
+    1: "PREEMPTIVE_SCALE_AND_PRUNE",
+    2: "THERMAL_THROTTLE_GUARD",
+    3: "EMERGENCY_COOLDOWN",
+}
+
+# Offline-RL converged 256-Float64 Actor-Critic + Forward Dynamics prior weights
+DEFAULT_CONVERGED_RL_WEIGHTS: Tuple[float, ...] = (
+    0.07876276, -0.02623028, 0.05885622, 0.1074986, 0.07001056, 0.05762259, 0.2909275, -0.22306891,
+    0.23157446, -0.12752519, 0.23527517, -0.18170341, 0.52555435, -0.22130182, 0.32334171, 0.22018445,
+    -1.06257358, -0.16448533, 0.12902372, 0.34298566, -0.28492115, 0.34103889, 0.13450359, 0.18933634,
+    -0.10114052, -0.2117212, -0.00305405, -0.29924424, 0.3970224, 0.0731657, 0.5502356, -0.45572671,
+    0.51763871, -0.0963603, -0.00486603, 0.12972287, 0.50364146, -0.52515474, 0.40390926, 0.01551982,
+    -0.40815738, -0.56840695, -0.30603215, 0.41971922, -0.12741659, 0.509331, 0.01592206, 0.27873499,
+    0.52719598, 0.61815663, 0.61229133, -0.18737087, 0.11846083, 0.10666409, -0.74193294, 0.20908797,
+    -0.01955748, 0.57739927, 0.01109895, -0.16508731, 0.27610927, -0.02880764, 0.40861451, 0.80361793,
+    0.00479027, -0.39556442, 0.31124454, -0.08611011, -0.36704288, 0.11161753, -0.16242465, -0.05890808,
+    0.00143524, -0.12879158, 0.07191811, -0.02313638, -0.00275888, 0.00485544, -0.0719616, -0.0596823,
+    0.09244499, 0.14733731, -0.11034063, -0.0033486, 0.03079101, -0.0814477, 0.16793346, 0.18869311,
+    -0.0191476, 0.026643, -0.04658845, 0.00766022, 0.02848621, 0.07405715, 0.00095937, -0.04804081,
+    -0.14841716, -0.72803437, 0.74753921, -0.21860235, -0.83164842, 0.49674025, -0.46095141, -0.32329102,
+    0.1033302, 0.5768583, -0.43855284, 0.3041039, 0.5877962, -0.24111355, 0.20694498, 0.27898776,
+    -0.16375349, 0.25280729, -0.01260453, 1.36443114, -1.52886948, -0.2, -0.2, -0.2,
+    -0.2, -0.2, -0.81663793, 0.26483237, 0.45568603, -0.93173993, -1.02172832, 0.92071675,
+    -0.36099915, -4.97659988, -1.17264193, -0.04104361, 0.14087271, 0.10076787, -1.10826583, 0.33061641,
+    -1.58524513, -4.98854069, -2.92561218, 0.0578045, 0.64053143, -0.53648211, -0.9377366, -0.58047843,
+    -0.04281024, -4.98825425, -2.49228134, 1.60760687, 0.37604394, -0.45589826, 0.03320534, -0.82509275,
+    0.69546852, 2.96604687, -1.6796942, -0.47758695, -0.76504734, 1.5416465, -0.92212468, -1.27489911,
+    -1.83883589, -1.95613064, 0.24709142, 0.49872638, 0.45383781, -0.23116283, -1.05484763, 0.80223147,
+    -1.1813865, -4.56155926, 1.85045418, -0.3498057, -0.58793747, -0.1218139, 1.72712872, 0.57400608,
+    1.77564597, 4.98927288, -0.77630107, 1.94655108, -0.11084961, 0.02804364, -0.4723925, -1.01894522,
+    -0.46507531, -2.82722136, 3.73022742, 4.19187004, 4.23908847, -2.25979671, -0.18092012, 2.87135304,
+    -4.99975182, -1.38343926, 5.0, 5.0, 5.0, -5.0, 2.58015268, 3.75541907,
+    -5.0, 3.02524204, -11.91348658, 0.12317058, -0.02744547, 0.16305853, -0.11298571, 0.02725631,
+    -0.10791848, 0.02839587, 0.07684437, 0.11307181, -0.01138922, 0.20369539, -0.23259483, 0.18323331,
+    0.12459825, 0.01261102, 0.0458342, 0.24594572, 1.71818844, -1.53050052, -1.0451987, 3.83137101,
+    -1.17620238, 0.55834315, 1.51147055, -0.00323625, 0.05515139, -2.52331167, 0.0, 1200.0,
+    0.0, 0.0, 0.0, 0.0, 0.005, 0.02, 1380732493.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+)
+
+
+def _rl_clamp(v: float, lo: float, hi: float) -> float:
+    return min(max(v, lo), hi)
+
+
+def _rl_sigmoid(v: float) -> float:
+    return 1.0 / (1.0 + math.exp(-_rl_clamp(v, -40.0, 40.0)))
+
+
+def _rl_normalize_state(state: Sequence[float]) -> List[float]:
+    tc, dt, mp, dm, cpu, npu, tok, err = (float(state[i]) for i in range(8))
+    return [
+        _rl_clamp((tc - 45.0) / 40.0, -0.5, 1.8),
+        _rl_clamp(dt / 6.0, -2.0, 2.0),
+        _rl_clamp(mp / 85.0, 0.0, 1.5),
+        _rl_clamp(dm / 12.0, -2.0, 2.0),
+        _rl_clamp(cpu / 100.0, 0.0, 1.5),
+        _rl_clamp((npu - 0.25) / 0.75, 0.0, 1.2),
+        _rl_clamp(tok, 0.0, 2.0),
+        _rl_clamp(err / 0.25, 0.0, 2.0),
+    ]
+
+
+def compute_rl_step_reward(
+    state: Sequence[float],
+    next_state: Sequence[float],
+    target_npu_freq_scale: float,
+    target_context_prune_ratio: float,
+    prev_npu_freq_scale: float = 1.0,
+    prev_context_prune_ratio: float = 0.0,
+    u_val: float = 0.0,
+    prev_u: float = 0.0,
+) -> float:
+    """Computes dense RL step reward balancing throughput & context retention against
+    thermal breach penalties, memory pressure penalties, control oscillation, and over-pruning.
+    """
+    next_thermal = float(next_state[0])
+    next_mem = float(next_state[2])
+    cpu_load = float(state[4])
+    w = _rl_clamp((cpu_load - 12.0) / 85.0, 0.05, 1.0)
+    npu = _rl_clamp(float(target_npu_freq_scale), 0.25, 1.0)
+    prn = _rl_clamp(float(target_context_prune_ratio), 0.0, 0.70)
+
+    throughput = 1.25 * npu * (0.50 + 0.50 * w) + 0.70 * (1.0 - prn)
+    cool = next_thermal < 68.0 and next_mem < 66.0
+    excessive_prune_cost = (4.8 if cool else 0.12) * (prn * prn)
+    underclock_cost = (4.0 if cool else 0.05) * ((1.0 - npu) ** 2)
+    pre_warn = 0.06 * max(0.0, next_thermal - 74.0) + 0.06 * max(0.0, next_mem - 74.0)
+    thermal_breach_penalty = (2.5 + 0.45 * (next_thermal - 82.0)) if next_thermal >= 82.0 else 0.0
+    mem_breach_penalty = (2.3 + 0.40 * (next_mem - 85.0)) if next_mem >= 85.0 else 0.0
+    oscillation_penalty = 0.35 * (
+        (npu - float(prev_npu_freq_scale)) ** 2 + (prn - float(prev_context_prune_ratio)) ** 2
+    ) + 0.02 * abs(float(u_val) - float(prev_u))
+    return float(
+        throughput
+        - (
+            thermal_breach_penalty
+            + mem_breach_penalty
+            + pre_warn
+            + oscillation_penalty
+            + excessive_prune_cost
+            + underclock_cost
+        )
+    )
+
+
+class ThermalMemoryPlant:
+    """Coupled thermal-memory-context plant simulator modeling thermal RC inertia,
+    NPU frequency power draw, KV-cache/context token accumulation, and preemptive pruning.
+    """
+
+    def __init__(self, scenario: str = "ramp", seed: int = 0, dt_secs: float = 0.25):
+        self.rng = random.Random(seed)
+        self.scenario = scenario
+        self.dt = float(dt_secs)
+        self.reset(scenario)
+
+    def reset(self, scenario: Optional[str] = None) -> List[float]:
+        if scenario is not None:
+            self.scenario = scenario
+        self.step_idx = 0
+        self.thermal_c = 50.0 + self.rng.uniform(-2.0, 2.0)
+        self.dthermal_dt = 0.0
+        self.mem_psi_pct = 40.0 + self.rng.uniform(-2.0, 2.0)
+        self.dmem_dt = 0.0
+        self.cpu_load_pct = 22.0
+        self.npu_freq_scale = 0.94
+        self.token_pressure_ratio = 0.28
+        self.error_rate = 0.005
+        self.heat_flux = 0.20
+        self.prev_npu = 0.94
+        self.prev_prune = 0.04
+        self.prev_u = 0.0
+        return self.state()
+
+    def workload_at(self, t: int) -> float:
+        if self.scenario == "calm":
+            return 0.20 + 0.04 * math.sin(t * 0.2)
+        if self.scenario == "ramp":
+            return _rl_clamp(0.20 + 0.80 * min(1.0, max(0.0, (t - 4) / 14.0)), 0.15, 1.0)
+        if self.scenario == "spike":
+            return 0.98 if 6 <= t <= 22 else 0.18
+        if self.scenario == "mem_ramp":
+            return _rl_clamp(0.35 + 0.55 * min(1.0, max(0.0, (t - 3) / 12.0)), 0.20, 0.95)
+        return _rl_clamp(0.55 + 0.45 * math.sin(t * 0.35), 0.10, 1.0)
+
+    def state(self) -> List[float]:
+        return [
+            self.thermal_c,
+            self.dthermal_dt,
+            self.mem_psi_pct,
+            self.dmem_dt,
+            self.cpu_load_pct,
+            self.npu_freq_scale,
+            self.token_pressure_ratio,
+            self.error_rate,
+        ]
+
+    def step(
+        self,
+        target_npu_freq_scale: float,
+        target_context_prune_ratio: float,
+        u_val: float = 0.0,
+    ) -> Tuple[List[float], float]:
+        w = self.workload_at(self.step_idx)
+        npu = _rl_clamp(float(target_npu_freq_scale), 0.25, 1.0)
+        prn = _rl_clamp(float(target_context_prune_ratio), 0.0, 0.70)
+        cpu = _rl_clamp(12.0 + 85.0 * w + self.rng.gauss(0.0, 0.6), 5.0, 100.0)
+
+        p_heat = 0.28 * (cpu / 100.0) + 0.88 * (npu ** 1.45) * (0.25 + 0.75 * (cpu / 100.0))
+        self.heat_flux = 0.60 * self.heat_flux + 0.40 * p_heat
+        ntc = _rl_clamp(self.thermal_c + self.dt * (36.0 * self.heat_flux - 0.60 * (self.thermal_c - 42.0)), 30.0, 105.0)
+        dt_c = (ntc - self.thermal_c) / self.dt
+
+        mem_boost = 1.35 if self.scenario == "mem_ramp" else 1.0
+        ntok = _rl_clamp(
+            self.token_pressure_ratio + self.dt * mem_boost * (0.26 * w + 0.12 * npu) - self.token_pressure_ratio * (0.55 * prn) - 0.03 * self.dt,
+            0.08,
+            1.6,
+        )
+        t_mem = 22.0 + 32.0 * w + 46.0 * ntok
+        nmp = _rl_clamp(self.mem_psi_pct + self.dt * 2.5 * (t_mem - self.mem_psi_pct), 15.0, 99.0)
+        dm = (nmp - self.mem_psi_pct) / self.dt
+        nerr = _rl_clamp(
+            0.004 + 0.015 * w + 0.1 * max(0.0, ntc - 82.0) / 10.0 + 0.1 * max(0.0, nmp - 85.0) / 10.0,
+            0.0,
+            0.6,
+        )
+
+        prev_state = self.state()
+        next_state = [ntc, dt_c, nmp, dm, cpu, npu, ntok, nerr]
+        reward = compute_rl_step_reward(
+            prev_state,
+            next_state,
+            npu,
+            prn,
+            self.prev_npu,
+            self.prev_prune,
+            u_val,
+            self.prev_u,
+        )
+
+        self.thermal_c, self.dthermal_dt, self.mem_psi_pct, self.dmem_dt = ntc, dt_c, nmp, dm
+        self.cpu_load_pct, self.npu_freq_scale, self.token_pressure_ratio, self.error_rate = cpu, npu, ntok, nerr
+        self.prev_npu, self.prev_prune, self.prev_u = npu, prn, float(u_val)
+        self.step_idx += 1
+        return next_state, reward
+
+
+class NeuralPidRlGovernor:
+    """
+    Actor-Critic Reinforcement Learning Hybrid Neural-PID Governor.
+    Dynamically binds to Mojo `hgb_mojo_neural_pid_rl_step` & `hgb_mojo_neural_pid_rl_train_step`
+    when exported by `libhgb_mojo_governor.so`, with exact numerical Python parity fallback.
+    """
+
+    def __init__(
+        self,
+        weights: Optional[Sequence[float]] = None,
+        kp: float = 2.0,
+        ki: float = 0.5,
+        kd: float = 1.0,
+        setpoint: float = 0.68,
+        dt_secs: float = 0.25,
+        lib_path: Optional[str] = None,
+        force_fallback: bool = False,
+        online_learn: bool = False,
+    ):
+        self.kp = float(kp)
+        self.ki = float(ki)
+        self.kd = float(kd)
+        self.setpoint = float(setpoint)
+        self.dt_secs = float(dt_secs)
+        self.online_learn = bool(online_learn)
+
+        if weights is None:
+            init_w = list(DEFAULT_CONVERGED_RL_WEIGHTS)
+        else:
+            if len(weights) < RL_WEIGHTS_LEN:
+                raise ValueError(f"Expected {RL_WEIGHTS_LEN} RL weights, got {len(weights)}")
+            init_w = [float(x) for x in weights[:RL_WEIGHTS_LEN]]
+            init_w[RL_OFF_MAGIC] = RL_WEIGHTS_MAGIC
+
+        self._weights = (ctypes.c_double * RL_WEIGHTS_LEN)(*init_w)
+        self._rl_state = (ctypes.c_double * RL_STATE_LEN)(*([0.0] * RL_STATE_LEN))
+        self._rl_state[4] = 1.0
+        self._last_state: Optional[List[float]] = None
+        self._last_action: Optional[List[float]] = None
+        self._last_npu: float = 1.0
+        self._last_prune: float = 0.0
+        self._last_u: float = 0.0
+        self._lock = threading.Lock()
+
+        self._lib = None
+        self._lib_path = None
+        if not force_fallback:
+            self._lib, self._lib_path = _discover_mojo_so(
+                "libhgb_mojo_governor.so",
+                "HGB_MOJO_GOVERNOR_LIB_PATH",
+                "hgb_mojo_neural_pid_rl_step",
+                explicit_path=lib_path,
+            )
+            if self._lib is not None:
+                self._setup_bindings()
+
+    def _setup_bindings(self):
+        try:
+            step_fn = self._lib.hgb_mojo_neural_pid_rl_step
+            step_fn.argtypes = [
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.c_int32,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_double),
+            ]
+            step_fn.restype = ctypes.c_int32
+
+            if hasattr(self._lib, "hgb_mojo_neural_pid_rl_train_step"):
+                tr_fn = self._lib.hgb_mojo_neural_pid_rl_train_step
+                tr_fn.argtypes = [
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_double,
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_int32,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_int32,
+                    ctypes.POINTER(ctypes.c_double),
+                ]
+                tr_fn.restype = ctypes.c_int32
+
+            if hasattr(self._lib, "hgb_mojo_neural_pid_rl_init_weights"):
+                init_fn = self._lib.hgb_mojo_neural_pid_rl_init_weights
+                init_fn.argtypes = [ctypes.POINTER(ctypes.c_double), ctypes.c_int32]
+                init_fn.restype = ctypes.c_int32
+        except Exception:
+            self._lib = None
+
+    @property
+    def is_available(self) -> bool:
+        return self._lib is not None and hasattr(self._lib, "hgb_mojo_neural_pid_rl_step")
+
+    @property
+    def is_mojo_train_available(self) -> bool:
+        return self._lib is not None and hasattr(self._lib, "hgb_mojo_neural_pid_rl_train_step")
+
+    @property
+    def loaded_path(self) -> Optional[str]:
+        return self._lib_path
+
+    def get_weights(self) -> List[float]:
+        with self._lock:
+            return [float(self._weights[i]) for i in range(RL_WEIGHTS_LEN)]
+
+    def set_weights(self, weights: Sequence[float]) -> None:
+        if len(weights) < RL_WEIGHTS_LEN:
+            raise ValueError(f"Expected {RL_WEIGHTS_LEN} weights, got {len(weights)}")
+        with self._lock:
+            for i in range(RL_WEIGHTS_LEN):
+                self._weights[i] = float(weights[i])
+            self._weights[RL_OFF_MAGIC] = RL_WEIGHTS_MAGIC
+
+    def reset_episode_state(self) -> None:
+        with self._lock:
+            for i in range(RL_STATE_LEN):
+                self._rl_state[i] = 0.0
+            self._rl_state[4] = 1.0
+            self._last_state = None
+            self._last_action = None
+            self._last_npu = 1.0
+            self._last_prune = 0.0
+            self._last_u = 0.0
+
+    @staticmethod
+    def _parse_telemetry_args(
+        thermal_c_or_sample: Union[float, Dict[str, Any], Sequence[float]],
+        dthermal_dt: float = 0.0,
+        mem_psi_pct: float = 40.0,
+        dmem_dt: float = 0.0,
+        cpu_load_pct: float = 25.0,
+        npu_freq_scale: float = 1.0,
+        token_pressure_ratio: float = 0.30,
+        error_rate: float = 0.0,
+    ) -> List[float]:
+        if isinstance(thermal_c_or_sample, dict):
+            s = thermal_c_or_sample
+            return [
+                float(s.get("thermal_c", s.get("cpu.temp_c", 50.0))),
+                float(s.get("dthermal_dt", 0.0)),
+                float(s.get("mem_psi_pct", s.get("mem.pct", s.get("memory_psi_pct", 40.0)))),
+                float(s.get("dmem_dt", 0.0)),
+                float(s.get("cpu_load_pct", s.get("cpu_load", 25.0))),
+                float(s.get("npu_freq_scale", s.get("npu_freq", 1.0))),
+                float(s.get("token_pressure_ratio", s.get("token_pressure", 0.30))),
+                float(s.get("error_rate", 0.0)),
+            ]
+        if isinstance(thermal_c_or_sample, (list, tuple)):
+            if len(thermal_c_or_sample) < 8:
+                raise ValueError(f"Expected 8 telemetry features, got {len(thermal_c_or_sample)}")
+            return [float(thermal_c_or_sample[i]) for i in range(8)]
+        return [
+            float(thermal_c_or_sample),
+            float(dthermal_dt),
+            float(mem_psi_pct),
+            float(dmem_dt),
+            float(cpu_load_pct),
+            float(npu_freq_scale),
+            float(token_pressure_ratio),
+            float(error_rate),
+        ]
+
+    @staticmethod
+    def _forward_actor_pred_raw(x: Sequence[float], w: Sequence[float]) -> Tuple[List[float], List[float], List[float]]:
+        ha = [0.0] * 8
+        for r in range(8):
+            acc = w[RL_OFF_B_ACTOR_H + r]
+            base = RL_OFF_W_ACTOR_H + r * 8
+            for c in range(8):
+                acc += w[base + c] * x[c]
+            ha[r] = math.tanh(_rl_clamp(acc, -20.0, 20.0))
+        mu = [0.0] * 5
+        for k in range(5):
+            acc = w[RL_OFF_B_ACTOR_OUT + k]
+            base = RL_OFF_W_ACTOR_OUT + k * 8
+            for j in range(8):
+                acc += w[base + j] * ha[j]
+            mu[k] = 2.4 * math.tanh(_rl_clamp(acc / 2.4, -20.0, 20.0))
+        pred_out = [0.0] * 3
+        for k in range(3):
+            acc = w[RL_OFF_B_PRED + k]
+            base = RL_OFF_W_PRED + k * 8
+            for j in range(8):
+                acc += w[base + j] * ha[j]
+            pred_out[k] = acc
+        return ha, mu, pred_out
+
+    @staticmethod
+    def _forward_critic_raw(x: Sequence[float], w: Sequence[float]) -> Tuple[List[float], float]:
+        hc = [0.0] * 8
+        for r in range(8):
+            acc = w[RL_OFF_B_CRITIC_H + r]
+            base = RL_OFF_W_CRITIC_H + r * 8
+            for c in range(8):
+                acc += w[base + c] * x[c]
+            hc[r] = math.tanh(_rl_clamp(acc, -20.0, 20.0))
+        v = w[RL_OFF_B_CRITIC_V]
+        for j in range(8):
+            v += w[RL_OFF_W_CRITIC_V + j] * hc[j]
+        return hc, v
+
+    def actor_mu(self, state: Union[Dict[str, Any], Sequence[float]]) -> List[float]:
+        vec = self._parse_telemetry_args(state)
+        x = _rl_normalize_state(vec)
+        with self._lock:
+            w = [float(self._weights[i]) for i in range(RL_WEIGHTS_LEN)]
+        _, mu, _ = self._forward_actor_pred_raw(x, w)
+        return mu
+
+    def critic_value(self, state: Union[Dict[str, Any], Sequence[float]]) -> float:
+        vec = self._parse_telemetry_args(state)
+        x = _rl_normalize_state(vec)
+        with self._lock:
+            w = [float(self._weights[i]) for i in range(RL_WEIGHTS_LEN)]
+        _, v = self._forward_critic_raw(x, w)
+        return v
+
+    def step(
+        self,
+        thermal_c: Union[float, Dict[str, Any], Sequence[float]] = 50.0,
+        dthermal_dt: float = 0.0,
+        mem_psi_pct: float = 40.0,
+        dmem_dt: float = 0.0,
+        cpu_load_pct: float = 25.0,
+        npu_freq_scale: float = 1.0,
+        token_pressure_ratio: float = 0.30,
+        error_rate: float = 0.0,
+        dt_secs: Optional[float] = None,
+        reward: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Runs one Actor-Critic Hybrid Neural-PID step and returns preemptive scaling & pruning guidance."""
+        state_vec = self._parse_telemetry_args(
+            thermal_c,
+            dthermal_dt,
+            mem_psi_pct,
+            dmem_dt,
+            cpu_load_pct,
+            npu_freq_scale,
+            token_pressure_ratio,
+            error_rate,
+        )
+        dt = float(self.dt_secs if dt_secs is None else dt_secs)
+
+        with self._lock:
+            if self.online_learn and self._last_state is not None and self._last_action is not None:
+                step_r = (
+                    float(reward)
+                    if reward is not None
+                    else compute_rl_step_reward(
+                        self._last_state,
+                        state_vec,
+                        self._last_npu,
+                        self._last_prune,
+                        self._rl_state[4],
+                        self._rl_state[5],
+                        self._last_u,
+                        self._rl_state[3],
+                    )
+                )
+                self._train_step_locked(
+                    self._last_state,
+                    self._last_action,
+                    step_r,
+                    state_vec,
+                    done=False,
+                    gamma=0.94,
+                    actor_lr=0.002,
+                    critic_lr=0.015,
+                    l2_decay=1e-4,
+                    grad_clip=1.5,
+                )
+            else:
+                step_r = float(reward) if reward is not None else compute_rl_step_reward(
+                    state_vec,
+                    state_vec,
+                    float(npu_freq_scale),
+                    0.0,
+                    float(self._rl_state[4]),
+                    float(self._rl_state[5]),
+                    float(self._rl_state[3]),
+                    float(self._rl_state[3]),
+                )
+
+            if self.is_available:
+                try:
+                    out_m = (ctypes.c_double * RL_OUT_METRICS_LEN)()
+                    regime = self._lib.hgb_mojo_neural_pid_rl_step(
+                        ctypes.c_double(state_vec[0]),
+                        ctypes.c_double(state_vec[1]),
+                        ctypes.c_double(state_vec[2]),
+                        ctypes.c_double(state_vec[3]),
+                        ctypes.c_double(state_vec[4]),
+                        ctypes.c_double(state_vec[5]),
+                        ctypes.c_double(state_vec[6]),
+                        ctypes.c_double(state_vec[7]),
+                        self._weights,
+                        ctypes.c_int32(RL_WEIGHTS_LEN),
+                        ctypes.c_double(self.kp),
+                        ctypes.c_double(self.ki),
+                        ctypes.c_double(self.kd),
+                        ctypes.c_double(self.setpoint),
+                        ctypes.c_double(dt),
+                        self._rl_state,
+                        out_m,
+                    )
+                    if regime >= 0:
+                        self._rl_state[8] = step_r
+                        res = self._pack_step_result(out_m, int(regime), step_r, mojo_accelerated=True)
+                        _, mu, _ = self._forward_actor_pred_raw(
+                            _rl_normalize_state(state_vec),
+                            [float(self._weights[i]) for i in range(RL_WEIGHTS_LEN)],
+                        )
+                        self._last_state = state_vec
+                        self._last_action = mu
+                        self._last_npu = res["target_npu_freq_scale"]
+                        self._last_prune = res["target_context_prune_ratio"]
+                        self._last_u = res["fused_u"]
+                        return res
+                except Exception:
+                    pass
+
+            res = self._step_fallback_locked(state_vec, dt, step_r)
+            _, mu, _ = self._forward_actor_pred_raw(
+                _rl_normalize_state(state_vec),
+                [float(self._weights[i]) for i in range(RL_WEIGHTS_LEN)],
+            )
+            self._last_state = state_vec
+            self._last_action = mu
+            self._last_npu = res["target_npu_freq_scale"]
+            self._last_prune = res["target_context_prune_ratio"]
+            self._last_u = res["fused_u"]
+            return res
+
+    @staticmethod
+    def _pack_step_result(
+        out_m: Sequence[float],
+        regime: int,
+        step_r: float,
+        mojo_accelerated: bool,
+    ) -> Dict[str, Any]:
+        target_npu = float(out_m[4])
+        target_prune = float(out_m[5])
+        pred_t = float(out_m[6])
+        pred_m = float(out_m[7])
+        risk_prob = float(out_m[8])
+        preemptive = bool(regime >= 1 or target_npu <= 0.80 or target_prune >= 0.15 or risk_prob >= 0.42)
+        return {
+            "eff_kp": float(out_m[0]),
+            "eff_ki": float(out_m[1]),
+            "eff_kd": float(out_m[2]),
+            "fused_u": float(out_m[3]),
+            "target_npu_freq_scale": target_npu,
+            "target_context_prune_ratio": target_prune,
+            "pred_thermal_next_c": pred_t,
+            "predicted_thermal_next_c": pred_t,
+            "pred_mem_next_pct": pred_m,
+            "predicted_mem_next_pct": pred_m,
+            "throttle_risk_prob": risk_prob,
+            "throttle_lead_ms": float(out_m[9]),
+            "state_value": float(out_m[10]),
+            "action_regime": int(regime),
+            "action_regime_label": RL_REGIME_LABELS.get(int(regime), "NOMINAL"),
+            "preemptive_triggered": preemptive,
+            "reward": float(step_r),
+            "mojo_accelerated": bool(mojo_accelerated),
+        }
+
+    def _step_fallback_locked(self, state_vec: Sequence[float], dt_secs: float, step_r: float) -> Dict[str, Any]:
+        tc, dtherm, mp, dmem, cpu, npu_in, tok, err_rate = state_vec
+        if self._weights[RL_OFF_MAGIC] != RL_WEIGHTS_MAGIC:
+            for i in range(RL_WEIGHTS_LEN):
+                self._weights[i] = DEFAULT_CONVERGED_RL_WEIGHTS[i]
+
+        w = [float(self._weights[i]) for i in range(RL_WEIGHTS_LEN)]
+        x = _rl_normalize_state(state_vec)
+        _, mu, pred_out = self._forward_actor_pred_raw(x, w)
+        _, state_value = self._forward_critic_raw(x, w)
+
+        safe_kp = self.kp if self.kp > 0.01 else 2.0
+        safe_ki = self.ki if self.ki >= 0.0 else 0.5
+        safe_kd = self.kd if self.kd >= 0.0 else 1.0
+        eff_kp = max(0.05, safe_kp * _rl_clamp(1.0 + 0.75 * math.tanh(_rl_clamp(mu[0], -20.0, 20.0)), 0.25, 2.0))
+        eff_ki = max(0.0, safe_ki * _rl_clamp(1.0 + 0.65 * math.tanh(_rl_clamp(mu[1], -20.0, 20.0)), 0.25, 2.0))
+        eff_kd = max(0.0, safe_kd * _rl_clamp(1.0 + 0.85 * math.tanh(_rl_clamp(mu[2], -20.0, 20.0)), 0.25, 2.0))
+        target_npu = _rl_clamp(0.25 + 0.75 * _rl_sigmoid(mu[3]), 0.25, 1.0)
+        target_prune = _rl_clamp(0.70 * _rl_sigmoid(mu[4]), 0.0, 0.70)
+
+        pred_t = _rl_clamp(tc + 10.0 * pred_out[0], 20.0, 130.0)
+        pred_m = _rl_clamp(mp + 15.0 * pred_out[1], 0.0, 100.0)
+        inst_risk = _rl_sigmoid(pred_out[2])
+
+        step_count = float(self._rl_state[7])
+        prev_risk_ema = float(self._rl_state[6])
+        risk_ema = (0.65 * inst_risk + 0.35 * prev_risk_ema) if step_count > 0.0 else inst_risk
+        risk_prob = _rl_clamp(max(inst_risk, 0.5 * inst_risk + 0.5 * risk_ema), 0.0, 1.0)
+
+        dt = dt_secs if dt_secs > 0.0001 else 0.001
+        curr_norm = max(tc / 82.0, mp / 85.0)
+        eff_slope = max(
+            max(0.0, (pred_t - tc) / 82.0),
+            max(0.0, (pred_m - mp) / 85.0),
+            max(0.0, dtherm * dt / 82.0),
+            max(0.0, dmem * dt / 85.0),
+        )
+        if curr_norm >= 1.0:
+            lead_ms = 0.0
+        elif eff_slope > 1e-5:
+            lead_ms = _rl_clamp(((1.0 - curr_norm) / eff_slope) * dt * 1000.0, 25.0, 10000.0)
+        else:
+            lead_ms = _rl_clamp(10000.0 * (1.0 - 0.65 * risk_prob), 100.0, 10000.0)
+
+        measured_pressure = max(
+            tc / 82.0,
+            mp / 85.0,
+            0.45 * _rl_clamp(cpu / 100.0, 0.0, 1.5)
+            + 0.35 * _rl_clamp(tok, 0.0, 2.0)
+            + 0.20 * _rl_clamp(err_rate, 0.0, 1.0),
+        )
+        pred_pressure = max(pred_t / 82.0, pred_m / 85.0)
+        proc_signal = max(measured_pressure, 0.40 * measured_pressure + 0.60 * pred_pressure)
+        sp = _rl_clamp(self.setpoint, 0.10, 0.95)
+        err = proc_signal - sp
+
+        integ = float(self._rl_state[0])
+        if err <= 0.0 and integ > 0.0:
+            integ = max(0.0, integ + eff_ki * err * dt)
+        else:
+            integ = _rl_clamp(integ + eff_ki * err * dt, -2.0, 2.0)
+
+        raw_d = (err - float(self._rl_state[1])) / dt
+        alpha_d = dt / (0.25 + dt)
+        filt_d = alpha_d * raw_d + (1.0 - alpha_d) * float(self._rl_state[2])
+        neural_ff = 1.8 * (1.0 - target_npu) + 2.2 * target_prune + 1.2 * max(0.0, risk_prob - 0.40)
+        fused_u = (eff_kp * err) + integ + (eff_kd * filt_d) + neural_ff
+
+        if tc >= 85.0 or mp >= 88.0 or pred_t >= 86.0 or pred_m >= 90.0 or (risk_prob >= 0.90 and target_npu <= 0.35):
+            regime = 3
+        elif tc >= 80.5 or mp >= 83.0 or pred_t >= 81.5 or pred_m >= 84.5 or risk_prob >= 0.78:
+            regime = 2
+        elif target_npu <= 0.80 or target_prune >= 0.15 or risk_prob >= 0.42:
+            regime = 1
+        else:
+            regime = 0
+
+        self._rl_state[0] = integ
+        self._rl_state[1] = err
+        self._rl_state[2] = filt_d
+        self._rl_state[3] = fused_u
+        self._rl_state[4] = target_npu
+        self._rl_state[5] = target_prune
+        self._rl_state[6] = risk_ema
+        self._rl_state[7] = step_count + 1.0
+        self._rl_state[8] = step_r
+        self._rl_state[9] = state_value
+        self._rl_state[10] = float(regime)
+
+        out_m = [
+            eff_kp,
+            eff_ki,
+            eff_kd,
+            fused_u,
+            target_npu,
+            target_prune,
+            pred_t,
+            pred_m,
+            risk_prob,
+            lead_ms,
+            state_value,
+            float(regime),
+        ]
+        return self._pack_step_result(out_m, regime, step_r, mojo_accelerated=False)
+
+    def train_step(
+        self,
+        state: Sequence[float],
+        action: Sequence[float],
+        reward: float,
+        next_state: Sequence[float],
+        done: bool = False,
+        gamma: float = 0.94,
+        actor_lr: float = 0.005,
+        critic_lr: float = 0.02,
+        l2_decay: float = 1e-4,
+        grad_clip: float = 1.5,
+    ) -> Dict[str, Any]:
+        """Executes one online Advantage Actor-Critic TD(0) training step."""
+        s = [float(state[i]) for i in range(8)]
+        a = [float(action[i]) for i in range(5)]
+        ns = [float(next_state[i]) for i in range(8)]
+        with self._lock:
+            return self._train_step_locked(s, a, float(reward), ns, bool(done), gamma, actor_lr, critic_lr, l2_decay, grad_clip)
+
+    def _train_step_locked(
+        self,
+        state: Sequence[float],
+        action: Sequence[float],
+        reward: float,
+        next_state: Sequence[float],
+        done: bool,
+        gamma: float,
+        actor_lr: float,
+        critic_lr: float,
+        l2_decay: float,
+        grad_clip: float,
+    ) -> Dict[str, Any]:
+        if self.is_mojo_train_available:
+            try:
+                s_arr = (ctypes.c_double * 8)(*state)
+                a_arr = (ctypes.c_double * 5)(*action)
+                ns_arr = (ctypes.c_double * 8)(*next_state)
+                out_tm = (ctypes.c_double * RL_TRAIN_METRICS_LEN)()
+                rc = self._lib.hgb_mojo_neural_pid_rl_train_step(
+                    s_arr,
+                    a_arr,
+                    ctypes.c_double(reward),
+                    ns_arr,
+                    ctypes.c_int32(1 if done else 0),
+                    ctypes.c_double(gamma),
+                    ctypes.c_double(actor_lr),
+                    ctypes.c_double(critic_lr),
+                    ctypes.c_double(l2_decay),
+                    ctypes.c_double(grad_clip),
+                    self._weights,
+                    ctypes.c_int32(RL_WEIGHTS_LEN),
+                    out_tm,
+                )
+                if rc >= 0:
+                    return {
+                        "td_error": float(out_tm[0]),
+                        "v_s": float(out_tm[1]),
+                        "v_next": float(out_tm[2]),
+                        "actor_grad_norm": float(out_tm[3]),
+                        "critic_loss": float(out_tm[4]),
+                        "pred_mse": float(out_tm[5]),
+                        "mojo_accelerated": True,
+                    }
+            except Exception:
+                pass
+
+        if self._weights[RL_OFF_MAGIC] != RL_WEIGHTS_MAGIC:
+            for i in range(RL_WEIGHTS_LEN):
+                self._weights[i] = DEFAULT_CONVERGED_RL_WEIGHTS[i]
+
+        w = [float(self._weights[i]) for i in range(RL_WEIGHTS_LEN)]
+        x = _rl_normalize_state(state)
+        x_next = _rl_normalize_state(next_state)
+
+        hc, v_s = self._forward_critic_raw(x, w)
+        _, v_next = self._forward_critic_raw(x_next, w)
+        gamma_eff = 0.0 if done else _rl_clamp(gamma, 0.0, 0.999)
+        target_v = reward + gamma_eff * v_next
+        delta = target_v - v_s
+
+        safe_l2 = max(0.0, l2_decay)
+        safe_clip = grad_clip if grad_clip > 1e-6 else 1.5
+        safe_critic_lr = max(0.0, critic_lr)
+        safe_actor_lr = max(0.0, actor_lr)
+
+        g_wcv = [0.0] * 8
+        g_bch = [0.0] * 8
+        g_wch = [0.0] * 64
+        g_bcv = -delta
+        c_sq = g_bcv * g_bcv
+        for j in range(8):
+            gwv = -delta * hc[j] + safe_l2 * w[RL_OFF_W_CRITIC_V + j]
+            g_wcv[j] = gwv
+            c_sq += gwv * gwv
+            d_hc = -delta * w[RL_OFF_W_CRITIC_V + j]
+            d_zc = d_hc * (1.0 - hc[j] * hc[j])
+            g_bch[j] = d_zc
+            c_sq += d_zc * d_zc
+            row_off = j * 8
+            for c in range(8):
+                gwh = d_zc * x[c] + safe_l2 * w[RL_OFF_W_CRITIC_H + row_off + c]
+                g_wch[row_off + c] = gwh
+                c_sq += gwh * gwh
+
+        c_norm = math.sqrt(c_sq)
+        c_scale = min(1.0, safe_clip / max(c_norm, 1e-12))
+        if safe_critic_lr > 0.0:
+            w[RL_OFF_B_CRITIC_V] = _rl_clamp(w[RL_OFF_B_CRITIC_V] - safe_critic_lr * c_scale * g_bcv, -50.0, 50.0)
+            for j in range(8):
+                w[RL_OFF_W_CRITIC_V + j] = _rl_clamp(w[RL_OFF_W_CRITIC_V + j] - safe_critic_lr * c_scale * g_wcv[j], -5.0, 5.0)
+                w[RL_OFF_B_CRITIC_H + j] = _rl_clamp(w[RL_OFF_B_CRITIC_H + j] - safe_critic_lr * c_scale * g_bch[j], -5.0, 5.0)
+                row_off = j * 8
+                for c in range(8):
+                    w[RL_OFF_W_CRITIC_H + row_off + c] = _rl_clamp(
+                        w[RL_OFF_W_CRITIC_H + row_off + c] - safe_critic_lr * c_scale * g_wch[row_off + c],
+                        -5.0,
+                        5.0,
+                    )
+
+        ha, mu, pred_out = self._forward_actor_pred_raw(x, w)
+        adv = _rl_clamp(delta, -4.0, 4.0)
+        g_raw = [0.0] * 5
+        g_ls = [0.0] * 5
+        a_sq = 0.0
+        for k in range(5):
+            ls = _rl_clamp(w[RL_OFF_LOG_STD + k], -1.8, -0.15)
+            std = math.exp(ls)
+            var_k = max(std * std, 0.02)
+            diff = action[k] - mu[k]
+            g_mu = adv * diff / var_k
+            ratio = mu[k] / 2.4
+            gr = g_mu * (1.0 - ratio * ratio)
+            gls = adv * ((diff * diff) / var_k - 1.0) + 0.002
+            g_raw[k] = gr
+            g_ls[k] = gls
+            a_sq += gr * gr + gls * gls
+
+        g_wao = [0.0] * 40
+        for k in range(5):
+            base = k * 8
+            gr = g_raw[k]
+            for j in range(8):
+                gv = gr * ha[j] - safe_l2 * w[RL_OFF_W_ACTOR_OUT + base + j]
+                g_wao[base + j] = gv
+                a_sq += gv * gv
+
+        g_bah = [0.0] * 8
+        g_wah = [0.0] * 64
+        for r in range(8):
+            d_ha = sum(g_raw[k] * w[RL_OFF_W_ACTOR_OUT + k * 8 + r] for k in range(5))
+            d_za = d_ha * (1.0 - ha[r] * ha[r])
+            g_bah[r] = d_za
+            a_sq += d_za * d_za
+            row_off = r * 8
+            for c in range(8):
+                gv = d_za * x[c] - safe_l2 * w[RL_OFF_W_ACTOR_H + row_off + c]
+                g_wah[row_off + c] = gv
+                a_sq += gv * gv
+
+        actor_grad_norm = math.sqrt(a_sq)
+        a_scale = min(1.0, safe_clip / max(actor_grad_norm, 1e-12))
+        if safe_actor_lr > 0.0:
+            for k in range(5):
+                w[RL_OFF_B_ACTOR_OUT + k] = _rl_clamp(w[RL_OFF_B_ACTOR_OUT + k] + safe_actor_lr * a_scale * g_raw[k], -4.0, 4.0)
+                w[RL_OFF_LOG_STD + k] = _rl_clamp(w[RL_OFF_LOG_STD + k] + 0.1 * safe_actor_lr * a_scale * g_ls[k], -1.8, -0.15)
+                base = k * 8
+                for j in range(8):
+                    w[RL_OFF_W_ACTOR_OUT + base + j] = _rl_clamp(
+                        w[RL_OFF_W_ACTOR_OUT + base + j] + safe_actor_lr * a_scale * g_wao[base + j],
+                        -4.0,
+                        4.0,
+                    )
+            for r in range(8):
+                w[RL_OFF_B_ACTOR_H + r] = _rl_clamp(w[RL_OFF_B_ACTOR_H + r] + safe_actor_lr * a_scale * g_bah[r], -4.0, 4.0)
+                row_off = r * 8
+                for c in range(8):
+                    w[RL_OFF_W_ACTOR_H + row_off + c] = _rl_clamp(
+                        w[RL_OFF_W_ACTOR_H + row_off + c] + safe_actor_lr * a_scale * g_wah[row_off + c],
+                        -4.0,
+                        4.0,
+                    )
+
+        target_dt = _rl_clamp((next_state[0] - state[0]) / 10.0, -2.0, 2.0)
+        target_dm = _rl_clamp((next_state[2] - state[2]) / 15.0, -2.0, 2.0)
+        unmitigated_risk = (
+            next_state[0] >= 75.0
+            or next_state[2] >= 76.0
+            or (state[0] + 0.75 * state[1] >= 76.0)
+            or (state[2] + 0.75 * state[3] >= 78.0)
+            or (state[4] >= 78.0 and state[6] >= 0.72)
+        )
+        target_risk = 1.0 if unmitigated_risk else 0.0
+        errs = [target_dt - pred_out[0], target_dm - pred_out[1], target_risk - _rl_sigmoid(pred_out[2])]
+        pred_lr = min(0.05, max(0.005, safe_critic_lr * 1.5))
+        for k in range(3):
+            ek = errs[k]
+            w[RL_OFF_B_PRED + k] = _rl_clamp(w[RL_OFF_B_PRED + k] + pred_lr * ek, -5.0, 5.0)
+            base = RL_OFF_W_PRED + k * 8
+            for j in range(8):
+                w[base + j] = _rl_clamp(w[base + j] + pred_lr * ek * ha[j] - safe_l2 * w[base + j], -5.0, 5.0)
+
+        pred_mse = (errs[0] ** 2 + errs[1] ** 2 + errs[2] ** 2) / 3.0
+        critic_loss = 0.5 * delta * delta
+        prev_updates = w[RL_OFF_META + 1]
+        w[RL_OFF_META + 0] = (0.98 * w[RL_OFF_META + 0] + 0.02 * reward) if prev_updates > 0.0 else reward
+        w[RL_OFF_META + 1] = prev_updates + 1.0
+        w[RL_OFF_META + 3] = 0.95 * w[RL_OFF_META + 3] + 0.05 * actor_grad_norm
+        w[RL_OFF_META + 4] = 0.95 * w[RL_OFF_META + 4] + 0.05 * critic_loss
+        w[RL_OFF_META + 5] = 0.95 * w[RL_OFF_META + 5] + 0.05 * pred_mse
+
+        for i in range(RL_WEIGHTS_LEN):
+            self._weights[i] = w[i]
+
+        return {
+            "td_error": float(delta),
+            "v_s": float(v_s),
+            "v_next": float(v_next),
+            "actor_grad_norm": float(actor_grad_norm),
+            "critic_loss": float(critic_loss),
+            "pred_mse": float(pred_mse),
+            "mojo_accelerated": False,
+        }
+
+
+class NeuralPidRlTrainer:
+    """
+    Offline & Historical OTel Actor-Critic RL Trainer for Hybrid Neural-PID Governors.
+    Ingests historical OTel traces (JSONL files, ZeroCopySpscTelemetryRing, or live metrics lists),
+    trains Actor-Critic weights over multi-episode thermal-memory dynamics rollouts, and benchmarks
+    against a reactive static PID baseline.
+    """
+
+    def __init__(self, seed: int = 42, dt_secs: float = 0.25):
+        self.seed = int(seed)
+        self.dt_secs = float(dt_secs)
+        self.rng = random.Random(self.seed)
+
+    @staticmethod
+    def init_random_weights(seed: int = 42) -> List[float]:
+        rng = random.Random(seed)
+        w = [0.0] * RL_WEIGHTS_LEN
+        for i in range(64):
+            w[RL_OFF_W_ACTOR_H + i] = rng.gauss(0.0, 0.35)
+            w[RL_OFF_W_CRITIC_H + i] = rng.gauss(0.0, 0.35)
+        for i in range(40):
+            w[RL_OFF_W_ACTOR_OUT + i] = rng.gauss(0.0, 0.04)
+        for i in range(8):
+            w[RL_OFF_W_CRITIC_V + i] = rng.gauss(0.0, 0.08)
+        for i in range(24):
+            w[RL_OFF_W_PRED + i] = rng.gauss(0.0, 0.06)
+        w[RL_OFF_B_ACTOR_OUT + 3] = 1.6
+        w[RL_OFF_B_ACTOR_OUT + 4] = -1.6
+        for k in range(5):
+            w[RL_OFF_LOG_STD + k] = -0.20
+        w[RL_OFF_META + 6] = 0.008
+        w[RL_OFF_META + 7] = 0.03
+        w[RL_OFF_MAGIC] = RL_WEIGHTS_MAGIC
+        return w
+
+    @staticmethod
+    def _coerce_trace_records(raw_records: Sequence[Dict[str, Any]], dt_secs: float = 0.25) -> List[List[float]]:
+        states: List[List[float]] = []
+        prev_t: Optional[float] = None
+        prev_m: Optional[float] = None
+        dt = max(dt_secs, 0.05)
+        for rec in raw_records:
+            attrs = rec.get("attributes", {}) if isinstance(rec.get("attributes"), dict) else {}
+            merged = dict(attrs)
+            merged.update(rec)
+            tc = float(merged.get("thermal_c", merged.get("cpu.temp_c", merged.get("silicon_temp_c", 52.0))))
+            mp = float(merged.get("mem_psi_pct", merged.get("mem.pct", merged.get("memory_psi_pct", 42.0))))
+            dtherm = float(merged["dthermal_dt"]) if "dthermal_dt" in merged else (0.0 if prev_t is None else (tc - prev_t) / dt)
+            dmem = float(merged["dmem_dt"]) if "dmem_dt" in merged else (0.0 if prev_m is None else (mp - prev_m) / dt)
+            if "cpu_load_pct" in merged:
+                cpu = float(merged["cpu_load_pct"])
+            else:
+                q_depth = float(merged.get("queue_depth", 2))
+                dur_ms = float(merged.get("duration_ms", merged.get("p99_ms", 40.0)))
+                cpu = _rl_clamp(15.0 + 4.5 * q_depth + 0.22 * dur_ms, 5.0, 100.0)
+            npu = float(merged.get("npu_freq_scale", merged.get("npu_freq", 1.0)))
+            tok = float(merged.get("token_pressure_ratio", merged.get("token_pressure", _rl_clamp(mp / 100.0, 0.1, 1.5))))
+            if "error_rate" in merged:
+                err = float(merged["error_rate"])
+            else:
+                err = 0.25 if merged.get("status") == "ERROR" else 0.01
+            states.append([tc, dtherm, mp, dmem, cpu, npu, tok, err])
+            prev_t, prev_m = tc, mp
+        return states
+
+    @classmethod
+    def load_traces_from_jsonl(cls, jsonl_path: str, dt_secs: float = 0.25) -> List[List[float]]:
+        records: List[Dict[str, Any]] = []
+        with open(jsonl_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                trimmed = line.strip()
+                if trimmed:
+                    records.append(json.loads(trimmed))
+        return cls._coerce_trace_records(records, dt_secs=dt_secs)
+
+    @classmethod
+    def load_traces_from_spsc_ring(
+        cls,
+        ring: Optional[ZeroCopySpscTelemetryRing] = None,
+        max_records: int = 256,
+        dt_secs: float = 0.25,
+    ) -> List[List[float]]:
+        r = ring or ZeroCopySpscTelemetryRing()
+        drained = r.drain(max_records)
+        return cls._coerce_trace_records(drained, dt_secs=dt_secs)
+
+    @classmethod
+    def load_traces_from_metrics(
+        cls,
+        samples: Sequence[Union[Dict[str, Any], Sequence[float]]],
+        dt_secs: float = 0.25,
+    ) -> List[List[float]]:
+        if not samples:
+            return []
+        if isinstance(samples[0], dict):
+            return cls._coerce_trace_records(samples, dt_secs=dt_secs)  # type: ignore[arg-type]
+        return [[float(row[i]) for i in range(8)] for row in samples]
+
+    def train_from_traces(
+        self,
+        traces: Sequence[Sequence[float]],
+        governor: Optional[NeuralPidRlGovernor] = None,
+        epochs: int = 4,
+        gamma: float = 0.94,
+        actor_lr: float = 0.004,
+        critic_lr: float = 0.025,
+    ) -> Dict[str, Any]:
+        """Trains Actor-Critic + Forward Dynamics weights over historical OTel state trajectories."""
+        gov = governor or NeuralPidRlGovernor(weights=self.init_random_weights(self.seed))
+        if len(traces) < 2:
+            return {"transitions": 0, "mean_td_error": 0.0, "final_pred_mse": 0.0, "governor": gov}
+
+        td_errs: List[float] = []
+        last_mse = 0.0
+        transitions = 0
+        for _ in range(max(1, epochs)):
+            for idx in range(len(traces) - 1):
+                s = traces[idx]
+                sn = traces[idx + 1]
+                mu = gov.actor_mu(s)
+                action = [mu[k] + self.rng.gauss(0.0, 0.35) for k in range(5)]
+                npu = _rl_clamp(0.25 + 0.75 * _rl_sigmoid(action[3]), 0.25, 1.0)
+                prune = _rl_clamp(0.70 * _rl_sigmoid(action[4]), 0.0, 0.70)
+                r = compute_rl_step_reward(s, sn, npu, prune, float(s[5]), prune)
+                tm = gov.train_step(
+                    s,
+                    action,
+                    r,
+                    sn,
+                    done=(idx == len(traces) - 2),
+                    gamma=gamma,
+                    actor_lr=actor_lr,
+                    critic_lr=critic_lr,
+                )
+                td_errs.append(abs(tm["td_error"]))
+                last_mse = tm["pred_mse"]
+                transitions += 1
+        return {
+            "transitions": transitions,
+            "mean_td_error": sum(td_errs) / max(1, len(td_errs)),
+            "final_pred_mse": last_mse,
+            "governor": gov,
+        }
+
+    @staticmethod
+    def evaluate_static_pid_baseline(
+        scenarios: Sequence[str] = ("calm", "ramp", "spike", "mem_ramp", "osc"),
+        steps_per_episode: int = 40,
+        seed_base: int = 100,
+    ) -> Dict[str, Any]:
+        total_reward = 0.0
+        breaches = 0
+        ramp_react_step: Optional[int] = None
+        ramp_breach_step: Optional[int] = None
+
+        for i, sc in enumerate(scenarios):
+            plant = ThermalMemoryPlant(sc, seed=seed_base + i)
+            s = plant.state()
+            for t in range(steps_per_episode):
+                react = max(max(0.0, (s[0] - 82.0) / 10.0), max(0.0, (s[2] - 85.0) / 10.0))
+                npu = _rl_clamp(1.0 - 0.75 * react, 0.25, 1.0)
+                prn = _rl_clamp(0.70 * react, 0.0, 0.70)
+                if sc == "ramp" and ramp_react_step is None and (npu <= 0.80 or prn >= 0.15):
+                    ramp_react_step = t
+                s, r = plant.step(npu, prn)
+                total_reward += r
+                if s[0] >= 82.0 or s[2] >= 85.0:
+                    breaches += 1
+                    if sc == "ramp" and ramp_breach_step is None:
+                        ramp_breach_step = t
+
+        return {
+            "avg_episode_reward": total_reward / max(1, len(scenarios)),
+            "total_breaches": breaches,
+            "ramp_reaction_step": ramp_react_step,
+            "ramp_first_breach_step": ramp_breach_step,
+        }
+
+    @staticmethod
+    def evaluate_policy(
+        governor: NeuralPidRlGovernor,
+        scenarios: Sequence[str] = ("calm", "ramp", "spike", "mem_ramp", "osc"),
+        steps_per_episode: int = 40,
+        seed_base: int = 100,
+    ) -> Dict[str, Any]:
+        total_reward = 0.0
+        breaches = 0
+        ramp_preempt_step: Optional[int] = None
+        ramp_breach_step: Optional[int] = None
+
+        for i, sc in enumerate(scenarios):
+            governor.reset_episode_state()
+            plant = ThermalMemoryPlant(sc, seed=seed_base + i)
+            s = plant.state()
+            for t in range(steps_per_episode):
+                dec = governor.step(*s)
+                npu = dec["target_npu_freq_scale"]
+                prn = dec["target_context_prune_ratio"]
+                if sc == "ramp" and ramp_preempt_step is None and dec["preemptive_triggered"]:
+                    ramp_preempt_step = t
+                s, r = plant.step(npu, prn, u_val=dec["fused_u"])
+                total_reward += r
+                if s[0] >= 82.0 or s[2] >= 85.0:
+                    breaches += 1
+                    if sc == "ramp" and ramp_breach_step is None:
+                        ramp_breach_step = t
+
+        return {
+            "avg_episode_reward": total_reward / max(1, len(scenarios)),
+            "total_breaches": breaches,
+            "ramp_preempt_step": ramp_preempt_step,
+            "ramp_first_breach_step": ramp_breach_step,
+        }
+
+    def train_offline_rl(
+        self,
+        batches: int = 200,
+        scenarios: Sequence[str] = ("calm", "calm", "ramp", "spike", "mem_ramp", "osc"),
+        steps_per_episode: int = 40,
+        gamma: float = 0.94,
+        lam: float = 0.90,
+        initial_weights: Optional[Sequence[float]] = None,
+        traces: Optional[Sequence[Sequence[float]]] = None,
+        force_fallback: bool = False,
+    ) -> Dict[str, Any]:
+        """Performs multi-episode Advantage Actor-Critic (TD + GAE + policy gradient) training
+        from scratch (random Xavier weights unless provided) over ThermalMemoryPlant episodes
+        plus optional historical OTel traces.
+        """
+        w0 = list(initial_weights) if initial_weights is not None else self.init_random_weights(self.seed)
+        gov = NeuralPidRlGovernor(weights=w0, dt_secs=self.dt_secs, force_fallback=force_fallback)
+        if traces:
+            self.train_from_traces(traces, governor=gov, epochs=2)
+
+        eval_scenarios = ("calm", "ramp", "spike", "mem_ramp", "osc")
+        baseline = self.evaluate_static_pid_baseline(eval_scenarios, steps_per_episode=steps_per_episode)
+        init_eval = self.evaluate_policy(gov, eval_scenarios, steps_per_episode=steps_per_episode)
+
+        reward_history: List[float] = [init_eval["avg_episode_reward"]]
+        best_reward = init_eval["avg_episode_reward"]
+        best_weights = gov.get_weights()
+
+        for b in range(max(1, batches)):
+            w_cur = gov.get_weights()
+            batch_trajs = []
+            all_advs: List[float] = []
+            for sc_idx, sc in enumerate(scenarios):
+                plant = ThermalMemoryPlant(sc, seed=self.seed + b * len(scenarios) + sc_idx, dt_secs=self.dt_secs)
+                s = plant.state()
+                traj = []
+                for t in range(steps_per_episode):
+                    x = _rl_normalize_state(s)
+                    _, mu, _ = gov._forward_actor_pred_raw(x, w_cur)
+                    _, v_s = gov._forward_critic_raw(x, w_cur)
+                    a = [mu[k] + self.rng.gauss(0.0, 0.85) for k in range(5)]
+                    npu = _rl_clamp(0.25 + 0.75 * _rl_sigmoid(a[3]), 0.25, 1.0)
+                    prn = _rl_clamp(0.70 * _rl_sigmoid(a[4]), 0.0, 0.70)
+                    sn, r = plant.step(npu, prn)
+                    _, v_n = gov._forward_critic_raw(_rl_normalize_state(sn), w_cur)
+                    traj.append((s, a, r, sn, t == steps_per_episode - 1, v_s, v_n))
+                    s = sn
+                gae = 0.0
+                ep_advs = [0.0] * len(traj)
+                for j in range(len(traj) - 1, -1, -1):
+                    _, _, rj, _, dj, vsj, vnj = traj[j]
+                    d = rj + (0.0 if dj else gamma * vnj) - vsj
+                    gae = d + (0.0 if dj else gamma * lam * gae)
+                    ep_advs[j] = gae
+                batch_trajs.append((traj, ep_advs))
+                all_advs.extend(ep_advs)
+
+            ma = sum(all_advs) / max(1, len(all_advs))
+            sa = max(0.3, math.sqrt(sum((z - ma) ** 2 for z in all_advs) / max(1, len(all_advs))))
+
+            # Compute batch-averaged Actor-Critic gradients + TD(0) critic & predictor updates
+            g_w = [0.0] * RL_WEIGHTS_LEN
+            cnt = 0
+            for traj, ep_advs in batch_trajs:
+                for (si, ai, ri, sni, di, _, _), ra in zip(traj, ep_advs):
+                    x = _rl_normalize_state(si)
+                    xn = _rl_normalize_state(sni)
+                    hc, vs = gov._forward_critic_raw(x, w_cur)
+                    _, vn = gov._forward_critic_raw(xn, w_cur)
+                    delta = (ri + (0.0 if di else gamma * vn)) - vs
+                    for j in range(8):
+                        g_w[RL_OFF_W_CRITIC_V + j] += -delta * hc[j] + 1e-4 * w_cur[RL_OFF_W_CRITIC_V + j]
+                    g_w[RL_OFF_B_CRITIC_V] += -delta
+                    for r in range(8):
+                        dz = -delta * w_cur[RL_OFF_W_CRITIC_V + r] * (1.0 - hc[r] * hc[r])
+                        g_w[RL_OFF_B_CRITIC_H + r] += dz
+                        for c in range(8):
+                            g_w[RL_OFF_W_CRITIC_H + r * 8 + c] += dz * x[c] + 1e-4 * w_cur[RL_OFF_W_CRITIC_H + r * 8 + c]
+
+                    ha, mu, pr = gov._forward_actor_pred_raw(x, w_cur)
+                    if b >= 5:
+                        adv = _rl_clamp((ra - ma) / sa, -3.0, 3.0)
+                        gm = [adv * ((ai[k] - mu[k]) / 0.72) * (1.0 - (mu[k] / 2.4) ** 2) for k in range(5)]
+                        for k in range(5):
+                            g_w[RL_OFF_B_ACTOR_OUT + k] += gm[k]
+                            for j in range(8):
+                                g_w[RL_OFF_W_ACTOR_OUT + k * 8 + j] += gm[k] * ha[j] - 1e-3 * w_cur[RL_OFF_W_ACTOR_OUT + k * 8 + j]
+                        for r in range(8):
+                            dza = sum(gm[k] * w_cur[RL_OFF_W_ACTOR_OUT + k * 8 + r] for k in range(5)) * (1.0 - ha[r] * ha[r])
+                            g_w[RL_OFF_B_ACTOR_H + r] += dza
+                            for c in range(8):
+                                g_w[RL_OFF_W_ACTOR_H + r * 8 + c] += dza * x[c] - 1e-3 * w_cur[RL_OFF_W_ACTOR_H + r * 8 + c]
+
+                    unmitigated = (
+                        sni[0] >= 75.0
+                        or sni[2] >= 76.0
+                        or (si[0] + 0.75 * si[1] >= 76.0)
+                        or (si[2] + 0.75 * si[3] >= 78.0)
+                        or (si[4] >= 78.0 and si[6] >= 0.72)
+                    )
+                    errs = [
+                        _rl_clamp((sni[0] - si[0]) / 10.0, -2.0, 2.0) - pr[0],
+                        _rl_clamp((sni[2] - si[2]) / 15.0, -2.0, 2.0) - pr[1],
+                        (1.0 if unmitigated else 0.0) - _rl_sigmoid(pr[2]),
+                    ]
+                    for k in range(3):
+                        g_w[RL_OFF_B_PRED + k] += errs[k]
+                        for j in range(8):
+                            g_w[RL_OFF_W_PRED + k * 8 + j] += errs[k] * ha[j] - 1e-4 * w_cur[RL_OFF_W_PRED + k * 8 + j]
+                    cnt += 1
+
+            inv = 1.0 / max(1, cnt)
+            c_lr = 0.22
+            a_lr = 0.18 * max(0.25, 1.0 - b / max(1, batches)) if b >= 5 else 0.0
+            p_lr = 0.30
+            for idx in range(RL_OFF_W_CRITIC_H, RL_OFF_B_CRITIC_V + 1):
+                lim = 25.0 if idx == RL_OFF_B_CRITIC_V else 5.0
+                w_cur[idx] = _rl_clamp(w_cur[idx] - c_lr * _rl_clamp(g_w[idx] * inv, -2.0, 2.0), -lim, lim)
+            if a_lr > 0.0:
+                for idx in range(RL_OFF_W_ACTOR_H, RL_OFF_B_ACTOR_OUT + 5):
+                    w_cur[idx] = _rl_clamp(w_cur[idx] + a_lr * _rl_clamp(g_w[idx] * inv, -2.0, 2.0), -4.0, 4.0)
+            for idx in range(RL_OFF_W_PRED, RL_OFF_B_PRED + 3):
+                w_cur[idx] = _rl_clamp(w_cur[idx] + p_lr * _rl_clamp(g_w[idx] * inv, -2.0, 2.0), -5.0, 5.0)
+            w_cur[RL_OFF_META + 1] += float(cnt)
+            gov.set_weights(w_cur)
+
+            if (b + 1) % max(1, batches // 10) == 0 or b == batches - 1:
+                ev = self.evaluate_policy(gov, eval_scenarios, steps_per_episode=steps_per_episode)
+                reward_history.append(ev["avg_episode_reward"])
+                if ev["avg_episode_reward"] > best_reward and b >= 20:
+                    best_reward = ev["avg_episode_reward"]
+                    best_weights = list(w_cur)
+
+        gov.set_weights(best_weights)
+        final_eval = self.evaluate_policy(gov, eval_scenarios, steps_per_episode=steps_per_episode)
+        return {
+            "governor": gov,
+            "initial_avg_reward": init_eval["avg_episode_reward"],
+            "final_avg_reward": final_eval["avg_episode_reward"],
+            "initial_breaches": init_eval["total_breaches"],
+            "final_breaches": final_eval["total_breaches"],
+            "static_pid_avg_reward": baseline["avg_episode_reward"],
+            "static_pid_breaches": baseline["total_breaches"],
+            "static_pid_react_step": baseline["ramp_reaction_step"],
+            "rl_preempt_step": final_eval["ramp_preempt_step"],
+            "rl_first_breach_step": final_eval["ramp_first_breach_step"],
+            "static_pid_first_breach_step": baseline["ramp_first_breach_step"],
+            "reward_history": reward_history,
+        }
+
+
 class TelemetryGovernorBridge:
     """
     Unified OpenTelemetry Governor Bridge connecting real-time span metrics with:
@@ -2270,6 +3641,8 @@ class TelemetryGovernorBridge:
         self.mojo_bridge = MojoGovernorBridge(mojo_lib_path)
         self.transformer_bridge = MojoTransformerOtelBridge(mojo_lib_path)
         self.ar_hysteresis_tracker = ArHysteresisTelemetryTracker(lib_path=mojo_lib_path)
+        self.neural_pid_rl_governor = NeuralPidRlGovernor(lib_path=mojo_lib_path)
+        self.last_neural_pid_rl_guidance: Optional[Dict[str, Any]] = None
 
         resolved_shm = shm_spsc_path
         unlink_shm = False
@@ -2437,6 +3810,46 @@ class TelemetryGovernorBridge:
             mem_pressure_pct=mem_pressure_pct,
             dt_secs=dt_secs,
         )
+
+    def evaluate_neural_pid_rl_step(
+        self,
+        thermal_c: Optional[float] = None,
+        dthermal_dt: float = 0.0,
+        mem_psi_pct: Optional[float] = None,
+        dmem_dt: float = 0.0,
+        cpu_load_pct: Optional[float] = None,
+        npu_freq_scale: float = 1.0,
+        token_pressure_ratio: float = 0.30,
+        error_rate: Optional[float] = None,
+        dt_secs: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Evaluates one step of the Actor-Critic Hybrid Neural-PID RL governor over live or
+        supplied OTel telemetry and records the resulting preemptive NPU/headroom guidance.
+        """
+        metrics = self.collector.compute_percentiles()
+        live_t, live_m = ArHysteresisTelemetryTracker.sample_live_host_thermal_and_mem_psi()
+        tc = live_t if thermal_c is None else float(thermal_c)
+        mp = live_m if mem_psi_pct is None else float(mem_psi_pct)
+        if cpu_load_pct is None:
+            p99_norm = float(metrics.get("p99_ms", 0.0)) / P99_SLA_THRESHOLD_MS
+            q_norm = float(metrics.get("queue_depth", 0)) / 15.0
+            cpu_val = _rl_clamp((0.35 * p99_norm + 0.35 * q_norm + 0.15) * 100.0, 5.0, 100.0)
+        else:
+            cpu_val = float(cpu_load_pct)
+        err_val = float(metrics.get("error_rate", 0.0)) if error_rate is None else float(error_rate)
+        guidance = self.neural_pid_rl_governor.step(
+            tc,
+            dthermal_dt,
+            mp,
+            dmem_dt,
+            cpu_val,
+            npu_freq_scale,
+            token_pressure_ratio,
+            err_val,
+            dt_secs=dt_secs,
+        )
+        self.last_neural_pid_rl_guidance = guidance
+        return guidance
 
     def step_mojo_pid(
         self,

@@ -10,7 +10,7 @@
 //! - Enterprise NL-MCP Bridges: Oracle Autonomous Database 23ai PL/SQL Query & Microsoft Power Automate Flow Dispatch
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Mutex as TokioMutex;
 
+use hgb_autopoietic::AttestationEngine;
 use hgb_compiler::intent_to_wit_compiler::{
     smoke_test_compiled_component, IntentCompileBackend, IntentCompileRequest,
     IntentToWitCompiler, IntentWasmVal,
@@ -38,7 +39,10 @@ use hgb_core::headroom_context_governor::{
 use hgb_core::humanizer::{HagibisHumanizer, HumanToneProfile};
 use hgb_core::hybrid_sandbox_tier::WorkloadSpec;
 use hgb_core::microvm_canary_rollback::{CanaryRollbackConfig, MicrovmCanaryRollbackController};
-use hgb_core::mojo_governor_bridge::{ArHysteresisState, MojoGovernorBridge};
+use hgb_core::mojo_governor_bridge::{
+    eval_neural_pid_rl_step, train_neural_pid_rl_episode, ArHysteresisState, MojoGovernorBridge,
+    NeuralPidRlTelemetrySample, NeuralPidRlWeightState,
+};
 use hgb_core::power_platform_bridge::NlMcpFlowTriggerRequest;
 use hgb_core::tiered_execution_scheduler::{
     TieredExecutionScheduler, TieredSchedulerConfig, TieredTaskSpec,
@@ -49,6 +53,9 @@ use hgb_mesh::cognition_mesh::{
 };
 use hgb_mesh::edge_worker_crdt_sync::{
     CrdtAgentMemoryEntry, CrdtVectorEmbeddingEntry, EdgeWorkerCrdtSyncClient,
+};
+use hgb_mesh::lancedb_raft_swarm::{
+    AstOptimizationProposal, AstVectorQueryRequest, LanceDbRaftSwarmConfig, LanceDbRaftSwarmNode,
 };
 use hgb_mesh::multi_agent_mesh_orchestrator::FederatedSubtaskSpec;
 use hgb_nextgen::playwright_visual_agent::{
@@ -65,7 +72,12 @@ use hgb_npu_router::omniroute_router::{
     OmnirouteRequest, OmnirouteRouter, PrivacySensitivity, TaskComplexity,
 };
 use hgb_npu_router::shm_spsc_mojo_ffi::{ShmMojoFfiBridge, ShmMojoSpscChannel};
+use hgb_storage::lancedb_vector_engine::DistanceMetric;
 use hgb_storage::oracle_autonomous_bridge::NlPlsqlQueryRequest;
+use hgb_wasm_kernel::component_abi_ipc::{
+    validate_component_model_wit, CanonicalLinearArena, MojoComponentAbiFfi, CABI_METRIC_COSINE,
+    CABI_METRIC_DOT_PRODUCT,
+};
 
 use crate::enterprise_control_plane::EnterpriseControlPlane;
 use crate::wasm_edge_hotloader::{AdapterRole, HotSwapHandoffConfig};
@@ -99,6 +111,11 @@ pub struct UnifiedCognitiveSubstrate {
     pub headroom_governor: HeadroomContextGovernor,
     pub humanizer: HagibisHumanizer,
     pub playwright_config: PlaywrightAgentConfig,
+    pub cabi_arena: StdMutex<CanonicalLinearArena>,
+    pub cabi_mojo_ffi: MojoComponentAbiFfi,
+    pub pq_attestation_engine: Arc<AttestationEngine>,
+    pub rl_neural_pid_weights: StdMutex<NeuralPidRlWeightState>,
+    pub lancedb_swarm: TokioMutex<Option<Arc<LanceDbRaftSwarmNode>>>,
     pub pbft_initialized: AtomicBool,
     pub telemetry_state: Arc<TokioMutex<CognitiveSubstrateTelemetry>>,
 }
@@ -209,6 +226,14 @@ impl UnifiedCognitiveSubstrate {
             ..CognitiveSubstrateTelemetry::default()
         };
 
+        let cabi_arena = CanonicalLinearArena::new_anonymous(1024 * 1024)
+            .expect("init WASI 0.2 CanonicalLinearArena");
+        let cabi_mojo_ffi = MojoComponentAbiFfi::discover();
+        let pq_attestation_engine = Arc::new(AttestationEngine::generate_random(
+            "hgbd-autopoietic-ml-dsa-44".to_string(),
+        ));
+        let rl_neural_pid_weights = NeuralPidRlWeightState::default();
+
         Self {
             workspace_root,
             runtime_dir,
@@ -227,9 +252,39 @@ impl UnifiedCognitiveSubstrate {
             headroom_governor,
             humanizer,
             playwright_config,
+            cabi_arena: StdMutex::new(cabi_arena),
+            cabi_mojo_ffi,
+            pq_attestation_engine,
+            rl_neural_pid_weights: StdMutex::new(rl_neural_pid_weights),
+            lancedb_swarm: TokioMutex::new(None),
             pbft_initialized: AtomicBool::new(false),
             telemetry_state: Arc::new(TokioMutex::new(initial_telemetry)),
         }
+    }
+
+    /// Lazily starts and elects the daemon-local `LanceDbRaftSwarmNode` backed by disk LanceDB.
+    pub async fn ensure_lancedb_swarm(&self) -> std::result::Result<Arc<LanceDbRaftSwarmNode>, String> {
+        let mut guard = self.lancedb_swarm.lock().await;
+        if let Some(ref existing) = *guard {
+            return Ok(Arc::clone(existing));
+        }
+        let lancedb_dir = self.runtime_dir.join("lancedb_raft_swarm");
+        let cfg = LanceDbRaftSwarmConfig {
+            node_id: format!("hgbd-swarm-{}", std::process::id()),
+            bind_addr: "127.0.0.1:0".to_string(),
+            lancedb_dir,
+            vector_dimension: DEFAULT_COGNITION_VECTOR_DIM,
+            distance_metric: DistanceMetric::Cosine,
+            ..LanceDbRaftSwarmConfig::default()
+        };
+        let node = LanceDbRaftSwarmNode::start(cfg)
+            .await
+            .map_err(|e| format!("Failed to start LanceDbRaftSwarmNode: {}", e))?;
+        if node.status().await.current_leader.is_none() {
+            let _ = node.elect_leader().await;
+        }
+        *guard = Some(Arc::clone(&node));
+        Ok(node)
     }
 
     /// Attaches the daemon's active lock-free `ZeroCopyIpcTransport`.
@@ -502,6 +557,110 @@ pub struct HeadroomHttpRequest {
     pub memory_psi_pct: Option<f32>,
     #[serde(default = "default_headroom_ratio")]
     pub target_headroom_ratio: f32,
+    #[serde(default)]
+    pub use_neural_pid_rl: Option<bool>,
+    #[serde(default)]
+    pub cpu_load_pct: Option<f64>,
+    #[serde(default)]
+    pub token_pressure_ratio: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ComponentAbiDispatchHttpRequest {
+    pub query: Vec<f32>,
+    pub candidates: Vec<f32>,
+    pub num_candidates: u32,
+    pub dim: u32,
+    #[serde(default)]
+    pub metric: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PqZkAttestSwapHttpRequest {
+    #[serde(default = "default_pq_adapter_id")]
+    pub adapter_id: String,
+    #[serde(default = "default_pq_patch_id")]
+    pub patch_id: String,
+    #[serde(default)]
+    pub original_source: Option<String>,
+    #[serde(default)]
+    pub patched_source: Option<String>,
+    pub original_wat: String,
+    pub patched_wat: String,
+}
+
+fn default_pq_adapter_id() -> String {
+    "autopoietic-pq-zk-plugin".to_string()
+}
+fn default_pq_patch_id() -> String {
+    format!("patch-{}", uuid::Uuid::new_v4().simple())
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NeuralPidRlHttpRequest {
+    #[serde(default = "default_temp_c")]
+    pub thermal_c: f64,
+    #[serde(default)]
+    pub dthermal_dt: f64,
+    #[serde(default = "default_mem_pct")]
+    pub mem_psi_pct: f64,
+    #[serde(default)]
+    pub dmem_dt: f64,
+    #[serde(default = "default_cpu_load_pct")]
+    pub cpu_load_pct: f64,
+    #[serde(default = "default_npu_freq_scale")]
+    pub npu_freq_scale: f64,
+    #[serde(default = "default_token_pressure")]
+    pub token_pressure_ratio: f64,
+    #[serde(default)]
+    pub error_rate: f64,
+    #[serde(default)]
+    pub train_batches: Option<usize>,
+    #[serde(default = "default_ctx_tokens")]
+    pub base_budget_tokens: usize,
+    #[serde(default)]
+    pub chunks: Vec<HeadroomChunkDto>,
+}
+
+fn default_cpu_load_pct() -> f64 {
+    45.0
+}
+fn default_npu_freq_scale() -> f64 {
+    1.0
+}
+fn default_token_pressure() -> f64 {
+    0.55
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RaftLanceDbReplicateHttpRequest {
+    #[serde(default)]
+    pub path_id: Option<String>,
+    pub ast_pattern: String,
+    #[serde(default = "default_opt_pass")]
+    pub optimization_pass: String,
+    #[serde(default = "default_speedup")]
+    pub speedup_ratio: f64,
+    #[serde(default)]
+    pub embedding: Option<Vec<f32>>,
+    #[serde(default = "default_raft_partition")]
+    pub partition: String,
+    #[serde(default)]
+    pub query_text: Option<String>,
+    #[serde(default = "default_top_k")]
+    pub top_k: usize,
+    #[serde(default)]
+    pub compact_and_snapshot: bool,
+}
+
+fn default_opt_pass() -> String {
+    "licm_vector_fuse".to_string()
+}
+fn default_speedup() -> f64 {
+    1.45
+}
+fn default_raft_partition() -> String {
+    "ast_optimization_paths".to_string()
 }
 
 fn default_ctx_tokens() -> usize {
@@ -577,6 +736,18 @@ pub fn unified_cognitive_routes(enterprise: Arc<EnterpriseControlPlane>) -> Rout
         .route(
             "/api/v1/power-platform/mcp/trigger-workflow",
             post(handle_power_platform_nl_mcp_flow),
+        )
+        .route("/api/v1/component-abi/status", get(handle_component_abi_status))
+        .route("/api/v1/component-abi/dispatch", post(handle_component_abi_dispatch))
+        .route(
+            "/api/v1/autopoietic/pq-zk-attest-swap",
+            post(handle_pq_zk_attest_and_swap),
+        )
+        .route("/api/v1/governor/neural-pid-rl", post(handle_neural_pid_rl))
+        .route("/api/v1/mesh/raft-lancedb/status", get(handle_raft_lancedb_status))
+        .route(
+            "/api/v1/mesh/raft-lancedb/replicate",
+            post(handle_raft_lancedb_replicate),
         )
         .with_state(enterprise)
 }
@@ -1274,7 +1445,7 @@ async fn handle_headroom_govern(
         .memory_psi_pct
         .unwrap_or(((hw.psi_memory.some.avg10 * 100.0).clamp(0.0, 100.0)) as f32);
 
-    let policy = HeadroomPolicy {
+    let mut policy = HeadroomPolicy {
         max_context_tokens: req.max_context_tokens.max(128),
         target_headroom_ratio: req.target_headroom_ratio,
         thermal_c: live_thermal,
@@ -1306,10 +1477,38 @@ async fn handle_headroom_govern(
         })
         .collect();
 
-    let result = state
-        .cognitive_substrate
-        .headroom_governor
-        .govern_context(&chunks, &policy);
+    let use_rl = req.use_neural_pid_rl.unwrap_or(true);
+    let result = if use_rl {
+        let sample = NeuralPidRlTelemetrySample {
+            thermal_c: live_thermal as f64,
+            dthermal_dt: if live_thermal > 65.0 { 1.4 } else { 0.0 },
+            mem_psi_pct: live_psi as f64,
+            dmem_dt: if live_psi > 65.0 { 2.0 } else { 0.0 },
+            cpu_load_pct: req.cpu_load_pct.unwrap_or(55.0),
+            npu_freq_scale: 1.0,
+            token_pressure_ratio: req.token_pressure_ratio.unwrap_or(0.60),
+            error_rate: 0.02,
+        };
+        let mut weights = state.cognitive_substrate.rl_neural_pid_weights.lock().unwrap();
+        match eval_neural_pid_rl_step(&sample, &mut weights, 2.0, 0.5, 1.0, 0.68, 0.25) {
+            Ok(dec) => {
+                policy = policy.with_neural_pid_guidance(&dec);
+                state
+                    .cognitive_substrate
+                    .headroom_governor
+                    .govern_context_with_neural_pid(&chunks, &policy, &dec)
+            }
+            Err(_) => state
+                .cognitive_substrate
+                .headroom_governor
+                .govern_context(&chunks, &policy),
+        }
+    } else {
+        state
+            .cognitive_substrate
+            .headroom_governor
+            .govern_context(&chunks, &policy)
+    };
     (StatusCode::OK, Json(serde_json::to_value(result).unwrap_or_default()))
 }
 
@@ -1450,6 +1649,380 @@ async fn handle_power_platform_nl_mcp_flow(
             Json(json!({ "error": e.to_string(), "code": "POWER_AUTOMATE_DISPATCH_FAILED" })),
         ),
     }
+}
+
+fn resolve_component_model_wit_path(workspace_root: &Path) -> PathBuf {
+    let direct = workspace_root.join("wit").join("component-model.wit");
+    if direct.exists() {
+        return direct;
+    }
+    let sub = workspace_root
+        .join("hagibis")
+        .join("wit")
+        .join("component-model.wit");
+    if sub.exists() {
+        return sub;
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../wit/component-model.wit")
+}
+
+async fn handle_component_abi_status(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+) -> (StatusCode, Json<Value>) {
+    let cs = &state.cognitive_substrate;
+    let wit_path = resolve_component_model_wit_path(&cs.workspace_root);
+    let wit_report = std::fs::read_to_string(&wit_path)
+        .ok()
+        .and_then(|src| validate_component_model_wit(&src).ok());
+
+    let hdr = {
+        let arena = cs.cabi_arena.lock().unwrap();
+        arena.header().ok()
+    };
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "wit_path": wit_path,
+            "wit_package": wit_report.as_ref().map(|r| r.package_name.clone()),
+            "wit_interfaces": wit_report.as_ref().map(|r| r.interfaces.clone()).unwrap_or_default(),
+            "wit_world_exports": wit_report.as_ref().map(|r| r.world_exports.clone()).unwrap_or_default(),
+            "mojo_component_abi_loaded": cs.cabi_mojo_ffi.has_component_abi_symbols(),
+            "mojo_lib_path": cs.cabi_mojo_ffi.loaded_path().map(|p| p.display().to_string()),
+            "arena_header": hdr.map(|h| json!({
+                "magic": format!("0x{:016x}", h.magic),
+                "abi_version": h.abi_version,
+                "arena_bytes": h.arena_bytes,
+                "bump_cursor": h.bump_cursor,
+                "alloc_count": h.alloc_count,
+                "free_count": h.free_count,
+                "generation_epoch": h.generation_epoch,
+            })),
+        })),
+    )
+}
+
+async fn handle_component_abi_dispatch(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<ComponentAbiDispatchHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let cs = &state.cognitive_substrate;
+    let metric_kind = match req.metric.as_deref().map(str::to_lowercase).as_deref() {
+        Some("dot") | Some("dot_product") => CABI_METRIC_DOT_PRODUCT,
+        _ => CABI_METRIC_COSINE,
+    };
+
+    let mut arena = cs.cabi_arena.lock().unwrap();
+    if arena
+        .header()
+        .map(|h| h.bump_cursor > (arena.capacity() as u32 * 3 / 4))
+        .unwrap_or(false)
+    {
+        let _ = arena.reset();
+    }
+
+    let desc_off = match arena.prepare_neural_route_descriptor(
+        &req.query,
+        &req.candidates,
+        req.num_candidates,
+        req.dim,
+        metric_kind,
+    ) {
+        Ok(off) => off,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid Canonical ABI descriptor: {}", e) })),
+            );
+        }
+    };
+
+    let (res, backend) = if cs.cabi_mojo_ffi.has_component_abi_symbols() {
+        match arena.route_via_mojo_ffi(&cs.cabi_mojo_ffi, desc_off) {
+            Ok(r) => (Ok(r), "mojo_component_abi"),
+            Err(_) => (arena.route_in_place(desc_off), "rust_canonical_abi_fallback"),
+        }
+    } else {
+        (arena.route_in_place(desc_off), "rust_canonical_abi")
+    };
+
+    match res {
+        Ok(route) => {
+            let scores = arena
+                .lift_f32_slice(route.scores_slice)
+                .map(|s| s.to_vec())
+                .unwrap_or_default();
+            let hdr = arena.header().ok();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "backend": backend,
+                    "best_index": route.best_index,
+                    "best_score": route.best_score,
+                    "evaluated_candidates": route.evaluated_candidates,
+                    "scores": scores,
+                    "bump_cursor": hdr.map(|h| h.bump_cursor),
+                    "generation_epoch": hdr.map(|h| h.generation_epoch),
+                })),
+            )
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("Component ABI dispatch failed: {}", e) })),
+        ),
+    }
+}
+
+async fn handle_pq_zk_attest_and_swap(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<PqZkAttestSwapHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let orig_wasm = match wat::parse_str(&req.original_wat) {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid original_wat: {}", e) })),
+            );
+        }
+    };
+    let patched_wasm = match wat::parse_str(&req.patched_wat) {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid patched_wat: {}", e) })),
+            );
+        }
+    };
+
+    let engine = &state.cognitive_substrate.pq_attestation_engine;
+    let envelope = match engine.mint_pq_zk_provenance(
+        &req.patch_id,
+        req.original_source.as_deref(),
+        req.patched_source.as_deref(),
+        Some(&orig_wasm),
+        &patched_wasm,
+    ) {
+        Ok(env) => env,
+        Err(e) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": e.to_string(),
+                    "code": "PQ_ZK_EQUIVALENCE_REJECTED",
+                    "hot_swapped": false,
+                })),
+            );
+        }
+    };
+
+    let trusted_vk = engine.pq_verifying_key();
+    let pq_algo = "ML-DSA-44+Ed25519";
+    let zk_root = envelope.zk_equivalence_proof.ast_merkle_root.clone();
+    let probe_count = envelope.zk_equivalence_proof.probe_count;
+    let patched_blake3 = envelope.patched_blake3.clone();
+
+    match state
+        .hot_wasm_loader
+        .hot_swap_atomic_with_provenance(
+            &req.adapter_id,
+            AdapterRole::Plugin,
+            &patched_wasm,
+            envelope,
+            trusted_vk,
+        )
+        .await
+    {
+        Ok(receipt) => (
+            StatusCode::OK,
+            Json(json!({
+                "hot_swapped": true,
+                "adapter_id": req.adapter_id,
+                "pq_algorithm": pq_algo,
+                "zk_proof_system": "Ristretto255-IPA-FiatShamir",
+                "zk_probe_count": probe_count,
+                "ast_merkle_root": zk_root,
+                "patched_blake3": patched_blake3,
+                "generation": receipt.active_generation,
+                "swap_duration_us": receipt.swap_duration_us,
+            })),
+        ),
+        Err(e) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": e.to_string(),
+                "code": "HOTSWAP_PROVENANCE_GATE_REJECTED",
+                "hot_swapped": false,
+            })),
+        ),
+    }
+}
+
+async fn handle_neural_pid_rl(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<NeuralPidRlHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let cs = &state.cognitive_substrate;
+    let sample = NeuralPidRlTelemetrySample {
+        thermal_c: req.thermal_c,
+        dthermal_dt: req.dthermal_dt,
+        mem_psi_pct: req.mem_psi_pct,
+        dmem_dt: req.dmem_dt,
+        cpu_load_pct: req.cpu_load_pct,
+        npu_freq_scale: req.npu_freq_scale,
+        token_pressure_ratio: req.token_pressure_ratio,
+        error_rate: req.error_rate,
+    };
+
+    let (train_report, mut weight_state) = {
+        let mut weights = cs.rl_neural_pid_weights.lock().unwrap();
+        let tr = req.train_batches.filter(|&b| b > 0).and_then(|b| {
+            train_neural_pid_rl_episode(b.min(16), &mut weights, 42).ok()
+        });
+        (tr, weights.clone())
+    };
+
+    let (policy, decision) = match HeadroomContextGovernor::build_policy_from_neural_pid(
+        &sample,
+        req.base_budget_tokens.max(128),
+        &mut weight_state,
+        Some(&MojoGovernorBridge::discover()),
+    ) {
+        Ok(res) => res,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Neural-PID RL step failed: {}", e) })),
+            );
+        }
+    };
+
+    {
+        let mut weights = cs.rl_neural_pid_weights.lock().unwrap();
+        *weights = weight_state;
+    }
+
+    let chunks: Vec<HeadroomContextChunk> = req
+        .chunks
+        .into_iter()
+        .map(|c| {
+            HeadroomContextChunk::new(
+                c.id,
+                c.source_path,
+                ContextChunkKind::ConversationTurn,
+                c.content,
+                c.importance_score,
+                c.turn_index,
+                c.embedding,
+            )
+        })
+        .collect();
+    let compaction = cs
+        .headroom_governor
+        .govern_context_with_neural_pid(&chunks, &policy, &decision);
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "rl_decision": decision,
+            "headroom_policy": policy,
+            "headroom_compaction": compaction,
+            "training_report": train_report,
+        })),
+    )
+}
+
+async fn handle_raft_lancedb_status(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+) -> (StatusCode, Json<Value>) {
+    match state.cognitive_substrate.ensure_lancedb_swarm().await {
+        Ok(swarm) => {
+            let st = swarm.status().await;
+            (StatusCode::OK, Json(serde_json::to_value(st).unwrap_or_default()))
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        ),
+    }
+}
+
+async fn handle_raft_lancedb_replicate(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<RaftLanceDbReplicateHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let swarm = match state.cognitive_substrate.ensure_lancedb_swarm().await {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            );
+        }
+    };
+
+    let path_id = req
+        .path_id
+        .unwrap_or_else(|| format!("ast-opt-{}", uuid::Uuid::new_v4().simple()));
+    let proposal = AstOptimizationProposal {
+        path_id: path_id.clone(),
+        ast_pattern: req.ast_pattern.clone(),
+        optimization_pass: req.optimization_pass,
+        speedup_ratio: req.speedup_ratio,
+        embedding: req.embedding,
+        partition: req.partition.clone(),
+        source_node_id: Some(swarm.node_id().to_string()),
+        timestamp_ms: None,
+    };
+
+    let receipt = match swarm.propose_ast_optimization(proposal).await {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Raft LanceDB replicate failed: {}", e) })),
+            );
+        }
+    };
+
+    let snapshot_info = if req.compact_and_snapshot {
+        match swarm.compact_and_snapshot().await {
+            Ok((pruned, bundle)) => Some(json!({
+                "pruned_log_entries": pruned,
+                "snapshot_version": bundle.version,
+                "bundle_blake3": bundle.bundle_blake3,
+                "fragments_count": bundle.fragments.len(),
+            })),
+            Err(e) => Some(json!({ "error": e.to_string() })),
+        }
+    } else {
+        None
+    };
+
+    let hits = swarm
+        .query_ast_vectors(AstVectorQueryRequest {
+            query_text: Some(req.query_text.unwrap_or(req.ast_pattern)),
+            query_vector: None,
+            top_k: req.top_k.max(1),
+            partition: Some(req.partition),
+            filter: None,
+            metric: Some(DistanceMetric::Cosine),
+            hybrid_alpha: Some(0.7),
+        })
+        .await
+        .unwrap_or_default();
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "commit_receipt": receipt,
+            "snapshot": snapshot_info,
+            "query_hits": hits,
+            "swarm_status": swarm.status().await,
+        })),
+    )
 }
 
 /// Executes cockpit control bridge actions routed to the new unified subsystems

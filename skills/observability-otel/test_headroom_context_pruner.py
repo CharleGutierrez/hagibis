@@ -13,6 +13,7 @@ Verifies:
 6. Thermal (>78.0 C) and memory PSI (>80.0%) budget shrink behavior.
 """
 
+import math
 import os
 import sys
 import unittest
@@ -27,7 +28,7 @@ from headroom_context_pruner import (
     cosine_similarity,
     estimate_structured_tokens,
 )
-from telemetry_governor_bridge import OtelSpanMetricsCollector
+from telemetry_governor_bridge import NeuralPidRlGovernor, OtelSpanMetricsCollector
 
 
 class TestHeadroomContextGovernor(unittest.TestCase):
@@ -225,6 +226,115 @@ class TestHeadroomContextGovernor(unittest.TestCase):
         self.assertIn("headroom.context.govern", span_names)
         self.assertTrue(last_span.attributes["headroom.pressure_triggered"])
         self.assertGreater(estimate_structured_tokens("fn x() -> u64 { 1 }", ContextChunkKind.AST_SYMBOL), 3)
+
+    def test_neural_pid_rl_preemptive_context_pruning_before_static_breach(self):
+        rl_gov = NeuralPidRlGovernor(force_fallback=True)
+        collector = OtelSpanMetricsCollector(window_size=50)
+
+        calm_sample = {
+            "thermal_c": 50.0,
+            "dthermal_dt": 0.0,
+            "mem_psi_pct": 40.0,
+            "dmem_dt": 0.0,
+            "cpu_load_pct": 22.0,
+            "npu_freq_scale": 0.95,
+            "token_pressure_ratio": 0.25,
+            "error_rate": 0.005,
+        }
+        calm_policy = HeadroomContextGovernor.build_policy_from_neural_pid(
+            calm_sample, neural_pid_governor=rl_gov, base_budget=8192
+        )
+        self.assertFalse(calm_policy.preemptive_triggered)
+        self.assertGreater(calm_policy.recommended_npu_freq_scale, 0.80)
+        calm_budget = HeadroomContextGovernor.compute_effective_budget(calm_policy)
+        self.assertFalse(calm_budget.preemptive_pruned)
+        self.assertEqual(calm_budget.effective_budget_tokens, 8192)
+
+        # Rising ramp strictly below static 78C/82C and 80% thresholds
+        ramp_sample = {
+            "thermal_c": 73.0,
+            "dthermal_dt": 4.8,
+            "mem_psi_pct": 72.0,
+            "dmem_dt": 7.5,
+            "cpu_load_pct": 84.0,
+            "npu_freq_scale": 0.92,
+            "token_pressure_ratio": 0.78,
+            "error_rate": 0.02,
+        }
+        rl_gov.reset_episode_state()
+        preempt_policy = HeadroomContextGovernor.build_policy_from_neural_pid(
+            ramp_sample, neural_pid_governor=rl_gov, base_budget=8192
+        )
+        self.assertTrue(preempt_policy.preemptive_triggered)
+        self.assertGreaterEqual(preempt_policy.preemptive_prune_ratio, 0.18)
+        self.assertLessEqual(preempt_policy.recommended_npu_freq_scale, 0.75)
+        self.assertGreater(preempt_policy.target_headroom_ratio, 0.15)
+
+        chunks = [
+            ContextChunk(
+                id="pin-core",
+                source_path="CLAUDE.md",
+                kind=ContextChunkKind.PINNED_CONSTRAINT,
+                content="Preserve invariant constraints.",
+                importance_score=1.0,
+                turn_index=1,
+            )
+        ] + [
+            ContextChunk(
+                id=f"ctx-{i}",
+                source_path=f"src/mod_{i}.rs",
+                kind=ContextChunkKind.AST_SYMBOL,
+                content=(
+                    f"pub fn kernel_step_{i}(x: f64) -> f64 {{\n"
+                    + (f"    let v = x * {i + 1}.0 + 0.5;\n" * 14)
+                    + "    v\n}\n"
+                ),
+                importance_score=0.45 + (i % 5) * 0.08,
+                turn_index=i + 2,
+                embedding=[math.cos(i + 1.0), math.sin(i + 1.0), 0.25, 0.1],
+            )
+            for i in range(18)
+        ]
+
+        # Ensure baseline total tokens fit inside calm 8192 budget, while preemptive shrink triggers compaction
+        base_policy = HeadroomPolicy(max_context_tokens=1600, target_headroom_ratio=0.15, semantic_dedup_threshold=0.98)
+        calm_res = self.governor.govern_context(chunks, base_policy)
+        preempt_res = self.governor.govern_context(
+            chunks,
+            base_policy,
+            collector=collector,
+            neural_pid_governor=rl_gov,
+            telemetry_sample=ramp_sample,
+        )
+        self.assertTrue(preempt_res.preemptive_pruned)
+        self.assertTrue(preempt_res.pressure_report.preemptive_pruned)
+        self.assertTrue(preempt_res.pressure_report.pressure_triggered)
+        self.assertFalse(preempt_res.pressure_report.thermal_triggered)
+        self.assertFalse(preempt_res.pressure_report.memory_psi_triggered)
+        self.assertLess(preempt_res.pressure_report.effective_budget_tokens, calm_res.pressure_report.effective_budget_tokens)
+        self.assertLessEqual(preempt_res.final_tokens, calm_res.final_tokens)
+        self.assertLessEqual(preempt_res.npu_freq_scale, 0.75)
+        self.assertGreater(len(preempt_res.lancedb_prune_ids), len(calm_res.lancedb_prune_ids))
+
+        manifest = preempt_res.to_lancedb_prune_manifest()
+        self.assertTrue(manifest["preemptive_pruned"])
+        self.assertLessEqual(manifest["npu_freq_scale"], 0.75)
+
+        with collector._lock:
+            last_span = collector._spans[-1]
+        self.assertTrue(last_span.attributes["headroom.preemptive_pruned"])
+        self.assertLessEqual(last_span.attributes["headroom.npu_freq_scale"], 0.75)
+
+        # Also exercise reactive LanceDB record governance mode
+        records = [c.to_lancedb_record() for c in chunks]
+        ldb_res = self.governor.govern_lancedb_records(
+            records,
+            base_policy,
+            neural_pid_governor=rl_gov,
+            telemetry_sample=ramp_sample,
+        )
+        self.assertTrue(ldb_res.preemptive_pruned)
+        self.assertGreater(len(ldb_res.lancedb_prune_ids), 0)
 
 
 if __name__ == "__main__":

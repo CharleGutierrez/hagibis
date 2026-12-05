@@ -37,6 +37,11 @@ use crate::consensus_mediated_mesh_coordinator::{
     AppendEntriesRequest, AppendEntriesResponse, ConsensusMediatedMeshCoordinator,
     PeerConsensusTransport, RequestVoteRequest, RequestVoteResponse,
 };
+use crate::lancedb_raft_swarm::{
+    AstOptimizationCommitReceipt, AstOptimizationProposal, AstVectorHit, AstVectorQueryRequest,
+    LanceDbRaftSwarmNode,
+};
+use hgb_storage::lancedb_vector_engine::LanceDatasetSnapshotBundle;
 use crate::distributed_raft_state_machine::RaftRole;
 use crate::distributed_vector_fabric::{
     blake3_hash, simd_cosine_similarity, to_hex_string, DistanceMetric, LanceDbShard,
@@ -1039,6 +1044,7 @@ pub struct CognitionMeshRouter {
     replicated_vectors: Arc<AsyncRwLock<HashMap<String, ShardVectorUpsertPayload>>>,
     failure_snapshots: Arc<AsyncRwLock<HashMap<String, FailureSnapshotPayload>>>,
     lamport_clock: Arc<AtomicU64>,
+    lancedb_swarm: Arc<AsyncRwLock<Option<Arc<LanceDbRaftSwarmNode>>>>,
 }
 
 impl CognitionMeshRouter {
@@ -1099,6 +1105,7 @@ impl CognitionMeshRouter {
             replicated_vectors: Arc::new(AsyncRwLock::new(HashMap::new())),
             failure_snapshots: Arc::new(AsyncRwLock::new(HashMap::new())),
             lamport_clock: Arc::new(AtomicU64::new(0)),
+            lancedb_swarm: Arc::new(AsyncRwLock::new(None)),
         })
     }
 
@@ -1157,6 +1164,100 @@ impl CognitionMeshRouter {
 
     pub async fn consensus_coordinator(&self) -> Option<Arc<ConsensusMediatedMeshCoordinator>> {
         self.consensus_coordinator.read().await.clone()
+    }
+
+    /// Attaches a `LanceDbRaftSwarmNode` for Raft-replicated AST optimization vector storage over disk LanceDB
+    pub async fn attach_lancedb_swarm(&self, swarm: Arc<LanceDbRaftSwarmNode>) {
+        let mut guard = self.lancedb_swarm.write().await;
+        *guard = Some(swarm);
+    }
+
+    /// Returns the attached `LanceDbRaftSwarmNode`, if configured
+    pub async fn lancedb_swarm(&self) -> Option<Arc<LanceDbRaftSwarmNode>> {
+        self.lancedb_swarm.read().await.clone()
+    }
+
+    /// Proposes and replicates a learned AST optimization path & embedding through the attached
+    /// `LanceDbRaftSwarmNode`, persisting into every quorum node's disk `LanceDbVectorEngine`.
+    pub async fn sync_ast_optimization_with_lancedb_swarm(
+        &self,
+        path_id: impl Into<String>,
+        ast_pattern: impl Into<String>,
+        optimization_pass: impl Into<String>,
+        speedup_ratio: f64,
+        partition: impl Into<String>,
+    ) -> Result<AstOptimizationCommitReceipt> {
+        let swarm = self.lancedb_swarm().await.ok_or_else(|| {
+            MeshError::InvalidState("No LanceDbRaftSwarmNode attached to CognitionMeshRouter".to_string())
+        })?;
+        let ast_pattern = ast_pattern.into();
+        let optimization_pass = optimization_pass.into();
+        let embedding = compute_ast_embedding(
+            &format!("{optimization_pass} {ast_pattern}"),
+            swarm.vector_dimension(),
+        );
+        swarm
+            .propose_ast_optimization(AstOptimizationProposal {
+                path_id: path_id.into(),
+                ast_pattern,
+                optimization_pass,
+                speedup_ratio,
+                embedding: Some(embedding),
+                partition: partition.into(),
+                source_node_id: Some(self.config.node_id.clone()),
+                timestamp_ms: Some(now_epoch_ms()),
+            })
+            .await
+    }
+
+    /// Executes a semantic k-NN query against the attached `LanceDbRaftSwarmNode`'s live LanceDB store.
+    pub async fn query_lancedb_swarm_ast_vectors(
+        &self,
+        query_text: &str,
+        top_k: usize,
+        partition: Option<String>,
+    ) -> Result<Vec<AstVectorHit>> {
+        let swarm = self.lancedb_swarm().await.ok_or_else(|| {
+            MeshError::InvalidState("No LanceDbRaftSwarmNode attached to CognitionMeshRouter".to_string())
+        })?;
+        swarm
+            .query_ast_vectors(AstVectorQueryRequest {
+                query_text: Some(query_text.to_string()),
+                query_vector: None,
+                top_k,
+                partition,
+                filter: None,
+                metric: None,
+                hybrid_alpha: Some(0.75),
+            })
+            .await
+    }
+
+    /// Exports a BLAKE3-authenticated `LanceDatasetSnapshotBundle` from the attached swarm node.
+    pub async fn export_lancedb_swarm_snapshot_bundle(
+        &self,
+    ) -> Result<LanceDatasetSnapshotBundle> {
+        let swarm = self.lancedb_swarm().await.ok_or_else(|| {
+            MeshError::InvalidState("No LanceDbRaftSwarmNode attached to CognitionMeshRouter".to_string())
+        })?;
+        swarm
+            .lancedb()
+            .export_snapshot_bundle()
+            .map_err(|e| MeshError::InvalidState(format!("LanceDB snapshot export failed: {e}")))
+    }
+
+    /// Validates and atomically installs a `LanceDatasetSnapshotBundle` onto the attached swarm node.
+    pub async fn import_lancedb_swarm_snapshot_bundle(
+        &self,
+        bundle: &LanceDatasetSnapshotBundle,
+    ) -> Result<usize> {
+        let swarm = self.lancedb_swarm().await.ok_or_else(|| {
+            MeshError::InvalidState("No LanceDbRaftSwarmNode attached to CognitionMeshRouter".to_string())
+        })?;
+        swarm
+            .lancedb()
+            .install_snapshot_bundle(bundle)
+            .map_err(|e| MeshError::InvalidState(format!("LanceDB snapshot install failed: {e}")))
     }
 
     /// Registers a peer's logical node ID -> TCP endpoint mapping and returns a `TcpConsensusTransport`

@@ -2400,9 +2400,11 @@ pub use spsc_ring_buffer::{
 // Strategic Upgrade: Mojo Adaptive PID Governor Hardware Bridge (Pillars 3 & 4)
 pub mod mojo_governor_bridge;
 pub use mojo_governor_bridge::{
-    global_mojo_governor, mojo_evaluate_governor, mojo_pid_step,
-    ArHysteresisState, ArHysteresisStepResult, MojoGovernorAction, MojoGovernorBridge,
-    MojoTuningDecision,
+    eval_neural_pid_rl_step, global_mojo_governor, mojo_evaluate_governor, mojo_pid_step,
+    train_neural_pid_rl_episode, ArHysteresisState, ArHysteresisStepResult, MojoGovernorAction,
+    MojoGovernorBridge, MojoTuningDecision, NeuralPidRlDecision, NeuralPidRlEpisodeReport,
+    NeuralPidRlTelemetrySample, NeuralPidRlTrainMetrics, NeuralPidRlWeightState,
+    RL_OUT_METRICS_LEN, RL_STATE_LEN, RL_TRAIN_METRICS_LEN, RL_WEIGHTS_LEN, RL_WEIGHTS_MAGIC,
 };
 
 // Enterprise Microsoft Power Platform Cognitive Control Plane Bridge

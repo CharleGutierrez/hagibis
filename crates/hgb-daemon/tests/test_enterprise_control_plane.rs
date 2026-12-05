@@ -2225,5 +2225,144 @@ async fn test_unified_cognitive_substrate_all_pillars_and_plugins_live_e2e() {
     assert!(next_pkt.vector_fabric.local_vectors >= 1);
     assert!(next_pkt.bft_consensus.workflows_coexecuted >= 1);
 
+    // 10. WASI 0.2 Component Model Canonical ABI Zero-Copy Dispatch
+    let cabi_status: Value = client
+        .get(format!("{}/api/v1/component-abi/status", base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cabi_status["wit_package"], "hagibis:component-model@0.2.0");
+
+    let cabi_res: Value = client
+        .post(format!("{}/api/v1/component-abi/dispatch", base_url))
+        .json(&json!({
+            "query": [1.0, 0.0, 0.0, 0.0],
+            "candidates": [
+                0.0, 1.0, 0.0, 0.0,
+                0.98, 0.02, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0
+            ],
+            "num_candidates": 3,
+            "dim": 4,
+            "metric": "cosine"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cabi_res["best_index"], 1);
+    assert!(cabi_res["best_score"].as_f64().unwrap() > 0.99);
+
+    // 11. Quantum-Resistant (ML-DSA-44 + Ed25519) & Ristretto255 ZK Equivalence Hot-Swap Gate
+    let equiv_swap: Value = client
+        .post(format!("{}/api/v1/autopoietic/pq-zk-attest-swap", base_url))
+        .json(&json!({
+            "adapter_id": "e2e-pq-zk-adapter",
+            "original_source": "pub fn kernel_eval(x: i32) -> i32 { x * 2 + 1 }",
+            "patched_source": "pub fn kernel_eval(v: i32) -> i32 { let doubled = v + v; doubled + 1 }",
+            "original_wat": "(module (func (export \"hgb_health_check\") (result i32) (i32.const 0)))",
+            "patched_wat": "(module (func (export \"hgb_health_check\") (result i32) (i32.sub (i32.const 5) (i32.const 5))))"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(equiv_swap["hot_swapped"], true);
+    assert_eq!(equiv_swap["pq_algorithm"], "ML-DSA-44+Ed25519");
+
+    let divergent_resp = client
+        .post(format!("{}/api/v1/autopoietic/pq-zk-attest-swap", base_url))
+        .json(&json!({
+            "adapter_id": "e2e-pq-zk-adapter",
+            "original_source": "pub fn kernel_eval(x: i32) -> i32 { x + 1 }",
+            "patched_source": "pub fn kernel_eval(x: i32) -> i32 { x + 999 }",
+            "original_wat": "(module (func (export \"hgb_health_check\") (result i32) (i32.const 0)))",
+            "patched_wat": "(module (func (export \"hgb_health_check\") (result i32) (i32.const 1)))"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(divergent_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 12. RL-Trained Hybrid Neural-PID Governor + Preemptive Headroom Pruning
+    let rl_res: Value = client
+        .post(format!("{}/api/v1/governor/neural-pid-rl", base_url))
+        .json(&json!({
+            "thermal_c": 76.5,
+            "dthermal_dt": 2.4,
+            "mem_psi_pct": 74.0,
+            "dmem_dt": 3.5,
+            "cpu_load_pct": 82.0,
+            "npu_freq_scale": 1.0,
+            "token_pressure_ratio": 0.85,
+            "error_rate": 0.08,
+            "base_budget_tokens": 512,
+            "chunks": [
+                {
+                    "id": "rl-c1",
+                    "source_path": "src/main.rs",
+                    "kind": "pinned",
+                    "content": "fn critical_invariant() {}",
+                    "importance_score": 0.99,
+                    "turn_index": 1
+                },
+                {
+                    "id": "rl-c2",
+                    "source_path": "logs/old.txt",
+                    "kind": "tool",
+                    "content": "verbose stale diagnostic trace output repeating many redundant tokens over the context window",
+                    "importance_score": 0.15,
+                    "turn_index": 1
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let freq_scale = rl_res["rl_decision"]["target_npu_freq_scale"].as_f64().unwrap();
+    assert!(freq_scale > 0.0 && freq_scale < 1.0);
+    assert!(rl_res["rl_decision"]["preemptive_triggered"].as_bool().unwrap());
+
+    // 13. Distributed Raft + Disk LanceDB Swarm Vector Consensus
+    let raft_res: Value = client
+        .post(format!("{}/api/v1/mesh/raft-lancedb/replicate", base_url))
+        .json(&json!({
+            "ast_pattern": "for_loop_invariant_hoist",
+            "optimization_pass": "licm_simd_promote",
+            "speedup_ratio": 2.15,
+            "partition": "ast_opt",
+            "compact_and_snapshot": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(raft_res["commit_receipt"]["log_index"].as_u64().unwrap() >= 1);
+    assert!(raft_res["commit_receipt"]["lancedb_record_count"].as_u64().unwrap() >= 1);
+    assert!(!raft_res["snapshot"]["bundle_blake3"].as_str().unwrap().is_empty());
+    assert!(!raft_res["query_hits"].as_array().unwrap().is_empty());
+
     let _ = std::fs::remove_file(&state.zero_copy_shm_server.descriptor().ring_path);
 }

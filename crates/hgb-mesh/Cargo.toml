@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 hgb-core = { path = "../hgb-core" }
+hgb-storage = { path = "../hgb-storage" }
 tokio = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }

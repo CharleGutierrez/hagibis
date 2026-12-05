@@ -32,6 +32,15 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use syn::visit::Visit;
+use wasmparser::Validator;
+
+use crate::pq_dilithium::{
+    HybridPqSignature, HybridPqSigningKey, HybridPqVerifyingKey, PqCryptoError,
+};
+use crate::zk_semantic_equivalence::{
+    ZkEquivalenceError, ZkSemanticEquivalenceProof, ZkSemanticEquivalenceProver,
+    ZkSemanticEquivalenceVerifier,
+};
 
 // ==============================================================================
 // 1. Errors & Status Types
@@ -77,6 +86,15 @@ pub enum AttestationError {
 
     #[error("Ed25519 cryptographic error: {0}")]
     Ed25519(String),
+
+    #[error("Post-quantum cryptographic error: {0}")]
+    PostQuantum(#[from] PqCryptoError),
+
+    #[error("Zero-knowledge semantic equivalence error: {0}")]
+    ZkEquivalence(#[from] ZkEquivalenceError),
+
+    #[error("WASM bytecode hash mismatch: expected {expected}, got {actual}")]
+    WasmDigestMismatch { expected: String, actual: String },
 }
 
 // ==============================================================================
@@ -613,9 +631,77 @@ pub struct DeterministicPatchReceipt {
     pub audit_signature: String,
 }
 
+/// Portable quantum-resistant + zero-knowledge provenance envelope attached to
+/// autonomous AST patches and compiled WASM modules before daemon hot-swap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortablePatchProvenanceEnvelope {
+    pub patch_id: String,
+    pub orig_blake3: String,
+    pub patched_blake3: String,
+    pub ast_merkle_root: String,
+    pub signer_identity: String,
+    pub timestamp_secs: i64,
+    pub pq_signature: HybridPqSignature,
+    pub pq_public_key: HybridPqVerifyingKey,
+    pub zk_equivalence_proof: ZkSemanticEquivalenceProof,
+}
+
+impl PortablePatchProvenanceEnvelope {
+    /// Canonical domain-separated signing payload binding metadata, WASM hashes,
+    /// AST Merkle root, PQ verifying key fingerprint, and ZK proof digest.
+    pub fn signing_payload(&self) -> Vec<u8> {
+        let mut hasher = Blake3Hasher::new();
+        hasher.update(b"HAGIBIS_PORTABLE_PATCH_PROVENANCE_V1:");
+        hasher.update(&(self.patch_id.len() as u64).to_le_bytes());
+        hasher.update(self.patch_id.as_bytes());
+        hasher.update(self.orig_blake3.as_bytes());
+        hasher.update(self.patched_blake3.as_bytes());
+        hasher.update(self.ast_merkle_root.as_bytes());
+        hasher.update(&(self.signer_identity.len() as u64).to_le_bytes());
+        hasher.update(self.signer_identity.as_bytes());
+        hasher.update(&self.timestamp_secs.to_le_bytes());
+        hasher.update(self.pq_public_key.fingerprint_blake3().as_bytes());
+        hasher.update(&self.zk_equivalence_proof.proof_digest());
+        hasher.finalize().as_bytes().to_vec()
+    }
+
+    pub fn verify(
+        &self,
+        patched_wasm: &[u8],
+        trusted_vk: Option<&HybridPqVerifyingKey>,
+    ) -> Result<(), AttestationError> {
+        AttestationEngine::verify_pq_zk_provenance(self, patched_wasm, trusted_vk)
+    }
+}
+
+fn normalize_and_validate_wasm(wasm_bytes_or_wat: &[u8]) -> Result<Vec<u8>, AttestationError> {
+    let trimmed_start = wasm_bytes_or_wat
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(0);
+    let trimmed = &wasm_bytes_or_wat[trimmed_start..];
+    let wasm_bytes = if trimmed.starts_with(b"(module")
+        || trimmed.starts_with(b";;")
+        || trimmed.starts_with(b"(component")
+    {
+        wat::parse_bytes(wasm_bytes_or_wat)
+            .map_err(|e| AttestationError::ZkEquivalence(ZkEquivalenceError::WasmInspection(e.to_string())))?
+            .to_vec()
+    } else {
+        wasm_bytes_or_wat.to_vec()
+    };
+
+    Validator::new()
+        .validate_all(&wasm_bytes)
+        .map_err(|e| AttestationError::ZkEquivalence(ZkEquivalenceError::WasmInspection(e.to_string())))?;
+
+    Ok(wasm_bytes)
+}
+
 pub struct AttestationEngine {
     signing_key: SigningKey,
     verifying_key: VerifyingKey,
+    pq_signing_key: HybridPqSigningKey,
     identity: String,
     static_analyzer: PatchStaticAnalyzer,
 }
@@ -623,9 +709,24 @@ pub struct AttestationEngine {
 impl AttestationEngine {
     pub fn from_signing_key(signing_key: SigningKey, identity: String) -> Self {
         let verifying_key = signing_key.verifying_key();
+        let pq_signing_key =
+            HybridPqSigningKey::from_ed25519_signing_key(SigningKey::from_bytes(&signing_key.to_bytes()));
         Self {
             signing_key,
             verifying_key,
+            pq_signing_key,
+            identity,
+            static_analyzer: PatchStaticAnalyzer::with_default_policy(),
+        }
+    }
+
+    pub fn from_hybrid_key(pq_signing_key: HybridPqSigningKey, identity: String) -> Self {
+        let signing_key = SigningKey::from_bytes(&pq_signing_key.ed25519_signing_key().to_bytes());
+        let verifying_key = signing_key.verifying_key();
+        Self {
+            signing_key,
+            verifying_key,
+            pq_signing_key,
             identity,
             static_analyzer: PatchStaticAnalyzer::with_default_policy(),
         }
@@ -633,10 +734,17 @@ impl AttestationEngine {
 
     pub fn generate_random(identity: String) -> Self {
         let mut secret = [0u8; 32];
+        let mut ml_dsa_seed = [0u8; 32];
         let mut f = File::open("/dev/urandom").expect("access /dev/urandom for crypto keys");
         f.read_exact(&mut secret).expect("read 32 random bytes for ed25519");
+        f.read_exact(&mut ml_dsa_seed).expect("read 32 random bytes for ML-DSA-44");
         let signing_key = SigningKey::from_bytes(&secret);
-        Self::from_signing_key(signing_key, identity)
+        let hybrid = HybridPqSigningKey::from_ed25519_and_ml_dsa_seed(signing_key, &ml_dsa_seed);
+        Self::from_hybrid_key(hybrid, identity)
+    }
+
+    pub fn pq_verifying_key(&self) -> HybridPqVerifyingKey {
+        self.pq_signing_key.verifying_key()
     }
 
     pub fn public_key_hex(&self) -> String {
@@ -764,6 +872,153 @@ impl AttestationEngine {
             violations,
             audit_signature: hex::encode(receipt_sig.to_bytes()),
         })
+    }
+
+    /// Mint a portable post-quantum (ML-DSA-44 + Ed25519) and zero-knowledge semantic
+    /// equivalence provenance envelope for an autonomous AST patch and/or WASM binary.
+    pub fn mint_pq_zk_provenance(
+        &self,
+        patch_id: &str,
+        original_source: Option<&str>,
+        patched_source: Option<&str>,
+        original_wasm: Option<&[u8]>,
+        patched_wasm: &[u8],
+    ) -> Result<PortablePatchProvenanceEnvelope, AttestationError> {
+        if let Some(src) = patched_source {
+            let violations = self.static_analyzer.analyze_source(src)?;
+            let critical_or_high: Vec<_> = violations
+                .into_iter()
+                .filter(|v| v.severity == ViolationSeverity::Critical || v.severity == ViolationSeverity::High)
+                .collect();
+            if !critical_or_high.is_empty() {
+                return Err(AttestationError::SecurityViolation {
+                    violations_count: critical_or_high.len(),
+                    details: critical_or_high,
+                });
+            }
+        }
+
+        let patched_wasm_bin = normalize_and_validate_wasm(patched_wasm)?;
+        let patched_blake3 = blake3::hash(&patched_wasm_bin).to_hex().to_string();
+
+        let orig_wasm_bin = match original_wasm {
+            Some(bytes) => Some(normalize_and_validate_wasm(bytes)?),
+            None => None,
+        };
+
+        let zk_equivalence_proof = match (original_source, patched_source, orig_wasm_bin.as_deref()) {
+            (Some(s0), Some(s1), Some(w0)) => {
+                ZkSemanticEquivalenceProver::prove_rust_ast_and_wasm(s0, s1, w0, &patched_wasm_bin)?
+            }
+            (Some(s0), Some(s1), None) => {
+                ZkSemanticEquivalenceProver::prove_rust_ast(s0, s1, Some(&patched_wasm_bin))?
+            }
+            (_, _, Some(w0)) => {
+                ZkSemanticEquivalenceProver::prove_wasm(w0, &patched_wasm_bin)?
+            }
+            _ => {
+                return Err(AttestationError::ZkEquivalence(
+                    ZkEquivalenceError::WasmInspection(
+                        "Cannot mint ZK equivalence proof without original source or original WASM".to_string(),
+                    ),
+                ))
+            }
+        };
+
+        let orig_blake3 = match orig_wasm_bin {
+            Some(ref w0) => blake3::hash(w0).to_hex().to_string(),
+            None => blake3::hash(original_source.unwrap_or_default().as_bytes())
+                .to_hex()
+                .to_string(),
+        };
+
+        let ast_merkle_root = zk_equivalence_proof.ast_merkle_root.clone();
+        let timestamp_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let pq_public_key = self.pq_signing_key.verifying_key();
+
+        let placeholder_sig = HybridPqSignature {
+            domain: String::new(),
+            ml_dsa_44: crate::pq_dilithium::MlDsa44Signature::from_bytes(&[
+                0u8; crate::pq_dilithium::MLDSA44_SIGNATURE_BYTES
+            ])?,
+            ed25519_sig: vec![0u8; 64],
+        };
+
+        let mut envelope = PortablePatchProvenanceEnvelope {
+            patch_id: patch_id.to_string(),
+            orig_blake3,
+            patched_blake3,
+            ast_merkle_root,
+            signer_identity: self.identity.clone(),
+            timestamp_secs,
+            pq_signature: placeholder_sig,
+            pq_public_key,
+            zk_equivalence_proof,
+        };
+
+        let payload = envelope.signing_payload();
+        envelope.pq_signature = self.pq_signing_key.sign(&payload)?;
+        Ok(envelope)
+    }
+
+    /// Convenience wrapper for pure WASM-to-WASM PQ/ZK provenance minting.
+    pub fn mint_pq_zk_provenance_for_wasm(
+        &self,
+        patch_id: &str,
+        original_wasm: &[u8],
+        patched_wasm: &[u8],
+    ) -> Result<PortablePatchProvenanceEnvelope, AttestationError> {
+        self.mint_pq_zk_provenance(patch_id, None, None, Some(original_wasm), patched_wasm)
+    }
+
+    /// Verify WASM digest binding, ML-DSA-44 + Ed25519 hybrid signature, optional trusted key pinning,
+    /// and Ristretto255 zero-knowledge semantic equivalence proof.
+    pub fn verify_pq_zk_provenance(
+        envelope: &PortablePatchProvenanceEnvelope,
+        patched_wasm: &[u8],
+        trusted_vk: Option<&HybridPqVerifyingKey>,
+    ) -> Result<(), AttestationError> {
+        let patched_wasm_bin = normalize_and_validate_wasm(patched_wasm)?;
+        let actual_hash = blake3::hash(&patched_wasm_bin).to_hex().to_string();
+
+        if envelope.patched_blake3 != actual_hash {
+            return Err(AttestationError::WasmDigestMismatch {
+                expected: envelope.patched_blake3.clone(),
+                actual: actual_hash,
+            });
+        }
+        if envelope.zk_equivalence_proof.patched_wasm_blake3 != actual_hash {
+            return Err(AttestationError::WasmDigestMismatch {
+                expected: envelope.zk_equivalence_proof.patched_wasm_blake3.clone(),
+                actual: actual_hash,
+            });
+        }
+        if envelope.ast_merkle_root != envelope.zk_equivalence_proof.ast_merkle_root {
+            return Err(AttestationError::MerkleProofMismatch {
+                expected_root: envelope.ast_merkle_root.clone(),
+                calculated_root: envelope.zk_equivalence_proof.ast_merkle_root.clone(),
+            });
+        }
+
+        if let Some(expected_vk) = trusted_vk {
+            if &envelope.pq_public_key != expected_vk {
+                return Err(AttestationError::SignatureVerification(
+                    "Envelope PQ verifying key does not match trusted daemon verifying key".to_string(),
+                ));
+            }
+        }
+
+        let payload = envelope.signing_payload();
+        envelope
+            .pq_public_key
+            .verify(&payload, &envelope.pq_signature)
+            .map_err(|e| AttestationError::SignatureVerification(e.to_string()))?;
+
+        ZkSemanticEquivalenceVerifier::verify(&envelope.zk_equivalence_proof)?;
+        Ok(())
     }
 }
 

@@ -22,6 +22,12 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
+use crate::error::Result;
+use crate::mojo_governor_bridge::{
+    global_mojo_governor, MojoGovernorBridge, NeuralPidRlDecision, NeuralPidRlTelemetrySample,
+    NeuralPidRlWeightState,
+};
+
 /// Classification of a context window chunk
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ContextChunkKind {
@@ -96,6 +102,41 @@ impl Default for HeadroomPolicy {
     }
 }
 
+impl HeadroomPolicy {
+    /// Builds a `HeadroomPolicy` calibrated by Actor-Critic Neural-PID RL guidance.
+    /// When `decision.preemptive_triggered` is active, tightens `max_context_tokens`,
+    /// `target_headroom_ratio`, and `pressure_shrink_factor` proactively before static breaches.
+    pub fn from_neural_pid_rl(
+        base_budget: usize,
+        decision: &NeuralPidRlDecision,
+        thermal_c: f32,
+        memory_psi_pct: f32,
+    ) -> Self {
+        let base = Self {
+            max_context_tokens: base_budget.max(128),
+            thermal_c,
+            memory_psi_pct,
+            ..Self::default()
+        };
+        base.with_neural_pid_guidance(decision)
+    }
+
+    /// Returns a copy of this policy tightened by Neural-PID RL guidance.
+    pub fn with_neural_pid_guidance(&self, decision: &NeuralPidRlDecision) -> Self {
+        let mut next = self.clone();
+        if decision.preemptive_triggered {
+            let prune = decision.target_context_prune_ratio.clamp(0.0, 0.70);
+            let shrink = (1.0 - prune).clamp(0.25, 1.0) as f32;
+            next.max_context_tokens =
+                ((self.max_context_tokens as f64) * (shrink as f64)).round().max(128.0) as usize;
+            next.target_headroom_ratio =
+                ((self.target_headroom_ratio as f64) + 0.50 * prune).clamp(0.15, 0.80) as f32;
+            next.pressure_shrink_factor = self.pressure_shrink_factor.min(shrink).clamp(0.15, 1.0);
+        }
+        next
+    }
+}
+
 /// Disposition chosen for a governed chunk
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContextDisposition {
@@ -123,6 +164,11 @@ pub struct HeadroomPressureReport {
     pub thermal_triggered: bool,
     pub memory_psi_triggered: bool,
     pub applied_shrink_factor: f32,
+    pub preemptive_pruned: bool,
+    pub recommended_npu_freq_scale: f32,
+    pub rl_state_value: f64,
+    pub applied_prune_ratio: f32,
+    pub throttle_risk_prob: f64,
 }
 
 /// Final outcome emitted by `HeadroomContextGovernor::govern_context`
@@ -139,32 +185,109 @@ pub struct HeadroomCompactionResult {
     pub pressure_report: HeadroomPressureReport,
     pub context_merkle_digest: String,
     pub governed_at_iso: String,
+    pub recommended_npu_freq_scale: f32,
+    pub rl_state_value: f64,
+    pub preemptive_pruned: bool,
 }
 
 /// Dynamic Memory & Context Window Governor
 #[derive(Debug, Default, Clone)]
-pub struct HeadroomContextGovernor;
+pub struct HeadroomContextGovernor {
+    neural_pid_guidance: Option<NeuralPidRlDecision>,
+}
 
 impl HeadroomContextGovernor {
     pub fn new() -> Self {
-        Self
+        Self {
+            neural_pid_guidance: None,
+        }
+    }
+
+    /// Constructs a governor configured with Actor-Critic Hybrid Neural-PID RL guidance,
+    /// enabling preemptive context pruning and surfacing `recommended_npu_freq_scale`.
+    pub fn with_neural_pid_rl(decision: NeuralPidRlDecision) -> Self {
+        Self {
+            neural_pid_guidance: Some(decision),
+        }
+    }
+
+    /// Evaluates `sample` through the Actor-Critic Neural-PID bridge and returns a governor
+    /// armed with the resulting preemptive guidance.
+    pub fn with_neural_pid_telemetry(
+        sample: &NeuralPidRlTelemetrySample,
+        weight_state: &mut NeuralPidRlWeightState,
+        bridge: Option<&MojoGovernorBridge>,
+    ) -> Result<Self> {
+        let gov = bridge.unwrap_or_else(|| global_mojo_governor());
+        let decision = gov.eval_neural_pid_rl_step(sample, weight_state, 2.0, 0.5, 1.0, 0.68, 0.25)?;
+        Ok(Self::with_neural_pid_rl(decision))
+    }
+
+    /// Evaluates `sample` and returns both a tightened `HeadroomPolicy` and the underlying
+    /// `NeuralPidRlDecision` before static `78C/82C` or `80%` thresholds breach.
+    pub fn build_policy_from_neural_pid(
+        sample: &NeuralPidRlTelemetrySample,
+        base_budget: usize,
+        weight_state: &mut NeuralPidRlWeightState,
+        bridge: Option<&MojoGovernorBridge>,
+    ) -> Result<(HeadroomPolicy, NeuralPidRlDecision)> {
+        let gov = bridge.unwrap_or_else(|| global_mojo_governor());
+        let decision = gov.eval_neural_pid_rl_step(sample, weight_state, 2.0, 0.5, 1.0, 0.68, 0.25)?;
+        let policy = HeadroomPolicy::from_neural_pid_rl(
+            base_budget,
+            &decision,
+            sample.thermal_c as f32,
+            sample.mem_psi_pct as f32,
+        );
+        Ok((policy, decision))
+    }
+
+    pub fn neural_pid_guidance(&self) -> Option<&NeuralPidRlDecision> {
+        self.neural_pid_guidance.as_ref()
     }
 
     /// Computes effective context budget & target retained ceiling under current thermal/PSI state
     pub fn compute_effective_budget(policy: &HeadroomPolicy) -> HeadroomPressureReport {
+        Self::compute_effective_budget_with_rl(policy, None)
+    }
+
+    /// Computes effective context budget & target retained ceiling incorporating optional
+    /// Actor-Critic Neural-PID preemptive pruning & NPU scaling guidance.
+    pub fn compute_effective_budget_with_rl(
+        policy: &HeadroomPolicy,
+        guidance: Option<&NeuralPidRlDecision>,
+    ) -> HeadroomPressureReport {
         let memory_psi_triggered = policy.memory_psi_pct > 80.0;
         let thermal_triggered = policy.thermal_c > 78.0;
-        let pressure_triggered = memory_psi_triggered || thermal_triggered;
+        let preemptive_pruned = guidance.is_some_and(|g| g.preemptive_triggered);
+        let pressure_triggered = memory_psi_triggered || thermal_triggered || preemptive_pruned;
 
-        let applied_shrink_factor = if pressure_triggered {
-            policy.pressure_shrink_factor.clamp(0.15, 1.0)
+        let prune_ratio = guidance
+            .map(|g| g.target_context_prune_ratio.clamp(0.0, 0.70))
+            .unwrap_or(0.0);
+        let rl_shrink = (1.0 - prune_ratio).clamp(0.25, 1.0) as f32;
+
+        let applied_shrink_factor = if memory_psi_triggered || thermal_triggered {
+            let base_shrink = policy.pressure_shrink_factor.clamp(0.15, 1.0);
+            if preemptive_pruned {
+                base_shrink.min(rl_shrink)
+            } else {
+                base_shrink
+            }
+        } else if preemptive_pruned {
+            rl_shrink
         } else {
             1.0
         };
 
         let effective_budget_tokens =
             ((policy.max_context_tokens as f64) * (applied_shrink_factor as f64)).round() as usize;
-        let headroom_ratio = policy.target_headroom_ratio.clamp(0.0, 0.85) as f64;
+        let base_hr = policy.target_headroom_ratio.clamp(0.0, 0.85) as f64;
+        let headroom_ratio = if preemptive_pruned {
+            (base_hr + 0.50 * prune_ratio).clamp(0.0, 0.85)
+        } else {
+            base_hr
+        };
         let target_retained_tokens =
             ((effective_budget_tokens as f64) * (1.0 - headroom_ratio)).floor() as usize;
 
@@ -175,6 +298,13 @@ impl HeadroomContextGovernor {
             thermal_triggered,
             memory_psi_triggered,
             applied_shrink_factor,
+            preemptive_pruned,
+            recommended_npu_freq_scale: guidance
+                .map(|g| g.target_npu_freq_scale.clamp(0.25, 1.0) as f32)
+                .unwrap_or(1.0),
+            rl_state_value: guidance.map(|g| g.state_value).unwrap_or(0.0),
+            applied_prune_ratio: if preemptive_pruned { prune_ratio as f32 } else { 0.0 },
+            throttle_risk_prob: guidance.map(|g| g.throttle_risk_prob).unwrap_or(0.0),
         }
     }
 
@@ -189,6 +319,16 @@ impl HeadroomContextGovernor {
         (importance * recency_decay) / density_denom
     }
 
+    /// Governs context explicitly under a supplied `NeuralPidRlDecision`.
+    pub fn govern_context_with_neural_pid(
+        &self,
+        chunks: &[ContextChunk],
+        policy: &HeadroomPolicy,
+        decision: &NeuralPidRlDecision,
+    ) -> HeadroomCompactionResult {
+        self.govern_context_inner(chunks, policy, Some(decision))
+    }
+
     /// Governs a context window slice according to `HeadroomPolicy`, returning retained chunks,
     /// deduplication references, dense AST structural summaries, and LanceDB eviction IDs.
     pub fn govern_context(
@@ -196,7 +336,16 @@ impl HeadroomContextGovernor {
         chunks: &[ContextChunk],
         policy: &HeadroomPolicy,
     ) -> HeadroomCompactionResult {
-        let pressure_report = Self::compute_effective_budget(policy);
+        self.govern_context_inner(chunks, policy, self.neural_pid_guidance.as_ref())
+    }
+
+    fn govern_context_inner(
+        &self,
+        chunks: &[ContextChunk],
+        policy: &HeadroomPolicy,
+        guidance: Option<&NeuralPidRlDecision>,
+    ) -> HeadroomCompactionResult {
+        let pressure_report = Self::compute_effective_budget_with_rl(policy, guidance);
         let target_limit = pressure_report.target_retained_tokens;
 
         if chunks.is_empty() {
@@ -206,6 +355,9 @@ impl HeadroomContextGovernor {
                 &[],
                 &[],
             );
+            let recommended_npu_freq_scale = pressure_report.recommended_npu_freq_scale;
+            let rl_state_value = pressure_report.rl_state_value;
+            let preemptive_pruned = pressure_report.preemptive_pruned;
             return HeadroomCompactionResult {
                 retained_chunks: Vec::new(),
                 deduplicated_refs: Vec::new(),
@@ -218,6 +370,9 @@ impl HeadroomContextGovernor {
                 pressure_report,
                 context_merkle_digest: digest,
                 governed_at_iso: Utc::now().to_rfc3339(),
+                recommended_npu_freq_scale,
+                rl_state_value,
+                preemptive_pruned,
             };
         }
 
@@ -472,6 +627,10 @@ impl HeadroomContextGovernor {
             "HeadroomContextGovernor completed context window compaction"
         );
 
+        let recommended_npu_freq_scale = pressure_report.recommended_npu_freq_scale;
+        let rl_state_value = pressure_report.rl_state_value;
+        let preemptive_pruned = pressure_report.preemptive_pruned;
+
         HeadroomCompactionResult {
             retained_chunks,
             deduplicated_refs,
@@ -484,6 +643,9 @@ impl HeadroomContextGovernor {
             pressure_report,
             context_merkle_digest,
             governed_at_iso: Utc::now().to_rfc3339(),
+            recommended_npu_freq_scale,
+            rl_state_value,
+            preemptive_pruned,
         }
     }
 }
