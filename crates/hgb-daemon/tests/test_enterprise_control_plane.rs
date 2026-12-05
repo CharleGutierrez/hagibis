@@ -2364,5 +2364,166 @@ async fn test_unified_cognitive_substrate_all_pillars_and_plugins_live_e2e() {
     assert!(!raft_res["snapshot"]["bundle_blake3"].as_str().unwrap().is_empty());
     assert!(!raft_res["query_hits"].as_array().unwrap().is_empty());
 
+    // 14. Ponytail Context Manestream: Align + Query Chronological AST Context
+    let pony_align: Value = client
+        .post(format!("{}/api/v1/memory/ponytail/align", base_url))
+        .json(&json!({
+            "session_id": "e2e-ponytail",
+            "max_vectors": 4,
+            "max_tokens": 512,
+            "focus_query": "commit_slot E0596",
+            "nodes": [
+                {
+                    "node_hash": "root-mod-1",
+                    "strand_id": "architect",
+                    "agent_role": "architect",
+                    "lamport_ts": 1,
+                    "ast_kind": "module",
+                    "ast_summary": "hgb_storage engine module",
+                    "token_estimate": 20
+                },
+                {
+                    "node_hash": "patch-fn-2",
+                    "parent_hash": "root-mod-1",
+                    "strand_id": "patcher",
+                    "agent_role": "coder",
+                    "lamport_ts": 2,
+                    "ast_kind": "fn",
+                    "ast_summary": "Fix E0596 commit_slot write guard",
+                    "token_estimate": 30
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pony_align["total_nodes"].as_u64().unwrap(), 2);
+    assert!(pony_align["braid"]["alignment_receipt"]["structural_continuity_verified"]
+        .as_bool()
+        .unwrap());
+
+    let pony_query: Value = client
+        .post(format!("{}/api/v1/memory/ponytail/query", base_url))
+        .json(&json!({ "query": "commit_slot write guard", "top_k": 3, "expand_ancestors": true }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!pony_query["result"]["hits"].as_array().unwrap().is_empty());
+
+    // 15. Unslop AST & Code Sanitizer + Compact Vector Extraction
+    let unslop_res: Value = client
+        .post(format!("{}/api/v1/compiler/unslop", base_url))
+        .json(&json!({
+            "mode": "rust",
+            "compact_ast_vector": true,
+            "code": "Sure! Here's the Rust helper:\n```rust\n// Step 1: compute budget\n// TODO: implement\n// SAFETY: bounds checked by caller\npub fn check_ok(x: i32) -> i32 {\n    let _ = ();\n    x + 1\n}\n```\nLet me know if you need help!"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(unslop_res["report"]["ast_syntax_valid"].as_bool().unwrap());
+    assert!(unslop_res["report"]["tokens_saved"].as_u64().unwrap() > 0);
+    assert!(unslop_res["report"]["sanitized_code"]
+        .as_str()
+        .unwrap()
+        .contains("SAFETY: bounds checked"));
+    assert_eq!(unslop_res["ast_vector_dim"].as_u64().unwrap(), 128);
+
+    // 16. Elephant Goldfish Tiered Episodic Memory: Record + Consolidate + Recall
+    let gf_rec: Value = client
+        .post(format!("{}/api/v1/memory/goldfish/record", base_url))
+        .json(&json!({
+            "kind": "compiler_error",
+            "diagnostic_code": "E0382",
+            "crate_name": "hgb-storage",
+            "file_path": "src/ponytail.rs",
+            "error_message": "borrow of moved value `strand_vec`",
+            "patch_diff": "+ let cloned = strand_vec.clone();",
+            "resolved": true,
+            "consolidate": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(gf_rec["stats"]["hot_len"].as_u64().unwrap(), 0);
+    assert!(gf_rec["stats"]["elephant_distinct_fingerprints"].as_u64().unwrap() >= 1);
+
+    let gf_recall: Value = client
+        .post(format!("{}/api/v1/memory/goldfish/recall", base_url))
+        .json(&json!({ "query": "E0382 borrow moved strand_vec", "top_k": 3 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!gf_recall["matches"].as_array().unwrap().is_empty());
+
+    // 17. Agent Reach Distributed Contract-Net Peer Discovery & Dispatch
+    let ar_peers: Value = client
+        .get(format!("{}/api/v1/mesh/agent-reach/peers", base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(ar_peers["peer_count"].as_u64().unwrap() >= 1);
+
+    let ar_disp: Value = client
+        .post(format!("{}/api/v1/mesh/agent-reach/dispatch", base_url))
+        .json(&json!({
+            "tasks": [
+                {
+                    "task_kind": "CompilerHeal",
+                    "target_crate": "hgb-compiler",
+                    "source_payload": "pub fn ok(x: i32) -> i32 { x }",
+                    "max_thermal_c": 85.0,
+                    "min_free_ram_mb": 128
+                },
+                {
+                    "task_kind": "ParallelTest",
+                    "target_crate": "hgb-storage",
+                    "source_payload": "unit_check=ponytail_goldfish",
+                    "max_thermal_c": 85.0,
+                    "min_free_ram_mb": 128
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ar_disp["outcomes"].as_array().unwrap().len(), 2);
+    assert!(ar_disp["all_verified"].as_bool().unwrap());
+
     let _ = std::fs::remove_file(&state.zero_copy_shm_server.descriptor().ring_path);
 }

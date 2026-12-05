@@ -677,6 +677,55 @@ async function run(): Promise<void> {
   const swarmJson = (await swarmRes.json()) as any;
   assert(swarmJson.astCompactionTriggered === true && swarmJson.humanized === true, "Swarm output invalid");
 
+  // 7b. Agent Reach Distributed Swarm Routes
+  const arRegReq1 = await signedJsonRequest(
+    `${base}/api/v1/agent-reach/register`,
+    {
+      node_id: "edge-node-heal-1",
+      endpoint: "127.0.0.1:19101",
+      roles: ["CompilerHealer"],
+      cpu_cores: 16,
+      free_ram_mb: 8192,
+      thermal_c: 55.0,
+      current_load: 0.15,
+      supported_crates: ["hgb-compiler", "*"],
+    },
+    secret,
+    { Authorization: `Bearer ${jwt}` }
+  );
+  const arRegRes1 = await workerDefault.fetch(arRegReq1, env, ctx);
+  assert(arRegRes1.status === 200, "Agent Reach register failed");
+
+  const arDiscRes = await workerDefault.fetch(
+    new Request(`${base}/api/v1/agent-reach/discover?role=CompilerHealer&max_thermal_c=70`),
+    env,
+    ctx
+  );
+  assert(arDiscRes.status === 200, "Agent Reach discover failed");
+  const arDiscJson = (await arDiscRes.json()) as any;
+  assert(arDiscJson.count === 1 && arDiscJson.peers[0].node_id === "edge-node-heal-1", "Agent Reach discover mismatch");
+
+  const arNegReq = await signedJsonRequest(
+    `${base}/api/v1/agent-reach/negotiate`,
+    {
+      rfps: [
+        {
+          rfp_id: "rfp-worker-1",
+          task_kind: "CompilerHeal",
+          target_crate: "hgb-compiler",
+          max_thermal_c: 75.0,
+          min_free_ram_mb: 1024,
+        },
+      ],
+    },
+    secret,
+    { Authorization: `Bearer ${jwt}` }
+  );
+  const arNegRes = await workerDefault.fetch(arNegReq, env, ctx);
+  assert(arNegRes.status === 200, "Agent Reach negotiate failed");
+  const arNegJson = (await arNegRes.json()) as any;
+  assert(arNegJson.assigned_count === 1 && arNegJson.assignments[0].awarded_node_id === "edge-node-heal-1", "Agent Reach assignment mismatch");
+
   // 8. 404 Not Found check
   const notFoundRes = await workerDefault.fetch(new Request(`${base}/api/does-not-exist`), env, ctx);
   assert(notFoundRes.status === 404, "Expected 404 for unknown route");

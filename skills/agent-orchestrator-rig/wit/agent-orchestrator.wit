@@ -140,6 +140,101 @@ interface types {
         intermediate-thought: string,
         timestamp-ms: u64,
     }
+
+    /// Specialized Agent Reach worker role in the distributed mesh
+    enum agent-reach-role {
+        compiler-healer,
+        reverse-engineer,
+        chaos-tester,
+        patch-synthesizer,
+    }
+
+    /// Distributed task kind negotiated via Agent Reach Contract-Net RFPs
+    enum reach-task-kind {
+        compiler-heal,
+        reverse-engineer,
+        parallel-test,
+    }
+
+    /// Signed capability advertisement published by an Agent Reach peer
+    record node-capability-advert {
+        node-id: string,
+        endpoint: string,
+        roles: list<agent-reach-role>,
+        cpu-cores: u32,
+        free-ram-mb: u64,
+        thermal-c: f64,
+        current-load: f64,
+        supported-crates: list<string>,
+        public-key-hex: string,
+        signature-hex: string,
+    }
+
+    /// Contract-Net Request For Proposals broadcast by coordinator
+    record task-rfp {
+        rfp-id: string,
+        coordinator-id: string,
+        task-kind: reach-task-kind,
+        target-crate: string,
+        module-name: option<string>,
+        source-payload: string,
+        max-thermal-c: f64,
+        min-free-ram-mb: u64,
+        deadline-ms: u64,
+        issued-at-ms: u64,
+        signature-hex: string,
+    }
+
+    /// Signed Contract-Net bid returned by a candidate worker
+    record task-bid {
+        bid-id: string,
+        rfp-id: string,
+        bidder-node-id: string,
+        bidder-endpoint: string,
+        accepted: bool,
+        reject-reason: option<string>,
+        utility-score: f64,
+        estimated-duration-ms: u64,
+        thermal-c: f64,
+        free-ram-mb: u64,
+        current-load: f64,
+        public-key-hex: string,
+        signature-hex: string,
+    }
+
+    /// Signed Contract-Net award lease issued to winning worker
+    record task-award-lease {
+        lease-id: string,
+        rfp-id: string,
+        bid-id: string,
+        coordinator-id: string,
+        worker-node-id: string,
+        task-kind: reach-task-kind,
+        target-crate: string,
+        module-name: option<string>,
+        issued-at-ms: u64,
+        expires-at-ms: u64,
+        rfp-blake3-hex: string,
+        bid-blake3-hex: string,
+        signature-hex: string,
+    }
+
+    /// Signed execution outcome returned by remote worker
+    record remote-task-outcome {
+        outcome-id: string,
+        lease-id: string,
+        rfp-id: string,
+        worker-node-id: string,
+        task-kind: reach-task-kind,
+        target-crate: string,
+        success: bool,
+        execution-duration-us: u64,
+        result-blake3-hex: string,
+        summary: string,
+        payload-json: string,
+        completed-at-ms: u64,
+        signature-hex: string,
+    }
 }
 
 /// Dynamic tool registration and cognitive orchestration interface
@@ -183,6 +278,30 @@ interface orchestrator {
     is-plugin-permission-revoked: func(token-id: u64) -> bool;
 }
 
+/// Distributed Agent Reach swarm discovery, Contract-Net negotiation, and parallel execution
+interface agent-reach-cluster {
+    use types.{agent-reach-role, reach-task-kind, node-capability-advert, task-rfp, task-bid, task-award-lease, remote-task-outcome};
+
+    /// Register or refresh a signed peer capability advertisement
+    register-peer: func(advert: node-capability-advert) -> result<bool, string>;
+
+    /// Probe a remote peer over TCP and verify its capability advertisement
+    discover-peer-tcp: func(endpoint: string) -> result<node-capability-advert, string>;
+
+    /// Return all discovered active cluster peers
+    list-discovered-peers: func() -> list<node-capability-advert>;
+
+    /// Broadcast a signed Contract-Net RFP to collect candidate bids
+    solicit-bids: func(rfp: task-rfp) -> result<list<task-bid>, string>;
+
+    /// Award a signed lease to the winning bidder and collect verified execution outcome
+    award-and-execute: func(rfp: task-rfp, lease: task-award-lease) -> result<remote-task-outcome, string>;
+
+    /// Fan out multi-module tasks concurrently across qualified swarm peers
+    distribute-parallel-workflow: func(rfps: list<task-rfp>) -> result<list<remote-task-outcome>, string>;
+}
+
 world agent-orchestrator-world {
     export orchestrator;
+    export agent-reach-cluster;
 }

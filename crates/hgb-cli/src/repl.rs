@@ -551,6 +551,12 @@ impl ReplEditor {
                 ("/box", "Alias for /sandbox"),
                 ("/anti-placebo", "Behavioral mutation gatekeeper for test suite"),
                 ("/gatekeeper", "Alias for /anti-placebo"),
+                ("/claude", "Claude Code setup, ask, or conversational chat (/claude setup|ask|chat)"),
+                ("/diagnose", "Natural-language diagnostic bridge over telemetry & builds"),
+                ("/ponytail", "Ponytail chronological context vector manestream inspection"),
+                ("/unslop", "Unslop LLM code/commentary AST sanitization & debloating"),
+                ("/goldfish", "Elephant Goldfish tiered hot/cold associative memory recall"),
+                ("/reach", "Agent Reach distributed swarm peer discovery & reachability"),
             ];
 
             for (cmd, _) in slash_cmds {
@@ -1371,7 +1377,8 @@ impl HagibisRepl {
             "/exit" | "/quit" | "/q" | "/help" | "/?" | "/h" | "/clear" | "/cls" | "/ping"
             | "/status" | "/doctor" | "/doc" | "/model" | "/models" | "/login" | "/auth"
             | "/provenance" | "/prov" | "/checkpoint" | "/ckpt" | "/fuzz" | "/verify"
-            | "/mesh" | "/cockpit" | "/human" => {
+            | "/mesh" | "/cockpit" | "/human"
+            | "/claude" | "/diagnose" | "/ponytail" | "/unslop" | "/goldfish" | "/reach" => {
                 self.handle_core_command(&cmd, &args, &parts).await
             }
             "/view" | "/cat" | "/write" | "/edit" | "/ls" | "/dir" | "/grep" | "/find" | "/search" => {
@@ -1441,6 +1448,176 @@ impl HagibisRepl {
                     if self.human_mode { "ON".green().bold() } else { "OFF".dimmed() },
                     self.human_profile
                 );
+            }
+            "/claude" => {
+                use crate::claude_code_setup::{
+                    format_diagnostic_reply_text, run_conversational_chat_loop,
+                    ClaudeCodeDiagnosticBridge, ClaudeCodeSetupConfig, ClaudeCodeSetupEngine,
+                };
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let trimmed = args.trim();
+                if trimmed.is_empty() || trimmed == "setup" || trimmed.starts_with("setup ") {
+                    let target_path = trimmed
+                        .strip_prefix("setup")
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|| cwd.clone());
+                    let cfg = ClaudeCodeSetupConfig::default();
+                    match ClaudeCodeSetupEngine::setup_workspace(&target_path, &cfg) {
+                        Ok(rep) => {
+                            println!(
+                                "  ✔ Claude Code workspace configured at {} ({} crates, {} Mojo files, {} WIT contracts)",
+                                rep.workspace_root.display().to_string().green(),
+                                rep.discovered_crates.len(),
+                                rep.discovered_mojo_files.len(),
+                                rep.discovered_wit_files.len(),
+                            );
+                            println!("    • MCP JSON:      {}", rep.mcp_json_path.display());
+                            println!("    • Settings JSON: {}", rep.settings_json_path.display());
+                            println!("    • CLAUDE.md:     {}", rep.claude_md_path.display());
+                        }
+                        Err(e) => eprintln!("  ✖ Claude Code setup failed: {}", e.to_string().red()),
+                    }
+                } else if trimmed == "chat" {
+                    let bridge = ClaudeCodeDiagnosticBridge::from_env();
+                    if let Err(e) = run_conversational_chat_loop(bridge.control_url(), &cwd).await {
+                        eprintln!("  ✖ Claude chat loop error: {}", e.to_string().red());
+                    }
+                } else {
+                    let query = trimmed.strip_prefix("ask").map(|s| s.trim()).unwrap_or(trimmed);
+                    let bridge = ClaudeCodeDiagnosticBridge::from_env();
+                    let reply = bridge.diagnose(query, &cwd, None, self.human_profile).await;
+                    println!("{}", format_diagnostic_reply_text(&reply));
+                }
+            }
+            "/diagnose" => {
+                use crate::claude_code_setup::{
+                    format_diagnostic_reply_text, ClaudeCodeDiagnosticBridge,
+                };
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let query = if args.trim().is_empty() {
+                    "summarize overall hagibis health, WASM build, and governor state"
+                } else {
+                    args.trim()
+                };
+                let bridge = ClaudeCodeDiagnosticBridge::from_env();
+                let reply = bridge.diagnose(query, &cwd, None, self.human_profile).await;
+                println!("{}", format_diagnostic_reply_text(&reply));
+            }
+            "/ponytail" => {
+                use crate::claude_code_setup::{
+                    translate_ponytail_status, ClaudeCodeDiagnosticBridge,
+                };
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let bridge = ClaudeCodeDiagnosticBridge::from_env();
+                let trimmed = args.trim();
+                if let Ok(resp) = bridge
+                    .http_post(
+                        "/api/v1/memory/ponytail/query",
+                        &serde_json::json!({
+                            "query": if trimmed.is_empty() { "latest ast braid" } else { trimmed },
+                            "top_k": 5
+                        }),
+                    )
+                    .await
+                {
+                    if (200..300).contains(&resp.status) {
+                        if let Some(j) = resp.json {
+                            println!(
+                                "  ✔ Ponytail Manestream ({}): {}",
+                                bridge.control_url().cyan(),
+                                serde_json::to_string_pretty(&j).unwrap_or_else(|_| resp.body_text.clone())
+                            );
+                            return Ok(true);
+                        }
+                    }
+                }
+                let out = translate_ponytail_status(&bridge, &cwd, args.trim(), self.human_profile).await;
+                println!("  ✔ {}", out);
+            }
+            "/unslop" => {
+                use crate::claude_code_setup::{
+                    translate_unslop_status, ClaudeCodeDiagnosticBridge,
+                };
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let bridge = ClaudeCodeDiagnosticBridge::from_env();
+                let trimmed = args.trim();
+                if !trimmed.is_empty() {
+                    if let Ok(resp) = bridge
+                        .http_post(
+                            "/api/v1/compiler/unslop",
+                            &serde_json::json!({
+                                "code": trimmed,
+                                "language": "rust"
+                            }),
+                        )
+                        .await
+                    {
+                        if (200..300).contains(&resp.status) {
+                            if let Some(j) = resp.json {
+                                println!(
+                                    "  ✔ Unslop Compiler Gate:\n{}",
+                                    serde_json::to_string_pretty(&j).unwrap_or_else(|_| resp.body_text.clone())
+                                );
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+                let out = translate_unslop_status(&bridge, &cwd, args.trim(), self.human_profile).await;
+                println!("  ✔ {}", out);
+            }
+            "/goldfish" => {
+                use crate::claude_code_setup::{
+                    translate_goldfish_status, ClaudeCodeDiagnosticBridge,
+                };
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let bridge = ClaudeCodeDiagnosticBridge::from_env();
+                let trimmed = args.trim();
+                if !trimmed.is_empty() {
+                    if let Ok(resp) = bridge
+                        .http_post(
+                            "/api/v1/memory/goldfish/recall",
+                            &serde_json::json!({
+                                "query": trimmed,
+                                "top_k": 5
+                            }),
+                        )
+                        .await
+                    {
+                        if (200..300).contains(&resp.status) {
+                            if let Some(j) = resp.json {
+                                println!(
+                                    "  ✔ Elephant Goldfish Memory Recall:\n{}",
+                                    serde_json::to_string_pretty(&j).unwrap_or_else(|_| resp.body_text.clone())
+                                );
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+                let out = translate_goldfish_status(&bridge, &cwd, args.trim(), self.human_profile).await;
+                println!("  ✔ {}", out);
+            }
+            "/reach" => {
+                use crate::claude_code_setup::{
+                    translate_reach_status, ClaudeCodeDiagnosticBridge,
+                };
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let bridge = ClaudeCodeDiagnosticBridge::from_env();
+                if let Ok(resp) = bridge.http_get("/api/v1/mesh/agent-reach/peers").await {
+                    if (200..300).contains(&resp.status) {
+                        if let Some(j) = resp.json {
+                            println!(
+                                "  ✔ Agent Reach Distributed Swarm Peers:\n{}",
+                                serde_json::to_string_pretty(&j).unwrap_or_else(|_| resp.body_text.clone())
+                            );
+                        }
+                    }
+                }
+                let out = translate_reach_status(&bridge, &cwd, args.trim(), self.human_profile).await;
+                println!("  ✔ {}", out);
             }
             "/clear" | "/cls" => {
                 print!("\x1B[2J\x1B[1;1H\x1b[3J");
@@ -5900,6 +6077,12 @@ impl HagibisRepl {
         println!("  {:<25} {}", "/mesh".cyan(), "Display P2P swarm mesh status");
         println!("  {:<25} {}", "/cockpit".cyan(), "Launch full-screen Interactive Cockpit dashboard");
         println!("  {:<25} {}", "/mcp [list|call]".cyan(), "Universal MCP: list tools or call tool on server");
+        println!("  {:<25} {}", "/claude [setup|ask|chat]".cyan(), "Claude Code onboarding & natural-language diagnostics");
+        println!("  {:<25} {}", "/diagnose [query]".cyan(), "Translate live telemetry, WASM & builds into English");
+        println!("  {:<25} {}", "/ponytail [query]".cyan(), "Ponytail chronological context vector manestream");
+        println!("  {:<25} {}", "/unslop [code]".cyan(), "Unslop LLM code sanitization & token compaction");
+        println!("  {:<25} {}", "/goldfish [query]".cyan(), "Elephant Goldfish tiered episodic recall buffer");
+        println!("  {:<25} {}", "/reach [prompt]".cyan(), "Agent Reach distributed swarm peer & cluster check");
         println!();
         println!("  {}", "--- Vibe Coding Capabilities ---".dimmed());
         println!("  {:<25} {}", "/vibe <prompt>".magenta(), "Speculative dual-draft race (first green wins)");

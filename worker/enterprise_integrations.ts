@@ -1779,3 +1779,289 @@ export async function handleHumanizeV1(
     latency_us: Number(((performance.now() - t0) * 1000).toFixed(2)),
   });
 }
+
+export interface AgentReachEdgePeerRecord {
+  node_id: string;
+  endpoint: string;
+  beacon_endpoint?: string | null;
+  roles: string[];
+  cpu_cores: number;
+  free_ram_mb: number;
+  thermal_c: number;
+  current_load: number;
+  supported_crates: string[];
+  advertised_at_ms: number;
+  public_key_hex: string;
+  signature_hex: string;
+}
+
+export const edgeAgentReachPeers = new Map<string, AgentReachEdgePeerRecord>();
+
+function compatibleRolesForTaskKind(taskKind: string): string[] {
+  switch (taskKind) {
+    case "CompilerHeal":
+    case "AstRepair":
+      return ["CompilerHealer", "PatchSynthesizer", "FullStackSwarm"];
+    case "ReverseEngineer":
+      return ["ReverseEngineer", "FullStackSwarm"];
+    case "ParallelTest":
+      return ["ChaosTester", "ParallelTester", "FullStackSwarm"];
+    default:
+      return ["FullStackSwarm"];
+  }
+}
+
+/** Handles `POST /api/v1/agent-reach/register` for distributed edge cluster nodes. */
+export async function handleAgentReachRegisterV1(
+  request: Request,
+  env: Env,
+  ctx?: ExecutionContext
+): Promise<Response> {
+  const rawBody = await request.arrayBuffer();
+  const auth = await checkEntraOrApiKeyAndHmac(request, rawBody, env);
+  if (auth.error) return auth.error;
+
+  let body: Record<string, any>;
+  try {
+    body = JSON.parse(new TextDecoder().decode(rawBody)) as Record<string, any>;
+  } catch {
+    return jsonResponse({ error: "Bad Request", message: "Invalid JSON body" }, 400);
+  }
+
+  const nodeId = String(body.node_id || "").trim();
+  const endpoint = String(body.endpoint || "").trim();
+  if (!nodeId || !endpoint) {
+    return jsonResponse(
+      { error: "Bad Request", message: "node_id and endpoint are required" },
+      400
+    );
+  }
+
+  const record: AgentReachEdgePeerRecord = {
+    node_id: nodeId,
+    endpoint,
+    beacon_endpoint: body.beacon_endpoint ?? null,
+    roles: Array.isArray(body.roles) ? body.roles.map(String) : ["FullStackSwarm"],
+    cpu_cores: Number(body.cpu_cores ?? 1),
+    free_ram_mb: Number(body.free_ram_mb ?? 0),
+    thermal_c: Number(body.thermal_c ?? 50.0),
+    current_load: Number(body.current_load ?? 0.0),
+    supported_crates: Array.isArray(body.supported_crates)
+      ? body.supported_crates.map(String)
+      : ["*"],
+    advertised_at_ms: Number(body.advertised_at_ms ?? Date.now()),
+    public_key_hex: String(body.public_key_hex || ""),
+    signature_hex: String(body.signature_hex || ""),
+  };
+
+  edgeAgentReachPeers.set(nodeId, record);
+  if (env.HAGIBIS_EDGE_KV) {
+    await env.HAGIBIS_EDGE_KV.put(`agent_reach:peer:${nodeId}`, JSON.stringify(record));
+  }
+
+  recordEdgeApiSpan(
+    "edge.agent_reach.register",
+    request,
+    200,
+    { node_id: nodeId, roles: record.roles.join(",") },
+    env,
+    ctx
+  );
+
+  return jsonResponse({
+    ok: true,
+    registered: record,
+    total_peers: edgeAgentReachPeers.size,
+  });
+}
+
+/** Handles `GET /api/v1/agent-reach/discover` filtering edge peers by role, crate, thermals, and RAM. */
+export async function handleAgentReachDiscoverV1(
+  request: Request,
+  env: Env,
+  ctx?: ExecutionContext
+): Promise<Response> {
+  const url = new URL(request.url);
+  const roleFilter = url.searchParams.get("role");
+  const crateFilter = url.searchParams.get("crate");
+  const maxThermal = url.searchParams.has("max_thermal_c")
+    ? Number(url.searchParams.get("max_thermal_c"))
+    : null;
+  const minRam = url.searchParams.has("min_free_ram_mb")
+    ? Number(url.searchParams.get("min_free_ram_mb"))
+    : null;
+
+  if (env.HAGIBIS_EDGE_KV) {
+    const listed = await env.HAGIBIS_EDGE_KV.list({ prefix: "agent_reach:peer:" });
+    for (const key of listed.keys) {
+      const val = await env.HAGIBIS_EDGE_KV.get(key.name, "json");
+      if (val && typeof val === "object" && "node_id" in (val as Record<string, unknown>)) {
+        const rec = val as AgentReachEdgePeerRecord;
+        if (!edgeAgentReachPeers.has(rec.node_id)) {
+          edgeAgentReachPeers.set(rec.node_id, rec);
+        }
+      }
+    }
+  }
+
+  const matched = Array.from(edgeAgentReachPeers.values()).filter((peer) => {
+    if (roleFilter && !peer.roles.includes(roleFilter) && !peer.roles.includes("FullStackSwarm")) {
+      return false;
+    }
+    if (
+      crateFilter &&
+      !peer.supported_crates.includes("*") &&
+      !peer.supported_crates.includes(crateFilter)
+    ) {
+      return false;
+    }
+    if (maxThermal !== null && Number.isFinite(maxThermal) && peer.thermal_c > maxThermal) {
+      return false;
+    }
+    if (minRam !== null && Number.isFinite(minRam) && peer.free_ram_mb < minRam) {
+      return false;
+    }
+    return true;
+  });
+
+  matched.sort((a, b) => a.current_load - b.current_load || a.thermal_c - b.thermal_c);
+
+  recordEdgeApiSpan(
+    "edge.agent_reach.discover",
+    request,
+    200,
+    { count: matched.length },
+    env,
+    ctx
+  );
+
+  return jsonResponse({
+    ok: true,
+    count: matched.length,
+    peers: matched,
+  });
+}
+
+/** Handles `POST /api/v1/agent-reach/negotiate` executing Contract-Net RFP assignment across registered edge peers. */
+export async function handleAgentReachNegotiateV1(
+  request: Request,
+  env: Env,
+  ctx?: ExecutionContext
+): Promise<Response> {
+  const rawBody = await request.arrayBuffer();
+  const auth = await checkEntraOrApiKeyAndHmac(request, rawBody, env);
+  if (auth.error) return auth.error;
+
+  const forwarded = await forwardToUpstreamDaemon(request, env, rawBody);
+  if (forwarded) {
+    recordEdgeApiSpan(
+      "edge.agent_reach.negotiate.upstream",
+      request,
+      forwarded.status,
+      { upstream: true },
+      env,
+      ctx
+    );
+    return forwarded;
+  }
+
+  let body: Record<string, any>;
+  try {
+    body = JSON.parse(new TextDecoder().decode(rawBody)) as Record<string, any>;
+  } catch {
+    return jsonResponse({ error: "Bad Request", message: "Invalid JSON body" }, 400);
+  }
+
+  const rfps: Array<Record<string, any>> = Array.isArray(body.rfps)
+    ? body.rfps
+    : body.rfp_id || body.task_kind
+      ? [body]
+      : [];
+  if (rfps.length === 0) {
+    return jsonResponse(
+      { error: "Bad Request", message: "rfps array or single RFP payload required" },
+      400
+    );
+  }
+
+  const peers = Array.from(edgeAgentReachPeers.values());
+  const assignedCounts = new Map<string, number>();
+  const assignments: Array<Record<string, unknown>> = [];
+  const rejected: Array<Record<string, unknown>> = [];
+
+  for (const rfp of rfps) {
+    const rfpId = String(rfp.rfp_id || generateHexId(8));
+    const taskKind = String(rfp.task_kind || "CompilerHeal");
+    const targetCrate = String(rfp.target_crate || "*");
+    const maxThermal = Number(rfp.max_thermal_c ?? 85.0);
+    const minRam = Number(rfp.min_free_ram_mb ?? 512);
+    const allowedRoles = compatibleRolesForTaskKind(taskKind);
+    const requiredRole = rfp.required_role ? String(rfp.required_role) : null;
+
+    const candidates = peers
+      .filter((p) => {
+        const roleOk = requiredRole
+          ? p.roles.includes(requiredRole)
+          : p.roles.some((r) => allowedRoles.includes(r));
+        const crateOk =
+          targetCrate === "*" ||
+          p.supported_crates.includes("*") ||
+          p.supported_crates.includes(targetCrate);
+        return roleOk && crateOk && p.thermal_c <= maxThermal && p.free_ram_mb >= minRam;
+      })
+      .map((p) => {
+        const inflight = assignedCounts.get(p.node_id) || 0;
+        const score =
+          (1.0 - Math.min(1.0, p.current_load)) * 40.0 +
+          Math.max(0.0, maxThermal - p.thermal_c) * 1.2 +
+          Math.min(16.0, p.cpu_cores * 1.5) -
+          inflight * 12.0;
+        return { peer: p, score };
+      })
+      .sort((a, b) => b.score - a.score);
+
+    if (candidates.length === 0) {
+      rejected.push({
+        rfp_id: rfpId,
+        task_kind: taskKind,
+        reason: "No qualified peer met role, crate, thermal, and RAM constraints",
+      });
+      continue;
+    }
+
+    const winner = candidates[0];
+    assignedCounts.set(
+      winner.peer.node_id,
+      (assignedCounts.get(winner.peer.node_id) || 0) + 1
+    );
+    assignments.push({
+      rfp_id: rfpId,
+      task_kind: taskKind,
+      target_crate: targetCrate,
+      awarded_node_id: winner.peer.node_id,
+      endpoint: winner.peer.endpoint,
+      bid_score: Number(winner.score.toFixed(3)),
+      lease_id: `lease-${generateHexId(8)}`,
+    });
+  }
+
+  recordEdgeApiSpan(
+    "edge.agent_reach.negotiate",
+    request,
+    assignments.length > 0 ? 200 : 422,
+    { assigned: assignments.length, rejected: rejected.length },
+    env,
+    ctx
+  );
+
+  return jsonResponse(
+    {
+      ok: rejected.length === 0 && assignments.length > 0,
+      assigned_count: assignments.length,
+      rejected_count: rejected.length,
+      assignments,
+      rejected,
+    },
+    assignments.length > 0 ? 200 : 422
+  );
+}

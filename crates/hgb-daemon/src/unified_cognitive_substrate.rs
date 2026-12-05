@@ -26,10 +26,12 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex as TokioMutex;
 
 use hgb_autopoietic::AttestationEngine;
+use hgb_compiler::ast_neural_rewriter::AstFeatureExtractor;
 use hgb_compiler::intent_to_wit_compiler::{
     smoke_test_compiled_component, IntentCompileBackend, IntentCompileRequest,
     IntentToWitCompiler, IntentWasmVal,
 };
+use hgb_compiler::unslop_sanitizer::{UnslopMode, UnslopSanitizer};
 use hgb_core::adaptive_pid_circuit_breaker::{AdaptivePidCircuitBreaker, CircuitState};
 use hgb_core::dynatune_bridge::DynatuneBridge;
 use hgb_core::headroom_context_governor::{
@@ -46,6 +48,10 @@ use hgb_core::mojo_governor_bridge::{
 use hgb_core::power_platform_bridge::NlMcpFlowTriggerRequest;
 use hgb_core::tiered_execution_scheduler::{
     TieredExecutionScheduler, TieredSchedulerConfig, TieredTaskSpec,
+};
+use hgb_mesh::agent_reach::{
+    AgentReachNode, AgentReachNodeConfig, AgentReachRole, AgentReachServerHandle, TaskKind,
+    TaskRfp,
 };
 use hgb_mesh::cognition_mesh::{
     compute_ast_embedding, CognitionMeshRouter, FailureSnapshotPayload, PbftValidatorDescriptor,
@@ -72,8 +78,16 @@ use hgb_npu_router::omniroute_router::{
     OmnirouteRequest, OmnirouteRouter, PrivacySensitivity, TaskComplexity,
 };
 use hgb_npu_router::shm_spsc_mojo_ffi::{ShmMojoFfiBridge, ShmMojoSpscChannel};
+use hgb_storage::codebase_function_ast_index::{FunctionAstMetadata, FUNCTION_AST_VECTOR_DIM};
+use hgb_storage::elephant_goldfish_memory::{
+    ChaosOutcomeEpisode, CompilerErrorEpisode, ElephantGoldfishMemory, EpisodeKind,
+    OtelTelemetryEpisode, RecallQuery, DEFAULT_ELEPHANT_VECTOR_DIM, DEFAULT_GOLDFISH_HOT_CAPACITY,
+};
 use hgb_storage::lancedb_vector_engine::DistanceMetric;
 use hgb_storage::oracle_autonomous_bridge::NlPlsqlQueryRequest;
+use hgb_storage::ponytail_manestream::{
+    BraidConfig, PonytailManestream, PonytailStrandNode, DEFAULT_PONYTAIL_VECTOR_DIM,
+};
 use hgb_wasm_kernel::component_abi_ipc::{
     validate_component_model_wit, CanonicalLinearArena, MojoComponentAbiFfi, CABI_METRIC_COSINE,
     CABI_METRIC_DOT_PRODUCT,
@@ -116,6 +130,9 @@ pub struct UnifiedCognitiveSubstrate {
     pub pq_attestation_engine: Arc<AttestationEngine>,
     pub rl_neural_pid_weights: StdMutex<NeuralPidRlWeightState>,
     pub lancedb_swarm: TokioMutex<Option<Arc<LanceDbRaftSwarmNode>>>,
+    pub ponytail_manestream: TokioMutex<Option<Arc<PonytailManestream>>>,
+    pub elephant_goldfish: TokioMutex<Option<Arc<ElephantGoldfishMemory>>>,
+    pub agent_reach_swarm: TokioMutex<Option<(Arc<AgentReachNode>, AgentReachServerHandle)>>,
     pub pbft_initialized: AtomicBool,
     pub telemetry_state: Arc<TokioMutex<CognitiveSubstrateTelemetry>>,
 }
@@ -257,9 +274,75 @@ impl UnifiedCognitiveSubstrate {
             pq_attestation_engine,
             rl_neural_pid_weights: StdMutex::new(rl_neural_pid_weights),
             lancedb_swarm: TokioMutex::new(None),
+            ponytail_manestream: TokioMutex::new(None),
+            elephant_goldfish: TokioMutex::new(None),
+            agent_reach_swarm: TokioMutex::new(None),
             pbft_initialized: AtomicBool::new(false),
             telemetry_state: Arc::new(TokioMutex::new(initial_telemetry)),
         }
+    }
+
+    /// Lazily opens or creates the daemon-local `PonytailManestream` chronological vector store.
+    pub async fn ensure_ponytail(&self) -> std::result::Result<Arc<PonytailManestream>, String> {
+        let mut guard = self.ponytail_manestream.lock().await;
+        if let Some(ref existing) = *guard {
+            return Ok(Arc::clone(existing));
+        }
+        let dir = self.runtime_dir.join("ponytail_manestream");
+        let engine = PonytailManestream::open_or_create(&dir, DEFAULT_PONYTAIL_VECTOR_DIM)
+            .map_err(|e| format!("Failed to open PonytailManestream: {}", e))?;
+        let arc = Arc::new(engine);
+        *guard = Some(Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    /// Lazily opens or creates the daemon-local `ElephantGoldfishMemory` tiered episodic store.
+    pub async fn ensure_elephant_goldfish(
+        &self,
+    ) -> std::result::Result<Arc<ElephantGoldfishMemory>, String> {
+        let mut guard = self.elephant_goldfish.lock().await;
+        if let Some(ref existing) = *guard {
+            return Ok(Arc::clone(existing));
+        }
+        let dir = self.runtime_dir.join("elephant_goldfish");
+        let mem = ElephantGoldfishMemory::open_or_create(
+            &dir,
+            DEFAULT_GOLDFISH_HOT_CAPACITY,
+            DEFAULT_ELEPHANT_VECTOR_DIM,
+        )
+        .map_err(|e| format!("Failed to open ElephantGoldfishMemory: {}", e))?;
+        let arc = Arc::new(mem);
+        *guard = Some(Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    /// Lazily starts a real local `AgentReachNode` TCP+UDP server for Contract-Net swarming.
+    pub async fn ensure_agent_reach(&self) -> std::result::Result<Arc<AgentReachNode>, String> {
+        let mut guard = self.agent_reach_swarm.lock().await;
+        if let Some((ref node, _)) = *guard {
+            return Ok(Arc::clone(node));
+        }
+        let cfg = AgentReachNodeConfig {
+            node_id: format!("hgbd-reach-{}", std::process::id()),
+            bind_addr: "127.0.0.1:0".to_string(),
+            udp_beacon_bind_addr: Some("127.0.0.1:0".to_string()),
+            roles: vec![
+                AgentReachRole::CompilerHealer,
+                AgentReachRole::ReverseEngineer,
+                AgentReachRole::ChaosTester,
+                AgentReachRole::PatchSynthesizer,
+            ],
+            ..AgentReachNodeConfig::default()
+        };
+        let node = AgentReachNode::new(cfg);
+        let handle = node
+            .start()
+            .await
+            .map_err(|e| format!("Failed to start AgentReachNode: {}", e))?;
+        let ep = handle.endpoint_string();
+        let _ = node.discover_peer_tcp(&ep).await;
+        *guard = Some((Arc::clone(&node), handle));
+        Ok(node)
     }
 
     /// Lazily starts and elects the daemon-local `LanceDbRaftSwarmNode` backed by disk LanceDB.
@@ -701,6 +784,202 @@ pub struct CanaryDeployHttpRequest {
     pub window_secs: Option<u64>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct PonytailNodeInputDto {
+    #[serde(default)]
+    pub node_hash: Option<String>,
+    #[serde(default)]
+    pub parent_hash: Option<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default = "default_ponytail_strand")]
+    pub strand_id: String,
+    #[serde(default = "default_ponytail_role")]
+    pub agent_role: String,
+    #[serde(default)]
+    pub lamport_ts: u64,
+    #[serde(default)]
+    pub timestamp_ms: Option<u64>,
+    #[serde(default)]
+    pub sequence_id: u64,
+    #[serde(default = "default_file_path")]
+    pub file_path: String,
+    #[serde(default = "default_symbol_path")]
+    pub symbol_path: String,
+    #[serde(default = "default_ast_kind")]
+    pub ast_kind: String,
+    pub ast_summary: String,
+    #[serde(default)]
+    pub content_snippet: String,
+    #[serde(default)]
+    pub salience: Option<f32>,
+    #[serde(default)]
+    pub token_estimate: Option<usize>,
+}
+
+fn default_ponytail_strand() -> String {
+    "strand-daemon".to_string()
+}
+fn default_ponytail_role() -> String {
+    "architect".to_string()
+}
+fn default_file_path() -> String {
+    "src/lib.rs".to_string()
+}
+fn default_symbol_path() -> String {
+    "hagibis::node".to_string()
+}
+fn default_ast_kind() -> String {
+    "fn".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PonytailAlignHttpRequest {
+    #[serde(default = "default_ponytail_session")]
+    pub session_id: String,
+    #[serde(default)]
+    pub nodes: Vec<PonytailNodeInputDto>,
+    #[serde(default = "default_ponytail_max_vectors")]
+    pub max_vectors: usize,
+    #[serde(default = "default_ctx_tokens")]
+    pub max_tokens: usize,
+    #[serde(default = "default_cosine_threshold")]
+    pub cosine_dedup_threshold: f32,
+    #[serde(default)]
+    pub focus_query: Option<String>,
+}
+
+fn default_ponytail_session() -> String {
+    "default-ponytail-session".to_string()
+}
+fn default_ponytail_max_vectors() -> usize {
+    64
+}
+fn default_cosine_threshold() -> f32 {
+    0.96
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PonytailQueryHttpRequest {
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default = "default_top_k")]
+    pub top_k: usize,
+    #[serde(default = "default_true_flag")]
+    pub expand_ancestors: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CompilerUnslopHttpRequest {
+    pub code: String,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub compact_ast_vector: Option<bool>,
+    #[serde(default)]
+    pub crate_name: Option<String>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GoldfishRecordHttpRequest {
+    #[serde(default = "default_goldfish_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub diagnostic_code: Option<String>,
+    #[serde(default)]
+    pub crate_name: Option<String>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub error_message: Option<String>,
+    #[serde(default)]
+    pub patch_diff: Option<String>,
+    #[serde(default)]
+    pub resolved: Option<bool>,
+    #[serde(default)]
+    pub chaos_scenario: Option<String>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub recovery_ms: Option<u64>,
+    #[serde(default)]
+    pub root_cause: Option<String>,
+    #[serde(default)]
+    pub mitigation: Option<String>,
+    #[serde(default)]
+    pub trace_id: Option<String>,
+    #[serde(default)]
+    pub span_id: Option<String>,
+    #[serde(default)]
+    pub service_name: Option<String>,
+    #[serde(default)]
+    pub operation_name: Option<String>,
+    #[serde(default)]
+    pub status_code: Option<String>,
+    #[serde(default)]
+    pub latency_ms: Option<f64>,
+    #[serde(default)]
+    pub timestamp_ms: Option<u64>,
+    #[serde(default)]
+    pub consolidate: Option<bool>,
+}
+
+fn default_goldfish_kind() -> String {
+    "compiler_error".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GoldfishRecallHttpRequest {
+    pub query: String,
+    #[serde(default = "default_top_k")]
+    pub top_k: usize,
+    #[serde(default)]
+    pub kind_filter: Option<String>,
+    #[serde(default)]
+    pub resolved_only: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentReachTaskDto {
+    #[serde(default = "default_reach_task_kind")]
+    pub task_kind: String,
+    #[serde(default = "default_target_crate")]
+    pub target_crate: String,
+    #[serde(default)]
+    pub module_name: Option<String>,
+    pub source_payload: String,
+    #[serde(default = "default_reach_max_thermal")]
+    pub max_thermal_c: f64,
+    #[serde(default = "default_reach_min_ram")]
+    pub min_free_ram_mb: u64,
+}
+
+fn default_reach_task_kind() -> String {
+    "CompilerHeal".to_string()
+}
+fn default_target_crate() -> String {
+    "hgb-core".to_string()
+}
+fn default_reach_max_thermal() -> f64 {
+    85.0
+}
+fn default_reach_min_ram() -> u64 {
+    256
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentReachDispatchHttpRequest {
+    #[serde(default)]
+    pub peer_endpoints: Vec<String>,
+    pub tasks: Vec<AgentReachTaskDto>,
+}
+
 // ==============================================================================
 // HTTP Handlers & Router
 // ==============================================================================
@@ -748,6 +1027,16 @@ pub fn unified_cognitive_routes(enterprise: Arc<EnterpriseControlPlane>) -> Rout
         .route(
             "/api/v1/mesh/raft-lancedb/replicate",
             post(handle_raft_lancedb_replicate),
+        )
+        .route("/api/v1/memory/ponytail/align", post(handle_ponytail_align))
+        .route("/api/v1/memory/ponytail/query", post(handle_ponytail_query))
+        .route("/api/v1/compiler/unslop", post(handle_compiler_unslop))
+        .route("/api/v1/memory/goldfish/record", post(handle_goldfish_record))
+        .route("/api/v1/memory/goldfish/recall", post(handle_goldfish_recall))
+        .route("/api/v1/mesh/agent-reach/peers", get(handle_agent_reach_peers))
+        .route(
+            "/api/v1/mesh/agent-reach/dispatch",
+            post(handle_agent_reach_dispatch),
         )
         .with_state(enterprise)
 }
@@ -2023,6 +2312,406 @@ async fn handle_raft_lancedb_replicate(
             "swarm_status": swarm.status().await,
         })),
     )
+}
+
+async fn handle_ponytail_align(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<PonytailAlignHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let ponytail = match state.cognitive_substrate.ensure_ponytail().await {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            );
+        }
+    };
+
+    let now_ms = (now_secs() * 1000.0) as u64;
+    let nodes: Vec<PonytailStrandNode> = req
+        .nodes
+        .into_iter()
+        .enumerate()
+        .map(|(idx, dto)| {
+            let lamport = if dto.lamport_ts == 0 {
+                (idx + 1) as u64
+            } else {
+                dto.lamport_ts
+            };
+            let ts = dto.timestamp_ms.unwrap_or(now_ms + idx as u64);
+            let mut node = PonytailStrandNode::new(
+                dto.strand_id,
+                dto.agent_role,
+                lamport,
+                ts,
+                dto.sequence_id.max(1),
+                dto.file_path,
+                dto.symbol_path,
+                dto.ast_kind,
+                dto.ast_summary,
+            );
+            if let Some(nh) = dto.node_hash {
+                node = node.with_node_hash(nh);
+            }
+            if let Some(ph) = dto.parent_hash {
+                node = node.with_parent_hash(ph);
+            }
+            if !dto.depends_on.is_empty() {
+                node = node.with_depends_on(dto.depends_on);
+            }
+            if !dto.content_snippet.is_empty() {
+                node = node.with_content_snippet(dto.content_snippet);
+            }
+            if let Some(s) = dto.salience {
+                node = node.with_salience(s);
+            }
+            if let Some(t) = dto.token_estimate {
+                node = node.with_token_estimate(t);
+            }
+            node
+        })
+        .collect();
+
+    let ingested_hashes = if nodes.is_empty() {
+        Vec::new()
+    } else {
+        match ponytail.ingest_strand_batch(nodes) {
+            Ok(h) => h,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("Ponytail ingest failed: {}", e) })),
+                );
+            }
+        }
+    };
+
+    let mut cfg = BraidConfig::default()
+        .with_max_vectors(req.max_vectors.max(1))
+        .with_max_tokens(req.max_tokens.max(32))
+        .with_cosine_dedup_threshold(req.cosine_dedup_threshold);
+    if let Some(fq) = req.focus_query {
+        if !fq.trim().is_empty() {
+            cfg = cfg.with_focus_query_text(fq);
+        }
+    }
+
+    match ponytail.export_handoff_braid(req.session_id, &cfg) {
+        Ok(braid) => (
+            StatusCode::OK,
+            Json(json!({
+                "ingested_hashes": ingested_hashes,
+                "lance_count": ponytail.lance_count(),
+                "total_nodes": ponytail.len(),
+                "braid": braid,
+            })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Ponytail braid failed: {}", e) })),
+        ),
+    }
+}
+
+async fn handle_ponytail_query(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<PonytailQueryHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let ponytail = match state.cognitive_substrate.ensure_ponytail().await {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            );
+        }
+    };
+
+    match ponytail.query_aligned_context(
+        req.query.as_deref(),
+        None,
+        req.top_k.max(1),
+        req.expand_ancestors,
+    ) {
+        Ok(result) => (
+            StatusCode::OK,
+            Json(json!({
+                "total_nodes": ponytail.len(),
+                "lance_count": ponytail.lance_count(),
+                "current_lamport_ts": ponytail.current_lamport_ts(),
+                "result": result,
+            })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("Ponytail query failed: {}", e) })),
+        ),
+    }
+}
+
+async fn handle_compiler_unslop(
+    Json(req): Json<CompilerUnslopHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let mode = match req
+        .mode
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("rust") | Some("rust_source") => UnslopMode::RustSource,
+        Some("diff") | Some("unified_diff") => UnslopMode::UnifiedDiff,
+        Some("wit") | Some("wit_interface") => UnslopMode::WitInterface,
+        Some("zig") | Some("c") | Some("zig_or_c") => UnslopMode::ZigOrC,
+        _ => UnslopMode::AutoDetect,
+    };
+
+    let sanitizer = UnslopSanitizer::with_mode(mode);
+    let report = sanitizer.sanitize(&req.code);
+
+    let mut mojo_compacted = None;
+    let mut ast_vector_dim = None;
+    if req.compact_ast_vector.unwrap_or(false) {
+        let meta = FunctionAstMetadata::new(
+            req.crate_name.as_deref().unwrap_or("hgb-compiler"),
+            req.file_path.as_deref().unwrap_or("src/lib.rs"),
+            "unslop_target",
+            "fn unslop_target()",
+            &report.sanitized_code,
+        );
+        let (vec, _, used_mojo) =
+            AstFeatureExtractor::generate_unslopped_ast_vector_with_report(&meta, &req.code);
+        ast_vector_dim = Some(vec.len().max(FUNCTION_AST_VECTOR_DIM));
+        mojo_compacted = Some(used_mojo);
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "report": report,
+            "mojo_compacted": mojo_compacted,
+            "ast_vector_dim": ast_vector_dim,
+        })),
+    )
+}
+
+async fn handle_goldfish_record(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<GoldfishRecordHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let mem = match state.cognitive_substrate.ensure_elephant_goldfish().await {
+        Ok(m) => m,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            );
+        }
+    };
+
+    let receipt = match req.kind.trim().to_ascii_lowercase().as_str() {
+        "chaos_outcome" | "chaos" => mem.ingest_chaos_outcome(
+            ChaosOutcomeEpisode {
+                chaos_scenario: req
+                    .chaos_scenario
+                    .unwrap_or_else(|| "default_chaos_scenario".to_string()),
+                exit_code: req.exit_code.unwrap_or(0),
+                recovery_ms: req.recovery_ms.unwrap_or(50),
+                root_cause: req.root_cause.unwrap_or_else(|| "transient fault".to_string()),
+                mitigation: req.mitigation.unwrap_or_default(),
+            },
+            req.timestamp_ms,
+            None,
+        ),
+        "otel_event" | "otel" => mem.ingest_otel_event(
+            OtelTelemetryEpisode {
+                trace_id: req
+                    .trace_id
+                    .unwrap_or_else(|| format!("trace-{}", uuid::Uuid::new_v4().simple())),
+                span_id: req
+                    .span_id
+                    .unwrap_or_else(|| format!("span-{}", uuid::Uuid::new_v4().simple())),
+                parent_span_id: None,
+                service_name: req.service_name.unwrap_or_else(|| "hgbd".to_string()),
+                operation_name: req.operation_name.unwrap_or_else(|| "op".to_string()),
+                status_code: req.status_code.unwrap_or_else(|| "OK".to_string()),
+                latency_ms: req.latency_ms.unwrap_or(1.0),
+                attributes: json!({}),
+            },
+            req.timestamp_ms,
+            None,
+        ),
+        _ => mem.ingest_compiler_error(
+            CompilerErrorEpisode {
+                diagnostic_code: req.diagnostic_code.unwrap_or_else(|| "E0000".to_string()),
+                crate_name: req.crate_name.unwrap_or_else(|| "hgb-core".to_string()),
+                file_path: req.file_path.unwrap_or_else(|| "src/lib.rs".to_string()),
+                error_message: req
+                    .error_message
+                    .unwrap_or_else(|| "unspecified compiler error".to_string()),
+                patch_diff: req.patch_diff,
+                resolved: req.resolved.unwrap_or(false),
+            },
+            req.timestamp_ms,
+            None,
+        ),
+    };
+
+    let receipt = match receipt {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Goldfish ingest failed: {}", e) })),
+            );
+        }
+    };
+
+    let consolidated = if req.consolidate.unwrap_or(false) {
+        mem.consolidate().ok()
+    } else {
+        None
+    };
+
+    let stats = mem.stats().ok();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "receipt": receipt,
+            "consolidated": consolidated,
+            "stats": stats,
+        })),
+    )
+}
+
+async fn handle_goldfish_recall(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<GoldfishRecallHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let mem = match state.cognitive_substrate.ensure_elephant_goldfish().await {
+        Ok(m) => m,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            );
+        }
+    };
+
+    let mut q = RecallQuery::new(req.query, req.top_k.max(1));
+    if let Some(ref kf) = req.kind_filter {
+        let kind = match kf.trim().to_ascii_lowercase().as_str() {
+            "chaos_outcome" | "chaos" => EpisodeKind::ChaosOutcome,
+            "otel_event" | "otel" => EpisodeKind::OtelEvent,
+            _ => EpisodeKind::CompilerError,
+        };
+        q = q.with_kinds(vec![kind]);
+    }
+    if let Some(ro) = req.resolved_only {
+        q = q.with_resolved_only(ro);
+    }
+
+    match mem.recall(&q) {
+        Ok(matches) => (
+            StatusCode::OK,
+            Json(json!({
+                "match_count": matches.len(),
+                "matches": matches,
+                "stats": mem.stats().ok(),
+            })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Goldfish recall failed: {}", e) })),
+        ),
+    }
+}
+
+async fn handle_agent_reach_peers(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+) -> (StatusCode, Json<Value>) {
+    let node = match state.cognitive_substrate.ensure_agent_reach().await {
+        Ok(n) => n,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            );
+        }
+    };
+    let peers = node.list_peers().await;
+    let advert = node.capability_advert().await.ok();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "local_node_id": node.node_id(),
+            "tcp_endpoint": node.tcp_endpoint().await,
+            "udp_beacon_endpoint": node.udp_beacon_endpoint().await,
+            "local_advert": advert,
+            "peer_count": peers.len(),
+            "peers": peers,
+        })),
+    )
+}
+
+async fn handle_agent_reach_dispatch(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<AgentReachDispatchHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let node = match state.cognitive_substrate.ensure_agent_reach().await {
+        Ok(n) => n,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e })),
+            );
+        }
+    };
+
+    if !req.peer_endpoints.is_empty() {
+        let refs: Vec<&str> = req.peer_endpoints.iter().map(String::as_str).collect();
+        let _ = node.discover_peers_tcp(&refs).await;
+    }
+
+    if req.tasks.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "At least one task is required in 'tasks'" })),
+        );
+    }
+
+    let rfps: Vec<TaskRfp> = req
+        .tasks
+        .into_iter()
+        .map(|t| {
+            let kind = match t.task_kind.trim() {
+                "ReverseEngineer" => TaskKind::ReverseEngineer,
+                "ParallelTest" => TaskKind::ParallelTest,
+                _ => TaskKind::CompilerHeal,
+            };
+            let mut rfp = TaskRfp::new(
+                node.node_id(),
+                kind,
+                t.target_crate,
+                t.source_payload,
+                t.max_thermal_c,
+                t.min_free_ram_mb,
+                15_000,
+            );
+            if let Some(m) = t.module_name {
+                rfp = rfp.with_module(m);
+            }
+            rfp
+        })
+        .collect();
+
+    match node.distribute_parallel_workflow(rfps).await {
+        Ok(report) => (StatusCode::OK, Json(serde_json::to_value(report).unwrap_or_default())),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Agent Reach dispatch failed: {}", e) })),
+        ),
+    }
 }
 
 /// Executes cockpit control bridge actions routed to the new unified subsystems

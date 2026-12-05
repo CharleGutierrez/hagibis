@@ -49,11 +49,15 @@ import {
 } from "./telemetry_proxy.ts";
 import {
   buildHagibisStatusCardTs,
+  edgeAgentReachPeers,
   edgeOracleBridgeJobs,
   executeHealingTriggerCore,
   executeNpuRouteCore,
   executeOracleBridgeCore,
   getEdgeRaftConsensusTerm,
+  handleAgentReachDiscoverV1,
+  handleAgentReachNegotiateV1,
+  handleAgentReachRegisterV1,
   handleAiNpuRoute,
   handleCopilotSwarmOrchestration,
   handleHealingTrigger,
@@ -1303,6 +1307,24 @@ const EDGE_ROUTE_TABLE: EdgeRouteRule[] = [
     methods: ["POST"],
     strict405: true,
     handler: (req, env, ctx) => handleHumanizeV1(req, env, ctx),
+  },
+  {
+    paths: ["/api/v1/agent-reach/register"],
+    methods: ["POST"],
+    strict405: true,
+    handler: (req, env, ctx) => handleAgentReachRegisterV1(req, env, ctx),
+  },
+  {
+    paths: ["/api/v1/agent-reach/discover"],
+    methods: ["GET"],
+    strict405: true,
+    handler: (req, env, ctx) => handleAgentReachDiscoverV1(req, env, ctx),
+  },
+  {
+    paths: ["/api/v1/agent-reach/negotiate"],
+    methods: ["POST"],
+    strict405: true,
+    handler: (req, env, ctx) => handleAgentReachNegotiateV1(req, env, ctx),
   },
 ];
 

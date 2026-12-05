@@ -16,9 +16,11 @@ pub mod formal_verification;
 pub mod neural_symbolic_verifier;
 pub mod ast_neural_rewriter;
 pub mod intent_to_wit_compiler;
+pub mod unslop_sanitizer;
 
 // Re-exports
 pub use formal_verification::*;
+pub use unslop_sanitizer::{UnslopMode, UnslopReport, UnslopSanitizer};
 pub use intent_to_wit_compiler::{
     locate_mojo_binary, locate_zig_binary, verify_wit_source, CompiledIntentArtifact,
     IntentCompileBackend, IntentCompileRequest, IntentDomainKind, IntentFunctionSpec,

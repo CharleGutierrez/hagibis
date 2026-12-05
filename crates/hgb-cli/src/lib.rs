@@ -5,6 +5,7 @@ pub mod menu;
 pub mod desktop_ide;
 pub mod init_vibe;
 pub mod setup_ide;
+pub mod claude_code_setup;
 pub mod pgo_benchmark;
 pub mod vibe_autonomous_loop;
 pub mod cockpit_tui;
@@ -19,6 +20,14 @@ pub use menu::InteractiveCommandCatalog;
 pub use desktop_ide::{DesktopIdeLauncher, DesktopLaunchConfig, DesktopLaunchReport};
 pub use init_vibe::{AppScaffolder, FrameworkType, ScaffoldReport, VibeOnboardingEngine, VibeOnboardingReport};
 pub use setup_ide::{install_ide_mcp, run_setup, IdeOnboardingEngine, IdeSetupResult, IdeTarget, InstalledIdeInfo, SetupArgs};
+pub use claude_code_setup::{
+    ArtifactProbe, CanaryTelemetry, ClaudeCodeDiagnosticBridge, ClaudeCodeSetupConfig,
+    ClaudeCodeSetupEngine, ClaudeCodeSetupReport, ComponentAbiTelemetry,
+    ConversationalDiagnosticSession, CrateManifestSummary, DiagnosticQueryIntent,
+    DiagnosticReply, DiagnosticSnapshot, DiagnosticTurn, GovernorTelemetry,
+    LocalBuildTelemetry, RingMetricsTelemetry, WorkspaceInspection,
+    DEFAULT_CLAUDE_MCP_URL, DEFAULT_CONTROL_PLANE_URL,
+};
 pub use pgo_benchmark::run_pgo_benchmark;
 pub use vibe_autonomous_loop::{
     CodebaseSelfOptimizer, CowSandboxVerifier, EventDebouncer, OptimizationReport,

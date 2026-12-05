@@ -34,6 +34,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::pgo_bolt_feedback::{
     CompilerPassProfileRecord, ContinuousPgoCompilerFeedbackBridge, ProfiledFunctionMetric,
 };
+use crate::unslop_sanitizer::{UnslopMode, UnslopSanitizer};
 use hgb_core::error::{HgbError, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -620,7 +621,9 @@ impl IntentToWitCompiler {
 
     /// Stage 1: Parses and normalizes a natural-language intent into a typed `ParsedIntentSpec`.
     pub fn parse_intent_spec(&self, req: &IntentCompileRequest) -> Result<ParsedIntentSpec> {
-        let trimmed = req.intent_text.trim();
+        let sanitizer = UnslopSanitizer::new();
+        let unslopped_intent = sanitizer.sanitize(&req.intent_text);
+        let trimmed = unslopped_intent.sanitized_code.trim();
         if trimmed.is_empty() {
             return Err(HgbError::InvalidInput(
                 "Intent text cannot be empty".to_string(),
@@ -700,7 +703,10 @@ impl IntentToWitCompiler {
         };
 
         for attempt in 0..max_attempts {
-            let wit_source = render_wit_source(spec);
+            let raw_wit_source = render_wit_source(spec);
+            let wit_source = UnslopSanitizer::with_mode(UnslopMode::WitInterface)
+                .sanitize(&raw_wit_source)
+                .sanitized_code;
             match verify_wit_source(&wit_source) {
                 Ok(mut summary) => {
                     summary.self_healed = !healing_notes.is_empty();
@@ -733,7 +739,10 @@ impl IntentToWitCompiler {
         let (wit_source, verification_summary) = self.synthesize_and_verify_wit(&mut parsed_spec)?;
 
         // Stage 3A: Deterministic Zig codegen (always produced for inspection & Zig/MojoPlusZig builds)
-        let mut zig_source = generate_zig_source(&parsed_spec);
+        let raw_zig_source = generate_zig_source(&parsed_spec);
+        let mut zig_source = UnslopSanitizer::with_mode(UnslopMode::ZigOrC)
+            .sanitize(&raw_zig_source)
+            .sanitized_code;
         let mut wat_source = None;
 
         let (wasm_bytes, zig_healing_iterations) = match req.backend {

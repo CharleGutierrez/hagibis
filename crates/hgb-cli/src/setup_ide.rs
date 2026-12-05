@@ -242,12 +242,46 @@ impl IdeOnboardingEngine {
         })
     }
 
-    /// Configure all supported IDEs (Cursor, VS Code, Windsurf)
+    /// Configure Claude Code workspace: `.mcp.json`, `.claude/settings.json`, and `CLAUDE.md`
+    pub fn setup_claude_code(
+        workspace_root: &Path,
+        mcp_url: &str,
+        command: &str,
+    ) -> std::io::Result<IdeSetupResult> {
+        let mut cfg = crate::claude_code_setup::ClaudeCodeSetupConfig::default();
+        if !mcp_url.trim().is_empty() {
+            cfg.mcp_url = mcp_url.trim().to_string();
+        }
+        if !command.trim().is_empty() {
+            cfg.mcp_command = command.trim().to_string();
+        }
+
+        let report =
+            crate::claude_code_setup::ClaudeCodeSetupEngine::setup_workspace(workspace_root, &cfg)?;
+
+        Ok(IdeSetupResult {
+            target_ide: "Claude Code".to_string(),
+            config_path: report.mcp_json_path,
+            created_new: report.mcp_json_created,
+            merged_existing: !report.mcp_json_created,
+            success: true,
+            message: if report.mcp_json_created {
+                "Generated Claude Code configuration (.mcp.json, .claude/settings.json, CLAUDE.md)"
+                    .to_string()
+            } else {
+                "Merged Hagibis MCP & hooks into Claude Code workspace (.mcp.json, .claude/settings.json, CLAUDE.md)"
+                    .to_string()
+            },
+        })
+    }
+
+    /// Configure all supported IDEs (Cursor, VS Code, Windsurf, Claude Code)
     pub fn setup_all(workspace_root: &Path, sse_url: &str, command: &str) -> std::io::Result<Vec<IdeSetupResult>> {
         let mut results = Vec::new();
         results.push(Self::setup_cursor(workspace_root, sse_url, command)?);
         results.push(Self::setup_vscode(workspace_root, sse_url, command)?);
         results.push(Self::setup_windsurf(workspace_root, sse_url, command)?);
+        results.push(Self::setup_claude_code(workspace_root, sse_url, command)?);
         Ok(results)
     }
 }
@@ -279,6 +313,7 @@ pub enum IdeTarget {
     Cursor,
     Windsurf,
     Claude,
+    ClaudeCode,
     All,
 }
 
@@ -290,9 +325,10 @@ impl std::str::FromStr for IdeTarget {
             "cursor" => Ok(IdeTarget::Cursor),
             "windsurf" => Ok(IdeTarget::Windsurf),
             "claude" | "claude-desktop" | "claudedesktop" => Ok(IdeTarget::Claude),
+            "claude-code" | "claudecode" | "claude_code" => Ok(IdeTarget::ClaudeCode),
             "all" => Ok(IdeTarget::All),
             other => Err(format!(
-                "Unknown IDE target '{}'. Supported targets: cursor, windsurf, claude, all",
+                "Unknown IDE target '{}'. Supported targets: cursor, windsurf, claude, claude-code, all",
                 other
             )),
         }
@@ -397,7 +433,12 @@ pub fn install_ide_mcp(
     let mut results = Vec::new();
 
     let targets = match target {
-        IdeTarget::All => vec![IdeTarget::Cursor, IdeTarget::Windsurf, IdeTarget::Claude],
+        IdeTarget::All => vec![
+            IdeTarget::Cursor,
+            IdeTarget::Windsurf,
+            IdeTarget::Claude,
+            IdeTarget::ClaudeCode,
+        ],
         other => vec![other],
     };
 
@@ -434,6 +475,21 @@ pub fn install_ide_mcp(
                     sse_url: url.to_string(),
                     created,
                     instructions: "Fully restart Claude Desktop (Quit from tray/menu and relaunch) to register Hagibis MCP.".to_string(),
+                });
+            }
+            IdeTarget::ClaudeCode => {
+                let mcp_url = sse_url.unwrap_or(crate::claude_code_setup::DEFAULT_CLAUDE_MCP_URL);
+                let cfg = crate::claude_code_setup::ClaudeCodeSetupConfig {
+                    mcp_url: mcp_url.to_string(),
+                    ..crate::claude_code_setup::ClaudeCodeSetupConfig::default()
+                };
+                let report = crate::claude_code_setup::ClaudeCodeSetupEngine::setup_workspace(ws, &cfg)?;
+                results.push(InstalledIdeInfo {
+                    name: "Claude Code".to_string(),
+                    path: report.mcp_json_path,
+                    sse_url: report.mcp_url,
+                    created: report.mcp_json_created,
+                    instructions: "Run `claude` in this workspace (or `hgb claude ask ...`) to use Hagibis MCP tools, settings hooks, and CLAUDE.md.".to_string(),
                 });
             }
             IdeTarget::All => unreachable!(),
@@ -602,8 +658,34 @@ mod tests {
         assert_eq!("windsurf".parse::<IdeTarget>().unwrap(), IdeTarget::Windsurf);
         assert_eq!("claude".parse::<IdeTarget>().unwrap(), IdeTarget::Claude);
         assert_eq!("claude-desktop".parse::<IdeTarget>().unwrap(), IdeTarget::Claude);
+        assert_eq!("claude-code".parse::<IdeTarget>().unwrap(), IdeTarget::ClaudeCode);
+        assert_eq!("claudecode".parse::<IdeTarget>().unwrap(), IdeTarget::ClaudeCode);
+        assert_eq!("claude_code".parse::<IdeTarget>().unwrap(), IdeTarget::ClaudeCode);
         assert_eq!("all".parse::<IdeTarget>().unwrap(), IdeTarget::All);
         assert!("invalid".parse::<IdeTarget>().is_err());
+    }
+
+    #[test]
+    fn test_claude_code_ide_onboarding_engine_and_install() {
+        let temp = tempdir().unwrap();
+        let ws = temp.path();
+
+        let res = IdeOnboardingEngine::setup_claude_code(
+            ws,
+            "http://127.0.0.1:8083/mcp",
+            "hgb",
+        )
+        .unwrap();
+        assert!(res.success);
+        assert!(res.created_new);
+        assert!(ws.join(".mcp.json").exists());
+        assert!(ws.join(".claude/settings.json").exists());
+        assert!(ws.join("CLAUDE.md").exists());
+
+        let installed = install_ide_mcp(IdeTarget::ClaudeCode, Some(ws), "tok", None).unwrap();
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].name, "Claude Code");
+        assert!(!installed[0].created);
     }
 
     #[test]

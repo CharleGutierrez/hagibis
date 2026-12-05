@@ -33,9 +33,19 @@ pub mod raft_persistent_log;
 pub mod cognition_mesh;
 pub mod lockfree_telemetry_ring;
 pub mod lancedb_raft_swarm;
+pub mod agent_reach;
 
 // Public re-exports
 pub use error::{MeshError, Result};
+pub use agent_reach::{
+    AgentReachNode, AgentReachNodeConfig, AgentReachRole, AgentReachServerHandle,
+    AgentReachTaskHandler, AgentReachWireEnvelope, AgentReachWireMessage, BidAuditRecord,
+    BuiltinSynTaskHandler, CompilerHealReport, DiscoveredPeerRecord, ExtractedFunctionSymbol,
+    HealFinding, NodeCapabilityAdvert, NodeTelemetryState, ParallelTestReport,
+    ParallelWorkflowReport, RemoteTaskOutcome, ReverseEngineerReport, SwarmDiscoverySource,
+    SynthesizedBoundaryTest, SyntaxDiagnostic, TaskAwardLease, TaskBid, TaskExecutionDetail,
+    TaskKind, TaskRfp, AGENT_REACH_WIRE_MAGIC, MAX_AGENT_REACH_FRAME_BYTES,
+};
 pub use lockfree_telemetry_ring::{
     CacheLinePadded, LockFreeMpmcRingBuffer, LockFreeRingMetrics, LockFreeSpscTelemetryRing,
     SpscRingConsumer, SpscRingProducer, TelemetryMetricKind, TelemetrySpscRecord,

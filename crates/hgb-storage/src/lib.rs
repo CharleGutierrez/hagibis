@@ -747,6 +747,27 @@ pub use tiered_storage_eviction::{
     OFFLOAD_ARCHIVE_EXT, OFFLOAD_DEFLATE_EXT, OFFLOAD_POINTER_EXT, OFFLOAD_SIDECAR_EXT,
 };
 
+// Integration 1: Ponytail — Context & State Manestream
+pub mod ponytail_manestream;
+pub use ponytail_manestream::{
+    compute_ponytail_embedding, AlignedContextHit, AlignedContextQueryResult, AstAncestryLink,
+    BraidConfig, BraidImportReport, ChronologicalAlignmentReceipt, MultiAgentHandoffBraid,
+    PonytailManestream, PonytailStrandNode, StrandWatermark, DEFAULT_PONYTAIL_VECTOR_DIM,
+    PONYTAIL_BRAID_SCHEMA_VERSION, PONYTAIL_LANCE_PARTITION,
+};
+
+// Integration 3: Elephant Goldfish — Infinite Memory & High-Fidelity Recall Buffer
+pub mod elephant_goldfish_memory;
+pub use elephant_goldfish_memory::{
+    compute_elephant_embedding, decode_quantized_vector_zstd, dequantize_int8_to_f32,
+    encode_quantized_vector_zstd, quantize_f32_to_int8, ChaosOutcomeEpisode,
+    CompilerErrorEpisode, ConsolidationSummary, ElephantGoldfishMemory, ElephantGoldfishStats,
+    ElephantStore, EpisodeKind, EpisodePayload, GoldfishBuffer, IngestReceipt, MemoryEpisode,
+    MemoryTier, OtelTelemetryEpisode, QuantizedInt8Vector, RecallMatch, RecallQuery,
+    DEFAULT_ELEPHANT_VECTOR_DIM, DEFAULT_GOLDFISH_HOT_CAPACITY, DEFAULT_ZSTD_LEVEL,
+    ELEPHANT_LANCE_PARTITION, QUANTIZED_VEC_MAGIC, QUANTIZED_VEC_VERSION,
+};
+
 
 
 

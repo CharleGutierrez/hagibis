@@ -1937,6 +1937,23 @@ Output only the corrected unified diff or line replacements."
         fi
     fi
 
+    # 1b. Unslop output sanitization BEFORE validation/patch application
+    if [ -n "$synthesized_diff" ] && [ -f "$WORKSPACE_ROOT/scripts/unslop_sanitize.py" ]; then
+        local unslop_json=""
+        unslop_json=$(printf '%s' "$synthesized_diff" | python3 "$WORKSPACE_ROOT/scripts/unslop_sanitize.py" --mode diff --json 2>/dev/null || true)
+        if [ -n "$unslop_json" ]; then
+            local sanitized_candidate="" saved_tokens=0
+            sanitized_candidate=$(python3 -c "import json, sys; d=json.loads(sys.argv[1]); print(d.get('sanitized', ''))" "$unslop_json" 2>/dev/null || true)
+            saved_tokens=$(python3 -c "import json, sys; d=json.loads(sys.argv[1]); print(int(d.get('estimated_tokens_saved', 0)))" "$unslop_json" 2>/dev/null || echo 0)
+            if [ -n "$sanitized_candidate" ]; then
+                synthesized_diff="$sanitized_candidate"
+                if [ "${saved_tokens:-0}" -gt 0 ]; then
+                    log_info "Unslop sanitized LLM diff (saved ~${saved_tokens} tokens)."
+                fi
+            fi
+        fi
+    fi
+
     # 2. If candidate unified diff produced, validate and apply
     if [ -n "$synthesized_diff" ] && [[ "$synthesized_diff" =~ ("@@"|"--- "|"+++ "|"let ") ]]; then
         log_info "LLM synthesized candidate patch ($model)."

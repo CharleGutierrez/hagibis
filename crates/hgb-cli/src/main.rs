@@ -4,6 +4,7 @@ mod repl;
 pub mod menu;
 pub mod desktop_ide;
 pub mod setup_ide;
+pub mod claude_code_setup;
 
 use std::path::PathBuf;
 
@@ -139,6 +140,46 @@ pub enum StyleSubcommand {
     },
     /// View learned style guidelines
     View,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum ClaudeSubcommand {
+    /// Configure Claude Code workspace (.mcp.json, .claude/settings.json, CLAUDE.md)
+    Setup {
+        /// Base workspace directory (defaults to current directory)
+        #[arg(short, long)]
+        path: Option<PathBuf>,
+
+        /// Hagibis control-plane base HTTP URL (default: http://127.0.0.1:8085)
+        #[arg(long, default_value = claude_code_setup::DEFAULT_CONTROL_PLANE_URL)]
+        control_url: String,
+
+        /// Hagibis MCP SSE/HTTP URL registered in .mcp.json (default: http://127.0.0.1:8083/mcp)
+        #[arg(long, default_value = claude_code_setup::DEFAULT_CLAUDE_MCP_URL)]
+        mcp_url: String,
+    },
+
+    /// Ask a conversational diagnostic question against live hgbd telemetry & workspace artifacts
+    Ask {
+        /// Natural-language diagnostic query
+        #[arg(required = true, num_args = 1..)]
+        query: Vec<String>,
+
+        /// Hagibis control-plane base HTTP URL (default: http://127.0.0.1:8085)
+        #[arg(long, default_value = claude_code_setup::DEFAULT_CONTROL_PLANE_URL)]
+        control_url: String,
+
+        /// Output structured JSON diagnostic report
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Launch interactive conversational diagnostics loop (type /exit or Ctrl+D to quit)
+    Chat {
+        /// Hagibis control-plane base HTTP URL (default: http://127.0.0.1:8085)
+        #[arg(long, default_value = claude_code_setup::DEFAULT_CONTROL_PLANE_URL)]
+        control_url: String,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -1489,6 +1530,37 @@ enum Commands {
     /// 1-Click IDE Onboarding & MCP Configuration (Cursor, VS Code, Windsurf)
     #[command(alias = "ide-setup")]
     Setup(setup_ide::SetupArgs),
+
+    /// Native Claude Code Onboarding & Conversational Systems Diagnostics Bridge
+    #[command(alias = "claude-code")]
+    Claude {
+        #[command(subcommand)]
+        action: ClaudeSubcommand,
+    },
+
+    /// Conversational Systems Diagnostics across live hgbd telemetry, Mojo governor, WASM & rustc traces
+    #[command(alias = "diag-ask")]
+    Diagnose {
+        /// Natural-language diagnostic query (defaults to full overview when omitted with --stderr-file/--error)
+        #[arg(num_args = 0..)]
+        query: Vec<String>,
+
+        /// Hagibis control-plane base HTTP URL (default: http://127.0.0.1:8085)
+        #[arg(long, default_value = claude_code_setup::DEFAULT_CONTROL_PLANE_URL)]
+        control_url: String,
+
+        /// Optional path to Cargo / rustc compiler stderr log file
+        #[arg(long)]
+        stderr_file: Option<PathBuf>,
+
+        /// Optional inline Cargo / rustc compiler stderr snippet
+        #[arg(long)]
+        error: Option<String>,
+
+        /// Output structured JSON diagnostic report
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Generate shell completion scripts (bash, zsh, fish, powershell, elvish)
     #[command(name = "completions", alias = "completion")]
@@ -11288,6 +11360,122 @@ async fn test_calc() { assert!(calculate(5)); }".to_string()
                     Err(Box::new(e) as Box<dyn std::error::Error>)
                 }
             }
+        }
+        Commands::Claude { action } => {
+            let ws = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            match action {
+                ClaudeSubcommand::Setup { path, control_url, mcp_url } => {
+                    let target_ws = path.unwrap_or(ws);
+                    let cfg = claude_code_setup::ClaudeCodeSetupConfig {
+                        control_url,
+                        mcp_url,
+                        ..claude_code_setup::ClaudeCodeSetupConfig::default()
+                    };
+                    let report = claude_code_setup::ClaudeCodeSetupEngine::setup_workspace(&target_ws, &cfg)?;
+                    println!(
+                        "{} {} ({})",
+                        "✔".green().bold(),
+                        if report.mcp_json_created {
+                            "Created .mcp.json".bold()
+                        } else {
+                            "Merged .mcp.json".bold()
+                        },
+                        report.mcp_json_path.display().to_string().cyan()
+                    );
+                    println!(
+                        "{} {} ({})",
+                        "✔".green().bold(),
+                        if report.settings_json_created {
+                            "Created .claude/settings.json".bold()
+                        } else {
+                            "Merged .claude/settings.json".bold()
+                        },
+                        report.settings_json_path.display().to_string().cyan()
+                    );
+                    println!(
+                        "{} {} ({})",
+                        "✔".green().bold(),
+                        if report.claude_md_created {
+                            "Generated CLAUDE.md".bold()
+                        } else {
+                            "Updated CLAUDE.md".bold()
+                        },
+                        report.claude_md_path.display().to_string().cyan()
+                    );
+                    println!(
+                        "  Discovered: {} crate(s), {} Mojo file(s), {} WIT file(s), {} script(s)",
+                        report.discovered_crates.len(),
+                        report.discovered_mojo_files.len(),
+                        report.discovered_wit_files.len(),
+                        report.discovered_scripts.len()
+                    );
+                    Ok(())
+                }
+                ClaudeSubcommand::Ask { query, control_url, json } => {
+                    let q = query.join(" ");
+                    let bridge = claude_code_setup::ClaudeCodeDiagnosticBridge::new(control_url);
+                    let reply = bridge
+                        .diagnose(
+                            &q,
+                            &ws,
+                            None,
+                            hgb_core::humanizer::HumanToneProfile::Conversational,
+                        )
+                        .await;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&reply)?);
+                    } else {
+                        print!("{}", claude_code_setup::format_diagnostic_reply_text(&reply));
+                    }
+                    Ok(())
+                }
+                ClaudeSubcommand::Chat { control_url } => {
+                    claude_code_setup::run_conversational_chat_loop(&control_url, &ws).await?;
+                    Ok(())
+                }
+            }
+        }
+        Commands::Diagnose { query, control_url, stderr_file, error, json } => {
+            let ws = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let file_stderr = match stderr_file {
+                Some(ref p) => Some(std::fs::read_to_string(p).map_err(|e| {
+                    std::io::Error::new(
+                        e.kind(),
+                        format!("Failed to read --stderr-file '{}': {}", p.display(), e),
+                    )
+                })?),
+                None => None,
+            };
+            let combined_stderr = match (error, file_stderr) {
+                (Some(a), Some(b)) => Some(format!("{}\n{}", a, b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            let q = if query.is_empty() {
+                if combined_stderr.is_some() {
+                    "explain compiler stderr".to_string()
+                } else {
+                    "system health overview".to_string()
+                }
+            } else {
+                query.join(" ")
+            };
+            let bridge = claude_code_setup::ClaudeCodeDiagnosticBridge::new(control_url);
+            let reply = bridge
+                .diagnose(
+                    &q,
+                    &ws,
+                    combined_stderr.as_deref(),
+                    hgb_core::humanizer::HumanToneProfile::Conversational,
+                )
+                .await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&reply)?);
+            } else {
+                print!("{}", claude_code_setup::format_diagnostic_reply_text(&reply));
+            }
+            Ok(())
         }
         Commands::Ide { .. } => unreachable!(),
     }

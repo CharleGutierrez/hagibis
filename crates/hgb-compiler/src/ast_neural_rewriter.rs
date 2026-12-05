@@ -26,6 +26,7 @@ use quote::ToTokens;
 use serde::{Deserialize, Serialize};
 use syn::visit::Visit;
 
+use crate::unslop_sanitizer::{UnslopMode, UnslopReport, UnslopSanitizer};
 use hgb_core::error::{HgbError, Result};
 use hgb_storage::codebase_function_ast_index::{
     CodebaseFunctionAstStore, FunctionAstMetadata, FUNCTION_AST_VECTOR_DIM,
@@ -352,6 +353,58 @@ impl AstFeatureExtractor {
         (meta, vector)
     }
 
+    /// Sanitizes `raw_source` via `UnslopSanitizer` before generating and compacting
+    /// the 128-D AST embedding vector (invoking `hgb_mojo_compact_ast_vectors` when loaded).
+    pub fn generate_unslopped_ast_vector(
+        meta: &FunctionAstMetadata,
+        raw_source: &str,
+    ) -> Vec<f32> {
+        Self::generate_unslopped_ast_vector_with_report(meta, raw_source).0
+    }
+
+    /// Sanitizes `raw_source` via `UnslopSanitizer`, re-extracts clean AST features when parseable,
+    /// generates the 128-D AST embedding vector, and runs Mojo vector compaction.
+    /// Returns `(compacted_vector, unslop_report, compacted_with_mojo)`.
+    pub fn generate_unslopped_ast_vector_with_report(
+        meta: &FunctionAstMetadata,
+        raw_source: &str,
+    ) -> (Vec<f32>, UnslopReport, bool) {
+        let sanitizer = UnslopSanitizer::with_mode(UnslopMode::RustSource);
+        let report = sanitizer.sanitize(raw_source);
+
+        let mut clean_meta = meta.clone();
+        let mut canonical_tokens = report.sanitized_code.clone();
+
+        if let Ok(item_fn) = syn::parse_str::<syn::ItemFn>(&report.sanitized_code) {
+            let (parsed_meta, _) =
+                Self::extract_from_item_fn(&item_fn, &meta.crate_name, &meta.file_path);
+            clean_meta.signature = parsed_meta.signature;
+            clean_meta.source_code = parsed_meta.source_code.clone();
+            clean_meta.cyclomatic_complexity = parsed_meta.cyclomatic_complexity;
+            clean_meta.ast_depth = parsed_meta.ast_depth;
+            clean_meta.token_entropy = parsed_meta.token_entropy;
+            clean_meta.is_async = parsed_meta.is_async;
+            clean_meta.is_unsafe = parsed_meta.is_unsafe;
+            clean_meta.has_simd = parsed_meta.has_simd;
+            canonical_tokens = parsed_meta.source_code;
+        } else if let Ok(file) = syn::parse_file(&report.sanitized_code) {
+            let file_tokens = file.to_token_stream().to_string();
+            clean_meta.source_code = file_tokens.clone();
+            clean_meta.token_entropy = Self::compute_token_entropy(&file_tokens);
+            canonical_tokens = file_tokens;
+        } else {
+            clean_meta.source_code = report.sanitized_code.clone();
+            if !report.sanitized_code.trim().is_empty() {
+                clean_meta.token_entropy = Self::compute_token_entropy(&report.sanitized_code);
+            }
+        }
+
+        let mut vec = Self::generate_ast_vector(&clean_meta, &canonical_tokens);
+        let mojo_used =
+            compact_ast_vectors_with_mojo(&mut vec, FUNCTION_AST_VECTOR_DIM, 1.0).unwrap_or(false);
+        (vec, report, mojo_used)
+    }
+
     /// Extract features and vector embedding from an impl method `ImplItemFn`
     pub fn extract_from_impl_method(
         method: &syn::ImplItemFn,
@@ -400,13 +453,19 @@ impl AstFeatureExtractor {
 pub struct CodebaseAstCrawler;
 
 impl CodebaseAstCrawler {
-    /// Parses a single Rust source string and extracts all function and method ASTs
+    /// Parses a single Rust source string (after `UnslopSanitizer` cleanup) and extracts all function and method ASTs
     pub fn crawl_source_string(
         source: &str,
         crate_name: &str,
         file_path: &str,
     ) -> Result<Vec<(FunctionAstMetadata, Vec<f32>)>> {
-        let syntax_tree = match syn::parse_file(source) {
+        let report = UnslopSanitizer::with_mode(UnslopMode::RustSource).sanitize(source);
+        let effective_source = if report.ast_syntax_valid {
+            report.sanitized_code.as_str()
+        } else {
+            source
+        };
+        let syntax_tree = match syn::parse_file(effective_source) {
             Ok(tree) => tree,
             Err(_e) => {
                 // If full file fails to parse, return empty or non-fatal
@@ -582,6 +641,18 @@ type MojoEvalWeightTensorHealingFn = unsafe extern "C" fn(
     out_best_score: *mut f32,
 ) -> libc::c_int;
 
+type MojoCompactAstVectorsFn = unsafe extern "C" fn(
+    ptr: *mut f32,
+    size: usize,
+    width: usize,
+    factor: f32,
+) -> libc::c_int;
+
+type MojoCompactAstVectorsSimdFn = unsafe extern "C" fn(
+    data: *mut f32,
+    len: usize,
+) -> libc::c_int;
+
 struct CompilerDlHandle {
     handle: *mut libc::c_void,
 }
@@ -603,6 +674,8 @@ struct MojoHealingFfi {
     _handle: CompilerDlHandle,
     compile_fn: MojoCompileAstWeightsFn,
     eval_fn: MojoEvalWeightTensorHealingFn,
+    compact_4args_fn: Option<MojoCompactAstVectorsFn>,
+    compact_2args_fn: Option<MojoCompactAstVectorsSimdFn>,
 }
 
 impl std::fmt::Debug for MojoHealingFfi {
@@ -659,6 +732,34 @@ impl MojoHealingFfi {
             if compile_ptr.is_null() || eval_ptr.is_null() {
                 return None;
             }
+            let compact_4_ptr = [
+                b"hgb_mojo_compact_ast_vectors\0".as_slice(),
+                b"mojo_compact_ast_vectors\0".as_slice(),
+                b"compact_ast_vectors\0".as_slice(),
+            ]
+            .iter()
+            .find_map(|sym| {
+                let p = libc::dlsym(handle, sym.as_ptr() as *const libc::c_char);
+                if p.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*mut libc::c_void, MojoCompactAstVectorsFn>(p))
+                }
+            });
+            let compact_2_ptr = [
+                b"hgb_mojo_compact_ast_vectors_simd\0".as_slice(),
+                b"mojo_compact_ast_vectors_simd\0".as_slice(),
+                b"compact_ast_vectors_simd\0".as_slice(),
+            ]
+            .iter()
+            .find_map(|sym| {
+                let p = libc::dlsym(handle, sym.as_ptr() as *const libc::c_char);
+                if p.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*mut libc::c_void, MojoCompactAstVectorsSimdFn>(p))
+                }
+            });
             Some(Self {
                 _handle: dl_handle,
                 compile_fn: std::mem::transmute::<*mut libc::c_void, MojoCompileAstWeightsFn>(
@@ -667,9 +768,81 @@ impl MojoHealingFfi {
                 eval_fn: std::mem::transmute::<*mut libc::c_void, MojoEvalWeightTensorHealingFn>(
                     eval_ptr,
                 ),
+                compact_4args_fn: compact_4_ptr,
+                compact_2args_fn: compact_2_ptr,
             })
         }
     }
+}
+
+/// Compacts AST embedding vectors in-place using `hgb_mojo_compact_ast_vectors` (Mojo FFI)
+/// when `libhgb_mojo_npu.so` is loaded, or a deterministic pure-Rust fallback matching
+/// `mojo/kernels/ast_vector_compact.mojo`. Returns `true` when executed via Mojo FFI.
+pub fn compact_ast_vectors_with_mojo(
+    flat_vectors: &mut [f32],
+    dim: usize,
+    factor: f32,
+) -> Result<bool> {
+    if dim == 0 || factor <= 0.0 || !factor.is_finite() {
+        return Err(HgbError::InvalidInput(
+            "Invalid AST compaction dimensions or scaling factor".to_string(),
+        ));
+    }
+    if flat_vectors.len() % dim != 0 {
+        return Err(HgbError::InvalidInput(format!(
+            "AST vector buffer length {} is not a multiple of dimension {}",
+            flat_vectors.len(),
+            dim
+        )));
+    }
+    if flat_vectors.is_empty() {
+        return Ok(false);
+    }
+
+    if let Some(mojo) = MojoHealingFfi::global() {
+        if let Some(compact_fn) = mojo.compact_4args_fn {
+            let ret = unsafe {
+                compact_fn(flat_vectors.as_mut_ptr(), flat_vectors.len(), dim, factor)
+            };
+            if ret > 0 {
+                return Ok(true);
+            }
+        }
+        if let Some(compact_simd) = mojo.compact_2args_fn {
+            if (factor - 1.0).abs() < 1e-6 {
+                let mut ok = true;
+                for row in flat_vectors.chunks_exact_mut(dim) {
+                    let ret = unsafe { compact_simd(row.as_mut_ptr(), dim) };
+                    if ret < 0 {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+
+    let deadband_threshold = 0.01 * factor;
+    for vec in flat_vectors.chunks_exact_mut(dim) {
+        let mut sum_sq = 0.0f32;
+        for v in vec.iter_mut() {
+            if v.abs() < deadband_threshold {
+                *v = 0.0;
+            } else {
+                *v *= factor;
+                sum_sq += *v * *v;
+            }
+        }
+        let inv_norm = 1.0f32 / (sum_sq + 1e-12f32).sqrt();
+        for v in vec.iter_mut() {
+            *v *= inv_norm;
+        }
+    }
+
+    Ok(false)
 }
 
 #[inline(always)]
@@ -1109,18 +1282,24 @@ impl AutonomousNeuralRewriter {
             let engine_opt = LanceDbVectorEngine::open(self.ast_store.dataset_path()).ok();
 
             for (meta, _) in fetched {
-                let vec = if let Some(ref engine) = engine_opt {
-                    if let Ok(Some(rec)) = engine.get(&meta.id) {
-                        if rec.vector.len() == FUNCTION_AST_VECTOR_DIM {
-                            rec.vector
+                let unslop = UnslopSanitizer::with_mode(UnslopMode::RustSource).sanitize(&meta.source_code);
+                let has_slop = unslop.stripped_comment_lines > 0 || unslop.stripped_wrapper_nodes > 0;
+                let vec = if !has_slop {
+                    if let Some(ref engine) = engine_opt {
+                        if let Ok(Some(rec)) = engine.get(&meta.id) {
+                            if rec.vector.len() == FUNCTION_AST_VECTOR_DIM {
+                                rec.vector
+                            } else {
+                                AstFeatureExtractor::generate_unslopped_ast_vector(&meta, &meta.source_code)
+                            }
                         } else {
-                            AstFeatureExtractor::generate_ast_vector(&meta, &meta.source_code)
+                            AstFeatureExtractor::generate_unslopped_ast_vector(&meta, &meta.source_code)
                         }
                     } else {
-                        AstFeatureExtractor::generate_ast_vector(&meta, &meta.source_code)
+                        AstFeatureExtractor::generate_unslopped_ast_vector(&meta, &meta.source_code)
                     }
                 } else {
-                    AstFeatureExtractor::generate_ast_vector(&meta, &meta.source_code)
+                    AstFeatureExtractor::generate_unslopped_ast_vector(&meta, &meta.source_code)
                 };
                 patterns.push((meta, vec));
             }
@@ -1136,15 +1315,54 @@ impl AutonomousNeuralRewriter {
     }
 
     /// Compiles an explicit slice of `(FunctionAstMetadata, embedding)` patterns into the
-    /// internal `PrecompiledHealingTensorCache`.
+    /// internal `PrecompiledHealingTensorCache`, sanitizing any LLM-bloated pattern sources via
+    /// `UnslopSanitizer` and compacting regenerated vectors via Mojo before tensor compilation.
     pub fn precompile_healing_patterns(
         &mut self,
         patterns: &[(FunctionAstMetadata, Vec<f32>)],
     ) -> Result<usize> {
-        let cache = PrecompiledHealingTensorCache::compile_from_patterns(patterns)?;
+        let sanitizer = UnslopSanitizer::with_mode(UnslopMode::RustSource);
+        let mut normalized: Vec<(FunctionAstMetadata, Vec<f32>)> = Vec::with_capacity(patterns.len());
+        for (meta, vec) in patterns {
+            let report = sanitizer.sanitize(&meta.source_code);
+            if report.stripped_comment_lines > 0 || report.stripped_wrapper_nodes > 0 {
+                let mut clean_meta = meta.clone();
+                clean_meta.source_code = report.sanitized_code.clone();
+                let clean_vec =
+                    AstFeatureExtractor::generate_unslopped_ast_vector(&clean_meta, &meta.source_code);
+                normalized.push((clean_meta, clean_vec));
+            } else {
+                normalized.push((meta.clone(), vec.clone()));
+            }
+        }
+        let cache = PrecompiledHealingTensorCache::compile_from_patterns(&normalized)?;
         let n = cache.num_patterns;
         self.healing_cache = Some(cache);
         Ok(n)
+    }
+
+    /// Unconditionally normalizes all patterns through `UnslopSanitizer` + `generate_unslopped_ast_vector`
+    /// + Mojo compaction (`hgb_mojo_compact_ast_vectors`) before compiling `PrecompiledHealingTensorCache`.
+    pub fn precompile_unslopped_healing_patterns(
+        &mut self,
+        patterns: &[(FunctionAstMetadata, Vec<f32>)],
+    ) -> Result<(usize, Vec<UnslopReport>)> {
+        let mut normalized = Vec::with_capacity(patterns.len());
+        let mut reports = Vec::with_capacity(patterns.len());
+        for (meta, _) in patterns {
+            let (vec, report, _) = AstFeatureExtractor::generate_unslopped_ast_vector_with_report(
+                meta,
+                &meta.source_code,
+            );
+            let mut clean_meta = meta.clone();
+            clean_meta.source_code = report.sanitized_code.clone();
+            normalized.push((clean_meta, vec));
+            reports.push(report);
+        }
+        let cache = PrecompiledHealingTensorCache::compile_from_patterns(&normalized)?;
+        let n = cache.num_patterns;
+        self.healing_cache = Some(cache);
+        Ok((n, reports))
     }
 
     fn default_canonical_healing_patterns() -> Vec<(FunctionAstMetadata, Vec<f32>)> {
@@ -1248,12 +1466,20 @@ impl AutonomousNeuralRewriter {
         incident: &TelemetryIncident,
         source_code: &str,
     ) -> Result<AstRefactoringResult> {
+        // 0. Sanitize incoming source code through `UnslopSanitizer` before AST extraction
+        let unslop_input = UnslopSanitizer::with_mode(UnslopMode::RustSource).sanitize(source_code);
+        let clean_source = if unslop_input.ast_syntax_valid {
+            unslop_input.sanitized_code.as_str()
+        } else {
+            source_code
+        };
+
         // 1. Parse the target function AST
-        let parsed_fn: syn::ItemFn = match syn::parse_str(source_code) {
+        let parsed_fn: syn::ItemFn = match syn::parse_str(clean_source) {
             Ok(f) => f,
             Err(_) => {
                 // If source contains an impl or snippet, attempt to parse file
-                let file = syn::parse_file(source_code)
+                let file = syn::parse_file(clean_source)
                     .map_err(|e| HgbError::syntax(format!("Syntax parse error: {}", e)))?;
                 let mut found = None;
                 for item in file.items {
@@ -1266,11 +1492,12 @@ impl AutonomousNeuralRewriter {
             }
         };
 
-        let (meta, query_vector) = AstFeatureExtractor::extract_from_item_fn(
+        let (meta, _) = AstFeatureExtractor::extract_from_item_fn(
             &parsed_fn,
             &incident.affected_crate,
             &incident.affected_file,
         );
+        let query_vector = AstFeatureExtractor::generate_unslopped_ast_vector(&meta, clean_source);
 
         // 2. Query LanceDB for semantically similar, pre-optimized patterns
         let tag_filter = match incident.kind {
@@ -1299,9 +1526,17 @@ impl AutonomousNeuralRewriter {
         };
 
         // 3. Apply verified deterministic & neural refactoring rule
-        let (refactored, rule) = self.synthesize_refactored_ast(&parsed_fn, incident, &best_pattern)?;
+        let (raw_refactored, rule) =
+            self.synthesize_refactored_ast(&parsed_fn, incident, &best_pattern)?;
 
-        // 4. Formally verify syntax invariance
+        // 4. Sanitize and formally verify syntax invariance
+        let refactored_report =
+            UnslopSanitizer::with_mode(UnslopMode::RustSource).sanitize(&raw_refactored);
+        let refactored = if refactored_report.ast_syntax_valid {
+            refactored_report.sanitized_code
+        } else {
+            raw_refactored
+        };
         let syntax_check = syn::parse_file(&refactored);
         let syntax_verified = syntax_check.is_ok();
         if !syntax_verified {
@@ -1313,9 +1548,9 @@ impl AutonomousNeuralRewriter {
             "--- {}\n+++ {}\n@@ -1,{} +1,{} @@\n- {}\n+ {}",
             incident.affected_file,
             incident.affected_file,
-            source_code.lines().count(),
+            clean_source.lines().count(),
             refactored.lines().count(),
-            source_code.trim(),
+            clean_source.trim(),
             refactored.trim(),
         );
 
