@@ -14,9 +14,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
@@ -615,6 +617,91 @@ pub struct CopilotNlActionResponse {
     pub telemetry_governor_script: String,
     pub status_card: serde_json::Value,
     pub synthesis_report: String,
+}
+
+/// Supported Power Automate workflow definitions dispatched from NL-MCP prompts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PowerAutomateFlowKind {
+    CircuitBreakerRemediation,
+    MicrovmCanaryRollback,
+    PgoBoltOptimizationTrigger,
+    OracleLatencyScaleUp,
+    TeamsHitlEscalation,
+}
+
+impl PowerAutomateFlowKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::CircuitBreakerRemediation => "CircuitBreakerRemediation",
+            Self::MicrovmCanaryRollback => "MicrovmCanaryRollback",
+            Self::PgoBoltOptimizationTrigger => "PgoBoltOptimizationTrigger",
+            Self::OracleLatencyScaleUp => "OracleLatencyScaleUp",
+            Self::TeamsHitlEscalation => "TeamsHitlEscalation",
+        }
+    }
+
+    pub fn flow_name(&self) -> &'static str {
+        match self {
+            Self::CircuitBreakerRemediation => "hagibis-circuit-breaker-remediation-flow",
+            Self::MicrovmCanaryRollback => "hagibis-nl-mcp-dispatch-flow",
+            Self::PgoBoltOptimizationTrigger => "hagibis-nl-mcp-dispatch-flow",
+            Self::OracleLatencyScaleUp => "hagibis-nl-mcp-dispatch-flow",
+            Self::TeamsHitlEscalation => "hagibis-nl-mcp-dispatch-flow",
+        }
+    }
+
+    pub fn default_mcp_tool(&self) -> &'static str {
+        match self {
+            Self::CircuitBreakerRemediation => "hgb_epoll_circuit_breaker",
+            Self::MicrovmCanaryRollback => "hgb_firecracker_microvm_lifecycle",
+            Self::PgoBoltOptimizationTrigger => "hgb_compiler_self_heal_ast",
+            Self::OracleLatencyScaleUp => "hgb_hardware_telemetry_status",
+            Self::TeamsHitlEscalation => "hgb_operator_unlock_circuit_breaker",
+        }
+    }
+}
+
+/// Request payload for `PowerPlatformControlPlane::trigger_power_automate_from_nl_prompt`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NlMcpFlowTriggerRequest {
+    pub nl_prompt: String,
+    #[serde(default)]
+    pub target_id: Option<String>,
+    #[serde(default)]
+    pub operator_id: Option<String>,
+    #[serde(default)]
+    pub nonce: Option<String>,
+    #[serde(default)]
+    pub traceparent: Option<String>,
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    #[serde(default)]
+    pub require_hitl_approval: bool,
+    #[serde(default)]
+    pub metadata: Option<serde_json::Value>,
+}
+
+/// Signed receipt emitted after classifying, signing, persisting, and optionally
+/// dispatching a Power Automate NL-MCP workflow trigger.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NlMcpFlowTriggerReceipt {
+    pub workflow_id: String,
+    pub flow_kind: PowerAutomateFlowKind,
+    pub flow_name: String,
+    pub nl_prompt: String,
+    pub target_id: String,
+    pub nonce: String,
+    pub traceparent: String,
+    pub hmac_signature: String,
+    pub selected_mcp_tools: Vec<SelectedMcpTool>,
+    pub adaptive_card: serde_json::Value,
+    pub flow_payload: serde_json::Value,
+    pub webhook_dispatched: bool,
+    pub webhook_http_status: Option<u16>,
+    pub webhook_response_body: Option<String>,
+    pub receipt_path: PathBuf,
+    pub blake3_receipt_digest: String,
+    pub created_at_iso: String,
 }
 
 /// Sign an HS256 Azure Entra ID test/internal JWT token using `jsonwebtoken`.
@@ -2961,6 +3048,283 @@ impl PowerPlatformControlPlane {
         })
     }
 
+    /// Classifies a natural-language MCP prompt into a `PowerAutomateFlowKind`,
+    /// enforces single-use nonce replay defense and W3C `traceparent` compliance,
+    /// builds a schema-validated Adaptive Card v1.5 + Power Automate flow payload signed
+    /// with HMAC-SHA256 (`X-PowerAutomate-Signature`), optionally POSTs synchronously
+    /// over TCP/HTTP when `req.webhook_url` is provided, and persists the signed receipt
+    /// under `patch_queue_dir/workflows/`.
+    pub fn trigger_power_automate_from_nl_prompt(
+        &self,
+        req: NlMcpFlowTriggerRequest,
+    ) -> Result<NlMcpFlowTriggerReceipt> {
+        let prompt = req.nl_prompt.trim().to_string();
+        if prompt.is_empty() {
+            return Err(HgbError::InvalidInput(
+                "nl_prompt must not be empty for Power Automate MCP trigger".to_string(),
+            ));
+        }
+
+        let nonce = match req.nonce.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(HgbError::InvalidInput(
+                        "Explicitly provided nonce must not be empty".to_string(),
+                    ));
+                }
+                trimmed.to_string()
+            }
+            None => format!("nonce-nl-mcp-{}", uuid::Uuid::new_v4().simple()),
+        };
+
+        let traceparent = match req.traceparent.as_deref() {
+            Some(raw) => validate_w3c_traceparent(raw)?,
+            None => generate_w3c_traceparent(),
+        };
+
+        // Atomic single-use nonce replay check & registration
+        {
+            let mut nonces = self.used_nonces.lock().map_err(|_| {
+                HgbError::Security("Nonce replay cache lock poisoned".to_string())
+            })?;
+            if nonces.contains(&nonce) {
+                return Err(HgbError::Security(format!(
+                    "Replay attack blocked: workflow nonce '{}' already consumed",
+                    nonce
+                )));
+            }
+            if nonces.len() >= self.config.max_nonce_history {
+                nonces.clear();
+            }
+            nonces.insert(nonce.clone());
+        }
+
+        let flow_kind = classify_nl_mcp_flow_kind(&prompt);
+        let target_id = req
+            .target_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("hagibis-control-plane")
+            .to_string();
+        let operator_id = req
+            .operator_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("power-automate-nl-mcp")
+            .to_string();
+
+        let workflow_id = format!("wf_nlmcp_{}", uuid::Uuid::new_v4().simple());
+        let created_at_iso = Utc::now().to_rfc3339();
+
+        let mut selected_mcp_tools = self.knowledge_index.select_mcp_tools(&prompt, None, 4);
+        let default_tool = flow_kind.default_mcp_tool();
+        if !selected_mcp_tools.iter().any(|t| t.tool_name == default_tool) {
+            if let Some(meta) = self
+                .knowledge_index
+                .mcp_tools
+                .iter()
+                .find(|t| t.name == default_tool)
+            {
+                selected_mcp_tools.insert(
+                    0,
+                    SelectedMcpTool {
+                        tool_name: meta.name.clone(),
+                        scope: meta.scope.clone(),
+                        description: make_snippet(&meta.description, 200),
+                        parameters_summary: meta.parameters_summary.clone(),
+                        relevance_score: 0.95,
+                        reason: format!("Default MCP tool binding for {}", flow_kind.as_str()),
+                    },
+                );
+            } else {
+                selected_mcp_tools.insert(
+                    0,
+                    SelectedMcpTool {
+                        tool_name: default_tool.to_string(),
+                        scope: "control_plane".to_string(),
+                        description: format!("Power Automate workflow tool for {}", flow_kind.as_str()),
+                        parameters_summary: "target_id, workflow_id, nonce".to_string(),
+                        relevance_score: 0.95,
+                        reason: format!("Default MCP tool binding for {}", flow_kind.as_str()),
+                    },
+                );
+            }
+        }
+
+        let adaptive_card = json!({
+            "type": "AdaptiveCard",
+            "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+            "version": "1.5",
+            "body": [
+                {
+                    "type": "TextBlock",
+                    "size": "Large",
+                    "weight": "Bolder",
+                    "color": if matches!(flow_kind, PowerAutomateFlowKind::TeamsHitlEscalation | PowerAutomateFlowKind::MicrovmCanaryRollback) {
+                        "Attention"
+                    } else {
+                        "Accent"
+                    },
+                    "text": format!("Hagibis Power Automate NL-MCP Workflow: {}", flow_kind.as_str())
+                },
+                {
+                    "type": "TextBlock",
+                    "wrap": true,
+                    "text": prompt
+                },
+                {
+                    "type": "FactSet",
+                    "facts": [
+                        { "title": "Workflow ID", "value": workflow_id },
+                        { "title": "Flow Kind", "value": flow_kind.as_str() },
+                        { "title": "Target ID", "value": target_id },
+                        { "title": "Operator", "value": operator_id },
+                        { "title": "HITL Approval", "value": req.require_hitl_approval.to_string() },
+                        { "title": "Nonce", "value": nonce },
+                        { "title": "W3C Traceparent", "value": traceparent }
+                    ]
+                }
+            ],
+            "actions": [
+                {
+                    "type": "Action.Submit",
+                    "title": "Acknowledge / Approve Workflow",
+                    "style": "positive",
+                    "data": {
+                        "workflow_id": workflow_id,
+                        "flow_kind": flow_kind.as_str(),
+                        "target_id": target_id,
+                        "decision": "Approved",
+                        "nonce": nonce
+                    }
+                },
+                {
+                    "type": "Action.Submit",
+                    "title": "Hold / Escalate to SRE",
+                    "style": "destructive",
+                    "data": {
+                        "workflow_id": workflow_id,
+                        "flow_kind": flow_kind.as_str(),
+                        "target_id": target_id,
+                        "decision": "KeepQuarantined",
+                        "nonce": nonce
+                    }
+                }
+            ]
+        });
+
+        let mcp_tools_json: Vec<serde_json::Value> = selected_mcp_tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "tool_name": t.tool_name,
+                    "scope": t.scope,
+                    "reason": t.reason
+                })
+            })
+            .collect();
+
+        let flow_payload = json!({
+            "schema_version": "1.0",
+            "workflow_id": workflow_id,
+            "flow_kind": flow_kind.as_str(),
+            "flow_name": flow_kind.flow_name(),
+            "nl_prompt": prompt,
+            "target_id": target_id,
+            "operator_id": operator_id,
+            "nonce": nonce,
+            "traceparent": traceparent,
+            "require_hitl_approval": req.require_hitl_approval,
+            "timestamp_iso": created_at_iso,
+            "mcp_tools": mcp_tools_json,
+            "adaptive_card": adaptive_card,
+            "parameters": req.metadata.clone().unwrap_or_else(|| json!({})),
+        });
+
+        let canonical_payload_str = serde_json::to_string(&flow_payload)
+            .map_err(|e| HgbError::Serialization(e.to_string()))?;
+        let sig_hex = self.compute_approval_hmac(canonical_payload_str.as_bytes())?;
+        let hmac_signature = format!("sha256={}", sig_hex);
+
+        let mut webhook_dispatched = false;
+        let mut webhook_http_status = None;
+        let mut webhook_response_body = None;
+
+        if let Some(url_raw) = req.webhook_url.as_deref() {
+            let url = url_raw.trim();
+            if url.is_empty() {
+                return Err(HgbError::InvalidInput(
+                    "webhook_url must not be empty when provided".to_string(),
+                ));
+            }
+            let (status, resp_body) = post_power_automate_webhook_sync(
+                url,
+                &canonical_payload_str,
+                &hmac_signature,
+                &nonce,
+                &traceparent,
+                Duration::from_secs(3),
+            )?;
+            if !(200..300).contains(&status) {
+                return Err(HgbError::Network(format!(
+                    "Power Automate webhook '{}' returned HTTP {}: {}",
+                    url, status, resp_body
+                )));
+            }
+            webhook_dispatched = true;
+            webhook_http_status = Some(status);
+            webhook_response_body = Some(resp_body);
+        }
+
+        let workflows_dir = self.config.patch_queue_dir.join("workflows");
+        fs::create_dir_all(&workflows_dir)?;
+        let receipt_path = workflows_dir.join(format!("{}.json", workflow_id));
+
+        let blake3_receipt_digest = blake3::hash(
+            format!(
+                "{}|{}|{}|{}|{}|{}",
+                workflow_id,
+                flow_kind.as_str(),
+                target_id,
+                nonce,
+                traceparent,
+                hmac_signature
+            )
+            .as_bytes(),
+        )
+        .to_hex()
+        .to_string();
+
+        let receipt = NlMcpFlowTriggerReceipt {
+            workflow_id,
+            flow_kind,
+            flow_name: flow_kind.flow_name().to_string(),
+            nl_prompt: prompt,
+            target_id,
+            nonce,
+            traceparent,
+            hmac_signature,
+            selected_mcp_tools,
+            adaptive_card,
+            flow_payload,
+            webhook_dispatched,
+            webhook_http_status,
+            webhook_response_body,
+            receipt_path: receipt_path.clone(),
+            blake3_receipt_digest,
+            created_at_iso,
+        };
+
+        let serialized_receipt = serde_json::to_string_pretty(&receipt)
+            .map_err(|e| HgbError::Serialization(e.to_string()))?;
+        fs::write(&receipt_path, serialized_receipt)?;
+
+        Ok(receipt)
+    }
+
     fn collect_live_status_metrics(
         &self,
         target_crate: &str,
@@ -3419,6 +3783,167 @@ fn epoch_ms_to_iso(ms: u64) -> String {
     DateTime::<Utc>::from_timestamp(secs, nanos)
         .unwrap_or_else(Utc::now)
         .to_rfc3339()
+}
+
+fn classify_nl_mcp_flow_kind(prompt: &str) -> PowerAutomateFlowKind {
+    let lower = prompt.to_lowercase();
+    if lower.contains("rollback")
+        || lower.contains("canary")
+        || lower.contains("revert snapshot")
+    {
+        PowerAutomateFlowKind::MicrovmCanaryRollback
+    } else if lower.contains("pgo")
+        || lower.contains("bolt")
+        || lower.contains("llvm")
+        || lower.contains("profile-guided")
+        || lower.contains("profile guided")
+    {
+        PowerAutomateFlowKind::PgoBoltOptimizationTrigger
+    } else if lower.contains("oracle")
+        || lower.contains("apex")
+        || lower.contains("ords")
+        || lower.contains("23ai")
+        || (lower.contains("scale")
+            && (lower.contains("latency") || lower.contains("vcpu") || lower.contains("microvm")))
+    {
+        PowerAutomateFlowKind::OracleLatencyScaleUp
+    } else if lower.contains("circuit")
+        || lower.contains("breaker")
+        || lower.contains("quarantine")
+        || lower.contains("self-heal")
+        || lower.contains("self heal")
+        || lower.contains("remediat")
+        || lower.contains("patch")
+    {
+        PowerAutomateFlowKind::CircuitBreakerRemediation
+    } else {
+        PowerAutomateFlowKind::TeamsHitlEscalation
+    }
+}
+
+fn generate_w3c_traceparent() -> String {
+    let trace_id = uuid::Uuid::new_v4().simple().to_string();
+    let span_full = uuid::Uuid::new_v4().simple().to_string();
+    format!("00-{}-{}-01", trace_id, &span_full[..16])
+}
+
+fn validate_w3c_traceparent(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    if parts.len() != 4 {
+        return Err(HgbError::InvalidInput(format!(
+            "Malformed W3C traceparent '{}'",
+            trimmed
+        )));
+    }
+    let (ver, trace_id, span_id, flags) = (parts[0], parts[1], parts[2], parts[3]);
+    let is_hex = |s: &str, expected_len: usize| {
+        s.len() == expected_len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    if !is_hex(ver, 2)
+        || ver == "ff"
+        || !is_hex(trace_id, 32)
+        || trace_id.bytes().all(|b| b == b'0')
+        || !is_hex(span_id, 16)
+        || span_id.bytes().all(|b| b == b'0')
+        || !is_hex(flags, 2)
+    {
+        return Err(HgbError::InvalidInput(format!(
+            "Invalid W3C traceparent '{}'",
+            trimmed
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn post_power_automate_webhook_sync(
+    url: &str,
+    body_json: &str,
+    hmac_signature: &str,
+    nonce: &str,
+    traceparent: &str,
+    io_timeout: Duration,
+) -> Result<(u16, String)> {
+    if let Some(stripped) = url.strip_prefix("http://") {
+        let (host_port, path) = match stripped.find('/') {
+            Some(idx) => (&stripped[..idx], &stripped[idx..]),
+            None => (stripped, "/"),
+        };
+        let connect_target = if host_port.contains(':') {
+            host_port.to_string()
+        } else {
+            format!("{}:80", host_port)
+        };
+        let addr = connect_target
+            .to_socket_addrs()
+            .map_err(|e| HgbError::Network(format!("DNS resolve failed for '{}': {}", connect_target, e)))?
+            .next()
+            .ok_or_else(|| HgbError::Network(format!("No socket address for '{}'", connect_target)))?;
+
+        let mut stream = TcpStream::connect_timeout(&addr, io_timeout)
+            .map_err(|e| HgbError::Network(format!("TCP connect failed to '{}': {}", connect_target, e)))?;
+        let _ = stream.set_read_timeout(Some(io_timeout));
+        let _ = stream.set_write_timeout(Some(io_timeout));
+
+        let http_req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nX-PowerAutomate-Signature: {sig}\r\nX-Hgb-Nonce: {nonce}\r\ntraceparent: {tp}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}",
+            path = path,
+            host = host_port,
+            sig = hmac_signature,
+            nonce = nonce,
+            tp = traceparent,
+            len = body_json.len(),
+            body = body_json,
+        );
+        stream
+            .write_all(http_req.as_bytes())
+            .map_err(|e| HgbError::Network(format!("Webhook write failed: {}", e)))?;
+        let _ = stream.flush();
+
+        let mut raw_resp = Vec::new();
+        stream
+            .read_to_end(&mut raw_resp)
+            .map_err(|e| HgbError::Network(format!("Webhook read failed: {}", e)))?;
+
+        let resp_text = String::from_utf8_lossy(&raw_resp);
+        let (head, body) = resp_text
+            .split_once("\r\n\r\n")
+            .unwrap_or((resp_text.as_ref(), ""));
+        let status_line = head.lines().next().unwrap_or("");
+        let status_code = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(|| {
+                HgbError::Network(format!(
+                    "Malformed HTTP response status from webhook: '{}'",
+                    status_line
+                ))
+            })?;
+        Ok((status_code, body.to_string()))
+    } else if url.starts_with("https://") {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(io_timeout)
+            .build()
+            .map_err(|e| HgbError::Network(format!("HTTPS client error: {}", e)))?;
+        let resp = client
+            .post(url)
+            .header("Content-Type", "application/json")
+            .header("X-PowerAutomate-Signature", hmac_signature)
+            .header("X-Hgb-Nonce", nonce)
+            .header("traceparent", traceparent)
+            .body(body_json.to_string())
+            .send()
+            .map_err(|e| HgbError::Network(format!("HTTPS POST failed: {}", e)))?;
+        let status = resp.status().as_u16();
+        let body = resp.text().unwrap_or_default();
+        Ok((status, body))
+    } else {
+        Err(HgbError::InvalidInput(format!(
+            "Unsupported webhook URL scheme in '{}' (expected http:// or https://)",
+            url
+        )))
+    }
 }
 
 // ==============================================================================
@@ -4048,5 +4573,221 @@ mod tests {
         assert!(compile_fail.healer_script_present);
         assert!(compile_fail.ast_diff_patch.is_some());
         assert_eq!(compile_fail.status_card["version"], "1.5");
+    }
+
+    #[test]
+    fn test_nl_mcp_flow_trigger_classification_signing_and_live_webhook_tcp() {
+        use std::net::TcpListener;
+
+        let tmp = TempDir::new().unwrap();
+        let cp = build_test_control_plane(&tmp);
+
+        // 1. Verify classification across all 5 PowerAutomateFlowKind variants
+        let cases = [
+            (
+                "Remediate tripped circuit breaker and apply AST patch for hgb-core",
+                PowerAutomateFlowKind::CircuitBreakerRemediation,
+            ),
+            (
+                "Rollback canary microVM fc-vm-09 to last known good snapshot",
+                PowerAutomateFlowKind::MicrovmCanaryRollback,
+            ),
+            (
+                "Trigger PGO and BOLT profile-guided LLVM optimization pass on hgbd",
+                PowerAutomateFlowKind::PgoBoltOptimizationTrigger,
+            ),
+            (
+                "Scale up Firecracker MicroVM vCPUs due to Oracle 23ai ORDS latency spike",
+                PowerAutomateFlowKind::OracleLatencyScaleUp,
+            ),
+            (
+                "Escalate incident to Microsoft Teams SRE channel for HITL sign-off",
+                PowerAutomateFlowKind::TeamsHitlEscalation,
+            ),
+        ];
+
+        for (idx, (prompt, expected_kind)) in cases.iter().enumerate() {
+            let receipt = cp
+                .trigger_power_automate_from_nl_prompt(NlMcpFlowTriggerRequest {
+                    nl_prompt: (*prompt).to_string(),
+                    target_id: Some(format!("target-{}", idx)),
+                    operator_id: Some("sre-bot".to_string()),
+                    nonce: Some(format!("nl-mcp-nonce-{}", idx)),
+                    traceparent: None,
+                    webhook_url: None,
+                    require_hitl_approval: idx == 4,
+                    metadata: Some(json!({"case": idx})),
+                })
+                .unwrap();
+
+            assert_eq!(receipt.flow_kind, *expected_kind);
+            assert!(!receipt.webhook_dispatched);
+            assert!(receipt.hmac_signature.starts_with("sha256="));
+            assert_eq!(receipt.adaptive_card["type"], "AdaptiveCard");
+            assert_eq!(receipt.adaptive_card["version"], "1.5");
+            assert_eq!(receipt.flow_payload["flow_kind"], expected_kind.as_str());
+            assert!(receipt.receipt_path.exists());
+            assert!(receipt
+                .receipt_path
+                .parent()
+                .unwrap()
+                .ends_with("workflows"));
+            assert_eq!(receipt.blake3_receipt_digest.len(), 64);
+        }
+
+        // 2. Nonce replay attack MUST be rejected
+        let replay_err = cp
+            .trigger_power_automate_from_nl_prompt(NlMcpFlowTriggerRequest {
+                nl_prompt: "Escalate to Teams".to_string(),
+                target_id: None,
+                operator_id: None,
+                nonce: Some("nl-mcp-nonce-0".to_string()),
+                traceparent: None,
+                webhook_url: None,
+                require_hitl_approval: false,
+                metadata: None,
+            })
+            .unwrap_err();
+        assert!(replay_err.to_string().contains("Replay attack blocked"));
+
+        // 3. Malformed W3C traceparent and empty prompt MUST be rejected
+        assert!(cp
+            .trigger_power_automate_from_nl_prompt(NlMcpFlowTriggerRequest {
+                nl_prompt: "   ".to_string(),
+                target_id: None,
+                operator_id: None,
+                nonce: None,
+                traceparent: None,
+                webhook_url: None,
+                require_hitl_approval: false,
+                metadata: None,
+            })
+            .is_err());
+        assert!(cp
+            .trigger_power_automate_from_nl_prompt(NlMcpFlowTriggerRequest {
+                nl_prompt: "Trigger PGO optimization".to_string(),
+                target_id: None,
+                operator_id: None,
+                nonce: None,
+                traceparent: Some("invalid-traceparent".to_string()),
+                webhook_url: None,
+                require_hitl_approval: false,
+                metadata: None,
+            })
+            .is_err());
+
+        // 4. Real ephemeral TcpListener webhook dispatch + HMAC-SHA256 verification
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let secret = cp.config().hmac_secret.clone();
+
+        let server_handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = Vec::new();
+            let mut tmp_buf = [0u8; 4096];
+            loop {
+                match stream.read(&mut tmp_buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp_buf[..n]);
+                        let txt = String::from_utf8_lossy(&buf);
+                        if let Some((head, body)) = txt.split_once("\r\n\r\n") {
+                            let content_len = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= content_len {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let raw_req = String::from_utf8_lossy(&buf).to_string();
+            let resp_body = r#"{"accepted":true,"flow_run":"run_001"}"#;
+            let resp = format!(
+                "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            let _ = stream.flush();
+            raw_req
+        });
+
+        let webhook_url = format!("http://{}/workflows/nl-mcp-dispatch", addr);
+        let live_traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let live_receipt = cp
+            .trigger_power_automate_from_nl_prompt(NlMcpFlowTriggerRequest {
+                nl_prompt: "Scale up microVMs for Oracle APEX latency spike".to_string(),
+                target_id: Some("fc-oracle-node-1".to_string()),
+                operator_id: Some("sre-alice".to_string()),
+                nonce: Some("live-webhook-nonce-42".to_string()),
+                traceparent: Some(live_traceparent.to_string()),
+                webhook_url: Some(webhook_url),
+                require_hitl_approval: false,
+                metadata: Some(json!({"p99_ms": 215.4})),
+            })
+            .unwrap();
+
+        let captured_http = server_handle.join().unwrap();
+        assert!(live_receipt.webhook_dispatched);
+        assert_eq!(live_receipt.webhook_http_status, Some(202));
+        assert!(live_receipt
+            .webhook_response_body
+            .as_deref()
+            .unwrap_or("")
+            .contains("run_001"));
+        assert_eq!(live_receipt.flow_kind, PowerAutomateFlowKind::OracleLatencyScaleUp);
+
+        let (head, body) = captured_http.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("POST /workflows/nl-mcp-dispatch HTTP/1.1"));
+        let sig_hdr = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.eq_ignore_ascii_case("x-powerautomate-signature") {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .expect("X-PowerAutomate-Signature header must be present");
+        let nonce_hdr = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.eq_ignore_ascii_case("x-hgb-nonce") {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .expect("X-Hgb-Nonce header must be present");
+        let tp_hdr = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.eq_ignore_ascii_case("traceparent") {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .expect("traceparent header must be present");
+
+        assert_eq!(nonce_hdr, "live-webhook-nonce-42");
+        assert_eq!(tp_hdr, live_traceparent);
+        assert!(WebhookGateway::new(&secret).verify_signature(body.as_bytes(), &sig_hdr));
+        assert!(live_receipt.receipt_path.exists());
     }
 }

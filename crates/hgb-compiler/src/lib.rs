@@ -15,9 +15,17 @@ pub mod pgo_bolt_feedback;
 pub mod formal_verification;
 pub mod neural_symbolic_verifier;
 pub mod ast_neural_rewriter;
+pub mod intent_to_wit_compiler;
 
 // Re-exports
 pub use formal_verification::*;
+pub use intent_to_wit_compiler::{
+    locate_mojo_binary, locate_zig_binary, verify_wit_source, CompiledIntentArtifact,
+    IntentCompileBackend, IntentCompileRequest, IntentDomainKind, IntentFunctionSpec,
+    IntentParamSpec, IntentRecordField, IntentRecordSpec, IntentToWitCompiler,
+    IntentToWitConfig, IntentWasmVal, MojoBuildStatus, ParsedIntentSpec,
+    WitVerificationSummary, WitVerifiedFunctionSummary, WitValueType,
+};
 pub use neural_symbolic_verifier::*;
 pub use ast_neural_rewriter::{
     AnomalyKind, AstFeatureExtractor, AstRefactoringResult, AutonomousNeuralAstRewriter,
@@ -49,10 +57,12 @@ pub use binary_decompilation_transpiler::{
     SymbolDescriptor, SymbolKind, TranspilerEngine, TranspilerError, WasmParser, WitSynthesisEngine,
 };
 pub use pgo_bolt_feedback::{
-    BenchmarkScore, ClassifiedHotPath, HotPathDetector, HotPathThresholds, NightlyBenchmarkConfig,
-    NightlyBenchmarkRunner, OptimizationAction, OptimizationPassSynthesizer, PerformanceDelta,
-    PgoFeedbackError, PgoOptimizationManifest, ProfiledFunctionMetric, SynthesizedCompilerConfig,
-    WorkloadMetricParser, WorkloadProfileMetrics,
+    BenchmarkScore, ClassifiedHotPath, CompileFeedbackTelemetryPacket, CompileFeedbackTopFunction,
+    CompilerPassProfileRecord, ContinuousPgoCompilerFeedbackBridge, HotPathDetector,
+    HotPathThresholds, NightlyBenchmarkConfig, NightlyBenchmarkRunner, OptimizationAction,
+    OptimizationPassSynthesizer, PerformanceDelta, PgoFeedbackError, PgoOptimizationManifest,
+    ProfiledFunctionMetric, SynthesizedCompilerConfig, WorkloadMetricParser,
+    WorkloadProfileMetrics, DEFAULT_PGO_BRIDGE_JSON,
 };
 
 /// Returns the crate version string.

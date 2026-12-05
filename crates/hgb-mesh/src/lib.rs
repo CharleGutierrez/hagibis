@@ -31,19 +31,32 @@ pub mod consensus_mediated_mesh_coordinator;
 pub mod ebpf_af_xdp_transport;
 pub mod raft_persistent_log;
 pub mod cognition_mesh;
+pub mod lockfree_telemetry_ring;
 
 // Public re-exports
 pub use error::{MeshError, Result};
+pub use lockfree_telemetry_ring::{
+    CacheLinePadded, LockFreeMpmcRingBuffer, LockFreeRingMetrics, LockFreeSpscTelemetryRing,
+    SpscRingConsumer, SpscRingProducer, TelemetryMetricKind, TelemetrySpscRecord,
+    TELEMETRY_RECORD_MAGIC, TELEMETRY_RECORD_PAYLOAD_MAX,
+};
 pub use cognition_mesh::{
     compute_ast_embedding, extract_ast_semantic_text, AstVectorAdvertisement,
-    AuthenticatedWireFrame, CodebaseModuleEmbeddingRecord, CodebaseModuleKnowledgePayload,
-    CognitionMeshConfig, CognitionMeshRouter, CognitionStorageSyncBundle, CognitionWireMessage,
-    CognitionWireProtocol, FixKnowledgePayload, HistoricalFixKnowledgeRecord, ImmunityAckPayload,
-    ImmunityBroadcastPayload, ImmunityKnowledgePayload, ImmunityPropagationReport,
-    ModuleVectorAdvertisement, ProposeImmunityReplyPayload, SemanticRouteDecision,
-    SemanticRouteQuery, SemanticRouteRemoteResult, TcpCognitionPeerServer,
-    TcpConsensusTransport, TcpMeshServerHandle, DEFAULT_COGNITION_VECTOR_DIM,
-    DEFAULT_SPARSE_SKETCH_K, HGBC_WIRE_MAGIC, MAX_COGNITION_WIRE_FRAME_BYTES,
+    AuthenticatedWireFrame, BftWorkflowExecutionReceipt, CodebaseModuleEmbeddingRecord,
+    CodebaseModuleKnowledgePayload, CognitionMeshConfig, CognitionMeshRouter,
+    CognitionStorageSyncBundle, CognitionWireMessage, CognitionWireProtocol,
+    FailureSnapshotPayload, FederatedSubtaskHandler, FederatedSubtaskSpec, FixKnowledgePayload,
+    HistoricalFixKnowledgeRecord, ImmunityAckPayload, ImmunityBroadcastPayload,
+    ImmunityKnowledgePayload, ImmunityPropagationReport, MerkleBucketSyncReplyPayload,
+    MerkleBucketSyncRequestPayload, ModuleVectorAdvertisement, PbftAckPayload,
+    PbftRequestViewChangePayload, PbftValidatorDescriptor, PbftViewChangeReceipt,
+    PbftWorkflowProposePayload, ProposeImmunityReplyPayload, ReplicatedVectorHit,
+    SemanticRouteDecision, SemanticRouteQuery, SemanticRouteRemoteResult,
+    ShardReplicationReport, ShardVectorQueryPayload, ShardVectorQueryReplyPayload,
+    ShardVectorUpsertAckPayload, ShardVectorUpsertPayload, SwarmSubtaskDispatchPayload,
+    SwarmSubtaskResultPayload, TcpCognitionPeerServer, TcpConsensusTransport,
+    TcpMeshServerHandle, DEFAULT_COGNITION_VECTOR_DIM, DEFAULT_SPARSE_SKETCH_K,
+    HGBC_WIRE_MAGIC, MAX_COGNITION_WIRE_FRAME_BYTES,
 };
 pub use ebpf_af_xdp_transport::{
     crc32c, ipv4_header_checksum, probe_kernel_af_xdp_support, BpfInsn, EbpfVerificationReport,
@@ -96,8 +109,9 @@ pub use quic_distributed_compute_grid::{
     MAX_QUIC_DATAGRAM_SIZE, STUN_MAGIC_COOKIE,
 };
 pub use edge_worker_crdt_sync::{
-    AgentMigrationStatus, AgentRuntimeLocation, AgentStateSnapshot, EdgeWorkerCrdtSyncClient,
-    LamportEventLog, MergeSummaryReport, MeshCrdtEnvelope,
+    AgentMigrationStatus, AgentRuntimeLocation, AgentStateSnapshot, CrdtAgentMemoryEntry,
+    CrdtVectorEmbeddingEntry, EdgeWorkerCrdtSyncClient, LamportEventLog, MergeSummaryReport,
+    MeshCrdtEnvelope,
 };
 pub use microvm_raft_consensus::{
     AppendEntriesArgs, AppendEntriesReply, MicroVmRaftEngine, MicroVmStateMigration,

@@ -525,6 +525,7 @@
                 transform: translateX(0);
             }
             .cockpit-main-grid { grid-template-columns: 1fr !important; }
+            .cockpit-workbench-grid { grid-template-columns: 1fr !important; }
         }
         @media (max-width: 640px) {
             :root { --activity-width: 36px; }
@@ -540,6 +541,7 @@
                 scrollbar-width: none;
             }
             .cockpit-kpi-grid { grid-template-columns: 1fr !important; }
+            .cockpit-workbench-grid { grid-template-columns: 1fr !important; }
             .shortcuts-grid { grid-template-columns: 1fr !important; }
         }
         @media (max-height: 800px) {
@@ -591,8 +593,11 @@
             gap: 12px;
             padding: 14px;
             overflow-y: auto;
+            overflow-x: hidden;
             height: 100%;
             width: 100%;
+            max-width: 100%;
+            box-sizing: border-box;
             background: radial-gradient(circle at top right, #0c1426 0%, #09090b 65%);
         }
         .cockpit-header-bar {
@@ -608,7 +613,12 @@
         }
         .cockpit-kpi-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 10px;
+        }
+        .cockpit-workbench-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
             gap: 10px;
         }
         .cockpit-card {
@@ -619,6 +629,12 @@
             display: flex;
             flex-direction: column;
             gap: 4px;
+            min-width: 0;
+            max-width: 100%;
+        }
+        .cockpit-card.highlight-focus {
+            border-color: #38bdf8;
+            box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35);
         }
         .cockpit-card-title {
             font-size: 10px;
@@ -628,13 +644,30 @@
             display: flex;
             justify-content: space-between;
             align-items: center;
+            gap: 6px;
         }
         .cockpit-metric { font-size: 20px; font-weight: 700; color: #f8fafc; font-family: "JetBrains Mono", monospace; }
-        .cockpit-sub { font-size: 11px; color: #94a3b8; }
+        .cockpit-sub { font-size: 11px; color: #94a3b8; line-height: 1.35; }
         .cockpit-main-grid {
             display: grid;
             grid-template-columns: 1.4fr 1fr;
             gap: 12px;
+        }
+        .cockpit-form-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+            align-items: center;
+        }
+        .cockpit-input, .cockpit-select {
+            background: #090e1a;
+            color: #f8fafc;
+            border: 1px solid #334155;
+            border-radius: 6px;
+            padding: 5px 8px;
+            font-size: 11px;
+            min-width: 0;
+            max-width: 100%;
         }
         #cockpit-3d-canvas {
             width: 100%;
@@ -1509,6 +1542,7 @@
                         <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
                             <strong style="color:#38bdf8; font-size:13px;"><i class="fa fa-cubes"></i> Autonomous Cockpit HUD</strong>
                             <span id="cockpit-ws-badge" class="badge" style="background:#0f172a; color:#94a3b8; border-color:#334155;">CONNECTING</span>
+                            <span id="cockpit-override-badge" class="badge" style="background:#0f172a; color:#cbd5e1; border-color:#334155;">MODE: AUTONOMOUS</span>
                             <span id="cockpit-circuit-badge" class="badge" style="background:#064e3b; color:#6ee7b7; border-color:#059669;">CIRCUIT: CLOSED</span>
                             <span id="cockpit-gpu-badge" class="badge" style="background:#1e1b4b; color:#c4b5fd; border-color:#4338ca;">3D Perspective Ready</span>
                         </div>
@@ -1525,9 +1559,24 @@
                             <div id="cockpit-gov-sub" class="cockpit-sub">P99(500ms): 14.5 ms | PID: 0.00 | TPS: 0.0</div>
                         </div>
                         <div class="cockpit-card">
+                            <div class="cockpit-card-title"><span>Mojo Predictive Hysteresis</span><span id="cockpit-hyst-lead-badge" class="badge" style="font-size:9px;">500ms</span></div>
+                            <div id="cockpit-hyst-prob-val" class="cockpit-metric">0.0% / 0.0%</div>
+                            <div id="cockpit-hyst-sub" class="cockpit-sub">Band: 0.35..0.65 | Gain: 1.00 | Damp: 0 | Preempt: 0 | EMA: 0.000 | L2: 0.00</div>
+                        </div>
+                        <div class="cockpit-card">
+                            <div class="cockpit-card-title"><span>SPSC / MPMC Telemetry Ring</span><span id="cockpit-ring-lat-badge" class="badge" style="font-size:9px;">0.00 us</span></div>
+                            <div id="cockpit-ring-throughput-val" class="cockpit-metric">0 / 0</div>
+                            <div id="cockpit-ring-sub" class="cockpit-sub">MPMC Depth: 0 | MPMC Pushed: 0 | Zero-Copy SHM</div>
+                        </div>
+                        <div class="cockpit-card">
                             <div class="cockpit-card-title"><span>Unified Warm Pool (FC + Wasm)</span><span id="cockpit-pool-hit" class="badge" style="font-size:9px;">0% Hit</span></div>
                             <div id="cockpit-pool-slots" class="cockpit-metric">0 FC / 0 Wasm</div>
                             <div id="cockpit-pool-sub" class="cockpit-sub">Checkout: 0.0 us | RAM: 4096 / 8192 MB</div>
+                        </div>
+                        <div class="cockpit-card">
+                            <div class="cockpit-card-title"><span>Hybrid Tiered Execution</span><span id="cockpit-tiered-last-badge" class="badge" style="font-size:9px;">wasm</span></div>
+                            <div id="cockpit-tiered-val" class="cockpit-metric">0W / 0VM / 0E</div>
+                            <div id="cockpit-tiered-sub" class="cockpit-sub">Capability Escalations: 0 | Auto Risk Classifier</div>
                         </div>
                         <div class="cockpit-card">
                             <div class="cockpit-card-title"><span>Cognition Mesh Topology</span><span id="cockpit-mesh-savings" class="badge" style="font-size:9px;">0% Saved</span></div>
@@ -1535,26 +1584,41 @@
                             <div id="cockpit-mesh-sub" class="cockpit-sub">Q8 AST: 0 | Immunity: 0</div>
                         </div>
                         <div class="cockpit-card">
+                            <div class="cockpit-card-title"><span>LanceDB Vector Fabric</span><span id="cockpit-vf-merkle-badge" class="badge" style="font-size:9px;">0 Syncs</span></div>
+                            <div id="cockpit-vf-val" class="cockpit-metric">0 Vec / 0 Shards</div>
+                            <div id="cockpit-vf-sub" class="cockpit-sub">Failure Snapshots: 0 | Edge Pending: 0</div>
+                        </div>
+                        <div class="cockpit-card">
+                            <div class="cockpit-card-title"><span>Federated PBFT (3f+1)</span><span id="cockpit-bft-f-badge" class="badge" style="font-size:9px;">f=0</span></div>
+                            <div id="cockpit-bft-val" class="cockpit-metric">V:0 / S:0</div>
+                            <div id="cockpit-bft-sub" class="cockpit-sub">Validators: 0 | Equiv Rejected: 0 | Workflows: 0</div>
+                        </div>
+                        <div class="cockpit-card">
                             <div class="cockpit-card-title"><span>PGO / BOLT PMU Hardware</span><span id="cockpit-pmu-source" class="badge" style="font-size:9px;">baseline</span></div>
                             <div id="cockpit-pmu-icache" class="cockpit-metric">0.0 % I$</div>
                             <div id="cockpit-pmu-sub" class="cockpit-sub">Branch: 0.0% | IPC: 0.00 | Cycles: 0</div>
+                        </div>
+                        <div class="cockpit-card">
+                            <div class="cockpit-card-title"><span>Intent-to-WIT Compiler</span><span id="cockpit-wit-verified-badge" class="badge" style="font-size:9px;">IDLE</span></div>
+                            <div id="cockpit-wit-val" class="cockpit-metric">0 Components</div>
+                            <div id="cockpit-wit-sub" class="cockpit-sub">Last: none | Wasm: 0 B</div>
                         </div>
                     </div>
 
                     <div class="cockpit-main-grid">
                         <div class="cockpit-card">
                             <div class="cockpit-card-title">
-                                <span>3D Cognition Mesh, MicroVMs & Hot-WASM (Drag Orbit / Wheel Zoom / Click Pick)</span>
+                                <span>3D Cognition Mesh, MicroVMs, Hot-WASM, PBFT, Shards &amp; Tiers</span>
                                 <span id="cockpit-route-target" style="color:#38bdf8;">Target: core</span>
                             </div>
                             <canvas id="cockpit-3d-canvas" aria-label="Interactive 3D Cognition Mesh Topology"></canvas>
-                            <div id="cockpit-node-inspector" class="cockpit-sub" style="margin-top:4px; color:#bae6fd;">Click any 3D mesh node, MicroVM, or Hot-WASM adapter to inspect details.</div>
+                            <div id="cockpit-node-inspector" class="cockpit-sub" style="margin-top:4px; color:#bae6fd;">Click any 3D mesh node, MicroVM, Hot-WASM adapter, PBFT validator, shard, or tier to inspect details.</div>
                         </div>
 
-                        <div class="cockpit-card" style="gap:8px;">
-                            <div class="cockpit-card-title"><span>Actual vs 500ms-Ahead Neural Predicted Telemetry</span><span id="cockpit-thermal-sub">48.0 °C</span></div>
+                        <div class="cockpit-card" id="cockpit-panel-chaos" style="gap:8px;">
+                            <div class="cockpit-card-title"><span>Predictive Hysteresis, Deadband &amp; Telemetry Forecast</span><span id="cockpit-thermal-sub">48.0 °C | performance</span></div>
                             <canvas id="cockpit-ts-canvas" aria-label="Neural Forecast Time Series Graph"></canvas>
-                            <div class="cockpit-card-title" style="margin-top:2px;"><span>Chaos Injection & Autonomous Steering</span></div>
+                            <div class="cockpit-card-title" style="margin-top:2px;"><span>Chaos Injection &amp; PGO/WASM Controls</span></div>
                             <div class="cockpit-controls-bar">
                                 <label style="font-size:11px; color:#94a3b8; display:flex; align-items:center; gap:6px;">
                                     Intensity <input id="cockpit-chaos-intensity" type="range" min="0.1" max="1.0" step="0.05" value="0.75" aria-label="Chaos Injection Intensity">
@@ -1567,20 +1631,84 @@
                                 <button type="button" class="btn btn-sm btn-primary" aria-label="Trigger PGO BOLT Optimization" onclick="cockpitSendControl({action:'trigger_pgo_bolt', mode:'auto'})"><i class="fa fa-bolt"></i> Trigger PGO/BOLT</button>
                                 <button type="button" class="btn btn-sm btn-green" aria-label="Hot-Swap WASM Adapter" onclick="cockpitSendControl({action:'hot_swap_adapter'})"><i class="fa fa-arrows-rotate"></i> Hot-Swap WASM</button>
                                 <button type="button" class="btn btn-sm" aria-label="Rollback WASM Adapter" onclick="cockpitSendControl({action:'rollback_adapter'})"><i class="fa fa-rotate-left"></i> Rollback WASM</button>
-                                <button type="button" class="btn btn-sm btn-indigo" aria-label="Override Governor to Closed" onclick="cockpitSendControl({action:'governor_override', circuit_state:'CLOSED', cpu_governor:'performance'})">Gov: CLOSED</button>
+                            </div>
+                            <div class="cockpit-card-title" style="margin-top:2px;"><span>Circuit Breaker &amp; CPU Governor Override Panel</span></div>
+                            <div class="cockpit-controls-bar">
+                                <button type="button" class="btn btn-sm btn-green" aria-label="Set Circuit CLOSED" onclick="cockpitSendControl({action:'governor_override', circuit_state:'CLOSED'})">CLOSED</button>
+                                <button type="button" class="btn btn-sm" style="background:#451a03; border-color:#b45309; color:#fde68a;" aria-label="Set Circuit HALF_OPEN" onclick="cockpitSendControl({action:'governor_override', circuit_state:'HALF_OPEN'})">HALF_OPEN</button>
+                                <button type="button" class="btn btn-sm" style="background:#450a0a; border-color:#991b1b; color:#fecaca;" aria-label="Set Circuit OPEN" onclick="cockpitSendControl({action:'governor_override', circuit_state:'OPEN'})">OPEN</button>
+                                <button type="button" class="btn btn-sm btn-primary" aria-label="Set Circuit RECOVERY" onclick="cockpitSendControl({action:'governor_override', circuit_state:'RECOVERY'})">RECOVERY</button>
+                                <button type="button" class="btn btn-sm btn-indigo" aria-label="Release Governor Override" onclick="cockpitSendControl({action:'governor_override', release_override:true})">Release Override</button>
+                            </div>
+                            <div class="cockpit-controls-bar">
+                                <button type="button" class="btn btn-sm" aria-label="CPU Governor performance" onclick="cockpitSendControl({action:'governor_override', cpu_governor:'performance'})">performance</button>
+                                <button type="button" class="btn btn-sm" aria-label="CPU Governor powersave" onclick="cockpitSendControl({action:'governor_override', cpu_governor:'powersave'})">powersave</button>
+                                <button type="button" class="btn btn-sm" aria-label="CPU Governor balanced" onclick="cockpitSendControl({action:'governor_override', cpu_governor:'balanced'})">balanced</button>
+                                <button type="button" class="btn btn-sm" aria-label="CPU Governor schedutil" onclick="cockpitSendControl({action:'governor_override', cpu_governor:'schedutil'})">schedutil</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="cockpit-workbench-grid" aria-label="Autonomous Substrate Interactive Workbenches">
+                        <div class="cockpit-card">
+                            <div class="cockpit-card-title"><span>Hybrid WASM / MicroVM / Edge Dispatch</span><span>Tiered Router</span></div>
+                            <div class="cockpit-form-row">
+                                <select id="cockpit-tiered-select" class="cockpit-select" aria-label="Execution Tier">
+                                    <option value="auto">auto (risk-classified)</option>
+                                    <option value="wasm">wasm (&lt;1ms)</option>
+                                    <option value="microvm">microvm (Firecracker)</option>
+                                    <option value="edge_worker">edge_worker</option>
+                                </select>
+                                <input id="cockpit-tiered-cap-input" class="cockpit-input" type="text" placeholder="capabilities (none, net, exec)" value="none" style="flex:1;" aria-label="Task Capabilities">
+                            </div>
+                            <div class="cockpit-form-row">
+                                <input id="cockpit-tiered-task-input" class="cockpit-input" type="text" placeholder="Task / snippet" value="ast-lint-verify" style="flex:1;" aria-label="Tiered Execution Task">
+                                <button type="button" class="btn btn-sm btn-primary" aria-label="Execute Tiered Task" onclick="cockpitSubmitTieredTask()">Execute Task</button>
+                            </div>
+                        </div>
+
+                        <div class="cockpit-card">
+                            <div class="cockpit-card-title"><span>LanceDB Vector Fabric &amp; Merkle Sync</span><span>Anti-Entropy</span></div>
+                            <div class="cockpit-form-row">
+                                <input id="cockpit-vf-shard-input" class="cockpit-input" type="text" placeholder="Shard ID (optional)" style="flex:1;" aria-label="Vector Shard ID">
+                                <label style="font-size:11px; display:flex; align-items:center; gap:5px; color:#94a3b8;">
+                                    <input id="cockpit-vf-failure-cb" type="checkbox" checked aria-label="Sync Failure Snapshots"> Failure Snapshots
+                                </label>
+                                <button type="button" class="btn btn-sm btn-green" aria-label="Trigger Merkle Sync" onclick="cockpitSubmitVectorSync()">Merkle Sync</button>
+                            </div>
+                        </div>
+
+                        <div class="cockpit-card" id="cockpit-panel-consensus">
+                            <div class="cockpit-card-title"><span>Federated PBFT (3f+1) Swarm Consensus</span><span>Quorum 2f+1</span></div>
+                            <div class="cockpit-form-row">
+                                <input id="cockpit-bft-workflow-input" class="cockpit-input" type="text" placeholder="Consensus workflow proposal..." value="Verify zero-copy router invariant" style="flex:1;" aria-label="BFT Workflow Proposal">
+                                <input id="cockpit-bft-target-input" class="cockpit-input" type="text" placeholder="Target file (optional)" style="width:130px;" aria-label="BFT Target File">
+                            </div>
+                            <div class="cockpit-controls-bar">
+                                <button type="button" class="btn btn-sm btn-indigo" aria-label="Propose BFT Workflow" onclick="cockpitSubmitBftWorkflow(false)">Propose BFT Workflow</button>
+                                <button type="button" class="btn btn-sm" style="background:#451a03; border-color:#b45309; color:#fde68a;" aria-label="Test Byzantine Equivocation Rejection" onclick="cockpitSubmitBftWorkflow(true)">Test Equivocation Reject</button>
+                            </div>
+                        </div>
+
+                        <div class="cockpit-card" id="cockpit-panel-intent-wit">
+                            <div class="cockpit-card-title"><span>Intent-to-WIT Natural-Language Compiler</span><span>WASI Component</span></div>
+                            <div class="cockpit-form-row">
+                                <input id="cockpit-wit-intent-input" class="cockpit-input" type="text" placeholder="Describe component intent..." value="Rate-limited zero-copy telemetry sanitizer" style="flex:1;" aria-label="Natural Language Intent">
+                                <input id="cockpit-wit-name-input" class="cockpit-input" type="text" placeholder="component-name" style="width:120px;" aria-label="Optional WIT Component Name">
+                                <button type="button" class="btn btn-sm btn-primary" aria-label="Compile Intent to WIT" onclick="cockpitSubmitIntentWit()">Compile Intent -&gt; WIT</button>
                             </div>
                         </div>
                     </div>
 
                     <div class="cockpit-card">
-                        <div class="cockpit-card-title"><span>Live Warm Pool Rack & hgb-hot-wasm Adapters</span><span id="cockpit-consolidation-status">idle</span></div>
+                        <div class="cockpit-card-title"><span>Live Warm Pool Rack &amp; hgb-hot-wasm Adapters</span><span id="cockpit-consolidation-status">idle</span></div>
                         <div id="cockpit-adapter-rack" class="cockpit-adapter-grid">
                             <div class="cockpit-sub">No active Hot-WASM adapters yet. Click Hot-Swap WASM to deploy or wait for daemon telemetry.</div>
                         </div>
                     </div>
 
                     <div class="cockpit-card">
-                        <div class="cockpit-card-title"><span>Control Acknowledgments & Autonomous Thought Chain</span></div>
+                        <div class="cockpit-card-title"><span>Control Acknowledgments &amp; Autonomous Thought Chain</span></div>
                         <div id="cockpit-ack-log" class="cockpit-log">Awaiting telemetry stream on /ws/telemetry...</div>
                     </div>
                 </div>
@@ -2826,12 +2954,25 @@
             }
         }
 
+        function consumeAndCleanUrlToken() {
+            try {
+                const params = new URLSearchParams(window.location.search);
+                const urlToken = params.get('token');
+                if (urlToken) {
+                    sessionStorage.setItem('hgb_token', urlToken);
+                    params.delete('token');
+                    const rest = params.toString();
+                    const cleanUrl = window.location.pathname + (rest ? '?' + rest : '') + (window.location.hash || '');
+                    if (window.history && typeof window.history.replaceState === 'function') {
+                        window.history.replaceState({}, document.title, cleanUrl);
+                    }
+                }
+            } catch (_) {}
+        }
+
         function getAuthToken() {
-            const token = new URLSearchParams(window.location.search).get('token') || sessionStorage.getItem('hgb_token') || '';
-            if (token && !sessionStorage.getItem('hgb_token')) {
-                sessionStorage.setItem('hgb_token', token);
-            }
-            return token;
+            consumeAndCleanUrlToken();
+            return sessionStorage.getItem('hgb_token') || '';
         }
 
         function appendAuthTokenQuery(rawUrl) {
@@ -8076,6 +8217,12 @@ sim_out = execute_scenario("${scenario}")
             const wp = packet.unified_warm_pool || {};
             const cm = packet.cognition_mesh || {};
             const pmu = packet.pgo_bolt_pmu || {};
+            const ring = packet.spsc_mpmc || {};
+            const ph = packet.predictive_hysteresis || {};
+            const te = packet.tiered_exec || {};
+            const vf = packet.vector_fabric || {};
+            const bft = packet.bft_consensus || {};
+            const wit = packet.intent_to_wit || {};
 
             const exhaustEl = document.getElementById('cockpit-exhaust-val');
             if (exhaustEl) exhaustEl.textContent = `${((ng.exhaustion_prob_500ms || 0) * 100).toFixed(1)} %`;
@@ -8088,6 +8235,17 @@ sim_out = execute_scenario("${scenario}")
             const mojoBadge = document.getElementById('cockpit-mojo-badge');
             if (mojoBadge) mojoBadge.textContent = ng.is_mojo_accelerated ? 'MOJO SIMD' : 'Rust PID';
 
+            const overrideBadge = document.getElementById('cockpit-override-badge');
+            if (overrideBadge) {
+                const hasOv = Boolean(packet.circuit_override_active || packet.cpu_governor_override);
+                overrideBadge.textContent = hasOv
+                    ? `PINNED: ${packet.cpu_governor_override || packet.cpu_governor || 'custom'}${packet.circuit_override_active ? ' + CIRCUIT' : ''}`
+                    : 'MODE: AUTONOMOUS';
+                overrideBadge.style.background = hasOv ? '#451a03' : '#0f172a';
+                overrideBadge.style.color = hasOv ? '#fde68a' : '#cbd5e1';
+                overrideBadge.style.borderColor = hasOv ? '#d97706' : '#334155';
+            }
+
             const circuitBadge = document.getElementById('cockpit-circuit-badge');
             if (circuitBadge) {
                 const cState = ng.circuit_state || 'CLOSED';
@@ -8097,6 +8255,24 @@ sim_out = execute_scenario("${scenario}")
                 circuitBadge.style.color = isAlert ? '#fecaca' : '#6ee7b7';
                 circuitBadge.style.borderColor = isAlert ? '#dc2626' : '#059669';
             }
+
+            const hystUp = typeof ph.hyst_upper_deadband === 'number' ? ph.hyst_upper_deadband : 0.65;
+            const hystLow = typeof ph.hyst_lower_deadband === 'number' ? ph.hyst_lower_deadband : 0.35;
+            const hystLead = document.getElementById('cockpit-hyst-lead-badge');
+            if (hystLead) hystLead.textContent = `${Math.round(ph.lead_time_ms || 500)}ms`;
+            const hystProb = document.getElementById('cockpit-hyst-prob-val');
+            if (hystProb) hystProb.textContent = `${((ph.online_fail_prob || 0) * 100).toFixed(1)}% / ${((ph.online_spike_prob || 0) * 100).toFixed(1)}%`;
+            const hystSub = document.getElementById('cockpit-hyst-sub');
+            if (hystSub) {
+                hystSub.textContent = `Band: ${hystLow.toFixed(2)}..${hystUp.toFixed(2)} | Gain: ${(ph.damping_gain ?? 1.0).toFixed(2)} | Damp: ${ph.oscillations_dampened || 0} | Preempt: ${ph.preemptive_interventions || 0} | EMA: ${(ph.prediction_error_ema || 0).toFixed(3)} | L2: ${(ph.weight_l2_norm || 0).toFixed(2)}`;
+            }
+
+            const ringLat = document.getElementById('cockpit-ring-lat-badge');
+            if (ringLat) ringLat.textContent = `${(ring.zero_copy_latency_us || 0).toFixed(2)} us`;
+            const ringVal = document.getElementById('cockpit-ring-throughput-val');
+            if (ringVal) ringVal.textContent = `${ring.spsc_pushed || 0} / ${ring.spsc_popped || 0}`;
+            const ringSub = document.getElementById('cockpit-ring-sub');
+            if (ringSub) ringSub.textContent = `MPMC Depth: ${ring.mpmc_depth || 0} | MPMC Pushed: ${ring.mpmc_pushed || 0} | Zero-Copy SHM`;
 
             const poolSlotsEl = document.getElementById('cockpit-pool-slots');
             if (poolSlotsEl) poolSlotsEl.textContent = `${wp.firecracker_warm_slots || 0} FC / ${wp.wasm_warm_slots || 0} Wasm`;
@@ -8109,6 +8285,13 @@ sim_out = execute_scenario("${scenario}")
                 poolSubEl.textContent = `Checkout: ${(wp.avg_checkout_us || 0).toFixed(1)} us | RAM: ${packet.available_ram_mb || 0} / ${packet.total_ram_mb || 0} MB`;
             }
 
+            const tieredBadge = document.getElementById('cockpit-tiered-last-badge');
+            if (tieredBadge) tieredBadge.textContent = te.last_tier_used || 'wasm';
+            const tieredVal = document.getElementById('cockpit-tiered-val');
+            if (tieredVal) tieredVal.textContent = `${te.wasm_executions || 0}W / ${te.microvm_executions || 0}VM / ${te.edge_worker_dispatches || 0}E`;
+            const tieredSub = document.getElementById('cockpit-tiered-sub');
+            if (tieredSub) tieredSub.textContent = `Capability Escalations: ${te.capability_escalations || 0} | Last: ${te.last_tier_used || 'wasm'}`;
+
             const meshPeersEl = document.getElementById('cockpit-mesh-peers');
             const peerCount = cm.total_peers || (packet.cluster_mesh_nodes ? packet.cluster_mesh_nodes.length : 0);
             if (meshPeersEl) meshPeersEl.textContent = `${peerCount} Peers`;
@@ -8120,6 +8303,20 @@ sim_out = execute_scenario("${scenario}")
             if (meshSubEl) {
                 meshSubEl.textContent = `Q8 AST: ${cm.q8_ast_vectors_shared || 0} | Immunity: ${cm.immunity_signatures_active || 0}`;
             }
+
+            const vfBadge = document.getElementById('cockpit-vf-merkle-badge');
+            if (vfBadge) vfBadge.textContent = `${vf.merkle_syncs_completed || 0} Syncs`;
+            const vfVal = document.getElementById('cockpit-vf-val');
+            if (vfVal) vfVal.textContent = `${vf.local_vectors || 0} Vec / ${vf.replicated_shards || 0} Shards`;
+            const vfSub = document.getElementById('cockpit-vf-sub');
+            if (vfSub) vfSub.textContent = `Failure Snapshots: ${vf.failure_snapshots_synced || 0} | Edge Pending: ${vf.edge_sync_pending || 0}`;
+
+            const bftBadge = document.getElementById('cockpit-bft-f-badge');
+            if (bftBadge) bftBadge.textContent = `f=${bft.fault_tolerance_f || 0}`;
+            const bftVal = document.getElementById('cockpit-bft-val');
+            if (bftVal) bftVal.textContent = `V:${bft.current_view || 0} / S:${bft.committed_seq || 0}`;
+            const bftSub = document.getElementById('cockpit-bft-sub');
+            if (bftSub) bftSub.textContent = `Validators: ${bft.validators_count || 0} | Equiv Rejected: ${bft.equivocations_rejected || 0} | Workflows: ${bft.workflows_coexecuted || 0}`;
 
             const routeTargetEl = document.getElementById('cockpit-route-target');
             if (routeTargetEl) {
@@ -8137,9 +8334,21 @@ sim_out = execute_scenario("${scenario}")
                 pmuSubEl.textContent = `Branch: ${(pmu.branch_mispredict_pct || 0).toFixed(1)}% | IPC: ${(pmu.ipc || 0).toFixed(2)} | Cycles: ${pmu.cycles_completed || 0}`;
             }
 
+            const witBadge = document.getElementById('cockpit-wit-verified-badge');
+            if (witBadge) {
+                witBadge.textContent = wit.wit_verified ? 'WIT VERIFIED' : 'IDLE';
+                witBadge.style.background = wit.wit_verified ? '#064e3b' : '#0f172a';
+                witBadge.style.color = wit.wit_verified ? '#6ee7b7' : '#94a3b8';
+                witBadge.style.borderColor = wit.wit_verified ? '#059669' : '#334155';
+            }
+            const witVal = document.getElementById('cockpit-wit-val');
+            if (witVal) witVal.textContent = `${wit.compiled_components || 0} Components`;
+            const witSub = document.getElementById('cockpit-wit-sub');
+            if (witSub) witSub.textContent = `Last: ${wit.last_component_name || 'none'} | Wasm: ${wit.last_wasm_bytes || 0} B`;
+
             const thermalSubEl = document.getElementById('cockpit-thermal-sub');
             if (thermalSubEl) {
-                thermalSubEl.textContent = `${(packet.cpu_pkg_temp_c || 0).toFixed(1)} °C | ${packet.cpu_governor || 'schedutil'}`;
+                thermalSubEl.textContent = `${(packet.cpu_pkg_temp_c || 0).toFixed(1)} °C | ${packet.cpu_governor || 'performance'}`;
             }
 
             const statusEl = document.getElementById('cockpit-consolidation-status');
@@ -8176,6 +8385,10 @@ sim_out = execute_scenario("${scenario}")
                 predP99: ng.predicted_p99_ms_500ms || 14.5,
                 icache: pmu.icache_miss_pct || 0,
                 branch: pmu.branch_mispredict_pct || 0,
+                failProb: Math.max(0, Math.min(1, ph.online_fail_prob || ng.exhaustion_prob_500ms || 0)),
+                spikeProb: Math.max(0, Math.min(1, ph.online_spike_prob || 0)),
+                hystUpper: Math.max(0, Math.min(1, hystUp)),
+                hystLower: Math.max(0, Math.min(1, hystLow)),
             });
             if (cockpitState.history.length > 64) cockpitState.history.shift();
             drawCockpitTimeSeries();
@@ -8211,6 +8424,41 @@ sim_out = execute_scenario("${scenario}")
             cockpitSendControl({ action: 'inject_chaos', kind, intensity });
         }
 
+        function cockpitSubmitTieredTask() {
+            const tier = document.getElementById('cockpit-tiered-select')?.value || 'auto';
+            const task = (document.getElementById('cockpit-tiered-task-input')?.value || '').trim();
+            const capability = (document.getElementById('cockpit-tiered-cap-input')?.value || '').trim();
+            cockpitSendControl({ action: 'execute_tiered_task', tier, task, capability });
+        }
+
+        function cockpitSubmitVectorSync() {
+            const shardVal = (document.getElementById('cockpit-vf-shard-input')?.value || '').trim();
+            const failureSnapshot = Boolean(document.getElementById('cockpit-vf-failure-cb')?.checked);
+            const req = { action: 'sync_vector_fabric', payload: { failure_snapshot: failureSnapshot } };
+            if (shardVal) req.shard_id = shardVal;
+            cockpitSendControl(req);
+        }
+
+        function cockpitSubmitBftWorkflow(simulateByzantine) {
+            const workflow = (document.getElementById('cockpit-bft-workflow-input')?.value || '').trim();
+            const targetFile = (document.getElementById('cockpit-bft-target-input')?.value || '').trim();
+            const req = {
+                action: 'propose_bft_workflow',
+                workflow,
+                simulate_byzantine: Boolean(simulateByzantine),
+            };
+            if (targetFile) req.target_file = targetFile;
+            cockpitSendControl(req);
+        }
+
+        function cockpitSubmitIntentWit() {
+            const intent = (document.getElementById('cockpit-wit-intent-input')?.value || '').trim();
+            const componentName = (document.getElementById('cockpit-wit-name-input')?.value || '').trim();
+            const req = { action: 'compile_intent_wit', intent };
+            if (componentName) req.component_name = componentName;
+            cockpitSendControl(req);
+        }
+
         async function cockpitSendControl(payload) {
             try {
                 const ack = await apiInvoke('cockpit_control', payload);
@@ -8236,7 +8484,7 @@ sim_out = execute_scenario("${scenario}")
                 z: 0,
                 color: '#38bdf8',
                 radius: 13,
-                meta: 'Neural Governor & Telemetry Control Plane',
+                meta: 'Neural Governor & Predictive Hysteresis Control Plane',
             }];
             const edges = [];
             if (!pkt) return { nodes, edges };
@@ -8293,6 +8541,61 @@ sim_out = execute_scenario("${scenario}")
                 edges.push({ from: 'hagibis-core', to: ad.id, active: (ad.in_flight || 0) > 0 });
             });
 
+            const bftCount = Math.min(8, Number(pkt.bft_consensus?.validators_count || 0));
+            for (let i = 0; i < bftCount; i++) {
+                const ang = (i / Math.max(1, bftCount)) * Math.PI * 2 + 0.25;
+                const vid = `bft-v${i}`;
+                nodes.push({
+                    id: vid,
+                    role: 'PBFTValidator',
+                    x: Math.cos(ang) * 95,
+                    y: -74,
+                    z: Math.sin(ang) * 95,
+                    color: '#c084fc',
+                    radius: 6,
+                    meta: `view=${pkt.bft_consensus.current_view} | seq=${pkt.bft_consensus.committed_seq} | f=${pkt.bft_consensus.fault_tolerance_f}`,
+                });
+                edges.push({ from: 'hagibis-core', to: vid, active: (pkt.bft_consensus.committed_seq || 0) > 0 });
+            }
+
+            const shardCount = Math.min(6, Number(pkt.vector_fabric?.replicated_shards || 0));
+            for (let i = 0; i < shardCount; i++) {
+                const ang = (i / Math.max(1, shardCount)) * Math.PI * 2 + 0.85;
+                const sid = `vec-shard-${i}`;
+                nodes.push({
+                    id: sid,
+                    role: 'VectorShard',
+                    x: Math.cos(ang) * 92,
+                    y: 74,
+                    z: Math.sin(ang) * 92,
+                    color: '#22d3ee',
+                    radius: 6,
+                    meta: `vectors=${pkt.vector_fabric.local_vectors} | merkle_syncs=${pkt.vector_fabric.merkle_syncs_completed}`,
+                });
+                edges.push({ from: 'hagibis-core', to: sid, active: (pkt.vector_fabric.merkle_syncs_completed || 0) > 0 });
+            }
+
+            const te = pkt.tiered_exec || {};
+            if ((te.wasm_executions || 0) + (te.microvm_executions || 0) + (te.edge_worker_dispatches || 0) > 0) {
+                [
+                    { id: 'tier-wasm', cnt: te.wasm_executions || 0, ang: 0.4, color: '#38bdf8' },
+                    { id: 'tier-microvm', cnt: te.microvm_executions || 0, ang: 2.5, color: '#10b981' },
+                    { id: 'tier-edge', cnt: te.edge_worker_dispatches || 0, ang: 4.6, color: '#f43f5e' },
+                ].forEach(t => {
+                    nodes.push({
+                        id: t.id,
+                        role: 'TieredExec',
+                        x: Math.cos(t.ang) * 44,
+                        y: -18,
+                        z: Math.sin(t.ang) * 44,
+                        color: t.color,
+                        radius: 5.5,
+                        meta: `execs=${t.cnt} | last_tier=${te.last_tier_used} | escalations=${te.capability_escalations || 0}`,
+                    });
+                    edges.push({ from: 'hagibis-core', to: t.id, active: t.cnt > 0 });
+                });
+            }
+
             return { nodes, edges };
         }
 
@@ -8343,7 +8646,8 @@ sim_out = execute_scenario("${scenario}")
                         ctx.stroke();
                     });
 
-                    const immCount = cockpitState.latestPacket?.cognition_mesh?.immunity_signatures_active || 0;
+                    const immCount = (cockpitState.latestPacket?.cognition_mesh?.immunity_signatures_active || 0)
+                        + (cockpitState.latestPacket?.predictive_hysteresis?.preemptive_interventions || 0);
                     if (immCount > 0 && nodeMap['hagibis-core']) {
                         const pulse = ((t || 0) * 0.04) % 95;
                         ctx.strokeStyle = `rgba(168, 85, 247, ${Math.max(0.08, 1 - pulse / 95)})`;
@@ -8390,37 +8694,53 @@ sim_out = execute_scenario("${scenario}")
             const w = canvas.width || 420, h = canvas.height || 180;
             ctx.clearRect(0, 0, w, h);
 
-            if (cockpitState.history.length < 2) {
-                ctx.fillStyle = '#64748b';
-                ctx.font = '11px monospace';
-                ctx.fillText('Awaiting time-series points...', 10, 22);
-                return;
+            const latest = cockpitState.history[cockpitState.history.length - 1];
+            const upperBand = latest ? latest.hystUpper : 0.65;
+            const lowerBand = latest ? latest.hystLower : 0.35;
+            const probToY = (p) => h - 14 - Math.max(0, Math.min(1, p)) * (h - 32);
+
+            const yTop = probToY(upperBand);
+            const yBot = probToY(lowerBand);
+            ctx.fillStyle = 'rgba(245, 158, 11, 0.12)';
+            ctx.fillRect(8, yTop, w - 16, Math.max(2, yBot - yTop));
+
+            ctx.strokeStyle = 'rgba(245, 158, 11, 0.65)';
+            ctx.lineWidth = 1;
+            ctx.setLineDash([3, 3]);
+            ctx.beginPath();
+            ctx.moveTo(8, yTop); ctx.lineTo(w - 8, yTop);
+            ctx.moveTo(8, yBot); ctx.lineTo(w - 8, yBot);
+            ctx.stroke();
+            ctx.setLineDash([]);
+
+            if (cockpitState.history.length >= 2) {
+                const maxMem = Math.max(8192, ...cockpitState.history.map(s => Math.max(s.actualMem, s.predMem)));
+                const maxP99 = Math.max(100, ...cockpitState.history.map(s => s.predP99));
+
+                const plotSeries = (getter, maxVal, color, dashed) => {
+                    ctx.strokeStyle = color;
+                    ctx.lineWidth = 2;
+                    ctx.setLineDash(dashed ? [5, 4] : []);
+                    ctx.beginPath();
+                    cockpitState.history.forEach((pt, idx) => {
+                        const x = (idx / (cockpitState.history.length - 1)) * (w - 16) + 8;
+                        const y = h - 14 - (Math.min(maxVal, getter(pt)) / maxVal) * (h - 32);
+                        if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+                    });
+                    ctx.stroke();
+                    ctx.setLineDash([]);
+                };
+
+                plotSeries(s => s.actualMem, maxMem, '#38bdf8', false);
+                plotSeries(s => s.predMem, maxMem, '#f59e0b', true);
+                plotSeries(s => s.predP99, maxP99, '#10b981', false);
+                plotSeries(s => s.failProb, 1.0, '#f43f5e', false);
+                plotSeries(s => s.spikeProb, 1.0, '#c084fc', true);
             }
-
-            const maxMem = Math.max(8192, ...cockpitState.history.map(s => Math.max(s.actualMem, s.predMem)));
-            const maxP99 = Math.max(100, ...cockpitState.history.map(s => s.predP99));
-
-            const plotSeries = (getter, maxVal, color, dashed) => {
-                ctx.strokeStyle = color;
-                ctx.lineWidth = 2;
-                ctx.setLineDash(dashed ? [5, 4] : []);
-                ctx.beginPath();
-                cockpitState.history.forEach((pt, idx) => {
-                    const x = (idx / (cockpitState.history.length - 1)) * (w - 16) + 8;
-                    const y = h - 14 - (Math.min(maxVal, getter(pt)) / maxVal) * (h - 32);
-                    if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-                });
-                ctx.stroke();
-                ctx.setLineDash([]);
-            };
-
-            plotSeries(s => s.actualMem, maxMem, '#38bdf8', false);
-            plotSeries(s => s.predMem, maxMem, '#f59e0b', true);
-            plotSeries(s => s.predP99, maxP99, '#10b981', false);
 
             ctx.fillStyle = '#94a3b8';
             ctx.font = '10px monospace';
-            ctx.fillText('Actual Mem (cyan) | 500ms Pred Mem (amber) | Pred P99 (green)', 8, 12);
+            ctx.fillText('Mem(cyan) | PredMem(amber) | P99(green) | FailProb(rose) | SpikeProb(violet) | Deadband', 8, 12);
         }
 
         function connectCockpitWebSocket() {
@@ -8552,10 +8872,21 @@ sim_out = execute_scenario("${scenario}")
                 switchView('composer');
             } else if (action === 'cockpit') {
                 switchView('cockpit');
+            } else if (action === 'chaos' || action === 'intent-wit' || action === 'consensus') {
+                switchView('cockpit');
+                const targetId = action === 'chaos'
+                    ? 'cockpit-panel-chaos'
+                    : (action === 'intent-wit' ? 'cockpit-panel-intent-wit' : 'cockpit-panel-consensus');
+                const el = document.getElementById(targetId);
+                if (el) {
+                    el.classList.add('highlight-focus');
+                    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                }
             }
         }
 
         // Initialize Everything
+        consumeAndCleanUrlToken();
         initEditor();
         initResizers();
         initLaptopResponsiveness();

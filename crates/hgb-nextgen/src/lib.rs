@@ -310,6 +310,14 @@ pub use unified_pwa_control_dashboard::{
     WasmComponentMetadata, WasmDeployRequest,
 };
 
+pub mod playwright_visual_agent;
+pub use playwright_visual_agent::{
+    audit_and_heal_pwa_html, parse_devtools_listening_line, read_devtools_active_port,
+    AccessibilityViolation, BrowserLaunchCommand, BrowserLaunchMode, PlaywrightAgentConfig,
+    PlaywrightVisualAgent, PwaHealPatch, PwaSelfHealResult, ViewportPreset,
+    VisualDomAuditReport, DEFAULT_CDP_TIMEOUT_MS, PNG_MAGIC,
+};
+
 
 
 

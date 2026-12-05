@@ -23,9 +23,24 @@ pub mod zero_copy_wasm_npu_pipeline;
 pub mod speculative_thermal_router;
 pub mod distributed_consensus_mesh;
 pub mod mojo_accelerator_bridge;
+pub mod shm_spsc_mojo_ffi;
+pub mod omniroute_router;
 
 pub use error::{NpuRouterError, Result};
 pub use mojo_accelerator_bridge::*;
+pub use shm_spsc_mojo_ffi::{
+    align_up_64, global_shm_mojo_ffi_bridge, score_omniroute_candidates_mojo,
+    OmnirouteCandidateInput, OmnirouteParetoResult, ShmMojoFfiBridge, ShmMojoSpscChannel,
+    ShmSpscRouteReceipt, METRIC_KIND_COSINE, METRIC_KIND_DOT, SHM_SPSC_READ_IDX_OFFSET,
+    SHM_SPSC_SLOTS_OFFSET, SHM_SPSC_SLOT_HEADER_SIZE, SHM_SPSC_WRITE_IDX_OFFSET,
+};
+pub use omniroute_router::{
+    compute_pareto_utility_score, scan_prompt_privacy, CandidateRejectionReason,
+    OmniDispatchMode, OmniModelEndpoint, OmniProviderKind, OmnirouteDecision,
+    OmnirouteMetricsSnapshot, OmnirouteRequest, OmnirouteResponse, OmnirouteRouter,
+    OmnirouteRouterConfig, ParetoCandidateScore, PiiFindingKind, PiiScanFinding,
+    PiiScanReport, PrivacySensitivity, ProviderTelemetryState, TaskComplexity,
+};
 pub use zero_copy_tensor_bridge::*;
 pub use hardware_auto_quantizer::*;
 pub use zero_copy_wasm_npu_pipeline::{

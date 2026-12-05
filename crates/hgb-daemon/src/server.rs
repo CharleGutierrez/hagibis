@@ -584,6 +584,7 @@ impl DaemonState {
             )
             .expect("init enterprise control plane")
         );
+        enterprise_control.attach_zero_copy_transport(Arc::clone(&zero_copy_transport));
         {
             let supervisor_clone = Arc::clone(&agent_actor_mesh);
             tokio::spawn(async move {

@@ -37,7 +37,15 @@ if [ -z "${FIRECRACKER_BIN:-}" ]; then
         FIRECRACKER_BIN="firecracker"
     fi
 fi
-RAM_JAIL_BASE="/dev/shm/hgb_fc_jails"
+if [ -z "${RAM_JAIL_BASE:-}" ]; then
+    if [ -d "/dev/shm" ] && [ -w "/dev/shm" ]; then
+        RAM_JAIL_BASE="/dev/shm/hgb_fc_jails"
+    else
+        RAM_JAIL_BASE="${TMPDIR:-/tmp}/hgb_fc_jails"
+    fi
+fi
+CANARY_STORE_DIR="${CANARY_STORE_DIR:-${RAM_JAIL_BASE}/canary_snapshots}"
+CANARY_BOOT_WINDOW_SECS="${CANARY_BOOT_WINDOW_SECS:-3}"
 CGROUP_BASE="/sys/fs/cgroup"
 TIMEOUT_SECS=30
 MEMORY_MB=256
@@ -576,6 +584,836 @@ print('================================================================')
 }
 
 # ------------------------------------------------------------------------------
+# 8. Immutable Cryptographic Snapshots & 3-Second Boot Canary Rollback Engine
+# ------------------------------------------------------------------------------
+canary_log() {
+    local level="$1"
+    shift
+    local json_mode="${1:-false}"
+    shift || true
+    if [ "$json_mode" = "true" ]; then
+        case "$level" in
+            info)    log_info "$*" >&2 ;;
+            success) log_success "$*" >&2 ;;
+            warn)    log_warn "$*" >&2 ;;
+            error)   log_error "$*" >&2 ;;
+        esac
+    else
+        case "$level" in
+            info)    log_info "$*" ;;
+            success) log_success "$*" ;;
+            warn)    log_warn "$*" ;;
+            error)   log_error "$*" ;;
+        esac
+    fi
+}
+
+canary_python_engine() {
+    python3 - "$@" <<'PY'
+import hashlib
+import json
+import os
+import shutil
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import time
+
+STORE_DIR = os.environ["CANARY_STORE_DIR"]
+OBJECTS_DIR = os.path.join(STORE_DIR, "objects")
+ACTIVE_DIR = os.path.join(STORE_DIR, "active")
+LAST_HEALTHY_FILE = os.path.join(STORE_DIR, "last_healthy.sha256")
+STATE_FILE = os.path.join(STORE_DIR, "canary_state.json")
+AUDIT_FILE = os.path.join(STORE_DIR, "canary_audit.jsonl")
+
+
+def now_iso():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def file_sha256_and_size(path):
+    h = hashlib.sha256()
+    total = 0
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+            total += len(chunk)
+    return h.hexdigest(), total
+
+
+def compute_bundle_sha256(kernel_path, rootfs_path):
+    k_sha, k_size = file_sha256_and_size(kernel_path)
+    r_sha, r_size = file_sha256_and_size(rootfs_path)
+    h = hashlib.sha256()
+    h.update(b"HGB_CANARY_BUNDLE_V1\x00")
+    h.update(b"kernel\x00")
+    h.update(struct.pack("<Q", k_size))
+    with open(kernel_path, "rb") as kf:
+        while True:
+            chunk = kf.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    h.update(b"rootfs\x00")
+    h.update(struct.pack("<Q", r_size))
+    with open(rootfs_path, "rb") as rf:
+        while True:
+            chunk = rf.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest(), k_sha, r_sha, k_size, r_size
+
+
+def atomic_write_text(path, content):
+    tmp = f"{path}.tmp.{os.getpid()}.{time.time_ns()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(content)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def append_audit(event_type, payload):
+    entry = {
+        "timestamp": now_iso(),
+        "timestamp_ns": time.time_ns(),
+        "event": event_type,
+    }
+    entry.update(payload)
+    with open(AUDIT_FILE, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, sort_keys=True) + "\n")
+        f.flush()
+
+
+def load_state():
+    default_state = {
+        "status": "UNINITIALIZED",
+        "store_dir": STORE_DIR,
+        "active_sha256": None,
+        "last_healthy_sha256": None,
+        "previous_healthy_sha256": None,
+        "failed_sha256": None,
+        "deploy_count": 0,
+        "rollback_count": 0,
+        "last_rollback_reason": None,
+        "last_boot_duration_ms": 0,
+        "updated_at": now_iso(),
+    }
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            default_state.update(loaded)
+        except Exception:
+            pass
+    default_state["store_dir"] = STORE_DIR
+    return default_state
+
+
+def save_state(state):
+    state["updated_at"] = now_iso()
+    atomic_write_text(STATE_FILE, json.dumps(state, indent=2, sort_keys=True) + "\n")
+
+
+def read_sha_file(path):
+    if not os.path.exists(path):
+        return None
+    val = open(path, "r", encoding="utf-8").read().strip()
+    return val if len(val) == 64 else None
+
+
+def verify_snapshot_object(sha256_hex):
+    if not sha256_hex or len(sha256_hex) != 64:
+        return False, "Invalid SHA-256 identifier"
+    obj_dir = os.path.join(OBJECTS_DIR, sha256_hex)
+    k_img = os.path.join(obj_dir, "kernel.img")
+    r_img = os.path.join(obj_dir, "rootfs.img")
+    manifest_path = os.path.join(obj_dir, "manifest.json")
+    for p in (obj_dir, k_img, r_img, manifest_path):
+        if not os.path.exists(p):
+            return False, f"Missing immutable snapshot component: {p}"
+    try:
+        manifest = json.load(open(manifest_path, "r", encoding="utf-8"))
+        bundle_sha, k_sha, r_sha, _, _ = compute_bundle_sha256(k_img, r_img)
+        if bundle_sha != sha256_hex:
+            return False, f"Bundle SHA-256 mismatch: expected {sha256_hex}, computed {bundle_sha}"
+        if manifest.get("kernel_sha256") != k_sha or manifest.get("rootfs_sha256") != r_sha:
+            return False, "Manifest file digest mismatch against immutable snapshot objects"
+    except Exception as exc:
+        return False, f"Snapshot verification error: {exc}"
+    return True, "OK"
+
+
+def atomic_swap_symlinks(sha256_hex):
+    obj_dir = os.path.join(OBJECTS_DIR, sha256_hex)
+    k_img = os.path.join(obj_dir, "kernel.img")
+    r_img = os.path.join(obj_dir, "rootfs.img")
+    k_link = os.path.join(ACTIVE_DIR, "kernel")
+    r_link = os.path.join(ACTIVE_DIR, "rootfs")
+    k_tmp = os.path.join(ACTIVE_DIR, f".kernel.tmp.{os.getpid()}.{time.time_ns()}")
+    r_tmp = os.path.join(ACTIVE_DIR, f".rootfs.tmp.{os.getpid()}.{time.time_ns()}")
+    subprocess.run(["ln", "-sfn", k_img, k_tmp], check=True)
+    subprocess.run(["mv", "-T", k_tmp, k_link], check=True)
+    subprocess.run(["ln", "-sfn", r_img, r_tmp], check=True)
+    subprocess.run(["mv", "-T", r_tmp, r_link], check=True)
+    atomic_write_text(os.path.join(ACTIVE_DIR, "current.sha256"), sha256_hex + "\n")
+
+
+def validate_wasm_binary_structure(data):
+    if len(data) < 8 or data[:4] != b"\x00asm":
+        return False, "Missing WebAssembly \\0asm magic header"
+    version = struct.unpack("<I", data[4:8])[0]
+    if version != 1:
+        return False, f"Unsupported WebAssembly version {version}"
+    pos = 8
+    total = len(data)
+    while pos < total:
+        sec_id = data[pos]
+        pos += 1
+        if sec_id > 12:
+            return False, f"Invalid WebAssembly section id {sec_id}"
+        sec_len = 0
+        shift = 0
+        while True:
+            if pos >= total:
+                return False, "Truncated LEB128 section size in WebAssembly binary"
+            b = data[pos]
+            pos += 1
+            sec_len |= (b & 0x7F) << shift
+            if (b & 0x80) == 0:
+                break
+            shift += 7
+            if shift > 35:
+                return False, "Malformed LEB128 section size in WebAssembly binary"
+        if pos + sec_len > total:
+            return False, f"Truncated WebAssembly section {sec_id}: needs {sec_len} bytes, remaining {total - pos}"
+        pos += sec_len
+    return True, "Valid WebAssembly binary structure"
+
+
+def run_canary_boot_window(sha256_hex, window_secs, boot_cmd):
+    t0 = time.monotonic()
+    k_link = os.path.join(ACTIVE_DIR, "kernel")
+    r_link = os.path.join(ACTIVE_DIR, "rootfs")
+
+    ok_obj, msg_obj = verify_snapshot_object(sha256_hex)
+    if not ok_obj:
+        dur_ms = int((time.monotonic() - t0) * 1000)
+        return False, 1, dur_ms, msg_obj
+
+    if not (os.path.islink(k_link) and os.path.islink(r_link)):
+        dur_ms = int((time.monotonic() - t0) * 1000)
+        return False, 1, dur_ms, "Active kernel or rootfs symlink missing"
+
+    if boot_cmd:
+        env = os.environ.copy()
+        env["HGB_CANARY_KERNEL"] = os.path.realpath(k_link)
+        env["HGB_CANARY_ROOTFS"] = os.path.realpath(r_link)
+        env["HGB_CANARY_KERNEL_SYMLINK"] = k_link
+        env["HGB_CANARY_ROOTFS_SYMLINK"] = r_link
+        env["HGB_CANARY_SHA256"] = sha256_hex
+        env["HGB_CANARY_STORE_DIR"] = STORE_DIR
+        env["HGB_CANARY_WINDOW_SECS"] = str(window_secs)
+
+        proc = subprocess.Popen(
+            ["bash", "-c", boot_cmd],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            start_new_session=True,
+        )
+        deadline = t0 + float(window_secs)
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                out_b, err_b = proc.communicate()
+                dur_ms = int((time.monotonic() - t0) * 1000)
+                if rc == 0:
+                    return True, 0, dur_ms, f"Boot canary check exited cleanly (0) in {dur_ms} ms"
+                err_tail = (err_b or out_b).decode("utf-8", errors="replace").strip()[-240:]
+                reason = f"Canary boot panicked/exited with code {rc} at {dur_ms} ms"
+                if err_tail:
+                    reason = f"{reason}: {err_tail}"
+                return False, rc, dur_ms, reason
+
+            if time.monotonic() >= deadline:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=0.3)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+                dur_ms = int((time.monotonic() - t0) * 1000)
+                return True, 0, dur_ms, f"Survived {window_secs}s canary boot window without panic"
+
+            time.sleep(0.02)
+
+    # Default built-in verification when --boot-cmd is omitted:
+    # 1. Inspect kernel bytes: executable script/binary or WebAssembly kernel
+    k_real = os.path.realpath(k_link)
+    with open(k_real, "rb") as kf:
+        head = kf.read(65536)
+        rest = kf.read() if len(head) == 65536 else b""
+    k_bytes = head + rest
+
+    if k_bytes.startswith(b"\x00asm"):
+        ok_wasm, wasm_msg = validate_wasm_binary_structure(k_bytes)
+        if not ok_wasm:
+            dur_ms = int((time.monotonic() - t0) * 1000)
+            return False, 1, dur_ms, wasm_msg
+        if b"HGB_WASM_PANIC" in k_bytes:
+            dur_ms = int((time.monotonic() - t0) * 1000)
+            return False, 1, dur_ms, "WASM kernel panic trap marker detected during canary boot"
+        wasmtime_bin = shutil.which("wasmtime")
+        if wasmtime_bin:
+            return run_canary_boot_window(sha256_hex, window_secs, f'"{wasmtime_bin}" "$HGB_CANARY_KERNEL"')
+        dur_ms = int((time.monotonic() - t0) * 1000)
+        return True, 0, dur_ms, f"Verified WebAssembly canary kernel ({len(k_bytes)} bytes)"
+
+    if os.access(k_real, os.X_OK) or k_bytes.startswith(b"#!"):
+        return run_canary_boot_window(sha256_hex, window_secs, '"$HGB_CANARY_KERNEL"')
+
+    if len(k_bytes) == 0 or os.path.getsize(os.path.realpath(r_link)) == 0:
+        dur_ms = int((time.monotonic() - t0) * 1000)
+        return False, 1, dur_ms, "Empty kernel or rootfs image"
+
+    dur_ms = int((time.monotonic() - t0) * 1000)
+    return True, 0, dur_ms, f"Cryptographic kernel+rootfs bundle verified ({len(k_bytes)} bytes)"
+
+
+def build_status_dict(state):
+    k_link = os.path.join(ACTIVE_DIR, "kernel")
+    r_link = os.path.join(ACTIVE_DIR, "rootfs")
+    k_target = os.path.realpath(k_link) if os.path.islink(k_link) and os.path.exists(k_link) else None
+    r_target = os.path.realpath(r_link) if os.path.islink(r_link) and os.path.exists(r_link) else None
+    cur_sha = read_sha_file(os.path.join(ACTIVE_DIR, "current.sha256")) or state.get("active_sha256")
+    last_healthy = read_sha_file(LAST_HEALTHY_FILE) or state.get("last_healthy_sha256")
+
+    symlinks_intact = False
+    if cur_sha and k_target and r_target:
+        ok_obj, _ = verify_snapshot_object(cur_sha)
+        expected_k = os.path.realpath(os.path.join(OBJECTS_DIR, cur_sha, "kernel.img"))
+        expected_r = os.path.realpath(os.path.join(OBJECTS_DIR, cur_sha, "rootfs.img"))
+        symlinks_intact = ok_obj and (k_target == expected_k) and (r_target == expected_r)
+
+    audit_entries = 0
+    if os.path.exists(AUDIT_FILE):
+        with open(AUDIT_FILE, "r", encoding="utf-8") as af:
+            audit_entries = sum(1 for line in af if line.strip())
+
+    return {
+        "status": state.get("status", "UNINITIALIZED"),
+        "store_dir": STORE_DIR,
+        "active_sha256": cur_sha,
+        "last_healthy_sha256": last_healthy,
+        "previous_healthy_sha256": state.get("previous_healthy_sha256"),
+        "failed_sha256": state.get("failed_sha256"),
+        "active_kernel_symlink": k_link,
+        "active_kernel_target": k_target,
+        "active_rootfs_symlink": r_link,
+        "active_rootfs_target": r_target,
+        "symlinks_intact": symlinks_intact,
+        "deploy_count": state.get("deploy_count", 0),
+        "rollback_count": state.get("rollback_count", 0),
+        "last_rollback_reason": state.get("last_rollback_reason"),
+        "last_boot_duration_ms": state.get("last_boot_duration_ms", 0),
+        "audit_entries": audit_entries,
+    }
+
+
+def cmd_init():
+    os.makedirs(OBJECTS_DIR, mode=0o700, exist_ok=True)
+    os.makedirs(ACTIVE_DIR, mode=0o700, exist_ok=True)
+    if not os.path.exists(AUDIT_FILE):
+        open(AUDIT_FILE, "a", encoding="utf-8").close()
+    state = load_state()
+    if state.get("status") == "UNINITIALIZED":
+        state["status"] = "INITIALIZED"
+    save_state(state)
+    append_audit("CANARY_INIT", {"store_dir": STORE_DIR})
+    res = build_status_dict(state)
+    print(json.dumps(res))
+    return 0
+
+
+def cmd_deploy(kernel_path, rootfs_path, boot_cmd, window_secs):
+    os.makedirs(OBJECTS_DIR, mode=0o700, exist_ok=True)
+    os.makedirs(ACTIVE_DIR, mode=0o700, exist_ok=True)
+    if not os.path.isfile(kernel_path):
+        print(json.dumps({"status": "ERROR", "error": f"Kernel file not found: {kernel_path}"}))
+        return 1
+    if not os.path.isfile(rootfs_path):
+        print(json.dumps({"status": "ERROR", "error": f"Rootfs file not found: {rootfs_path}"}))
+        return 1
+
+    bundle_sha, k_sha, r_sha, k_size, r_size = compute_bundle_sha256(kernel_path, rootfs_path)
+    obj_dir = os.path.join(OBJECTS_DIR, bundle_sha)
+    if os.path.exists(obj_dir):
+        ok_existing, err_existing = verify_snapshot_object(bundle_sha)
+        if not ok_existing:
+            print(json.dumps({"status": "ERROR", "error": err_existing}))
+            return 1
+    else:
+        staging = os.path.join(OBJECTS_DIR, f".staging_{bundle_sha}_{os.getpid()}_{time.time_ns()}")
+        os.makedirs(staging, mode=0o755, exist_ok=True)
+        try:
+            k_dst = os.path.join(staging, "kernel.img")
+            r_dst = os.path.join(staging, "rootfs.img")
+            m_dst = os.path.join(staging, "manifest.json")
+            shutil.copyfile(kernel_path, k_dst)
+            shutil.copyfile(rootfs_path, r_dst)
+            if os.access(kernel_path, os.X_OK):
+                os.chmod(k_dst, 0o555)
+            else:
+                os.chmod(k_dst, 0o444)
+            os.chmod(r_dst, 0o444)
+            manifest = {
+                "bundle_sha256": bundle_sha,
+                "kernel_sha256": k_sha,
+                "rootfs_sha256": r_sha,
+                "kernel_bytes": k_size,
+                "rootfs_bytes": r_size,
+                "boot_cmd": boot_cmd or None,
+                "created_at": now_iso(),
+            }
+            with open(m_dst, "w", encoding="utf-8") as mf:
+                json.dump(manifest, mf, indent=2, sort_keys=True)
+            os.chmod(m_dst, 0o444)
+            try:
+                os.replace(staging, obj_dir)
+            except OSError:
+                shutil.rmtree(staging, ignore_errors=True)
+                ok_existing, err_existing = verify_snapshot_object(bundle_sha)
+                if not ok_existing:
+                    print(json.dumps({"status": "ERROR", "error": err_existing}))
+                    return 1
+        except Exception as exc:
+            shutil.rmtree(staging, ignore_errors=True)
+            print(json.dumps({"status": "ERROR", "error": str(exc)}))
+            return 1
+
+    append_audit("SNAPSHOT_SEALED", {
+        "bundle_sha256": bundle_sha,
+        "kernel_sha256": k_sha,
+        "rootfs_sha256": r_sha,
+        "kernel_bytes": k_size,
+        "rootfs_bytes": r_size,
+    })
+
+    state = load_state()
+    prev_healthy = read_sha_file(LAST_HEALTHY_FILE) or state.get("last_healthy_sha256")
+    if prev_healthy and not verify_snapshot_object(prev_healthy)[0]:
+        prev_healthy = None
+
+    # Atomically activate candidate symlinks before canary boot window
+    atomic_swap_symlinks(bundle_sha)
+    state["status"] = "VERIFYING"
+    state["active_sha256"] = bundle_sha
+    state["deploy_count"] = int(state.get("deploy_count", 0)) + 1
+    save_state(state)
+    append_audit("CANARY_DEPLOY_STARTED", {
+        "candidate_sha256": bundle_sha,
+        "previous_healthy_sha256": prev_healthy,
+        "window_secs": window_secs,
+    })
+
+    ok_boot, boot_rc, dur_ms, reason = run_canary_boot_window(bundle_sha, window_secs, boot_cmd)
+    if ok_boot:
+        if prev_healthy and prev_healthy != bundle_sha:
+            state["previous_healthy_sha256"] = prev_healthy
+        atomic_write_text(LAST_HEALTHY_FILE, bundle_sha + "\n")
+        state["status"] = "HEALTHY"
+        state["active_sha256"] = bundle_sha
+        state["last_healthy_sha256"] = bundle_sha
+        state["failed_sha256"] = None
+        state["last_boot_duration_ms"] = dur_ms
+        save_state(state)
+        append_audit("CANARY_PROMOTED", {
+            "promoted_sha256": bundle_sha,
+            "boot_duration_ms": dur_ms,
+            "reason": reason,
+        })
+        out = build_status_dict(state)
+        out.update({
+            "promoted": True,
+            "rolled_back": False,
+            "candidate_sha256": bundle_sha,
+            "boot_exit_code": boot_rc,
+            "reason": reason,
+        })
+        print(json.dumps(out))
+        return 0
+
+    # Fault/panic within canary window -> immediate rollback to last healthy SHA-256 snapshot
+    state["failed_sha256"] = bundle_sha
+    state["last_boot_duration_ms"] = dur_ms
+    state["last_rollback_reason"] = reason
+    state["rollback_count"] = int(state.get("rollback_count", 0)) + 1
+
+    if prev_healthy and verify_snapshot_object(prev_healthy)[0]:
+        atomic_swap_symlinks(prev_healthy)
+        state["status"] = "ROLLED_BACK"
+        state["active_sha256"] = prev_healthy
+        state["last_healthy_sha256"] = prev_healthy
+        save_state(state)
+        append_audit("CANARY_ROLLBACK", {
+            "failed_sha256": bundle_sha,
+            "restored_sha256": prev_healthy,
+            "boot_duration_ms": dur_ms,
+            "boot_exit_code": boot_rc,
+            "reason": reason,
+        })
+        out = build_status_dict(state)
+        out.update({
+            "promoted": False,
+            "rolled_back": True,
+            "candidate_sha256": bundle_sha,
+            "boot_exit_code": boot_rc,
+            "reason": reason,
+        })
+        print(json.dumps(out))
+        return 2
+
+    # No healthy baseline existed yet
+    for lnk in (os.path.join(ACTIVE_DIR, "kernel"), os.path.join(ACTIVE_DIR, "rootfs"), os.path.join(ACTIVE_DIR, "current.sha256")):
+        if os.path.lexists(lnk):
+            os.remove(lnk)
+    state["status"] = "FAILED_NO_BASELINE"
+    state["active_sha256"] = None
+    save_state(state)
+    append_audit("CANARY_FAILED_NO_BASELINE", {
+        "failed_sha256": bundle_sha,
+        "boot_duration_ms": dur_ms,
+        "boot_exit_code": boot_rc,
+        "reason": reason,
+    })
+    out = build_status_dict(state)
+    out.update({
+        "promoted": False,
+        "rolled_back": False,
+        "candidate_sha256": bundle_sha,
+        "boot_exit_code": boot_rc,
+        "reason": reason,
+    })
+    print(json.dumps(out))
+    return 2
+
+
+def cmd_verify(boot_cmd, window_secs):
+    state = load_state()
+    cur_sha = read_sha_file(os.path.join(ACTIVE_DIR, "current.sha256")) or state.get("active_sha256")
+    if not cur_sha:
+        print(json.dumps({"status": "ERROR", "error": "No active canary snapshot deployed"}))
+        return 1
+
+    prev_healthy = read_sha_file(LAST_HEALTHY_FILE) or state.get("last_healthy_sha256")
+    ok_boot, boot_rc, dur_ms, reason = run_canary_boot_window(cur_sha, window_secs, boot_cmd)
+    if ok_boot:
+        atomic_write_text(LAST_HEALTHY_FILE, cur_sha + "\n")
+        state["status"] = "HEALTHY"
+        state["active_sha256"] = cur_sha
+        state["last_healthy_sha256"] = cur_sha
+        state["last_boot_duration_ms"] = dur_ms
+        save_state(state)
+        append_audit("CANARY_VERIFY_PASSED", {
+            "active_sha256": cur_sha,
+            "boot_duration_ms": dur_ms,
+            "reason": reason,
+        })
+        out = build_status_dict(state)
+        out.update({
+            "promoted": True,
+            "rolled_back": False,
+            "candidate_sha256": cur_sha,
+            "boot_exit_code": boot_rc,
+            "reason": reason,
+        })
+        print(json.dumps(out))
+        return 0
+
+    state["failed_sha256"] = cur_sha
+    state["last_boot_duration_ms"] = dur_ms
+    state["last_rollback_reason"] = reason
+    state["rollback_count"] = int(state.get("rollback_count", 0)) + 1
+
+    if prev_healthy and prev_healthy != cur_sha and verify_snapshot_object(prev_healthy)[0]:
+        atomic_swap_symlinks(prev_healthy)
+        state["status"] = "ROLLED_BACK"
+        state["active_sha256"] = prev_healthy
+        state["last_healthy_sha256"] = prev_healthy
+        save_state(state)
+        append_audit("CANARY_ROLLBACK", {
+            "failed_sha256": cur_sha,
+            "restored_sha256": prev_healthy,
+            "boot_duration_ms": dur_ms,
+            "boot_exit_code": boot_rc,
+            "reason": reason,
+        })
+        out = build_status_dict(state)
+        out.update({
+            "promoted": False,
+            "rolled_back": True,
+            "candidate_sha256": cur_sha,
+            "boot_exit_code": boot_rc,
+            "reason": reason,
+        })
+        print(json.dumps(out))
+        return 2
+
+    state["status"] = "DEGRADED"
+    save_state(state)
+    append_audit("CANARY_VERIFY_FAILED", {
+        "active_sha256": cur_sha,
+        "boot_duration_ms": dur_ms,
+        "boot_exit_code": boot_rc,
+        "reason": reason,
+    })
+    out = build_status_dict(state)
+    out.update({
+        "promoted": False,
+        "rolled_back": False,
+        "candidate_sha256": cur_sha,
+        "boot_exit_code": boot_rc,
+        "reason": reason,
+    })
+    print(json.dumps(out))
+    return 2
+
+
+def cmd_rollback(reason):
+    state = load_state()
+    cur_sha = read_sha_file(os.path.join(ACTIVE_DIR, "current.sha256")) or state.get("active_sha256")
+    target_sha = read_sha_file(LAST_HEALTHY_FILE) or state.get("last_healthy_sha256")
+    if target_sha == cur_sha and state.get("previous_healthy_sha256"):
+        target_sha = state.get("previous_healthy_sha256")
+
+    if not target_sha:
+        print(json.dumps({"status": "ERROR", "error": "No known healthy SHA-256 snapshot available for rollback"}))
+        return 1
+
+    ok_obj, err_obj = verify_snapshot_object(target_sha)
+    if not ok_obj:
+        print(json.dumps({"status": "ERROR", "error": err_obj}))
+        return 1
+
+    atomic_swap_symlinks(target_sha)
+    atomic_write_text(LAST_HEALTHY_FILE, target_sha + "\n")
+    state["status"] = "ROLLED_BACK"
+    if cur_sha and cur_sha != target_sha:
+        state["failed_sha256"] = cur_sha
+    state["active_sha256"] = target_sha
+    state["last_healthy_sha256"] = target_sha
+    state["rollback_count"] = int(state.get("rollback_count", 0)) + 1
+    state["last_rollback_reason"] = reason
+    save_state(state)
+    append_audit("MANUAL_ROLLBACK", {
+        "from_sha256": cur_sha,
+        "restored_sha256": target_sha,
+        "reason": reason,
+    })
+    out = build_status_dict(state)
+    out.update({
+        "promoted": False,
+        "rolled_back": True,
+        "candidate_sha256": cur_sha or target_sha,
+        "reason": reason,
+    })
+    print(json.dumps(out))
+    return 0
+
+
+def cmd_status():
+    os.makedirs(OBJECTS_DIR, mode=0o700, exist_ok=True)
+    os.makedirs(ACTIVE_DIR, mode=0o700, exist_ok=True)
+    state = load_state()
+    print(json.dumps(build_status_dict(state)))
+    return 0
+
+
+def main():
+    action = sys.argv[1]
+    if action == "init":
+        sys.exit(cmd_init())
+    elif action == "deploy":
+        sys.exit(cmd_deploy(sys.argv[2], sys.argv[3], sys.argv[4], float(sys.argv[5])))
+    elif action == "verify":
+        sys.exit(cmd_verify(sys.argv[2], float(sys.argv[3])))
+    elif action == "rollback":
+        sys.exit(cmd_rollback(sys.argv[2]))
+    elif action == "status":
+        sys.exit(cmd_status())
+    else:
+        print(json.dumps({"status": "ERROR", "error": f"Unknown canary action: {action}"}))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
+PY
+}
+
+print_canary_human_summary() {
+    local json_payload="$1"
+    python3 - "$json_payload" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+print("================================================================")
+print("  Hagibis MicroVM Canary Snapshot & Rollback Status")
+print("================================================================")
+print(f"  Status:              {d.get('status')}")
+print(f"  Store Dir:           {d.get('store_dir')}")
+print(f"  Active SHA-256:      {d.get('active_sha256')}")
+print(f"  Last Healthy SHA:    {d.get('last_healthy_sha256')}")
+print(f"  Failed SHA-256:      {d.get('failed_sha256')}")
+print(f"  Kernel Symlink:      {d.get('active_kernel_symlink')} -> {d.get('active_kernel_target')}")
+print(f"  Rootfs Symlink:      {d.get('active_rootfs_symlink')} -> {d.get('active_rootfs_target')}")
+print(f"  Symlinks Intact:     {d.get('symlinks_intact')}")
+print(f"  Deploys / Rollbacks: {d.get('deploy_count')} / {d.get('rollback_count')}")
+if d.get('last_rollback_reason'):
+    print(f"  Last Rollback:       {d.get('last_rollback_reason')}")
+print("================================================================")
+PY
+}
+
+cmd_canary_init() {
+    local JSON_MODE=false
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --json) JSON_MODE=true; shift ;;
+            *) shift ;;
+        esac
+    done
+    export CANARY_STORE_DIR
+    local out rc=0
+    out=$(canary_python_engine init) || rc=$?
+    if [ "$JSON_MODE" = "true" ]; then
+        printf '%s\n' "$out"
+    else
+        print_canary_human_summary "$out"
+    fi
+    return $rc
+}
+
+cmd_canary_deploy() {
+    local KERNEL_FILE=""
+    local ROOTFS_FILE=""
+    local BOOT_CMD=""
+    local WINDOW_SECS="$CANARY_BOOT_WINDOW_SECS"
+    local JSON_MODE=false
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --kernel) KERNEL_FILE="$2"; shift 2 ;;
+            --rootfs) ROOTFS_FILE="$2"; shift 2 ;;
+            --boot-cmd) BOOT_CMD="$2"; shift 2 ;;
+            --window-secs) WINDOW_SECS="$2"; shift 2 ;;
+            --json) JSON_MODE=true; shift ;;
+            *) shift ;;
+        esac
+    done
+
+    if [ -z "$KERNEL_FILE" ] || [ -z "$ROOTFS_FILE" ]; then
+        log_error "canary-deploy requires --kernel <file> and --rootfs <file>" >&2
+        return 1
+    fi
+
+    export CANARY_STORE_DIR
+    canary_log info "$JSON_MODE" "Sealing immutable snapshot & starting ${WINDOW_SECS}s canary boot window..."
+    local out rc=0
+    out=$(canary_python_engine deploy "$KERNEL_FILE" "$ROOTFS_FILE" "$BOOT_CMD" "$WINDOW_SECS") || rc=$?
+
+    if [ "$JSON_MODE" = "true" ]; then
+        printf '%s\n' "$out"
+    else
+        print_canary_human_summary "$out"
+    fi
+    return $rc
+}
+
+cmd_canary_verify() {
+    local BOOT_CMD=""
+    local WINDOW_SECS="$CANARY_BOOT_WINDOW_SECS"
+    local JSON_MODE=false
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --boot-cmd) BOOT_CMD="$2"; shift 2 ;;
+            --window-secs) WINDOW_SECS="$2"; shift 2 ;;
+            --json) JSON_MODE=true; shift ;;
+            *) shift ;;
+        esac
+    done
+
+    export CANARY_STORE_DIR
+    local out rc=0
+    out=$(canary_python_engine verify "$BOOT_CMD" "$WINDOW_SECS") || rc=$?
+
+    if [ "$JSON_MODE" = "true" ]; then
+        printf '%s\n' "$out"
+    else
+        print_canary_human_summary "$out"
+    fi
+    return $rc
+}
+
+cmd_canary_rollback() {
+    local REASON="operator_manual_rollback"
+    local JSON_MODE=false
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --reason) REASON="$2"; shift 2 ;;
+            --json) JSON_MODE=true; shift ;;
+            *) shift ;;
+        esac
+    done
+
+    export CANARY_STORE_DIR
+    local out rc=0
+    out=$(canary_python_engine rollback "$REASON") || rc=$?
+
+    if [ "$JSON_MODE" = "true" ]; then
+        printf '%s\n' "$out"
+    else
+        print_canary_human_summary "$out"
+    fi
+    return $rc
+}
+
+cmd_canary_status() {
+    local JSON_MODE=false
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --json) JSON_MODE=true; shift ;;
+            *) shift ;;
+        esac
+    done
+
+    export CANARY_STORE_DIR
+    local out rc=0
+    out=$(canary_python_engine status) || rc=$?
+
+    if [ "$JSON_MODE" = "true" ]; then
+        printf '%s\n' "$out"
+    else
+        print_canary_human_summary "$out"
+    fi
+    return $rc
+}
+
+# ------------------------------------------------------------------------------
 # CLI Router
 # ------------------------------------------------------------------------------
 case "${1:-status}" in
@@ -606,8 +1444,28 @@ case "${1:-status}" in
         shift
         cmd_bench_resume "$@"
         ;;
+    canary-init)
+        shift
+        cmd_canary_init "$@"
+        ;;
+    canary-deploy)
+        shift
+        cmd_canary_deploy "$@"
+        ;;
+    canary-verify)
+        shift
+        cmd_canary_verify "$@"
+        ;;
+    canary-rollback)
+        shift
+        cmd_canary_rollback "$@"
+        ;;
+    canary-status)
+        shift
+        cmd_canary_status "$@"
+        ;;
     *)
-        echo "Usage: $0 {status|exec|multi-agent|fuzz|snapshot-prewarm|snapshot-resume|bench-resume} [options]"
+        echo "Usage: $0 {status|exec|multi-agent|fuzz|snapshot-prewarm|snapshot-resume|bench-resume|canary-init|canary-deploy|canary-verify|canary-rollback|canary-status} [options]"
         exit 1
         ;;
 esac

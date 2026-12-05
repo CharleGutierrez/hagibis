@@ -33,6 +33,9 @@ from telemetry_governor_bridge import (
     DynatuneThreadPool,
     TelemetryGovernorBridge,
     MojoGovernorBridge,
+    MojoTransformerOtelBridge,
+    ArHysteresisTelemetryTracker,
+    ShmMojoSpscBridge,
     TuningDecision,
     P99_SLA_THRESHOLD_MS,
     QUEUE_DEPTH_SPIKE_THRESHOLD,
@@ -279,12 +282,204 @@ class TestMojoGovernorBridgeIntegration(unittest.TestCase):
         dec = t_bridge.evaluate_and_tune()
         self.assertIsNotNone(dec)
         self.assertIn(dec.governor_profile, ["performance", "powersave", "balanced"])
+        t_bridge.close()
+
+
+class TestMojoTransformerOtelCircuitBreaker(unittest.TestCase):
+    """Validates on-device 2-head causal Transformer OTel feedback & SHM SPSC streaming."""
+
+    def test_transformer_otel_circuit_states_and_parity(self):
+        tf = MojoTransformerOtelBridge()
+        fb = MojoTransformerOtelBridge(force_fallback=True)
+
+        calm = [[0.08, 0.0, 0.12, 0.01, 0.0, 0.10, 0.05, 0.05] for _ in range(4)]
+        ramp = [
+            [0.12, 0.05, 0.20, 0.05, 0.01, 0.15, 0.08, 0.06],
+            [0.25, 0.20, 0.35, 0.15, 0.04, 0.25, 0.15, 0.10],
+            [0.45, 0.45, 0.58, 0.35, 0.10, 0.40, 0.30, 0.22],
+            [0.72, 0.75, 0.78, 0.55, 0.22, 0.55, 0.48, 0.38],
+        ]
+        spike_step1 = [
+            calm[0],
+            [1.60, 1.80, 0.98, 0.90, 0.65, 0.95, 0.90, 0.85],
+            [0.20, 0.15, 0.25, 0.10, 0.02, 0.25, 0.15, 0.12],
+            [0.18, 0.12, 0.22, 0.08, 0.01, 0.22, 0.12, 0.10],
+        ]
+        crisis = [
+            [0.85, 0.85, 0.84, 0.55, 0.24, 0.68, 0.52, 0.42],
+            [1.20, 1.30, 0.94, 0.78, 0.42, 0.85, 0.78, 0.68],
+            [1.50, 1.65, 0.98, 0.95, 0.60, 0.92, 0.88, 0.80],
+        ]
+
+        r_calm_m = tf.evaluate_sequence(calm, current_state=0)
+        r_calm_f = fb.evaluate_sequence(calm, current_state=0)
+        self.assertEqual(r_calm_m["state_code"], 0)
+        self.assertEqual(r_calm_m["state_label"], "CLOSED")
+        self.assertLess(r_calm_m["degradation_prob"], 0.22)
+        self.assertGreater(r_calm_m["predicted_lead_ms"], 1000.0)
+        self.assertAlmostEqual(r_calm_m["degradation_prob"], r_calm_f["degradation_prob"], places=9)
+        self.assertAlmostEqual(r_calm_m["attention_entropy"], r_calm_f["attention_entropy"], places=9)
+        self.assertAlmostEqual(r_calm_m["predicted_lead_ms"], r_calm_f["predicted_lead_ms"], places=9)
+        self.assertAlmostEqual(r_calm_m["transformer_pid_u"], r_calm_f["transformer_pid_u"], places=9)
+        self.assertEqual(r_calm_m["attn_peak_step"], r_calm_f["attn_peak_step"])
+
+        tf_sp = MojoTransformerOtelBridge()
+        r_sp = tf_sp.evaluate_sequence(spike_step1, current_state=0)
+        self.assertEqual(r_sp["attn_peak_step"], 1)
+        self.assertLess(r_sp["attention_entropy"], r_calm_m["attention_entropy"])
+
+        r_ramp = tf.evaluate_sequence(ramp, current_state=0)
+        self.assertEqual(r_ramp["state_code"], 1)
+        self.assertEqual(r_ramp["state_label"], "HALF_OPEN")
+
+        r_open = tf.evaluate_sequence(crisis, current_state=r_ramp["state_code"])
+        self.assertEqual(r_open["state_code"], 2)
+        self.assertEqual(r_open["state_label"], "OPEN")
+        self.assertGreaterEqual(r_open["degradation_prob"], 0.80)
+        self.assertLess(r_open["predicted_lead_ms"], r_calm_m["predicted_lead_ms"])
+
+        r_rec = tf.evaluate_sequence(calm, current_state=r_open["state_code"])
+        self.assertEqual(r_rec["state_code"], 3)
+        self.assertEqual(r_rec["state_label"], "RECOVERY")
+
+        r_close = tf.evaluate_sequence(calm, current_state=r_rec["state_code"])
+        self.assertEqual(r_close["state_code"], 0)
+        self.assertEqual(r_close["state_label"], "CLOSED")
+
+    def test_telemetry_bridge_streams_otel_through_shm_to_transformer(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            alloc = FirecrackerAllocationManager(
+                state_json_path=os.path.join(tmpdir, "vm.json")
+            )
+            shm_path = os.path.join(tmpdir, "bridge_otel.ring")
+            t_bridge = TelemetryGovernorBridge(
+                microvm_mgr=alloc,
+                shm_spsc_path=shm_path,
+            )
+            try:
+                for _ in range(10):
+                    t_bridge.record_span("infer_step", 290.0, status="ERROR")
+                t_bridge.collector.set_queue_depth(18)
+
+                dec = t_bridge.evaluate_and_tune()
+                self.assertEqual(dec.action, "BOOST_PERFORMANCE")
+                self.assertIsNotNone(t_bridge.last_transformer_forecast)
+
+                crisis_frames = [
+                    [0.95, 0.90, 0.88, 0.60, 0.30, 0.72, 0.58, 0.45],
+                    [1.35, 1.45, 0.96, 0.85, 0.52, 0.88, 0.82, 0.72],
+                ]
+                fc = t_bridge.evaluate_transformer_circuit_breaker(frames=crisis_frames)
+                self.assertIn("shm_spsc_route", fc)
+                self.assertEqual(fc["shm_spsc_route"]["processed"], 2)
+                self.assertGreaterEqual(fc["shm_spsc_route"]["best_proto"], 0)
+                self.assertGreater(fc["degradation_prob"], 0.70)
+                self.assertIn(fc["state_label"], ["HALF_OPEN", "OPEN"])
+            finally:
+                t_bridge.close()
+
+
+class TestArHysteresisTelemetryTracker(unittest.TestCase):
+    """Validates rolling OTel AR(4) NLMS thermal/memory-PSI predictive hysteresis tracker."""
+
+    def test_proactive_prediction_before_thermal_and_memory_breach(self):
+        # 1. Thermal ramp 65°C -> 77°C trips HALF_OPEN/OPEN BEFORE reaching 82°C limit
+        tracker = ArHysteresisTelemetryTracker(
+            window_size=16,
+            thermal_limit_c=82.0,
+            mem_limit_pct=85.0,
+            dt_secs=0.25,
+            min_dwell_secs=0.5,
+            force_fallback=True,
+        )
+        # Seed calm baseline
+        for _ in range(4):
+            calm = tracker.evaluate_step(thermal_c=50.0, mem_pressure_pct=40.0)
+        self.assertEqual(calm["state_code"], 0)
+        self.assertEqual(calm["state_label"], "CLOSED")
+        self.assertLess(calm["throttle_risk_prob"], 0.25)
+
+        thermal_ramp = [65.0, 67.0, 69.0, 71.0, 73.0, 75.0, 77.0]
+        mem_calm = [45.0, 46.0, 47.0, 48.0, 49.0, 50.0, 51.0]
+        tripped_before_limit = False
+        last_res = None
+        for tc, mc in zip(thermal_ramp, mem_calm):
+            last_res = tracker.evaluate_step(thermal_c=tc, mem_pressure_pct=mc)
+            if last_res["state_code"] in (1, 2):
+                tripped_before_limit = True
+        self.assertTrue(tripped_before_limit)
+        self.assertIn(last_res["state_label"], ("HALF_OPEN", "OPEN"))
+        self.assertGreater(last_res["pred_thermal_next_c"], 77.0)
+        self.assertGreaterEqual(last_res["throttle_risk_prob"], 0.70)
+        self.assertLess(last_res["lead_time_ms"], 2500.0)
+
+        # 2. Memory pressure ramp 55% -> 80% triggers BEFORE reaching 85% limit
+        mem_tracker = ArHysteresisTelemetryTracker(
+            window_size=16,
+            thermal_limit_c=82.0,
+            mem_limit_pct=85.0,
+            dt_secs=0.25,
+            min_dwell_secs=0.5,
+            force_fallback=True,
+        )
+        mem_ramp = [55.0, 60.0, 65.0, 70.0, 75.0, 80.0]
+        mem_tripped = False
+        mem_last = None
+        for mc in mem_ramp:
+            mem_last = mem_tracker.evaluate_step(thermal_c=50.0, mem_pressure_pct=mc)
+            if mem_last["state_code"] in (1, 2):
+                mem_tripped = True
+        self.assertTrue(mem_tripped)
+        self.assertIn(mem_last["state_label"], ("HALF_OPEN", "OPEN"))
+        self.assertGreater(mem_last["pred_mem_next_pct"], 80.0)
+        self.assertGreaterEqual(mem_last["throttle_risk_prob"], 0.80)
+
+    def test_online_nlms_residual_error_adapts_downward_and_parity(self):
+        fb_tracker = ArHysteresisTelemetryTracker(force_fallback=True)
+        mj_tracker = ArHysteresisTelemetryTracker()
+
+        thermal_ramp = [56.0, 58.0, 60.0, 62.0, 64.0, 66.0, 68.0, 70.0, 72.0, 74.0]
+        mem_ramp = [38.0, 40.0, 42.0, 44.0, 46.0, 48.0, 50.0, 52.0, 54.0, 56.0]
+
+        mses = []
+        for tc, mc in zip(thermal_ramp, mem_ramp):
+            fb = fb_tracker.evaluate_step(thermal_c=tc, mem_pressure_pct=mc)
+            if fb["updates_count"] >= 2.0:
+                mses.append(fb["one_step_residual_mse"])
+            if mj_tracker.is_available:
+                mj = mj_tracker.evaluate_step(thermal_c=tc, mem_pressure_pct=mc)
+                self.assertTrue(mj["mojo_accelerated"])
+                self.assertEqual(mj["state_code"], fb["state_code"])
+                self.assertAlmostEqual(mj["pred_thermal_next_c"], fb["pred_thermal_next_c"], places=9)
+                self.assertAlmostEqual(mj["pred_mem_next_pct"], fb["pred_mem_next_pct"], places=9)
+                self.assertAlmostEqual(mj["throttle_risk_prob"], fb["throttle_risk_prob"], places=9)
+                self.assertAlmostEqual(mj["ar_pid_u"], fb["ar_pid_u"], places=9)
+                self.assertAlmostEqual(mj["one_step_residual_mse"], fb["one_step_residual_mse"], places=12)
+
+        self.assertGreaterEqual(len(mses), 4)
+        self.assertLess(mses[-1], mses[0] * 0.1)
+
+    def test_live_host_probe_and_bridge_integration(self):
+        live_t, live_m = ArHysteresisTelemetryTracker.sample_live_host_thermal_and_mem_psi()
+        self.assertGreater(live_t, 0.0)
+        self.assertGreaterEqual(live_m, 0.0)
+        self.assertLessEqual(live_m, 100.0)
+
+        t_bridge = TelemetryGovernorBridge()
+        try:
+            res = t_bridge.evaluate_ar_hysteresis_step()
+            self.assertIn(res["state_label"], ["CLOSED", "HALF_OPEN", "OPEN", "RECOVERY"])
+            self.assertGreater(res["pred_thermal_next_c"], 0.0)
+        finally:
+            t_bridge.close()
 
 
 def run_suite():
     suite = unittest.TestLoader().loadTestsFromTestCase(TestW3cTraceContext)
     suite.addTests(unittest.TestLoader().loadTestsFromTestCase(TestTelemetryGovernorBridge))
     suite.addTests(unittest.TestLoader().loadTestsFromTestCase(TestMojoGovernorBridgeIntegration))
+    suite.addTests(unittest.TestLoader().loadTestsFromTestCase(TestMojoTransformerOtelCircuitBreaker))
+    suite.addTests(unittest.TestLoader().loadTestsFromTestCase(TestArHysteresisTelemetryTracker))
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)
     return result.wasSuccessful()

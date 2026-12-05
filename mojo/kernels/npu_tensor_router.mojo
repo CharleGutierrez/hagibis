@@ -18,10 +18,13 @@
 #      - hgb_mojo_canonical_abi_batch_dot_zero_copy
 #      - hgb_mojo_canonical_abi_eval_i8_zero_copy
 #      - hgb_mojo_eval_pmu_pgo_policy
+#      - hgb_mojo_npu_online_predict_and_learn
+#      - hgb_mojo_npu_shm_spsc_consume_and_route
+#      - hgb_mojo_npu_omniroute_pareto_score
 # ==============================================================================
 
 from std.memory import Pointer
-from std.math import sqrt, max, min
+from std.math import sqrt, max, min, exp, abs
 from kernels.ast_vector_compact import compact_ast_vectors_impl
 from kernels.ast_weight_compiler import (
     compile_ast_weights_impl,
@@ -439,3 +442,430 @@ def hgb_mojo_eval_pmu_pgo_policy(
     out_unroll_factor[unsafe_offset=0] = unroll_factor
     out_tile_size[unsafe_offset=0] = tile_size
     return 0
+
+
+@always_inline
+def _clamp_f64_npu(v: Float64, lo: Float64, hi: Float64) -> Float64:
+    return min(max(v, lo), hi)
+
+
+@always_inline
+def _sigmoid_f64_npu(v: Float64) -> Float64:
+    var c = _clamp_f64_npu(v, -40.0, 40.0)
+    return 1.0 / (1.0 + exp(-c))
+
+
+@export("hgb_mojo_npu_online_predict_and_learn")
+def hgb_mojo_npu_online_predict_and_learn(
+    features_ptr: Pointer[Float64, ImmOrigin],
+    actual_fail_flag: Float64,
+    actual_spike_severity: Float64,
+    learning_rate: Float64,
+    l2_decay: Float64,
+    weights_ptr: Pointer[Float64, MutOrigin],
+    out_ptr: Pointer[Float64, MutOrigin],
+) abi("C") -> Int32:
+    """SIMD C-ABI online-learning NLMS dual-head predictor for compilation failures and
+    resource exhaustion spikes, outputting dynamic predictive hysteresis deadbands.
+
+    features_ptr (8 x Float64):
+        [ast_token_velocity_norm, mem_alloc_trend_norm, compile_err_rate_norm,
+         queue_depth_norm, cpu_load, p99_latency_norm, thermal_norm, 1.0]
+    weights_ptr (24 x Float64 caller-owned isolated state):
+        [0..8]:   fail head weights
+        [8..16]:  spike head weights
+        [16..20]: [ema_fail_err, ema_spike_err, ema_combined_err, ema_volatility]
+        [20..24]: [updates_count, last_fail_pred, last_spike_pred, lead_time_ms]
+    out_ptr (8 x Float64):
+        [pred_fail_prob, pred_spike_prob, pred_error, lead_time_ms,
+         hyst_upper_deadband, hyst_lower_deadband, damping_gain, weight_l2_norm]
+    """
+    if Int(features_ptr) == 0 or Int(weights_ptr) == 0 or Int(out_ptr) == 0:
+        return -2
+
+    var raw_x = features_ptr.unsafe_load[width=8]()
+    var x = min(
+        max(raw_x, SIMD[DType.float64, 8](-8.0)),
+        SIMD[DType.float64, 8](8.0),
+    )
+
+    var w_fail = weights_ptr.unsafe_load[width=8]()
+    var w_spike = weights_ptr.unsafe_offset(8).unsafe_load[width=8]()
+
+    var logit_fail = (w_fail * x).reduce_add()
+    var logit_spike = (w_spike * x).reduce_add()
+    var p_fail = _sigmoid_f64_npu(logit_fail)
+    var p_spike = _sigmoid_f64_npu(logit_spike)
+
+    var ema_fail_err = weights_ptr[unsafe_offset=16]
+    var ema_spike_err = weights_ptr[unsafe_offset=17]
+    var ema_comb_err = weights_ptr[unsafe_offset=18]
+    var ema_vol = weights_ptr[unsafe_offset=19]
+    var updates = weights_ptr[unsafe_offset=20]
+    var prev_fail_pred = weights_ptr[unsafe_offset=21]
+    var prev_spike_pred = weights_ptr[unsafe_offset=22]
+
+    var has_history = updates > 0.0 or prev_fail_pred > 0.0 or prev_spike_pred > 0.0
+    var pred_delta: Float64 = 0.0
+    if has_history:
+        pred_delta = 0.5 * (abs(p_fail - prev_fail_pred) + abs(p_spike - prev_spike_pred))
+
+    var lr = _clamp_f64_npu(learning_rate, 0.001, 1.0)
+    var decay = _clamp_f64_npu(l2_decay, 0.0, 0.25)
+    var norm_sq = (x * x).reduce_add()
+    var denom = norm_sq + 1e-6
+
+    var has_fail = actual_fail_flag >= 0.0
+    var has_spike = actual_spike_severity >= 0.0
+    var inst_err: Float64 = ema_comb_err
+
+    if has_fail or has_spike:
+        var err_sum: Float64 = 0.0
+        var err_cnt: Float64 = 0.0
+
+        if has_fail:
+            var yf = _clamp_f64_npu(actual_fail_flag, 0.0, 1.0)
+            var ef = yf - p_fail
+            var abs_ef = abs(ef)
+            ema_fail_err = abs_ef if updates == 0.0 else (0.20 * abs_ef + 0.80 * ema_fail_err)
+            weights_ptr[unsafe_offset=16] = ema_fail_err
+            var dw_fail = (x * (lr * ef / denom)) - (w_fail * decay)
+            w_fail = min(
+                max(w_fail + dw_fail, SIMD[DType.float64, 8](-12.0)),
+                SIMD[DType.float64, 8](12.0),
+            )
+            weights_ptr.unsafe_store[width=8](w_fail)
+            err_sum += abs_ef
+            err_cnt += 1.0
+
+        if has_spike:
+            var ys = _clamp_f64_npu(actual_spike_severity, 0.0, 1.0)
+            var es = ys - p_spike
+            var abs_es = abs(es)
+            ema_spike_err = abs_es if updates == 0.0 else (0.20 * abs_es + 0.80 * ema_spike_err)
+            weights_ptr[unsafe_offset=17] = ema_spike_err
+            var dw_spike = (x * (lr * es / denom)) - (w_spike * decay)
+            w_spike = min(
+                max(w_spike + dw_spike, SIMD[DType.float64, 8](-12.0)),
+                SIMD[DType.float64, 8](12.0),
+            )
+            weights_ptr.unsafe_offset(8).unsafe_store[width=8](w_spike)
+            err_sum += abs_es
+            err_cnt += 1.0
+
+        inst_err = err_sum / err_cnt
+        var next_comb = inst_err if updates == 0.0 else (0.20 * inst_err + 0.80 * ema_comb_err)
+        var diff = inst_err - ema_comb_err
+        var var_sample = (inst_err * inst_err) if updates == 0.0 else (
+            diff * diff + 0.5 * pred_delta * pred_delta
+        )
+        ema_vol = var_sample if updates == 0.0 else (0.25 * var_sample + 0.75 * ema_vol)
+        ema_comb_err = next_comb
+        weights_ptr[unsafe_offset=18] = ema_comb_err
+        weights_ptr[unsafe_offset=19] = ema_vol
+        weights_ptr[unsafe_offset=20] = updates + 1.0
+
+    var vel_signal = (
+        0.30 * max(Float64(0.0), x[0])
+        + 0.35 * max(Float64(0.0), x[1])
+        + 0.20 * max(Float64(0.0), x[3])
+        + 0.15 * max(Float64(0.0), x[5])
+    )
+    var pred_rise: Float64 = 0.0
+    if has_history:
+        pred_rise = max(Float64(0.0), max(p_fail - prev_fail_pred, p_spike - prev_spike_pred))
+    var velocity = _clamp_f64_npu(vel_signal + 1.5 * pred_rise, 0.0, 2.5)
+    var risk_level = max(p_fail, p_spike)
+    var lead_time_ms = _clamp_f64_npu(
+        1200.0 - 420.0 * velocity - 350.0 * max(Float64(0.0), risk_level - 0.5),
+        150.0,
+        1200.0,
+    )
+
+    var eff_vol = max(ema_vol, pred_delta * pred_delta * 0.5)
+    var vol_factor = _clamp_f64_npu(sqrt(eff_vol) * 2.2 + 0.5 * ema_comb_err, 0.0, 1.0)
+    var risk_excess = _clamp_f64_npu((risk_level - 0.45) / 0.55, 0.0, 1.0)
+
+    var hyst_upper = _clamp_f64_npu(0.65 + 0.16 * vol_factor - 0.12 * risk_excess, 0.52, 0.82)
+    var hyst_lower = _clamp_f64_npu(0.35 - 0.14 * vol_factor - 0.05 * risk_excess, 0.20, 0.48)
+    if (hyst_upper - hyst_lower) < 0.14:
+        hyst_lower = _clamp_f64_npu(min(hyst_lower, hyst_upper - 0.14), 0.20, 0.48)
+        if (hyst_upper - hyst_lower) < 0.14:
+            hyst_upper = _clamp_f64_npu(hyst_lower + 0.14, 0.52, 0.82)
+
+    var damping_gain = _clamp_f64_npu(1.0 + 2.5 * vol_factor + 0.35 * max(Float64(0.0), pred_delta), 1.0, 4.0)
+    var w_norm_sq = (w_fail * w_fail).reduce_add() + (w_spike * w_spike).reduce_add()
+    var weight_l2_norm = sqrt(w_norm_sq)
+
+    weights_ptr[unsafe_offset=21] = p_fail
+    weights_ptr[unsafe_offset=22] = p_spike
+    weights_ptr[unsafe_offset=23] = lead_time_ms
+
+    out_ptr[unsafe_offset=0] = p_fail
+    out_ptr[unsafe_offset=1] = p_spike
+    out_ptr[unsafe_offset=2] = inst_err
+    out_ptr[unsafe_offset=3] = lead_time_ms
+    out_ptr[unsafe_offset=4] = hyst_upper
+    out_ptr[unsafe_offset=5] = hyst_lower
+    out_ptr[unsafe_offset=6] = damping_gain
+    out_ptr[unsafe_offset=7] = weight_l2_norm
+    return 0
+
+
+comptime SPSC_FNV1A_OFFSET_BASIS: UInt64 = 0xcbf29ce484222325
+comptime SPSC_FNV1A_PRIME: UInt64 = 0x100000001b3
+
+
+@always_inline
+def _spsc_fnv1a_byte(h: UInt64, b: UInt8) -> UInt64:
+    return (h ^ UInt64(b)) * SPSC_FNV1A_PRIME
+
+
+@always_inline
+def _spsc_fnv1a_u32_le(h_in: UInt64, v: UInt32) -> UInt64:
+    var h = _spsc_fnv1a_byte(h_in, UInt8(v & 0xFF))
+    h = _spsc_fnv1a_byte(h, UInt8((v >> 8) & 0xFF))
+    h = _spsc_fnv1a_byte(h, UInt8((v >> 16) & 0xFF))
+    h = _spsc_fnv1a_byte(h, UInt8((v >> 24) & 0xFF))
+    return h
+
+
+@always_inline
+def _spsc_fnv1a_u64_le(h_in: UInt64, v: UInt64) -> UInt64:
+    var h = _spsc_fnv1a_u32_le(h_in, UInt32(v & 0xFFFFFFFF))
+    h = _spsc_fnv1a_u32_le(h, UInt32((v >> 32) & 0xFFFFFFFF))
+    return h
+
+
+@export("hgb_mojo_npu_shm_spsc_consume_and_route")
+def hgb_mojo_npu_shm_spsc_consume_and_route(
+    ring_base_ptr: Pointer[UInt8, MutOrigin],
+    capacity_slots: UInt64,
+    slot_stride: UInt64,
+    proto_matrix_ptr: Pointer[Float32, ImmOrigin],
+    num_protos: Int32,
+    dim: Int32,
+    out_processed: Pointer[UInt64, MutOrigin],
+    out_best_proto: Pointer[Int32, MutOrigin],
+    out_best_score: Pointer[Float32, MutOrigin],
+    out_checksum: Pointer[UInt64, MutOrigin],
+) abi("C") -> Int32:
+    """Zero-copy POSIX SHM SPSC ring consumer and SIMD prototype router.
+
+    Header layout (64-byte cache-aligned):
+        +0:  write_idx (u64)
+        +64: read_idx  (u64)
+    Slot layout at offset 128 + slot_idx * slot_stride:
+        +0:  seq (u64)
+        +8:  metric_kind (u32: 0=cosine, 1=dot)
+        +12: len_f32 (u32)
+        +16: reserved (u64)
+        +24: payload (len_f32 x Float32)
+    """
+    if (
+        Int(ring_base_ptr) == 0
+        or Int(out_processed) == 0
+        or Int(out_best_proto) == 0
+        or Int(out_best_score) == 0
+        or Int(out_checksum) == 0
+    ):
+        return -2
+
+    if capacity_slots == 0 or slot_stride < 24 or dim <= 0 or num_protos < 0:
+        out_processed[unsafe_offset=0] = 0
+        out_best_proto[unsafe_offset=0] = -1
+        out_best_score[unsafe_offset=0] = 0.0
+        out_checksum[unsafe_offset=0] = 0
+        return -1
+
+    if num_protos > 0 and Int(proto_matrix_ptr) == 0:
+        out_processed[unsafe_offset=0] = 0
+        out_best_proto[unsafe_offset=0] = -1
+        out_best_score[unsafe_offset=0] = 0.0
+        out_checksum[unsafe_offset=0] = 0
+        return -2
+
+    var dim_i = Int(dim)
+    var stride_i = Int(slot_stride)
+    if stride_i < 24 + dim_i * 4:
+        out_processed[unsafe_offset=0] = 0
+        out_best_proto[unsafe_offset=0] = -1
+        out_best_score[unsafe_offset=0] = 0.0
+        out_checksum[unsafe_offset=0] = 0
+        return -3
+
+    var base_addr = Int(ring_base_ptr)
+    var write_idx_ptr = Pointer[UInt64, MutOrigin](unsafe_from_address=base_addr)
+    var read_idx_ptr = Pointer[UInt64, MutOrigin](unsafe_from_address=base_addr + 64)
+
+    var write_idx = write_idx_ptr[]
+    var read_idx = read_idx_ptr[]
+
+    if write_idx <= read_idx:
+        out_processed[unsafe_offset=0] = 0
+        out_best_proto[unsafe_offset=0] = -1
+        out_best_score[unsafe_offset=0] = 0.0
+        out_checksum[unsafe_offset=0] = 0
+        return 0
+
+    var avail = write_idx - read_idx
+    if avail > capacity_slots:
+        out_processed[unsafe_offset=0] = 0
+        out_best_proto[unsafe_offset=0] = -1
+        out_best_score[unsafe_offset=0] = 0.0
+        out_checksum[unsafe_offset=0] = 0
+        return -4
+
+    var protos_i = Int(num_protos)
+    var max_slot_f32 = (stride_i - 24) // 4
+    var checksum = SPSC_FNV1A_OFFSET_BASIS
+    var best_proto: Int32 = -1
+    var best_score: Float32 = -1e30
+    var processed: UInt64 = 0
+
+    for step in range(Int(avail)):
+        var cur_idx = read_idx + UInt64(step)
+        var slot_idx = cur_idx % capacity_slots
+        var slot_addr = base_addr + 128 + Int(slot_idx) * stride_i
+
+        var seq = Pointer[UInt64, ImmOrigin](unsafe_from_address=slot_addr)[]
+        var metric_kind = Pointer[UInt32, ImmOrigin](unsafe_from_address=slot_addr + 8)[]
+        var len_f32 = Pointer[UInt32, ImmOrigin](unsafe_from_address=slot_addr + 12)[]
+        var reserved = Pointer[UInt64, ImmOrigin](unsafe_from_address=slot_addr + 16)[]
+        var vec_ptr = Pointer[Float32, ImmOrigin](unsafe_from_address=slot_addr + 24)
+
+        var active_dim = min(dim_i, min(Int(len_f32), max_slot_f32))
+
+        checksum = _spsc_fnv1a_u64_le(checksum, seq)
+        checksum = _spsc_fnv1a_u32_le(checksum, metric_kind)
+        checksum = _spsc_fnv1a_u32_le(checksum, len_f32)
+        checksum = _spsc_fnv1a_u64_le(checksum, reserved)
+
+        for k in range(active_dim):
+            var bits = UInt32(SIMD[DType.float32, 1](vec_ptr[unsafe_offset=k]).to_bits())
+            checksum = _spsc_fnv1a_u32_le(checksum, bits)
+
+        if active_dim > 0 and protos_i > 0:
+            for p in range(protos_i):
+                var proto_row = proto_matrix_ptr.unsafe_offset(p * dim_i)
+                var score: Float32
+                if metric_kind == 1:
+                    score = _dot_f32_simd_impl(vec_ptr, proto_row, active_dim)
+                else:
+                    score = _cosine_similarity_simd_impl(vec_ptr, proto_row, active_dim)
+                if score > best_score:
+                    best_score = score
+                    best_proto = Int32(p)
+
+        processed += 1
+
+    read_idx_ptr[] = read_idx + processed
+
+    out_processed[unsafe_offset=0] = processed
+    out_best_proto[unsafe_offset=0] = best_proto
+    out_best_score[unsafe_offset=0] = best_score if best_proto >= 0 else Float32(0.0)
+    out_checksum[unsafe_offset=0] = checksum
+    return Int32(processed)
+
+
+@always_inline
+def _omniroute_candidate_utilities(
+    candidates_ptr: Pointer[Float64, ImmOrigin],
+    idx: Int,
+) -> SIMD[DType.float64, 4]:
+    var base = idx * 6
+    var cost = max(candidates_ptr[unsafe_offset=base + 0], 0.0)
+    var p95_ms = max(candidates_ptr[unsafe_offset=base + 1], 0.0)
+    var is_local = candidates_ptr[unsafe_offset=base + 2] >= 0.5
+    var raw_priv = max(candidates_ptr[unsafe_offset=base + 3], 0.0)
+    var priv_norm = raw_priv if raw_priv <= 1.0 else min(raw_priv / 3.0, 1.0)
+    var ctx_fit = _clamp_f64_npu(candidates_ptr[unsafe_offset=base + 4], 0.0, 1.0)
+    var reliability = _clamp_f64_npu(candidates_ptr[unsafe_offset=base + 5], 0.0, 1.0)
+
+    var u_cost = 1.0 / (1.0 + cost * 0.25)
+    var u_lat = 1.0 / (1.0 + p95_ms / 250.0)
+    var u_priv = min(1.0, priv_norm + (0.20 if is_local else 0.0))
+    var u_qual = 0.45 * ctx_fit + 0.55 * reliability
+    return SIMD[DType.float64, 4](u_cost, u_lat, u_priv, u_qual)
+
+
+@export("hgb_mojo_npu_omniroute_pareto_score")
+def hgb_mojo_npu_omniroute_pareto_score(
+    candidates_ptr: Pointer[Float64, ImmOrigin],
+    num_candidates: Int32,
+    workload_weights_ptr: Pointer[Float64, ImmOrigin],
+    has_secrets: Int32,
+    thermal_c: Float64,
+    out_scores_ptr: Pointer[Float64, MutOrigin],
+) abi("C") -> Int32:
+    """Hardware-aware SIMD Pareto scoring kernel for Omniroute model selection.
+
+    candidates_ptr strides 6 Float64 per model:
+        [cost_per_1m, p95_ms, is_local_flag, privacy_tier, ctx_fit, reliability]
+    workload_weights_ptr (4 Float64):
+        [w_cost, w_lat, w_priv, w_qual]
+    """
+    if Int(candidates_ptr) == 0 or Int(workload_weights_ptr) == 0 or Int(out_scores_ptr) == 0:
+        return -2
+    if num_candidates < 0:
+        return -1
+    if num_candidates == 0:
+        return 0
+
+    var raw_w = workload_weights_ptr.unsafe_load[width=4]()
+    var w = max(raw_w, SIMD[DType.float64, 4](0.0))
+    var w_sum = w.reduce_add()
+    if w_sum <= 1e-12:
+        w = SIMD[DType.float64, 4](0.25, 0.25, 0.25, 0.25)
+    else:
+        w = w / w_sum
+
+    var n = Int(num_candidates)
+    var thermal_excess = _clamp_f64_npu((thermal_c - 78.0) / 17.0, 0.0, 1.0)
+    var has_thermal_throttle = thermal_c > 78.0
+
+    for i in range(n):
+        var is_local_i = candidates_ptr[unsafe_offset=i * 6 + 2] >= 0.5
+        var u_i = _omniroute_candidate_utilities(candidates_ptr, i)
+        var score = (w * u_i).reduce_add()
+
+        var dominated_by: Int = 0
+        for j in range(n):
+            if j == i:
+                continue
+            var is_local_j = candidates_ptr[unsafe_offset=j * 6 + 2] >= 0.5
+            if has_secrets != 0 and not is_local_j:
+                continue
+            var u_j = _omniroute_candidate_utilities(candidates_ptr, j)
+            var ge_all = (
+                u_j[0] >= u_i[0]
+                and u_j[1] >= u_i[1]
+                and u_j[2] >= u_i[2]
+                and u_j[3] >= u_i[3]
+            )
+            var gt_any = (
+                u_j[0] > u_i[0]
+                or u_j[1] > u_i[1]
+                or u_j[2] > u_i[2]
+                or u_j[3] > u_i[3]
+            )
+            if ge_all and gt_any:
+                dominated_by += 1
+
+        if dominated_by == 0 and (has_secrets == 0 or is_local_i):
+            score += 0.08
+        else:
+            score -= 0.04 * Float64(dominated_by)
+
+        if has_secrets != 0 and not is_local_i:
+            score -= 10.0
+
+        if has_thermal_throttle:
+            if is_local_i:
+                score -= 0.25 * thermal_excess
+            else:
+                score += 0.12 * thermal_excess
+
+        out_scores_ptr[unsafe_offset=i] = score
+
+    return Int32(n)

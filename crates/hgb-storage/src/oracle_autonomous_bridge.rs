@@ -29,6 +29,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
+use regex::Regex;
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -3728,6 +3729,410 @@ impl OracleAutonomousBridge {
             similar_vectors: tenant_matches,
             executive_summary,
             adaptive_card_payload,
+        })
+    }
+}
+
+// ============================================================================
+// 8. Natural-Language PL/SQL MCP Query Bridge (Strict Allowlist + Bind Params)
+// ============================================================================
+
+/// Request payload for `OracleAutonomousBridge::translate_and_execute_nl_mcp_query`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NlPlsqlQueryRequest {
+    pub nl_prompt: String,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub max_rows: Option<usize>,
+}
+
+/// Strict allowlisted & parameterized Oracle 23ai + SQLite mirror execution plan.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NlPlsqlQueryPlan {
+    pub intent_name: String,
+    pub target_table: String,
+    pub oracle_23ai_sql: String,
+    pub sqlite_mirror_sql: String,
+    pub oracle_plsql_block: String,
+    pub bind_parameters: Value,
+    pub parameterized: bool,
+}
+
+/// Structured response returned by `translate_and_execute_nl_mcp_query`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NlPlsqlQueryResponse {
+    pub status: String,
+    pub tenant_id: String,
+    pub nl_prompt: String,
+    pub plan: NlPlsqlQueryPlan,
+    pub rows: Vec<Value>,
+    pub row_count: usize,
+    pub query_audit_blake3: String,
+    pub executed_at: String,
+}
+
+impl OracleAutonomousBridge {
+    fn validate_nl_mcp_prompt_security(prompt: &str, tenant_id: &str) -> Result<()> {
+        if prompt.trim().is_empty() {
+            return Err(HgbError::InvalidInput(
+                "nl_prompt must not be empty".to_string(),
+            ));
+        }
+        if tenant_id.len() > 128
+            || tenant_id.contains(';')
+            || tenant_id.contains("--")
+            || tenant_id.contains("/*")
+            || tenant_id.contains("*/")
+            || tenant_id.contains('\'')
+            || tenant_id.contains('\0')
+        {
+            return Err(HgbError::Security(
+                "Invalid tenant_id rejected by SQL injection guard".to_string(),
+            ));
+        }
+
+        if prompt.contains(';')
+            || prompt.contains("--")
+            || prompt.contains("/*")
+            || prompt.contains("*/")
+            || prompt.contains('\0')
+        {
+            return Err(HgbError::Security(
+                "SQL injection delimiter rejected in NL-MCP prompt".to_string(),
+            ));
+        }
+
+        let sqli_kw_re = Regex::new(
+            r"(?i)\b(drop|delete|truncate|alter|union|insert|update|merge|exec|execute|grant|revoke|dbms_sql|utl_file|xp_cmdshell|shutdown|create|into\s+outfile|into\s+dumpfile)\b",
+        )
+        .map_err(|e| HgbError::System(e.to_string()))?;
+        if sqli_kw_re.is_match(prompt) {
+            return Err(HgbError::Security(
+                "Disallowed SQL DDL/DML/injection keyword rejected in NL-MCP prompt".to_string(),
+            ));
+        }
+
+        let sqli_taut_re = Regex::new(
+            r#"(?i)(?:['"]\s*or\s*['"\d]|\bor\s+1\s*=\s*1\b|['"]\s*=\s*['"])"#,
+        )
+        .map_err(|e| HgbError::System(e.to_string()))?;
+        if sqli_taut_re.is_match(prompt) {
+            return Err(HgbError::Security(
+                "SQL tautology injection pattern rejected in NL-MCP prompt".to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn extract_latency_threshold_ms(lower_prompt: &str) -> f64 {
+        if let Ok(re_ms) = Regex::new(r"(\d+(?:\.\d+)?)\s*ms\b") {
+            if let Some(cap) = re_ms.captures(lower_prompt) {
+                if let Some(m) = cap.get(1) {
+                    if let Ok(v) = m.as_str().parse::<f64>() {
+                        if v.is_finite() && v >= 0.0 {
+                            return v;
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(re_cmp) =
+            Regex::new(r"(?:above|over|exceeding|greater\s+than|>=?)\s*(\d+(?:\.\d+)?)")
+        {
+            if let Some(cap) = re_cmp.captures(lower_prompt) {
+                if let Some(m) = cap.get(1) {
+                    if let Ok(v) = m.as_str().parse::<f64>() {
+                        if v.is_finite() && v >= 0.0 {
+                            return v;
+                        }
+                    }
+                }
+            }
+        }
+        100.0
+    }
+
+    /// Validates natural-language prompt against SQL injection, maps it onto strict
+    /// allowlisted parameterized Oracle 23ai SQL (`:tenant_id`, `:limit_rows`, `:min_latency_ms`),
+    /// executes the matching parameterized `rusqlite` `SELECT` against the live enterprise
+    /// SQLite mirror, and returns rows + Oracle PL/SQL block + BLAKE3 audit digest.
+    pub fn translate_and_execute_nl_mcp_query(
+        &self,
+        req: NlPlsqlQueryRequest,
+    ) -> Result<NlPlsqlQueryResponse> {
+        let prompt = req.nl_prompt.trim().to_string();
+        let tenant = req
+            .tenant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string();
+        Self::validate_nl_mcp_prompt_security(&prompt, &tenant)?;
+
+        let limit_rows = req.max_rows.unwrap_or(25).clamp(1, 100);
+        let lower = prompt.to_lowercase();
+
+        let oracle_plsql_block = "DECLARE\n    l_result CLOB;\nBEGIN\n    l_result := HAGIBIS_BRIDGE.EXECUTE_NL_MCP_QUERY(\n        p_nl_prompt => :nl_prompt,\n        p_tenant_id => :tenant_id,\n        p_max_rows  => :limit_rows\n    );\n    :out_json := l_result;\nEND;".to_string();
+
+        let conn = self.lock_conn()?;
+        let (intent_name, target_table, oracle_23ai_sql, sqlite_mirror_sql, bind_parameters, rows) =
+            if lower.contains("latency")
+                || lower.contains("spike")
+                || lower.contains("slow")
+                || lower.contains("p99")
+                || lower.contains("p95")
+                || lower.contains("db_latency")
+            {
+                let min_latency_ms = Self::extract_latency_threshold_ms(&lower);
+                let oracle_sql = "SELECT event_id, tenant_id, node_id, event_type, db_latency_ms, cpu_temp_c, p99_exec_us, created_at FROM HGB_TELEMETRY_EVENTS WHERE tenant_id = :tenant_id AND db_latency_ms >= :min_latency_ms ORDER BY db_latency_ms DESC, created_at DESC FETCH FIRST :limit_rows ROWS ONLY".to_string();
+                let sqlite_sql = "SELECT event_id, tenant_id, node_id, event_type, db_latency_ms, cpu_temp_c, p99_exec_us, created_at FROM HGB_TELEMETRY_EVENTS WHERE tenant_id = ?1 AND db_latency_ms >= ?2 ORDER BY db_latency_ms DESC, created_at_ms DESC LIMIT ?3".to_string();
+                let mut stmt = conn.prepare(&sqlite_sql)?;
+                let collected: Vec<Value> = stmt
+                    .query_map(params![tenant, min_latency_ms, limit_rows as i64], |row| {
+                        Ok(json!({
+                            "event_id": row.get::<_, String>(0)?,
+                            "tenant_id": row.get::<_, String>(1)?,
+                            "node_id": row.get::<_, String>(2)?,
+                            "event_type": row.get::<_, String>(3)?,
+                            "db_latency_ms": row.get::<_, f64>(4)?,
+                            "cpu_temp_c": row.get::<_, f64>(5)?,
+                            "p99_exec_us": row.get::<_, f64>(6)?,
+                            "created_at": row.get::<_, String>(7)?,
+                        }))
+                    })?
+                    .flatten()
+                    .collect();
+                let binds = json!({
+                    "nl_prompt": prompt,
+                    "tenant_id": tenant,
+                    "min_latency_ms": min_latency_ms,
+                    "limit_rows": limit_rows,
+                });
+                (
+                    "HIGH_LATENCY_SPIKES".to_string(),
+                    "HGB_TELEMETRY_EVENTS".to_string(),
+                    oracle_sql,
+                    sqlite_sql,
+                    binds,
+                    collected,
+                )
+            } else if lower.contains("microvm")
+                || lower.contains("firecracker")
+                || lower.contains("failed vm")
+                || lower.contains("quarantined")
+                || lower.contains("terminated")
+            {
+                let oracle_sql = "SELECT vm_id, tenant_id, node_id, isolation_backend, lifecycle_state, status, vcpu_count, mem_size_mib, boot_latency_ms, updated_at FROM HGB_MICROVM_LIFECYCLES WHERE tenant_id = :tenant_id AND UPPER(status) IN ('QUARANTINED', 'TERMINATED', 'PAUSED', 'FAILED') ORDER BY updated_at DESC FETCH FIRST :limit_rows ROWS ONLY".to_string();
+                let sqlite_sql = "SELECT vm_id, tenant_id, node_id, isolation_backend, lifecycle_state, status, vcpu_count, mem_size_mib, boot_latency_ms, updated_at FROM HGB_MICROVM_LIFECYCLES WHERE tenant_id = ?1 AND UPPER(status) IN ('QUARANTINED', 'TERMINATED', 'PAUSED', 'FAILED') ORDER BY updated_at DESC LIMIT ?2".to_string();
+                let mut stmt = conn.prepare(&sqlite_sql)?;
+                let mut collected: Vec<Value> = stmt
+                    .query_map(params![tenant, limit_rows as i64], |row| {
+                        Ok(json!({
+                            "vm_id": row.get::<_, String>(0)?,
+                            "tenant_id": row.get::<_, String>(1)?,
+                            "node_id": row.get::<_, String>(2)?,
+                            "isolation_backend": row.get::<_, String>(3)?,
+                            "lifecycle_state": row.get::<_, String>(4)?,
+                            "status": row.get::<_, String>(5)?,
+                            "vcpu_count": row.get::<_, i64>(6)?,
+                            "mem_size_mib": row.get::<_, i64>(7)?,
+                            "boot_latency_ms": row.get::<_, f64>(8)?,
+                            "updated_at": row.get::<_, String>(9)?,
+                        }))
+                    })?
+                    .flatten()
+                    .collect();
+
+                if collected.is_empty() {
+                    let mut fallback_stmt = conn.prepare(
+                        "SELECT vm_id, tenant_id, node_id, isolation_backend, status, vcpu_count, mem_size_mib, heartbeat_at
+                         FROM HGB_MICROVM_RESOURCE_STATE
+                         WHERE tenant_id = ?1 AND UPPER(status) IN ('QUARANTINED', 'TERMINATED', 'PAUSED', 'FAILED')
+                         ORDER BY heartbeat_at DESC LIMIT ?2",
+                    )?;
+                    collected = fallback_stmt
+                        .query_map(params![tenant, limit_rows as i64], |row| {
+                            let status: String = row.get(4)?;
+                            Ok(json!({
+                                "vm_id": row.get::<_, String>(0)?,
+                                "tenant_id": row.get::<_, String>(1)?,
+                                "node_id": row.get::<_, String>(2)?,
+                                "isolation_backend": row.get::<_, String>(3)?,
+                                "lifecycle_state": status.clone(),
+                                "status": status,
+                                "vcpu_count": row.get::<_, i64>(5)?,
+                                "mem_size_mib": row.get::<_, i64>(6)?,
+                                "boot_latency_ms": 0.0,
+                                "updated_at": row.get::<_, String>(7)?,
+                            }))
+                        })?
+                        .flatten()
+                        .collect();
+                }
+
+                let binds = json!({
+                    "nl_prompt": prompt,
+                    "tenant_id": tenant,
+                    "limit_rows": limit_rows,
+                });
+                (
+                    "FAILED_MICROVMS".to_string(),
+                    "HGB_MICROVM_LIFECYCLES".to_string(),
+                    oracle_sql,
+                    sqlite_sql,
+                    binds,
+                    collected,
+                )
+            } else if lower.contains("compliance")
+                || lower.contains("audit")
+                || lower.contains("block")
+                || lower.contains("policy")
+                || lower.contains("verdict")
+                || lower.contains("merkle")
+            {
+                let oracle_sql = "SELECT patch_id, tenant_id, target_crate, target_file, agent_id, compliance_score, policy_verdict, merkle_root, approved_by, created_at FROM HGB_PATCH_AUDIT_LEDGER WHERE tenant_id = :tenant_id AND UPPER(policy_verdict) IN ('BLOCKED', 'PENDING_REVIEW') ORDER BY created_at DESC FETCH FIRST :limit_rows ROWS ONLY".to_string();
+                let sqlite_sql = "SELECT patch_id, tenant_id, target_crate, target_file, agent_id, compliance_score, policy_verdict, merkle_root, approved_by, created_at FROM HGB_PATCH_AUDIT_LEDGER WHERE tenant_id = ?1 AND UPPER(policy_verdict) IN ('BLOCKED', 'PENDING_REVIEW') ORDER BY created_at DESC LIMIT ?2".to_string();
+                let mut stmt = conn.prepare(&sqlite_sql)?;
+                let collected: Vec<Value> = stmt
+                    .query_map(params![tenant, limit_rows as i64], |row| {
+                        Ok(json!({
+                            "patch_id": row.get::<_, String>(0)?,
+                            "tenant_id": row.get::<_, String>(1)?,
+                            "target_crate": row.get::<_, String>(2)?,
+                            "target_file": row.get::<_, String>(3)?,
+                            "agent_id": row.get::<_, String>(4)?,
+                            "compliance_score": row.get::<_, f64>(5)?,
+                            "policy_verdict": row.get::<_, String>(6)?,
+                            "merkle_root": row.get::<_, String>(7)?,
+                            "approved_by": row.get::<_, Option<String>>(8)?,
+                            "created_at": row.get::<_, String>(9)?,
+                        }))
+                    })?
+                    .flatten()
+                    .collect();
+                let binds = json!({
+                    "nl_prompt": prompt,
+                    "tenant_id": tenant,
+                    "limit_rows": limit_rows,
+                });
+                (
+                    "COMPLIANCE_AUDIT_BLOCKS".to_string(),
+                    "HGB_PATCH_AUDIT_LEDGER".to_string(),
+                    oracle_sql,
+                    sqlite_sql,
+                    binds,
+                    collected,
+                )
+            } else if lower.contains("pid")
+                || lower.contains("governor")
+                || lower.contains("trip")
+                || lower.contains("exhaustion")
+                || lower.contains("circuit")
+                || lower.contains("hysteresis")
+                || lower.contains("throttle")
+            {
+                let oracle_sql = "SELECT event_id, tenant_id, target_id, raw_error_rate, ewma_smoothed_level, ewma_trend, forecast_1_step, pid_output, circuit_state, exhaustion_predicted, recorded_at FROM HGB_PID_GOVERNOR_LOG WHERE tenant_id = :tenant_id AND (UPPER(circuit_state) != 'CLOSED' OR exhaustion_predicted = 1) ORDER BY recorded_at DESC FETCH FIRST :limit_rows ROWS ONLY".to_string();
+                let sqlite_sql = "SELECT event_id, tenant_id, target_id, raw_error_rate, ewma_smoothed_level, ewma_trend, forecast_1_step, pid_output, circuit_state, exhaustion_predicted, recorded_at FROM HGB_PID_GOVERNOR_LOG WHERE tenant_id = ?1 AND (UPPER(circuit_state) != 'CLOSED' OR exhaustion_predicted = 1) ORDER BY recorded_at_ms DESC LIMIT ?2".to_string();
+                let mut stmt = conn.prepare(&sqlite_sql)?;
+                let collected: Vec<Value> = stmt
+                    .query_map(params![tenant, limit_rows as i64], |row| {
+                        Ok(json!({
+                            "event_id": row.get::<_, String>(0)?,
+                            "tenant_id": row.get::<_, String>(1)?,
+                            "target_id": row.get::<_, String>(2)?,
+                            "raw_error_rate": row.get::<_, f64>(3)?,
+                            "ewma_smoothed_level": row.get::<_, f64>(4)?,
+                            "ewma_trend": row.get::<_, f64>(5)?,
+                            "forecast_1_step": row.get::<_, f64>(6)?,
+                            "pid_output": row.get::<_, f64>(7)?,
+                            "circuit_state": row.get::<_, String>(8)?,
+                            "exhaustion_predicted": row.get::<_, i64>(9)? == 1,
+                            "recorded_at": row.get::<_, String>(10)?,
+                        }))
+                    })?
+                    .flatten()
+                    .collect();
+                let binds = json!({
+                    "nl_prompt": prompt,
+                    "tenant_id": tenant,
+                    "limit_rows": limit_rows,
+                });
+                (
+                    "PID_GOVERNOR_TRIPS".to_string(),
+                    "HGB_PID_GOVERNOR_LOG".to_string(),
+                    oracle_sql,
+                    sqlite_sql,
+                    binds,
+                    collected,
+                )
+            } else {
+                let oracle_sql = "SELECT vector_id, tenant_id, crate_name, file_path, symbol_name, compiler_code, error_signature, blake3_hash, cyclomatic_complexity, verified_first_green, updated_at FROM HGB_AST_VECTORS WHERE tenant_id = :tenant_id AND verified_first_green = 1 ORDER BY updated_at DESC FETCH FIRST :limit_rows ROWS ONLY".to_string();
+                let sqlite_sql = "SELECT vector_id, tenant_id, crate_name, file_path, symbol_name, compiler_code, error_signature, blake3_hash, cyclomatic_complexity, verified_first_green, updated_at FROM HGB_AST_VECTORS WHERE tenant_id = ?1 AND verified_first_green = 1 ORDER BY updated_at DESC LIMIT ?2".to_string();
+                let mut stmt = conn.prepare(&sqlite_sql)?;
+                let collected: Vec<Value> = stmt
+                    .query_map(params![tenant, limit_rows as i64], |row| {
+                        Ok(json!({
+                            "vector_id": row.get::<_, String>(0)?,
+                            "tenant_id": row.get::<_, String>(1)?,
+                            "crate_name": row.get::<_, String>(2)?,
+                            "file_path": row.get::<_, String>(3)?,
+                            "symbol_name": row.get::<_, Option<String>>(4)?,
+                            "compiler_code": row.get::<_, Option<String>>(5)?,
+                            "error_signature": row.get::<_, Option<String>>(6)?,
+                            "blake3_hash": row.get::<_, String>(7)?,
+                            "cyclomatic_complexity": row.get::<_, f64>(8)?,
+                            "verified_first_green": row.get::<_, i64>(9)? == 1,
+                            "updated_at": row.get::<_, String>(10)?,
+                        }))
+                    })?
+                    .flatten()
+                    .collect();
+                let binds = json!({
+                    "nl_prompt": prompt,
+                    "tenant_id": tenant,
+                    "limit_rows": limit_rows,
+                });
+                (
+                    "VERIFIED_AST_HEALING_VECTORS".to_string(),
+                    "HGB_AST_VECTORS".to_string(),
+                    oracle_sql,
+                    sqlite_sql,
+                    binds,
+                    collected,
+                )
+            };
+
+        let row_count = rows.len();
+        let query_audit_blake3 = blake3::hash(
+            format!(
+                "{}|{}|{}|{}|{}",
+                tenant, intent_name, oracle_23ai_sql, bind_parameters, row_count
+            )
+            .as_bytes(),
+        )
+        .to_hex()
+        .to_string();
+
+        Ok(NlPlsqlQueryResponse {
+            status: "ok".to_string(),
+            tenant_id: tenant,
+            nl_prompt: prompt,
+            plan: NlPlsqlQueryPlan {
+                intent_name,
+                target_table,
+                oracle_23ai_sql,
+                sqlite_mirror_sql,
+                oracle_plsql_block,
+                bind_parameters,
+                parameterized: true,
+            },
+            rows,
+            row_count,
+            query_audit_blake3,
+            executed_at: Utc::now().to_rfc3339(),
         })
     }
 }

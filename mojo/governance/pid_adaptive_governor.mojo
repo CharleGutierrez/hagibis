@@ -21,11 +21,14 @@
 #      - hgb_mojo_governor_version
 #      - hgb_mojo_neural_pid_predict_500ms
 #      - hgb_mojo_neural_pid_step
+#      - hgb_mojo_predictive_hysteresis_step
+#      - hgb_mojo_governor_transformer_otel_step
+#      - hgb_mojo_governor_ar_hysteresis_step
 # ==============================================================================
 
-from std.memory import Pointer
+from std.memory import Pointer, stack_allocation
 from std.ffi import c_char, external_call
-from std.math import abs, min, max, exp, tanh, fma
+from std.math import abs, min, max, exp, tanh, fma, sqrt
 
 comptime ImmOrigin = ImmUntrackedOrigin
 comptime MutOrigin = MutUntrackedOrigin
@@ -860,3 +863,745 @@ def hgb_mojo_neural_pid_step(
     out_proactive_gain[unsafe_offset=0] = core.proactive_gain
     out_action_code[unsafe_offset=0] = core.action_code
     return 0
+
+
+@export("hgb_mojo_predictive_hysteresis_step")
+def hgb_mojo_predictive_hysteresis_step(
+    measured_risk: Float64,
+    setpoint: Float64,
+    pred_fail_prob: Float64,
+    pred_spike_prob: Float64,
+    hyst_upper: Float64,
+    hyst_lower: Float64,
+    damping_gain: Float64,
+    dt_secs: Float64,
+    kp: Float64,
+    ki: Float64,
+    kd: Float64,
+    current_state: Int32,
+    dwell_elapsed_secs: Float64,
+    min_dwell_secs: Float64,
+    integral: Pointer[Float64, MutOrigin],
+    prev_error: Pointer[Float64, MutOrigin],
+    filtered_deriv: Pointer[Float64, MutOrigin],
+    out_pid_u: Pointer[Float64, MutOrigin],
+) abi("C") -> Int32:
+    """Executes an asymmetric predictive hysteresis PID control step with derivative
+    low-pass dampening, minimum dwell chatter guard, and preemptive HALF_OPEN/OPEN
+    anticipation before reactive threshold breach.
+
+    States:
+        0 = CLOSED, 1 = HALF_OPEN, 2 = OPEN, 3 = RECOVERY
+    """
+    if (
+        Int(integral) == 0
+        or Int(prev_error) == 0
+        or Int(filtered_deriv) == 0
+        or Int(out_pid_u) == 0
+    ):
+        return -2
+
+    var dt = dt_secs if dt_secs > 0.0001 else 0.001
+    var safe_upper = _clamp_f64(hyst_upper, 0.45, 0.90)
+    var safe_lower = _clamp_f64(hyst_lower, 0.10, safe_upper - 0.10)
+    var safe_damping = max(damping_gain, 1.0)
+    var min_dwell = max(min_dwell_secs, 0.0)
+    var dwell = max(dwell_elapsed_secs, 0.0)
+
+    var p_fail = _clamp_f64(pred_fail_prob, 0.0, 1.0)
+    var p_spike = _clamp_f64(pred_spike_prob, 0.0, 1.0)
+    var pred_risk = max(p_fail, p_spike)
+    var meas = _clamp_f64(measured_risk, 0.0, 1.5)
+    var sp = _clamp_f64(setpoint, 0.0, 1.0)
+
+    var err = meas - sp
+    var integ = integral[unsafe_offset=0]
+    if err <= 0.0 and integ > 0.0:
+        integ = max(0.0, integ + ki * err * dt)
+    else:
+        integ = _clamp_f64(integ + ki * err * dt, -2.0, 2.0)
+
+    var tau = 0.25 * safe_damping
+    var alpha_d = dt / (tau + dt)
+    var raw_d = (err - prev_error[unsafe_offset=0]) / dt
+    var filt_d = alpha_d * raw_d + (1.0 - alpha_d) * filtered_deriv[unsafe_offset=0]
+    var kd_eff = kd / (0.5 + 0.5 * safe_damping)
+    var pred_ff = 1.5 * max(0.0, pred_risk - 0.50)
+    var pid_u = (kp * err) + integ + (kd_eff * filt_d) + pred_ff
+
+    integral[unsafe_offset=0] = integ
+    prev_error[unsafe_offset=0] = err
+    filtered_deriv[unsafe_offset=0] = filt_d
+    out_pid_u[unsafe_offset=0] = pid_u
+
+    var half_open_preempt = max(safe_lower + 0.08, safe_upper - 0.14)
+    var composite_risk = max(meas, 0.35 * meas + 0.65 * pred_risk)
+
+    var next_state: Int32
+    if current_state == 0: # CLOSED
+        if (meas >= safe_upper and dwell >= min_dwell) or (
+            pred_risk >= 0.82 and composite_risk >= safe_upper and dwell >= min_dwell
+        ) or (meas >= 0.92 and pid_u >= 2.0 and dwell >= 0.5 * min_dwell):
+            next_state = 2 # OPEN
+        elif (
+            composite_risk >= half_open_preempt
+            and meas >= safe_lower
+            and dwell >= 0.25 * min_dwell
+        ) or (pred_risk >= safe_upper and dwell >= 0.25 * min_dwell):
+            next_state = 1 # HALF_OPEN (preemptive anticipation)
+        else:
+            next_state = 0
+    elif current_state == 1: # HALF_OPEN
+        if (meas >= safe_upper or (pred_risk >= 0.80 and composite_risk >= safe_upper)) and (
+            dwell >= min_dwell
+        ):
+            next_state = 2 # OPEN
+        elif meas <= safe_lower and pred_risk <= (safe_lower + 0.08) and dwell >= min_dwell:
+            next_state = 0 # CLOSED
+        else:
+            next_state = 1
+    elif current_state == 2: # OPEN
+        if dwell >= min_dwell and meas <= (safe_lower + 0.08) and pred_risk < safe_upper:
+            next_state = 3 # RECOVERY
+        else:
+            next_state = 2
+    elif current_state == 3: # RECOVERY
+        if (meas >= safe_upper or (pred_risk >= 0.82 and composite_risk >= safe_upper)) and (
+            dwell >= 0.5 * min_dwell
+        ):
+            next_state = 2 # OPEN
+        elif meas <= safe_lower and pred_risk <= (safe_lower + 0.10) and dwell >= min_dwell:
+            next_state = 0 # CLOSED
+        else:
+            next_state = 3
+    else:
+        next_state = 0
+
+    return next_state
+
+
+# ==============================================================================
+# 6. On-Device 2-Head Causal Transformer OTel Feedback & Circuit Predictor
+# ==============================================================================
+
+comptime TRANSFORMER_MAX_SEQ: Int = 8
+comptime TRANSFORMER_DIM: Int = 8
+
+
+@always_inline
+def _ln_f64(x_in: Float64) -> Float64:
+    """High-precision natural log via binary range reduction and Halley iterations."""
+    var x = max(x_in, 1e-15)
+    var k: Int = 0
+    while x < 0.7071067811865475:
+        x *= 2.0
+        k -= 1
+    while x > 1.4142135623730951:
+        x *= 0.5
+        k += 1
+    var y = 2.0 * (x - 1.0) / (x + 1.0)
+    for _ in range(3):
+        var ey = exp(y)
+        y = y + 2.0 * (x - ey) / (x + ey)
+    return y + Float64(k) * 0.6931471805599453
+
+
+@always_inline
+def _gelu_simd8(v: SIMD[DType.float64, 8]) -> SIMD[DType.float64, 8]:
+    var out = SIMD[DType.float64, 8](0.0)
+    for lane in range(8):
+        var c = _clamp_f64(v[lane], -12.0, 12.0)
+        out[lane] = 0.5 * c * (1.0 + tanh(0.7978845608028654 * (c + 0.044715 * c * c * c)))
+    return out
+
+
+@always_inline
+def _layernorm_simd8(v: SIMD[DType.float64, 8]) -> SIMD[DType.float64, 8]:
+    var mean = v.reduce_add() / 8.0
+    var centered = v - SIMD[DType.float64, 8](mean)
+    var var_val = (centered * centered).reduce_add() / 8.0
+    var inv_std = 1.0 / sqrt(var_val + 1e-6)
+    return centered * inv_std
+
+
+@always_inline
+def _tf_project_in(vec: SIMD[DType.float64, 8]) -> SIMD[DType.float64, 8]:
+    var out = SIMD[DType.float64, 8](0.0)
+    out[0] = (SIMD[DType.float64, 8](0.95, 0.15, 0.10, 0.05, 0.25, 0.05, 0.10, 0.05) * vec).reduce_add()
+    out[1] = (SIMD[DType.float64, 8](0.20, 0.90, 0.15, 0.10, 0.15, 0.05, 0.05, 0.05) * vec).reduce_add()
+    out[2] = (SIMD[DType.float64, 8](0.10, 0.20, 0.85, 0.20, 0.10, 0.20, 0.10, 0.10) * vec).reduce_add()
+    out[3] = (SIMD[DType.float64, 8](0.05, 0.15, 0.20, 0.90, 0.10, 0.10, 0.05, 0.05) * vec).reduce_add()
+    out[4] = (SIMD[DType.float64, 8](0.25, 0.15, 0.10, 0.05, 1.05, 0.10, 0.10, 0.10) * vec).reduce_add()
+    out[5] = (SIMD[DType.float64, 8](0.10, 0.05, 0.20, 0.10, 0.15, 0.95, 0.10, 0.10) * vec).reduce_add()
+    out[6] = (SIMD[DType.float64, 8](0.15, 0.05, 0.10, 0.05, 0.15, 0.10, 0.95, 0.30) * vec).reduce_add()
+    out[7] = (SIMD[DType.float64, 8](0.10, 0.05, 0.10, 0.05, 0.15, 0.10, 0.30, 0.95) * vec).reduce_add()
+    return out
+
+
+@always_inline
+def _tf_project_q(vec: SIMD[DType.float64, 8]) -> SIMD[DType.float64, 8]:
+    var out = SIMD[DType.float64, 8](0.0)
+    out[0] = (SIMD[DType.float64, 8](0.70, 0.25, 0.10, 0.05, 0.15, 0.05, 0.05, 0.00) * vec).reduce_add()
+    out[1] = (SIMD[DType.float64, 8](0.20, 0.75, 0.15, 0.10, 0.10, 0.05, 0.00, 0.05) * vec).reduce_add()
+    out[2] = (SIMD[DType.float64, 8](0.10, 0.20, 0.70, 0.20, 0.05, 0.15, 0.05, 0.05) * vec).reduce_add()
+    out[3] = (SIMD[DType.float64, 8](0.05, 0.10, 0.20, 0.75, 0.05, 0.10, 0.05, 0.05) * vec).reduce_add()
+    out[4] = (SIMD[DType.float64, 8](0.15, 0.05, 0.05, 0.00, 0.80, 0.20, 0.10, 0.10) * vec).reduce_add()
+    out[5] = (SIMD[DType.float64, 8](0.05, 0.05, 0.15, 0.05, 0.20, 0.75, 0.15, 0.10) * vec).reduce_add()
+    out[6] = (SIMD[DType.float64, 8](0.10, 0.00, 0.05, 0.05, 0.15, 0.10, 0.75, 0.25) * vec).reduce_add()
+    out[7] = (SIMD[DType.float64, 8](0.05, 0.05, 0.05, 0.05, 0.15, 0.10, 0.25, 0.75) * vec).reduce_add()
+    return out
+
+
+@always_inline
+def _tf_project_k(vec: SIMD[DType.float64, 8]) -> SIMD[DType.float64, 8]:
+    var out = SIMD[DType.float64, 8](0.0)
+    out[0] = (SIMD[DType.float64, 8](0.75, 0.20, 0.10, 0.05, 0.15, 0.05, 0.05, 0.05) * vec).reduce_add()
+    out[1] = (SIMD[DType.float64, 8](0.20, 0.75, 0.15, 0.10, 0.10, 0.05, 0.05, 0.05) * vec).reduce_add()
+    out[2] = (SIMD[DType.float64, 8](0.10, 0.15, 0.75, 0.15, 0.10, 0.15, 0.05, 0.05) * vec).reduce_add()
+    out[3] = (SIMD[DType.float64, 8](0.05, 0.10, 0.15, 0.75, 0.05, 0.10, 0.05, 0.05) * vec).reduce_add()
+    out[4] = (SIMD[DType.float64, 8](0.20, 0.10, 0.05, 0.05, 0.80, 0.15, 0.10, 0.10) * vec).reduce_add()
+    out[5] = (SIMD[DType.float64, 8](0.05, 0.05, 0.15, 0.05, 0.15, 0.75, 0.10, 0.10) * vec).reduce_add()
+    out[6] = (SIMD[DType.float64, 8](0.05, 0.05, 0.05, 0.05, 0.15, 0.10, 0.75, 0.20) * vec).reduce_add()
+    out[7] = (SIMD[DType.float64, 8](0.05, 0.05, 0.05, 0.05, 0.15, 0.10, 0.20, 0.75) * vec).reduce_add()
+    return out
+
+
+@always_inline
+def _tf_project_v(vec: SIMD[DType.float64, 8]) -> SIMD[DType.float64, 8]:
+    var out = SIMD[DType.float64, 8](0.0)
+    out[0] = (SIMD[DType.float64, 8](0.80, 0.15, 0.10, 0.05, 0.20, 0.05, 0.05, 0.05) * vec).reduce_add()
+    out[1] = (SIMD[DType.float64, 8](0.15, 0.80, 0.15, 0.10, 0.10, 0.05, 0.05, 0.05) * vec).reduce_add()
+    out[2] = (SIMD[DType.float64, 8](0.10, 0.15, 0.75, 0.15, 0.10, 0.15, 0.05, 0.05) * vec).reduce_add()
+    out[3] = (SIMD[DType.float64, 8](0.05, 0.10, 0.15, 0.80, 0.05, 0.10, 0.05, 0.05) * vec).reduce_add()
+    out[4] = (SIMD[DType.float64, 8](0.20, 0.10, 0.05, 0.05, 0.85, 0.15, 0.10, 0.10) * vec).reduce_add()
+    out[5] = (SIMD[DType.float64, 8](0.05, 0.05, 0.15, 0.05, 0.15, 0.80, 0.10, 0.10) * vec).reduce_add()
+    out[6] = (SIMD[DType.float64, 8](0.10, 0.05, 0.05, 0.05, 0.10, 0.10, 0.80, 0.20) * vec).reduce_add()
+    out[7] = (SIMD[DType.float64, 8](0.05, 0.05, 0.05, 0.05, 0.10, 0.10, 0.20, 0.80) * vec).reduce_add()
+    return out
+
+
+@always_inline
+def _tf_project_out(vec: SIMD[DType.float64, 8]) -> SIMD[DType.float64, 8]:
+    var out = SIMD[DType.float64, 8](0.0)
+    out[0] = (SIMD[DType.float64, 8](0.55, 0.10, 0.08, 0.05, 0.15, 0.05, 0.05, 0.03) * vec).reduce_add()
+    out[1] = (SIMD[DType.float64, 8](0.10, 0.55, 0.10, 0.08, 0.10, 0.05, 0.03, 0.03) * vec).reduce_add()
+    out[2] = (SIMD[DType.float64, 8](0.08, 0.10, 0.50, 0.10, 0.08, 0.10, 0.03, 0.03) * vec).reduce_add()
+    out[3] = (SIMD[DType.float64, 8](0.05, 0.08, 0.10, 0.50, 0.05, 0.08, 0.03, 0.03) * vec).reduce_add()
+    out[4] = (SIMD[DType.float64, 8](0.15, 0.10, 0.05, 0.05, 0.60, 0.10, 0.08, 0.08) * vec).reduce_add()
+    out[5] = (SIMD[DType.float64, 8](0.05, 0.05, 0.10, 0.05, 0.10, 0.55, 0.08, 0.08) * vec).reduce_add()
+    out[6] = (SIMD[DType.float64, 8](0.05, 0.03, 0.05, 0.03, 0.08, 0.08, 0.55, 0.15) * vec).reduce_add()
+    out[7] = (SIMD[DType.float64, 8](0.03, 0.03, 0.05, 0.03, 0.08, 0.08, 0.15, 0.55) * vec).reduce_add()
+    return out
+
+
+@export("hgb_mojo_governor_transformer_otel_step")
+def hgb_mojo_governor_transformer_otel_step(
+    frames_ptr: Pointer[Float64, ImmOrigin],
+    seq_len: Int32,
+    setpoint: Float64,
+    dt_secs: Float64,
+    kp: Float64,
+    ki: Float64,
+    kd: Float64,
+    current_state: Int32,
+    dwell_elapsed_secs: Float64,
+    min_dwell_secs: Float64,
+    in_out_pid_state_ptr: Pointer[Float64, MutOrigin],
+    out_metrics_ptr: Pointer[Float64, MutOrigin],
+) abi("C") -> Int32:
+    """2-head causal self-attention Transformer + LayerNorm + GELU FFN + PID state machine.
+
+    frames_ptr (seq_len x 8 Float64):
+        [p99_ms_norm, queue_norm, cpu_load, mem_trend_norm,
+         err_rate, thermal_norm, icache_miss_norm, branch_mispredict_norm]
+    in_out_pid_state_ptr (4 Float64):
+        [integral, prev_error, filtered_deriv, residual_attn_ema]
+    out_metrics_ptr (5 Float64):
+        [degradation_prob, attention_entropy, predicted_lead_ms, transformer_pid_u, attn_peak_step]
+    Returns next state code: 0=CLOSED, 1=HALF_OPEN, 2=OPEN, 3=RECOVERY.
+    """
+    if seq_len <= 0:
+        return -1
+    if (
+        Int(frames_ptr) == 0
+        or Int(in_out_pid_state_ptr) == 0
+        or Int(out_metrics_ptr) == 0
+    ):
+        return -2
+
+    var total_frames = Int(seq_len)
+    var t_count = total_frames if total_frames <= TRANSFORMER_MAX_SEQ else TRANSFORMER_MAX_SEQ
+    var start_frame = total_frames - t_count
+
+    var x_seq = stack_allocation[64, Float64]()
+    var q_buf = stack_allocation[64, Float64]()
+    var k_buf = stack_allocation[64, Float64]()
+    var v_buf = stack_allocation[64, Float64]()
+    var sevs = stack_allocation[8, Float64]()
+    var attn_last_avg = stack_allocation[8, Float64]()
+    var score_buf = stack_allocation[8, Float64]()
+    var prob_buf = stack_allocation[8, Float64]()
+
+    var sev_weights = SIMD[DType.float64, 8](0.25, 0.20, 0.15, 0.10, 0.15, 0.08, 0.04, 0.03)
+    var pos_pattern = SIMD[DType.float64, 8](1.0, -0.5, 1.0, -0.5, 1.0, -0.5, 1.0, -0.5)
+    var lo_bounds = SIMD[DType.float64, 8](0.0, 0.0, 0.0, -2.0, 0.0, -0.5, 0.0, 0.0)
+    var hi_bounds = SIMD[DType.float64, 8](4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 4.0)
+
+    var max_sev: Float64 = 0.0
+    for t in range(t_count):
+        var raw_f = frames_ptr.unsafe_offset((start_frame + t) * TRANSFORMER_DIM).unsafe_load[width=8]()
+        var cf = min(max(raw_f, lo_bounds), hi_bounds)
+        var cf_pos = max(cf, SIMD[DType.float64, 8](0.0))
+        var sev = (sev_weights * cf_pos).reduce_add()
+        sevs[unsafe_offset=t] = sev
+        if sev > max_sev:
+            max_sev = sev
+
+        var pos_bias = 0.04 * Float64(t + 1) / Float64(t_count)
+        var x_t = _tf_project_in(cf) + pos_pattern * pos_bias
+        x_seq.unsafe_offset(t * 8).unsafe_store[width=8](x_t)
+
+        var ln1 = _layernorm_simd8(x_t)
+        q_buf.unsafe_offset(t * 8).unsafe_store[width=8](_tf_project_q(ln1))
+        k_buf.unsafe_offset(t * 8).unsafe_store[width=8](_tf_project_k(ln1))
+        v_buf.unsafe_offset(t * 8).unsafe_store[width=8](_tf_project_v(ln1))
+        attn_last_avg[unsafe_offset=t] = 0.0
+
+    var last_t = t_count - 1
+    var ctx_h0 = SIMD[DType.float64, 4](0.0)
+    var ctx_h1 = SIMD[DType.float64, 4](0.0)
+
+    for h in range(2):
+        var head_off = h * 4
+        var q_last = q_buf.unsafe_offset(last_t * 8 + head_off).unsafe_load[width=4]()
+        var max_score: Float64 = -1e30
+        for s in range(t_count):
+            var k_s = k_buf.unsafe_offset(s * 8 + head_off).unsafe_load[width=4]()
+            var dot_qk = (q_last * k_s).reduce_add()
+            var sc = dot_qk * 0.5 - 0.12 * Float64(last_t - s) + 2.4 * sevs[unsafe_offset=s]
+            score_buf[unsafe_offset=s] = sc
+            if sc > max_score:
+                max_score = sc
+
+        var sum_w: Float64 = 0.0
+        for s in range(t_count):
+            var w = exp(score_buf[unsafe_offset=s] - max_score)
+            prob_buf[unsafe_offset=s] = w
+            sum_w += w
+
+        var inv_sum_w = 1.0 / max(sum_w, 1e-15)
+        for s in range(t_count):
+            var p_s = prob_buf[unsafe_offset=s] * inv_sum_w
+            attn_last_avg[unsafe_offset=s] = attn_last_avg[unsafe_offset=s] + 0.5 * p_s
+            var v_s = v_buf.unsafe_offset(s * 8 + head_off).unsafe_load[width=4]()
+            if h == 0:
+                ctx_h0 += v_s * p_s
+            else:
+                ctx_h1 += v_s * p_s
+
+    var ctx = SIMD[DType.float64, 8](
+        ctx_h0[0], ctx_h0[1], ctx_h0[2], ctx_h0[3],
+        ctx_h1[0], ctx_h1[1], ctx_h1[2], ctx_h1[3],
+    )
+    var x_last = x_seq.unsafe_offset(last_t * 8).unsafe_load[width=8]()
+    var x_mid = x_last + _tf_project_out(ctx)
+    var ln2 = _layernorm_simd8(x_mid)
+    var ff_h = _gelu_simd8(_tf_project_in(ln2) + SIMD[DType.float64, 8](-0.15))
+    var h_final = x_mid + _tf_project_out(ff_h)
+
+    var entropy: Float64 = 0.0
+    var peak_step: Int = 0
+    var peak_attn: Float64 = -1.0
+    for s in range(t_count):
+        var p = attn_last_avg[unsafe_offset=s]
+        entropy -= p * _ln_f64(max(p, 1e-12))
+        if p > peak_attn:
+            peak_attn = p
+            peak_step = s
+
+    var last_sev = sevs[unsafe_offset=last_t]
+    var seq_trend: Float64 = (last_sev - sevs[unsafe_offset=0]) if t_count >= 2 else 0.0
+    var prev_res = in_out_pid_state_ptr[unsafe_offset=3]
+
+    var w_deg = SIMD[DType.float64, 8](0.42, 0.36, 0.26, 0.24, 0.52, 0.32, 0.20, 0.18)
+    var logit = (
+        (w_deg * h_final).reduce_add() * 0.14
+        + 2.35 * last_sev
+        + 0.40 * max_sev
+        + 1.15 * max(0.0, seq_trend)
+        + 0.45 * prev_res
+        - 2.05
+    )
+    var deg_prob = _sigmoid_f64(logit)
+
+    var norm_denom = _ln_f64(Float64(t_count if t_count >= 2 else 2))
+    var attn_focus = _clamp_f64(1.0 - entropy / max(0.5, norm_denom), 0.0, 1.0)
+    var inst_res = _clamp_f64(
+        0.65 * deg_prob + 0.35 * attn_focus * max(last_sev, 0.5 * max_sev),
+        0.0,
+        1.5,
+    )
+    var new_res_ema = 0.25 * inst_res + 0.75 * prev_res
+
+    var hazard = _clamp_f64(
+        0.45 * max(0.0, seq_trend) + 0.95 * deg_prob + 0.25 * new_res_ema,
+        0.0,
+        1.4,
+    )
+    var predicted_lead_ms = _clamp_f64(1500.0 - 1050.0 * hazard, 80.0, 1500.0)
+
+    var dt = dt_secs if dt_secs > 0.0001 else 0.001
+    var measured_risk = _clamp_f64(max(last_sev, 0.45 * last_sev + 0.55 * deg_prob), 0.0, 2.0)
+    var sp = _clamp_f64(setpoint, 0.0, 1.0)
+    var err = measured_risk - sp
+
+    var integ = in_out_pid_state_ptr[unsafe_offset=0]
+    if err <= 0.0 and integ > 0.0:
+        integ = max(0.0, integ + ki * err * dt)
+    else:
+        integ = _clamp_f64(integ + ki * err * dt, -2.0, 2.0)
+
+    var prev_err = in_out_pid_state_ptr[unsafe_offset=1]
+    var prev_filt_d = in_out_pid_state_ptr[unsafe_offset=2]
+    var raw_d = (err - prev_err) / dt
+    var alpha_d = dt / (0.25 + dt)
+    var filt_d = alpha_d * raw_d + (1.0 - alpha_d) * prev_filt_d
+    var transformer_ff = 2.2 * max(0.0, deg_prob - 0.38) + 0.5 * new_res_ema
+    var transformer_pid_u = (kp * err) + integ + (kd * filt_d) + transformer_ff
+
+    in_out_pid_state_ptr[unsafe_offset=0] = integ
+    in_out_pid_state_ptr[unsafe_offset=1] = err
+    in_out_pid_state_ptr[unsafe_offset=2] = filt_d
+    in_out_pid_state_ptr[unsafe_offset=3] = new_res_ema
+
+    var dwell = max(dwell_elapsed_secs, 0.0)
+    var min_dwell = max(min_dwell_secs, 0.0)
+    var next_state: Int32
+    if current_state == 0: # CLOSED
+        if (deg_prob >= 0.78 and dwell >= min_dwell) or (
+            last_sev >= 0.90 and transformer_pid_u >= 1.8
+        ):
+            next_state = 2 # OPEN
+        elif (
+            deg_prob >= 0.48 or (new_res_ema >= 0.45 and seq_trend > 0.12)
+        ) and dwell >= 0.25 * min_dwell:
+            next_state = 1 # HALF_OPEN
+        else:
+            next_state = 0
+    elif current_state == 1: # HALF_OPEN
+        if (deg_prob >= 0.76 or last_sev >= 0.85) and dwell >= min_dwell:
+            next_state = 2 # OPEN
+        elif deg_prob <= 0.28 and last_sev <= 0.30 and dwell >= min_dwell:
+            next_state = 0 # CLOSED
+        else:
+            next_state = 1
+    elif current_state == 2: # OPEN
+        if dwell >= min_dwell and deg_prob <= 0.42 and last_sev <= 0.40:
+            next_state = 3 # RECOVERY
+        else:
+            next_state = 2
+    elif current_state == 3: # RECOVERY
+        if (deg_prob >= 0.72 or last_sev >= 0.80) and dwell >= 0.5 * min_dwell:
+            next_state = 2 # OPEN
+        elif deg_prob <= 0.25 and last_sev <= 0.25 and dwell >= min_dwell:
+            next_state = 0 # CLOSED
+        else:
+            next_state = 3
+    else:
+        next_state = 0
+
+    out_metrics_ptr[unsafe_offset=0] = deg_prob
+    out_metrics_ptr[unsafe_offset=1] = entropy
+    out_metrics_ptr[unsafe_offset=2] = predicted_lead_ms
+    out_metrics_ptr[unsafe_offset=3] = transformer_pid_u
+    out_metrics_ptr[unsafe_offset=4] = Float64(peak_step)
+    return next_state
+
+
+# ==============================================================================
+# 7. Predictive PID Governor with Online Autoregressive AR(4) ML Hysteresis
+# ==============================================================================
+
+comptime AR_HYST_ORDER: Int = 4
+comptime AR_HYST_DEFAULT_LR: Float64 = 0.55
+comptime AR_HYST_LEAK: Float64 = 0.0005
+
+
+@always_inline
+def _ar_get_lag4(
+    ptr: Pointer[Float64, ImmOrigin],
+    idx: Int,
+    denom: Float64,
+) -> SIMD[DType.float64, 4]:
+    var i0 = idx - 1 if idx >= 1 else 0
+    var i1 = idx - 2 if idx >= 2 else 0
+    var i2 = idx - 3 if idx >= 3 else 0
+    var i3 = idx - 4 if idx >= 4 else 0
+    return SIMD[DType.float64, 4](
+        _clamp_f64(ptr[unsafe_offset=i0] / denom, 0.0, 2.5),
+        _clamp_f64(ptr[unsafe_offset=i1] / denom, 0.0, 2.5),
+        _clamp_f64(ptr[unsafe_offset=i2] / denom, 0.0, 2.5),
+        _clamp_f64(ptr[unsafe_offset=i3] / denom, 0.0, 2.5),
+    )
+
+
+@always_inline
+def _ar_nlms_channel_update(
+    hist_ptr: Pointer[Float64, ImmOrigin],
+    idx: Int,
+    denom: Float64,
+    lr: Float64,
+    leak: Float64,
+    ar_state_ptr: Pointer[Float64, MutOrigin],
+    w_off: Int,
+    b_off: Int,
+) -> Float64:
+    var lag = _ar_get_lag4(hist_ptr, idx, denom)
+    var w = SIMD[DType.float64, 4](
+        ar_state_ptr[unsafe_offset=w_off],
+        ar_state_ptr[unsafe_offset=w_off + 1],
+        ar_state_ptr[unsafe_offset=w_off + 2],
+        ar_state_ptr[unsafe_offset=w_off + 3],
+    )
+    var bias = ar_state_ptr[unsafe_offset=b_off]
+    var pred = (w * lag).reduce_add() + bias
+    var actual = _clamp_f64(hist_ptr[unsafe_offset=idx] / denom, 0.0, 2.5)
+    var err = actual - pred
+    var norm = 1e-6 + 1.0 + (lag * lag).reduce_add()
+    var step = lr * err / norm
+    var w_lo = SIMD[DType.float64, 4](-2.5)
+    var w_hi = SIMD[DType.float64, 4](2.5)
+    var new_w = min(max(w * (1.0 - leak) + lag * step, w_lo), w_hi)
+    var new_bias = _clamp_f64(bias * (1.0 - leak) + step, -1.5, 1.5)
+    ar_state_ptr[unsafe_offset=w_off] = new_w[0]
+    ar_state_ptr[unsafe_offset=w_off + 1] = new_w[1]
+    ar_state_ptr[unsafe_offset=w_off + 2] = new_w[2]
+    ar_state_ptr[unsafe_offset=w_off + 3] = new_w[3]
+    ar_state_ptr[unsafe_offset=b_off] = new_bias
+    return err
+
+
+@always_inline
+def _ar_forecast_step(
+    buf: SIMD[DType.float64, 4],
+    w: SIMD[DType.float64, 4],
+    bias: Float64,
+) -> Float64:
+    return _clamp_f64((w * buf).reduce_add() + bias, 0.0, 2.5)
+
+
+@export("hgb_mojo_governor_ar_hysteresis_step")
+def hgb_mojo_governor_ar_hysteresis_step(
+    thermal_history_ptr: Pointer[Float64, ImmOrigin],
+    mem_pressure_history_ptr: Pointer[Float64, ImmOrigin],
+    history_len: Int32,
+    thermal_limit_c: Float64,
+    mem_limit_pct: Float64,
+    dt_secs: Float64,
+    kp: Float64,
+    ki: Float64,
+    kd: Float64,
+    current_state: Int32,
+    dwell_elapsed_secs: Float64,
+    min_dwell_secs: Float64,
+    in_out_ar_state_ptr: Pointer[Float64, MutOrigin], # 16 Float64s: [0..3]=AR(4) thermal weights, [4..7]=AR(4) mem weights, [8]=thermal_bias, [9]=mem_bias, [10]=pid_integral, [11]=prev_err, [12]=filt_deriv, [13]=pred_ema, [14]=updates_count, [15]=learning_rate
+    out_metrics_ptr: Pointer[Float64, MutOrigin],      # 6 Float64s: [0]=pred_thermal_next_c, [1]=pred_mem_next_pct, [2]=throttle_risk_prob, [3]=lead_time_ms, [4]=ar_pid_u, [5]=one_step_residual_mse
+) abi("C") -> Int32:
+    """Online AR(4) NLMS predictive PID governor with leaky L2 forgetting, 3-step horizon
+    extrapolation (t+1, t+2, t+3), and proactive hysteresis state transitions.
+
+    States:
+        0 = CLOSED, 1 = HALF_OPEN, 2 = OPEN, 3 = RECOVERY
+    """
+    if history_len <= 0:
+        return -1
+    if (
+        Int(thermal_history_ptr) == 0
+        or Int(mem_pressure_history_ptr) == 0
+        or Int(in_out_ar_state_ptr) == 0
+        or Int(out_metrics_ptr) == 0
+    ):
+        return -2
+
+    var n = Int(history_len)
+    var t_lim = max(thermal_limit_c, 20.0)
+    var m_lim = max(mem_limit_pct, 10.0)
+
+    if in_out_ar_state_ptr[unsafe_offset=14] <= 0.0:
+        in_out_ar_state_ptr[unsafe_offset=0] = 0.55
+        in_out_ar_state_ptr[unsafe_offset=1] = 0.25
+        in_out_ar_state_ptr[unsafe_offset=2] = 0.15
+        in_out_ar_state_ptr[unsafe_offset=3] = 0.05
+        in_out_ar_state_ptr[unsafe_offset=4] = 0.55
+        in_out_ar_state_ptr[unsafe_offset=5] = 0.25
+        in_out_ar_state_ptr[unsafe_offset=6] = 0.15
+        in_out_ar_state_ptr[unsafe_offset=7] = 0.05
+        in_out_ar_state_ptr[unsafe_offset=8] = 0.0
+        in_out_ar_state_ptr[unsafe_offset=9] = 0.0
+        in_out_ar_state_ptr[unsafe_offset=10] = 0.0
+        in_out_ar_state_ptr[unsafe_offset=11] = 0.0
+        in_out_ar_state_ptr[unsafe_offset=12] = 0.0
+        in_out_ar_state_ptr[unsafe_offset=13] = 0.0
+        in_out_ar_state_ptr[unsafe_offset=14] = 0.0
+        if in_out_ar_state_ptr[unsafe_offset=15] <= 0.0:
+            in_out_ar_state_ptr[unsafe_offset=15] = AR_HYST_DEFAULT_LR
+
+    var lr = _clamp_f64(in_out_ar_state_ptr[unsafe_offset=15], 0.05, 1.2)
+    in_out_ar_state_ptr[unsafe_offset=15] = lr
+
+    var mse_acc: Float64 = 0.0
+    if n >= 2:
+        if in_out_ar_state_ptr[unsafe_offset=14] <= 0.0:
+            var start_idx = 1 if n <= 17 else n - 16
+            var last_mse: Float64 = 0.0
+            for idx in range(start_idx, n):
+                var et = _ar_nlms_channel_update(
+                    thermal_history_ptr, idx, t_lim, lr, AR_HYST_LEAK, in_out_ar_state_ptr, 0, 8
+                )
+                var em = _ar_nlms_channel_update(
+                    mem_pressure_history_ptr, idx, m_lim, lr, AR_HYST_LEAK, in_out_ar_state_ptr, 4, 9
+                )
+                last_mse = 0.5 * (et * et + em * em)
+                in_out_ar_state_ptr[unsafe_offset=14] = in_out_ar_state_ptr[unsafe_offset=14] + 1.0
+            mse_acc = last_mse
+        else:
+            var et = _ar_nlms_channel_update(
+                thermal_history_ptr, n - 1, t_lim, lr, AR_HYST_LEAK, in_out_ar_state_ptr, 0, 8
+            )
+            var em = _ar_nlms_channel_update(
+                mem_pressure_history_ptr, n - 1, m_lim, lr, AR_HYST_LEAK, in_out_ar_state_ptr, 4, 9
+            )
+            mse_acc = 0.5 * (et * et + em * em)
+            in_out_ar_state_ptr[unsafe_offset=14] = in_out_ar_state_ptr[unsafe_offset=14] + 1.0
+    else:
+        in_out_ar_state_ptr[unsafe_offset=14] = in_out_ar_state_ptr[unsafe_offset=14] + 1.0
+
+    var wt = SIMD[DType.float64, 4](
+        in_out_ar_state_ptr[unsafe_offset=0],
+        in_out_ar_state_ptr[unsafe_offset=1],
+        in_out_ar_state_ptr[unsafe_offset=2],
+        in_out_ar_state_ptr[unsafe_offset=3],
+    )
+    var wm = SIMD[DType.float64, 4](
+        in_out_ar_state_ptr[unsafe_offset=4],
+        in_out_ar_state_ptr[unsafe_offset=5],
+        in_out_ar_state_ptr[unsafe_offset=6],
+        in_out_ar_state_ptr[unsafe_offset=7],
+    )
+    var bt = in_out_ar_state_ptr[unsafe_offset=8]
+    var bm = in_out_ar_state_ptr[unsafe_offset=9]
+
+    var buf_t = _ar_get_lag4(thermal_history_ptr, n, t_lim)
+    var pt1 = _ar_forecast_step(buf_t, wt, bt)
+    var pt2 = _ar_forecast_step(SIMD[DType.float64, 4](pt1, buf_t[0], buf_t[1], buf_t[2]), wt, bt)
+    var pt3 = _ar_forecast_step(SIMD[DType.float64, 4](pt2, pt1, buf_t[0], buf_t[1]), wt, bt)
+
+    var buf_m = _ar_get_lag4(mem_pressure_history_ptr, n, m_lim)
+    var pm1 = _ar_forecast_step(buf_m, wm, bm)
+    var pm2 = _ar_forecast_step(SIMD[DType.float64, 4](pm1, buf_m[0], buf_m[1], buf_m[2]), wm, bm)
+    var pm3 = _ar_forecast_step(SIMD[DType.float64, 4](pm2, pm1, buf_m[0], buf_m[1]), wm, bm)
+
+    var pred_thermal_next_c = pt1 * t_lim
+    var pred_mem_next_pct = pm1 * m_lim
+
+    var curr_t = buf_t[0]
+    var curr_m = buf_m[0]
+    var curr_risk = max(curr_t, curr_m)
+    var pred_t_peak = max(pt1, max(pt2, pt3))
+    var pred_m_peak = max(pm1, max(pm2, pm3))
+    var pred_peak = max(pred_t_peak, pred_m_peak)
+    var slope_t = (pt3 - curr_t) / 3.0
+    var slope_m = (pm3 - curr_m) / 3.0
+    var max_slope = max(slope_t, max(slope_m, 0.0))
+
+    var risk_raw = max(pred_peak, 0.40 * curr_risk + 0.60 * pred_peak)
+    var logit = 8.5 * (risk_raw - 0.84) + 12.0 * max_slope - 0.35
+    var inst_prob = _sigmoid_f64(logit)
+    var prev_ema = in_out_ar_state_ptr[unsafe_offset=13]
+    var pred_ema = (0.55 * inst_prob + 0.45 * prev_ema) if in_out_ar_state_ptr[unsafe_offset=14] > 1.0 else inst_prob
+    in_out_ar_state_ptr[unsafe_offset=13] = pred_ema
+    var throttle_risk_prob = _clamp_f64(max(inst_prob, 0.5 * inst_prob + 0.5 * pred_ema), 0.0, 1.0)
+
+    var dt = dt_secs if dt_secs > 0.0001 else 0.001
+    var lead_time_ms: Float64
+    if curr_risk >= 1.0:
+        lead_time_ms = 0.0
+    elif max_slope > 1e-5:
+        var steps_to_breach = max(0.0, (1.0 - curr_risk) / max_slope)
+        lead_time_ms = _clamp_f64(steps_to_breach * dt * 1000.0, 50.0, 10000.0)
+    else:
+        lead_time_ms = _clamp_f64(10000.0 * (1.0 - 0.6 * throttle_risk_prob), 100.0, 10000.0)
+
+    var sp: Float64 = 0.78
+    var err = risk_raw - sp
+    var integ = in_out_ar_state_ptr[unsafe_offset=10]
+    if err <= 0.0 and integ > 0.0:
+        integ = max(0.0, integ + ki * err * dt)
+    else:
+        integ = _clamp_f64(integ + ki * err * dt, -2.0, 2.0)
+
+    var prev_err = in_out_ar_state_ptr[unsafe_offset=11]
+    var prev_filt_d = in_out_ar_state_ptr[unsafe_offset=12]
+    var raw_d = (err - prev_err) / dt
+    var alpha_d = dt / (0.25 + dt)
+    var filt_d = alpha_d * raw_d + (1.0 - alpha_d) * prev_filt_d
+    var ar_ff = 2.0 * max(0.0, throttle_risk_prob - 0.45) + 3.5 * max_slope
+    var ar_pid_u = (kp * err) + integ + (kd * filt_d) + ar_ff
+
+    in_out_ar_state_ptr[unsafe_offset=10] = integ
+    in_out_ar_state_ptr[unsafe_offset=11] = err
+    in_out_ar_state_ptr[unsafe_offset=12] = filt_d
+
+    var dwell = max(dwell_elapsed_secs, 0.0)
+    var min_dwell = max(min_dwell_secs, 0.0)
+    var next_state: Int32
+    if current_state == 0: # CLOSED
+        if (curr_risk >= 0.98 and dwell >= min_dwell) or (
+            pred_peak >= 1.01 and throttle_risk_prob >= 0.78 and dwell >= min_dwell
+        ):
+            next_state = 2 # OPEN
+        elif (throttle_risk_prob >= 0.48 or pred_peak >= 0.92) and dwell >= 0.25 * min_dwell:
+            next_state = 1 # HALF_OPEN
+        else:
+            next_state = 0
+    elif current_state == 1: # HALF_OPEN
+        if (curr_risk >= 0.96 or (pred_peak >= 0.99 and throttle_risk_prob >= 0.72)) and (
+            dwell >= min_dwell
+        ):
+            next_state = 2 # OPEN
+        elif (
+            curr_risk <= 0.75
+            and pred_peak <= 0.78
+            and throttle_risk_prob <= 0.25
+            and dwell >= min_dwell
+        ):
+            next_state = 0 # CLOSED
+        else:
+            next_state = 1
+    elif current_state == 2: # OPEN
+        if dwell >= min_dwell and curr_risk <= 0.82 and pred_peak < 0.90 and throttle_risk_prob < 0.45:
+            next_state = 3 # RECOVERY
+        else:
+            next_state = 2
+    elif current_state == 3: # RECOVERY
+        if (curr_risk >= 0.96 or pred_peak >= 0.99) and dwell >= 0.5 * min_dwell:
+            next_state = 2 # OPEN
+        elif (
+            curr_risk <= 0.75
+            and pred_peak <= 0.78
+            and throttle_risk_prob <= 0.25
+            and dwell >= min_dwell
+        ):
+            next_state = 0 # CLOSED
+        else:
+            next_state = 3
+    else:
+        next_state = 0
+
+    out_metrics_ptr[unsafe_offset=0] = pred_thermal_next_c
+    out_metrics_ptr[unsafe_offset=1] = pred_mem_next_pct
+    out_metrics_ptr[unsafe_offset=2] = throttle_risk_prob
+    out_metrics_ptr[unsafe_offset=3] = lead_time_ms
+    out_metrics_ptr[unsafe_offset=4] = ar_pid_u
+    out_metrics_ptr[unsafe_offset=5] = mse_acc
+    return next_state

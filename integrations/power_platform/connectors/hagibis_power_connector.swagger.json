@@ -240,6 +240,64 @@
           }
         }
       }
+    },
+    "/api/v1/power-platform/mcp/trigger-workflow": {
+      "post": {
+        "operationId": "TriggerNlMcpWorkflow",
+        "summary": "Trigger Power Automate Workflow from Natural-Language MCP Prompt",
+        "description": "Classifies a natural-language MCP prompt into a PowerAutomateFlowKind (CircuitBreakerRemediation, MicrovmCanaryRollback, PgoBoltOptimizationTrigger, OracleLatencyScaleUp, TeamsHitlEscalation), validates nonce replay protection and W3C traceparent, builds a schema-validated Adaptive Card v1.5 and signed HMAC-SHA256 payload, optionally dispatches via webhook URL, and persists the signed workflow receipt.",
+        "x-ms-summary": "Trigger Power Automate MCP Workflow",
+        "x-ms-visibility": "important",
+        "parameters": [
+          {
+            "name": "X-PowerAutomate-Signature",
+            "in": "header",
+            "required": false,
+            "type": "string",
+            "x-ms-summary": "HMAC-SHA256 Signature",
+            "x-ms-visibility": "advanced",
+            "description": "HMAC-SHA256 signature (sha256=<hex>) computed over canonical workflow payload"
+          },
+          {
+            "name": "X-Hgb-Nonce",
+            "in": "header",
+            "required": false,
+            "type": "string",
+            "x-ms-summary": "Replay Protection Nonce",
+            "x-ms-visibility": "advanced"
+          },
+          {
+            "name": "traceparent",
+            "in": "header",
+            "required": false,
+            "type": "string",
+            "x-ms-summary": "W3C Trace Context",
+            "x-ms-visibility": "advanced"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/NlMcpFlowTriggerRequest"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Signed Power Automate NL-MCP workflow dispatch receipt",
+            "schema": {
+              "$ref": "#/definitions/NlMcpFlowTriggerReceipt"
+            }
+          },
+          "400": {
+            "description": "Invalid prompt, URL, or traceparent"
+          },
+          "401": {
+            "description": "Replay nonce or signature failure"
+          }
+        }
+      }
     }
   },
   "definitions": {
@@ -818,6 +876,117 @@
         },
         "adaptive_card": {
           "type": "object"
+        }
+      }
+    },
+    "NlMcpFlowTriggerRequest": {
+      "type": "object",
+      "required": [
+        "nl_prompt"
+      ],
+      "properties": {
+        "nl_prompt": {
+          "type": "string",
+          "x-ms-summary": "Natural-Language MCP Prompt",
+          "description": "Natural-language directive classified into a PowerAutomateFlowKind workflow"
+        },
+        "target_id": {
+          "type": "string",
+          "x-ms-summary": "Target Skill, Crate, or MicroVM ID"
+        },
+        "operator_id": {
+          "type": "string",
+          "x-ms-summary": "Operator ID"
+        },
+        "nonce": {
+          "type": "string",
+          "x-ms-summary": "Single-Use Replay Defense Nonce",
+          "x-ms-visibility": "advanced"
+        },
+        "traceparent": {
+          "type": "string",
+          "x-ms-summary": "W3C Traceparent Header",
+          "x-ms-visibility": "advanced"
+        },
+        "webhook_url": {
+          "type": "string",
+          "x-ms-summary": "Optional Power Automate HTTP Trigger URL",
+          "x-ms-visibility": "advanced"
+        },
+        "require_hitl_approval": {
+          "type": "boolean",
+          "default": false,
+          "x-ms-summary": "Require Teams HITL Approval"
+        },
+        "metadata": {
+          "type": "object",
+          "x-ms-visibility": "advanced"
+        }
+      }
+    },
+    "NlMcpFlowTriggerReceipt": {
+      "type": "object",
+      "properties": {
+        "workflow_id": {
+          "type": "string"
+        },
+        "flow_kind": {
+          "type": "string",
+          "enum": [
+            "CircuitBreakerRemediation",
+            "MicrovmCanaryRollback",
+            "PgoBoltOptimizationTrigger",
+            "OracleLatencyScaleUp",
+            "TeamsHitlEscalation"
+          ]
+        },
+        "flow_name": {
+          "type": "string"
+        },
+        "nl_prompt": {
+          "type": "string"
+        },
+        "target_id": {
+          "type": "string"
+        },
+        "nonce": {
+          "type": "string"
+        },
+        "traceparent": {
+          "type": "string"
+        },
+        "hmac_signature": {
+          "type": "string"
+        },
+        "selected_mcp_tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/SelectedMcpTool"
+          }
+        },
+        "adaptive_card": {
+          "type": "object"
+        },
+        "flow_payload": {
+          "type": "object"
+        },
+        "webhook_dispatched": {
+          "type": "boolean"
+        },
+        "webhook_http_status": {
+          "type": "integer"
+        },
+        "webhook_response_body": {
+          "type": "string"
+        },
+        "receipt_path": {
+          "type": "string"
+        },
+        "blake3_receipt_digest": {
+          "type": "string"
+        },
+        "created_at_iso": {
+          "type": "string"
         }
       }
     }

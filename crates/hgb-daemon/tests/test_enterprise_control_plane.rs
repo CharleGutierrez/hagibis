@@ -1874,3 +1874,356 @@ async fn test_level_up_industrial_engine_endpoints_and_cockpit_ws() {
     // Clean up ephemeral SHM segment created for this test
     let _ = std::fs::remove_file(&state.zero_copy_shm_server.descriptor().ring_path);
 }
+
+#[tokio::test]
+async fn test_unified_cognitive_substrate_all_pillars_and_plugins_live_e2e() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let temp = TempDir::new().unwrap();
+    let (base_url, state) = spawn_live_control_plane(&temp).await;
+    let ipc = Arc::new(
+        hgb_daemon::zero_copy_ipc::ZeroCopyIpcTransport::new_or_default()
+            .expect("zero copy transport"),
+    );
+    state.attach_zero_copy_transport(ipc);
+    let client = reqwest::Client::new();
+
+    // 1. PWA Cockpit UI routes mounted cleanly on EnterpriseControlPlane router
+    let pwa_html = client
+        .get(format!("{}/cockpit", base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(pwa_html.contains("Hagibis"));
+    assert!(pwa_html.contains("/ws/telemetry"));
+
+    // 2. Lock-free SPSC/MPMC + SHM Mojo SPSC ring metrics
+    let ring_res: Value = client
+        .get(format!("{}/api/v1/telemetry/ring/metrics", base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(ring_res["mpmc_stats"].is_object());
+    assert_eq!(ring_res["shm_mojo_spsc"]["processed_frames"], 1);
+
+    // 3. Predictive PID Hysteresis + Online AR(4) Thermal/Memory ML Governor
+    let hyst_res: Value = client
+        .post(format!("{}/api/v1/governor/predictive-hysteresis", base_url))
+        .json(&json!({
+            "skill_id": "substrate-test-skill",
+            "ast_token_velocity": 820.0,
+            "mem_alloc_trend_mb_s": 14.0,
+            "compile_error_rate": 0.12,
+            "queue_depth": 18.0,
+            "cpu_load": 0.72,
+            "p99_latency_ms": 92.0,
+            "thermal_c": 77.5,
+            "memory_pressure_pct": 79.0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(hyst_res["nlms_npu_decision"]["pred_fail_prob"].as_f64().is_some());
+    assert!(hyst_res["pid_hysteresis"]["damping_gain"].as_f64().is_some());
+    assert!(hyst_res["ar_thermal_memory_hysteresis"].is_object());
+
+    // 4. Tiered Execution Scheduler (Wasmtime/Zig Kernel) & Canary Status
+    let tier_res: Value = client
+        .post(format!("{}/api/v1/execution/tiered", base_url))
+        .json(&json!({
+            "runtime": "wat",
+            "source_code": "(module (func (export \"_start\") (result i32) (i32.const 42)))",
+            "timeout_ms": 2000
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tier_res["tier_used"], "WasmtimeZigKernel");
+
+    // Seed orchestrator script in temp workspace so canary status executes for real
+    let real_ws = Path::new("/home/toshiba/hagibis");
+    if real_ws.join("scripts/microvm-orchestrator.sh").exists() {
+        fs::create_dir_all(state.workspace_root.join("scripts")).unwrap();
+        fs::copy(
+            real_ws.join("scripts/microvm-orchestrator.sh"),
+            state.workspace_root.join("scripts/microvm-orchestrator.sh"),
+        )
+        .unwrap();
+        let canary_status: Value = client
+            .get(format!("{}/api/v1/microvm/canary/status", base_url))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(canary_status.get("active_sha256").is_some());
+    }
+
+    // 5. Autonomous Intent-to-WIT Compiler + Hot-WASM Auto-Deploy + PGO feedback
+    let wit_res: Value = client
+        .post(format!("{}/api/v1/compiler/intent-to-wit", base_url))
+        .json(&json!({
+            "intent_text": "Create a deterministic thermal safety clamp gate",
+            "component_name": "substrate-thermal-clamp",
+            "namespace": "hagibis",
+            "deploy_hot_wasm": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wit_res["component_name"], "substrate-thermal-clamp");
+    assert!(wit_res["wasm_size_bytes"].as_u64().unwrap() > 8);
+    assert_eq!(wit_res["smoke_test_result"]["i32"], 0);
+    assert_eq!(wit_res["pgo_profile_recorded"], true);
+
+    // 6. Distributed Vector Memory Fabric + PBFT + CRDT Sync
+    let embed_128 = vec![1.0f32 / (128.0f32).sqrt(); 128];
+    let vec_res: Value = client
+        .post(format!("{}/api/v1/mesh/vectors/shard-sync", base_url))
+        .json(&json!({
+            "record_id": "vec-e2e-1",
+            "text": "borrow checker E0382 fix via clone",
+            "embedding": embed_128,
+            "failure_trace": "error[E0382]: use of moved value"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(vec_res["local_vectors_count"], 1);
+
+    let bft_http = client
+        .post(format!("{}/api/v1/mesh/pbft/propose", base_url))
+        .json(&json!({
+            "goal": "Commit distributed patch workflow",
+            "target_file": "crates/hgb-core/src/lib.rs"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let bft_status = bft_http.status();
+    let bft_text = bft_http.text().await.unwrap();
+    assert!(
+        bft_status.is_success(),
+        "PBFT propose failed ({}): {}",
+        bft_status,
+        bft_text
+    );
+    let bft_res: Value = serde_json::from_str(&bft_text).unwrap();
+    assert_eq!(bft_res["verified_all_signatures"], true);
+
+    let crdt_res: Value = client
+        .post(format!("{}/api/v1/mesh/crdt/sync", base_url))
+        .json(&json!({
+            "vector_id": "crdt-vec-1",
+            "embedding": [0.5, 0.5, 0.5, 0.5],
+            "memory_key": "mem:e2e",
+            "memory_content": "Consolidated context snapshot"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(crdt_res["live_vectors"].as_u64().unwrap() >= 1);
+    assert!(crdt_res["live_memories"].as_u64().unwrap() >= 1);
+
+    // 7. Plugins 1-4: Omniroute, Headroom, Playwright HTML+Browser Audit, Humanizer
+    let omni_res: Value = client
+        .post(format!("{}/api/v1/router/omniroute", base_url))
+        .json(&json!({
+            "prompt": "Secret AKIAIOSFODNN7EXAMPLE deploy config",
+            "complexity": "code_patch"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(omni_res["decision"]["privacy_report"]["airgap_enforced"], true);
+
+    let headroom_res: Value = client
+        .post(format!("{}/api/v1/memory/headroom", base_url))
+        .json(&json!({
+            "max_context_tokens": 512,
+            "thermal_c": 82.0,
+            "memory_psi_pct": 85.0,
+            "chunks": [
+                { "id": "pin-1", "kind": "pinned", "content": "Never unwrap user input", "importance_score": 0.99, "turn_index": 1 },
+                { "id": "chat-1", "kind": "conversation", "content": "Lots of filler output Lots of filler output Lots of filler output", "importance_score": 0.3, "turn_index": 2 }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(headroom_res["pressure_report"]["pressure_triggered"], true);
+
+    let pw_res: Value = client
+        .post(format!("{}/api/v1/browser/playwright-verify", base_url))
+        .json(&json!({
+            "url": format!("{}/cockpit", base_url),
+            "html": "<html><body><button></button></body></html>",
+            "auto_heal": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pw_res["html_audit_and_heal"]["was_healed"], true);
+
+    let hum_res: Value = client
+        .post(format!("{}/api/v1/humanizer/format", base_url))
+        .json(&json!({
+            "mode": "strip_cliches",
+            "text": "Certainly! As an AI language model, utilize `cargo test` in conclusion."
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!hum_res["text"].as_str().unwrap().contains("As an AI language model"));
+
+    // 8. Enterprise NL-MCP Bridges: Oracle PL/SQL (SQLi rejected + valid executed) & Power Automate
+    state
+        .oracle_bridge
+        .record_telemetry_event(&hgb_storage::oracle_autonomous_bridge::OracleTelemetryEvent::new(
+            "default",
+            "node-e2e",
+            "ORACLE_LATENCY_SPIKE",
+            185.0,
+            64.0,
+            420.0,
+            json!({ "source": "substrate_e2e" }),
+        ))
+        .unwrap();
+
+    let sqli_status = client
+        .post(format!("{}/api/v1/apex/nl-mcp-query", base_url))
+        .json(&json!({ "nl_prompt": "high latency; DROP TABLE HGB_TELEMETRY_EVENTS" }))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(sqli_status, reqwest::StatusCode::FORBIDDEN);
+
+    let oracle_ok: Value = client
+        .post(format!("{}/api/v1/apex/nl-mcp-query", base_url))
+        .json(&json!({ "nl_prompt": "Show high latency spikes above 100ms" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(oracle_ok["status"], "ok");
+    assert_eq!(oracle_ok["plan"]["parameterized"], true);
+    assert!(oracle_ok["row_count"].as_u64().unwrap() >= 1);
+
+    let pa_res: Value = client
+        .post(format!("{}/api/v1/power-platform/mcp/trigger-workflow", base_url))
+        .json(&json!({ "nl_prompt": "Rollback panicking MicroVM canary and notify Teams SRE" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!pa_res["hmac_signature"].as_str().unwrap().is_empty());
+
+    // 9. WebSocket Override Persistence across collect_cockpit_packet() ticks
+    let ws_url = format!("{}/ws/telemetry", base_url.replacen("http://", "ws://", 1));
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let _ = ws.next().await.unwrap().unwrap();
+    ws.send(WsMessage::Text(
+        json!({
+            "action": "governor_override",
+            "circuit_state": "HALF_OPEN",
+            "cpu_governor": "powersave"
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    let mut ack_received: Option<Value> = None;
+    for _ in 0..8 {
+        if let Ok(Some(Ok(WsMessage::Text(txt)))) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), ws.next()).await
+        {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&txt) {
+                if parsed.get("executed_by").is_some() {
+                    ack_received = Some(parsed);
+                    break;
+                }
+            }
+        }
+    }
+    let ws_ack = ack_received.expect("Expected CockpitControlAck over /ws/telemetry");
+    assert_eq!(ws_ack["ok"], true);
+
+    let next_pkt = state.collect_cockpit_packet().await;
+    assert_eq!(next_pkt.cpu_governor, "powersave");
+    assert_eq!(next_pkt.cpu_governor_override.as_deref(), Some("powersave"));
+    assert!(next_pkt.circuit_override_active);
+    assert_eq!(next_pkt.intent_to_wit.last_component_name, "substrate-thermal-clamp");
+    assert!(next_pkt.tiered_exec.wasm_executions >= 1);
+    assert!(next_pkt.vector_fabric.local_vectors >= 1);
+    assert!(next_pkt.bft_consensus.workflows_coexecuted >= 1);
+
+    let _ = std::fs::remove_file(&state.zero_copy_shm_server.descriptor().ring_path);
+}

@@ -19,10 +19,17 @@ use reqwest::StatusCode;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
+use hgb_nextgen::playwright_visual_agent::{
+    audit_and_heal_pwa_html, BrowserLaunchMode, PlaywrightAgentConfig, PlaywrightVisualAgent,
+    ViewportPreset,
+};
 use hgb_nextgen::telemetry_websocket_hub::{
-    CockpitControlAck, CockpitControlHandler, CockpitControlRequest, CognitionMeshHudState,
-    HotWasmAdapterHudState, NeuralGovernorHudState, PgoBoltPmuHudState, TelemetryBroadcastPacket,
-    TelemetryWebSocketHub, UnifiedWarmPoolHudState,
+    AgentThoughtStep, BftConsensusHudState, ClusterNodeHudTelemetry, CockpitControlAck,
+    CockpitControlHandler, CockpitControlRequest, CognitionMeshHudState, HotWasmAdapterHudState,
+    IntentToWitHudState, MicrovmHudTelemetry, NeuralGovernorHudState, PgoBoltPmuHudState,
+    PredictiveHysteresisHudState, SpscMpmcHudState, TelemetryBroadcastPacket,
+    TelemetryWebSocketHub, TieredExecHudState, UnifiedWarmPoolHudState, VectorFabricHudState,
+    COCKPIT_PWA_HTML,
 };
 use hgb_nextgen::VisualIdeServer;
 
@@ -389,4 +396,529 @@ fn test_pwa_manifest_shortcuts_resilient_sw_and_3d_cockpit_html() {
     assert!(html.contains("cockpit-ts-canvas"));
     assert!(html.contains("initCockpitSubsystem"));
     assert!(html.contains("cockpitSendControl"));
+}
+
+#[tokio::test]
+async fn test_telemetry_hub_serves_zero_install_pwa_assets_and_enforces_api_auth() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind hub");
+    let port = listener.local_addr().unwrap().port();
+    let token = "zero-install-pwa-token-99".to_string();
+
+    let hub = Arc::new(TelemetryWebSocketHub::new(port).with_auth_token(Some(token.clone())));
+    let app = hub.clone().router();
+    let hub_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", port);
+
+    // 1. Public zero-install PWA assets served directly without requiring auth
+    let root_resp = client.get(format!("{}/", base)).send().await.expect("get /");
+    assert_eq!(root_resp.status(), StatusCode::OK);
+    let root_ct = root_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(root_ct.contains("text/html"));
+    let root_body = root_resp.text().await.unwrap();
+    assert!(root_body.contains("consumeAndCleanUrlToken"));
+    assert!(root_body.contains("history.replaceState"));
+
+    let cockpit_resp = client
+        .get(format!("{}/cockpit", base))
+        .send()
+        .await
+        .expect("get /cockpit");
+    assert_eq!(cockpit_resp.status(), StatusCode::OK);
+    let cockpit_body = cockpit_resp.text().await.unwrap();
+    assert!(cockpit_body.contains("cockpit-3d-canvas"));
+    assert!(cockpit_body.contains("cockpit-ts-canvas"));
+    assert!(cockpit_body.contains("consumeAndCleanUrlToken"));
+    assert!(cockpit_body.contains("history.replaceState"));
+
+    for manifest_route in ["/manifest.json", "/manifest.webmanifest"] {
+        let m_resp = client
+            .get(format!("{}{}", base, manifest_route))
+            .send()
+            .await
+            .expect("get manifest");
+        assert_eq!(m_resp.status(), StatusCode::OK);
+        let m_ct = m_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert_eq!(m_ct, "application/manifest+json");
+        let m_json: serde_json::Value = m_resp.json().await.expect("valid manifest json");
+        assert_eq!(m_json["start_url"], "/?action=cockpit");
+    }
+
+    let sw_resp = client
+        .get(format!("{}/sw.js", base))
+        .send()
+        .await
+        .expect("get sw.js");
+    assert_eq!(sw_resp.status(), StatusCode::OK);
+    assert_eq!(
+        sw_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/javascript")
+    );
+    let sw_body = sw_resp.text().await.unwrap();
+    assert!(sw_body.contains("Promise.allSettled"));
+    assert!(!sw_body.contains("cache.addAll("));
+
+    let icon_resp = client
+        .get(format!("{}/icon.svg", base))
+        .send()
+        .await
+        .expect("get icon.svg");
+    assert_eq!(icon_resp.status(), StatusCode::OK);
+    assert_eq!(
+        icon_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/svg+xml")
+    );
+    assert!(icon_resp.text().await.unwrap().contains("<svg"));
+
+    // 2. Protected /api/cockpit/* & hostile CORS still strictly enforced
+    assert_eq!(
+        client
+            .get(format!("{}/api/cockpit/state", base))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/api/cockpit/control", base))
+            .json(&serde_json::json!({ "action": "sync_vector_fabric" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(format!("{}/api/cockpit/state", base))
+            .header("Origin", "https://evil-attacker.example.com")
+            .header("Authorization", format!("Bearer {}", token))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 3. Visual IDE dist/index.html parity: URL token scrubbing + upgraded subsystem HUD bindings
+    let index_html_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dist/index.html");
+    let index_html = std::fs::read_to_string(&index_html_path).expect("read dist/index.html");
+    assert!(index_html.contains("consumeAndCleanUrlToken"));
+    assert!(index_html.contains("history.replaceState"));
+    for field_marker in [
+        "spsc_mpmc",
+        "predictive_hysteresis",
+        "tiered_exec",
+        "vector_fabric",
+        "bft_consensus",
+        "intent_to_wit",
+        "cpu_governor_override",
+        "circuit_override_active",
+    ] {
+        assert!(
+            index_html.contains(field_marker),
+            "dist/index.html missing parity telemetry binding '{}'",
+            field_marker
+        );
+    }
+
+    hub_handle.abort();
+}
+
+#[tokio::test]
+async fn test_telemetry_hub_new_subsystems_stream_and_control_mutations() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind hub");
+    let port = listener.local_addr().unwrap().port();
+    let token = "subsystem-stream-token-77".to_string();
+
+    let hub = Arc::new(TelemetryWebSocketHub::new(port).with_auth_token(Some(token.clone())));
+    let app = hub.clone().router();
+    let hub_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let ws_url = format!("ws://127.0.0.1:{}/ws/telemetry?token={}", port, token);
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .expect("ws connect");
+
+    // Consume initial state packet
+    let _ = ws_stream.next().await.expect("initial msg").expect("ws ok");
+
+    // Broadcast packet populated with all Step 1/2/3 upgraded subsystems
+    let rich = TelemetryBroadcastPacket {
+        spsc_mpmc: SpscMpmcHudState {
+            spsc_pushed: 4096,
+            spsc_popped: 4092,
+            mpmc_depth: 4,
+            mpmc_pushed: 512,
+            zero_copy_latency_us: 0.12,
+        },
+        predictive_hysteresis: PredictiveHysteresisHudState {
+            online_fail_prob: 0.27,
+            online_spike_prob: 0.41,
+            hyst_upper_deadband: 0.68,
+            hyst_lower_deadband: 0.32,
+            damping_gain: 1.25,
+            lead_time_ms: 500.0,
+            oscillations_dampened: 7,
+            preemptive_interventions: 2,
+            prediction_error_ema: 0.031,
+            weight_l2_norm: 1.42,
+        },
+        tiered_exec: TieredExecHudState {
+            wasm_executions: 18,
+            microvm_executions: 3,
+            edge_worker_dispatches: 2,
+            capability_escalations: 1,
+            last_tier_used: "wasm".to_string(),
+        },
+        vector_fabric: VectorFabricHudState {
+            local_vectors: 1024,
+            replicated_shards: 3,
+            merkle_syncs_completed: 5,
+            failure_snapshots_synced: 2,
+            edge_sync_pending: 4,
+        },
+        bft_consensus: BftConsensusHudState {
+            validators_count: 4,
+            fault_tolerance_f: 1,
+            current_view: 2,
+            committed_seq: 11,
+            equivocations_rejected: 1,
+            workflows_coexecuted: 9,
+        },
+        intent_to_wit: IntentToWitHudState {
+            compiled_components: 3,
+            last_component_name: "zero-copy-sanitizer".to_string(),
+            wit_verified: true,
+            last_wasm_bytes: 2048,
+        },
+        cpu_governor_override: Some("performance".to_string()),
+        circuit_override_active: true,
+        ..TelemetryBroadcastPacket::default()
+    };
+
+    assert_eq!(hub.broadcast_update(rich).await.expect("broadcast"), 1);
+    let streamed_txt = ws_stream
+        .next()
+        .await
+        .expect("streamed msg")
+        .expect("ws ok")
+        .into_text()
+        .unwrap();
+    let streamed: TelemetryBroadcastPacket = serde_json::from_str(&streamed_txt).unwrap();
+    assert_eq!(streamed.spsc_mpmc.spsc_pushed, 4096);
+    assert_eq!(streamed.predictive_hysteresis.oscillations_dampened, 7);
+    assert_eq!(streamed.tiered_exec.wasm_executions, 18);
+    assert_eq!(streamed.vector_fabric.local_vectors, 1024);
+    assert_eq!(streamed.bft_consensus.validators_count, 4);
+    assert_eq!(streamed.intent_to_wit.last_component_name, "zero-copy-sanitizer");
+    assert_eq!(streamed.cpu_governor_override.as_deref(), Some("performance"));
+    assert!(streamed.circuit_override_active);
+
+    // Exercise default handler control mutations over HTTP POST
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", port);
+
+    let ov_ack: CockpitControlAck = client
+        .post(format!("{}/api/cockpit/control", base))
+        .header("Authorization", format!("Bearer {}", token))
+        .json(&serde_json::json!({
+            "action": "governor_override",
+            "circuit_state": "HALF_OPEN",
+            "cpu_governor": "powersave"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(ov_ack.ok);
+    let st = ov_ack.updated_state.unwrap();
+    assert!(st.circuit_override_active);
+    assert_eq!(st.cpu_governor_override.as_deref(), Some("powersave"));
+    assert_eq!(st.neural_governor.circuit_state, "HALF_OPEN");
+
+    let rel_ack: CockpitControlAck = client
+        .post(format!("{}/api/cockpit/control", base))
+        .header("Authorization", format!("Bearer {}", token))
+        .json(&serde_json::json!({
+            "action": "governor_override",
+            "release_override": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(rel_ack.ok);
+    let st = rel_ack.updated_state.unwrap();
+    assert!(!st.circuit_override_active);
+    assert!(st.cpu_governor_override.is_none());
+    assert_eq!(st.neural_governor.circuit_state, "CLOSED");
+
+    let tiered_ack: CockpitControlAck = client
+        .post(format!("{}/api/cockpit/control", base))
+        .header("Authorization", format!("Bearer {}", token))
+        .json(&serde_json::json!({
+            "action": "execute_tiered_task",
+            "tier": "auto",
+            "task": "fetch-remote-metrics",
+            "capability": "net"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(tiered_ack.ok);
+    let st = tiered_ack.updated_state.unwrap();
+    assert_eq!(st.tiered_exec.capability_escalations, 2);
+    assert_eq!(st.tiered_exec.microvm_executions, 4);
+    assert_eq!(st.tiered_exec.last_tier_used, "microvm");
+
+    let vf_ack: CockpitControlAck = client
+        .post(format!("{}/api/cockpit/control", base))
+        .header("Authorization", format!("Bearer {}", token))
+        .json(&serde_json::json!({
+            "action": "sync_vector_fabric",
+            "shard_id": "shard-ast-01",
+            "payload": { "failure_snapshot": true }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(vf_ack.ok);
+    let st = vf_ack.updated_state.unwrap();
+    assert_eq!(st.vector_fabric.merkle_syncs_completed, 6);
+    assert_eq!(st.vector_fabric.failure_snapshots_synced, 3);
+    assert_eq!(st.vector_fabric.edge_sync_pending, 0);
+
+    let bft_ack: CockpitControlAck = client
+        .post(format!("{}/api/cockpit/control", base))
+        .header("Authorization", format!("Bearer {}", token))
+        .json(&serde_json::json!({
+            "action": "propose_bft_workflow",
+            "workflow": "Test Byzantine equivocation",
+            "simulate_byzantine": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(bft_ack.ok);
+    let st = bft_ack.updated_state.unwrap();
+    assert_eq!(st.bft_consensus.equivocations_rejected, 2);
+
+    let wit_ack: CockpitControlAck = client
+        .post(format!("{}/api/cockpit/control", base))
+        .header("Authorization", format!("Bearer {}", token))
+        .json(&serde_json::json!({
+            "action": "compile_intent_wit",
+            "intent": "Zero-copy telemetry sanitizer"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(wit_ack.ok);
+    let st = wit_ack.updated_state.unwrap();
+    assert!(st.intent_to_wit.wit_verified);
+    assert_eq!(st.intent_to_wit.compiled_components, 4);
+    assert!(st.spsc_mpmc.spsc_pushed > 4096);
+
+    hub_handle.abort();
+}
+
+#[tokio::test]
+async fn test_playwright_cdp_live_cockpit_pwa_visual_verification() {
+    // 1. Verify deterministic PWA self-healer on intentionally broken HTML + clean COCKPIT_PWA_HTML
+    let broken_html = r#"<!DOCTYPE html>
+<html>
+<head><title>Broken Cockpit Snippet</title></head>
+<body>
+  <div style="width: 1400px;">Overflow Container</div>
+  <button onclick="trigger()">Trigger Action</button>
+  <script>
+    const token = new URLSearchParams(window.location.search).get('token');
+    window.leaked = token;
+  </script>
+</body>
+</html>"#;
+    let heal_res = audit_and_heal_pwa_html(broken_html, "http://127.0.0.1:8998/cockpit?token=abc");
+    assert!(heal_res.was_healed);
+    assert!(heal_res.passed_after_heal);
+    assert!(heal_res.remaining_regressions.is_empty());
+    assert!(heal_res.healed_html.contains(r#"name="viewport""#));
+    assert!(heal_res.healed_html.contains("@media (max-width: 640px)"));
+    assert!(heal_res.healed_html.contains(r#"aria-label="Trigger Action""#));
+    assert!(heal_res.healed_html.contains("history.replaceState"));
+    assert!(heal_res.healed_html.contains("min(1400px, 100%)"));
+
+    let clean_hub_heal =
+        audit_and_heal_pwa_html(COCKPIT_PWA_HTML, "http://127.0.0.1:8998/cockpit");
+    assert!(
+        !clean_hub_heal.was_healed && clean_hub_heal.regressions_detected.is_empty(),
+        "COCKPIT_PWA_HTML must have zero HTML/PWA regressions, got: {:?}",
+        clean_hub_heal.regressions_detected
+    );
+
+    // 2. Launch real Headless Chrome CDP verification against live TelemetryWebSocketHub
+    let Some(chrome_bin) = PlaywrightVisualAgent::discover_browser_binary() else {
+        eprintln!(
+            "Skipping live Chrome CDP verification: no Chrome/Chromium executable available in this environment"
+        );
+        return;
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind hub");
+    let port = listener.local_addr().unwrap().port();
+    let token = "cdp-live-verify-token-777".to_string();
+
+    let hub = Arc::new(TelemetryWebSocketHub::new(port).with_auth_token(Some(token.clone())));
+    let mut seed_pkt = TelemetryBroadcastPacket::default();
+    seed_pkt.active_microvms.push(MicrovmHudTelemetry {
+        vm_id: "fc-warm-01".to_string(),
+        allocated_ram_mb: 512,
+        cpu_util_pct: 18.5,
+        state: "running".to_string(),
+        running_tool: Some("ast_verify".to_string()),
+    });
+    seed_pkt.cluster_mesh_nodes.push(ClusterNodeHudTelemetry {
+        node_id: "peer-west-1".to_string(),
+        endpoint: "127.0.0.1:9001".to_string(),
+        latency_ms: 3.4,
+        status: "healthy".to_string(),
+        active_microvms: 2,
+    });
+    seed_pkt.live_agent_thoughts.push(AgentThoughtStep {
+        step_index: 1,
+        agent_role: "PlaywrightVisualAgent".to_string(),
+        thought_summary: "Seeded live telemetry for CDP desktop & mobile verification".to_string(),
+        active_tool: Some("cdp".to_string()),
+        status: "ok".to_string(),
+    });
+    seed_pkt.unified_warm_pool.active_wasm_adapters.push(HotWasmAdapterHudState {
+        id: "hgb-hot-wasm-core".to_string(),
+        role: "router".to_string(),
+        generation: 2,
+        in_flight: 1,
+        swaps_zero_drop: 1,
+    });
+    seed_pkt.bft_consensus.validators_count = 4;
+    seed_pkt.bft_consensus.fault_tolerance_f = 1;
+    seed_pkt.bft_consensus.committed_seq = 3;
+    seed_pkt.vector_fabric.local_vectors = 256;
+    seed_pkt.vector_fabric.replicated_shards = 2;
+    seed_pkt.tiered_exec.wasm_executions = 5;
+    let _ = hub.broadcast_update(seed_pkt).await;
+
+    let app = hub.clone().router();
+    let hub_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let screenshot_dir = tempfile::tempdir().expect("screenshot tempdir");
+    let agent = PlaywrightVisualAgent::new(PlaywrightAgentConfig {
+        launch_mode: BrowserLaunchMode::DirectHeadlessChrome,
+        browser_binary: Some(chrome_bin),
+        screenshot_output_dir: Some(screenshot_dir.path().to_path_buf()),
+        settle_delay_ms: 450,
+        ..Default::default()
+    });
+
+    let target_url = format!("http://127.0.0.1:{}/cockpit?token={}", port, token);
+    let reports = agent
+        .audit_responsive_matrix(
+            &target_url,
+            &[ViewportPreset::Desktop1280x800, ViewportPreset::Mobile375x812],
+        )
+        .await
+        .expect("real Headless Chrome CDP audit must succeed");
+
+    assert_eq!(reports.len(), 2);
+    for (report, expected_vp) in reports
+        .iter()
+        .zip([ViewportPreset::Desktop1280x800, ViewportPreset::Mobile375x812])
+    {
+        report
+            .assert_cockpit_hud_healthy()
+            .expect("Cockpit HUD must render cleanly without UX/JS defects");
+        assert_eq!(report.viewport, expected_vp);
+        assert_eq!(report.inner_width, expected_vp.width());
+        assert_eq!(report.inner_height, expected_vp.height());
+        assert!(
+            !report.has_horizontal_overflow && report.scroll_width <= report.inner_width,
+            "Unexpected horizontal overflow at {}: scroll_width={} > inner_width={} ({:?})",
+            expected_vp.label(),
+            report.scroll_width,
+            report.inner_width,
+            report.overflowing_selectors
+        );
+        assert!(
+            report.console_errors.is_empty(),
+            "Console errors at {}: {:?}",
+            expected_vp.label(),
+            report.console_errors
+        );
+        assert!(
+            report.js_exceptions.is_empty(),
+            "JS exceptions at {}: {:?}",
+            expected_vp.label(),
+            report.js_exceptions
+        );
+        assert!(report.has_viewport_meta);
+        assert!(report.has_manifest_link);
+        assert!(report.has_cockpit_3d_canvas && report.cockpit_3d_canvas_rendered);
+        assert!(report.has_cockpit_ts_canvas && report.cockpit_ts_canvas_rendered);
+        assert!(report.accessibility_violations.is_empty());
+        assert!(report.explicit_aria_label_count >= 15);
+        assert!(
+            report.url_token_scrubbed,
+            "?token= must be scrubbed from window.location.search"
+        );
+        assert!(report.screenshot_png_magic_valid);
+        assert!(
+            report.screenshot_png_len >= 1024,
+            "Real PNG screenshot must be >= 1KB, got {} bytes",
+            report.screenshot_png_len
+        );
+        assert!(report
+            .screenshot_path
+            .as_ref()
+            .map(|p| p.exists())
+            .unwrap_or(false));
+    }
+
+    hub_handle.abort();
 }

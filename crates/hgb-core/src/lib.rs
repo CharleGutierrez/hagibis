@@ -2401,7 +2401,8 @@ pub use spsc_ring_buffer::{
 pub mod mojo_governor_bridge;
 pub use mojo_governor_bridge::{
     global_mojo_governor, mojo_evaluate_governor, mojo_pid_step,
-    MojoGovernorAction, MojoGovernorBridge, MojoTuningDecision,
+    ArHysteresisState, ArHysteresisStepResult, MojoGovernorAction, MojoGovernorBridge,
+    MojoTuningDecision,
 };
 
 // Enterprise Microsoft Power Platform Cognitive Control Plane Bridge
@@ -2409,10 +2410,10 @@ pub mod power_platform_bridge;
 pub use power_platform_bridge::{
     ApprovalCallbackRequest, ApprovalExecutionReceipt, CircuitBreakerRecordInput,
     CircuitBreakerTargetView, CopilotSreQueryResponse, GroundedCitation,
-    NlWarRoomQueryRequest, NlWarRoomQueryResponse, OtelWarRoomSummary,
-    ParsedWarRoomIntent, PatchDispatchReceipt, PowerPlatformConfig,
-    PowerPlatformControlPlane, SelectedMcpTool, WarRoomTelemetryPoint,
-    WarRoomTelemetryResponse,
+    NlMcpFlowTriggerReceipt, NlMcpFlowTriggerRequest, NlWarRoomQueryRequest,
+    NlWarRoomQueryResponse, OtelWarRoomSummary, ParsedWarRoomIntent, PatchDispatchReceipt,
+    PowerAutomateFlowKind, PowerPlatformConfig, PowerPlatformControlPlane, SelectedMcpTool,
+    WarRoomTelemetryPoint, WarRoomTelemetryResponse,
 };
 
 // Upgrade 3: AI-Powered Bi-Directional Polyglot Bridge (MCP <-> OpenAPI 3.1 & GraphQL)
@@ -2423,6 +2424,30 @@ pub use polyglot_mcp_bridge::{
     OpenApiImportReport, PepEvaluationDecision, PepGatewayPolicy, PolyglotMcpBridge,
     PolyglotRestResponse, PolyglotSynthesisReport, PolyglotToolCandidate, RealWorkspaceMcpExecutor,
     ToolOriginProtocol,
+};
+
+pub mod tiered_execution_scheduler;
+pub use tiered_execution_scheduler::{
+    ExecutionTierTarget, TieredExecutionReceipt, TieredExecutionScheduler,
+    TieredSchedulerConfig, TieredSchedulerTelemetry, TieredTaskSpec,
+};
+
+pub mod headroom_context_governor;
+pub use headroom_context_governor::{
+    ContextChunk as HeadroomContextChunk, ContextChunkKind, ContextDisposition,
+    DeduplicatedReference, HeadroomCompactionResult, HeadroomContextGovernor, HeadroomPolicy,
+    HeadroomPressureReport,
+};
+
+pub mod microvm_canary_rollback;
+pub use microvm_canary_rollback::{
+    CanaryBundleDigest, CanaryDeployOutcome, CanaryRollbackConfig, CanarySnapshotManifest,
+    CanaryStatusSnapshot, MicrovmCanaryRollbackController, DEFAULT_CANARY_BOOT_WINDOW_SECS,
+};
+
+pub mod humanizer;
+pub use humanizer::{
+    HagibisHumanizer, HumanToneProfile, HumanizerConfig, HumanizedOutput,
 };
 
 

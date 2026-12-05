@@ -1,0 +1,380 @@
+{
+  "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+  "name": "hagibis-nl-mcp-dispatch-flow",
+  "properties": {
+    "displayName": "Hagibis Natural-Language MCP Workflow Dispatch & Teams HITL Escalation Flow",
+    "state": "Started",
+    "connectionReferences": {
+      "shared_teams": {
+        "connectionName": "shared-teams-hagibis-sre",
+        "source": "Invoker",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_teams"
+      },
+      "shared_hagibis_control_plane": {
+        "connectionName": "shared-hagibis-control-plane",
+        "source": "Invoker",
+        "id": "/providers/Microsoft.PowerApps/apis/shared_hagibis-control-plane"
+      }
+    },
+    "definition": {
+      "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+      "contentVersion": "1.0.0.0",
+      "parameters": {
+        "$connections": {
+          "defaultValue": {},
+          "type": "Object"
+        },
+        "hagibisControlPlaneUrl": {
+          "defaultValue": "https://control-plane.hagibis.local:8083",
+          "type": "String"
+        },
+        "hagibisApiKey": {
+          "defaultValue": "@appsetting('HGB_POWER_PLATFORM_API_KEY')",
+          "type": "SecureString"
+        },
+        "hagibisWebhookSecret": {
+          "defaultValue": "@appsetting('HGB_POWER_AUTOMATE_SECRET')",
+          "type": "SecureString"
+        },
+        "teamsGroupId": {
+          "defaultValue": "sre-war-room-team-id",
+          "type": "String"
+        },
+        "teamsChannelId": {
+          "defaultValue": "nl-mcp-dispatch-alerts",
+          "type": "String"
+        }
+      },
+      "triggers": {
+        "When_an_NL_MCP_dispatch_is_received": {
+          "type": "Request",
+          "kind": "Http",
+          "inputs": {
+            "method": "POST",
+            "schema": {
+              "type": "object",
+              "required": [
+                "workflow_id",
+                "flow_kind",
+                "nl_prompt",
+                "target_id",
+                "nonce",
+                "traceparent",
+                "adaptive_card"
+              ],
+              "properties": {
+                "schema_version": {
+                  "type": "string"
+                },
+                "workflow_id": {
+                  "type": "string"
+                },
+                "flow_kind": {
+                  "type": "string",
+                  "enum": [
+                    "CircuitBreakerRemediation",
+                    "MicrovmCanaryRollback",
+                    "PgoBoltOptimizationTrigger",
+                    "OracleLatencyScaleUp",
+                    "TeamsHitlEscalation"
+                  ]
+                },
+                "nl_prompt": {
+                  "type": "string"
+                },
+                "target_id": {
+                  "type": "string"
+                },
+                "operator_id": {
+                  "type": "string"
+                },
+                "nonce": {
+                  "type": "string"
+                },
+                "traceparent": {
+                  "type": "string"
+                },
+                "require_hitl_approval": {
+                  "type": "boolean"
+                },
+                "timestamp_iso": {
+                  "type": "string"
+                },
+                "mcp_tools": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "tool_name": {
+                        "type": "string"
+                      },
+                      "scope": {
+                        "type": "string"
+                      },
+                      "reason": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "adaptive_card": {
+                  "type": "object"
+                },
+                "parameters": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      },
+      "actions": {
+        "Scope_NL_MCP_Workflow_Execution": {
+          "type": "Scope",
+          "runAfter": {},
+          "actions": {
+            "Verify_Signed_Dispatch_Headers": {
+              "type": "Compose",
+              "runAfter": {},
+              "inputs": {
+                "workflow_id": "@triggerBody()?['workflow_id']",
+                "flow_kind": "@triggerBody()?['flow_kind']",
+                "target_id": "@triggerBody()?['target_id']",
+                "nonce": "@coalesce(triggerOutputs()['headers']?['X-Hgb-Nonce'], triggerBody()?['nonce'])",
+                "traceparent": "@coalesce(triggerOutputs()['headers']?['traceparent'], triggerBody()?['traceparent'])",
+                "hmac_signature": "@triggerOutputs()['headers']?['X-PowerAutomate-Signature']"
+              }
+            },
+            "Switch_On_Flow_Kind": {
+              "type": "Switch",
+              "runAfter": {
+                "Verify_Signed_Dispatch_Headers": [
+                  "Succeeded"
+                ]
+              },
+              "expression": "@triggerBody()?['flow_kind']",
+              "cases": {
+                "Case_CircuitBreakerRemediation": {
+                  "case": "CircuitBreakerRemediation",
+                  "actions": {
+                    "Dispatch_Circuit_Breaker_Remediation": {
+                      "type": "Http",
+                      "runAfter": {},
+                      "inputs": {
+                        "method": "POST",
+                        "uri": "@{parameters('hagibisControlPlaneUrl')}/api/v1/power-platform/nl-query",
+                        "headers": {
+                          "Content-Type": "application/json",
+                          "X-Hgb-Api-Key": "@{parameters('hagibisApiKey')}",
+                          "X-PowerAutomate-Signature": "@{outputs('Verify_Signed_Dispatch_Headers')?['hmac_signature']}",
+                          "X-Hgb-Nonce": "@{outputs('Verify_Signed_Dispatch_Headers')?['nonce']}",
+                          "traceparent": "@{outputs('Verify_Signed_Dispatch_Headers')?['traceparent']}"
+                        },
+                        "body": {
+                          "prompt": "@{triggerBody()?['nl_prompt']}",
+                          "target_filter": "@{triggerBody()?['target_id']}",
+                          "auto_deploy_patch": "@{not(coalesce(triggerBody()?['require_hitl_approval'], false))}"
+                        }
+                      }
+                    }
+                  }
+                },
+                "Case_MicrovmCanaryRollback": {
+                  "case": "MicrovmCanaryRollback",
+                  "actions": {
+                    "Execute_Microvm_Canary_Rollback": {
+                      "type": "Http",
+                      "runAfter": {},
+                      "inputs": {
+                        "method": "POST",
+                        "uri": "@{parameters('hagibisControlPlaneUrl')}/api/v1/power-platform/status-card/action",
+                        "headers": {
+                          "Content-Type": "application/json",
+                          "X-Hgb-Api-Key": "@{parameters('hagibisApiKey')}",
+                          "X-PowerAutomate-Signature": "@{outputs('Verify_Signed_Dispatch_Headers')?['hmac_signature']}",
+                          "X-Hgb-Nonce": "@{outputs('Verify_Signed_Dispatch_Headers')?['nonce']}",
+                          "traceparent": "@{outputs('Verify_Signed_Dispatch_Headers')?['traceparent']}"
+                        },
+                        "body": {
+                          "action": "trigger_self_healing",
+                          "target_crate": "@{triggerBody()?['target_id']}",
+                          "operator_id": "@{coalesce(triggerBody()?['operator_id'], 'power-automate-nl-mcp')}",
+                          "nonce": "@{outputs('Verify_Signed_Dispatch_Headers')?['nonce']}"
+                        }
+                      }
+                    }
+                  }
+                },
+                "Case_PgoBoltOptimizationTrigger": {
+                  "case": "PgoBoltOptimizationTrigger",
+                  "actions": {
+                    "Trigger_Pgo_Bolt_Optimization": {
+                      "type": "Http",
+                      "runAfter": {},
+                      "inputs": {
+                        "method": "POST",
+                        "uri": "@{parameters('hagibisControlPlaneUrl')}/api/v1/power-platform/compile",
+                        "headers": {
+                          "Content-Type": "application/json",
+                          "X-Hgb-Api-Key": "@{parameters('hagibisApiKey')}",
+                          "X-PowerAutomate-Signature": "@{outputs('Verify_Signed_Dispatch_Headers')?['hmac_signature']}",
+                          "X-Hgb-Nonce": "@{outputs('Verify_Signed_Dispatch_Headers')?['nonce']}",
+                          "traceparent": "@{outputs('Verify_Signed_Dispatch_Headers')?['traceparent']}"
+                        },
+                        "body": {
+                          "crate_name": "@{triggerBody()?['target_id']}",
+                          "isolated_microvm": true,
+                          "run_benchmarks": true
+                        }
+                      }
+                    }
+                  }
+                },
+                "Case_OracleLatencyScaleUp": {
+                  "case": "OracleLatencyScaleUp",
+                  "actions": {
+                    "Scale_Microvms_On_Oracle_Latency": {
+                      "type": "Http",
+                      "runAfter": {},
+                      "inputs": {
+                        "method": "POST",
+                        "uri": "@{parameters('hagibisControlPlaneUrl')}/api/v1/apex/scale-microvms",
+                        "headers": {
+                          "Content-Type": "application/json",
+                          "X-Hgb-Api-Key": "@{parameters('hagibisApiKey')}",
+                          "X-PowerAutomate-Signature": "@{outputs('Verify_Signed_Dispatch_Headers')?['hmac_signature']}",
+                          "X-Hgb-Nonce": "@{outputs('Verify_Signed_Dispatch_Headers')?['nonce']}",
+                          "traceparent": "@{outputs('Verify_Signed_Dispatch_Headers')?['traceparent']}"
+                        },
+                        "body": {
+                          "workflow_id": "@{triggerBody()?['workflow_id']}",
+                          "target_id": "@{triggerBody()?['target_id']}",
+                          "nl_prompt": "@{triggerBody()?['nl_prompt']}"
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "default": {
+                "actions": {
+                  "Post_Teams_HITL_Escalation_Card": {
+                    "type": "OpenApiConnectionWebhook",
+                    "runAfter": {},
+                    "inputs": {
+                      "host": {
+                        "connectionName": "shared_teams",
+                        "operationId": "PostCardAndWaitForResponse",
+                        "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams"
+                      },
+                      "parameters": {
+                        "poster": "Flow bot",
+                        "location": "Channel",
+                        "body/recipient/groupId": "@parameters('teamsGroupId')",
+                        "body/recipient/channelId": "@parameters('teamsChannelId')",
+                        "body/messageBody": "@triggerBody()?['adaptive_card']",
+                        "body/updateMessage": "Hagibis NL-MCP HITL escalation acknowledged for @{triggerBody()?['target_id']}.",
+                        "body/shouldUpdateCard": true
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "Post_Teams_Dispatch_Confirmation": {
+              "type": "OpenApiConnection",
+              "runAfter": {
+                "Switch_On_Flow_Kind": [
+                  "Succeeded"
+                ]
+              },
+              "inputs": {
+                "host": {
+                  "connectionName": "shared_teams",
+                  "operationId": "PostMessageToConversation",
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams"
+                },
+                "parameters": {
+                  "poster": "Flow bot",
+                  "location": "Channel",
+                  "body/recipient/groupId": "@parameters('teamsGroupId')",
+                  "body/recipient/channelId": "@parameters('teamsChannelId')",
+                  "body/messageBody": "<p><strong>NL-MCP Workflow Dispatched:</strong> <code>@{triggerBody()?['flow_kind']}</code> (ID: <code>@{triggerBody()?['workflow_id']}</code>, Target: <code>@{triggerBody()?['target_id']}</code>, Trace: <code>@{outputs('Verify_Signed_Dispatch_Headers')?['traceparent']}</code>)</p>"
+                }
+              }
+            },
+            "Respond_With_Workflow_Receipt": {
+              "type": "Response",
+              "kind": "Http",
+              "runAfter": {
+                "Post_Teams_Dispatch_Confirmation": [
+                  "Succeeded"
+                ]
+              },
+              "inputs": {
+                "statusCode": 200,
+                "headers": {
+                  "Content-Type": "application/json",
+                  "traceparent": "@{outputs('Verify_Signed_Dispatch_Headers')?['traceparent']}"
+                },
+                "body": {
+                  "status": "dispatched",
+                  "workflow_id": "@{triggerBody()?['workflow_id']}",
+                  "flow_kind": "@{triggerBody()?['flow_kind']}",
+                  "target_id": "@{triggerBody()?['target_id']}",
+                  "nonce": "@{outputs('Verify_Signed_Dispatch_Headers')?['nonce']}"
+                }
+              }
+            }
+          }
+        },
+        "Scope_Error_Handling": {
+          "type": "Scope",
+          "runAfter": {
+            "Scope_NL_MCP_Workflow_Execution": [
+              "Failed",
+              "TimedOut",
+              "Skipped"
+            ]
+          },
+          "actions": {
+            "Notify_SRE_NL_MCP_Flow_Failure": {
+              "type": "OpenApiConnection",
+              "runAfter": {},
+              "inputs": {
+                "host": {
+                  "connectionName": "shared_teams",
+                  "operationId": "PostMessageToConversation",
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams"
+                },
+                "parameters": {
+                  "poster": "Flow bot",
+                  "location": "Channel",
+                  "body/recipient/groupId": "@parameters('teamsGroupId')",
+                  "body/recipient/channelId": "@parameters('teamsChannelId')",
+                  "body/messageBody": "<p><strong>[CRITICAL] Hagibis NL-MCP Dispatch Failed</strong> for workflow <code>@{triggerBody()?['workflow_id']}</code> (<code>@{triggerBody()?['flow_kind']}</code>).</p>"
+                }
+              }
+            },
+            "Terminate_With_Error": {
+              "type": "Terminate",
+              "runAfter": {
+                "Notify_SRE_NL_MCP_Flow_Failure": [
+                  "Succeeded",
+                  "Failed"
+                ]
+              },
+              "inputs": {
+                "runStatus": "Failed",
+                "runError": {
+                  "code": "HagibisNlMcpWorkflowError",
+                  "message": "NL-MCP Power Automate dispatch flow failed."
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

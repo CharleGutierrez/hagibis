@@ -18,6 +18,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, RwLock};
 
 use crate::error::{MeshError, Result};
+use crate::lockfree_telemetry_ring::{
+    LockFreeMpmcRingBuffer, LockFreeRingMetrics, LockFreeSpscTelemetryRing, SpscRingConsumer,
+    SpscRingProducer, TelemetrySpscRecord,
+};
 use crate::secure_transport::{NodeIdentity, NonceValidator, SecureEnvelope, SwarmChannelType};
 
 /// Default TCP port for Hagibis P2P mesh (0 = ephemeral OS allocated)
@@ -211,6 +215,9 @@ impl PeerAddressExchangeMessage {
     }
 }
 
+/// Default capacity for lock-free MPMC telemetry ring on each `HgbMeshNode`
+pub const DEFAULT_NODE_TELEMETRY_MPMC_CAPACITY: usize = 4096;
+
 /// High-level Hagibis P2P mesh node orchestrator
 pub struct HgbMeshNode {
     /// Cryptographic Ed25519 identity
@@ -225,6 +232,8 @@ pub struct HgbMeshNode {
     inbound_rx: Option<mpsc::Receiver<SecureEnvelope>>,
     /// Outbound message sender channel
     outbound_tx: mpsc::Sender<(Option<PeerId>, SecureEnvelope)>,
+    /// Lock-free bounded Vyukov MPMC telemetry ring bypassing `tokio::sync::mpsc`
+    telemetry_ring: Arc<LockFreeMpmcRingBuffer<TelemetrySpscRecord>>,
     /// Monotonic nonce validator
     nonce_validator: Arc<RwLock<NonceValidator>>,
     /// Shutdown trigger
@@ -236,6 +245,10 @@ impl HgbMeshNode {
     pub fn new(identity: NodeIdentity, config: HgbSwarmConfig) -> Self {
         let peer_id = identity.peer_id();
         let (outbound_tx, _outbound_rx) = mpsc::channel(256);
+        let telemetry_ring = Arc::new(
+            LockFreeMpmcRingBuffer::new(DEFAULT_NODE_TELEMETRY_MPMC_CAPACITY)
+                .expect("power-of-two default MPMC capacity"),
+        );
 
         Self {
             identity,
@@ -244,9 +257,48 @@ impl HgbMeshNode {
             address_book: P2pPeerAddressBook::new(),
             inbound_rx: None,
             outbound_tx,
+            telemetry_ring,
             nonce_validator: Arc::new(RwLock::new(NonceValidator::new())),
             shutdown_tx: None,
         }
+    }
+
+    /// Returns the node's lock-free MPMC telemetry ring buffer handle.
+    pub fn telemetry_mpmc(&self) -> &Arc<LockFreeMpmcRingBuffer<TelemetrySpscRecord>> {
+        &self.telemetry_ring
+    }
+
+    /// Enqueues a 256-byte `TelemetrySpscRecord` without locks or heap allocation.
+    #[inline]
+    pub fn push_telemetry_lockfree(
+        &self,
+        record: TelemetrySpscRecord,
+    ) -> std::result::Result<(), TelemetrySpscRecord> {
+        self.telemetry_ring.try_push(record)
+    }
+
+    /// Dequeues a 256-byte `TelemetrySpscRecord` without locks or heap allocation.
+    #[inline]
+    pub fn pop_telemetry_lockfree(&self) -> Option<TelemetrySpscRecord> {
+        self.telemetry_ring.try_pop()
+    }
+
+    /// Returns atomic metrics snapshot of the node's lock-free telemetry MPMC ring.
+    #[inline]
+    pub fn telemetry_metrics(&self) -> LockFreeRingMetrics {
+        self.telemetry_ring.metrics()
+    }
+
+    /// Spawns a dedicated cache-padded lock-free SPSC telemetry channel `(producer, consumer)`
+    /// bypassing `tokio::sync::mpsc`.
+    pub fn spawn_spsc_telemetry_channel(
+        &self,
+        capacity_pow2: usize,
+    ) -> Result<(
+        SpscRingProducer<TelemetrySpscRecord>,
+        SpscRingConsumer<TelemetrySpscRecord>,
+    )> {
+        LockFreeSpscTelemetryRing::split(capacity_pow2)
     }
 
     /// Start the libp2p swarm with Tokio TCP, Noise Ed25519, Yamux, and mDNS discovery

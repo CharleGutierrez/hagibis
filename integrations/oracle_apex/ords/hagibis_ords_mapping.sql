@@ -15,6 +15,8 @@
 --       - self-healing/audit  (GET & POST): JSON_TABLE MERGE into HGB_SELF_HEALING_AUDIT & query
 --       - copilot/report      (GET):        Multi-table SQL correlation across telemetry, PID,
 --                                           MicroVM lifecycles, and self-healing audit trail
+--       - mcp/nl-query        (POST):       Allowlisted parameterized NL-to-MCP query bridge via
+--                                           HAGIBIS_BRIDGE.EXECUTE_NL_MCP_QUERY
 -- =============================================================================
 
 SET DEFINE OFF;
@@ -1151,6 +1153,86 @@ BEGIN
             EXCEPTION
                 WHEN OTHERS THEN
                     :status := 500;
+                    HTP.P('{"status":"error","message":"' || REPLACE(SQLERRM, '"', '\"') || '"}');
+            END;
+        ~'
+    );
+
+    -- =========================================================================
+    -- 8. Natural-Language MCP Query Bridge: hagibis/v1/mcp/nl-query (POST)
+    -- =========================================================================
+    ORDS.DEFINE_TEMPLATE(
+        p_module_name => 'hagibis.v1',
+        p_pattern     => 'mcp/nl-query',
+        p_comments    => 'Executes allowlisted parameterized NL-MCP queries via HAGIBIS_BRIDGE.EXECUTE_NL_MCP_QUERY'
+    );
+
+    ORDS.DEFINE_HANDLER(
+        p_module_name => 'hagibis.v1',
+        p_pattern     => 'mcp/nl-query',
+        p_method      => 'POST',
+        p_source_type => ORDS.source_type_plsql,
+        p_source      => q'~
+            DECLARE
+                l_body        CLOB := :body_text;
+                l_req_obj     JSON_OBJECT_T;
+                l_nl_prompt   VARCHAR2(4000);
+                l_tenant_id   VARCHAR2(128) := 'default';
+                l_max_rows    PLS_INTEGER   := 25;
+                l_result_clob CLOB;
+                l_offset      INTEGER := 1;
+                l_total_len   INTEGER := 0;
+                l_chunk_len   INTEGER := 32000;
+            BEGIN
+                IF l_body IS NULL OR DBMS_LOB.GETLENGTH(l_body) = 0 THEN
+                    :status := 400;
+                    HTP.P('{"status":"error","message":"JSON request body with nl_prompt is required"}');
+                    RETURN;
+                END IF;
+
+                l_req_obj := JSON_OBJECT_T.PARSE(l_body);
+                IF l_req_obj.HAS('nl_prompt') THEN
+                    l_nl_prompt := l_req_obj.GET_STRING('nl_prompt');
+                ELSIF l_req_obj.HAS('prompt') THEN
+                    l_nl_prompt := l_req_obj.GET_STRING('prompt');
+                END IF;
+
+                IF l_nl_prompt IS NULL OR LENGTH(TRIM(l_nl_prompt)) = 0 THEN
+                    :status := 400;
+                    HTP.P('{"status":"error","message":"nl_prompt must not be empty"}');
+                    RETURN;
+                END IF;
+
+                IF l_req_obj.HAS('tenant_id') AND l_req_obj.GET_STRING('tenant_id') IS NOT NULL THEN
+                    l_tenant_id := l_req_obj.GET_STRING('tenant_id');
+                END IF;
+
+                IF l_req_obj.HAS('max_rows') THEN
+                    l_max_rows := LEAST(GREATEST(TRUNC(NVL(l_req_obj.GET_NUMBER('max_rows'), 25)), 1), 100);
+                END IF;
+
+                l_result_clob := HAGIBIS_BRIDGE.EXECUTE_NL_MCP_QUERY(
+                    p_nl_prompt => l_nl_prompt,
+                    p_tenant_id => l_tenant_id,
+                    p_max_rows  => l_max_rows
+                );
+
+                :status := 200;
+                l_total_len := NVL(DBMS_LOB.GETLENGTH(l_result_clob), 0);
+                IF l_total_len = 0 THEN
+                    HTP.P('{}');
+                ELSE
+                    WHILE l_offset <= l_total_len LOOP
+                        HTP.PRN(DBMS_LOB.SUBSTR(l_result_clob, l_chunk_len, l_offset));
+                        l_offset := l_offset + l_chunk_len;
+                    END LOOP;
+                END IF;
+            EXCEPTION
+                WHEN HAGIBIS_BRIDGE.EX_INVALID_BRIDGE_ARGUMENT THEN
+                    :status := 400;
+                    HTP.P('{"status":"rejected","message":"' || REPLACE(SQLERRM, '"', '\"') || '"}');
+                WHEN OTHERS THEN
+                    :status := 400;
                     HTP.P('{"status":"error","message":"' || REPLACE(SQLERRM, '"', '\"') || '"}');
             END;
         ~'

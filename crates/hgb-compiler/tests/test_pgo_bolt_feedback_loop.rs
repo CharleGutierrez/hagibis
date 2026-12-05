@@ -6,10 +6,15 @@
 //! 3. Compiler flag adjustment and aggressive optimization pass synthesis.
 //! 4. Nightly benchmark automation runner and `pgo_optimization_manifest.json` emission.
 
+use std::sync::Arc;
 use tempfile::tempdir;
 
+use hgb_compiler::intent_to_wit_compiler::{
+    IntentCompileBackend, IntentCompileRequest, IntentToWitCompiler,
+};
 use hgb_compiler::pgo_bolt_feedback::{
-    BenchmarkScore, HotPathDetector, HotPathThresholds, NightlyBenchmarkConfig,
+    BenchmarkScore, CompileFeedbackTelemetryPacket, CompilerPassProfileRecord,
+    ContinuousPgoCompilerFeedbackBridge, HotPathDetector, HotPathThresholds, NightlyBenchmarkConfig,
     NightlyBenchmarkRunner, OptimizationAction, OptimizationPassSynthesizer, PerformanceDelta,
     PgoOptimizationManifest, ProfiledFunctionMetric, WorkloadMetricParser, WorkloadProfileMetrics,
 };
@@ -337,4 +342,147 @@ fn test_manifest_performance_delta_computation() {
     assert!(delta.throughput_gain_pct > 100.0);
     assert!(delta.icache_miss_reduction_pct > 70.0);
     assert!(delta.branch_miss_reduction_pct > 75.0);
+}
+
+#[test]
+fn test_e2e_intent_to_wit_compiler_feeds_pgo_bolt_cron_bridge_in_tempdir() {
+    let temp = tempdir().expect("create isolated tempdir");
+    let bridge_json = temp.path().join("microvm_dynamic_allocation.json");
+    let state_dir = temp.path().join("pgo_state");
+
+    let bridge = Arc::new(ContinuousPgoCompilerFeedbackBridge::with_paths(
+        &bridge_json,
+        &state_dir,
+    ));
+    let compiler = IntentToWitCompiler::new().with_feedback_bridge(Arc::clone(&bridge));
+
+    // 1. First real compilation via ZigWasm -> cache miss recorded
+    let req_thermal = IntentCompileRequest::new(
+        "Create a thermal safety clamp that throttles load above safe temperature and tracks budget",
+    )
+    .with_component_name("thermal-guard-pgo")
+    .with_namespace("hagibis")
+    .with_backend(IntentCompileBackend::ZigWasm);
+
+    let art1 = compiler
+        .compile(&req_thermal)
+        .expect("IntentToWitCompiler ZigWasm compile #1 must succeed");
+    assert!(art1.wasm_bytes.starts_with(b"\0asm"));
+    assert!(art1.pgo_profile_recorded);
+    assert!(!art1.cache_hit);
+    assert!(art1.compile_duration_us > 0);
+    assert_eq!(bridge.total_recorded_passes(), 1);
+    assert!(bridge_json.exists(), "Bridge JSON must be persisted on disk");
+
+    // 2. Second identical compilation -> artifact signature seen -> cache_hit = true
+    let art2 = compiler
+        .compile(&req_thermal)
+        .expect("IntentToWitCompiler ZigWasm compile #2 must succeed");
+    assert!(art2.pgo_profile_recorded);
+    assert!(art2.cache_hit);
+    assert_eq!(bridge.total_recorded_passes(), 2);
+
+    // 3. Explicit signature WAT fallback compilation
+    let req_wat = IntentCompileRequest::new(
+        "export vector-dot-gate(a: f64, b: f64) -> f64",
+    )
+    .with_component_name("vector-gate-pgo")
+    .with_backend(IntentCompileBackend::WatFallback);
+
+    let art3 = compiler
+        .compile(&req_wat)
+        .expect("IntentToWitCompiler WatFallback compile must succeed");
+    assert!(art3.pgo_profile_recorded);
+    assert_eq!(bridge.total_recorded_passes(), 3);
+
+    // 4. Verify persisted CompileFeedbackTelemetryPacket and WorkloadMetricParser compatibility
+    let raw_json = std::fs::read_to_string(&bridge_json).expect("read persisted bridge json");
+    let packet: CompileFeedbackTelemetryPacket =
+        serde_json::from_str(&raw_json).expect("deserialize CompileFeedbackTelemetryPacket");
+    assert_eq!(packet.total_compiles, 3);
+    assert_eq!(packet.cache_hits, 1);
+    assert_eq!(packet.cache_misses, 2);
+    assert!(packet.total_wasm_bytes >= (art1.wasm_size_bytes + art2.wasm_size_bytes + art3.wasm_size_bytes) as u64);
+    assert!(!packet.top_functions.is_empty());
+    assert!(!packet.synthesized_config.rustc_flags.is_empty());
+
+    let parsed_metrics =
+        WorkloadMetricParser::parse_telemetry_bridge(&raw_json, "intent_compiler_live", "hgbd")
+            .expect("WorkloadMetricParser must parse persisted bridge snapshot");
+    assert!(!parsed_metrics.hot_functions.is_empty());
+
+    // 5. Invoke real scripts/pgo-bolt-continuous-cron.sh --once --json --dry-run in isolated TempDir
+    let cron_nominal = bridge
+        .trigger_cron_feedback_pass(None, true, false)
+        .expect("cron --once --json --dry-run pass must succeed");
+    assert_eq!(cron_nominal["mode"], "once");
+    assert_eq!(cron_nominal["dry_run"], true);
+    assert!(cron_nominal["decision"].as_str().is_some());
+    assert!(cron_nominal["telemetry"].is_object());
+    assert!(cron_nominal["toolchain"].is_object());
+
+    // 6. Verify force trigger evaluates cleanly to TRIGGER_PGO + DRY_RUN_TRIGGER_READY
+    let cron_forced = bridge
+        .trigger_cron_feedback_pass(None, true, true)
+        .expect("cron --once --json --dry-run --force pass must succeed");
+    assert_eq!(cron_forced["decision"], "TRIGGER_PGO");
+    assert_eq!(cron_forced["swap_status"], "DRY_RUN_TRIGGER_READY");
+    assert_eq!(cron_forced["executed_swap"], false);
+}
+
+#[test]
+fn test_continuous_pgo_bridge_sla_breach_triggers_cron_decision_without_force() {
+    let temp = tempdir().expect("create isolated tempdir");
+    let bridge_json = temp.path().join("sla_breach_bridge.json");
+    let state_dir = temp.path().join("pgo_state");
+    let bridge = ContinuousPgoCompilerFeedbackBridge::with_paths(&bridge_json, &state_dir);
+
+    for i in 0..8u64 {
+        let mut hotspot = ProfiledFunctionMetric::new(
+            "hgb_compiler::zig_self_healing_simd_pass",
+            1500 + i * 100,
+            45_000_000,
+        );
+        hotspot.branch_count = 20_000;
+        hotspot.branch_mispredictions = 1_800;
+        hotspot.icache_misses = 900;
+        hotspot.recompute_hotness_score();
+
+        bridge
+            .record_compile_pass(CompilerPassProfileRecord {
+                timestamp_epoch_secs: 1_790_000_000 + i,
+                component_name: format!("healing-kernel-{}", i),
+                backend: "zig-wasm".to_string(),
+                compile_duration_us: 235_000,
+                compile_duration_ms: 235,
+                wasm_size_bytes: 16_384,
+                wit_healing_iterations: 1,
+                zig_healing_iterations: 2,
+                self_healing_iterations: 3,
+                cache_hit: false,
+                exported_function_count: 4,
+                instruction_hotspots: vec![hotspot],
+                icache_miss_estimate_pct: 18.5,
+                p99_latency_ms: 235.0,
+                blake3_hash: format!("hash_{}", i),
+            })
+            .expect("record high-pressure compile pass");
+    }
+
+    // queue_depth = 8 + (8 * 3) = 32 >= 10, p99_latency_ms = 235.0 >= 180.0 -> triggers without --force
+    let cron_res = bridge
+        .trigger_cron_feedback_pass(None, true, false)
+        .expect("cron evaluation of SLA breach must succeed");
+    assert_eq!(cron_res["decision"], "TRIGGER_PGO");
+    assert_eq!(cron_res["swap_status"], "DRY_RUN_TRIGGER_READY");
+    let reasons = cron_res["evaluation"]["reasons"]
+        .as_array()
+        .expect("reasons array");
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.as_str().is_some_and(|s| s.contains("SLA_BREACH_P99"))),
+        "Expected SLA_BREACH_P99 reason, got {:?}",
+        reasons
+    );
 }

@@ -1125,14 +1125,23 @@ impl ReplEditor {
 pub struct HagibisRepl {
     client: HgbClient,
     model: Option<String>,
+    human_mode: bool,
+    human_profile: hgb_core::humanizer::HumanToneProfile,
+    humanizer: hgb_core::humanizer::HagibisHumanizer,
 }
 
 impl HagibisRepl {
     pub fn new(client: HgbClient) -> Self {
         let initial_model = hgb_core::load_active_model();
+        let human_mode = std::env::var("HGB_HUMAN")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
         Self {
             client,
             model: initial_model,
+            human_mode,
+            human_profile: hgb_core::humanizer::HumanToneProfile::Conversational,
+            humanizer: hgb_core::humanizer::HagibisHumanizer::default(),
         }
     }
 
@@ -1362,7 +1371,7 @@ impl HagibisRepl {
             "/exit" | "/quit" | "/q" | "/help" | "/?" | "/h" | "/clear" | "/cls" | "/ping"
             | "/status" | "/doctor" | "/doc" | "/model" | "/models" | "/login" | "/auth"
             | "/provenance" | "/prov" | "/checkpoint" | "/ckpt" | "/fuzz" | "/verify"
-            | "/mesh" | "/cockpit" => {
+            | "/mesh" | "/cockpit" | "/human" => {
                 self.handle_core_command(&cmd, &args, &parts).await
             }
             "/view" | "/cat" | "/write" | "/edit" | "/ls" | "/dir" | "/grep" | "/find" | "/search" => {
@@ -1404,6 +1413,35 @@ impl HagibisRepl {
         match cmd {
             "/exit" | "/quit" | "/q" => return Ok(false),
             "/help" | "/?" | "/h" => self.print_help(),
+            "/human" => {
+                let arg = args.trim().to_ascii_lowercase();
+                match arg.as_str() {
+                    "on" | "1" | "true" => self.human_mode = true,
+                    "off" | "0" | "false" => self.human_mode = false,
+                    "concise" => {
+                        self.human_mode = true;
+                        self.human_profile = hgb_core::humanizer::HumanToneProfile::Concise;
+                    }
+                    "conversational" => {
+                        self.human_mode = true;
+                        self.human_profile = hgb_core::humanizer::HumanToneProfile::Conversational;
+                    }
+                    "executive" | "exec" => {
+                        self.human_mode = true;
+                        self.human_profile = hgb_core::humanizer::HumanToneProfile::Executive;
+                    }
+                    "" => self.human_mode = !self.human_mode,
+                    _ => println!(
+                        "{} Usage: /human [on|off|concise|conversational|executive]",
+                        "ℹ".yellow()
+                    ),
+                }
+                println!(
+                    "  ✔ Humanizer mode: {} ({:?})",
+                    if self.human_mode { "ON".green().bold() } else { "OFF".dimmed() },
+                    self.human_profile
+                );
+            }
             "/clear" | "/cls" => {
                 print!("\x1B[2J\x1B[1;1H\x1b[3J");
                 let _ = io::stdout().flush();
@@ -3547,7 +3585,12 @@ impl HagibisRepl {
                 println!("{}", "================================================================================".cyan());
             }
             HgbResponse::Complete { output, tokens_used, duration_ms } => {
-                ChatCanvas::print_markdown(&output);
+                let rendered = if self.human_mode {
+                    self.humanizer.humanize_response(&output, self.human_profile).humanized_text
+                } else {
+                    output
+                };
+                ChatCanvas::print_markdown(&rendered);
                 if tokens_used > 0 {
                     let tok_s = if duration_ms > 0 {
                         format!(" ({:.1} tok/s)", (tokens_used as f64) / (duration_ms as f64 / 1000.0))
@@ -3559,10 +3602,15 @@ impl HagibisRepl {
             }
             HgbResponse::TextChunk(chunk) => print!("{}", chunk),
             HgbResponse::Error(err) => {
+                let display_err = if self.human_mode {
+                    self.humanizer.humanize_compiler_diagnostic(&err)
+                } else {
+                    err.clone()
+                };
                 let card = ToolCallCard::new("error", "Execution Failed", ToolCardStatus::Failed {
                     duration_ms: 0,
-                    error: err.clone(),
-                }).with_output(&err);
+                    error: display_err.clone(),
+                }).with_output(&display_err);
                 card.print();
             }
             HgbResponse::ModelSwitched { previous, current, duration_ms } => {

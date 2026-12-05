@@ -129,6 +129,7 @@ pub struct EnterpriseControlPlane {
     pub cognition_mesh: Arc<TokioMutex<CognitionMeshRouter>>,
     pub pgo_bolt_pipeline: Arc<ContinuousPgoBoltFeedbackPipeline>,
     pub telemetry_hub: Arc<TelemetryWebSocketHub>,
+    pub cognitive_substrate: Arc<crate::unified_cognitive_substrate::UnifiedCognitiveSubstrate>,
     pub latest_route_target: Arc<StdMutex<Option<String>>>,
     consumed_incident_nonces: StdMutex<HashSet<String>>,
 }
@@ -190,6 +191,7 @@ struct LevelUpSubsystems {
     cognition_mesh: Arc<TokioMutex<CognitionMeshRouter>>,
     pgo_bolt_pipeline: Arc<ContinuousPgoBoltFeedbackPipeline>,
     telemetry_hub: Arc<TelemetryWebSocketHub>,
+    cognitive_substrate: Arc<crate::unified_cognitive_substrate::UnifiedCognitiveSubstrate>,
     latest_route_target: Arc<StdMutex<Option<String>>>,
 }
 
@@ -260,6 +262,8 @@ struct DaemonCockpitControlHandler {
     warm_pool: Arc<PredictiveMicroVmWarmPool>,
     cognition_mesh: Arc<TokioMutex<CognitionMeshRouter>>,
     pgo_bolt_pipeline: Arc<ContinuousPgoBoltFeedbackPipeline>,
+    cognitive_substrate: Arc<crate::unified_cognitive_substrate::UnifiedCognitiveSubstrate>,
+    pid_governor: Arc<AdaptivePidCircuitBreaker>,
     latest_route_target: Arc<StdMutex<Option<String>>>,
 }
 
@@ -486,12 +490,33 @@ impl CockpitControlHandler for DaemonCockpitControlHandler {
                 }
             }
             "governor_override" => {
+                use hgb_core::adaptive_pid_circuit_breaker::CircuitState as OverrideCircuitState;
+                let release_override = req
+                    .param_bool(req.release_override, "release_override")
+                    .unwrap_or(false);
+                if release_override {
+                    pkt.cpu_governor_override = None;
+                    pkt.circuit_override_active = false;
+                }
                 let circuit_opt = req.param_str(&req.circuit_state, "circuit_state");
                 let gov_opt = req.param_str(&req.cpu_governor, "cpu_governor");
                 if let Some(c) = circuit_opt {
                     let up = c.to_ascii_uppercase();
-                    if matches!(up.as_str(), "CLOSED" | "HALF_OPEN" | "OPEN" | "RECOVERY") {
-                        pkt.neural_governor.circuit_state = up;
+                    let target_state = match up.as_str() {
+                        "CLOSED" => Some(OverrideCircuitState::Closed),
+                        "HALF_OPEN" => Some(OverrideCircuitState::HalfOpen),
+                        "OPEN" => Some(OverrideCircuitState::Open),
+                        "RECOVERY" => Some(OverrideCircuitState::Recovery),
+                        _ => None,
+                    };
+                    if let Some(cs) = target_state {
+                        let applied = self.pid_governor.force_operator_circuit_state(
+                            "__cockpit_global__",
+                            cs,
+                            (now_ms as f64) / 1000.0,
+                        );
+                        pkt.neural_governor.circuit_state = applied.as_str().to_string();
+                        pkt.circuit_override_active = true;
                     } else {
                         return CockpitControlAck {
                             ok: false,
@@ -504,17 +529,33 @@ impl CockpitControlHandler for DaemonCockpitControlHandler {
                     }
                 }
                 if let Some(g) = gov_opt {
-                    pkt.cpu_governor = g.to_string();
+                    let clean = g.trim().to_string();
+                    pkt.cpu_governor = clean.clone();
+                    pkt.cpu_governor_override = Some(clean);
+                    pkt.circuit_override_active = true;
                 }
                 (
                     true,
                     format!(
-                        "Daemon governor state updated: circuit={}, cpu_governor={}",
-                        pkt.neural_governor.circuit_state, pkt.cpu_governor
+                        "Daemon governor state updated: circuit={}, cpu_governor={}, override_active={}",
+                        pkt.neural_governor.circuit_state, pkt.cpu_governor, pkt.circuit_override_active
                     ),
                 )
             }
-            other => (false, format!("Unknown cockpit control action '{}'", other)),
+            other => {
+                if let Some((ok, msg)) = crate::unified_cognitive_substrate::handle_extended_cockpit_action(
+                    &self.cognitive_substrate,
+                    &self.cognition_mesh,
+                    &req,
+                    &mut pkt,
+                )
+                .await
+                {
+                    (ok, msg)
+                } else {
+                    (false, format!("Unknown cockpit control action '{}'", other))
+                }
+            }
         };
 
         let wp_metrics = self.warm_pool.unified_metrics();
@@ -615,6 +656,7 @@ fn init_level_up_subsystems(
     rt: &Path,
     power_platform: &Arc<PowerPlatformControlPlane>,
     warm_pool: &Arc<PredictiveMicroVmWarmPool>,
+    pid_governor: &Arc<AdaptivePidCircuitBreaker>,
 ) -> Result<LevelUpSubsystems> {
     let shm_channel = format!(
         "ecp_col_{}_{}",
@@ -712,6 +754,12 @@ fn init_level_up_subsystems(
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_TELEMETRY_WS_PORT);
 
+    let cognitive_substrate = Arc::new(
+        crate::unified_cognitive_substrate::UnifiedCognitiveSubstrate::new(
+            ws.to_path_buf(),
+            rt.to_path_buf(),
+        ),
+    );
     let handler = Arc::new(DaemonCockpitControlHandler {
         power_platform: Arc::clone(power_platform),
         mojo_governor: Arc::clone(&mojo_governor),
@@ -721,6 +769,8 @@ fn init_level_up_subsystems(
         warm_pool: Arc::clone(warm_pool),
         cognition_mesh: Arc::clone(&cognition_mesh),
         pgo_bolt_pipeline: Arc::clone(&pgo_bolt_pipeline),
+        cognitive_substrate: Arc::clone(&cognitive_substrate),
+        pid_governor: Arc::clone(pid_governor),
         latest_route_target: Arc::clone(&latest_route_target),
     });
     let telemetry_hub = Arc::new(
@@ -736,6 +786,7 @@ fn init_level_up_subsystems(
         cognition_mesh,
         pgo_bolt_pipeline,
         telemetry_hub,
+        cognitive_substrate,
         latest_route_target,
     })
 }
@@ -830,7 +881,7 @@ impl EnterpriseControlPlane {
         let pid_governor = Arc::new(AdaptivePidCircuitBreaker::new(CircuitBreakerConfig::default()));
         let (mpsc_telemetry_pipeline, wit_mediator, warm_pool) =
             init_hardening_subsystems(&ws, &rt, &firecracker_runner)?;
-        let level_up = init_level_up_subsystems(&ws, &rt, &power_platform, &warm_pool)?;
+        let level_up = init_level_up_subsystems(&ws, &rt, &power_platform, &warm_pool, &pid_governor)?;
 
         Ok(Self {
             workspace_root: ws,
@@ -856,6 +907,7 @@ impl EnterpriseControlPlane {
             cognition_mesh: level_up.cognition_mesh,
             pgo_bolt_pipeline: level_up.pgo_bolt_pipeline,
             telemetry_hub: level_up.telemetry_hub,
+            cognitive_substrate: level_up.cognitive_substrate,
             latest_route_target: level_up.latest_route_target,
             consumed_incident_nonces: StdMutex::new(HashSet::new()),
         })
@@ -892,7 +944,7 @@ impl EnterpriseControlPlane {
         let (mpsc_telemetry_pipeline, wit_mediator, warm_pool) =
             init_hardening_subsystems(&ws, &rt, &firecracker_runner)
                 .expect("init hardening subsystems");
-        let level_up = init_level_up_subsystems(&ws, &rt, &power_platform, &warm_pool)
+        let level_up = init_level_up_subsystems(&ws, &rt, &power_platform, &warm_pool, &pid_governor)
             .expect("init level-up subsystems");
 
         Self {
@@ -919,9 +971,18 @@ impl EnterpriseControlPlane {
             cognition_mesh: level_up.cognition_mesh,
             pgo_bolt_pipeline: level_up.pgo_bolt_pipeline,
             telemetry_hub: level_up.telemetry_hub,
+            cognitive_substrate: level_up.cognitive_substrate,
             latest_route_target: level_up.latest_route_target,
             consumed_incident_nonces: StdMutex::new(HashSet::new()),
         }
+    }
+
+    /// Attaches the daemon's active lock-free `ZeroCopyIpcTransport`.
+    pub fn attach_zero_copy_transport(
+        &self,
+        transport: Arc<crate::zero_copy_ipc::ZeroCopyIpcTransport>,
+    ) {
+        self.cognitive_substrate.attach_zero_copy_transport(transport);
     }
 
     /// Replaces the tiered eviction daemon configuration (useful for test scan roots & thresholds).
@@ -942,7 +1003,9 @@ impl EnterpriseControlPlane {
 
         let pmu = RealHostPmuSampler::sample_host_pmu();
         pkt.cpu_pkg_temp_c = pmu.cpu_temp_c as f32;
-        if !pmu.cpu_governor.is_empty() {
+        if let Some(ref ovr) = pkt.cpu_governor_override {
+            pkt.cpu_governor = ovr.clone();
+        } else if !pmu.cpu_governor.is_empty() {
             pkt.cpu_governor = pmu.cpu_governor.clone();
         }
         pkt.pgo_bolt_pmu.icache_miss_pct = pmu.icache_miss_rate_pct;
@@ -988,6 +1051,17 @@ impl EnterpriseControlPlane {
                 latest_route_target: self.latest_route_target.lock().ok().and_then(|g| g.clone()),
             };
         }
+
+        let substrate_snap = self
+            .cognitive_substrate
+            .snapshot_hud_states(&self.cognition_mesh, &self.pid_governor)
+            .await;
+        pkt.spsc_mpmc = substrate_snap.spsc_mpmc;
+        pkt.predictive_hysteresis = substrate_snap.predictive_hysteresis;
+        pkt.tiered_exec = substrate_snap.tiered_exec;
+        pkt.vector_fabric = substrate_snap.vector_fabric;
+        pkt.bft_consensus = substrate_snap.bft_consensus;
+        pkt.intent_to_wit = substrate_snap.intent_to_wit;
 
         let _ = self.telemetry_hub.broadcast_update(pkt.clone()).await;
         pkt
@@ -1465,6 +1539,7 @@ fn default_auto_prune_threshold() -> u8 {
 /// MCP (OpenAPI 3.1 / GraphQL), eBPF/AF_XDP Mesh, Zero-Copy Canonical ABI Mojo NPU,
 /// EWMA Predictive PID Governor, and Part A/B/C Super-Integration endpoints.
 pub fn create_enterprise_control_plane_router(enterprise: Arc<EnterpriseControlPlane>) -> Router {
+    let enterprise_for_routes = Arc::clone(&enterprise);
     Router::new()
         // MS Power Platform Control Plane endpoints (Legacy + Section A + Part A)
         .route("/api/v1/power-platform/nl-query", post(handle_power_platform_nl_query))
@@ -1613,6 +1688,10 @@ pub fn create_enterprise_control_plane_router(enterprise: Arc<EnterpriseControlP
         .route("/api/v1/cockpit/snapshot", get(handle_cockpit_snapshot))
         .route("/api/v1/cockpit/control", post(handle_cockpit_control_bridge))
         .with_state(enterprise)
+        .merge(Arc::clone(&enterprise_for_routes.telemetry_hub).pwa_cockpit_routes())
+        .merge(crate::unified_cognitive_substrate::unified_cognitive_routes(
+            Arc::clone(&enterprise_for_routes),
+        ))
 }
 
 /// Spawns a dedicated standalone HTTP server for the Enterprise Control Plane.

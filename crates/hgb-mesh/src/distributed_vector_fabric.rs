@@ -1013,6 +1013,39 @@ impl LanceDbShard {
         let map = self.records.read().unwrap_or_else(|e| e.into_inner());
         map.values().cloned().collect()
     }
+
+    /// Merges a `ShardRebalanceDelta` into this LanceDB shard using monotonic Lamport LWW conflict resolution.
+    pub fn apply_rebalance_delta(&self, delta: &ShardRebalanceDelta) -> Result<usize> {
+        let mut changed = 0usize;
+        {
+            let mut map = self.records.write().unwrap_or_else(|e| e.into_inner());
+            for rec in &delta.records {
+                if rec.vector.len() != self.dimension {
+                    return Err(VectorFabricError::DimensionMismatch {
+                        expected: self.dimension,
+                        actual: rec.vector.len(),
+                    });
+                }
+                match map.get(&rec.id) {
+                    Some(existing) => {
+                        let winner = VectorFabricQuorum::resolve_conflict(existing, rec);
+                        if &winner != existing {
+                            map.insert(rec.id.clone(), winner);
+                            changed += 1;
+                        }
+                    }
+                    None => {
+                        map.insert(rec.id.clone(), rec.clone());
+                        changed += 1;
+                    }
+                }
+            }
+        }
+        if changed > 0 {
+            self.persist_active_fragment()?;
+        }
+        Ok(changed)
+    }
 }
 
 // ==============================================================================
@@ -1297,6 +1330,110 @@ impl MeshVectorShardRouter {
 
     pub fn ring_size(&self) -> usize {
         self.ring.len()
+    }
+
+    /// Exports populated `ShardRebalanceDelta` entries containing all `local_records` whose
+    /// consistent-hash replica set includes `target_node_id`.
+    pub fn export_rebalance_delta(
+        &self,
+        local_node_id: &str,
+        target_node_id: &str,
+        local_records: &[VectorRecord],
+    ) -> Result<Vec<ShardRebalanceDelta>> {
+        if self.ring.is_empty() {
+            return Err(VectorFabricError::RingEmpty);
+        }
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+
+        let mut moving_records = Vec::new();
+        let mut min_token = u64::MAX;
+        let mut max_token = 0u64;
+
+        for rec in local_records {
+            let key = if rec.id.is_empty() {
+                rec.compute_content_key()
+            } else {
+                rec.id.clone()
+            };
+            let replicas = self.route_key_replicas(&key, self.replication_factor)?;
+            if replicas.iter().any(|r| r == target_node_id) {
+                let tok = blake3_hash_u64(key.as_bytes());
+                min_token = min_token.min(tok);
+                max_token = max_token.max(tok);
+                moving_records.push(rec.clone());
+            }
+        }
+
+        if moving_records.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        Ok(vec![ShardRebalanceDelta {
+            delta_id: format!("reb-{}-{}-{}", local_node_id, target_node_id, now_ms),
+            source_node_id: local_node_id.to_string(),
+            target_node_id: target_node_id.to_string(),
+            shard_id: format!("shard-{}-to-{}", local_node_id, target_node_id),
+            token_range_start: min_token,
+            token_range_end: max_token,
+            records: moving_records,
+            created_at_epoch_ms: now_ms,
+        }])
+    }
+
+    /// Exports populated `ShardRebalanceDelta` batches across all remote peer nodes that should
+    /// hold replicas of `local_records` under the current consistent-hash ring.
+    pub fn export_rebalance_deltas_for_records(
+        &self,
+        local_node_id: &str,
+        local_records: &[VectorRecord],
+    ) -> Result<Vec<ShardRebalanceDelta>> {
+        if self.ring.is_empty() {
+            return Err(VectorFabricError::RingEmpty);
+        }
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+
+        let mut grouped: HashMap<String, (u64, u64, Vec<VectorRecord>)> = HashMap::new();
+        for rec in local_records {
+            let key = if rec.id.is_empty() {
+                rec.compute_content_key()
+            } else {
+                rec.id.clone()
+            };
+            let tok = blake3_hash_u64(key.as_bytes());
+            let replicas = self.route_key_replicas(&key, self.replication_factor)?;
+            for target in replicas {
+                if target == local_node_id {
+                    continue;
+                }
+                let entry = grouped.entry(target).or_insert((u64::MAX, 0u64, Vec::new()));
+                entry.0 = entry.0.min(tok);
+                entry.1 = entry.1.max(tok);
+                entry.2.push(rec.clone());
+            }
+        }
+
+        let mut deltas = Vec::with_capacity(grouped.len());
+        for (target_node_id, (min_tok, max_tok, recs)) in grouped {
+            deltas.push(ShardRebalanceDelta {
+                delta_id: format!("reb-{}-{}-{}", local_node_id, target_node_id, now_ms),
+                source_node_id: local_node_id.to_string(),
+                target_node_id: target_node_id.clone(),
+                shard_id: format!("shard-{}-to-{}", local_node_id, target_node_id),
+                token_range_start: min_tok,
+                token_range_end: max_tok,
+                records: recs,
+                created_at_epoch_ms: now_ms,
+            });
+        }
+        Ok(deltas)
     }
 }
 
@@ -1973,5 +2110,35 @@ mod tests {
 
         let cos_q8 = q.cosine_similarity_q8(&q);
         assert!(cos_q8 > 0.999);
+    }
+
+    #[test]
+    fn test_export_and_apply_shard_rebalance_delta_populates_records() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let shard_a = LanceDbShard::open_or_create(dir_a.path(), "shard-a", 4, DistanceMetric::Cosine).unwrap();
+        let shard_b = LanceDbShard::open_or_create(dir_b.path(), "shard-b", 4, DistanceMetric::Cosine).unwrap();
+
+        let mut router = MeshVectorShardRouter::new(32, 2);
+        router.add_node(MeshNodeInfo::new("node-a", "peer-a", "127.0.0.1:9101"));
+
+        let mut records = Vec::new();
+        for i in 0..12 {
+            let rec = VectorRecord::new(format!("vec-reb-{i:02}"), vec![1.0, i as f32 * 0.1, 0.0, 0.0])
+                .with_text(format!("rebalance sample {i}"))
+                .with_lamport(10 + i as u64);
+            shard_a.insert(rec.clone()).unwrap();
+            records.push(rec);
+        }
+
+        // Node-b joins
+        router.add_node(MeshNodeInfo::new("node-b", "peer-b", "127.0.0.1:9102"));
+        let deltas = router.export_rebalance_delta("node-a", "node-b", &records).unwrap();
+        assert!(!deltas.is_empty());
+        assert!(!deltas[0].records.is_empty());
+
+        let applied = shard_b.apply_rebalance_delta(&deltas[0]).unwrap();
+        assert_eq!(applied, deltas[0].records.len());
+        assert_eq!(shard_b.count(), deltas[0].records.len());
     }
 }

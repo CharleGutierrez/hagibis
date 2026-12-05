@@ -45,6 +45,7 @@ ratatui = "0.29"
 qrcode = { version = "0.14", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+wit-parser = "0.13.2"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

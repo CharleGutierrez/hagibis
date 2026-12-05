@@ -8,13 +8,18 @@
 //! - **Optimization Manifest Generator**: Computes performance deltas, speedup multipliers, and emits `pgo_optimization_manifest.json`.
 //! - **Nightly Benchmark Automation Runner**: Closed-loop runner executing real computational and agent workloads to validate performance gains.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
 
 use crate::simd_vectorizer::{
@@ -941,5 +946,523 @@ impl NightlyBenchmarkRunner {
         manifest.save_to_file(&config.output_manifest_path)?;
 
         Ok(manifest)
+    }
+}
+
+// ==============================================================================
+// 8. Continuous Compiler Feedback Bridge (Intent-to-WIT <-> PGO-BOLT Cron)
+// ==============================================================================
+
+pub const DEFAULT_PGO_BRIDGE_JSON: &str = "/tmp/hgb_microvm_dynamic_allocation.json";
+
+static BRIDGE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Real compilation pass telemetry emitted by `IntentToWitCompiler` or JIT pipelines.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CompilerPassProfileRecord {
+    pub timestamp_epoch_secs: u64,
+    pub component_name: String,
+    pub backend: String,
+    pub compile_duration_us: u64,
+    pub compile_duration_ms: u64,
+    pub wasm_size_bytes: usize,
+    pub wit_healing_iterations: usize,
+    pub zig_healing_iterations: usize,
+    pub self_healing_iterations: usize,
+    pub cache_hit: bool,
+    pub exported_function_count: usize,
+    pub instruction_hotspots: Vec<ProfiledFunctionMetric>,
+    pub icache_miss_estimate_pct: f64,
+    pub p99_latency_ms: f64,
+    pub blake3_hash: String,
+}
+
+/// Top hotspot function entry formatted for `WorkloadMetricParser::parse_telemetry_bridge`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CompileFeedbackTopFunction {
+    pub function_name: String,
+    pub call_count: u64,
+    pub total_cpu_cycles: u64,
+    pub branch_mispredictions: u64,
+    pub icache_misses: u64,
+}
+
+/// Persisted JSON telemetry snapshot compatible with `TELEMETRY_BRIDGE_JSON` in
+/// `scripts/pgo-bolt-continuous-cron.sh` and `WorkloadMetricParser::parse_telemetry_bridge`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CompileFeedbackTelemetryPacket {
+    pub schema_version: String,
+    pub timestamp_epoch_secs: u64,
+    pub cpu_governor: String,
+    pub p99_latency_ms: f64,
+    pub queue_depth: u64,
+    pub active_workers: u32,
+    pub icache_miss_rate_pct: f64,
+    pub branch_miss_rate_pct: f64,
+    pub total_compiles: u64,
+    pub total_self_healing_iterations: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub total_wasm_bytes: u64,
+    pub top_functions: Vec<CompileFeedbackTopFunction>,
+    pub recent_passes: Vec<CompilerPassProfileRecord>,
+    pub synthesized_config: SynthesizedCompilerConfig,
+}
+
+#[derive(Debug, Default)]
+struct FeedbackBridgeInner {
+    passes: Vec<CompilerPassProfileRecord>,
+    seen_artifacts: HashSet<(String, String)>,
+    total_self_healing_iterations: u64,
+    cache_hits: u64,
+    cache_misses: u64,
+    total_wasm_bytes: u64,
+}
+
+/// Thread-safe continuous feedback collector bridging real compiler passes to the
+/// PGO/BOLT optimization synthesizer and `scripts/pgo-bolt-continuous-cron.sh`.
+#[derive(Debug)]
+pub struct ContinuousPgoCompilerFeedbackBridge {
+    bridge_json_path: PathBuf,
+    state_dir: PathBuf,
+    inner: Arc<RwLock<FeedbackBridgeInner>>,
+}
+
+impl Default for ContinuousPgoCompilerFeedbackBridge {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ContinuousPgoCompilerFeedbackBridge {
+    /// Creates a bridge using `HGB_PGO_BRIDGE_JSON` (or `/tmp/hgb_microvm_dynamic_allocation.json`)
+    /// and `HGB_PGO_STATE_DIR` (or `<temp_dir>/hgb_pgo_compiler_state`).
+    pub fn new() -> Self {
+        let bridge_json_path = std::env::var("HGB_PGO_BRIDGE_JSON")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_PGO_BRIDGE_JSON));
+
+        let state_dir = std::env::var("HGB_PGO_STATE_DIR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("hgb_pgo_compiler_state"));
+
+        Self {
+            bridge_json_path,
+            state_dir,
+            inner: Arc::new(RwLock::new(FeedbackBridgeInner::default())),
+        }
+    }
+
+    /// Creates a bridge writing snapshots to `bridge_json_path` and isolating cron state alongside it.
+    pub fn with_bridge_path(bridge_json_path: impl Into<PathBuf>) -> Self {
+        let bridge_path = bridge_json_path.into();
+        let state_dir = bridge_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join(".hgb_pgo_state"))
+            .unwrap_or_else(|| std::env::temp_dir().join("hgb_pgo_compiler_state"));
+
+        Self::with_paths(bridge_path, state_dir)
+    }
+
+    /// Creates a bridge with explicit isolated `bridge_json_path` and `state_dir`.
+    pub fn with_paths(
+        bridge_json_path: impl Into<PathBuf>,
+        state_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            bridge_json_path: bridge_json_path.into(),
+            state_dir: state_dir.into(),
+            inner: Arc::new(RwLock::new(FeedbackBridgeInner::default())),
+        }
+    }
+
+    pub fn bridge_json_path(&self) -> &Path {
+        &self.bridge_json_path
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    /// Returns `true` if `(component_name, blake3_hash)` has already been recorded in this bridge.
+    pub fn has_seen_artifact(&self, component_name: &str, blake3_hash: &str) -> bool {
+        self.inner
+            .read()
+            .map(|g| {
+                g.seen_artifacts
+                    .contains(&(component_name.to_string(), blake3_hash.to_string()))
+            })
+            .unwrap_or(false)
+    }
+
+    /// Returns total recorded compilation passes.
+    pub fn total_recorded_passes(&self) -> u64 {
+        self.inner
+            .read()
+            .map(|g| g.passes.len() as u64)
+            .unwrap_or(0)
+    }
+
+    /// Returns a cloned list of all recorded compilation pass profiles.
+    pub fn recorded_passes(&self) -> Vec<CompilerPassProfileRecord> {
+        self.inner
+            .read()
+            .map(|g| g.passes.clone())
+            .unwrap_or_default()
+    }
+
+    /// Records a real compilation pass, updates hotspot classification, and atomically persists
+    /// the updated `CompileFeedbackTelemetryPacket` JSON snapshot to `bridge_json_path`.
+    pub fn record_compile_pass(
+        &self,
+        mut record: CompilerPassProfileRecord,
+    ) -> Result<CompileFeedbackTelemetryPacket, PgoFeedbackError> {
+        let packet = {
+            let mut inner = self.inner.write().map_err(|_| {
+                PgoFeedbackError::SynthesisError(
+                    "PGO feedback bridge RwLock poisoned".to_string(),
+                )
+            })?;
+
+            let artifact_key = (record.component_name.clone(), record.blake3_hash.clone());
+            let already_seen = !record.blake3_hash.is_empty()
+                && inner.seen_artifacts.contains(&artifact_key);
+            if already_seen && !record.cache_hit {
+                record.cache_hit = true;
+            }
+            if !record.blake3_hash.is_empty() {
+                inner.seen_artifacts.insert(artifact_key);
+            }
+
+            if record.cache_hit {
+                inner.cache_hits += 1;
+            } else {
+                inner.cache_misses += 1;
+            }
+            inner.total_self_healing_iterations += record.self_healing_iterations as u64;
+            inner.total_wasm_bytes += record.wasm_size_bytes as u64;
+            inner.passes.push(record);
+
+            Self::build_packet_locked(&inner)
+        };
+
+        self.write_packet_atomic(&packet)?;
+        Ok(packet)
+    }
+
+    /// Returns the current `CompileFeedbackTelemetryPacket` snapshot without mutating state.
+    pub fn snapshot_packet(&self) -> CompileFeedbackTelemetryPacket {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::build_packet_locked(&inner)
+    }
+
+    /// Atomically persists the current telemetry snapshot to `bridge_json_path`.
+    pub fn persist_snapshot(&self) -> Result<PathBuf, PgoFeedbackError> {
+        let packet = self.snapshot_packet();
+        self.write_packet_atomic(&packet)?;
+        Ok(self.bridge_json_path.clone())
+    }
+
+    /// Synthesizes PGO/BOLT compiler optimization flags directly from recorded compiler hotspots.
+    pub fn synthesize_compiler_config(&self) -> SynthesizedCompilerConfig {
+        self.snapshot_packet().synthesized_config
+    }
+
+    /// Executes `scripts/pgo-bolt-continuous-cron.sh --once --json [--dry-run] [--force]`
+    /// with isolated `HGB_STATE_DIR`, `HGB_CRON_LOCK`, and `TELEMETRY_BRIDGE_JSON` environment
+    /// variables, and returns the parsed JSON response containing `decision`, `telemetry`,
+    /// and `toolchain`.
+    pub fn trigger_cron_feedback_pass(
+        &self,
+        script_path: Option<&Path>,
+        dry_run: bool,
+        force: bool,
+    ) -> Result<Value, PgoFeedbackError> {
+        self.persist_snapshot()?;
+
+        let resolved_script = match script_path {
+            Some(p) => p.to_path_buf(),
+            None => {
+                let manifest_script = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../scripts/pgo-bolt-continuous-cron.sh");
+                if manifest_script.exists() {
+                    manifest_script
+                } else {
+                    PathBuf::from("scripts/pgo-bolt-continuous-cron.sh")
+                }
+            }
+        };
+
+        if !resolved_script.exists() {
+            return Err(PgoFeedbackError::VerificationFailed(format!(
+                "PGO continuous cron script not found at '{}'",
+                resolved_script.display()
+            )));
+        }
+
+        fs::create_dir_all(&self.state_dir)?;
+        let shadow_dir = self.state_dir.join("shadow");
+        fs::create_dir_all(&shadow_dir)?;
+
+        let mut cmd = Command::new("bash");
+        cmd.arg(&resolved_script).arg("--once").arg("--json");
+        if dry_run {
+            cmd.arg("--dry-run");
+        }
+        if force {
+            cmd.arg("--force");
+        }
+
+        cmd.env("HGB_STATE_DIR", &self.state_dir)
+            .env(
+                "LAST_PGO_STATE_FILE",
+                self.state_dir.join("last_pgo_state.json"),
+            )
+            .env("AUDIT_LOG", self.state_dir.join("continuous_pgo_audit.log"))
+            .env("SHADOW_BUILD_DIR", &shadow_dir)
+            .env("HGB_CRON_LOCK", self.state_dir.join("cron.lock"))
+            .env("TELEMETRY_BRIDGE_JSON", &self.bridge_json_path)
+            .env("HGB_PGO_FAST_TEST", "true");
+
+        let output = cmd.output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            return Err(PgoFeedbackError::VerificationFailed(format!(
+                "pgo-bolt-continuous-cron.sh failed (code {:?}): {}{}",
+                output.status.code(),
+                stderr,
+                stdout
+            )));
+        }
+
+        let stdout_str = String::from_utf8_lossy(&output.stdout);
+        let mut parsed: Value = serde_json::from_str(stdout_str.trim()).map_err(|e| {
+            PgoFeedbackError::ParseError(format!(
+                "Failed parsing JSON from '{}': {} (raw: {})",
+                resolved_script.display(),
+                e,
+                stdout_str
+            ))
+        })?;
+
+        let decision = parsed
+            .get("decision")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+            .or_else(|| {
+                parsed
+                    .get("evaluation")
+                    .and_then(|e| e.get("decision"))
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string)
+            })
+            .ok_or_else(|| {
+                PgoFeedbackError::ParseError(
+                    "Cron JSON response missing evaluation.decision".to_string(),
+                )
+            })?;
+
+        if parsed.get("telemetry").is_none() || parsed.get("toolchain").is_none() {
+            return Err(PgoFeedbackError::ParseError(
+                "Cron JSON response missing required 'telemetry' or 'toolchain' section"
+                    .to_string(),
+            ));
+        }
+
+        if let Some(obj) = parsed.as_object_mut() {
+            obj.entry("decision".to_string())
+                .or_insert_with(|| Value::String(decision));
+        }
+
+        Ok(parsed)
+    }
+
+    fn write_packet_atomic(
+        &self,
+        packet: &CompileFeedbackTelemetryPacket,
+    ) -> Result<(), PgoFeedbackError> {
+        if let Some(parent) = self.bridge_json_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let json_str = serde_json::to_string_pretty(packet)?;
+        let seq = BRIDGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            ".{}.tmp.{}.{}",
+            self.bridge_json_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("pgo_bridge.json"),
+            std::process::id(),
+            seq
+        );
+        let tmp_path = self
+            .bridge_json_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join(&tmp_name))
+            .unwrap_or_else(|| PathBuf::from(&tmp_name));
+
+        {
+            let mut file = File::create(&tmp_path)?;
+            file.write_all(json_str.as_bytes())?;
+            file.sync_all()?;
+        }
+        fs::rename(&tmp_path, &self.bridge_json_path)?;
+        Ok(())
+    }
+
+    fn build_packet_locked(inner: &FeedbackBridgeInner) -> CompileFeedbackTelemetryPacket {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let cpu_governor = fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "performance".to_string());
+
+        let active_workers = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(4);
+
+        let mut latencies: Vec<f64> = inner
+            .passes
+            .iter()
+            .map(|p| {
+                let dur_ms = (p.compile_duration_us as f64) / 1000.0;
+                p.p99_latency_ms.max(dur_ms)
+            })
+            .collect();
+        latencies.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p99_latency_ms = if latencies.is_empty() {
+            0.0
+        } else {
+            let idx = ((latencies.len() as f64) * 0.99).ceil() as usize;
+            latencies[idx.saturating_sub(1).min(latencies.len() - 1)]
+        };
+
+        // Aggregate hotspot functions by name across all recorded passes
+        let mut fn_agg: std::collections::BTreeMap<String, ProfiledFunctionMetric> =
+            std::collections::BTreeMap::new();
+        for pass in &inner.passes {
+            for hf in &pass.instruction_hotspots {
+                let entry = fn_agg
+                    .entry(hf.function_name.clone())
+                    .or_insert_with(|| ProfiledFunctionMetric::new(&hf.function_name, 0, 0));
+                entry.call_count = entry.call_count.saturating_add(hf.call_count);
+                entry.cpu_cycles = entry.cpu_cycles.saturating_add(hf.cpu_cycles);
+                entry.branch_mispredictions = entry
+                    .branch_mispredictions
+                    .saturating_add(hf.branch_mispredictions);
+                entry.branch_count = entry.branch_count.saturating_add(hf.branch_count);
+                entry.icache_misses = entry.icache_misses.saturating_add(hf.icache_misses);
+                entry.dcache_misses = entry.dcache_misses.saturating_add(hf.dcache_misses);
+                entry.is_loop_heavy |= hf.is_loop_heavy;
+                entry.is_simd_candidate |= hf.is_simd_candidate;
+                entry.recompute_hotness_score();
+            }
+        }
+
+        let mut aggregated_hot_funcs: Vec<ProfiledFunctionMetric> = fn_agg.into_values().collect();
+        aggregated_hot_funcs.sort_by(|a, b| {
+            b.hotness_score
+                .partial_cmp(&a.hotness_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let icache_miss_rate_pct = if inner.passes.is_empty() {
+            2.0
+        } else {
+            let sum: f64 = inner.passes.iter().map(|p| p.icache_miss_estimate_pct).sum();
+            (sum / (inner.passes.len() as f64)).clamp(1.0, 50.0)
+        };
+
+        let total_branches: u64 = aggregated_hot_funcs.iter().map(|f| f.branch_count).sum();
+        let total_branch_misses: u64 = aggregated_hot_funcs
+            .iter()
+            .map(|f| f.branch_mispredictions)
+            .sum();
+        let branch_miss_rate_pct = if total_branches > 0 {
+            (total_branch_misses as f64 / total_branches as f64) * 100.0
+        } else if inner.total_self_healing_iterations > 0 {
+            6.5
+        } else {
+            2.5
+        };
+
+        let total_cycles: u64 = aggregated_hot_funcs.iter().map(|f| f.cpu_cycles).sum();
+        let workload_metrics = WorkloadProfileMetrics {
+            timestamp_epoch_secs: now,
+            workload_name: "intent_to_wit_continuous_compiler".to_string(),
+            target_binary: "hgbd".to_string(),
+            total_samples: inner.passes.len() as u64 * 100,
+            total_cycles,
+            total_instructions: total_cycles.saturating_mul(2),
+            ipc: 1.5,
+            l1_icache_miss_rate_pct: icache_miss_rate_pct,
+            l1_dcache_miss_rate_pct: 2.8,
+            branch_miss_rate_pct,
+            p99_latency_ms,
+            throughput_ops_per_sec: if p99_latency_ms > 0.0 {
+                (1000.0 / p99_latency_ms).max(1.0)
+            } else {
+                1000.0
+            },
+            hot_functions: aggregated_hot_funcs.clone(),
+        };
+
+        let classified =
+            HotPathDetector::detect_and_classify(&workload_metrics, &HotPathThresholds::default());
+        let synthesized_config =
+            OptimizationPassSynthesizer::synthesize(&classified, Some(&workload_metrics), None);
+
+        let top_functions = aggregated_hot_funcs
+            .iter()
+            .take(16)
+            .map(|f| CompileFeedbackTopFunction {
+                function_name: f.function_name.clone(),
+                call_count: f.call_count,
+                total_cpu_cycles: f.cpu_cycles,
+                branch_mispredictions: f.branch_mispredictions,
+                icache_misses: f.icache_misses,
+            })
+            .collect();
+
+        let recent_start = inner.passes.len().saturating_sub(16);
+        let recent_passes = inner.passes[recent_start..].to_vec();
+
+        CompileFeedbackTelemetryPacket {
+            schema_version: "v1".to_string(),
+            timestamp_epoch_secs: now,
+            cpu_governor,
+            p99_latency_ms,
+            queue_depth: (inner.passes.len() as u64) + inner.total_self_healing_iterations,
+            active_workers,
+            icache_miss_rate_pct,
+            branch_miss_rate_pct,
+            total_compiles: inner.passes.len() as u64,
+            total_self_healing_iterations: inner.total_self_healing_iterations,
+            cache_hits: inner.cache_hits,
+            cache_misses: inner.cache_misses,
+            total_wasm_bytes: inner.total_wasm_bytes,
+            top_functions,
+            recent_passes,
+            synthesized_config,
+        }
     }
 }

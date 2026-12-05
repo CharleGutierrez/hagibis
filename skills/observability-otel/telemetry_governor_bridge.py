@@ -36,8 +36,9 @@ import zlib
 import subprocess
 import threading
 import ctypes
+from collections import deque
 from dataclasses import dataclass, field, asdict
-from typing import Dict, List, Optional, Tuple, Any, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Any, Union
 
 # ==============================================================================
 # Configuration Thresholds & Constants
@@ -865,6 +866,26 @@ class MojoGovernorBridge:
 
             if hasattr(self._lib, "hgb_mojo_governor_status"):
                 self._lib.hgb_mojo_governor_status.restype = ctypes.c_int
+
+            if hasattr(self._lib, "hgb_mojo_governor_ar_hysteresis_step"):
+                ar_fn = self._lib.hgb_mojo_governor_ar_hysteresis_step
+                ar_fn.argtypes = [
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_int32,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_int32,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.POINTER(ctypes.c_double),
+                ]
+                ar_fn.restype = ctypes.c_int32
         except Exception:
             self._lib = None
 
@@ -968,6 +989,1255 @@ class MojoGovernorBridge:
         return p + integ + d, integ
 
 
+def _discover_mojo_so(
+    lib_filename: str,
+    env_var: str,
+    required_symbol: str,
+    explicit_path: Optional[str] = None,
+) -> Tuple[Optional[ctypes.CDLL], Optional[str]]:
+    candidates: List[str] = []
+    if explicit_path is not None:
+        candidates = [explicit_path]
+    else:
+        if env_var in os.environ:
+            candidates.append(os.environ[env_var])
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        candidates.extend([
+            f"/var/tmp/hagibis-target/release/{lib_filename}",
+            f"/home/toshiba/hagibis/target/release/{lib_filename}",
+            f"/var/tmp/hagibis-target/debug/{lib_filename}",
+            os.path.join(repo_root, "target", "release", lib_filename),
+            os.path.join(repo_root, "target", "debug", lib_filename),
+            lib_filename,
+        ])
+
+    for c in candidates:
+        if c and (os.path.exists(c) or c == lib_filename):
+            try:
+                loaded = ctypes.CDLL(c)
+                if hasattr(loaded, required_symbol):
+                    return loaded, c
+            except Exception:
+                continue
+    return None, None
+
+
+class ShmMojoSpscBridge:
+    """
+    Zero-copy POSIX shared-memory SPSC ring buffer (/dev/shm with /tmp fallback)
+    bound via ctypes directly to `libhgb_mojo_npu.so`:
+      - `hgb_mojo_npu_shm_spsc_consume_and_route`
+      - `hgb_mojo_npu_omniroute_pareto_score`
+
+    Binary SHM layout:
+      +0:   write_idx (u64, 64-byte cache-padded)
+      +64:  read_idx  (u64, 64-byte cache-padded)
+      +128: slots[slot_idx * slot_stride]:
+            [seq: u64, metric_kind: u32, len_f32: u32, reserved: u64, payload f32...]
+    """
+    WRITE_IDX_OFFSET = 0
+    READ_IDX_OFFSET = 64
+    SLOTS_OFFSET = 128
+    SLOT_HEADER_SIZE = 24
+    FNV1A_OFFSET_BASIS = 0xCBF29CE484222325
+    FNV1A_PRIME = 0x100000001B3
+
+    def __init__(
+        self,
+        path: Optional[str] = None,
+        capacity: int = 64,
+        max_dim: int = 16,
+        lib_path: Optional[str] = None,
+        force_fallback: bool = False,
+        unlink_on_close: bool = False,
+    ):
+        self.capacity = max(1, int(capacity))
+        self.max_dim = max(1, int(max_dim))
+        self.slot_stride = ((self.SLOT_HEADER_SIZE + self.max_dim * 4 + 63) // 64) * 64
+        self.total_size = self.SLOTS_OFFSET + self.capacity * self.slot_stride
+        self.unlink_on_close = bool(unlink_on_close)
+
+        if path:
+            self.path = path
+        elif os.path.exists("/dev/shm") and os.access("/dev/shm", os.W_OK):
+            self.path = "/dev/shm/hgb_otel_mojo_spsc.ring"
+        else:
+            self.path = "/tmp/hgb_otel_mojo_spsc.ring"
+
+        self.file = None
+        self.mm = None
+        self._init_mmap()
+
+        self._lib = None
+        self._lib_path = None
+        self._has_spsc_consume = False
+        self._has_omniroute_pareto = False
+        if not force_fallback:
+            self._lib, self._lib_path = _discover_mojo_so(
+                "libhgb_mojo_npu.so",
+                "HGB_MOJO_NPU_LIB_PATH",
+                "hgb_mojo_npu_shm_spsc_consume_and_route",
+                explicit_path=lib_path,
+            )
+            if self._lib is not None:
+                self._setup_bindings()
+
+    def _init_mmap(self):
+        os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+        fresh = not os.path.exists(self.path) or os.path.getsize(self.path) < self.total_size
+        if fresh:
+            with open(self.path, "wb") as f:
+                f.seek(self.total_size - 1)
+                f.write(b"\0")
+
+        self.file = open(self.path, "r+b")
+        self.mm = mmap.mmap(self.file.fileno(), self.total_size)
+        if fresh:
+            self.reset()
+
+    def _setup_bindings(self):
+        try:
+            if hasattr(self._lib, "hgb_mojo_npu_shm_spsc_consume_and_route"):
+                fn = self._lib.hgb_mojo_npu_shm_spsc_consume_and_route
+                fn.argtypes = [
+                    ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.c_uint64,
+                    ctypes.c_uint64,
+                    ctypes.POINTER(ctypes.c_float),
+                    ctypes.c_int32,
+                    ctypes.c_int32,
+                    ctypes.POINTER(ctypes.c_uint64),
+                    ctypes.POINTER(ctypes.c_int32),
+                    ctypes.POINTER(ctypes.c_float),
+                    ctypes.POINTER(ctypes.c_uint64),
+                ]
+                fn.restype = ctypes.c_int32
+                self._has_spsc_consume = True
+
+            if hasattr(self._lib, "hgb_mojo_npu_omniroute_pareto_score"):
+                pfn = self._lib.hgb_mojo_npu_omniroute_pareto_score
+                pfn.argtypes = [
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_int32,
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_int32,
+                    ctypes.c_double,
+                    ctypes.POINTER(ctypes.c_double),
+                ]
+                pfn.restype = ctypes.c_int32
+                self._has_omniroute_pareto = True
+        except Exception:
+            self._lib = None
+            self._has_spsc_consume = False
+            self._has_omniroute_pareto = False
+
+    @property
+    def is_available(self) -> bool:
+        return self._lib is not None and self._has_spsc_consume
+
+    @property
+    def has_omniroute_pareto(self) -> bool:
+        return self._lib is not None and self._has_omniroute_pareto
+
+    @property
+    def loaded_path(self) -> Optional[str]:
+        return self._lib_path
+
+    def reset(self):
+        if self.mm is not None:
+            struct.pack_into("<Q", self.mm, self.WRITE_IDX_OFFSET, 0)
+            struct.pack_into("<Q", self.mm, self.READ_IDX_OFFSET, 0)
+
+    def get_write_idx(self) -> int:
+        return struct.unpack_from("<Q", self.mm, self.WRITE_IDX_OFFSET)[0]
+
+    def get_read_idx(self) -> int:
+        return struct.unpack_from("<Q", self.mm, self.READ_IDX_OFFSET)[0]
+
+    def unread_count(self) -> int:
+        return max(0, self.get_write_idx() - self.get_read_idx())
+
+    def push_vector(
+        self,
+        vector: Sequence[float],
+        metric_kind: int = 0,
+        reserved: int = 0,
+    ) -> Optional[int]:
+        n = len(vector)
+        if n == 0 or n > self.max_dim:
+            raise ValueError(f"Vector dim {n} out of bounds [1, {self.max_dim}]")
+
+        write_idx = self.get_write_idx()
+        read_idx = self.get_read_idx()
+        if (write_idx - read_idx) >= self.capacity:
+            return None
+
+        slot_idx = write_idx % self.capacity
+        slot_offset = self.SLOTS_OFFSET + slot_idx * self.slot_stride
+        struct.pack_into(
+            "<QIIQ",
+            self.mm,
+            slot_offset,
+            write_idx,
+            int(metric_kind) & 0xFFFFFFFF,
+            n,
+            int(reserved) & 0xFFFFFFFFFFFFFFFF,
+        )
+        struct.pack_into(
+            f"<{n}f",
+            self.mm,
+            slot_offset + self.SLOT_HEADER_SIZE,
+            *(float(x) for x in vector),
+        )
+        struct.pack_into("<Q", self.mm, self.WRITE_IDX_OFFSET, write_idx + 1)
+        return write_idx
+
+    @classmethod
+    def _fnv1a_u32(cls, h: int, v: int) -> int:
+        for shift in (0, 8, 16, 24):
+            b = (v >> shift) & 0xFF
+            h = ((h ^ b) * cls.FNV1A_PRIME) & 0xFFFFFFFFFFFFFFFF
+        return h
+
+    @classmethod
+    def _fnv1a_u64(cls, h: int, v: int) -> int:
+        h = cls._fnv1a_u32(h, v & 0xFFFFFFFF)
+        return cls._fnv1a_u32(h, (v >> 32) & 0xFFFFFFFF)
+
+    def consume_and_route(
+        self,
+        proto_matrix: Sequence[Sequence[float]],
+        dim: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        num_protos = len(proto_matrix)
+        inferred_dim = dim if dim is not None else (len(proto_matrix[0]) if num_protos > 0 else self.max_dim)
+        if inferred_dim <= 0 or inferred_dim > self.max_dim:
+            raise ValueError(f"Invalid dim {inferred_dim} for max_dim={self.max_dim}")
+
+        flat_protos: List[float] = []
+        for row in proto_matrix:
+            if len(row) != inferred_dim:
+                raise ValueError(f"Prototype row dim {len(row)} != {inferred_dim}")
+            flat_protos.extend(float(x) for x in row)
+
+        if self.is_available:
+            buf_view = None
+            try:
+                buf_view = (ctypes.c_uint8 * self.total_size).from_buffer(self.mm)
+                ring_ptr = ctypes.cast(buf_view, ctypes.POINTER(ctypes.c_uint8))
+                if flat_protos:
+                    proto_arr = (ctypes.c_float * len(flat_protos))(*flat_protos)
+                    proto_ptr = ctypes.cast(proto_arr, ctypes.POINTER(ctypes.c_float))
+                else:
+                    proto_ptr = ctypes.POINTER(ctypes.c_float)()
+
+                out_processed = ctypes.c_uint64(0)
+                out_best_proto = ctypes.c_int32(-1)
+                out_best_score = ctypes.c_float(0.0)
+                out_checksum = ctypes.c_uint64(0)
+
+                rc = self._lib.hgb_mojo_npu_shm_spsc_consume_and_route(
+                    ring_ptr,
+                    ctypes.c_uint64(self.capacity),
+                    ctypes.c_uint64(self.slot_stride),
+                    proto_ptr,
+                    ctypes.c_int32(num_protos),
+                    ctypes.c_int32(inferred_dim),
+                    ctypes.byref(out_processed),
+                    ctypes.byref(out_best_proto),
+                    ctypes.byref(out_best_score),
+                    ctypes.byref(out_checksum),
+                )
+                if rc >= 0:
+                    return {
+                        "processed": int(out_processed.value),
+                        "best_proto": int(out_best_proto.value),
+                        "best_score": float(out_best_score.value),
+                        "checksum": int(out_checksum.value),
+                        "mojo_accelerated": True,
+                    }
+            finally:
+                if buf_view is not None:
+                    del buf_view
+
+        # Pure-Python parity fallback over same mmap buffer
+        write_idx = self.get_write_idx()
+        read_idx = self.get_read_idx()
+        if write_idx <= read_idx:
+            return {
+                "processed": 0,
+                "best_proto": -1,
+                "best_score": 0.0,
+                "checksum": 0,
+                "mojo_accelerated": False,
+            }
+
+        avail = min(write_idx - read_idx, self.capacity)
+        max_slot_f32 = (self.slot_stride - self.SLOT_HEADER_SIZE) // 4
+        checksum = self.FNV1A_OFFSET_BASIS
+        best_proto = -1
+        best_score = -1e30
+        processed = 0
+
+        for step in range(avail):
+            cur_idx = read_idx + step
+            slot_idx = cur_idx % self.capacity
+            slot_offset = self.SLOTS_OFFSET + slot_idx * self.slot_stride
+            seq, metric_kind, len_f32, reserved = struct.unpack_from("<QIIQ", self.mm, slot_offset)
+            active_dim = min(inferred_dim, len_f32, max_slot_f32)
+            vec = struct.unpack_from(f"<{active_dim}f", self.mm, slot_offset + self.SLOT_HEADER_SIZE)
+
+            checksum = self._fnv1a_u64(checksum, seq)
+            checksum = self._fnv1a_u32(checksum, metric_kind)
+            checksum = self._fnv1a_u32(checksum, len_f32)
+            checksum = self._fnv1a_u64(checksum, reserved)
+            for v in vec:
+                bits = struct.unpack("<I", struct.pack("<f", v))[0]
+                checksum = self._fnv1a_u32(checksum, bits)
+
+            if active_dim > 0 and num_protos > 0:
+                for p in range(num_protos):
+                    prow = proto_matrix[p]
+                    if metric_kind == 1:
+                        score = sum(vec[k] * prow[k] for k in range(active_dim))
+                    else:
+                        dot = sum(vec[k] * prow[k] for k in range(active_dim))
+                        na = math.sqrt(sum(vec[k] * vec[k] for k in range(active_dim)))
+                        nb = math.sqrt(sum(prow[k] * prow[k] for k in range(active_dim)))
+                        denom = na * nb
+                        score = max(-1.0, min(1.0, dot / denom)) if denom > 1e-12 else 0.0
+                    if score > best_score:
+                        best_score = score
+                        best_proto = p
+
+            processed += 1
+
+        struct.pack_into("<Q", self.mm, self.READ_IDX_OFFSET, read_idx + processed)
+        return {
+            "processed": processed,
+            "best_proto": best_proto,
+            "best_score": float(best_score) if best_proto >= 0 else 0.0,
+            "checksum": checksum,
+            "mojo_accelerated": False,
+        }
+
+    def score_omniroute_pareto(
+        self,
+        candidates: Sequence[Sequence[float]],
+        weights: Sequence[float],
+        has_secrets: bool = False,
+        thermal_c: float = 55.0,
+    ) -> Dict[str, Any]:
+        n = len(candidates)
+        if n == 0:
+            return {"scores": [], "best_index": -1, "mojo_accelerated": False}
+        if len(weights) != 4:
+            raise ValueError("weights must have length 4 [w_cost, w_lat, w_priv, w_qual]")
+        for row in candidates:
+            if len(row) != 6:
+                raise ValueError("Each candidate must have 6 values [cost_per_1m, p95_ms, is_local, privacy_tier, ctx_fit, reliability]")
+
+        if self.has_omniroute_pareto:
+            try:
+                flat = [float(v) for row in candidates for v in row]
+                cand_arr = (ctypes.c_double * len(flat))(*flat)
+                w_arr = (ctypes.c_double * 4)(*(float(x) for x in weights))
+                out_arr = (ctypes.c_double * n)()
+                rc = self._lib.hgb_mojo_npu_omniroute_pareto_score(
+                    cand_arr,
+                    ctypes.c_int32(n),
+                    w_arr,
+                    ctypes.c_int32(1 if has_secrets else 0),
+                    ctypes.c_double(float(thermal_c)),
+                    out_arr,
+                )
+                if rc >= 0:
+                    scores = [float(out_arr[i]) for i in range(n)]
+                    best_idx = max(range(n), key=lambda i: scores[i])
+                    return {"scores": scores, "best_index": best_idx, "mojo_accelerated": True}
+            except Exception:
+                pass
+
+        # Pure-Python parity fallback
+        w = [max(0.0, float(x)) for x in weights]
+        w_sum = sum(w)
+        w = [0.25, 0.25, 0.25, 0.25] if w_sum <= 1e-12 else [x / w_sum for x in w]
+
+        def util(row):
+            cost = max(0.0, float(row[0]))
+            p95_ms = max(0.0, float(row[1]))
+            is_local = float(row[2]) >= 0.5
+            raw_priv = max(0.0, float(row[3]))
+            priv_norm = raw_priv if raw_priv <= 1.0 else min(raw_priv / 3.0, 1.0)
+            ctx_fit = max(0.0, min(1.0, float(row[4])))
+            reliability = max(0.0, min(1.0, float(row[5])))
+            return (
+                1.0 / (1.0 + cost * 0.25),
+                1.0 / (1.0 + p95_ms / 250.0),
+                min(1.0, priv_norm + (0.20 if is_local else 0.0)),
+                0.45 * ctx_fit + 0.55 * reliability,
+            )
+
+        thermal_excess = max(0.0, min(1.0, (float(thermal_c) - 78.0) / 17.0))
+        has_throttle = float(thermal_c) > 78.0
+        utils = [util(row) for row in candidates]
+        scores: List[float] = []
+        for i, row_i in enumerate(candidates):
+            is_local_i = float(row_i[2]) >= 0.5
+            u_i = utils[i]
+            sc = sum(w[k] * u_i[k] for k in range(4))
+            dom = 0
+            for j, row_j in enumerate(candidates):
+                if j == i or (has_secrets and float(row_j[2]) < 0.5):
+                    continue
+                u_j = utils[j]
+                if all(u_j[k] >= u_i[k] for k in range(4)) and any(u_j[k] > u_i[k] for k in range(4)):
+                    dom += 1
+            if dom == 0 and (not has_secrets or is_local_i):
+                sc += 0.08
+            else:
+                sc -= 0.04 * dom
+            if has_secrets and not is_local_i:
+                sc -= 10.0
+            if has_throttle:
+                sc += (-0.25 * thermal_excess) if is_local_i else (0.12 * thermal_excess)
+            scores.append(sc)
+
+        best_idx = max(range(n), key=lambda i: scores[i])
+        return {"scores": scores, "best_index": best_idx, "mojo_accelerated": False}
+
+    def close(self):
+        try:
+            if self.mm is not None:
+                self.mm.close()
+                self.mm = None
+        except Exception:
+            pass
+        try:
+            if self.file is not None:
+                self.file.close()
+                self.file = None
+        except Exception:
+            pass
+        if self.unlink_on_close and self.path and os.path.exists(self.path):
+            try:
+                os.remove(self.path)
+            except Exception:
+                pass
+
+
+class MojoTransformerOtelBridge:
+    """
+    On-device 2-head causal self-attention Transformer + LayerNorm + GELU FFN + PID
+    circuit-breaker bridge dynamically bound to `hgb_mojo_governor_transformer_otel_step`
+    in `libhgb_mojo_governor.so`.
+    """
+    STATE_LABELS = {0: "CLOSED", 1: "HALF_OPEN", 2: "OPEN", 3: "RECOVERY"}
+
+    def __init__(self, lib_path: Optional[str] = None, force_fallback: bool = False):
+        self._lib = None
+        self._lib_path = None
+        self._pid_state = (ctypes.c_double * 4)(0.0, 0.0, 0.0, 0.0)
+        self._current_state = 0
+
+        if not force_fallback:
+            self._lib, self._lib_path = _discover_mojo_so(
+                "libhgb_mojo_governor.so",
+                "HGB_MOJO_GOVERNOR_LIB_PATH",
+                "hgb_mojo_governor_transformer_otel_step",
+                explicit_path=lib_path,
+            )
+            if self._lib is not None:
+                self._setup_bindings()
+
+    def _setup_bindings(self):
+        try:
+            fn = self._lib.hgb_mojo_governor_transformer_otel_step
+            fn.argtypes = [
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.c_int32,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_int32,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_double),
+            ]
+            fn.restype = ctypes.c_int32
+        except Exception:
+            self._lib = None
+
+    @property
+    def is_available(self) -> bool:
+        return self._lib is not None
+
+    @property
+    def loaded_path(self) -> Optional[str]:
+        return self._lib_path
+
+    @property
+    def current_state(self) -> int:
+        return self._current_state
+
+    def reset(self):
+        for i in range(4):
+            self._pid_state[i] = 0.0
+        self._current_state = 0
+
+    def evaluate_sequence(
+        self,
+        frames: Sequence[Sequence[float]],
+        setpoint: float = 0.25,
+        dt_secs: float = 0.25,
+        kp: float = 2.0,
+        ki: float = 0.5,
+        kd: float = 1.0,
+        current_state: Optional[int] = None,
+        dwell_elapsed_secs: float = 1.0,
+        min_dwell_secs: float = 0.5,
+    ) -> Dict[str, Any]:
+        if not frames:
+            raise ValueError("Transformer OTel sequence must contain at least 1 frame")
+        for f in frames:
+            if len(f) != 8:
+                raise ValueError(f"Expected 8-element OTel feature frame, got {len(f)}")
+
+        cur_st = self._current_state if current_state is None else int(current_state)
+
+        if self.is_available:
+            try:
+                flat = [float(v) for row in frames for v in row]
+                frames_arr = (ctypes.c_double * len(flat))(*flat)
+                out_metrics = (ctypes.c_double * 5)()
+                next_state = self._lib.hgb_mojo_governor_transformer_otel_step(
+                    frames_arr,
+                    ctypes.c_int32(len(frames)),
+                    ctypes.c_double(float(setpoint)),
+                    ctypes.c_double(float(dt_secs)),
+                    ctypes.c_double(float(kp)),
+                    ctypes.c_double(float(ki)),
+                    ctypes.c_double(float(kd)),
+                    ctypes.c_int32(cur_st),
+                    ctypes.c_double(float(dwell_elapsed_secs)),
+                    ctypes.c_double(float(min_dwell_secs)),
+                    self._pid_state,
+                    out_metrics,
+                )
+                if next_state >= 0:
+                    self._current_state = int(next_state)
+                    return {
+                        "state_code": int(next_state),
+                        "state_label": self.STATE_LABELS.get(int(next_state), "CLOSED"),
+                        "degradation_prob": float(out_metrics[0]),
+                        "attention_entropy": float(out_metrics[1]),
+                        "predicted_lead_ms": float(out_metrics[2]),
+                        "transformer_pid_u": float(out_metrics[3]),
+                        "attn_peak_step": int(round(max(0.0, float(out_metrics[4])))),
+                        "pid_integral": float(self._pid_state[0]),
+                        "pid_prev_error": float(self._pid_state[1]),
+                        "filtered_derivative": float(self._pid_state[2]),
+                        "residual_attn_ema": float(self._pid_state[3]),
+                        "mojo_accelerated": True,
+                    }
+            except Exception:
+                pass
+
+        return self._evaluate_fallback(
+            frames,
+            float(setpoint),
+            float(dt_secs),
+            float(kp),
+            float(ki),
+            float(kd),
+            cur_st,
+            float(dwell_elapsed_secs),
+            float(min_dwell_secs),
+        )
+
+    def _evaluate_fallback(
+        self,
+        frames: Sequence[Sequence[float]],
+        setpoint: float,
+        dt_secs: float,
+        kp: float,
+        ki: float,
+        kd: float,
+        current_state: int,
+        dwell_elapsed_secs: float,
+        min_dwell_secs: float,
+    ) -> Dict[str, Any]:
+        W_IN = (
+            (0.95, 0.15, 0.10, 0.05, 0.25, 0.05, 0.10, 0.05),
+            (0.20, 0.90, 0.15, 0.10, 0.15, 0.05, 0.05, 0.05),
+            (0.10, 0.20, 0.85, 0.20, 0.10, 0.20, 0.10, 0.10),
+            (0.05, 0.15, 0.20, 0.90, 0.10, 0.10, 0.05, 0.05),
+            (0.25, 0.15, 0.10, 0.05, 1.05, 0.10, 0.10, 0.10),
+            (0.10, 0.05, 0.20, 0.10, 0.15, 0.95, 0.10, 0.10),
+            (0.15, 0.05, 0.10, 0.05, 0.15, 0.10, 0.95, 0.30),
+            (0.10, 0.05, 0.10, 0.05, 0.15, 0.10, 0.30, 0.95),
+        )
+        W_Q = (
+            (0.70, 0.25, 0.10, 0.05, 0.15, 0.05, 0.05, 0.00),
+            (0.20, 0.75, 0.15, 0.10, 0.10, 0.05, 0.00, 0.05),
+            (0.10, 0.20, 0.70, 0.20, 0.05, 0.15, 0.05, 0.05),
+            (0.05, 0.10, 0.20, 0.75, 0.05, 0.10, 0.05, 0.05),
+            (0.15, 0.05, 0.05, 0.00, 0.80, 0.20, 0.10, 0.10),
+            (0.05, 0.05, 0.15, 0.05, 0.20, 0.75, 0.15, 0.10),
+            (0.10, 0.00, 0.05, 0.05, 0.15, 0.10, 0.75, 0.25),
+            (0.05, 0.05, 0.05, 0.05, 0.15, 0.10, 0.25, 0.75),
+        )
+        W_K = (
+            (0.75, 0.20, 0.10, 0.05, 0.15, 0.05, 0.05, 0.05),
+            (0.20, 0.75, 0.15, 0.10, 0.10, 0.05, 0.05, 0.05),
+            (0.10, 0.15, 0.75, 0.15, 0.10, 0.15, 0.05, 0.05),
+            (0.05, 0.10, 0.15, 0.75, 0.05, 0.10, 0.05, 0.05),
+            (0.20, 0.10, 0.05, 0.05, 0.80, 0.15, 0.10, 0.10),
+            (0.05, 0.05, 0.15, 0.05, 0.15, 0.75, 0.10, 0.10),
+            (0.05, 0.05, 0.05, 0.05, 0.15, 0.10, 0.75, 0.20),
+            (0.05, 0.05, 0.05, 0.05, 0.15, 0.10, 0.20, 0.75),
+        )
+        W_V = (
+            (0.80, 0.15, 0.10, 0.05, 0.20, 0.05, 0.05, 0.05),
+            (0.15, 0.80, 0.15, 0.10, 0.10, 0.05, 0.05, 0.05),
+            (0.10, 0.15, 0.75, 0.15, 0.10, 0.15, 0.05, 0.05),
+            (0.05, 0.10, 0.15, 0.80, 0.05, 0.10, 0.05, 0.05),
+            (0.20, 0.10, 0.05, 0.05, 0.85, 0.15, 0.10, 0.10),
+            (0.05, 0.05, 0.15, 0.05, 0.15, 0.80, 0.10, 0.10),
+            (0.10, 0.05, 0.05, 0.05, 0.10, 0.10, 0.80, 0.20),
+            (0.05, 0.05, 0.05, 0.05, 0.10, 0.10, 0.20, 0.80),
+        )
+        W_O = (
+            (0.55, 0.10, 0.08, 0.05, 0.15, 0.05, 0.05, 0.03),
+            (0.10, 0.55, 0.10, 0.08, 0.10, 0.05, 0.03, 0.03),
+            (0.08, 0.10, 0.50, 0.10, 0.08, 0.10, 0.03, 0.03),
+            (0.05, 0.08, 0.10, 0.50, 0.05, 0.08, 0.03, 0.03),
+            (0.15, 0.10, 0.05, 0.05, 0.60, 0.10, 0.08, 0.08),
+            (0.05, 0.05, 0.10, 0.05, 0.10, 0.55, 0.08, 0.08),
+            (0.05, 0.03, 0.05, 0.03, 0.08, 0.08, 0.55, 0.15),
+            (0.03, 0.03, 0.05, 0.03, 0.08, 0.08, 0.15, 0.55),
+        )
+        SEV_W = (0.25, 0.20, 0.15, 0.10, 0.15, 0.08, 0.04, 0.03)
+        W_DEG = (0.42, 0.36, 0.26, 0.24, 0.52, 0.32, 0.20, 0.18)
+        LO_BOUNDS = (0.0, 0.0, 0.0, -2.0, 0.0, -0.5, 0.0, 0.0)
+        POS_PAT = (1.0, -0.5, 1.0, -0.5, 1.0, -0.5, 1.0, -0.5)
+
+        def ln_f64(x_in: float) -> float:
+            x = max(x_in, 1e-15)
+            k = 0
+            while x < 0.7071067811865475:
+                x *= 2.0
+                k -= 1
+            while x > 1.4142135623730951:
+                x *= 0.5
+                k += 1
+            y = 2.0 * (x - 1.0) / (x + 1.0)
+            for _ in range(3):
+                ey = math.exp(y)
+                y += 2.0 * (x - ey) / (x + ey)
+            return y + k * 0.6931471805599453
+
+        def layernorm8(v: List[float]) -> List[float]:
+            mean = sum(v) / 8.0
+            centered = [x - mean for x in v]
+            var_val = sum(c * c for c in centered) / 8.0
+            inv_std = 1.0 / math.sqrt(var_val + 1e-6)
+            return [c * inv_std for c in centered]
+
+        def matvec8(mat, vec: List[float]) -> List[float]:
+            return [sum(mat[r][c] * vec[c] for c in range(8)) for r in range(8)]
+
+        win = list(frames[-8:])
+        t_count = len(win)
+        x_seq: List[List[float]] = []
+        q_buf: List[List[float]] = []
+        k_buf: List[List[float]] = []
+        v_buf: List[List[float]] = []
+        sevs: List[float] = []
+        max_sev = 0.0
+
+        for t, raw_f in enumerate(win):
+            cf = [max(LO_BOUNDS[i], min(4.0, float(raw_f[i]))) for i in range(8)]
+            sev = sum(SEV_W[i] * max(0.0, cf[i]) for i in range(8))
+            sevs.append(sev)
+            max_sev = max(max_sev, sev)
+            pos_bias = 0.04 * float(t + 1) / float(t_count)
+            proj = matvec8(W_IN, cf)
+            x_t = [proj[i] + POS_PAT[i] * pos_bias for i in range(8)]
+            x_seq.append(x_t)
+            ln1 = layernorm8(x_t)
+            q_buf.append(matvec8(W_Q, ln1))
+            k_buf.append(matvec8(W_K, ln1))
+            v_buf.append(matvec8(W_V, ln1))
+
+        last_t = t_count - 1
+        attn_last_avg = [0.0] * t_count
+        ctx = [0.0] * 8
+        for h in range(2):
+            off = h * 4
+            scores = [
+                sum(q_buf[last_t][off + d] * k_buf[s][off + d] for d in range(4)) * 0.5
+                - 0.12 * float(last_t - s)
+                + 2.4 * sevs[s]
+                for s in range(t_count)
+            ]
+            max_sc = max(scores)
+            ws = [math.exp(sc - max_sc) for sc in scores]
+            inv_sum = 1.0 / max(sum(ws), 1e-15)
+            for s in range(t_count):
+                p_s = ws[s] * inv_sum
+                attn_last_avg[s] += 0.5 * p_s
+                for d in range(4):
+                    ctx[off + d] += v_buf[s][off + d] * p_s
+
+        attn_out = matvec8(W_O, ctx)
+        x_mid = [x_seq[last_t][i] + attn_out[i] for i in range(8)]
+        ln2 = layernorm8(x_mid)
+        ff1 = matvec8(W_IN, ln2)
+        ff_h = []
+        for i in range(8):
+            c = max(-12.0, min(12.0, ff1[i] - 0.15))
+            ff_h.append(0.5 * c * (1.0 + math.tanh(0.7978845608028654 * (c + 0.044715 * c * c * c))))
+        ff_out = matvec8(W_O, ff_h)
+        h_final = [x_mid[i] + ff_out[i] for i in range(8)]
+
+        entropy = 0.0
+        peak_step = 0
+        peak_attn = -1.0
+        for s in range(t_count):
+            p = attn_last_avg[s]
+            entropy -= p * ln_f64(max(p, 1e-12))
+            if p > peak_attn:
+                peak_attn = p
+                peak_step = s
+
+        last_sev = sevs[last_t]
+        seq_trend = (last_sev - sevs[0]) if t_count >= 2 else 0.0
+        prev_res = float(self._pid_state[3])
+        logit = (
+            sum(W_DEG[i] * h_final[i] for i in range(8)) * 0.14
+            + 2.35 * last_sev
+            + 0.40 * max_sev
+            + 1.15 * max(0.0, seq_trend)
+            + 0.45 * prev_res
+            - 2.05
+        )
+        deg_prob = 1.0 / (1.0 + math.exp(-max(-40.0, min(40.0, logit))))
+
+        norm_denom = ln_f64(float(max(t_count, 2)))
+        attn_focus = max(0.0, min(1.0, 1.0 - entropy / max(0.5, norm_denom)))
+        inst_res = max(0.0, min(1.5, 0.65 * deg_prob + 0.35 * attn_focus * max(last_sev, 0.5 * max_sev)))
+        new_res_ema = 0.25 * inst_res + 0.75 * prev_res
+
+        hazard = max(0.0, min(1.4, 0.45 * max(0.0, seq_trend) + 0.95 * deg_prob + 0.25 * new_res_ema))
+        predicted_lead_ms = max(80.0, min(1500.0, 1500.0 - 1050.0 * hazard))
+
+        dt = dt_secs if dt_secs > 0.0001 else 0.001
+        measured_risk = max(0.0, min(2.0, max(last_sev, 0.45 * last_sev + 0.55 * deg_prob)))
+        sp = max(0.0, min(1.0, setpoint))
+        err = measured_risk - sp
+
+        integ = float(self._pid_state[0])
+        if err <= 0.0 and integ > 0.0:
+            integ = max(0.0, integ + ki * err * dt)
+        else:
+            integ = max(-2.0, min(2.0, integ + ki * err * dt))
+
+        raw_d = (err - float(self._pid_state[1])) / dt
+        alpha_d = dt / (0.25 + dt)
+        filt_d = alpha_d * raw_d + (1.0 - alpha_d) * float(self._pid_state[2])
+        transformer_ff = 2.2 * max(0.0, deg_prob - 0.38) + 0.5 * new_res_ema
+        transformer_pid_u = (kp * err) + integ + (kd * filt_d) + transformer_ff
+
+        self._pid_state[0] = integ
+        self._pid_state[1] = err
+        self._pid_state[2] = filt_d
+        self._pid_state[3] = new_res_ema
+
+        dwell = max(0.0, dwell_elapsed_secs)
+        min_dwell = max(0.0, min_dwell_secs)
+        if current_state == 0:
+            if (deg_prob >= 0.78 and dwell >= min_dwell) or (last_sev >= 0.90 and transformer_pid_u >= 1.8):
+                next_state = 2
+            elif (deg_prob >= 0.48 or (new_res_ema >= 0.45 and seq_trend > 0.12)) and dwell >= 0.25 * min_dwell:
+                next_state = 1
+            else:
+                next_state = 0
+        elif current_state == 1:
+            if (deg_prob >= 0.76 or last_sev >= 0.85) and dwell >= min_dwell:
+                next_state = 2
+            elif deg_prob <= 0.28 and last_sev <= 0.30 and dwell >= min_dwell:
+                next_state = 0
+            else:
+                next_state = 1
+        elif current_state == 2:
+            if dwell >= min_dwell and deg_prob <= 0.42 and last_sev <= 0.40:
+                next_state = 3
+            else:
+                next_state = 2
+        elif current_state == 3:
+            if (deg_prob >= 0.72 or last_sev >= 0.80) and dwell >= 0.5 * min_dwell:
+                next_state = 2
+            elif deg_prob <= 0.25 and last_sev <= 0.25 and dwell >= min_dwell:
+                next_state = 0
+            else:
+                next_state = 3
+        else:
+            next_state = 0
+
+        self._current_state = next_state
+        return {
+            "state_code": next_state,
+            "state_label": self.STATE_LABELS.get(next_state, "CLOSED"),
+            "degradation_prob": deg_prob,
+            "attention_entropy": entropy,
+            "predicted_lead_ms": predicted_lead_ms,
+            "transformer_pid_u": transformer_pid_u,
+            "attn_peak_step": peak_step,
+            "pid_integral": integ,
+            "pid_prev_error": err,
+            "filtered_derivative": filt_d,
+            "residual_attn_ema": new_res_ema,
+            "mojo_accelerated": False,
+        }
+
+
+def _probe_thermal_celsius() -> float:
+    """Reads live Linux thermal_zone sysfs sensors (millidegrees C -> °C)."""
+    try:
+        base = "/sys/class/thermal"
+        if os.path.isdir(base):
+            temps: List[float] = []
+            for entry in sorted(os.listdir(base)):
+                if entry.startswith("thermal_zone"):
+                    temp_path = os.path.join(base, entry, "temp")
+                    if os.path.isfile(temp_path):
+                        with open(temp_path, "r", encoding="utf-8") as fh:
+                            raw = float(fh.read().strip())
+                        c_val = raw / 1000.0 if raw > 250.0 else raw
+                        if -20.0 <= c_val <= 150.0:
+                            temps.append(c_val)
+            if temps:
+                return round(max(temps), 2)
+    except Exception:
+        pass
+    return 45.0
+
+
+def _probe_mem_psi_and_utilization_pct() -> float:
+    """Computes effective memory pressure % combining /proc/meminfo utilization and
+    Linux /proc/pressure/memory PSI some avg10 stall pressure.
+    """
+    mem_pct = _probe_memory_utilization_pct()
+    psi_avg10 = 0.0
+    try:
+        psi_path = "/proc/pressure/memory"
+        if os.path.isfile(psi_path):
+            with open(psi_path, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("some "):
+                        for part in line.split():
+                            if part.startswith("avg10="):
+                                psi_avg10 = float(part.split("=", 1)[1])
+                                break
+                        break
+    except Exception:
+        pass
+    return round(min(100.0, max(mem_pct, mem_pct + 0.35 * psi_avg10)), 2)
+
+
+class ArHysteresisTelemetryTracker:
+    """
+    Rolling OpenTelemetry tracker feeding live thermal (°C) and memory-PSI pressure (%)
+    ring samples into Mojo `hgb_mojo_governor_ar_hysteresis_step` (online AR(4) NLMS
+    with leaky L2 forgetting, 3-step horizon extrapolation, and proactive hysteresis PID).
+    Provides exact pure-Python fallback parity if `libhgb_mojo_governor.so` is absent.
+    """
+    STATE_LABELS = {0: "CLOSED", 1: "HALF_OPEN", 2: "OPEN", 3: "RECOVERY"}
+
+    def __init__(
+        self,
+        window_size: int = 32,
+        thermal_limit_c: float = 82.0,
+        mem_limit_pct: float = 85.0,
+        dt_secs: float = 0.25,
+        kp: float = 2.0,
+        ki: float = 0.5,
+        kd: float = 1.0,
+        min_dwell_secs: float = 0.5,
+        lib_path: Optional[str] = None,
+        force_fallback: bool = False,
+    ):
+        self.window_size = max(5, int(window_size))
+        self.thermal_limit_c = float(thermal_limit_c)
+        self.mem_limit_pct = float(mem_limit_pct)
+        self.dt_secs = float(dt_secs)
+        self.kp = float(kp)
+        self.ki = float(ki)
+        self.kd = float(kd)
+        self.min_dwell_secs = float(min_dwell_secs)
+
+        self._thermal_ring: deque = deque(maxlen=self.window_size)
+        self._mem_ring: deque = deque(maxlen=self.window_size)
+        self._ar_state = (ctypes.c_double * 16)(*([0.0] * 16))
+        self._current_state = 0
+        self._dwell_elapsed_secs = 0.0
+        self._lock = threading.Lock()
+
+        self._lib = None
+        self._lib_path = None
+        if not force_fallback:
+            self._lib, self._lib_path = _discover_mojo_so(
+                "libhgb_mojo_governor.so",
+                "HGB_MOJO_GOVERNOR_LIB_PATH",
+                "hgb_mojo_governor_ar_hysteresis_step",
+                explicit_path=lib_path,
+            )
+            if self._lib is not None:
+                self._setup_bindings()
+
+    def _setup_bindings(self):
+        try:
+            fn = self._lib.hgb_mojo_governor_ar_hysteresis_step
+            fn.argtypes = [
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.c_int32,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_int32,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_double),
+            ]
+            fn.restype = ctypes.c_int32
+        except Exception:
+            self._lib = None
+
+    @property
+    def is_available(self) -> bool:
+        return self._lib is not None
+
+    @property
+    def loaded_path(self) -> Optional[str]:
+        return self._lib_path
+
+    @property
+    def current_state(self) -> int:
+        return self._current_state
+
+    def reset(self):
+        with self._lock:
+            self._thermal_ring.clear()
+            self._mem_ring.clear()
+            for i in range(16):
+                self._ar_state[i] = 0.0
+            self._current_state = 0
+            self._dwell_elapsed_secs = 0.0
+
+    @staticmethod
+    def sample_live_host_thermal_and_mem_psi() -> Tuple[float, float]:
+        return _probe_thermal_celsius(), _probe_mem_psi_and_utilization_pct()
+
+    def push_sample(self, thermal_c: float, mem_pressure_pct: float):
+        with self._lock:
+            self._thermal_ring.append(float(thermal_c))
+            self._mem_ring.append(float(mem_pressure_pct))
+
+    def evaluate_step(
+        self,
+        thermal_c: Optional[float] = None,
+        mem_pressure_pct: Optional[float] = None,
+        dt_secs: Optional[float] = None,
+        dwell_elapsed_secs: Optional[float] = None,
+        current_state: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if thermal_c is not None or mem_pressure_pct is not None:
+                live_t, live_m = (
+                    (0.0, 0.0)
+                    if (thermal_c is not None and mem_pressure_pct is not None)
+                    else self.sample_live_host_thermal_and_mem_psi()
+                )
+                t_val = float(thermal_c) if thermal_c is not None else live_t
+                m_val = float(mem_pressure_pct) if mem_pressure_pct is not None else live_m
+                self._thermal_ring.append(t_val)
+                self._mem_ring.append(m_val)
+            elif not self._thermal_ring:
+                live_t, live_m = self.sample_live_host_thermal_and_mem_psi()
+                self._thermal_ring.append(live_t)
+                self._mem_ring.append(live_m)
+
+            t_hist = list(self._thermal_ring)
+            m_hist = list(self._mem_ring)
+            dt = float(self.dt_secs if dt_secs is None else dt_secs)
+            cur_st = self._current_state if current_state is None else int(current_state)
+            if dwell_elapsed_secs is None:
+                self._dwell_elapsed_secs += max(dt, 0.001)
+                dwell = self._dwell_elapsed_secs
+            else:
+                dwell = float(dwell_elapsed_secs)
+
+            if self.is_available:
+                try:
+                    n = len(t_hist)
+                    t_arr = (ctypes.c_double * n)(*t_hist)
+                    m_arr = (ctypes.c_double * n)(*m_hist)
+                    out_metrics = (ctypes.c_double * 6)()
+                    next_state = self._lib.hgb_mojo_governor_ar_hysteresis_step(
+                        t_arr,
+                        m_arr,
+                        ctypes.c_int32(n),
+                        ctypes.c_double(self.thermal_limit_c),
+                        ctypes.c_double(self.mem_limit_pct),
+                        ctypes.c_double(dt),
+                        ctypes.c_double(self.kp),
+                        ctypes.c_double(self.ki),
+                        ctypes.c_double(self.kd),
+                        ctypes.c_int32(cur_st),
+                        ctypes.c_double(dwell),
+                        ctypes.c_double(self.min_dwell_secs),
+                        self._ar_state,
+                        out_metrics,
+                    )
+                    if next_state >= 0:
+                        if int(next_state) != cur_st and dwell_elapsed_secs is None:
+                            self._dwell_elapsed_secs = 0.0
+                        self._current_state = int(next_state)
+                        return {
+                            "state_code": int(next_state),
+                            "state_label": self.STATE_LABELS.get(int(next_state), "CLOSED"),
+                            "pred_thermal_next_c": float(out_metrics[0]),
+                            "pred_mem_next_pct": float(out_metrics[1]),
+                            "throttle_risk_prob": float(out_metrics[2]),
+                            "lead_time_ms": float(out_metrics[3]),
+                            "ar_pid_u": float(out_metrics[4]),
+                            "one_step_residual_mse": float(out_metrics[5]),
+                            "thermal_limit_c": self.thermal_limit_c,
+                            "mem_limit_pct": self.mem_limit_pct,
+                            "latest_thermal_c": t_hist[-1],
+                            "latest_mem_pressure_pct": m_hist[-1],
+                            "ar_thermal_weights": [float(self._ar_state[i]) for i in range(4)],
+                            "ar_mem_weights": [float(self._ar_state[4 + i]) for i in range(4)],
+                            "updates_count": float(self._ar_state[14]),
+                            "mojo_accelerated": True,
+                        }
+                except Exception:
+                    pass
+
+            res = self._evaluate_fallback(
+                t_hist, m_hist, dt, cur_st, dwell
+            )
+            if res["state_code"] != cur_st and dwell_elapsed_secs is None:
+                self._dwell_elapsed_secs = 0.0
+            self._current_state = res["state_code"]
+            return res
+
+    def _evaluate_fallback(
+        self,
+        t_hist: List[float],
+        m_hist: List[float],
+        dt_secs: float,
+        current_state: int,
+        dwell_elapsed_secs: float,
+    ) -> Dict[str, Any]:
+        DEFAULT_LR = 0.55
+        LEAK = 0.0005
+        n = min(len(t_hist), len(m_hist))
+        t_lim = max(self.thermal_limit_c, 20.0)
+        m_lim = max(self.mem_limit_pct, 10.0)
+        state = [float(self._ar_state[i]) for i in range(16)]
+
+        def clamp(v: float, lo: float, hi: float) -> float:
+            return min(max(v, lo), hi)
+
+        def get_lag4(arr: List[float], idx: int, denom: float) -> List[float]:
+            i0 = idx - 1 if idx >= 1 else 0
+            i1 = idx - 2 if idx >= 2 else 0
+            i2 = idx - 3 if idx >= 3 else 0
+            i3 = idx - 4 if idx >= 4 else 0
+            return [
+                clamp(arr[i0] / denom, 0.0, 2.5),
+                clamp(arr[i1] / denom, 0.0, 2.5),
+                clamp(arr[i2] / denom, 0.0, 2.5),
+                clamp(arr[i3] / denom, 0.0, 2.5),
+            ]
+
+        def nlms_update(arr: List[float], idx: int, denom: float, lr: float, w_off: int, b_off: int) -> float:
+            lag = get_lag4(arr, idx, denom)
+            pred = sum(state[w_off + k] * lag[k] for k in range(4)) + state[b_off]
+            actual = clamp(arr[idx] / denom, 0.0, 2.5)
+            err = actual - pred
+            norm = 1e-6 + 1.0 + sum(lag[k] * lag[k] for k in range(4))
+            step = lr * err / norm
+            for k in range(4):
+                state[w_off + k] = clamp(state[w_off + k] * (1.0 - LEAK) + lag[k] * step, -2.5, 2.5)
+            state[b_off] = clamp(state[b_off] * (1.0 - LEAK) + step, -1.5, 1.5)
+            return err
+
+        def forecast_step(buf: List[float], w: List[float], bias: float) -> float:
+            return clamp(sum(w[k] * buf[k] for k in range(4)) + bias, 0.0, 2.5)
+
+        if state[14] <= 0.0:
+            state[0:4] = [0.55, 0.25, 0.15, 0.05]
+            state[4:8] = [0.55, 0.25, 0.15, 0.05]
+            for i in range(8, 15):
+                state[i] = 0.0
+            if state[15] <= 0.0:
+                state[15] = DEFAULT_LR
+
+        lr = clamp(state[15], 0.05, 1.2)
+        state[15] = lr
+
+        mse_acc = 0.0
+        if n >= 2:
+            if state[14] <= 0.0:
+                start_idx = 1 if n <= 17 else n - 16
+                last_mse = 0.0
+                for idx in range(start_idx, n):
+                    et = nlms_update(t_hist, idx, t_lim, lr, 0, 8)
+                    em = nlms_update(m_hist, idx, m_lim, lr, 4, 9)
+                    last_mse = 0.5 * (et * et + em * em)
+                    state[14] += 1.0
+                mse_acc = last_mse
+            else:
+                et = nlms_update(t_hist, n - 1, t_lim, lr, 0, 8)
+                em = nlms_update(m_hist, n - 1, m_lim, lr, 4, 9)
+                mse_acc = 0.5 * (et * et + em * em)
+                state[14] += 1.0
+        else:
+            state[14] += 1.0
+
+        wt = state[0:4]
+        wm = state[4:8]
+        bt = state[8]
+        bm = state[9]
+
+        buf_t = get_lag4(t_hist, n, t_lim)
+        pt1 = forecast_step(buf_t, wt, bt)
+        pt2 = forecast_step([pt1, buf_t[0], buf_t[1], buf_t[2]], wt, bt)
+        pt3 = forecast_step([pt2, pt1, buf_t[0], buf_t[1]], wt, bt)
+
+        buf_m = get_lag4(m_hist, n, m_lim)
+        pm1 = forecast_step(buf_m, wm, bm)
+        pm2 = forecast_step([pm1, buf_m[0], buf_m[1], buf_m[2]], wm, bm)
+        pm3 = forecast_step([pm2, pm1, buf_m[0], buf_m[1]], wm, bm)
+
+        pred_thermal_next_c = pt1 * t_lim
+        pred_mem_next_pct = pm1 * m_lim
+
+        curr_t = buf_t[0]
+        curr_m = buf_m[0]
+        curr_risk = max(curr_t, curr_m)
+        pred_peak = max(pt1, pt2, pt3, pm1, pm2, pm3)
+        slope_t = (pt3 - curr_t) / 3.0
+        slope_m = (pm3 - curr_m) / 3.0
+        max_slope = max(slope_t, slope_m, 0.0)
+
+        risk_raw = max(pred_peak, 0.40 * curr_risk + 0.60 * pred_peak)
+        logit = 8.5 * (risk_raw - 0.84) + 12.0 * max_slope - 0.35
+        inst_prob = 1.0 / (1.0 + math.exp(-clamp(logit, -40.0, 40.0)))
+        prev_ema = state[13]
+        pred_ema = (0.55 * inst_prob + 0.45 * prev_ema) if state[14] > 1.0 else inst_prob
+        state[13] = pred_ema
+        throttle_risk_prob = clamp(max(inst_prob, 0.5 * inst_prob + 0.5 * pred_ema), 0.0, 1.0)
+
+        dt = dt_secs if dt_secs > 0.0001 else 0.001
+        if curr_risk >= 1.0:
+            lead_time_ms = 0.0
+        elif max_slope > 1e-5:
+            steps_to_breach = max(0.0, (1.0 - curr_risk) / max_slope)
+            lead_time_ms = clamp(steps_to_breach * dt * 1000.0, 50.0, 10000.0)
+        else:
+            lead_time_ms = clamp(10000.0 * (1.0 - 0.6 * throttle_risk_prob), 100.0, 10000.0)
+
+        sp = 0.78
+        err = risk_raw - sp
+        integ = state[10]
+        if err <= 0.0 and integ > 0.0:
+            integ = max(0.0, integ + self.ki * err * dt)
+        else:
+            integ = clamp(integ + self.ki * err * dt, -2.0, 2.0)
+
+        raw_d = (err - state[11]) / dt
+        alpha_d = dt / (0.25 + dt)
+        filt_d = alpha_d * raw_d + (1.0 - alpha_d) * state[12]
+        ar_ff = 2.0 * max(0.0, throttle_risk_prob - 0.45) + 3.5 * max_slope
+        ar_pid_u = (self.kp * err) + integ + (self.kd * filt_d) + ar_ff
+
+        state[10] = integ
+        state[11] = err
+        state[12] = filt_d
+
+        dwell = max(0.0, dwell_elapsed_secs)
+        min_dwell = max(0.0, self.min_dwell_secs)
+        if current_state == 0:
+            if (curr_risk >= 0.98 and dwell >= min_dwell) or (pred_peak >= 1.01 and throttle_risk_prob >= 0.78 and dwell >= min_dwell):
+                next_state = 2
+            elif (throttle_risk_prob >= 0.48 or pred_peak >= 0.92) and dwell >= 0.25 * min_dwell:
+                next_state = 1
+            else:
+                next_state = 0
+        elif current_state == 1:
+            if (curr_risk >= 0.96 or (pred_peak >= 0.99 and throttle_risk_prob >= 0.72)) and dwell >= min_dwell:
+                next_state = 2
+            elif curr_risk <= 0.75 and pred_peak <= 0.78 and throttle_risk_prob <= 0.25 and dwell >= min_dwell:
+                next_state = 0
+            else:
+                next_state = 1
+        elif current_state == 2:
+            if dwell >= min_dwell and curr_risk <= 0.82 and pred_peak < 0.90 and throttle_risk_prob < 0.45:
+                next_state = 3
+            else:
+                next_state = 2
+        elif current_state == 3:
+            if (curr_risk >= 0.96 or pred_peak >= 0.99) and dwell >= 0.5 * min_dwell:
+                next_state = 2
+            elif curr_risk <= 0.75 and pred_peak <= 0.78 and throttle_risk_prob <= 0.25 and dwell >= min_dwell:
+                next_state = 0
+            else:
+                next_state = 3
+        else:
+            next_state = 0
+
+        for i in range(16):
+            self._ar_state[i] = state[i]
+
+        return {
+            "state_code": next_state,
+            "state_label": self.STATE_LABELS.get(next_state, "CLOSED"),
+            "pred_thermal_next_c": pred_thermal_next_c,
+            "pred_mem_next_pct": pred_mem_next_pct,
+            "throttle_risk_prob": throttle_risk_prob,
+            "lead_time_ms": lead_time_ms,
+            "ar_pid_u": ar_pid_u,
+            "one_step_residual_mse": mse_acc,
+            "thermal_limit_c": self.thermal_limit_c,
+            "mem_limit_pct": self.mem_limit_pct,
+            "latest_thermal_c": t_hist[-1],
+            "latest_mem_pressure_pct": m_hist[-1],
+            "ar_thermal_weights": list(wt),
+            "ar_mem_weights": list(wm),
+            "updates_count": float(state[14]),
+            "mojo_accelerated": False,
+        }
+
+
+DEFAULT_OTEL_ROUTE_PROTOS: List[List[float]] = [
+    [0.08, 0.00, 0.12, 0.01, 0.00, 0.10, 0.05, 0.05],  # 0: nominal
+    [0.55, 0.55, 0.65, 0.40, 0.12, 0.45, 0.35, 0.25],  # 1: pre-degradation ramp
+    [1.35, 1.45, 0.95, 0.85, 0.55, 0.90, 0.85, 0.75],  # 2: critical overload
+]
+
+
 class TelemetryGovernorBridge:
     """
     Unified OpenTelemetry Governor Bridge connecting real-time span metrics with:
@@ -983,6 +2253,8 @@ class TelemetryGovernorBridge:
         thread_pool: Optional[DynatuneThreadPool] = None,
         microvm_mgr: Optional[FirecrackerAllocationManager] = None,
         mojo_lib_path: Optional[str] = None,
+        npu_lib_path: Optional[str] = None,
+        shm_spsc_path: Optional[str] = None,
         predictive_damping: bool = False,
         ewma_alpha: float = DEFAULT_EWMA_ALPHA,
         ewma_beta: float = DEFAULT_EWMA_BETA,
@@ -996,6 +2268,24 @@ class TelemetryGovernorBridge:
         self.thread_pool = thread_pool or DynatuneThreadPool()
         self.microvm_mgr = microvm_mgr or FirecrackerAllocationManager()
         self.mojo_bridge = MojoGovernorBridge(mojo_lib_path)
+        self.transformer_bridge = MojoTransformerOtelBridge(mojo_lib_path)
+        self.ar_hysteresis_tracker = ArHysteresisTelemetryTracker(lib_path=mojo_lib_path)
+
+        resolved_shm = shm_spsc_path
+        unlink_shm = False
+        if resolved_shm is None:
+            shm_base = "/dev/shm" if (os.path.exists("/dev/shm") and os.access("/dev/shm", os.W_OK)) else "/tmp"
+            resolved_shm = os.path.join(shm_base, f"hgb_otel_spsc_{os.getpid()}_{uuid.uuid4().hex[:8]}.ring")
+            unlink_shm = True
+        self.shm_spsc_bridge = ShmMojoSpscBridge(
+            path=resolved_shm,
+            capacity=64,
+            max_dim=8,
+            lib_path=npu_lib_path,
+            unlink_on_close=unlink_shm,
+        )
+        self._otel_feature_window: List[List[float]] = []
+        self.last_transformer_forecast: Optional[Dict[str, Any]] = None
 
         self.predictive_damping = bool(predictive_damping)
         self.predictive_pid = PredictivePidController(
@@ -1018,6 +2308,135 @@ class TelemetryGovernorBridge:
     @property
     def is_mojo_accelerated(self) -> bool:
         return self.mojo_bridge.is_available
+
+    def close(self):
+        if getattr(self, "shm_spsc_bridge", None) is not None:
+            self.shm_spsc_bridge.close()
+
+    def __del__(self):
+        self.close()
+
+    def _build_otel_frame_from_metrics(
+        self,
+        metrics: Dict[str, Any],
+        cpu_load: Optional[float] = None,
+        mem_trend_norm: float = 0.0,
+        thermal_norm: float = 0.2,
+        icache_miss_norm: float = 0.05,
+        branch_mispredict_norm: float = 0.05,
+    ) -> List[float]:
+        p99_norm = max(0.0, float(metrics.get("p99_ms", 0.0)) / P99_SLA_THRESHOLD_MS)
+        q_norm = max(0.0, float(metrics.get("queue_depth", 0)) / 15.0)
+        err_rate = max(0.0, float(metrics.get("error_rate", 0.0)))
+        if cpu_load is None:
+            est_cpu = min(1.5, max(0.08, 0.35 * p99_norm + 0.35 * q_norm + 0.10))
+        else:
+            est_cpu = max(0.0, float(cpu_load))
+        return [
+            p99_norm,
+            q_norm,
+            est_cpu,
+            float(mem_trend_norm),
+            err_rate,
+            float(thermal_norm),
+            float(icache_miss_norm),
+            float(branch_mispredict_norm),
+        ]
+
+    def stream_otel_frame_to_shm(
+        self,
+        frame: Optional[Sequence[float]] = None,
+        cpu_load: Optional[float] = None,
+        mem_trend_norm: float = 0.0,
+        thermal_norm: float = 0.2,
+        icache_miss_norm: float = 0.05,
+        branch_mispredict_norm: float = 0.05,
+        metric_kind: int = 0,
+    ) -> List[float]:
+        """Streams an 8-D OpenTelemetry feature frame into the zero-copy SPSC SHM ring
+        and appends it to the 8-frame sliding Transformer feedback window.
+        """
+        if frame is None:
+            metrics = self.collector.compute_percentiles()
+            vec = self._build_otel_frame_from_metrics(
+                metrics,
+                cpu_load=cpu_load,
+                mem_trend_norm=mem_trend_norm,
+                thermal_norm=thermal_norm,
+                icache_miss_norm=icache_miss_norm,
+                branch_mispredict_norm=branch_mispredict_norm,
+            )
+        else:
+            if len(frame) != 8:
+                raise ValueError(f"Expected 8-element OTel feature frame, got {len(frame)}")
+            vec = [float(x) for x in frame]
+
+        with self._lock:
+            self._otel_feature_window.append(vec)
+            if len(self._otel_feature_window) > 8:
+                self._otel_feature_window.pop(0)
+            if self.shm_spsc_bridge.mm is not None:
+                if self.shm_spsc_bridge.push_vector(vec, metric_kind=metric_kind) is None:
+                    self.shm_spsc_bridge.consume_and_route(DEFAULT_OTEL_ROUTE_PROTOS, dim=8)
+                    self.shm_spsc_bridge.push_vector(vec, metric_kind=metric_kind)
+        return vec
+
+    def evaluate_transformer_circuit_breaker(
+        self,
+        frames: Optional[Sequence[Sequence[float]]] = None,
+        proto_matrix: Optional[Sequence[Sequence[float]]] = None,
+        dt_secs: float = 0.25,
+        dwell_elapsed_secs: float = 1.0,
+        min_dwell_secs: float = 0.5,
+    ) -> Dict[str, Any]:
+        """Streams OTel sliding window frames through the SHM SPSC ring into the
+        Mojo 2-head causal Transformer circuit predictor (`hgb_mojo_governor_transformer_otel_step`).
+        """
+        if frames is not None:
+            for f in frames:
+                self.stream_otel_frame_to_shm(f)
+        elif not self._otel_feature_window:
+            self.stream_otel_frame_to_shm()
+
+        with self._lock:
+            window_snapshot = [list(row) for row in self._otel_feature_window]
+            if self.shm_spsc_bridge.mm is not None:
+                route_receipt = self.shm_spsc_bridge.consume_and_route(
+                    proto_matrix if proto_matrix is not None else DEFAULT_OTEL_ROUTE_PROTOS,
+                    dim=8,
+                )
+            else:
+                route_receipt = {
+                    "processed": 0,
+                    "best_proto": -1,
+                    "best_score": 0.0,
+                    "checksum": 0,
+                    "mojo_accelerated": False,
+                }
+            forecast = self.transformer_bridge.evaluate_sequence(
+                window_snapshot,
+                dt_secs=dt_secs,
+                dwell_elapsed_secs=dwell_elapsed_secs,
+                min_dwell_secs=min_dwell_secs,
+            )
+            forecast["shm_spsc_route"] = route_receipt
+            self.last_transformer_forecast = forecast
+            return forecast
+
+    def evaluate_ar_hysteresis_step(
+        self,
+        thermal_c: Optional[float] = None,
+        mem_pressure_pct: Optional[float] = None,
+        dt_secs: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Feeds live or supplied thermal/memory-PSI telemetry into the rolling
+        AR(4) NLMS predictive hysteresis tracker (`hgb_mojo_governor_ar_hysteresis_step`).
+        """
+        return self.ar_hysteresis_tracker.evaluate_step(
+            thermal_c=thermal_c,
+            mem_pressure_pct=mem_pressure_pct,
+            dt_secs=dt_secs,
+        )
 
     def step_mojo_pid(
         self,
@@ -1165,6 +2584,9 @@ class TelemetryGovernorBridge:
         p99 = metrics["p99_ms"]
         queue_depth = metrics["queue_depth"]
         error_rate = metrics.get("error_rate", 0.0)
+
+        live_frame = self._build_otel_frame_from_metrics(metrics)
+        self.evaluate_transformer_circuit_breaker(frames=[live_frame])
 
         with self._lock:
             pressure = self._compute_normalized_pressure(p99, queue_depth, error_rate)

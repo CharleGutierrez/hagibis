@@ -778,6 +778,14 @@ impl PbftConsensusEngine {
         msg.verify_signature(sender_pk)?;
 
         let prepares = self.prepare_log.entry((view, seq)).or_default();
+        if let Some(PbftMessage::Prepare { proposal_digest: existing_digest, .. }) = prepares.get(&sender_id) {
+            if existing_digest != &digest {
+                return Err(MeshError::Consensus(format!(
+                    "Byzantine prepare equivocation detected from {} at view {} seq {}",
+                    sender_id, view, seq
+                )));
+            }
+        }
         prepares.insert(sender_id, msg);
 
         // Check if Prepared condition is met:
@@ -857,6 +865,14 @@ impl PbftConsensusEngine {
         msg.verify_signature(sender_pk)?;
 
         let commits = self.commit_log.entry((view, seq)).or_default();
+        if let Some(PbftMessage::Commit { proposal_digest: existing_digest, .. }) = commits.get(&sender_id) {
+            if existing_digest != &digest {
+                return Err(MeshError::Consensus(format!(
+                    "Byzantine commit equivocation detected from {} at view {} seq {}",
+                    sender_id, view, seq
+                )));
+            }
+        }
         commits.insert(sender_id, msg);
 
         // Count matching commits. Quorum requirement: >= 2*f + 1
@@ -896,25 +912,74 @@ impl PbftConsensusEngine {
 
     /// Trigger a View Change upon leader timeout or suspected Byzantine failure
     pub fn trigger_view_change(&mut self) -> Result<PbftMessage> {
-        self.view_active = false;
-        let new_view = self.current_view + 1;
+        self.trigger_view_change_to(self.current_view + 1)
+    }
 
-        // Gather Prepared certificates for all uncommitted or prepared proposals
+    /// Collects all local `PreparedCertificate` proofs up through `current_view`.
+    pub fn prepared_certificates(&self) -> Vec<PreparedCertificate> {
         let mut prepared_proofs = Vec::new();
         for ((v, s), prepares) in &self.prepare_log {
             if *v <= self.current_view && prepares.len() >= 2 * self.f() {
-                if let Some(pp) = self.pre_prepare_log.get(&(*v, *s)) {
-                    if let PbftMessage::PrePrepare { proposal_digest, .. } = pp {
-                        prepared_proofs.push(PreparedCertificate {
-                            view: *v,
-                            sequence_number: *s,
-                            proposal_digest: proposal_digest.clone(),
-                            prepare_votes: prepares.values().cloned().collect(),
-                        });
-                    }
+                if let Some(PbftMessage::PrePrepare { proposal_digest, .. }) =
+                    self.pre_prepare_log.get(&(*v, *s))
+                {
+                    prepared_proofs.push(PreparedCertificate {
+                        view: *v,
+                        sequence_number: *s,
+                        proposal_digest: proposal_digest.clone(),
+                        prepare_votes: prepares.values().cloned().collect(),
+                    });
                 }
             }
         }
+        prepared_proofs.sort_by_key(|c| (c.view, c.sequence_number));
+        prepared_proofs
+    }
+
+    /// Returns the `CommitCertificate` for `(view, seq)` if commit quorum has been reached.
+    pub fn commit_certificate(
+        &self,
+        view: PbftViewId,
+        seq: PbftSequenceNumber,
+    ) -> Option<CommitCertificate> {
+        let commits = self.commit_log.get(&(view, seq))?;
+        let pp = self.pre_prepare_log.get(&(view, seq))?;
+        let digest = match pp {
+            PbftMessage::PrePrepare { proposal_digest, .. } => proposal_digest.clone(),
+            _ => return None,
+        };
+        let matching: Vec<PbftMessage> = commits
+            .values()
+            .filter(|c| matches!(c, PbftMessage::Commit { proposal_digest, .. } if proposal_digest == &digest))
+            .cloned()
+            .collect();
+        if matching.len() >= self.quorum_size() {
+            Some(CommitCertificate {
+                view,
+                sequence_number: seq,
+                proposal_digest: digest,
+                commit_votes: matching,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Returns true if `(view, seq)` has achieved a valid PBFT commit quorum.
+    pub fn is_committed(&self, view: PbftViewId, seq: PbftSequenceNumber) -> bool {
+        self.commit_certificate(view, seq).is_some()
+    }
+
+    /// Trigger a View Change targeting an explicit `new_view > current_view`.
+    pub fn trigger_view_change_to(&mut self, new_view: PbftViewId) -> Result<PbftMessage> {
+        if new_view <= self.current_view {
+            return Err(MeshError::Consensus(format!(
+                "Target view {} must be strictly greater than current view {}",
+                new_view, self.current_view
+            )));
+        }
+        self.view_active = false;
+        let prepared_proofs = self.prepared_certificates();
 
         let proofs_hash = compute_sha256_hex(&bincode::serialize(&prepared_proofs).unwrap_or_default());
         let payload = format!("VIEW-CHANGE:{}:{}:{}", new_view, self.node_id, proofs_hash);
@@ -937,8 +1002,10 @@ impl PbftConsensusEngine {
 
     /// Handle ViewChange vote; returns NewView proclamation if local node is new leader and reaches $2f+1$
     pub fn handle_view_change(&mut self, msg: PbftMessage) -> Result<Option<PbftMessage>> {
-        let (new_view, sender_id) = match &msg {
-            PbftMessage::ViewChange { new_view, node_id, .. } => (*new_view, node_id.clone()),
+        let (new_view, sender_id, prepared_proofs) = match &msg {
+            PbftMessage::ViewChange { new_view, node_id, prepared_proofs, .. } => {
+                (*new_view, node_id.clone(), prepared_proofs.clone())
+            }
             _ => return Err(MeshError::Consensus("Expected ViewChange message".to_string())),
         };
 
@@ -950,6 +1017,12 @@ impl PbftConsensusEngine {
             MeshError::Consensus(format!("Unknown peer in view change: {}", sender_id))
         })?;
         msg.verify_signature(sender_pk)?;
+
+        for cert in &prepared_proofs {
+            if cert.sequence_number > self.last_sequence_number {
+                self.last_sequence_number = cert.sequence_number;
+            }
+        }
 
         let quorum = self.quorum_size();
         let is_leader_for_new_view = self.leader_for_view(new_view) == self.node_id;
@@ -983,8 +1056,13 @@ impl PbftConsensusEngine {
 
     /// Backup processes NewView from the new leader
     pub fn handle_new_view(&mut self, msg: PbftMessage) -> Result<()> {
-        let (new_view, leader_id) = match &msg {
-            PbftMessage::NewView { new_view, leader_id, .. } => (*new_view, leader_id.clone()),
+        let (new_view, leader_id, view_change_proofs) = match &msg {
+            PbftMessage::NewView {
+                new_view,
+                leader_id,
+                view_change_proofs,
+                ..
+            } => (*new_view, leader_id.clone(), view_change_proofs.clone()),
             _ => return Err(MeshError::Consensus("Expected NewView message".to_string())),
         };
 
@@ -1000,6 +1078,43 @@ impl PbftConsensusEngine {
             MeshError::Consensus(format!("Unknown leader {} in new view", leader_id))
         })?;
         msg.verify_signature(leader_pk)?;
+
+        let mut verified_senders = HashSet::new();
+        for vc in &view_change_proofs {
+            if let PbftMessage::ViewChange {
+                new_view: vc_view,
+                node_id,
+                prepared_proofs,
+                ..
+            } = vc
+            {
+                if *vc_view != new_view {
+                    return Err(MeshError::Consensus(
+                        "ViewChange proof targets mismatched view".to_string(),
+                    ));
+                }
+                let pk = self.peer_keys.get(node_id).ok_or_else(|| {
+                    MeshError::Consensus(format!("Unknown validator {} in ViewChange proof", node_id))
+                })?;
+                vc.verify_signature(pk)?;
+                for cert in prepared_proofs {
+                    if cert.sequence_number > self.last_sequence_number {
+                        self.last_sequence_number = cert.sequence_number;
+                    }
+                }
+                verified_senders.insert(node_id.clone());
+            } else {
+                return Err(MeshError::Consensus(
+                    "Invalid message inside NewView proofs".to_string(),
+                ));
+            }
+        }
+        if verified_senders.len() < self.quorum_size() {
+            return Err(MeshError::QuorumNotReached {
+                required: self.quorum_size(),
+                achieved: verified_senders.len(),
+            });
+        }
 
         // Transition backup to new view
         self.current_view = new_view;

@@ -8,6 +8,9 @@ pub mod setup_ide;
 pub mod pgo_benchmark;
 pub mod vibe_autonomous_loop;
 pub mod cockpit_tui;
+pub mod humanizer;
+
+pub use humanizer::{HagibisHumanizer, HumanToneProfile, HumanizedOutput, HumanizerConfig};
 
 pub use canvas::{ChatCanvas, ToolCallCard, ToolCardStatus};
 pub use client::HgbClient;

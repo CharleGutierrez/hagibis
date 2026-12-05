@@ -1,0 +1,1653 @@
+//! Unified Cognitive Substrate Integration Layer (`unified_cognitive_substrate`)
+//!
+//! Connects all Hagibis next-gen engines into `EnterpriseControlPlane` & `hgbd`:
+//! - Lock-free SPSC/MPMC + POSIX SHM Mojo SPSC ring buffer telemetry (`ZeroCopyIpcTransport` + `ShmMojoSpscChannel`)
+//! - Predictive PID Governor with Online NLMS, 2-head Causal Transformer OTel, and Online AR(4) Thermal/Memory Hysteresis
+//! - Hybrid WASM-MicroVM-Edge Tiered Execution Scheduler & 3s MicroVM Cryptographic Canary Rollback
+//! - Distributed Vector Memory Fabric, Federated PBFT Consensus, and Global CRDT Edge Sync
+//! - Autonomous Intent-to-WIT Compiler (`IntentToWitCompiler`) + PGO-BOLT Continuous Feedback + Hot-WASM Auto-Deploy
+//! - Plugins 1–4: Playwright/Headless Chrome Visual Agent, Omniroute Multi-Provider Router, Headroom Context Governor, HagibisHumanizer
+//! - Enterprise NL-MCP Bridges: Oracle Autonomous Database 23ai PL/SQL Query & Microsoft Power Automate Flow Dispatch
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::{
+    extract::State,
+    http::StatusCode,
+    routing::{get, post},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::Mutex as TokioMutex;
+
+use hgb_compiler::intent_to_wit_compiler::{
+    smoke_test_compiled_component, IntentCompileBackend, IntentCompileRequest,
+    IntentToWitCompiler, IntentWasmVal,
+};
+use hgb_core::adaptive_pid_circuit_breaker::{AdaptivePidCircuitBreaker, CircuitState};
+use hgb_core::dynatune_bridge::DynatuneBridge;
+use hgb_core::headroom_context_governor::{
+    ContextChunk as HeadroomContextChunk, ContextChunkKind, HeadroomContextGovernor,
+    HeadroomPolicy,
+};
+use hgb_core::humanizer::{HagibisHumanizer, HumanToneProfile};
+use hgb_core::hybrid_sandbox_tier::WorkloadSpec;
+use hgb_core::microvm_canary_rollback::{CanaryRollbackConfig, MicrovmCanaryRollbackController};
+use hgb_core::mojo_governor_bridge::{ArHysteresisState, MojoGovernorBridge};
+use hgb_core::power_platform_bridge::NlMcpFlowTriggerRequest;
+use hgb_core::tiered_execution_scheduler::{
+    TieredExecutionScheduler, TieredSchedulerConfig, TieredTaskSpec,
+};
+use hgb_mesh::cognition_mesh::{
+    compute_ast_embedding, CognitionMeshRouter, FailureSnapshotPayload, PbftValidatorDescriptor,
+    DEFAULT_COGNITION_VECTOR_DIM,
+};
+use hgb_mesh::edge_worker_crdt_sync::{
+    CrdtAgentMemoryEntry, CrdtVectorEmbeddingEntry, EdgeWorkerCrdtSyncClient,
+};
+use hgb_mesh::multi_agent_mesh_orchestrator::FederatedSubtaskSpec;
+use hgb_nextgen::playwright_visual_agent::{
+    audit_and_heal_pwa_html, PlaywrightAgentConfig, PlaywrightVisualAgent, ViewportPreset,
+};
+use hgb_nextgen::telemetry_websocket_hub::{
+    BftConsensusHudState, IntentToWitHudState, PredictiveHysteresisHudState, SpscMpmcHudState,
+    TieredExecHudState, VectorFabricHudState,
+};
+use hgb_npu_router::mojo_accelerator_bridge::{
+    MojoNpuAcceleratorBridge, OnlinePredictiveNpuModel, OnlinePredictiveSample,
+};
+use hgb_npu_router::omniroute_router::{
+    OmnirouteRequest, OmnirouteRouter, PrivacySensitivity, TaskComplexity,
+};
+use hgb_npu_router::shm_spsc_mojo_ffi::{ShmMojoFfiBridge, ShmMojoSpscChannel};
+use hgb_storage::oracle_autonomous_bridge::NlPlsqlQueryRequest;
+
+use crate::enterprise_control_plane::EnterpriseControlPlane;
+use crate::wasm_edge_hotloader::{AdapterRole, HotSwapHandoffConfig};
+use crate::zero_copy_ipc::ZeroCopyIpcTransport;
+
+static SHM_CHANNEL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn now_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
+/// Centralized container wiring all cognitive substrate, plugin, and compiler subsystems.
+pub struct UnifiedCognitiveSubstrate {
+    pub workspace_root: PathBuf,
+    pub runtime_dir: PathBuf,
+    pub zero_copy_transport: StdRwLock<Option<Arc<ZeroCopyIpcTransport>>>,
+    pub shm_mojo_spsc: StdMutex<Option<ShmMojoSpscChannel>>,
+    pub online_npu_model: StdMutex<OnlinePredictiveNpuModel>,
+    pub ar_hysteresis_state: StdMutex<ArHysteresisState>,
+    pub thermal_history: StdMutex<VecDeque<f64>>,
+    pub mem_pressure_history: StdMutex<VecDeque<f64>>,
+    pub transformer_otel_window: StdMutex<VecDeque<[f64; 8]>>,
+    pub tiered_scheduler: Arc<TieredExecutionScheduler>,
+    pub canary_controller: Arc<MicrovmCanaryRollbackController>,
+    pub intent_compiler: Arc<IntentToWitCompiler>,
+    pub crdt_sync: Arc<EdgeWorkerCrdtSyncClient>,
+    pub omniroute: Arc<OmnirouteRouter>,
+    pub headroom_governor: HeadroomContextGovernor,
+    pub humanizer: HagibisHumanizer,
+    pub playwright_config: PlaywrightAgentConfig,
+    pub pbft_initialized: AtomicBool,
+    pub telemetry_state: Arc<TokioMutex<CognitiveSubstrateTelemetry>>,
+}
+
+/// Live telemetry mirrors mapped directly into `TelemetryBroadcastPacket` on WebSocket/HTTP ticks.
+#[derive(Debug, Clone, Default)]
+pub struct CognitiveSubstrateTelemetry {
+    pub spsc_mpmc: SpscMpmcHudState,
+    pub predictive_hysteresis: PredictiveHysteresisHudState,
+    pub tiered_exec: TieredExecHudState,
+    pub vector_fabric: VectorFabricHudState,
+    pub bft_consensus: BftConsensusHudState,
+    pub intent_to_wit: IntentToWitHudState,
+}
+
+impl UnifiedCognitiveSubstrate {
+    /// Initializes the unified cognitive substrate inside `workspace_root` and `runtime_dir`.
+    pub fn new(workspace_root: PathBuf, runtime_dir: PathBuf) -> Self {
+        let shm_seq = SHM_CHANNEL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let shm_path = runtime_dir.join(format!(
+            "hgb_daemon_mojo_spsc_{}_{}.shm",
+            std::process::id(),
+            shm_seq
+        ));
+        let shm_channel = ShmMojoSpscChannel::open_at_path(
+            &shm_path,
+            64,
+            16,
+            true,
+            true,
+            ShmMojoFfiBridge::discover(),
+        )
+        .ok();
+
+        let tiered_cfg = TieredSchedulerConfig {
+            workspace_root: workspace_root.clone(),
+            ..TieredSchedulerConfig::default()
+        };
+        let tiered_scheduler = Arc::new(
+            TieredExecutionScheduler::new(tiered_cfg).expect("init TieredExecutionScheduler"),
+        );
+
+        let ws_orchestrator = workspace_root.join("scripts").join("microvm-orchestrator.sh");
+        let orchestrator_script = if ws_orchestrator.exists() {
+            ws_orchestrator
+        } else {
+            let repo_local = workspace_root
+                .join("hagibis")
+                .join("scripts")
+                .join("microvm-orchestrator.sh");
+            if repo_local.exists() {
+                repo_local
+            } else {
+                CanaryRollbackConfig::default().orchestrator_script
+            }
+        };
+        let canary_store = runtime_dir.join("canary_snapshots");
+        let canary_cfg = CanaryRollbackConfig {
+            store_dir: canary_store,
+            ram_jail_base: runtime_dir.join("fc_jails"),
+            orchestrator_script,
+            boot_window_secs: 3,
+        };
+        let canary_controller = Arc::new(MicrovmCanaryRollbackController::with_config(canary_cfg));
+
+        let pgo_bridge_json = runtime_dir.join("pgo_compiler_bridge.json");
+        let intent_compiler = Arc::new(IntentToWitCompiler::new().with_bridge_path(pgo_bridge_json));
+
+        let crdt_secret = std::env::var("HGB_CRDT_SYNC_SECRET")
+            .unwrap_or_else(|_| "hagibis-global-crdt-sync-secret-32b".to_string());
+        let crdt_node_id = format!("hgbd-node-{}", std::process::id());
+        let crdt_sync = Arc::new(EdgeWorkerCrdtSyncClient::new(
+            crdt_node_id,
+            crdt_secret.as_bytes(),
+        ));
+
+        let omniroute = Arc::new(OmnirouteRouter::with_default_catalog());
+        let headroom_governor = HeadroomContextGovernor::new();
+        let humanizer = HagibisHumanizer::default();
+
+        let screenshot_dir = runtime_dir.join("playwright_screenshots");
+        let _ = std::fs::create_dir_all(&screenshot_dir);
+        let playwright_config = PlaywrightAgentConfig {
+            screenshot_output_dir: Some(screenshot_dir),
+            ..PlaywrightAgentConfig::default()
+        };
+
+        let mut thermal_history = VecDeque::with_capacity(16);
+        let mut mem_pressure_history = VecDeque::with_capacity(16);
+        for _ in 0..5 {
+            thermal_history.push_back(48.0);
+            mem_pressure_history.push_back(28.0);
+        }
+
+        let initial_telemetry = CognitiveSubstrateTelemetry {
+            tiered_exec: TieredExecHudState {
+                last_tier_used: "wasmtime_zig_kernel".to_string(),
+                ..TieredExecHudState::default()
+            },
+            bft_consensus: BftConsensusHudState {
+                validators_count: 1,
+                fault_tolerance_f: 0,
+                current_view: 0,
+                committed_seq: 0,
+                equivocations_rejected: 0,
+                workflows_coexecuted: 0,
+            },
+            ..CognitiveSubstrateTelemetry::default()
+        };
+
+        Self {
+            workspace_root,
+            runtime_dir,
+            zero_copy_transport: StdRwLock::new(None),
+            shm_mojo_spsc: StdMutex::new(shm_channel),
+            online_npu_model: StdMutex::new(OnlinePredictiveNpuModel::new_prior_seeded()),
+            ar_hysteresis_state: StdMutex::new(ArHysteresisState::default()),
+            thermal_history: StdMutex::new(thermal_history),
+            mem_pressure_history: StdMutex::new(mem_pressure_history),
+            transformer_otel_window: StdMutex::new(VecDeque::with_capacity(8)),
+            tiered_scheduler,
+            canary_controller,
+            intent_compiler,
+            crdt_sync,
+            omniroute,
+            headroom_governor,
+            humanizer,
+            playwright_config,
+            pbft_initialized: AtomicBool::new(false),
+            telemetry_state: Arc::new(TokioMutex::new(initial_telemetry)),
+        }
+    }
+
+    /// Attaches the daemon's active lock-free `ZeroCopyIpcTransport`.
+    pub fn attach_zero_copy_transport(&self, transport: Arc<ZeroCopyIpcTransport>) {
+        if let Ok(mut guard) = self.zero_copy_transport.write() {
+            *guard = Some(transport);
+        }
+    }
+
+    /// Captures live lock-free ring + subsystem counters into the 6 new HUD state structs.
+    pub async fn snapshot_hud_states(
+        &self,
+        cognition_mesh: &TokioMutex<CognitionMeshRouter>,
+        _pid_governor: &AdaptivePidCircuitBreaker,
+    ) -> CognitiveSubstrateTelemetry {
+        let mut snap = self.telemetry_state.lock().await.clone();
+
+        if let Ok(guard) = self.zero_copy_transport.read() {
+            if let Some(ref transport) = *guard {
+                let m = transport.mpmc_stats();
+                snap.spsc_mpmc.mpmc_pushed = m.pushed;
+                snap.spsc_mpmc.mpmc_depth = m.depth as u64;
+                snap.spsc_mpmc.spsc_popped = m.popped.max(snap.spsc_mpmc.spsc_popped);
+            }
+        }
+        if let Ok(guard) = self.shm_mojo_spsc.lock() {
+            if let Some(ref chan) = *guard {
+                snap.spsc_mpmc.spsc_pushed = snap.spsc_mpmc.spsc_pushed.max(chan.write_index());
+                snap.spsc_mpmc.spsc_popped = snap.spsc_mpmc.spsc_popped.max(chan.read_index());
+            }
+        }
+
+        let tier_telem = self.tiered_scheduler.telemetry();
+        snap.tiered_exec.wasm_executions = tier_telem.wasm_executions;
+        snap.tiered_exec.microvm_executions = tier_telem.microvm_executions;
+        snap.tiered_exec.edge_worker_dispatches = tier_telem.edge_worker_dispatches;
+        snap.tiered_exec.capability_escalations = tier_telem.capability_escalations;
+
+        {
+            let mesh = cognition_mesh.lock().await;
+            let vec_count = mesh.list_replicated_vectors().await.len() as u64;
+            snap.vector_fabric.local_vectors = vec_count;
+            let pbft = mesh.pbft_engine().read().await;
+            let n = pbft.cluster_nodes.len() as u64;
+            snap.bft_consensus.validators_count = n;
+            snap.bft_consensus.fault_tolerance_f = n.saturating_sub(1) / 3;
+            snap.bft_consensus.current_view = pbft.current_view;
+            snap.bft_consensus.committed_seq = pbft.last_sequence_number;
+        }
+
+        let crdt_vecs = self.crdt_sync.list_live_vectors().await.len() as u64;
+        snap.vector_fabric.replicated_shards = snap.vector_fabric.replicated_shards.max(crdt_vecs);
+
+        snap
+    }
+}
+
+// ==============================================================================
+// HTTP Request DTOs
+// ==============================================================================
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PredictiveHysteresisRequest {
+    #[serde(default = "default_skill_id")]
+    pub skill_id: String,
+    #[serde(default)]
+    pub ast_token_velocity: f64,
+    #[serde(default)]
+    pub mem_alloc_trend_mb_s: f64,
+    #[serde(default)]
+    pub compile_error_rate: f64,
+    #[serde(default)]
+    pub queue_depth: f64,
+    #[serde(default = "default_cpu_load")]
+    pub cpu_load: f64,
+    #[serde(default = "default_p99_ms")]
+    pub p99_latency_ms: f64,
+    #[serde(default = "default_temp_c")]
+    pub thermal_c: f64,
+    #[serde(default = "default_mem_pct")]
+    pub memory_pressure_pct: f64,
+    #[serde(default)]
+    pub actual_fail_flag: Option<f64>,
+    #[serde(default)]
+    pub actual_spike_severity: Option<f64>,
+}
+
+fn default_skill_id() -> String {
+    "cognitive_substrate_default".to_string()
+}
+fn default_cpu_load() -> f64 {
+    0.35
+}
+fn default_p99_ms() -> f64 {
+    24.0
+}
+fn default_temp_c() -> f64 {
+    54.0
+}
+fn default_mem_pct() -> f64 {
+    42.0
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TieredExecuteRequest {
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default = "default_wasm_runtime")]
+    pub runtime: String,
+    #[serde(default)]
+    pub source_code: Option<String>,
+    #[serde(default)]
+    pub required_network: bool,
+    #[serde(default)]
+    pub required_fs_write: bool,
+    #[serde(default)]
+    pub is_system_compiler: bool,
+    #[serde(default)]
+    pub edge_routable: bool,
+    #[serde(default)]
+    pub allow_tier_escalation: bool,
+    #[serde(default = "default_true")]
+    pub allow_edge_local_fallback: bool,
+    #[serde(default = "default_temp_c")]
+    pub host_thermal_c: f64,
+    #[serde(default = "default_cpu_load")]
+    pub host_cpu_load: f64,
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+fn default_wasm_runtime() -> String {
+    "wat".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_timeout_ms() -> u64 {
+    4_000
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct IntentToWitCompileHttpRequest {
+    pub intent_text: String,
+    #[serde(default)]
+    pub component_name: Option<String>,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    #[serde(default)]
+    pub backend: Option<String>,
+    #[serde(default)]
+    pub deploy_hot_wasm: bool,
+    #[serde(default)]
+    pub smoke_test_func: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct VectorShardSyncRequest {
+    pub record_id: String,
+    #[serde(default = "default_crate_name")]
+    pub crate_name: String,
+    #[serde(default = "default_module_id")]
+    pub module_id: String,
+    pub text: String,
+    #[serde(default)]
+    pub embedding: Option<Vec<f32>>,
+    #[serde(default)]
+    pub query_vector: Option<Vec<f32>>,
+    #[serde(default = "default_rep_factor")]
+    pub replication_factor: usize,
+    #[serde(default = "default_top_k")]
+    pub top_k: usize,
+    #[serde(default)]
+    pub failure_trace: Option<String>,
+}
+
+fn default_crate_name() -> String {
+    "hgb-core".to_string()
+}
+fn default_module_id() -> String {
+    "src/lib.rs".to_string()
+}
+fn default_rep_factor() -> usize {
+    2
+}
+fn default_top_k() -> usize {
+    5
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PbftProposeHttpRequest {
+    #[serde(default)]
+    pub workflow_id: Option<String>,
+    pub goal: String,
+    #[serde(default)]
+    pub target_file: Option<String>,
+    #[serde(default)]
+    pub validators: Option<Vec<PbftValidatorDescriptor>>,
+    #[serde(default)]
+    pub local_validator_index: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CrdtSyncHttpRequest {
+    #[serde(default)]
+    pub vector_id: Option<String>,
+    #[serde(default = "default_crate_name")]
+    pub crate_name: String,
+    #[serde(default = "default_module_id")]
+    pub module_id: String,
+    #[serde(default)]
+    pub embedding: Option<Vec<f32>>,
+    #[serde(default)]
+    pub text_summary: Option<String>,
+    #[serde(default)]
+    pub memory_key: Option<String>,
+    #[serde(default)]
+    pub memory_content: Option<String>,
+    #[serde(default)]
+    pub edge_worker_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OmnirouteHttpRequest {
+    #[serde(default)]
+    pub task_id: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub complexity: Option<String>,
+    #[serde(default)]
+    pub max_budget_usd: Option<f64>,
+    #[serde(default)]
+    pub max_latency_ms: Option<f64>,
+    #[serde(default)]
+    pub privacy_override: Option<String>,
+    #[serde(default)]
+    pub thermal_override_c: Option<f32>,
+    #[serde(default)]
+    pub dispatch: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HeadroomChunkDto {
+    pub id: String,
+    #[serde(default = "default_module_id")]
+    pub source_path: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    pub content: String,
+    #[serde(default = "default_importance")]
+    pub importance_score: f32,
+    #[serde(default)]
+    pub turn_index: u64,
+    #[serde(default)]
+    pub embedding: Option<Vec<f32>>,
+}
+
+fn default_importance() -> f32 {
+    0.7
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HeadroomHttpRequest {
+    pub chunks: Vec<HeadroomChunkDto>,
+    #[serde(default = "default_ctx_tokens")]
+    pub max_context_tokens: usize,
+    #[serde(default)]
+    pub thermal_c: Option<f32>,
+    #[serde(default)]
+    pub memory_psi_pct: Option<f32>,
+    #[serde(default = "default_headroom_ratio")]
+    pub target_headroom_ratio: f32,
+}
+
+fn default_ctx_tokens() -> usize {
+    4096
+}
+fn default_headroom_ratio() -> f32 {
+    0.15
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlaywrightVerifyHttpRequest {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub html: Option<String>,
+    #[serde(default)]
+    pub viewport: Option<String>,
+    #[serde(default)]
+    pub auto_heal: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HumanizerHttpRequest {
+    pub text: String,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CanaryDeployHttpRequest {
+    pub kernel_path: PathBuf,
+    pub rootfs_path: PathBuf,
+    #[serde(default)]
+    pub boot_cmd: Option<String>,
+    #[serde(default)]
+    pub window_secs: Option<u64>,
+}
+
+// ==============================================================================
+// HTTP Handlers & Router
+// ==============================================================================
+
+pub fn unified_cognitive_routes(enterprise: Arc<EnterpriseControlPlane>) -> Router {
+    Router::new()
+        .route("/api/v1/telemetry/ring/metrics", get(handle_ring_metrics))
+        .route(
+            "/api/v1/governor/predictive-hysteresis",
+            post(handle_predictive_hysteresis),
+        )
+        .route("/api/v1/execution/tiered", post(handle_tiered_execute))
+        .route("/api/v1/microvm/canary/status", get(handle_canary_status))
+        .route("/api/v1/microvm/canary/deploy", post(handle_canary_deploy))
+        .route(
+            "/api/v1/mesh/vectors/shard-sync",
+            post(handle_vector_shard_sync),
+        )
+        .route("/api/v1/mesh/pbft/propose", post(handle_pbft_propose))
+        .route("/api/v1/mesh/crdt/sync", post(handle_crdt_sync))
+        .route(
+            "/api/v1/compiler/intent-to-wit",
+            post(handle_intent_to_wit),
+        )
+        .route("/api/v1/router/omniroute", post(handle_omniroute))
+        .route("/api/v1/memory/headroom", post(handle_headroom_govern))
+        .route(
+            "/api/v1/browser/playwright-verify",
+            post(handle_playwright_verify),
+        )
+        .route("/api/v1/humanizer/format", post(handle_humanizer_format))
+        .route("/api/v1/apex/nl-mcp-query", post(handle_oracle_nl_mcp_query))
+        .route(
+            "/api/v1/power-platform/mcp/trigger-workflow",
+            post(handle_power_platform_nl_mcp_flow),
+        )
+        .with_state(enterprise)
+}
+
+async fn handle_ring_metrics(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+) -> (StatusCode, Json<Value>) {
+    let cs = &state.cognitive_substrate;
+    let mpmc_stats = cs
+        .zero_copy_transport
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|t| t.mpmc_stats()));
+
+    // Push & route one real telemetry tensor frame over POSIX SHM SPSC to Mojo
+    let shm_receipt = {
+        let mut guard = cs.shm_mojo_spsc.lock().unwrap();
+        if let Some(ref mut chan) = *guard {
+            let mut frame = [0.0f32; 16];
+            for (idx, slot) in frame.iter_mut().enumerate() {
+                *slot = ((idx + 1) as f32) / 16.0;
+            }
+            let protos = vec![0.25f32; 16 * 2];
+            let pushed = chan.push_vector_frame(0, &frame, 1);
+            let receipt = if pushed.is_ok() {
+                chan.consume_and_route_mojo(&protos, 2, 16).ok()
+            } else {
+                None
+            };
+            receipt.map(|r| {
+                let lat_us = (r.latency_ns as f64) / 1000.0;
+                (r, lat_us, chan.write_index(), chan.read_index())
+            })
+        } else {
+            None
+        }
+    };
+
+    if let Some((_, lat_us, w_idx, r_idx)) = shm_receipt {
+        let mut telem = cs.telemetry_state.lock().await;
+        telem.spsc_mpmc.spsc_pushed = telem.spsc_mpmc.spsc_pushed.max(w_idx);
+        telem.spsc_mpmc.spsc_popped = telem.spsc_mpmc.spsc_popped.max(r_idx);
+        telem.spsc_mpmc.zero_copy_latency_us = lat_us;
+        if let Some(ref m) = mpmc_stats {
+            telem.spsc_mpmc.mpmc_pushed = m.pushed;
+            telem.spsc_mpmc.mpmc_depth = m.depth as u64;
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "mpmc_stats": mpmc_stats.map(|m| json!({
+                "pushed": m.pushed,
+                "popped": m.popped,
+                "full_drops": m.full_drops,
+                "depth": m.depth,
+                "capacity": m.capacity,
+            })),
+            "shm_mojo_spsc": shm_receipt.map(|(r, lat_us, w_idx, r_idx)| json!({
+                "processed_frames": r.processed_frames,
+                "best_proto_index": r.best_proto_index,
+                "best_score": r.best_score,
+                "checksum": r.checksum,
+                "executed_with_mojo": r.executed_with_mojo,
+                "latency_ns": r.latency_ns,
+                "latency_us": lat_us,
+                "write_index": w_idx,
+                "read_index": r_idx,
+            })),
+        })),
+    )
+}
+
+async fn handle_predictive_hysteresis(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<PredictiveHysteresisRequest>,
+) -> (StatusCode, Json<Value>) {
+    let cs = &state.cognitive_substrate;
+    let sample = OnlinePredictiveSample {
+        ast_token_velocity: req.ast_token_velocity,
+        mem_alloc_trend_mb_s: req.mem_alloc_trend_mb_s,
+        compile_error_rate: req.compile_error_rate,
+        queue_depth: req.queue_depth,
+        cpu_load: req.cpu_load,
+        p99_latency_ms: req.p99_latency_ms,
+        thermal_c: req.thermal_c,
+    };
+
+    let npu_decision = {
+        let mut model = cs.online_npu_model.lock().unwrap();
+        state.mojo_npu.online_predict_and_learn(
+            &mut model,
+            &sample,
+            req.actual_fail_flag,
+            req.actual_spike_severity,
+            0.05,
+            0.001,
+        )
+    };
+
+    let measured_risk = (0.35 * (req.p99_latency_ms / 180.0).clamp(0.0, 1.0)
+        + 0.30 * req.compile_error_rate.clamp(0.0, 1.0)
+        + 0.20 * ((req.thermal_c - 40.0) / 55.0).clamp(0.0, 1.0)
+        + 0.15 * (req.memory_pressure_pct / 100.0).clamp(0.0, 1.0))
+    .clamp(0.0, 1.0);
+
+    let pid_receipt = state.pid_governor.evaluate_with_mojo_predictive_hysteresis(
+        &req.skill_id,
+        measured_risk,
+        npu_decision.pred_fail_prob,
+        npu_decision.pred_spike_prob,
+        npu_decision.hyst_upper_deadband,
+        npu_decision.hyst_lower_deadband,
+        npu_decision.damping_gain,
+        now_secs(),
+    );
+
+    // Push rolling thermal & memory-PSI into Mojo AR(4) hysteresis governor
+    let (thermal_hist, mem_hist) = {
+        let mut th = cs.thermal_history.lock().unwrap();
+        let mut mh = cs.mem_pressure_history.lock().unwrap();
+        th.push_back(req.thermal_c);
+        mh.push_back(req.memory_pressure_pct);
+        while th.len() > 16 {
+            th.pop_front();
+        }
+        while mh.len() > 16 {
+            mh.pop_front();
+        }
+        (
+            th.iter().copied().collect::<Vec<f64>>(),
+            mh.iter().copied().collect::<Vec<f64>>(),
+        )
+    };
+
+    let ar_res = {
+        let gov = state.mojo_governor.lock().await;
+        let mut ar_state = cs.ar_hysteresis_state.lock().unwrap();
+        let cur_code = match pid_receipt.next_state {
+            CircuitState::Closed => 0,
+            CircuitState::HalfOpen => 1,
+            CircuitState::Recovery => 3,
+            _ => 2,
+        };
+        gov.evaluate_ar_hysteresis_step(
+            &thermal_hist,
+            &mem_hist,
+            82.0,
+            85.0,
+            0.25,
+            1.8,
+            0.35,
+            0.60,
+            cur_code,
+            1.5,
+            1.0,
+            &mut ar_state,
+        )
+    };
+
+    // Update TelemetryWebSocketHub packet state
+    {
+        let mut telem = cs.telemetry_state.lock().await;
+        telem.predictive_hysteresis = PredictiveHysteresisHudState {
+            online_fail_prob: npu_decision.pred_fail_prob,
+            online_spike_prob: npu_decision.pred_spike_prob,
+            hyst_upper_deadband: npu_decision.hyst_upper_deadband,
+            hyst_lower_deadband: npu_decision.hyst_lower_deadband,
+            damping_gain: npu_decision.damping_gain,
+            lead_time_ms: npu_decision.lead_time_ms,
+            oscillations_dampened: pid_receipt.oscillations_dampened,
+            preemptive_interventions: pid_receipt.preemptive_interventions,
+            prediction_error_ema: npu_decision.pred_error,
+            weight_l2_norm: npu_decision.weight_l2_norm,
+        };
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "nlms_npu_decision": npu_decision,
+            "pid_hysteresis": pid_receipt,
+            "ar_thermal_memory_hysteresis": ar_res.ok(),
+        })),
+    )
+}
+
+async fn handle_tiered_execute(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<TieredExecuteRequest>,
+) -> (StatusCode, Json<Value>) {
+    let task_id = req
+        .task_id
+        .unwrap_or_else(|| format!("tier-task-{}", uuid::Uuid::new_v4().simple()));
+
+    let mut workload = WorkloadSpec::default();
+    workload.runtime = req.runtime;
+    workload.source_code = req.source_code;
+    workload.timeout_ms = req.timeout_ms;
+    workload.required_network = req.required_network;
+    workload.required_fs_write = req.required_fs_write;
+    workload.is_system_compiler = req.is_system_compiler;
+
+    let spec = TieredTaskSpec {
+        task_id,
+        workload,
+        edge_routable: req.edge_routable,
+        prefer_edge_path: None,
+        allow_tier_escalation: req.allow_tier_escalation,
+        allow_edge_local_fallback: req.allow_edge_local_fallback,
+        host_thermal_c: req.host_thermal_c,
+        host_cpu_load: req.host_cpu_load,
+        force_tier: None,
+    };
+
+    match state.cognitive_substrate.tiered_scheduler.schedule_and_execute(&spec).await {
+        Ok(receipt) => {
+            {
+                let mut telem = state.cognitive_substrate.telemetry_state.lock().await;
+                telem.tiered_exec.last_tier_used = receipt.tier_used.as_str().to_string();
+                let stats = state.cognitive_substrate.tiered_scheduler.telemetry();
+                telem.tiered_exec.wasm_executions = stats.wasm_executions;
+                telem.tiered_exec.microvm_executions = stats.microvm_executions;
+                telem.tiered_exec.edge_worker_dispatches = stats.edge_worker_dispatches;
+                telem.tiered_exec.capability_escalations = stats.capability_escalations;
+            }
+            (StatusCode::OK, Json(serde_json::to_value(receipt).unwrap_or_default()))
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("Tiered execution failed: {}", e) })),
+        ),
+    }
+}
+
+async fn handle_canary_status(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+) -> (StatusCode, Json<Value>) {
+    let ctrl = &state.cognitive_substrate.canary_controller;
+    let _ = ctrl.init();
+    match ctrl.status() {
+        Ok(status) => (StatusCode::OK, Json(serde_json::to_value(status).unwrap_or_default())),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Canary status failed: {}", e) })),
+        ),
+    }
+}
+
+async fn handle_canary_deploy(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<CanaryDeployHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let ctrl = &state.cognitive_substrate.canary_controller;
+    let _ = ctrl.init();
+    match ctrl.deploy(
+        &req.kernel_path,
+        &req.rootfs_path,
+        req.boot_cmd.as_deref(),
+        req.window_secs,
+    ) {
+        Ok(outcome) => (StatusCode::OK, Json(serde_json::to_value(outcome).unwrap_or_default())),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("Canary deploy failed: {}", e) })),
+        ),
+    }
+}
+
+async fn handle_vector_shard_sync(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<VectorShardSyncRequest>,
+) -> (StatusCode, Json<Value>) {
+    let failure_snap = req.failure_trace.as_ref().map(|trace| FailureSnapshotPayload {
+        version: "1.0".to_string(),
+        fingerprint: blake3::hash(trace.as_bytes()).to_hex().to_string(),
+        consecutive_occurrences: 1,
+        timestamp_iso: chrono::Utc::now().to_rfc3339(),
+        timestamp_unix: now_secs(),
+        skill_id: "cognition_mesh".to_string(),
+        target_file: req.module_id.clone(),
+        diagnostic_code: "E0382".to_string(),
+        diagnostic_line: 1,
+        diagnostic_span: String::new(),
+        diagnostic_message: trace.clone(),
+        compiler_stderr: trace.clone(),
+        source_context: String::new(),
+        pre_patch_hash: String::new(),
+        circuit_state: "CLOSED".to_string(),
+        auto_mutation_halted: false,
+        escalated_to_mcp: false,
+        mcp_target_tool: String::new(),
+    });
+
+    let embed_vec = match req.embedding {
+        Some(v) if v.len() == DEFAULT_COGNITION_VECTOR_DIM => v,
+        Some(mut v) if !v.is_empty() => {
+            v.resize(DEFAULT_COGNITION_VECTOR_DIM, 0.0);
+            v
+        }
+        _ => compute_ast_embedding(&req.text, DEFAULT_COGNITION_VECTOR_DIM),
+    };
+
+    let mesh = state.cognition_mesh.lock().await;
+    match mesh
+        .shard_and_replicate_vector(
+            &req.record_id,
+            &req.crate_name,
+            &req.module_id,
+            &req.text,
+            &embed_vec,
+            failure_snap,
+            req.replication_factor.max(1),
+            None,
+        )
+        .await
+    {
+        Ok(rep_report) => {
+            let hits = if let Some(ref qv) = req.query_vector {
+                mesh.distributed_vector_search(qv, req.top_k).await.unwrap_or_default()
+            } else {
+                mesh.distributed_vector_search(&embed_vec, req.top_k)
+                    .await
+                    .unwrap_or_default()
+            };
+            let local_count = mesh.list_replicated_vectors().await.len() as u64;
+            drop(mesh);
+
+            {
+                let mut telem = state.cognitive_substrate.telemetry_state.lock().await;
+                telem.vector_fabric.local_vectors = local_count;
+                telem.vector_fabric.replicated_shards += 1;
+                if req.failure_trace.is_some() {
+                    telem.vector_fabric.failure_snapshots_synced += 1;
+                }
+            }
+
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "replication_report": rep_report,
+                    "distributed_search_hits": hits,
+                    "local_vectors_count": local_count,
+                })),
+            )
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("Distributed vector shard sync failed: {}", e) })),
+        ),
+    }
+}
+
+async fn handle_pbft_propose(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<PbftProposeHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let wf_id = req
+        .workflow_id
+        .unwrap_or_else(|| format!("bft-wf-{}", uuid::Uuid::new_v4().simple()));
+    let subtasks = vec![FederatedSubtaskSpec::audit_code(
+        format!("{}-sub-1", wf_id),
+        req.target_file.unwrap_or_else(|| "crates/hgb-core/src/lib.rs".to_string()),
+        req.goal.clone(),
+    )];
+
+    let mesh = state.cognition_mesh.lock().await;
+    if let Some(validators) = req.validators {
+        if let Err(e) = mesh
+            .init_pbft_validator_set(validators, req.local_validator_index.unwrap_or(0))
+            .await
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("PBFT validator init failed: {}", e) })),
+            );
+        }
+        state
+            .cognitive_substrate
+            .pbft_initialized
+            .store(true, Ordering::Release);
+    } else if !state
+        .cognitive_substrate
+        .pbft_initialized
+        .swap(true, Ordering::AcqRel)
+    {
+        if mesh.pbft_engine().read().await.cluster_nodes.len() <= 1 {
+            let local_desc = PbftValidatorDescriptor {
+                node_id: mesh.node_id().to_string(),
+                peer_id: mesh.identity().peer_id_string(),
+                endpoint: mesh.config().bind_addr.clone(),
+                public_key_protobuf: mesh.identity().public_key().encode_protobuf(),
+            };
+            let _ = mesh.init_pbft_validator_set(vec![local_desc], 0).await;
+        }
+    }
+
+    match mesh
+        .propose_and_commit_bft_workflow(&wf_id, &req.goal, subtasks)
+        .await
+    {
+        Ok(receipt) => {
+            let (n, cur_view, seq) = {
+                let pbft = mesh.pbft_engine().read().await;
+                (
+                    pbft.cluster_nodes.len() as u64,
+                    pbft.current_view,
+                    pbft.last_sequence_number,
+                )
+            };
+            drop(mesh);
+
+            {
+                let mut telem = state.cognitive_substrate.telemetry_state.lock().await;
+                telem.bft_consensus.validators_count = n;
+                telem.bft_consensus.fault_tolerance_f = n.saturating_sub(1) / 3;
+                telem.bft_consensus.current_view = cur_view;
+                telem.bft_consensus.committed_seq = seq;
+                telem.bft_consensus.workflows_coexecuted += 1;
+            }
+
+            (StatusCode::OK, Json(serde_json::to_value(receipt).unwrap_or_default()))
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("PBFT propose failed: {}", e) })),
+        ),
+    }
+}
+
+async fn handle_crdt_sync(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<CrdtSyncHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let cs = &state.cognitive_substrate;
+    if let Some(vid) = req.vector_id {
+        cs.crdt_sync
+            .upsert_vector_embedding(CrdtVectorEmbeddingEntry {
+                vector_id: vid,
+                crate_name: req.crate_name,
+                module_id: req.module_id,
+                embedding: req.embedding.unwrap_or_else(|| vec![0.25, 0.25, 0.25, 0.25]),
+                text_summary: req.text_summary.unwrap_or_default(),
+                lancedb_watermark: format!("wm-{}", now_secs() as u64),
+                blake3_digest: String::new(),
+                deleted: false,
+            })
+            .await;
+    }
+
+    if let (Some(mkey), Some(mcontent)) = (req.memory_key, req.memory_content) {
+        cs.crdt_sync
+            .upsert_agent_memory(CrdtAgentMemoryEntry {
+                memory_key: mkey,
+                agent_id: "hgbd-control-plane".to_string(),
+                namespace: "default".to_string(),
+                content: mcontent.clone(),
+                token_estimate: (mcontent.len() / 4).max(1),
+                pinned: false,
+            })
+            .await;
+    }
+
+    let edge_report = if let Some(ref url) = req.edge_worker_url {
+        let secret = std::env::var("HGB_CRDT_SYNC_SECRET")
+            .unwrap_or_else(|_| "hagibis-global-crdt-sync-secret-32b".to_string());
+        Some(
+            cs.crdt_sync
+                .push_and_reconcile_edge_http(url, secret.as_bytes())
+                .await
+                .map_err(|e| e.to_string()),
+        )
+    } else {
+        None
+    };
+
+    let envelope = cs.crdt_sync.export_sync_envelope("cloudflare_edge").await;
+    let live_vecs = cs.crdt_sync.list_live_vectors().await.len() as u64;
+    let live_mems = cs.crdt_sync.list_agent_memories().await.len() as u64;
+
+    {
+        let mut telem = cs.telemetry_state.lock().await;
+        telem.vector_fabric.merkle_syncs_completed += 1;
+        telem.vector_fabric.replicated_shards = live_vecs;
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "envelope_id": envelope.envelope_id,
+            "lamport_clock": envelope.lamport_clock,
+            "sha256_payload_hash": envelope.sha256_payload_hash,
+            "live_vectors": live_vecs,
+            "live_memories": live_mems,
+            "edge_sync_result": edge_report.map(|r| match r {
+                Ok(rep) => json!({ "ok": true, "report": rep }),
+                Err(err) => json!({ "ok": false, "error": err }),
+            }),
+        })),
+    )
+}
+
+async fn handle_intent_to_wit(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<IntentToWitCompileHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let backend = match req
+        .backend
+        .as_deref()
+        .map(str::to_lowercase)
+        .as_deref()
+    {
+        Some("mojo") | Some("mojo_plus_zig") => IntentCompileBackend::MojoPlusZig,
+        _ => IntentCompileBackend::ZigWasm,
+    };
+
+    let mut compile_req = IntentCompileRequest::new(&req.intent_text).with_backend(backend);
+    if let Some(ref name) = req.component_name {
+        compile_req = compile_req.with_component_name(name);
+    }
+    if let Some(ref ns) = req.namespace {
+        compile_req = compile_req.with_namespace(ns);
+    }
+
+    let compiler = Arc::clone(&state.cognitive_substrate.intent_compiler);
+    let compile_res = tokio::task::spawn_blocking(move || compiler.compile(&compile_req)).await;
+
+    let artifact = match compile_res {
+        Ok(Ok(art)) => art,
+        Ok(Err(e)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Intent-to-WIT compile failed: {}", e) })),
+            );
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Compiler worker panicked: {}", e) })),
+            );
+        }
+    };
+
+    let smoke_fn = req
+        .smoke_test_func
+        .clone()
+        .unwrap_or_else(|| "hgb_health_check".to_string());
+    let smoke_bytes = artifact.wasm_bytes.clone();
+    let smoke_fn_clone = smoke_fn.clone();
+    let smoke_res = tokio::task::spawn_blocking(move || {
+        smoke_test_compiled_component(&smoke_bytes, &smoke_fn_clone, &[])
+    })
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .map(|v| match v {
+        IntentWasmVal::I32(x) => json!({ "i32": x }),
+        IntentWasmVal::I64(x) => json!({ "i64": x }),
+        IntentWasmVal::F32(x) => json!({ "f32": x }),
+        IntentWasmVal::F64(x) => json!({ "f64": x }),
+        IntentWasmVal::Unit => json!({ "unit": true }),
+    });
+
+    let hot_deploy = if req.deploy_hot_wasm {
+        let adapter_id = format!("intent-{}", artifact.parsed_spec.component_name);
+        match state
+            .hot_wasm_loader
+            .hot_swap_atomic_with_handoff(
+                &adapter_id,
+                AdapterRole::Plugin,
+                &artifact.wasm_bytes,
+                Some(&artifact.blake3_hash),
+                Some(HotSwapHandoffConfig::default()),
+            )
+            .await
+        {
+            Ok(receipt) => Some(serde_json::to_value(receipt).unwrap_or_default()),
+            Err(e) => Some(json!({ "deployed": false, "error": e.to_string() })),
+        }
+    } else {
+        None
+    };
+
+    {
+        let mut telem = state.cognitive_substrate.telemetry_state.lock().await;
+        telem.intent_to_wit.compiled_components += 1;
+        telem.intent_to_wit.last_component_name = artifact.parsed_spec.component_name.clone();
+        telem.intent_to_wit.wit_verified = true;
+        telem.intent_to_wit.last_wasm_bytes = artifact.wasm_size_bytes as u64;
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "component_name": artifact.parsed_spec.component_name,
+            "package_name": artifact.verification_summary.package_name,
+            "wit_source": artifact.wit_source,
+            "blake3_hash": artifact.blake3_hash,
+            "wasm_size_bytes": artifact.wasm_size_bytes,
+            "exported_abi_functions": artifact.exported_abi_functions,
+            "compile_duration_ms": artifact.compile_duration_ms,
+            "compile_duration_us": artifact.compile_duration_us,
+            "self_healing_iterations": artifact.self_healing_iterations,
+            "pgo_profile_recorded": artifact.pgo_profile_recorded,
+            "smoke_test_func": smoke_fn,
+            "smoke_test_result": smoke_res,
+            "hot_wasm_deploy": hot_deploy,
+        })),
+    )
+}
+
+async fn handle_omniroute(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<OmnirouteHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let router = &state.cognitive_substrate.omniroute;
+    router.set_thermal_override_c(req.thermal_override_c);
+
+    let complexity = match req
+        .complexity
+        .as_deref()
+        .map(str::to_lowercase)
+        .as_deref()
+    {
+        Some("simple") | Some("simple_classify") => TaskComplexity::SimpleClassify,
+        Some("deep") | Some("deep_architecture") | Some("architecture") => {
+            TaskComplexity::DeepArchitecture
+        }
+        Some("embeddings") | Some("embed") => TaskComplexity::Embeddings,
+        _ => TaskComplexity::CodePatch,
+    };
+
+    let mut oreq = OmnirouteRequest::new(
+        req.task_id
+            .unwrap_or_else(|| format!("omni-{}", uuid::Uuid::new_v4().simple())),
+        &req.prompt,
+        complexity,
+    );
+    if let Some(budget) = req.max_budget_usd {
+        oreq = oreq.with_budget_usd(budget);
+    }
+    if let Some(lat) = req.max_latency_ms {
+        oreq = oreq.with_max_latency_ms(lat);
+    }
+    if let Some(ref priv_str) = req.privacy_override {
+        let p = match priv_str.to_lowercase().as_str() {
+            "public" => PrivacySensitivity::Public,
+            "confidential" | "pii" | "confidential_pii" => PrivacySensitivity::ConfidentialPii,
+            _ => PrivacySensitivity::Internal,
+        };
+        oreq = oreq.with_privacy_override(p);
+    }
+
+    if req.dispatch {
+        match router.dispatch(&oreq).await {
+            Ok(resp) => (
+                StatusCode::OK,
+                Json(json!({
+                    "mode": "dispatch",
+                    "response": resp,
+                    "telemetry_snapshot": router.telemetry_snapshot(),
+                })),
+            ),
+            Err(e) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Omniroute dispatch failed: {}", e) })),
+            ),
+        }
+    } else {
+        match router.route(&oreq) {
+            Ok(decision) => (
+                StatusCode::OK,
+                Json(json!({
+                    "mode": "route",
+                    "decision": decision,
+                    "telemetry_snapshot": router.telemetry_snapshot(),
+                })),
+            ),
+            Err(e) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Omniroute planning failed: {}", e) })),
+            ),
+        }
+    }
+}
+
+async fn handle_headroom_govern(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<HeadroomHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let hw = DynatuneBridge::new().read_complete_hardware_telemetry();
+    let live_thermal = req.thermal_c.unwrap_or(hw.max_temp_c as f32);
+    let live_psi = req
+        .memory_psi_pct
+        .unwrap_or(((hw.psi_memory.some.avg10 * 100.0).clamp(0.0, 100.0)) as f32);
+
+    let policy = HeadroomPolicy {
+        max_context_tokens: req.max_context_tokens.max(128),
+        target_headroom_ratio: req.target_headroom_ratio,
+        thermal_c: live_thermal,
+        memory_psi_pct: live_psi,
+        ..HeadroomPolicy::default()
+    };
+
+    let chunks: Vec<HeadroomContextChunk> = req
+        .chunks
+        .into_iter()
+        .map(|c| {
+            let kind = match c.kind.as_deref().map(str::to_lowercase).as_deref() {
+                Some("pinned") | Some("pinned_constraint") => ContextChunkKind::PinnedConstraint,
+                Some("error") | Some("compiler_error") => ContextChunkKind::CompilerError,
+                Some("ast") | Some("ast_symbol") => ContextChunkKind::AstSymbol,
+                Some("memory") | Some("memory_note") => ContextChunkKind::MemoryNote,
+                Some("tool") | Some("tool_output") => ContextChunkKind::ToolOutput,
+                _ => ContextChunkKind::ConversationTurn,
+            };
+            HeadroomContextChunk::new(
+                c.id,
+                c.source_path,
+                kind,
+                c.content,
+                c.importance_score,
+                c.turn_index,
+                c.embedding,
+            )
+        })
+        .collect();
+
+    let result = state
+        .cognitive_substrate
+        .headroom_governor
+        .govern_context(&chunks, &policy);
+    (StatusCode::OK, Json(serde_json::to_value(result).unwrap_or_default()))
+}
+
+async fn handle_playwright_verify(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<PlaywrightVerifyHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let agent = PlaywrightVisualAgent::new(state.cognitive_substrate.playwright_config.clone());
+    let html_heal = req.html.as_deref().map(|html| {
+        audit_and_heal_pwa_html(html, req.url.as_deref().unwrap_or("about:hagibis-pwa"))
+    });
+
+    let browser_available = agent.is_browser_available();
+    let viewport = match req.viewport.as_deref().map(str::to_lowercase).as_deref() {
+        Some("mobile") => ViewportPreset::Mobile375x812,
+        Some("tablet") => ViewportPreset::Tablet768x1024,
+        _ => ViewportPreset::Desktop1280x800,
+    };
+
+    let browser_audit = if let Some(ref url) = req.url {
+        if browser_available {
+            match agent.audit_url(url, viewport).await {
+                Ok(rep) => Some(json!({ "ok": true, "report": rep })),
+                Err(e) => Some(json!({ "ok": false, "error": e.to_string() })),
+            }
+        } else {
+            Some(json!({
+                "ok": false,
+                "error": "No headless Chrome/Chromium binary available on PATH",
+            }))
+        }
+    } else {
+        None
+    };
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "browser_available": browser_available,
+            "auto_heal_requested": req.auto_heal,
+            "html_audit_and_heal": html_heal,
+            "browser_cdp_audit": browser_audit,
+        })),
+    )
+}
+
+async fn handle_humanizer_format(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<HumanizerHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let h = &state.cognitive_substrate.humanizer;
+    let profile = match req
+        .profile
+        .as_deref()
+        .map(str::to_lowercase)
+        .as_deref()
+    {
+        Some("concise") => HumanToneProfile::Concise,
+        Some("executive") => HumanToneProfile::Executive,
+        _ => HumanToneProfile::Conversational,
+    };
+
+    match req.mode.as_deref().map(str::to_lowercase).as_deref() {
+        Some("diagnostic") | Some("compiler") => {
+            let formatted = h.humanize_compiler_diagnostic(&req.text);
+            (
+                StatusCode::OK,
+                Json(json!({ "mode": "diagnostic", "text": formatted })),
+            )
+        }
+        Some("telemetry") => {
+            let formatted = h.humanize_telemetry_summary(&req.text);
+            (
+                StatusCode::OK,
+                Json(json!({ "mode": "telemetry", "text": formatted })),
+            )
+        }
+        Some("strip_cliches") => {
+            let formatted = h.strip_ai_cliches(&req.text);
+            (
+                StatusCode::OK,
+                Json(json!({ "mode": "strip_cliches", "text": formatted })),
+            )
+        }
+        _ => {
+            let out = h.humanize_response(&req.text, profile);
+            (
+                StatusCode::OK,
+                Json(json!({ "mode": "response", "result": out })),
+            )
+        }
+    }
+}
+
+async fn handle_oracle_nl_mcp_query(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<NlPlsqlQueryRequest>,
+) -> (StatusCode, Json<Value>) {
+    match state.oracle_bridge.translate_and_execute_nl_mcp_query(req) {
+        Ok(resp) => (StatusCode::OK, Json(serde_json::to_value(resp).unwrap_or_default())),
+        Err(hgb_core::HgbError::Security(msg)) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": msg, "code": "ORACLE_NL_MCP_SECURITY_REJECTED" })),
+        ),
+        Err(hgb_core::HgbError::InvalidInput(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": msg, "code": "ORACLE_NL_MCP_INVALID_INPUT" })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string(), "code": "ORACLE_NL_MCP_FAILED" })),
+        ),
+    }
+}
+
+async fn handle_power_platform_nl_mcp_flow(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<NlMcpFlowTriggerRequest>,
+) -> (StatusCode, Json<Value>) {
+    match state
+        .power_platform
+        .trigger_power_automate_from_nl_prompt(req)
+    {
+        Ok(receipt) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(receipt).unwrap_or_default()),
+        ),
+        Err(hgb_core::HgbError::Security(msg)) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": msg, "code": "POWER_AUTOMATE_NONCE_OR_SEC_REJECTED" })),
+        ),
+        Err(hgb_core::HgbError::InvalidInput(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": msg, "code": "POWER_AUTOMATE_INVALID_INPUT" })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string(), "code": "POWER_AUTOMATE_DISPATCH_FAILED" })),
+        ),
+    }
+}
+
+/// Executes cockpit control bridge actions routed to the new unified subsystems
+/// (`intent_to_wit`, `bft_propose`, `vector_shard_sync`, `tiered_execute`, `canary_rollback`).
+pub async fn handle_extended_cockpit_action(
+    cs: &Arc<UnifiedCognitiveSubstrate>,
+    cognition_mesh: &TokioMutex<CognitionMeshRouter>,
+    req: &hgb_nextgen::telemetry_websocket_hub::CockpitControlRequest,
+    packet: &mut hgb_nextgen::telemetry_websocket_hub::TelemetryBroadcastPacket,
+) -> Option<(bool, String)> {
+    match req.action.as_str() {
+        "intent_to_wit" => {
+            let intent = req
+                .param_str(&req.intent, "intent")
+                .unwrap_or("Create a health probe clamp")
+                .to_string();
+            let cname = req.param_str(&req.component_name, "component_name").map(str::to_string);
+            let mut cr = IntentCompileRequest::new(&intent);
+            if let Some(ref c) = cname {
+                cr = cr.with_component_name(c);
+            }
+            let compiler = Arc::clone(&cs.intent_compiler);
+            match tokio::task::spawn_blocking(move || compiler.compile(&cr)).await {
+                Ok(Ok(art)) => {
+                    let mut telem = cs.telemetry_state.lock().await;
+                    telem.intent_to_wit.compiled_components += 1;
+                    telem.intent_to_wit.last_component_name = art.parsed_spec.component_name.clone();
+                    telem.intent_to_wit.wit_verified = true;
+                    telem.intent_to_wit.last_wasm_bytes = art.wasm_size_bytes as u64;
+                    packet.intent_to_wit = telem.intent_to_wit.clone();
+                    Some((
+                        true,
+                        format!(
+                            "Compiled '{}' via Intent-to-WIT ({} bytes Wasm)",
+                            art.parsed_spec.component_name, art.wasm_size_bytes
+                        ),
+                    ))
+                }
+                Ok(Err(e)) => Some((false, format!("Intent-to-WIT compile failed: {}", e))),
+                Err(e) => Some((false, format!("Intent-to-WIT join failed: {}", e))),
+            }
+        }
+        "tiered_execute" => {
+            let mut workload = WorkloadSpec::default();
+            workload.runtime = "wat".to_string();
+            workload.source_code = Some(
+                "(module (func (export \"_start\") (result i32) (i32.const 42)))".to_string(),
+            );
+            workload.timeout_ms = 2_000;
+            let spec = TieredTaskSpec {
+                task_id: format!("cockpit-tier-{}", uuid::Uuid::new_v4().simple()),
+                workload,
+                edge_routable: req
+                    .param_str(&req.tier, "tier")
+                    .is_some_and(|t| t.contains("edge")),
+                prefer_edge_path: None,
+                allow_tier_escalation: true,
+                allow_edge_local_fallback: true,
+                host_thermal_c: 52.0,
+                host_cpu_load: 0.25,
+                force_tier: None,
+            };
+            match cs.tiered_scheduler.schedule_and_execute(&spec).await {
+                Ok(receipt) => {
+                    let stats = cs.tiered_scheduler.telemetry();
+                    let mut telem = cs.telemetry_state.lock().await;
+                    telem.tiered_exec.wasm_executions = stats.wasm_executions;
+                    telem.tiered_exec.microvm_executions = stats.microvm_executions;
+                    telem.tiered_exec.edge_worker_dispatches = stats.edge_worker_dispatches;
+                    telem.tiered_exec.capability_escalations = stats.capability_escalations;
+                    telem.tiered_exec.last_tier_used = receipt.tier_used.as_str().to_string();
+                    packet.tiered_exec = telem.tiered_exec.clone();
+                    Some((
+                        true,
+                        format!("Executed tiered task on {}", receipt.tier_used.as_str()),
+                    ))
+                }
+                Err(e) => Some((false, format!("Tiered execution failed: {}", e))),
+            }
+        }
+        "canary_rollback" => {
+            let reason = req
+                .param_str(&req.proposal, "reason")
+                .unwrap_or("cockpit manual canary rollback");
+            match cs.canary_controller.rollback(reason) {
+                Ok(outcome) => Some((
+                    true,
+                    format!(
+                        "Canary rollback {} -> active SHA256 {}",
+                        outcome.status,
+                        outcome.active_sha256.unwrap_or_else(|| "none".to_string())
+                    ),
+                )),
+                Err(e) => Some((false, format!("Canary rollback failed: {}", e))),
+            }
+        }
+        "bft_propose" => {
+            let proposal = req
+                .param_str(&req.proposal, "proposal")
+                .unwrap_or("Synchronize mesh optimization plan")
+                .to_string();
+            let wf_id = format!("cockpit-bft-{}", uuid::Uuid::new_v4().simple());
+            let subtasks = vec![FederatedSubtaskSpec::audit_code(
+                format!("{}-sub", wf_id),
+                req.param_str(&req.target_file, "target_file")
+                    .unwrap_or("crates/hgb-core/src/lib.rs"),
+                proposal.clone(),
+            )];
+            let mesh = cognition_mesh.lock().await;
+            if !cs.pbft_initialized.swap(true, Ordering::AcqRel)
+                && mesh.pbft_engine().read().await.cluster_nodes.len() <= 1
+            {
+                let local_desc = PbftValidatorDescriptor {
+                    node_id: mesh.node_id().to_string(),
+                    peer_id: mesh.identity().peer_id_string(),
+                    endpoint: mesh.config().bind_addr.clone(),
+                    public_key_protobuf: mesh.identity().public_key().encode_protobuf(),
+                };
+                let _ = mesh.init_pbft_validator_set(vec![local_desc], 0).await;
+            }
+            match mesh
+                .propose_and_commit_bft_workflow(&wf_id, &proposal, subtasks)
+                .await
+            {
+                Ok(receipt) => {
+                    let (n, cur_view, seq) = {
+                        let pbft = mesh.pbft_engine().read().await;
+                        (
+                            pbft.cluster_nodes.len() as u64,
+                            pbft.current_view,
+                            pbft.last_sequence_number,
+                        )
+                    };
+                    drop(mesh);
+                    let mut telem = cs.telemetry_state.lock().await;
+                    telem.bft_consensus.validators_count = n;
+                    telem.bft_consensus.fault_tolerance_f = n.saturating_sub(1) / 3;
+                    telem.bft_consensus.current_view = cur_view;
+                    telem.bft_consensus.committed_seq = seq;
+                    telem.bft_consensus.workflows_coexecuted += 1;
+                    packet.bft_consensus = telem.bft_consensus.clone();
+                    Some((
+                        true,
+                        format!(
+                            "Committed BFT workflow {} at seq {} (verified_all={})",
+                            receipt.workflow_id, receipt.sequence_number, receipt.verified_all_signatures
+                        ),
+                    ))
+                }
+                Err(e) => Some((false, format!("BFT proposal failed: {}", e))),
+            }
+        }
+        "vector_shard_sync" => {
+            let shard_id = req
+                .param_str(&req.shard_id, "shard_id")
+                .unwrap_or("cockpit-vector-0")
+                .to_string();
+            let vec_embed = compute_ast_embedding("cockpit synced vector", DEFAULT_COGNITION_VECTOR_DIM);
+            let mesh = cognition_mesh.lock().await;
+            if !cs.pbft_initialized.swap(true, Ordering::AcqRel)
+                && mesh.pbft_engine().read().await.cluster_nodes.len() <= 1
+            {
+                let local_desc = PbftValidatorDescriptor {
+                    node_id: mesh.node_id().to_string(),
+                    peer_id: mesh.identity().peer_id_string(),
+                    endpoint: mesh.config().bind_addr.clone(),
+                    public_key_protobuf: mesh.identity().public_key().encode_protobuf(),
+                };
+                let _ = mesh.init_pbft_validator_set(vec![local_desc], 0).await;
+            }
+            match mesh
+                .shard_and_replicate_vector(
+                    &shard_id,
+                    "hgb-core",
+                    "src/lib.rs",
+                    "cockpit synced vector",
+                    &vec_embed,
+                    None,
+                    1,
+                    None,
+                )
+                .await
+            {
+                Ok(_rep) => {
+                    let local_count = mesh.list_replicated_vectors().await.len() as u64;
+                    drop(mesh);
+                    let mut telem = cs.telemetry_state.lock().await;
+                    telem.vector_fabric.local_vectors = local_count;
+                    telem.vector_fabric.replicated_shards += 1;
+                    packet.vector_fabric = telem.vector_fabric.clone();
+                    Some((
+                        true,
+                        format!("Replicated vector '{}' ({} local vectors)", shard_id, local_count),
+                    ))
+                }
+                Err(e) => Some((false, format!("Vector shard sync failed: {}", e))),
+            }
+        }
+        _ => None,
+    }
+}

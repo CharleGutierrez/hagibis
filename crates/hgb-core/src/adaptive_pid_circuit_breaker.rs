@@ -1362,7 +1362,29 @@ pub struct SkillGovernorState {
     pub cycle_detector: RecursionAndCycleDetector,
     pub pid_controller: PidController,
     pub last_predictive_decision: Option<PredictivePidDecision>,
+    pub filtered_deriv: f64,
+    pub oscillations_dampened: u64,
+    pub preemptive_interventions: u64,
+    pub last_mojo_hysteresis: Option<MojoPredictiveHysteresisReceipt>,
     pub active_lockout: Option<CryptographicLockoutReceipt>,
+}
+
+/// Decision emitted by `AdaptivePidCircuitBreaker::evaluate_with_mojo_predictive_hysteresis`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MojoPredictiveHysteresisReceipt {
+    pub measured_risk: f64,
+    pub pred_fail_prob: f64,
+    pub pred_spike_prob: f64,
+    pub hyst_upper_deadband: f64,
+    pub hyst_lower_deadband: f64,
+    pub damping_gain: f64,
+    pub pid_u: f64,
+    pub previous_state: CircuitState,
+    pub next_state: CircuitState,
+    pub in_deadband: bool,
+    pub oscillations_dampened: u64,
+    pub preemptive_interventions: u64,
+    pub is_mojo_accelerated: bool,
 }
 
 impl SkillGovernorState {
@@ -1393,6 +1415,10 @@ impl SkillGovernorState {
             ),
             pid_controller: PidController::new(config.pid.clone()),
             last_predictive_decision: None,
+            filtered_deriv: 0.0,
+            oscillations_dampened: 0,
+            preemptive_interventions: 0,
+            last_mojo_hysteresis: None,
             active_lockout: None,
         }
     }
@@ -1622,6 +1648,176 @@ impl AdaptivePidCircuitBreaker {
         let skill_arc = self.get_or_create_skill(skill_id);
         let skill = skill_arc.lock().unwrap();
         skill.last_predictive_decision.clone()
+    }
+
+    /// Evaluates live telemetry using dynamic predictive deadbands + online failure/spike
+    /// predictions from Mojo NPU router, executing `hgb_mojo_predictive_hysteresis_step`
+    /// inside `libhgb_mojo_governor.so` with anti-chatter dwell protection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_with_mojo_predictive_hysteresis(
+        &self,
+        skill_id: &str,
+        measured_risk: f64,
+        pred_fail_prob: f64,
+        pred_spike_prob: f64,
+        hyst_upper: f64,
+        hyst_lower: f64,
+        damping_gain: f64,
+        now_secs: f64,
+    ) -> MojoPredictiveHysteresisReceipt {
+        let skill_arc = self.get_or_create_skill(skill_id);
+        let mut skill = skill_arc.lock().unwrap();
+
+        let previous_state = skill.state;
+        if matches!(
+            previous_state,
+            CircuitState::PermTripped | CircuitState::PermTrippedCryptolocked
+        ) {
+            let receipt = MojoPredictiveHysteresisReceipt {
+                measured_risk,
+                pred_fail_prob,
+                pred_spike_prob,
+                hyst_upper_deadband: hyst_upper,
+                hyst_lower_deadband: hyst_lower,
+                damping_gain,
+                pid_u: skill.pid_controller.integral,
+                previous_state,
+                next_state: previous_state,
+                in_deadband: false,
+                oscillations_dampened: skill.oscillations_dampened,
+                preemptive_interventions: skill.preemptive_interventions,
+                is_mojo_accelerated: crate::mojo_governor_bridge::global_mojo_governor()
+                    .has_predictive_hysteresis(),
+            };
+            skill.last_mojo_hysteresis = Some(receipt.clone());
+            return receipt;
+        }
+
+        let current_code = match previous_state {
+            CircuitState::Closed => 0,
+            CircuitState::HalfOpen => 1,
+            CircuitState::Open | CircuitState::LocalOpen | CircuitState::GlobalOpen => 2,
+            CircuitState::Recovery => 3,
+            CircuitState::PermTripped | CircuitState::PermTrippedCryptolocked => 2,
+        };
+        let dwell_elapsed = if skill.last_state_change_timestamp > 0.0 {
+            (now_secs - skill.last_state_change_timestamp).max(0.0)
+        } else {
+            self.config.pid.min_trip_dwell_secs + 1.0
+        };
+        let dt_secs = match skill.pid_controller.last_time_secs {
+            Some(prev) if prev > 0.0 => (now_secs - prev).clamp(0.01, 5.0),
+            _ => 0.25,
+        };
+        skill.pid_controller.last_time_secs = Some(now_secs);
+
+        let mut integral_acc = skill.pid_controller.integral;
+        let mut prev_err_acc = skill.pid_controller.prev_error;
+        let mut filtered_deriv_acc = skill.filtered_deriv;
+
+        let gov = crate::mojo_governor_bridge::global_mojo_governor();
+        let step = gov.evaluate_predictive_hysteresis_step(
+            measured_risk,
+            self.config.pid.setpoint,
+            pred_fail_prob,
+            pred_spike_prob,
+            hyst_upper,
+            hyst_lower,
+            damping_gain,
+            dt_secs,
+            self.config.pid.kp,
+            self.config.pid.ki,
+            self.config.pid.kd,
+            current_code,
+            dwell_elapsed,
+            self.config.pid.min_trip_dwell_secs,
+            &mut integral_acc,
+            &mut prev_err_acc,
+            &mut filtered_deriv_acc,
+        );
+
+        skill.pid_controller.integral = integral_acc;
+        skill.pid_controller.prev_error = prev_err_acc;
+        skill.filtered_deriv = filtered_deriv_acc;
+
+        let mapped_next = match step.next_state_code {
+            0 => CircuitState::Closed,
+            1 => CircuitState::HalfOpen,
+            2 => CircuitState::Open,
+            3 => CircuitState::Recovery,
+            _ => previous_state,
+        };
+
+        let in_deadband = measured_risk > hyst_lower && measured_risk < hyst_upper;
+        let would_naive_trip = measured_risk >= hyst_upper && mapped_next == previous_state;
+        if (in_deadband && mapped_next == previous_state) || would_naive_trip {
+            skill.oscillations_dampened += 1;
+        }
+        if previous_state == CircuitState::Closed
+            && matches!(mapped_next, CircuitState::HalfOpen | CircuitState::Open)
+            && measured_risk < hyst_upper
+        {
+            skill.preemptive_interventions += 1;
+        }
+
+        if mapped_next != previous_state {
+            skill.state = mapped_next;
+            skill.last_state_change_timestamp = now_secs;
+            if mapped_next == CircuitState::Open {
+                let backoff = PidController::calculate_adaptive_backoff(
+                    skill.consecutive_failures.max(1),
+                    step.pid_u,
+                    self.config.t0_secs,
+                    self.config.t_max_secs,
+                    0.25,
+                );
+                skill.open_until_timestamp = now_secs + backoff;
+            } else if mapped_next == CircuitState::Closed {
+                skill.open_until_timestamp = 0.0;
+            }
+        }
+
+        let receipt = MojoPredictiveHysteresisReceipt {
+            measured_risk,
+            pred_fail_prob,
+            pred_spike_prob,
+            hyst_upper_deadband: hyst_upper,
+            hyst_lower_deadband: hyst_lower,
+            damping_gain,
+            pid_u: step.pid_u,
+            previous_state,
+            next_state: skill.state,
+            in_deadband,
+            oscillations_dampened: skill.oscillations_dampened,
+            preemptive_interventions: skill.preemptive_interventions,
+            is_mojo_accelerated: step.is_mojo_accelerated,
+        };
+        skill.last_mojo_hysteresis = Some(receipt.clone());
+        receipt
+    }
+
+    /// Explicitly overrides circuit state from operator/cockpit controls.
+    pub fn force_operator_circuit_state(
+        &self,
+        skill_id: &str,
+        target: CircuitState,
+        now_secs: f64,
+    ) -> CircuitState {
+        let skill_arc = self.get_or_create_skill(skill_id);
+        let mut skill = skill_arc.lock().unwrap();
+        if target == CircuitState::Closed {
+            skill.consecutive_failures = 0;
+            skill.open_until_timestamp = 0.0;
+        }
+        skill.state = target;
+        skill.last_state_change_timestamp = now_secs;
+        skill.state
+    }
+
+    pub fn latest_mojo_hysteresis(&self, skill_id: &str) -> Option<MojoPredictiveHysteresisReceipt> {
+        let skill_arc = self.get_or_create_skill(skill_id);
+        let skill = skill_arc.lock().unwrap();
+        skill.last_mojo_hysteresis.clone()
     }
 
     // --------------------------------------------------------------------------

@@ -13,6 +13,7 @@
 --     - INJECT_CHAOS_DRILL(p_target IN VARCHAR2, p_fault_mode IN VARCHAR2 DEFAULT 'latency_spike') RETURN CLOB
 --     - PURGE_VECTOR_CACHE(p_namespace IN VARCHAR2 DEFAULT 'default') RETURN CLOB
 --     - GET_COPILOT_ENTERPRISE_REPORT(p_question IN VARCHAR2, p_node_id IN VARCHAR2 DEFAULT NULL) RETURN CLOB
+--     - EXECUTE_NL_MCP_QUERY(p_nl_prompt IN VARCHAR2, p_tenant_id IN VARCHAR2 DEFAULT 'default', p_max_rows IN PLS_INTEGER DEFAULT 25) RETURN CLOB
 -- =============================================================================
 
 SET DEFINE OFF;
@@ -48,6 +49,12 @@ CREATE OR REPLACE PACKAGE HAGIBIS_BRIDGE AS
     FUNCTION GET_COPILOT_ENTERPRISE_REPORT(
         p_question IN VARCHAR2,
         p_node_id  IN VARCHAR2 DEFAULT NULL
+    ) RETURN CLOB;
+
+    FUNCTION EXECUTE_NL_MCP_QUERY(
+        p_nl_prompt IN VARCHAR2,
+        p_tenant_id IN VARCHAR2 DEFAULT 'default',
+        p_max_rows  IN PLS_INTEGER DEFAULT 25
     ) RETURN CLOB;
 END HAGIBIS_BRIDGE;
 /
@@ -1000,6 +1007,262 @@ CREATE OR REPLACE PACKAGE BODY HAGIBIS_BRIDGE AS
         l_out_obj.PUT('copilot_swarm_response', JSON_ELEMENT_T.PARSE(NVL(l_resp_clob, '{}')));
         RETURN l_out_obj.TO_CLOB();
     END GET_COPILOT_ENTERPRISE_REPORT;
+
+    -- =========================================================================
+    -- 6. EXECUTE_NL_MCP_QUERY
+    --    Strict allowlisted natural-language MCP query dispatch using static
+    --    bind-variable SQL only (ZERO string-concatenated dynamic SQL).
+    -- =========================================================================
+    FUNCTION EXECUTE_NL_MCP_QUERY(
+        p_nl_prompt IN VARCHAR2,
+        p_tenant_id IN VARCHAR2 DEFAULT 'default',
+        p_max_rows  IN PLS_INTEGER DEFAULT 25
+    ) RETURN CLOB IS
+        l_traceparent    VARCHAR2(128) := GENERATE_TRACEPARENT;
+        l_prompt         VARCHAR2(4000) := TRIM(p_nl_prompt);
+        l_lower          VARCHAR2(4000);
+        l_tenant_id      VARCHAR2(128) := NVL(NULLIF(TRIM(p_tenant_id), ''), 'default');
+        l_max_rows       PLS_INTEGER   := LEAST(GREATEST(NVL(p_max_rows, 25), 1), 100);
+        l_min_lat_str    VARCHAR2(64);
+        l_min_latency_ms NUMBER        := 100;
+        l_intent         VARCHAR2(64);
+        l_target_table   VARCHAR2(64);
+        l_binds_obj      JSON_OBJECT_T := JSON_OBJECT_T();
+        l_rows_arr       JSON_ARRAY_T  := JSON_ARRAY_T();
+        l_row_obj        JSON_OBJECT_T;
+        l_out_obj        JSON_OBJECT_T := JSON_OBJECT_T();
+    BEGIN
+        IF l_prompt IS NULL OR LENGTH(l_prompt) = 0 THEN
+            RAISE_APPLICATION_ERROR(-20931, 'p_nl_prompt must not be null or empty.');
+        END IF;
+
+        IF LENGTH(l_tenant_id) > 128 OR REGEXP_LIKE(l_tenant_id, '(;|--|/\*|\*/|'')') THEN
+            RAISE_APPLICATION_ERROR(-20931, 'Invalid p_tenant_id rejected by SQL injection guard.');
+        END IF;
+
+        l_lower := LOWER(l_prompt);
+
+        -- Strict SQL injection / DDL / DML token rejection before allowlist dispatch
+        IF REGEXP_LIKE(l_prompt, '(;|--|/\*|\*/|' || CHR(0) || ')')
+           OR REGEXP_LIKE(
+               l_lower,
+               '(^|[^[:alnum:]_])(drop|delete|truncate|alter|union|insert|update|merge|exec|execute|grant|revoke|dbms_sql|utl_file|xp_cmdshell|shutdown)([^[:alnum:]_]|$)'
+           )
+           OR REGEXP_LIKE(l_lower, '([[:space:]]or[[:space:]]+1[[:space:]]*=[[:space:]]*1|''[[:space:]]*or[[:space:]]*'')') THEN
+            RAISE_APPLICATION_ERROR(-20931, 'Potentially unsafe SQL injection tokens rejected.');
+        END IF;
+
+        l_binds_obj.PUT('tenant_id', l_tenant_id);
+        l_binds_obj.PUT('limit_rows', l_max_rows);
+
+        IF REGEXP_LIKE(l_lower, '(latency|spike|slow|p99|p95|db_latency)') THEN
+            l_intent := 'HIGH_LATENCY_SPIKES';
+            l_target_table := 'HGB_TELEMETRY_EVENTS';
+            l_min_lat_str := NVL(
+                REGEXP_SUBSTR(l_lower, '([0-9]+(\.[0-9]+)?)[[:space:]]*ms', 1, 1, NULL, 1),
+                REGEXP_SUBSTR(l_lower, '(above|over|exceeding|greater than|>=?)[[:space:]]*([0-9]+(\.[0-9]+)?)', 1, 1, NULL, 2)
+            );
+            IF l_min_lat_str IS NOT NULL THEN
+                BEGIN
+                    l_min_latency_ms := GREATEST(0, TO_NUMBER(l_min_lat_str));
+                EXCEPTION
+                    WHEN VALUE_ERROR THEN
+                        l_min_latency_ms := 100;
+                END;
+            END IF;
+            l_binds_obj.PUT('min_latency_ms', l_min_latency_ms);
+
+            FOR rec IN (
+                SELECT
+                    event_id,
+                    tenant_id,
+                    node_id,
+                    event_type,
+                    db_latency_ms,
+                    cpu_temp_c,
+                    p99_exec_us,
+                    TO_CHAR(SYS_EXTRACT_UTC(created_at), 'YYYY-MM-DD"T"HH24:MI:SS.FF3"Z"') AS created_at_utc
+                FROM HGB_TELEMETRY_EVENTS
+                WHERE tenant_id = l_tenant_id
+                  AND db_latency_ms >= l_min_latency_ms
+                ORDER BY db_latency_ms DESC, created_at DESC
+                FETCH FIRST l_max_rows ROWS ONLY
+            ) LOOP
+                l_row_obj := JSON_OBJECT_T();
+                l_row_obj.PUT('event_id', rec.event_id);
+                l_row_obj.PUT('tenant_id', rec.tenant_id);
+                l_row_obj.PUT('node_id', rec.node_id);
+                l_row_obj.PUT('event_type', rec.event_type);
+                l_row_obj.PUT('db_latency_ms', rec.db_latency_ms);
+                l_row_obj.PUT('cpu_temp_c', rec.cpu_temp_c);
+                l_row_obj.PUT('p99_exec_us', rec.p99_exec_us);
+                l_row_obj.PUT('created_at_utc', rec.created_at_utc);
+                l_rows_arr.APPEND(l_row_obj);
+            END LOOP;
+
+        ELSIF REGEXP_LIKE(l_lower, '(microvm|firecracker|failed[[:space:]]+vm|quarantined|terminated)') THEN
+            l_intent := 'FAILED_MICROVMS';
+            l_target_table := 'HGB_MICROVM_LIFECYCLES';
+
+            FOR rec IN (
+                SELECT
+                    vm_id,
+                    tenant_id,
+                    node_id,
+                    isolation_backend,
+                    lifecycle_state,
+                    status,
+                    vcpu_count,
+                    mem_size_mib,
+                    boot_latency_ms,
+                    last_error,
+                    TO_CHAR(SYS_EXTRACT_UTC(updated_at), 'YYYY-MM-DD"T"HH24:MI:SS.FF3"Z"') AS updated_at_utc
+                FROM HGB_MICROVM_LIFECYCLES
+                WHERE tenant_id = l_tenant_id
+                  AND UPPER(status) IN ('QUARANTINED', 'TERMINATED', 'PAUSED', 'FAILED')
+                ORDER BY updated_at DESC
+                FETCH FIRST l_max_rows ROWS ONLY
+            ) LOOP
+                l_row_obj := JSON_OBJECT_T();
+                l_row_obj.PUT('vm_id', rec.vm_id);
+                l_row_obj.PUT('tenant_id', rec.tenant_id);
+                l_row_obj.PUT('node_id', rec.node_id);
+                l_row_obj.PUT('isolation_backend', rec.isolation_backend);
+                l_row_obj.PUT('lifecycle_state', rec.lifecycle_state);
+                l_row_obj.PUT('status', rec.status);
+                l_row_obj.PUT('vcpu_count', rec.vcpu_count);
+                l_row_obj.PUT('mem_size_mib', rec.mem_size_mib);
+                l_row_obj.PUT('boot_latency_ms', rec.boot_latency_ms);
+                l_row_obj.PUT('last_error', rec.last_error);
+                l_row_obj.PUT('updated_at_utc', rec.updated_at_utc);
+                l_rows_arr.APPEND(l_row_obj);
+            END LOOP;
+
+        ELSIF REGEXP_LIKE(l_lower, '(compliance|audit|block|policy|verdict|merkle|violation)') THEN
+            l_intent := 'COMPLIANCE_AUDIT_BLOCKS';
+            l_target_table := 'HGB_PATCH_AUDIT_LEDGER';
+
+            FOR rec IN (
+                SELECT
+                    patch_id,
+                    tenant_id,
+                    target_crate,
+                    target_file,
+                    agent_id,
+                    compliance_score,
+                    policy_verdict,
+                    merkle_root,
+                    approved_by,
+                    TO_CHAR(SYS_EXTRACT_UTC(created_at), 'YYYY-MM-DD"T"HH24:MI:SS.FF3"Z"') AS created_at_utc
+                FROM HGB_PATCH_AUDIT_LEDGER
+                WHERE tenant_id = l_tenant_id
+                  AND UPPER(policy_verdict) IN ('BLOCKED', 'PENDING_REVIEW')
+                ORDER BY created_at DESC
+                FETCH FIRST l_max_rows ROWS ONLY
+            ) LOOP
+                l_row_obj := JSON_OBJECT_T();
+                l_row_obj.PUT('patch_id', rec.patch_id);
+                l_row_obj.PUT('tenant_id', rec.tenant_id);
+                l_row_obj.PUT('target_crate', rec.target_crate);
+                l_row_obj.PUT('target_file', rec.target_file);
+                l_row_obj.PUT('agent_id', rec.agent_id);
+                l_row_obj.PUT('compliance_score', rec.compliance_score);
+                l_row_obj.PUT('policy_verdict', rec.policy_verdict);
+                l_row_obj.PUT('merkle_root', rec.merkle_root);
+                l_row_obj.PUT('approved_by', rec.approved_by);
+                l_row_obj.PUT('created_at_utc', rec.created_at_utc);
+                l_rows_arr.APPEND(l_row_obj);
+            END LOOP;
+
+        ELSIF REGEXP_LIKE(l_lower, '(pid|governor|trip|exhaustion|circuit|hysteresis|throttle)') THEN
+            l_intent := 'PID_GOVERNOR_TRIPS';
+            l_target_table := 'HGB_PID_GOVERNOR_LOG';
+
+            FOR rec IN (
+                SELECT
+                    event_id,
+                    tenant_id,
+                    target_id,
+                    raw_error_rate,
+                    ewma_smoothed_level,
+                    ewma_trend,
+                    forecast_1_step,
+                    pid_output,
+                    circuit_state,
+                    exhaustion_predicted,
+                    TO_CHAR(SYS_EXTRACT_UTC(recorded_at), 'YYYY-MM-DD"T"HH24:MI:SS.FF3"Z"') AS recorded_at_utc
+                FROM HGB_PID_GOVERNOR_LOG
+                WHERE tenant_id = l_tenant_id
+                  AND (UPPER(circuit_state) != 'CLOSED' OR exhaustion_predicted = 1)
+                ORDER BY recorded_at DESC
+                FETCH FIRST l_max_rows ROWS ONLY
+            ) LOOP
+                l_row_obj := JSON_OBJECT_T();
+                l_row_obj.PUT('event_id', rec.event_id);
+                l_row_obj.PUT('tenant_id', rec.tenant_id);
+                l_row_obj.PUT('target_id', rec.target_id);
+                l_row_obj.PUT('raw_error_rate', rec.raw_error_rate);
+                l_row_obj.PUT('ewma_smoothed_level', rec.ewma_smoothed_level);
+                l_row_obj.PUT('ewma_trend', rec.ewma_trend);
+                l_row_obj.PUT('forecast_1_step', rec.forecast_1_step);
+                l_row_obj.PUT('pid_output', rec.pid_output);
+                l_row_obj.PUT('circuit_state', rec.circuit_state);
+                l_row_obj.PUT('exhaustion_predicted', rec.exhaustion_predicted = 1);
+                l_row_obj.PUT('recorded_at_utc', rec.recorded_at_utc);
+                l_rows_arr.APPEND(l_row_obj);
+            END LOOP;
+
+        ELSE
+            l_intent := 'VERIFIED_AST_HEALING_VECTORS';
+            l_target_table := 'HGB_AST_VECTORS';
+
+            FOR rec IN (
+                SELECT
+                    vector_id,
+                    tenant_id,
+                    crate_name,
+                    file_path,
+                    symbol_name,
+                    compiler_code,
+                    error_signature,
+                    blake3_hash,
+                    cyclomatic_complexity,
+                    verified_first_green,
+                    TO_CHAR(SYS_EXTRACT_UTC(updated_at), 'YYYY-MM-DD"T"HH24:MI:SS.FF3"Z"') AS updated_at_utc
+                FROM HGB_AST_VECTORS
+                WHERE tenant_id = l_tenant_id
+                  AND verified_first_green = 1
+                ORDER BY updated_at DESC
+                FETCH FIRST l_max_rows ROWS ONLY
+            ) LOOP
+                l_row_obj := JSON_OBJECT_T();
+                l_row_obj.PUT('vector_id', rec.vector_id);
+                l_row_obj.PUT('tenant_id', rec.tenant_id);
+                l_row_obj.PUT('crate_name', rec.crate_name);
+                l_row_obj.PUT('file_path', rec.file_path);
+                l_row_obj.PUT('symbol_name', rec.symbol_name);
+                l_row_obj.PUT('compiler_code', rec.compiler_code);
+                l_row_obj.PUT('error_signature', rec.error_signature);
+                l_row_obj.PUT('blake3_hash', rec.blake3_hash);
+                l_row_obj.PUT('cyclomatic_complexity', rec.cyclomatic_complexity);
+                l_row_obj.PUT('verified_first_green', rec.verified_first_green = 1);
+                l_row_obj.PUT('updated_at_utc', rec.updated_at_utc);
+                l_rows_arr.APPEND(l_row_obj);
+            END LOOP;
+        END IF;
+
+        l_out_obj.PUT('status', 'ok');
+        l_out_obj.PUT('intent', l_intent);
+        l_out_obj.PUT('target_table', l_target_table);
+        l_out_obj.PUT('tenant_id', l_tenant_id);
+        l_out_obj.PUT('max_rows', l_max_rows);
+        l_out_obj.PUT('parameterized', TRUE);
+        l_out_obj.PUT('bind_parameters', l_binds_obj);
+        l_out_obj.PUT('row_count', l_rows_arr.GET_SIZE());
+        l_out_obj.PUT('traceparent', l_traceparent);
+        l_out_obj.PUT('rows', l_rows_arr);
+        RETURN l_out_obj.TO_CLOB();
+    END EXECUTE_NL_MCP_QUERY;
 
 END HAGIBIS_BRIDGE;
 /

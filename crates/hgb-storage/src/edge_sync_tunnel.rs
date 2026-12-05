@@ -21,6 +21,8 @@ use uuid::Uuid;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 use hgb_core::error::{HgbError, Result};
 
@@ -401,6 +403,118 @@ impl EdgeSyncTunnel {
 
         Ok(count)
     }
+
+    /// Returns the number of pending outgoing events waiting to be flushed.
+    pub fn pending_count(&self) -> usize {
+        self.outgoing_queue.read().unwrap().len()
+    }
+
+    /// Returns cumulative count of events successfully flushed to edge.
+    pub fn total_flushed(&self) -> u64 {
+        self.total_flushed.load(Ordering::Relaxed)
+    }
+
+    /// Dispatches signed batch JSON over HTTP/1.1 POST to `${edge_url}/api/v1/vector/sync`
+    /// with `x-hagibis-signature-256` HMAC-SHA256 authentication. Only removes flushed
+    /// events from `outgoing_queue` upon HTTP 2xx response.
+    pub async fn flush_pending_to_edge_http(&self, edge_url: &str, hmac_secret: &[u8]) -> Result<usize> {
+        let events = {
+            let out = self.outgoing_queue.read().unwrap();
+            out.clone()
+        };
+
+        if events.is_empty() {
+            return Ok(0);
+        }
+
+        let trimmed = edge_url.trim_end_matches('/');
+        let full_url = if trimmed.ends_with("/api/v1/vector/sync") {
+            trimmed.to_string()
+        } else {
+            format!("{}/api/v1/vector/sync", trimmed)
+        };
+
+        let stripped = full_url
+            .strip_prefix("http://")
+            .ok_or_else(|| HgbError::Network(format!(
+                "Edge HTTP transport requires http:// URL (got {})",
+                full_url
+            )))?;
+        let (host_port, path) = match stripped.find('/') {
+            Some(idx) => (&stripped[..idx], &stripped[idx..]),
+            None => (stripped, "/api/v1/vector/sync"),
+        };
+        let connect_addr = if host_port.contains(':') {
+            host_port.to_string()
+        } else {
+            format!("{}:80", host_port)
+        };
+
+        let batch_payload = serde_json::json!({
+            "node_id": self.config.node_id,
+            "worker_name": self.config.worker_name,
+            "count": events.len(),
+            "events": events,
+        });
+        let body = serde_json::to_string(&batch_payload)
+            .map_err(|e| HgbError::Serialization(e.to_string()))?;
+
+        let mut mac = HmacSha256::new_from_slice(hmac_secret)
+            .map_err(|e| HgbError::Security(format!("Invalid HMAC key: {}", e)))?;
+        mac.update(body.as_bytes());
+        let sig_hex = hex::encode(mac.finalize().into_bytes());
+
+        let request = format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nx-hagibis-signature-256: sha256={}\r\nConnection: close\r\n\r\n{}",
+            path,
+            host_port,
+            body.len(),
+            sig_hex,
+            body
+        );
+
+        let req_timeout = Duration::from_secs(5);
+        let mut stream = tokio::time::timeout(req_timeout, TcpStream::connect(&connect_addr))
+            .await
+            .map_err(|_| HgbError::Network(format!("Edge HTTP connect timeout to {}", connect_addr)))?
+            .map_err(|e| HgbError::Network(format!("Edge HTTP connect error to {}: {}", connect_addr, e)))?;
+
+        tokio::time::timeout(req_timeout, stream.write_all(request.as_bytes()))
+            .await
+            .map_err(|_| HgbError::Network("Edge HTTP write timeout".to_string()))?
+            .map_err(|e| HgbError::Network(format!("Edge HTTP write error: {}", e)))?;
+
+        let mut raw_resp = Vec::new();
+        tokio::time::timeout(req_timeout, stream.read_to_end(&mut raw_resp))
+            .await
+            .map_err(|_| HgbError::Network("Edge HTTP read timeout".to_string()))?
+            .map_err(|e| HgbError::Network(format!("Edge HTTP read error: {}", e)))?;
+
+        let resp_str = String::from_utf8_lossy(&raw_resp);
+        let status_line = resp_str.lines().next().unwrap_or("");
+        let status_code = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(|| HgbError::Network(format!("Malformed HTTP status line: '{}'", status_line)))?;
+
+        if !(200..=299).contains(&status_code) {
+            return Err(HgbError::Network(format!(
+                "Edge sync HTTP POST rejected with status {}: {}",
+                status_code, status_line
+            )));
+        }
+
+        let flushed_ids: HashSet<Uuid> = events.iter().map(|e| e.id).collect();
+        let flushed_count = events.len();
+        {
+            let mut out = self.outgoing_queue.write().unwrap();
+            out.retain(|e| !flushed_ids.contains(&e.id));
+        }
+        self.total_flushed.fetch_add(flushed_count as u64, Ordering::Relaxed);
+
+        Ok(flushed_count)
+    }
 }
 
 #[cfg(test)]
@@ -489,6 +603,96 @@ mod tests {
         // Subsequent flush is empty
         let flushed2 = tunnel.flush_pending_to_edge().expect("flush empty");
         assert_eq!(flushed2, 0);
+
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[tokio::test]
+    async fn test_flush_pending_to_edge_http_2xx_and_5xx() {
+        use tokio::net::TcpListener;
+
+        let db_path = temp_db_path();
+        let config = EdgeSyncConfig::default();
+        let secret = b"edge-http-sync-secret-32b";
+        let tunnel = EdgeSyncTunnel::new(&db_path, config).expect("tunnel init");
+
+        tunnel
+            .queue_local_event(
+                EdgeEventType::DatabaseMutation,
+                serde_json::json!({ "vector_id": "vec-edge-1", "lamport": 7 }),
+            )
+            .expect("queue");
+        assert_eq!(tunnel.pending_count(), 1);
+
+        // 1. Server returns 503 -> must NOT mark records flushed
+        let listener_err = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err_addr = listener_err.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener_err.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let err_res = tunnel
+            .flush_pending_to_edge_http(&format!("http://{}", err_addr), secret)
+            .await;
+        assert!(err_res.is_err());
+        assert_eq!(tunnel.pending_count(), 1);
+        assert_eq!(tunnel.total_flushed(), 0);
+
+        // 2. Server validates path, HMAC header, returns 200 OK -> marks records flushed
+        let listener_ok = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = listener_ok.local_addr().unwrap();
+        let secret_copy = secret.to_vec();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener_ok.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some((head, body)) = std::str::from_utf8(&raw).ok().and_then(|s| s.split_once("\r\n\r\n")) {
+                    let content_len = head
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                        .unwrap_or(0);
+                    if body.len() >= content_len {
+                        break;
+                    }
+                }
+            }
+            let req = String::from_utf8(raw).unwrap();
+            let (head, body) = req.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("POST /api/v1/vector/sync HTTP/1.1"));
+            let sig_hdr = head
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("x-hagibis-signature-256:"))
+                .expect("signature header present");
+            let sig_hex = sig_hdr.split_once("sha256=").unwrap().1.trim();
+            let mut mac = HmacSha256::new_from_slice(&secret_copy).unwrap();
+            mac.update(body.as_bytes());
+            assert_eq!(sig_hex, hex::encode(mac.finalize().into_bytes()));
+
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
+                .await
+                .unwrap();
+        });
+
+        let flushed = tunnel
+            .flush_pending_to_edge_http(&format!("http://{}", ok_addr), secret)
+            .await
+            .expect("200 OK flush must succeed");
+        assert_eq!(flushed, 1);
+        assert_eq!(tunnel.pending_count(), 0);
+        assert_eq!(tunnel.total_flushed(), 1);
+        server_task.await.unwrap();
 
         let _ = std::fs::remove_file(db_path);
     }

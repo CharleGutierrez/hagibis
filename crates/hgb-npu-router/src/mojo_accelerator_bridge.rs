@@ -86,6 +86,15 @@ type CanonicalEvalI8ZeroCopyFn = unsafe extern "C" fn(
 ) -> libc::c_int;
 type NpuVersionFn = unsafe extern "C" fn() -> *const libc::c_char;
 type NpuStatusFn = unsafe extern "C" fn() -> libc::c_int;
+type NpuOnlinePredictAndLearnFn = unsafe extern "C" fn(
+    features_ptr: *const f64,
+    actual_fail_flag: f64,
+    actual_spike_severity: f64,
+    learning_rate: f64,
+    l2_decay: f64,
+    weights_ptr: *mut f64,
+    out_ptr: *mut f64,
+) -> libc::c_int;
 
 /// Magic bytes identifying a Hagibis pre-compiled INT8 AST weight tensor slab.
 pub const PRECOMPILED_WEIGHT_TENSOR_MAGIC: [u8; 4] = *b"HGWT";
@@ -264,6 +273,7 @@ struct MojoNpuSymbols {
     canonical_cosine_zero_copy_fn: Option<CanonicalCosineZeroCopyFn>,
     canonical_batch_dot_zero_copy_fn: Option<CanonicalBatchDotZeroCopyFn>,
     canonical_eval_i8_zero_copy_fn: Option<CanonicalEvalI8ZeroCopyFn>,
+    online_predict_and_learn_fn: Option<NpuOnlinePredictAndLearnFn>,
     version_fn: Option<NpuVersionFn>,
     _status_fn: Option<NpuStatusFn>,
 }
@@ -622,6 +632,19 @@ impl MojoNpuAcceleratorBridge {
                 None
             };
 
+        let online_pred_ptr = unsafe {
+            libc::dlsym(
+                handle,
+                b"hgb_mojo_npu_online_predict_and_learn\0".as_ptr() as *const libc::c_char,
+            )
+        };
+        let online_predict_and_learn_fn: Option<NpuOnlinePredictAndLearnFn> =
+            if !online_pred_ptr.is_null() {
+                Some(unsafe { std::mem::transmute(online_pred_ptr) })
+            } else {
+                None
+            };
+
         MojoNpuSymbols {
             _handle: dl_handle,
             compact_ast_4args_fn,
@@ -634,9 +657,18 @@ impl MojoNpuAcceleratorBridge {
             canonical_cosine_zero_copy_fn,
             canonical_batch_dot_zero_copy_fn,
             canonical_eval_i8_zero_copy_fn,
+            online_predict_and_learn_fn,
             version_fn,
             _status_fn,
         }
+    }
+
+    /// Whether the online-learning NLMS predictive hysteresis kernel is bound from `libhgb_mojo_npu.so`
+    #[inline(always)]
+    pub fn has_online_predictive_model(&self) -> bool {
+        self.symbols
+            .as_ref()
+            .map_or(false, |s| s.online_predict_and_learn_fn.is_some())
     }
 
     /// Whether native Mojo dynamic library acceleration is active
@@ -1506,6 +1538,297 @@ impl MojoNpuAcceleratorBridge {
             .map(|(idx, s)| (tensor.pattern_ids[idx].clone(), s))
             .collect())
     }
+
+    /// Evaluates (and optionally trains online via NLMS) the dual-head failure & resource-spike
+    /// predictor in `libhgb_mojo_npu.so`, computing adaptive predictive hysteresis deadbands.
+    pub fn online_predict_and_learn(
+        &self,
+        model: &mut OnlinePredictiveNpuModel,
+        sample: &OnlinePredictiveSample,
+        actual_fail_flag: Option<f64>,
+        actual_spike_severity: Option<f64>,
+        learning_rate: f64,
+        l2_decay: f64,
+    ) -> OnlinePredictiveNpuDecision {
+        let features = sample.to_normalized_features();
+        let fail_target = actual_fail_flag.unwrap_or(-1.0);
+        let spike_target = actual_spike_severity.unwrap_or(-1.0);
+
+        if let Some(ref sym) = self.symbols {
+            if let Some(func) = sym.online_predict_and_learn_fn {
+                let mut out = [0.0f64; 8];
+                let rc = unsafe {
+                    func(
+                        features.as_ptr(),
+                        fail_target,
+                        spike_target,
+                        learning_rate,
+                        l2_decay,
+                        model.weights.as_mut_ptr(),
+                        out.as_mut_ptr(),
+                    )
+                };
+                if rc == 0 {
+                    return OnlinePredictiveNpuDecision {
+                        pred_fail_prob: out[0],
+                        pred_spike_prob: out[1],
+                        pred_error: out[2],
+                        lead_time_ms: out[3],
+                        hyst_upper_deadband: out[4],
+                        hyst_lower_deadband: out[5],
+                        damping_gain: out[6],
+                        weight_l2_norm: out[7],
+                        updates_count: model.weights[20].round() as u64,
+                        is_mojo_accelerated: true,
+                    };
+                }
+            }
+        }
+
+        Self::online_predict_and_learn_fallback(
+            model,
+            &features,
+            fail_target,
+            spike_target,
+            learning_rate,
+            l2_decay,
+        )
+    }
+
+    /// Exact pure-Rust parity fallback for `hgb_mojo_npu_online_predict_and_learn`.
+    pub fn online_predict_and_learn_fallback(
+        model: &mut OnlinePredictiveNpuModel,
+        raw_features: &[f64; 8],
+        actual_fail_flag: f64,
+        actual_spike_severity: f64,
+        learning_rate: f64,
+        l2_decay: f64,
+    ) -> OnlinePredictiveNpuDecision {
+        let mut x = [0.0f64; 8];
+        for i in 0..8 {
+            x[i] = raw_features[i].clamp(-8.0, 8.0);
+        }
+
+        let mut logit_fail = 0.0f64;
+        let mut logit_spike = 0.0f64;
+        for i in 0..8 {
+            logit_fail += model.weights[i] * x[i];
+            logit_spike += model.weights[8 + i] * x[i];
+        }
+        let sigmoid = |v: f64| -> f64 { 1.0 / (1.0 + (-v.clamp(-40.0, 40.0)).exp()) };
+        let p_fail = sigmoid(logit_fail);
+        let p_spike = sigmoid(logit_spike);
+
+        let mut ema_fail_err = model.weights[16];
+        let mut ema_spike_err = model.weights[17];
+        let mut ema_comb_err = model.weights[18];
+        let mut ema_vol = model.weights[19];
+        let updates = model.weights[20];
+        let prev_fail_pred = model.weights[21];
+        let prev_spike_pred = model.weights[22];
+
+        let has_history = updates > 0.0 || prev_fail_pred > 0.0 || prev_spike_pred > 0.0;
+        let pred_delta = if has_history {
+            0.5 * ((p_fail - prev_fail_pred).abs() + (p_spike - prev_spike_pred).abs())
+        } else {
+            0.0
+        };
+
+        let lr = learning_rate.clamp(0.001, 1.0);
+        let decay = l2_decay.clamp(0.0, 0.25);
+        let norm_sq: f64 = x.iter().map(|v| v * v).sum();
+        let denom = norm_sq + 1e-6;
+
+        let has_fail = actual_fail_flag >= 0.0;
+        let has_spike = actual_spike_severity >= 0.0;
+        let mut inst_err = ema_comb_err;
+
+        if has_fail || has_spike {
+            let mut err_sum = 0.0f64;
+            let mut err_cnt = 0.0f64;
+            if has_fail {
+                let yf = actual_fail_flag.clamp(0.0, 1.0);
+                let ef = yf - p_fail;
+                let abs_ef = ef.abs();
+                ema_fail_err = if updates == 0.0 {
+                    abs_ef
+                } else {
+                    0.20 * abs_ef + 0.80 * ema_fail_err
+                };
+                model.weights[16] = ema_fail_err;
+                for i in 0..8 {
+                    let dw = x[i] * (lr * ef / denom) - model.weights[i] * decay;
+                    model.weights[i] = (model.weights[i] + dw).clamp(-12.0, 12.0);
+                }
+                err_sum += abs_ef;
+                err_cnt += 1.0;
+            }
+            if has_spike {
+                let ys = actual_spike_severity.clamp(0.0, 1.0);
+                let es = ys - p_spike;
+                let abs_es = es.abs();
+                ema_spike_err = if updates == 0.0 {
+                    abs_es
+                } else {
+                    0.20 * abs_es + 0.80 * ema_spike_err
+                };
+                model.weights[17] = ema_spike_err;
+                for i in 0..8 {
+                    let dw = x[i] * (lr * es / denom) - model.weights[8 + i] * decay;
+                    model.weights[8 + i] = (model.weights[8 + i] + dw).clamp(-12.0, 12.0);
+                }
+                err_sum += abs_es;
+                err_cnt += 1.0;
+            }
+            inst_err = err_sum / err_cnt;
+            let next_comb = if updates == 0.0 {
+                inst_err
+            } else {
+                0.20 * inst_err + 0.80 * ema_comb_err
+            };
+            let diff = inst_err - ema_comb_err;
+            let var_sample = if updates == 0.0 {
+                inst_err * inst_err
+            } else {
+                diff * diff + 0.5 * pred_delta * pred_delta
+            };
+            ema_vol = if updates == 0.0 {
+                var_sample
+            } else {
+                0.25 * var_sample + 0.75 * ema_vol
+            };
+            ema_comb_err = next_comb;
+            model.weights[18] = ema_comb_err;
+            model.weights[19] = ema_vol;
+            model.weights[20] = updates + 1.0;
+        }
+
+        let vel_signal = 0.30 * x[0].max(0.0)
+            + 0.35 * x[1].max(0.0)
+            + 0.20 * x[3].max(0.0)
+            + 0.15 * x[5].max(0.0);
+        let pred_rise = if has_history {
+            (p_fail - prev_fail_pred)
+                .max(p_spike - prev_spike_pred)
+                .max(0.0)
+        } else {
+            0.0
+        };
+        let velocity = (vel_signal + 1.5 * pred_rise).clamp(0.0, 2.5);
+        let risk_level = p_fail.max(p_spike);
+        let lead_time_ms = (1200.0 - 420.0 * velocity - 350.0 * (risk_level - 0.5).max(0.0))
+            .clamp(150.0, 1200.0);
+
+        let eff_vol = ema_vol.max(pred_delta * pred_delta * 0.5);
+        let vol_factor = (eff_vol.sqrt() * 2.2 + 0.5 * ema_comb_err).clamp(0.0, 1.0);
+        let risk_excess = ((risk_level - 0.45) / 0.55).clamp(0.0, 1.0);
+
+        let mut hyst_upper = (0.65 + 0.16 * vol_factor - 0.12 * risk_excess).clamp(0.52, 0.82);
+        let mut hyst_lower = (0.35 - 0.14 * vol_factor - 0.05 * risk_excess).clamp(0.20, 0.48);
+        if (hyst_upper - hyst_lower) < 0.14 {
+            hyst_lower = hyst_lower.min(hyst_upper - 0.14).clamp(0.20, 0.48);
+            if (hyst_upper - hyst_lower) < 0.14 {
+                hyst_upper = (hyst_lower + 0.14).clamp(0.52, 0.82);
+            }
+        }
+
+        let damping_gain = (1.0 + 2.5 * vol_factor + 0.35 * pred_delta.max(0.0)).clamp(1.0, 4.0);
+        let w_norm_sq: f64 = model.weights[0..16].iter().map(|v| v * v).sum();
+        let weight_l2_norm = w_norm_sq.sqrt();
+
+        model.weights[21] = p_fail;
+        model.weights[22] = p_spike;
+        model.weights[23] = lead_time_ms;
+
+        OnlinePredictiveNpuDecision {
+            pred_fail_prob: p_fail,
+            pred_spike_prob: p_spike,
+            pred_error: inst_err,
+            lead_time_ms,
+            hyst_upper_deadband: hyst_upper,
+            hyst_lower_deadband: hyst_lower,
+            damping_gain,
+            weight_l2_norm,
+            updates_count: model.weights[20].round() as u64,
+            is_mojo_accelerated: false,
+        }
+    }
+}
+
+/// Raw telemetry feature vector normalized for the Mojo NPU online NLMS model.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct OnlinePredictiveSample {
+    pub ast_token_velocity: f64,
+    pub mem_alloc_trend_mb_s: f64,
+    pub compile_error_rate: f64,
+    pub queue_depth: f64,
+    pub cpu_load: f64,
+    pub p99_latency_ms: f64,
+    pub thermal_c: f64,
+}
+
+impl OnlinePredictiveSample {
+    pub fn to_normalized_features(&self) -> [f64; 8] {
+        [
+            (self.ast_token_velocity / 10_000.0).clamp(-2.0, 4.0),
+            (self.mem_alloc_trend_mb_s / 150.0).clamp(-2.0, 4.0),
+            self.compile_error_rate.clamp(0.0, 4.0),
+            (self.queue_depth / 32.0).clamp(0.0, 4.0),
+            self.cpu_load.clamp(0.0, 2.0),
+            (self.p99_latency_ms / 200.0).clamp(0.0, 4.0),
+            ((self.thermal_c - 40.0) / 50.0).clamp(-0.5, 2.5),
+            1.0,
+        ]
+    }
+}
+
+/// Caller-owned isolated 24-f64 online NLMS weight + volatility buffer matching Mojo C-ABI.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct OnlinePredictiveNpuModel {
+    pub weights: [f64; 24],
+}
+
+impl Default for OnlinePredictiveNpuModel {
+    fn default() -> Self {
+        Self { weights: [0.0; 24] }
+    }
+}
+
+impl OnlinePredictiveNpuModel {
+    pub fn new_prior_seeded() -> Self {
+        let mut weights = [0.0f64; 24];
+        // Mild conservative prior on fail/spike heads + negative bias so idle telemetry is low-risk
+        weights[1] = 0.65;
+        weights[2] = 1.40;
+        weights[5] = 0.70;
+        weights[6] = 0.50;
+        weights[7] = -1.10;
+        weights[8 + 1] = 0.90;
+        weights[8 + 3] = 0.75;
+        weights[8 + 4] = 0.85;
+        weights[8 + 5] = 0.80;
+        weights[8 + 7] = -1.10;
+        Self { weights }
+    }
+
+    pub fn updates_count(&self) -> u64 {
+        self.weights[20].round() as u64
+    }
+}
+
+/// Online predictive failure & resource spike forecast + dynamic hysteresis parameters.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct OnlinePredictiveNpuDecision {
+    pub pred_fail_prob: f64,
+    pub pred_spike_prob: f64,
+    pub pred_error: f64,
+    pub lead_time_ms: f64,
+    pub hyst_upper_deadband: f64,
+    pub hyst_lower_deadband: f64,
+    pub damping_gain: f64,
+    pub weight_l2_norm: f64,
+    pub updates_count: u64,
+    pub is_mojo_accelerated: bool,
 }
 
 fn compute_query_norm_and_scale(query: &[f32]) -> (f32, f32) {

@@ -31,6 +31,10 @@ struct Cli {
     #[arg(long, global = true)]
     resume: bool,
 
+    /// Humanize agent responses, compiler traces, and telemetry output
+    #[arg(long, global = true)]
+    human: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -3759,6 +3763,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         raw_args[1] = "ide".to_string();
     }
     let cli = Cli::parse_from(&raw_args);
+    if cli.human {
+        std::env::set_var("HGB_HUMAN", "1");
+    }
     let client = HgbClient::new();
 
     if cli.resume {

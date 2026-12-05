@@ -13,6 +13,10 @@ use serde::{Deserialize, Serialize};
 
 use hgb_core::dynatune_synergy::{DynatuneSynergyEngine, HardwareSafeguardReport, ThermalSeverity};
 use crate::error::{NpuRouterError, Result};
+use crate::mojo_accelerator_bridge::{
+    MojoNpuAcceleratorBridge, OnlinePredictiveNpuDecision, OnlinePredictiveNpuModel,
+    OnlinePredictiveSample,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GovernorProfile {
@@ -189,6 +193,62 @@ impl GovernorBridge {
     pub fn sync_with_dynatune(&self, engine: &DynatuneSynergyEngine) -> HardwareSafeguardReport {
         engine.evaluate_hardware_telemetry()
     }
+
+    /// Samples live sysfs thermal/power telemetry and runs online Mojo NPU predictive hysteresis
+    /// evaluation, returning adaptive deadbands, lead time, and recommended CPU governor profile.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_sysfs_with_predictive_hysteresis(
+        &self,
+        bridge: &MojoNpuAcceleratorBridge,
+        model: &mut OnlinePredictiveNpuModel,
+        ast_token_velocity: f64,
+        mem_alloc_trend_mb_s: f64,
+        compile_error_rate: f64,
+        queue_depth: f64,
+        cpu_load: f64,
+        p99_latency_ms: f64,
+        actual_fail_flag: Option<f64>,
+        actual_spike_severity: Option<f64>,
+    ) -> SysfsPredictiveHysteresisReport {
+        let telemetry = self.poll_telemetry();
+        let sample = OnlinePredictiveSample {
+            ast_token_velocity,
+            mem_alloc_trend_mb_s,
+            compile_error_rate,
+            queue_depth,
+            cpu_load,
+            p99_latency_ms,
+            thermal_c: telemetry.peak_temp_c as f64,
+        };
+        let decision = bridge.online_predict_and_learn(
+            model,
+            &sample,
+            actual_fail_flag,
+            actual_spike_severity,
+            0.18,
+            0.001,
+        );
+        let peak_risk = decision.pred_fail_prob.max(decision.pred_spike_prob);
+        let recommended_profile = if telemetry.is_thermal_throttling || peak_risk >= decision.hyst_upper_deadband {
+            GovernorProfile::Powersave
+        } else if peak_risk <= decision.hyst_lower_deadband && queue_depth >= 4.0 {
+            GovernorProfile::Performance
+        } else {
+            GovernorProfile::Balanced
+        };
+        SysfsPredictiveHysteresisReport {
+            telemetry,
+            decision,
+            recommended_profile,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SysfsPredictiveHysteresisReport {
+    pub telemetry: LiveTelemetrySample,
+    pub decision: OnlinePredictiveNpuDecision,
+    pub recommended_profile: GovernorProfile,
 }
 
 fn check_ac_status(sysfs_root: &Path) -> bool {

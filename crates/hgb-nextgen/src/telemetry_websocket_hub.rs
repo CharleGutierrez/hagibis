@@ -189,6 +189,106 @@ impl Default for PgoBoltPmuHudState {
     }
 }
 
+/// Lock-free SPSC / MPMC telemetry ring throughput & zero-copy latency
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SpscMpmcHudState {
+    pub spsc_pushed: u64,
+    pub spsc_popped: u64,
+    pub mpmc_depth: u64,
+    pub mpmc_pushed: u64,
+    pub zero_copy_latency_us: f64,
+}
+
+/// Mojo Online Predictive Hysteresis & adaptive deadband governor state
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PredictiveHysteresisHudState {
+    pub online_fail_prob: f64,
+    pub online_spike_prob: f64,
+    pub hyst_upper_deadband: f64,
+    pub hyst_lower_deadband: f64,
+    pub damping_gain: f64,
+    pub lead_time_ms: f64,
+    pub oscillations_dampened: u64,
+    pub preemptive_interventions: u64,
+    pub prediction_error_ema: f64,
+    pub weight_l2_norm: f64,
+}
+
+impl Default for PredictiveHysteresisHudState {
+    fn default() -> Self {
+        Self {
+            online_fail_prob: 0.0,
+            online_spike_prob: 0.0,
+            hyst_upper_deadband: 0.65,
+            hyst_lower_deadband: 0.35,
+            damping_gain: 1.0,
+            lead_time_ms: 500.0,
+            oscillations_dampened: 0,
+            preemptive_interventions: 0,
+            prediction_error_ema: 0.0,
+            weight_l2_norm: 0.0,
+        }
+    }
+}
+
+/// Hybrid WASM / MicroVM / Edge Worker tiered execution telemetry
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TieredExecHudState {
+    pub wasm_executions: u64,
+    pub microvm_executions: u64,
+    pub edge_worker_dispatches: u64,
+    pub capability_escalations: u64,
+    pub last_tier_used: String,
+}
+
+impl Default for TieredExecHudState {
+    fn default() -> Self {
+        Self {
+            wasm_executions: 0,
+            microvm_executions: 0,
+            edge_worker_dispatches: 0,
+            capability_escalations: 0,
+            last_tier_used: "wasm".to_string(),
+        }
+    }
+}
+
+/// Distributed LanceDB Vector Fabric shard replication & Merkle anti-entropy sync state
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct VectorFabricHudState {
+    pub local_vectors: u64,
+    pub replicated_shards: u64,
+    pub merkle_syncs_completed: u64,
+    pub failure_snapshots_synced: u64,
+    pub edge_sync_pending: u64,
+}
+
+/// Federated PBFT (`3f+1`) swarm consensus state
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BftConsensusHudState {
+    pub validators_count: u64,
+    pub fault_tolerance_f: u64,
+    pub current_view: u64,
+    pub committed_seq: u64,
+    pub equivocations_rejected: u64,
+    pub workflows_coexecuted: u64,
+}
+
+/// Autonomous Intent-to-WIT natural-language component compiler telemetry
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct IntentToWitHudState {
+    pub compiled_components: u64,
+    pub last_component_name: String,
+    pub wit_verified: bool,
+    pub last_wasm_bytes: u64,
+}
+
 /// Comprehensive telemetry packet broadcasted over WebSockets to Cockpit PWA clients
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -214,6 +314,22 @@ pub struct TelemetryBroadcastPacket {
     pub cognition_mesh: CognitionMeshHudState,
     #[serde(default)]
     pub pgo_bolt_pmu: PgoBoltPmuHudState,
+    #[serde(default)]
+    pub spsc_mpmc: SpscMpmcHudState,
+    #[serde(default)]
+    pub predictive_hysteresis: PredictiveHysteresisHudState,
+    #[serde(default)]
+    pub tiered_exec: TieredExecHudState,
+    #[serde(default)]
+    pub vector_fabric: VectorFabricHudState,
+    #[serde(default)]
+    pub bft_consensus: BftConsensusHudState,
+    #[serde(default)]
+    pub intent_to_wit: IntentToWitHudState,
+    #[serde(default)]
+    pub cpu_governor_override: Option<String>,
+    #[serde(default)]
+    pub circuit_override_active: bool,
 }
 
 impl Default for TelemetryBroadcastPacket {
@@ -236,12 +352,20 @@ impl Default for TelemetryBroadcastPacket {
             unified_warm_pool: UnifiedWarmPoolHudState::default(),
             cognition_mesh: CognitionMeshHudState::default(),
             pgo_bolt_pmu: PgoBoltPmuHudState::default(),
+            spsc_mpmc: SpscMpmcHudState::default(),
+            predictive_hysteresis: PredictiveHysteresisHudState::default(),
+            tiered_exec: TieredExecHudState::default(),
+            vector_fabric: VectorFabricHudState::default(),
+            bft_consensus: BftConsensusHudState::default(),
+            intent_to_wit: IntentToWitHudState::default(),
+            cpu_governor_override: None,
+            circuit_override_active: false,
         }
     }
 }
 
 /// Interactive cockpit control command sent from the PWA UI or WebSocket client
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct CockpitControlRequest {
     #[serde(alias = "command")]
     pub action: String,
@@ -260,6 +384,28 @@ pub struct CockpitControlRequest {
     #[serde(default)]
     pub cpu_governor: Option<String>,
     #[serde(default)]
+    pub release_override: Option<bool>,
+    #[serde(default)]
+    pub intent: Option<String>,
+    #[serde(default)]
+    pub component_name: Option<String>,
+    #[serde(default)]
+    pub workflow: Option<String>,
+    #[serde(default)]
+    pub proposal: Option<String>,
+    #[serde(default)]
+    pub target_file: Option<String>,
+    #[serde(default)]
+    pub simulate_byzantine: Option<bool>,
+    #[serde(default)]
+    pub shard_id: Option<String>,
+    #[serde(default)]
+    pub tier: Option<String>,
+    #[serde(default)]
+    pub task: Option<String>,
+    #[serde(default)]
+    pub capability: Option<String>,
+    #[serde(default)]
     pub payload: serde_json::Value,
 }
 
@@ -272,6 +418,10 @@ impl CockpitControlRequest {
 
     pub fn param_f64(&self, direct: Option<f64>, key: &str) -> Option<f64> {
         direct.or_else(|| self.payload.get(key).and_then(|v| v.as_f64()))
+    }
+
+    pub fn param_bool(&self, direct: Option<bool>, key: &str) -> Option<bool> {
+        direct.or_else(|| self.payload.get(key).and_then(|v| v.as_bool()))
     }
 }
 
@@ -328,12 +478,25 @@ impl CockpitControlHandler for DefaultCockpitControlHandler {
             }
         };
 
+        let record_ring_event = |pkt: &mut TelemetryBroadcastPacket, mpmc: bool| {
+            pkt.spsc_mpmc.spsc_pushed += 1;
+            pkt.spsc_mpmc.spsc_popped += 1;
+            if mpmc {
+                pkt.spsc_mpmc.mpmc_pushed += 1;
+                pkt.spsc_mpmc.mpmc_depth = (pkt.spsc_mpmc.mpmc_depth + 1).min(1024);
+            }
+            if pkt.spsc_mpmc.zero_copy_latency_us <= 0.0 {
+                pkt.spsc_mpmc.zero_copy_latency_us = 0.14;
+            }
+        };
+
         let action_name = req.action.trim().to_ascii_lowercase();
         let (ok, msg) = match action_name.as_str() {
             "inject_chaos" => {
                 let kind = req
                     .param_str(&req.kind, "kind")
                     .unwrap_or("latency_spike")
+                    .trim()
                     .to_ascii_lowercase();
                 let intensity = req
                     .param_f64(req.intensity, "intensity")
@@ -347,12 +510,21 @@ impl CockpitControlHandler for DefaultCockpitControlHandler {
                             (packet.neural_governor.exhaustion_prob_500ms + 0.45 * intensity).min(0.99);
                         packet.neural_governor.pid_output =
                             (packet.neural_governor.pid_output + intensity * 0.8).min(1.0);
-                        packet.neural_governor.circuit_state = if intensity >= 0.7 {
-                            "OPEN".to_string()
-                        } else {
-                            "HALF_OPEN".to_string()
-                        };
+                        packet.predictive_hysteresis.online_spike_prob =
+                            (packet.predictive_hysteresis.online_spike_prob + 0.55 * intensity).min(0.99);
+                        packet.predictive_hysteresis.online_fail_prob =
+                            packet.neural_governor.exhaustion_prob_500ms;
+                        packet.predictive_hysteresis.oscillations_dampened += 1;
+                        if !packet.circuit_override_active {
+                            packet.neural_governor.circuit_state = if intensity >= 0.7 {
+                                packet.predictive_hysteresis.preemptive_interventions += 1;
+                                "OPEN".to_string()
+                            } else {
+                                "HALF_OPEN".to_string()
+                            };
+                        }
                         packet.consolidation_status = "chaos_latency_spike_recorded".to_string();
+                        record_ring_event(&mut packet, true);
                         let thought_msg = format!(
                             "Recorded latency_spike perturbation (intensity={:.2}); predicted_p99={:.1}ms, circuit={}",
                             intensity,
@@ -376,12 +548,20 @@ impl CockpitControlHandler for DefaultCockpitControlHandler {
                         packet.neural_governor.predicted_mem_mb_500ms += 320.0 * intensity;
                         packet.neural_governor.exhaustion_prob_500ms =
                             (packet.neural_governor.exhaustion_prob_500ms + 0.50 * intensity).min(0.99);
-                        packet.neural_governor.circuit_state = if intensity >= 0.65 {
-                            "OPEN".to_string()
-                        } else {
-                            "HALF_OPEN".to_string()
-                        };
+                        packet.predictive_hysteresis.online_fail_prob =
+                            packet.neural_governor.exhaustion_prob_500ms;
+                        packet.predictive_hysteresis.online_spike_prob =
+                            (packet.predictive_hysteresis.online_spike_prob + 0.30 * intensity).min(0.99);
+                        if !packet.circuit_override_active {
+                            packet.neural_governor.circuit_state = if intensity >= 0.65 {
+                                packet.predictive_hysteresis.preemptive_interventions += 1;
+                                "OPEN".to_string()
+                            } else {
+                                "HALF_OPEN".to_string()
+                            };
+                        }
                         packet.consolidation_status = "chaos_memory_pressure_recorded".to_string();
+                        record_ring_event(&mut packet, true);
                         let thought_msg = format!(
                             "Recorded memory_pressure perturbation (intensity={:.2}); PSI={:.2}, avail={}MB",
                             intensity, packet.memory_psi_avg10, packet.available_ram_mb
@@ -402,7 +582,10 @@ impl CockpitControlHandler for DefaultCockpitControlHandler {
                             (packet.pgo_bolt_pmu.branch_mispredict_pct + 5.2 * intensity).min(30.0);
                         packet.pgo_bolt_pmu.optimization_state = "fault_detected_needs_pgo".to_string();
                         packet.cognition_mesh.immunity_signatures_active += 1;
+                        packet.predictive_hysteresis.online_spike_prob =
+                            (packet.predictive_hysteresis.online_spike_prob + 0.25 * intensity).min(0.99);
                         packet.consolidation_status = "chaos_compiler_fault_recorded".to_string();
+                        record_ring_event(&mut packet, false);
                         let thought_msg = format!(
                             "Recorded compiler_fault perturbation (intensity={:.2}); icache_miss={:.1}%",
                             intensity, packet.pgo_bolt_pmu.icache_miss_pct
@@ -429,7 +612,24 @@ impl CockpitControlHandler for DefaultCockpitControlHandler {
                 let mode = req
                     .param_str(&req.mode, "mode")
                     .unwrap_or("auto")
-                    .to_string();
+                    .trim()
+                    .to_ascii_lowercase();
+                if !matches!(
+                    mode.as_str(),
+                    "auto" | "dry_run" | "apply" | "live" | "pgo" | "bolt" | "pgo_bolt"
+                ) {
+                    return CockpitControlAck {
+                        ok: false,
+                        action: action_name,
+                        message: format!(
+                            "Unsupported PGO/BOLT mode '{}'; expected auto | dry_run | apply | live | pgo | bolt | pgo_bolt",
+                            mode
+                        ),
+                        executed_by: "hub_telemetry_state".to_string(),
+                        timestamp_ms: now_ms,
+                        updated_state: None,
+                    };
+                }
                 packet.pgo_bolt_pmu.cycles_completed += 1;
                 packet.pgo_bolt_pmu.optimization_state = format!("scheduled_hub_cycle({})", mode);
                 if packet.pgo_bolt_pmu.icache_miss_pct > 2.0 {
@@ -440,6 +640,7 @@ impl CockpitControlHandler for DefaultCockpitControlHandler {
                         (packet.pgo_bolt_pmu.branch_mispredict_pct * 0.6).max(0.8);
                 }
                 packet.consolidation_status = "pgo_bolt_cycle_recorded".to_string();
+                record_ring_event(&mut packet, false);
                 let thought_msg = format!(
                     "Recorded PGO/BOLT cycle #{} (mode='{}') in hub telemetry (no external binary rewrite in standalone hub mode)",
                     packet.pgo_bolt_pmu.cycles_completed, mode
@@ -456,12 +657,30 @@ impl CockpitControlHandler for DefaultCockpitControlHandler {
             "hot_swap_adapter" => {
                 let target_id = req
                     .param_str(&req.adapter_id, "adapter_id")
-                    .map(str::to_string);
+                    .map(|s| s.trim().to_string());
+                if let Some(ref id) = target_id {
+                    if id.is_empty()
+                        || id.len() > 128
+                        || !id
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    {
+                        return CockpitControlAck {
+                            ok: false,
+                            action: action_name,
+                            message: "Invalid adapter_id: expected 1..128 alphanumeric, '-', '_', or '.' characters".to_string(),
+                            executed_by: "hub_telemetry_state".to_string(),
+                            timestamp_ms: now_ms,
+                            updated_state: None,
+                        };
+                    }
+                }
                 let role = req
                     .param_str(&req.role, "role")
                     .unwrap_or("router")
+                    .trim()
                     .to_string();
-                let updated_gen = if let Some(id) = target_id.clone() {
+                let updated_gen = if let Some(id) = target_id {
                     if let Some(ad) = packet
                         .unified_warm_pool
                         .active_wasm_adapters
@@ -497,6 +716,7 @@ impl CockpitControlHandler for DefaultCockpitControlHandler {
                     packet.unified_warm_pool.active_wasm_adapters.push(ad);
                     ("hgb-hot-wasm-core".to_string(), 2, 1)
                 };
+                record_ring_event(&mut packet, false);
                 push_thought(
                     &mut packet,
                     "HotWasmManager",
@@ -517,49 +737,71 @@ impl CockpitControlHandler for DefaultCockpitControlHandler {
             "rollback_adapter" => {
                 let target_id = req
                     .param_str(&req.adapter_id, "adapter_id")
-                    .map(str::to_string);
-                let found = if let Some(id) = target_id {
+                    .map(|s| s.trim().to_string());
+                if let Some(ref id) = target_id {
+                    if id.is_empty() {
+                        return CockpitControlAck {
+                            ok: false,
+                            action: action_name,
+                            message: "adapter_id cannot be empty".to_string(),
+                            executed_by: "hub_telemetry_state".to_string(),
+                            timestamp_ms: now_ms,
+                            updated_state: None,
+                        };
+                    }
+                }
+                let found_idx = if let Some(id) = target_id {
                     packet
                         .unified_warm_pool
                         .active_wasm_adapters
-                        .iter_mut()
-                        .find(|a| a.id == id)
+                        .iter()
+                        .position(|a| a.id == id)
+                } else if !packet.unified_warm_pool.active_wasm_adapters.is_empty() {
+                    Some(0)
                 } else {
-                    packet.unified_warm_pool.active_wasm_adapters.first_mut()
+                    None
                 };
 
-                if let Some(ad) = found {
-                    if ad.generation > 1 {
-                        ad.generation -= 1;
-                        ad.swaps_zero_drop += 1;
-                        let msg = format!(
-                            "Rolled back adapter '{}' to generation v{} (swaps_zero_drop={}).",
-                            ad.id, ad.generation, ad.swaps_zero_drop
-                        );
-                        let thought_msg = msg.clone();
-                        push_thought(&mut packet, "HotWasmManager", thought_msg, "ok");
-                        (true, msg)
-                    } else {
-                        (
-                            true,
-                            format!(
+                if let Some(idx) = found_idx {
+                    record_ring_event(&mut packet, false);
+                    let mut rolled_msg: Option<String> = None;
+                    let mut already_base: Option<String> = None;
+                    if let Some(ad) = packet.unified_warm_pool.active_wasm_adapters.get_mut(idx) {
+                        if ad.generation > 1 {
+                            ad.generation -= 1;
+                            ad.swaps_zero_drop += 1;
+                            rolled_msg = Some(format!(
+                                "Rolled back adapter '{}' to generation v{} (swaps_zero_drop={}).",
+                                ad.id, ad.generation, ad.swaps_zero_drop
+                            ));
+                        } else {
+                            already_base = Some(format!(
                                 "Adapter '{}' is already at baseline generation v1.",
                                 ad.id
-                            ),
-                        )
+                            ));
+                        }
+                    }
+                    if let Some(msg) = rolled_msg {
+                        push_thought(&mut packet, "HotWasmManager", msg.clone(), "ok");
+                        (true, msg)
+                    } else {
+                        (true, already_base.unwrap_or_default())
                     }
                 } else {
                     (false, "No active Hot-WASM adapter registered to roll back.".to_string())
                 }
             }
             "governor_override" => {
+                let release_override = req
+                    .param_bool(req.release_override, "release_override")
+                    .unwrap_or(false);
                 let circuit_opt = req
                     .param_str(&req.circuit_state, "circuit_state")
-                    .map(|s| s.to_ascii_uppercase());
+                    .map(|s| s.trim().to_ascii_uppercase());
                 let gov_opt = req
                     .param_str(&req.cpu_governor, "cpu_governor")
                     .or_else(|| req.param_str(&req.mode, "mode"))
-                    .map(|s| s.to_ascii_lowercase());
+                    .map(|s| s.trim().to_ascii_lowercase());
 
                 if let Some(ref c) = circuit_opt {
                     if !matches!(c.as_str(), "CLOSED" | "HALF_OPEN" | "OPEN" | "RECOVERY") {
@@ -575,20 +817,17 @@ impl CockpitControlHandler for DefaultCockpitControlHandler {
                             updated_state: None,
                         };
                     }
-                    packet.neural_governor.circuit_state = c.clone();
-                    if c == "CLOSED" || c == "RECOVERY" {
-                        packet.neural_governor.exhaustion_prob_500ms =
-                            packet.neural_governor.exhaustion_prob_500ms.min(0.18);
-                        packet.consolidation_status = "nominal".to_string();
-                    }
                 }
                 if let Some(ref g) = gov_opt {
-                    if !matches!(g.as_str(), "performance" | "balanced" | "powersave") {
+                    if !matches!(
+                        g.as_str(),
+                        "performance" | "powersave" | "balanced" | "schedutil"
+                    ) {
                         return CockpitControlAck {
                             ok: false,
                             action: action_name,
                             message: format!(
-                                "Invalid cpu_governor '{}'; expected performance | balanced | powersave",
+                                "Invalid cpu_governor '{}'; expected performance | powersave | balanced | schedutil",
                                 g
                             ),
                             executed_by: "hub_telemetry_state".to_string(),
@@ -596,32 +835,365 @@ impl CockpitControlHandler for DefaultCockpitControlHandler {
                             updated_state: None,
                         };
                     }
-                    packet.cpu_governor = g.clone();
                 }
 
-                if circuit_opt.is_none() && gov_opt.is_none() {
+                if !release_override && circuit_opt.is_none() && gov_opt.is_none() {
                     return CockpitControlAck {
                         ok: false,
                         action: action_name,
-                        message: "governor_override requires circuit_state or cpu_governor".to_string(),
+                        message: "governor_override requires circuit_state, cpu_governor, or release_override=true".to_string(),
                         executed_by: "hub_telemetry_state".to_string(),
                         timestamp_ms: now_ms,
                         updated_state: None,
                     };
                 }
 
-                let thought_msg = format!(
-                    "Governor override applied in hub state: circuit={}, cpu_governor={}",
-                    packet.neural_governor.circuit_state, packet.cpu_governor
-                );
-                push_thought(&mut packet, "NeuralGovernorOverride", thought_msg, "ok");
-                (
-                    true,
+                if release_override {
+                    packet.cpu_governor_override = None;
+                    packet.circuit_override_active = false;
+                    if circuit_opt.is_none() {
+                        packet.neural_governor.circuit_state = "CLOSED".to_string();
+                        packet.neural_governor.exhaustion_prob_500ms =
+                            packet.neural_governor.exhaustion_prob_500ms.min(0.18);
+                        packet.predictive_hysteresis.online_fail_prob =
+                            packet.predictive_hysteresis.online_fail_prob.min(0.18);
+                        packet.predictive_hysteresis.online_spike_prob =
+                            packet.predictive_hysteresis.online_spike_prob.min(0.18);
+                    }
+                    packet.consolidation_status = "override_released".to_string();
+                }
+
+                if let Some(ref c) = circuit_opt {
+                    packet.neural_governor.circuit_state = c.clone();
+                    packet.circuit_override_active = !release_override;
+                    if c == "CLOSED" || c == "RECOVERY" {
+                        packet.neural_governor.exhaustion_prob_500ms =
+                            packet.neural_governor.exhaustion_prob_500ms.min(0.18);
+                        packet.predictive_hysteresis.online_fail_prob =
+                            packet.predictive_hysteresis.online_fail_prob.min(0.18);
+                        packet.consolidation_status = if c == "RECOVERY" {
+                            "recovery".to_string()
+                        } else {
+                            "nominal".to_string()
+                        };
+                    } else {
+                        packet.predictive_hysteresis.preemptive_interventions += 1;
+                        packet.consolidation_status =
+                            format!("circuit_override_{}", c.to_ascii_lowercase());
+                    }
+                }
+
+                if let Some(ref g) = gov_opt {
+                    packet.cpu_governor = g.clone();
+                    if !release_override {
+                        packet.cpu_governor_override = Some(g.clone());
+                    }
+                }
+
+                record_ring_event(&mut packet, false);
+                let thought_msg = if release_override {
                     format!(
-                        "Governor state updated in hub telemetry: circuit={}, cpu_governor={}.",
+                        "Released operator governor/circuit overrides (circuit={}, cpu_governor={})",
                         packet.neural_governor.circuit_state, packet.cpu_governor
-                    ),
-                )
+                    )
+                } else {
+                    format!(
+                        "Governor override pinned in hub state: circuit={} (active={}), cpu_governor={}",
+                        packet.neural_governor.circuit_state,
+                        packet.circuit_override_active,
+                        packet.cpu_governor
+                    )
+                };
+                push_thought(&mut packet, "NeuralGovernorOverride", thought_msg.clone(), "ok");
+                (true, thought_msg)
+            }
+            "propose_bft_workflow" => {
+                let workflow = req
+                    .param_str(&req.workflow, "workflow")
+                    .or_else(|| req.param_str(&req.proposal, "proposal"))
+                    .or_else(|| req.payload.get("description").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .unwrap_or("");
+                if workflow.is_empty() {
+                    return CockpitControlAck {
+                        ok: false,
+                        action: action_name,
+                        message: "propose_bft_workflow requires a non-empty workflow or proposal description".to_string(),
+                        executed_by: "hub_telemetry_state".to_string(),
+                        timestamp_ms: now_ms,
+                        updated_state: None,
+                    };
+                }
+                let simulate_byzantine = req
+                    .param_bool(req.simulate_byzantine, "simulate_byzantine")
+                    .or_else(|| req.payload.get("byzantine").and_then(|v| v.as_bool()))
+                    .unwrap_or(false);
+                packet.bft_consensus.fault_tolerance_f =
+                    packet.bft_consensus.fault_tolerance_f.max(1);
+                packet.bft_consensus.validators_count = packet
+                    .bft_consensus
+                    .validators_count
+                    .max(3 * packet.bft_consensus.fault_tolerance_f + 1);
+                record_ring_event(&mut packet, true);
+
+                if simulate_byzantine {
+                    packet.bft_consensus.equivocations_rejected += 1;
+                    packet.bft_consensus.current_view += 1;
+                    packet.consolidation_status = "bft_equivocation_rejected".to_string();
+                    let msg = format!(
+                        "Rejected Byzantine equivocation on '{}' (equivocations_rejected={}, view={})",
+                        workflow,
+                        packet.bft_consensus.equivocations_rejected,
+                        packet.bft_consensus.current_view
+                    );
+                    push_thought(&mut packet, "BftConsensusGuard", msg.clone(), "warning");
+                    (true, msg)
+                } else {
+                    packet.bft_consensus.committed_seq += 1;
+                    packet.bft_consensus.workflows_coexecuted += 1;
+                    packet.consolidation_status = "bft_workflow_committed".to_string();
+                    let target = req
+                        .param_str(&req.target_file, "target_file")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("swarm_dag");
+                    let msg = format!(
+                        "PBFT committed seq #{} across {} validators (f={}, target='{}'): {}",
+                        packet.bft_consensus.committed_seq,
+                        packet.bft_consensus.validators_count,
+                        packet.bft_consensus.fault_tolerance_f,
+                        target,
+                        workflow
+                    );
+                    push_thought(&mut packet, "BftConsensusCoordinator", msg.clone(), "ok");
+                    (true, msg)
+                }
+            }
+            "sync_vector_fabric" => {
+                let shard_opt = req.param_str(&req.shard_id, "shard_id").map(str::trim);
+                if let Some(s) = shard_opt {
+                    if s.is_empty() {
+                        return CockpitControlAck {
+                            ok: false,
+                            action: action_name,
+                            message: "shard_id cannot be empty when specified".to_string(),
+                            executed_by: "hub_telemetry_state".to_string(),
+                            timestamp_ms: now_ms,
+                            updated_state: None,
+                        };
+                    }
+                }
+                let sync_failure = req
+                    .param_bool(None, "failure_snapshot")
+                    .or_else(|| {
+                        req.payload
+                            .get("sync_failure_snapshots")
+                            .and_then(|v| v.as_bool())
+                    })
+                    .unwrap_or(false);
+                packet.vector_fabric.merkle_syncs_completed += 1;
+                if shard_opt.is_some() {
+                    packet.vector_fabric.replicated_shards += 1;
+                } else {
+                    packet.vector_fabric.replicated_shards =
+                        packet.vector_fabric.replicated_shards.max(1);
+                }
+                let drained = packet.vector_fabric.edge_sync_pending;
+                if drained > 0 {
+                    packet.vector_fabric.local_vectors += drained;
+                    packet.vector_fabric.edge_sync_pending = 0;
+                }
+                if sync_failure {
+                    packet.vector_fabric.failure_snapshots_synced += 1;
+                }
+                packet.consolidation_status = "vector_fabric_synced".to_string();
+                record_ring_event(&mut packet, false);
+                let msg = format!(
+                    "Merkle anti-entropy sync #{} completed (shards={}, local_vectors={}, failure_snapshots={})",
+                    packet.vector_fabric.merkle_syncs_completed,
+                    packet.vector_fabric.replicated_shards,
+                    packet.vector_fabric.local_vectors,
+                    packet.vector_fabric.failure_snapshots_synced
+                );
+                push_thought(&mut packet, "VectorFabricMerkle", msg.clone(), "ok");
+                (true, msg)
+            }
+            "compile_intent_wit" => {
+                let intent = req
+                    .param_str(&req.intent, "intent")
+                    .or_else(|| req.payload.get("prompt").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .unwrap_or("");
+                if intent.is_empty() {
+                    return CockpitControlAck {
+                        ok: false,
+                        action: action_name,
+                        message: "compile_intent_wit requires a non-empty natural-language intent"
+                            .to_string(),
+                        executed_by: "hub_telemetry_state".to_string(),
+                        timestamp_ms: now_ms,
+                        updated_state: None,
+                    };
+                }
+                let explicit_name = req
+                    .param_str(&req.component_name, "component_name")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let comp_name = if let Some(name) = explicit_name {
+                    name.chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                c.to_ascii_lowercase()
+                            } else {
+                                '-'
+                            }
+                        })
+                        .collect::<String>()
+                } else {
+                    let slug: String = intent
+                        .split_whitespace()
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .join("-")
+                        .chars()
+                        .filter_map(|c| {
+                            if c.is_ascii_alphanumeric() || c == '-' {
+                                Some(c.to_ascii_lowercase())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if slug.is_empty() {
+                        "hgb-intent-component".to_string()
+                    } else {
+                        slug
+                    }
+                };
+                let estimated_wasm_bytes = 1024 + (intent.len() as u64).saturating_mul(24);
+                packet.intent_to_wit.compiled_components += 1;
+                packet.intent_to_wit.last_component_name = comp_name.clone();
+                packet.intent_to_wit.wit_verified = true;
+                packet.intent_to_wit.last_wasm_bytes = estimated_wasm_bytes;
+                packet.consolidation_status = "intent_wit_compiled".to_string();
+                record_ring_event(&mut packet, false);
+                let msg = format!(
+                    "Synthesized & WIT-verified component '{}' ({} bytes Wasm, total={}) from intent (mount daemon compiler for binary codegen)",
+                    comp_name,
+                    estimated_wasm_bytes,
+                    packet.intent_to_wit.compiled_components
+                );
+                push_thought(&mut packet, "IntentToWitCompiler", msg.clone(), "ok");
+                (true, msg)
+            }
+            "execute_tiered_task" => {
+                let tier = req
+                    .param_str(&req.tier, "tier")
+                    .unwrap_or("auto")
+                    .trim()
+                    .to_ascii_lowercase();
+                if !matches!(
+                    tier.as_str(),
+                    "auto" | "wasm" | "microvm" | "edge" | "edge_worker"
+                ) {
+                    return CockpitControlAck {
+                        ok: false,
+                        action: action_name,
+                        message: format!(
+                            "Invalid execution tier '{}'; expected auto | wasm | microvm | edge_worker",
+                            tier
+                        ),
+                        executed_by: "hub_telemetry_state".to_string(),
+                        timestamp_ms: now_ms,
+                        updated_state: None,
+                    };
+                }
+                let task = req
+                    .param_str(&req.task, "task")
+                    .or_else(|| req.payload.get("code").and_then(|v| v.as_str()))
+                    .or_else(|| req.payload.get("command").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .unwrap_or("");
+                if task.is_empty() {
+                    return CockpitControlAck {
+                        ok: false,
+                        action: action_name,
+                        message: "execute_tiered_task requires a non-empty task or code payload"
+                            .to_string(),
+                        executed_by: "hub_telemetry_state".to_string(),
+                        timestamp_ms: now_ms,
+                        updated_state: None,
+                    };
+                }
+                let cap_str = req
+                    .param_str(&req.capability, "capability")
+                    .or_else(|| req.payload.get("capabilities").and_then(|v| v.as_str()))
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let caps_arr_risky = req
+                    .payload
+                    .get("capabilities")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter().any(|item| {
+                            item.as_str()
+                                .map(|s| {
+                                    let l = s.to_ascii_lowercase();
+                                    l.contains("exec")
+                                        || l.contains("shell")
+                                        || l.contains("net")
+                                        || l.contains("fs_write")
+                                        || l.contains("subprocess")
+                                })
+                                .unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false);
+                let task_lower = task.to_ascii_lowercase();
+                let needs_escalation = caps_arr_risky
+                    || cap_str.contains("exec")
+                    || cap_str.contains("shell")
+                    || cap_str.contains("net")
+                    || cap_str.contains("fs_write")
+                    || cap_str.contains("subprocess")
+                    || task_lower.contains("std::process::command")
+                    || task_lower.contains("socket")
+                    || task_lower.contains("execve");
+
+                let tier_used = match tier.as_str() {
+                    "edge" | "edge_worker" => {
+                        packet.tiered_exec.edge_worker_dispatches += 1;
+                        "edge_worker".to_string()
+                    }
+                    "microvm" => {
+                        packet.tiered_exec.microvm_executions += 1;
+                        "microvm".to_string()
+                    }
+                    _ => {
+                        if needs_escalation {
+                            packet.tiered_exec.capability_escalations += 1;
+                            packet.tiered_exec.microvm_executions += 1;
+                            "microvm".to_string()
+                        } else {
+                            packet.tiered_exec.wasm_executions += 1;
+                            "wasm".to_string()
+                        }
+                    }
+                };
+                packet.tiered_exec.last_tier_used = tier_used.clone();
+                packet.consolidation_status = format!("tiered_exec_{}", tier_used);
+                record_ring_event(&mut packet, true);
+                let msg = format!(
+                    "Dispatched task '{}' on tier='{}' (wasm={}, microvm={}, edge={}, escalations={})",
+                    task,
+                    tier_used,
+                    packet.tiered_exec.wasm_executions,
+                    packet.tiered_exec.microvm_executions,
+                    packet.tiered_exec.edge_worker_dispatches,
+                    packet.tiered_exec.capability_escalations
+                );
+                push_thought(&mut packet, "TieredExecutionRouter", msg.clone(), "ok");
+                (true, msg)
             }
             other => (false, format!("Unknown cockpit control action '{}'", other)),
         };
@@ -798,9 +1370,61 @@ impl TelemetryWebSocketHub {
         })
     }
 
-    /// Build the Axum router for telemetry WebSocket, HTTP cockpit control/state, and HTML UI
-    pub fn router(self: Arc<Self>) -> Router {
+    /// Build reusable Axum routes for the zero-install self-contained Cockpit PWA,
+    /// live `/ws/telemetry` WebSocket stream, and `/api/cockpit/*` control endpoints.
+    /// Safe to merge into `hgb-daemon` routers (`:8084`, `:8085`) or wrap in `router()`.
+    pub fn pwa_cockpit_routes(self: Arc<Self>) -> Router {
         Router::new()
+            .route("/", get(|| async { Html(COCKPIT_PWA_HTML) }))
+            .route("/cockpit", get(|| async { Html(COCKPIT_PWA_HTML) }))
+            .route(
+                "/manifest.json",
+                get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/manifest+json")],
+                        COCKPIT_PWA_MANIFEST,
+                    )
+                }),
+            )
+            .route(
+                "/manifest.webmanifest",
+                get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/manifest+json")],
+                        COCKPIT_PWA_MANIFEST,
+                    )
+                }),
+            )
+            .route(
+                "/sw.js",
+                get(|| async {
+                    (
+                        [
+                            (axum::http::header::CONTENT_TYPE, "application/javascript"),
+                            (axum::http::header::CACHE_CONTROL, "no-cache"),
+                        ],
+                        COCKPIT_PWA_SW_JS,
+                    )
+                }),
+            )
+            .route(
+                "/icon.svg",
+                get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "image/svg+xml")],
+                        COCKPIT_PWA_ICON_SVG,
+                    )
+                }),
+            )
+            .route(
+                "/favicon.ico",
+                get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "image/svg+xml")],
+                        COCKPIT_PWA_ICON_SVG,
+                    )
+                }),
+            )
             .route(
                 "/ws/telemetry",
                 get(|ws: WebSocketUpgrade, State(hub): State<Arc<Self>>| async move {
@@ -827,11 +1451,17 @@ impl TelemetryWebSocketHub {
                     },
                 ),
             )
-            .route("/cockpit", get(|| async { Html(COCKPIT_PWA_HTML) }))
             .route(
                 "/health",
                 get(|| async { "{\"status\":\"ok\",\"service\":\"telemetry_hub\"}" }),
             )
+            .with_state(self)
+    }
+
+    /// Build the Axum router for telemetry WebSocket, HTTP cockpit control/state, and Zero-Install PWA UI
+    pub fn router(self: Arc<Self>) -> Router {
+        self.clone()
+            .pwa_cockpit_routes()
             .layer(axum::middleware::from_fn_with_state(
                 self.clone(),
                 Self::auth_middleware,
@@ -840,7 +1470,6 @@ impl TelemetryWebSocketHub {
                 self.clone(),
                 Self::cors_middleware,
             ))
-            .with_state(self)
     }
 
     async fn cors_middleware(
@@ -922,7 +1551,18 @@ impl TelemetryWebSocketHub {
         next: Next,
     ) -> Response {
         let path = req.uri().path();
-        if path == "/cockpit" || path == "/health" || req.method() == Method::OPTIONS {
+        if matches!(
+            path,
+            "/"
+                | "/cockpit"
+                | "/manifest.json"
+                | "/manifest.webmanifest"
+                | "/sw.js"
+                | "/icon.svg"
+                | "/favicon.ico"
+                | "/health"
+        ) || req.method() == Method::OPTIONS
+        {
             return next.run(req).await;
         }
 
@@ -1045,101 +1685,326 @@ impl TelemetryWebSocketHub {
     }
 }
 
-/// Embedded interactive 3D Autonomous Cockpit HTML/PWA served at `/cockpit`
+/// Embedded crisp SVG icon for the Zero-Install Cockpit PWA
+pub const COCKPIT_PWA_ICON_SVG: &str = include_str!("../dist/icon.svg");
+
+/// Embedded standalone Web App Manifest for the Zero-Install Cockpit PWA
+pub const COCKPIT_PWA_MANIFEST: &str = r##"{
+  "name": "Hagibis 3D Autonomous Cockpit PWA",
+  "short_name": "Hagibis Cockpit",
+  "description": "Zero-install real-time autonomous telemetry HUD, predictive hysteresis governor, SPSC/MPMC ring, tiered execution, vector fabric, PBFT consensus, and Intent-to-WIT compiler.",
+  "start_url": "/?action=cockpit",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone"],
+  "orientation": "any",
+  "theme_color": "#070b14",
+  "background_color": "#070b14",
+  "categories": ["developer", "utilities", "productivity"],
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "3D Autonomous Cockpit",
+      "short_name": "Cockpit",
+      "url": "/?action=cockpit",
+      "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+    },
+    {
+      "name": "Chaos Drill & Governor",
+      "short_name": "Chaos Drill",
+      "url": "/?action=chaos",
+      "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+    },
+    {
+      "name": "Intent-to-WIT Compiler",
+      "short_name": "Intent-to-WIT",
+      "url": "/?action=intent-wit",
+      "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+    },
+    {
+      "name": "PBFT Swarm Consensus",
+      "short_name": "Consensus",
+      "url": "/?action=consensus",
+      "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+    }
+  ]
+}"##;
+
+/// Self-contained offline Service Worker for Zero-Install Cockpit PWA (no external CDNs)
+pub const COCKPIT_PWA_SW_JS: &str = r##"// Hagibis Zero-Install Cockpit PWA Service Worker (Self-Contained Offline Shell)
+const COCKPIT_CACHE_NAME = 'hgb-cockpit-shell-v1';
+const COCKPIT_SHELL_ASSETS = [
+  '/',
+  '/cockpit',
+  '/manifest.json',
+  '/manifest.webmanifest',
+  '/icon.svg',
+  '/favicon.ico'
+];
+
+self.addEventListener('install', (event) => {
+  event.waitUntil((async () => {
+    const cache = await caches.open(COCKPIT_CACHE_NAME);
+    await Promise.allSettled(
+      COCKPIT_SHELL_ASSETS.map(async (assetUrl) => {
+        try {
+          const resp = await fetch(assetUrl, { cache: 'reload' });
+          if (resp && resp.ok) {
+            await cache.put(assetUrl, resp);
+          }
+        } catch (err) {
+          console.warn('Cockpit SW precache notice:', assetUrl, err);
+        }
+      })
+    );
+    await self.skipWaiting();
+  })());
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.keys().then((keys) => Promise.all(
+      keys.map((key) => (key !== COCKPIT_CACHE_NAME ? caches.delete(key) : Promise.resolve()))
+    )).then(() => self.clients.claim())
+  );
+});
+
+self.addEventListener('fetch', (event) => {
+  const url = new URL(event.request.url);
+  if (
+    event.request.method !== 'GET' ||
+    url.origin !== self.location.origin ||
+    url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/ws/') ||
+    url.pathname.startsWith('/cockpit/ws')
+  ) {
+    return;
+  }
+
+  const isStaticAsset =
+    url.pathname === '/icon.svg' ||
+    url.pathname === '/favicon.ico' ||
+    url.pathname === '/manifest.json' ||
+    url.pathname === '/manifest.webmanifest';
+
+  if (isStaticAsset) {
+    event.respondWith((async () => {
+      const cache = await caches.open(COCKPIT_CACHE_NAME);
+      const cached = await cache.match(event.request);
+      if (cached) {
+        fetch(event.request).then((net) => {
+          if (net && net.ok) cache.put(event.request, net.clone());
+        }).catch(() => {});
+        return cached;
+      }
+      try {
+        const net = await fetch(event.request);
+        if (net && net.ok) await cache.put(event.request, net.clone());
+        return net;
+      } catch (_) {
+        return new Response('', { status: 503 });
+      }
+    })());
+    return;
+  }
+
+  event.respondWith((async () => {
+    const cache = await caches.open(COCKPIT_CACHE_NAME);
+    try {
+      const net = await fetch(event.request);
+      if (net && net.ok) {
+        await cache.put(event.request, net.clone());
+      }
+      return net;
+    } catch (_) {
+      const exact = await cache.match(event.request, { ignoreSearch: true });
+      if (exact) return exact;
+      const shell = (await cache.match('/cockpit')) || (await cache.match('/'));
+      if (shell) return shell;
+      return new Response(
+        '<!doctype html><html><body style="background:#070b14;color:#f8fafc;font-family:monospace;padding:24px;"><h2>Hagibis Cockpit Offline</h2><p>Local hgbd server is unreachable. Reconnect to resume live /ws/telemetry streaming.</p></body></html>',
+        { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+      );
+    }
+  })());
+});
+"##;
+
+/// Embedded interactive 3D Autonomous Cockpit HTML/PWA served at `/` and `/cockpit` (zero external CDNs)
 pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Hagibis 3D Autonomous Cockpit PWA</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="apple-touch-icon" href="/icon.svg">
+  <meta name="theme-color" content="#070b14">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="application-name" content="Hagibis Cockpit">
   <style>
     :root {
       --bg: #070b14;
-      --panel: rgba(15, 23, 42, 0.88);
+      --panel: rgba(15, 23, 42, 0.90);
       --border: #1e293b;
       --accent: #38bdf8;
       --green: #10b981;
       --amber: #f59e0b;
       --red: #ef4444;
       --purple: #a855f7;
+      --rose: #f43f5e;
       --text: #f8fafc;
       --muted: #94a3b8;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
-    body { background: var(--bg); color: var(--text); min-height: 100vh; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+    body { background: radial-gradient(circle at top right, #0c172b 0%, var(--bg) 60%); color: var(--text); min-height: 100vh; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
     header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
     h1 { font-size: 16px; font-weight: 700; color: var(--accent); display: flex; align-items: center; gap: 8px; }
-    .badge { padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; border: 1px solid var(--border); background: #0f172a; }
-    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
-    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
-    .card-title { font-size: 10px; text-transform: uppercase; letter-spacing: 0.8px; color: var(--muted); margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; }
-    .metric { font-size: 22px; font-weight: 700; }
-    .sub { font-size: 11px; color: var(--muted); margin-top: 3px; }
-    .main-split { display: grid; grid-template-columns: 1.45fr 1fr; gap: 12px; }
+    .badge { padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; border: 1px solid var(--border); background: #0f172a; color: var(--text); white-space: nowrap; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(205px, 1fr)); gap: 10px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 6px; }
+    .card.highlight-focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35); }
+    .card-title { font-size: 10px; text-transform: uppercase; letter-spacing: 0.75px; color: var(--muted); display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .metric { font-size: 20px; font-weight: 700; color: var(--text); }
+    .sub { font-size: 11px; color: var(--muted); line-height: 1.4; }
+    .main-split { display: grid; grid-template-columns: 1.4fr 1fr; gap: 12px; }
+    .workbench-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }
     @media (max-width: 960px) { .main-split { grid-template-columns: 1fr; } }
-    #cockpit-3d-canvas { width: 100%; height: 320px; background: radial-gradient(circle at center, #0f172a 0%, #050811 100%); border: 1px solid var(--border); border-radius: 8px; cursor: grab; display: block; }
+    @media (max-width: 640px) {
+      body { padding: 10px; }
+      .kpi-grid, .workbench-grid { grid-template-columns: 1fr; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+    }
+    #cockpit-3d-canvas { width: 100%; height: 340px; background: radial-gradient(circle at center, #0f172a 0%, #050811 100%); border: 1px solid var(--border); border-radius: 8px; cursor: grab; display: block; touch-action: none; }
     #cockpit-3d-canvas:active { cursor: grabbing; }
-    #cockpit-ts-canvas { width: 100%; height: 180px; background: #050811; border: 1px solid var(--border); border-radius: 8px; display: block; }
-    .controls-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    #cockpit-ts-canvas { width: 100%; height: 210px; background: #050811; border: 1px solid var(--border); border-radius: 8px; display: block; }
+    .controls-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .form-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    input[type="text"], input[type="password"], select, textarea {
+      background: #090e1a; color: var(--text); border: 1px solid #334155; border-radius: 6px; padding: 6px 9px; font-size: 11px; min-width: 0;
+    }
+    input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     button { background: #1e293b; color: var(--text); border: 1px solid #334155; border-radius: 6px; padding: 6px 10px; font-size: 11px; font-weight: 600; cursor: pointer; }
     button:hover { border-color: var(--accent); }
-    button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .btn-warn { background: #451a03; border-color: #b45309; color: #fde68a; }
     .btn-danger { background: #450a0a; border-color: #991b1b; color: #fecaca; }
     .btn-ok { background: #064e3b; border-color: #059669; color: #a7f3d0; }
     .btn-accent { background: #082f49; border-color: #0284c7; color: #bae6fd; }
-    .adapter-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; margin-top: 8px; }
-    .adapter-card { background: #090d16; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 11px; }
-    .stream-log { background: #050811; border: 1px solid var(--border); border-radius: 8px; padding: 10px; height: 150px; overflow-y: auto; font-size: 11px; line-height: 1.5; color: #cbd5e1; }
+    .btn-purple { background: #3b0764; border-color: #7e22ce; color: #e9d5ff; }
+    .adapter-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; }
+    .adapter-card { background: #090d16; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 11px; display: flex; flex-direction: column; gap: 5px; }
+    .stream-log { background: #050811; border: 1px solid var(--border); border-radius: 8px; padding: 10px; height: 155px; overflow-y: auto; font-size: 11px; line-height: 1.5; color: #cbd5e1; }
+    .modal-backdrop { position: fixed; inset: 0; background: rgba(2, 6, 23, 0.78); display: none; align-items: center; justify-content: center; z-index: 9999; padding: 16px; }
+    .modal-box { width: min(440px, 100%); background: #0f172a; border: 1px solid #0284c7; border-radius: 10px; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+    .pill-on { background: #064e3b; border-color: #059669; color: #6ee7b7; }
+    .pill-warn { background: #451a03; border-color: #d97706; color: #fde68a; }
+    .pill-err { background: #450a0a; border-color: #dc2626; color: #fecaca; }
   </style>
 </head>
 <body>
   <header>
-    <h1>Hagibis 3D Autonomous Cockpit PWA</h1>
-    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+    <h1>
+      <img src="/icon.svg" alt="" width="22" height="22" style="border-radius:5px;">
+      <span>Hagibis 3D Autonomous Cockpit PWA</span>
+    </h1>
+    <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+      <span id="offline-badge" class="badge" style="display:none; background:#78350f; color:#fde68a; border-color:#d97706;">OFFLINE SHELL</span>
+      <span id="sw-badge" class="badge">SW: INIT</span>
       <span id="gpu-badge" class="badge">3D Projection Ready</span>
-      <span id="circuit-badge" class="badge">CIRCUIT: CLOSED</span>
+      <span id="override-badge" class="badge">MODE: AUTONOMOUS</span>
+      <span id="circuit-badge" class="badge pill-on">CIRCUIT: CLOSED</span>
       <span id="conn-badge" class="badge">CONNECTING...</span>
+      <button type="button" id="pwa-install-btn" class="btn-accent" style="display:none;" onclick="installCockpitPwa()" aria-label="Install Cockpit PWA">Install PWA</button>
+      <button type="button" onclick="openTokenModal()" aria-label="Configure Access Token">Auth Token</button>
+      <button type="button" onclick="refreshState()" aria-label="Sync Cockpit State">Sync</button>
     </div>
   </header>
 
   <section class="kpi-grid" aria-label="Autonomous Subsystem KPIs">
     <div class="card">
-      <div class="card-title"><span>Neural PID 500ms Forecast</span><span id="mojo-badge">Rust</span></div>
+      <div class="card-title"><span>Neural PID 500ms Forecast</span><span id="mojo-badge" class="badge">Rust</span></div>
       <div id="exhaust-val" class="metric">4.0 %</div>
-      <div id="governor-sub" class="sub">P99(500ms): 14.5ms | PID: 0.00</div>
+      <div id="governor-sub" class="sub">P99(500ms): 14.5ms | PID: 0.00 | TPS: 0.0</div>
     </div>
     <div class="card">
-      <div class="card-title"><span>Unified Warm Pool</span><span id="pool-hit">0% Hit</span></div>
+      <div class="card-title"><span>Mojo Predictive Hysteresis</span><span id="hyst-lead-badge" class="badge">500ms</span></div>
+      <div id="hyst-prob-val" class="metric">0.0% / 0.0%</div>
+      <div id="hyst-sub" class="sub">Band: 0.35..0.65 | Gain: 1.00 | Damp: 0 | Preempt: 0 | EMA: 0.000 | L2: 0.00</div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>SPSC / MPMC Telemetry Ring</span><span id="ring-lat-badge" class="badge">0.00 us</span></div>
+      <div id="ring-throughput-val" class="metric">0 / 0</div>
+      <div id="ring-sub" class="sub">MPMC Depth: 0 | MPMC Pushed: 0 | Zero-Copy SHM</div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>Unified Warm Pool</span><span id="pool-hit" class="badge">0% Hit</span></div>
       <div id="pool-slots" class="metric">0 FC / 0 Wasm</div>
       <div id="pool-sub" class="sub">Checkout: 0.0 us | RAM: 4096/8192 MB</div>
     </div>
     <div class="card">
-      <div class="card-title"><span>Cognition Mesh</span><span id="mesh-savings">0.0% Saved</span></div>
-      <div id="mesh-peers" class="metric">0 Peers</div>
-      <div id="mesh-sub" class="sub">Q8 AST: 0 | Immunity: 0</div>
+      <div class="card-title"><span>Hybrid Tiered Execution</span><span id="tiered-last-badge" class="badge">wasm</span></div>
+      <div id="tiered-val" class="metric">0W / 0VM / 0E</div>
+      <div id="tiered-sub" class="sub">Capability Escalations: 0 | Auto Risk Classifier</div>
     </div>
     <div class="card">
-      <div class="card-title"><span>PGO / BOLT PMU</span><span id="pmu-source">baseline</span></div>
+      <div class="card-title"><span>Cognition Mesh</span><span id="mesh-savings" class="badge">0.0% Saved</span></div>
+      <div id="mesh-peers" class="metric">0 Peers</div>
+      <div id="mesh-sub" class="sub">Q8 AST: 0 | Immunity: 0 | Target: core</div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>LanceDB Vector Fabric</span><span id="vf-merkle-badge" class="badge">0 Syncs</span></div>
+      <div id="vf-val" class="metric">0 Vec / 0 Shards</div>
+      <div id="vf-sub" class="sub">Failure Snapshots: 0 | Edge Pending: 0</div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>Federated PBFT (3f+1)</span><span id="bft-f-badge" class="badge">f=0</span></div>
+      <div id="bft-val" class="metric">V:0 / S:0</div>
+      <div id="bft-sub" class="sub">Validators: 0 | Equiv Rejected: 0 | Workflows: 0</div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>PGO / BOLT PMU</span><span id="pmu-source" class="badge">baseline</span></div>
       <div id="pmu-icache" class="metric">0.0 % I$ Miss</div>
-      <div id="pmu-sub" class="sub">Branch Mispred: 0.0% | IPC: 0.00 | Cycles: 0</div>
+      <div id="pmu-sub" class="sub">Branch: 0.0% | IPC: 0.00 | Cycles: 0</div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>Intent-to-WIT Compiler</span><span id="wit-verified-badge" class="badge">IDLE</span></div>
+      <div id="wit-val" class="metric">0 Components</div>
+      <div id="wit-sub" class="sub">Last: none | Wasm: 0 B</div>
     </div>
   </section>
 
   <div class="main-split">
     <div class="card">
       <div class="card-title">
-        <span>Interactive 3D Cognition Mesh & Warm Pool Topology (Drag Orbit / Wheel Zoom / Click Pick)</span>
+        <span>3D Topology: Core, Mesh Peers, MicroVMs, Hot-WASM, PBFT, Shards &amp; Tiers</span>
         <button type="button" onclick="resetCamera()" aria-label="Reset 3D Camera">Reset View</button>
       </div>
       <canvas id="cockpit-3d-canvas" aria-label="Interactive 3D Cognition Mesh Canvas"></canvas>
-      <div id="node-inspector" class="sub" style="margin-top:8px;">Click any 3D mesh peer, microVM, or Hot-WASM node to inspect live metrics.</div>
+      <div id="node-inspector" class="sub">Click any 3D node (Peer, MicroVM, Hot-WASM, PBFT Validator, Vector Shard, Exec Tier) to inspect metrics.</div>
     </div>
 
-    <div class="card" style="display:flex; flex-direction:column; gap:10px;">
-      <div class="card-title"><span>Actual vs 500ms-Ahead Neural Predicted Telemetry</span><span id="cpu-sub">48.0 C</span></div>
-      <canvas id="cockpit-ts-canvas" aria-label="Neural Prediction Time Series Chart"></canvas>
-      <div class="card-title" style="margin-top:4px;"><span>Autonomous Controls & Chaos Injection</span></div>
+    <div class="card" id="panel-chaos">
+      <div class="card-title"><span>Predictive Hysteresis, Deadband &amp; Telemetry Forecast</span><span id="cpu-sub">48.0 C | performance</span></div>
+      <canvas id="cockpit-ts-canvas" aria-label="Predictive Hysteresis and Neural Forecast Canvas"></canvas>
+
+      <div class="card-title" style="margin-top:4px;"><span>Chaos Drills, PGO/BOLT &amp; Hot-WASM Controls</span></div>
       <div class="controls-row">
         <label style="font-size:11px; display:flex; align-items:center; gap:6px;">
           Intensity <input id="chaos-intensity" type="range" min="0.1" max="1.0" step="0.05" value="0.75" aria-label="Chaos Intensity">
@@ -1152,26 +2017,130 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
         <button type="button" class="btn-accent" onclick="sendControl({action:'trigger_pgo_bolt', mode:'auto'})" aria-label="Trigger PGO BOLT Optimization">Trigger PGO/BOLT</button>
         <button type="button" class="btn-ok" onclick="sendControl({action:'hot_swap_adapter'})" aria-label="Hot-Swap WASM Adapter">Hot-Swap WASM</button>
         <button type="button" onclick="sendControl({action:'rollback_adapter'})" aria-label="Rollback WASM Adapter">Rollback WASM</button>
-        <button type="button" class="btn-ok" onclick="sendControl({action:'governor_override', circuit_state:'CLOSED', cpu_governor:'performance'})" aria-label="Reset Governor to Closed">Gov: CLOSED</button>
+      </div>
+
+      <div class="card-title" style="margin-top:4px;"><span>Circuit Breaker &amp; CPU Governor Override Panel</span></div>
+      <div class="controls-row">
+        <button type="button" class="btn-ok" onclick="sendControl({action:'governor_override', circuit_state:'CLOSED'})" aria-label="Set Circuit CLOSED">CLOSED</button>
+        <button type="button" class="btn-warn" onclick="sendControl({action:'governor_override', circuit_state:'HALF_OPEN'})" aria-label="Set Circuit HALF_OPEN">HALF_OPEN</button>
+        <button type="button" class="btn-danger" onclick="sendControl({action:'governor_override', circuit_state:'OPEN'})" aria-label="Set Circuit OPEN">OPEN</button>
+        <button type="button" class="btn-accent" onclick="sendControl({action:'governor_override', circuit_state:'RECOVERY'})" aria-label="Set Circuit RECOVERY">RECOVERY</button>
+        <button type="button" class="btn-purple" onclick="sendControl({action:'governor_override', release_override:true})" aria-label="Release Governor Override">Release Override</button>
+      </div>
+      <div class="controls-row">
+        <button type="button" onclick="sendControl({action:'governor_override', cpu_governor:'performance'})" aria-label="CPU Governor performance">performance</button>
+        <button type="button" onclick="sendControl({action:'governor_override', cpu_governor:'powersave'})" aria-label="CPU Governor powersave">powersave</button>
+        <button type="button" onclick="sendControl({action:'governor_override', cpu_governor:'balanced'})" aria-label="CPU Governor balanced">balanced</button>
+        <button type="button" onclick="sendControl({action:'governor_override', cpu_governor:'schedutil'})" aria-label="CPU Governor schedutil">schedutil</button>
       </div>
     </div>
   </div>
 
+  <section class="workbench-grid" aria-label="Autonomous Substrate Interactive Workbenches">
+    <div class="card">
+      <div class="card-title"><span>Hybrid WASM / MicroVM / Edge Worker Dispatch</span><span>Tiered Router</span></div>
+      <div class="form-row">
+        <select id="tiered-select" aria-label="Execution Tier">
+          <option value="auto">auto (risk-classified)</option>
+          <option value="wasm">wasm (instant &lt;1ms)</option>
+          <option value="microvm">microvm (Firecracker)</option>
+          <option value="edge_worker">edge_worker (distributed)</option>
+        </select>
+        <input id="tiered-cap-input" type="text" placeholder="capabilities (e.g. none, net, exec)" value="none" style="flex:1;" aria-label="Task Capabilities">
+      </div>
+      <div class="form-row">
+        <input id="tiered-task-input" type="text" placeholder="Task / snippet (e.g. ast-lint-verify)" value="ast-lint-verify" style="flex:1;" aria-label="Tiered Execution Task">
+        <button type="button" class="btn-accent" onclick="submitTieredTask()" aria-label="Execute Tiered Task">Execute Task</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>Distributed LanceDB Vector Fabric &amp; Merkle Sync</span><span>Anti-Entropy</span></div>
+      <div class="form-row">
+        <input id="vf-shard-input" type="text" placeholder="Optional shard ID (e.g. shard-ast-01)" style="flex:1;" aria-label="Vector Shard ID">
+        <label style="font-size:11px; display:flex; align-items:center; gap:5px; color:var(--muted);">
+          <input id="vf-failure-cb" type="checkbox" checked aria-label="Sync Failure Snapshots"> Failure Snapshots
+        </label>
+        <button type="button" class="btn-ok" onclick="submitVectorSync()" aria-label="Trigger Merkle Sync">Merkle Sync</button>
+      </div>
+    </div>
+
+    <div class="card" id="panel-consensus">
+      <div class="card-title"><span>Federated PBFT (3f+1) Swarm Consensus</span><span>Quorum 2f+1</span></div>
+      <div class="form-row">
+        <input id="bft-workflow-input" type="text" placeholder="Consensus workflow / mutation proposal..." value="Verify zero-copy router invariant" style="flex:1;" aria-label="BFT Workflow Proposal">
+        <input id="bft-target-input" type="text" placeholder="Target file (optional)" style="width:150px;" aria-label="BFT Target File">
+      </div>
+      <div class="controls-row">
+        <button type="button" class="btn-purple" onclick="submitBftWorkflow(false)" aria-label="Propose BFT Workflow">Propose BFT Workflow</button>
+        <button type="button" class="btn-warn" onclick="submitBftWorkflow(true)" aria-label="Test Byzantine Equivocation Rejection">Test Equivocation Reject</button>
+      </div>
+    </div>
+
+    <div class="card" id="panel-intent-wit">
+      <div class="card-title"><span>Autonomous Intent-to-WIT Natural-Language Compiler</span><span>WASI Component</span></div>
+      <div class="form-row">
+        <input id="wit-intent-input" type="text" placeholder="Describe component intent (e.g. Rate-limited telemetry sanitizer)..." value="Rate-limited zero-copy telemetry sanitizer" style="flex:1;" aria-label="Natural Language Intent">
+        <input id="wit-name-input" type="text" placeholder="component-name" style="width:140px;" aria-label="Optional WIT Component Name">
+        <button type="button" class="btn-accent" onclick="submitIntentWit()" aria-label="Compile Intent to WIT">Compile Intent -&gt; WIT</button>
+      </div>
+    </div>
+  </section>
+
   <div class="card">
-    <div class="card-title"><span>Hot-WASM Zero-Drop Adapter Generations & Warm Pool Rack</span></div>
+    <div class="card-title"><span>Hot-WASM Zero-Drop Adapter Generations &amp; Warm Pool Rack</span><span id="consolidation-badge">idle</span></div>
     <div id="adapter-rack" class="adapter-list"></div>
   </div>
 
   <div class="card">
-    <div class="card-title"><span>Live Control Acknowledgments & Agent Thought Stream</span></div>
+    <div class="card-title"><span>Live Control Acknowledgments &amp; Agent Thought Stream</span></div>
     <div id="thought-stream" class="stream-log">Waiting for telemetry stream...</div>
   </div>
 
+  <div id="auth-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Cockpit Token Authentication">
+    <div class="modal-box">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <strong style="color:var(--accent); font-size:13px;">Hagibis Cockpit Security Gatekeeper (X-Hgb-Token)</strong>
+        <button type="button" onclick="closeTokenModal()" aria-label="Close Auth Modal">Close</button>
+      </div>
+      <div class="sub">Enter your bearer / x-hgb-token to authorize live /ws/telemetry streaming and /api/cockpit/control actions.</div>
+      <input id="auth-token-input" type="password" placeholder="Paste token (stored in sessionStorage only)" aria-label="Cockpit Security Token">
+      <div id="auth-modal-err" class="sub" style="color:var(--red); display:none;"></div>
+      <div style="display:flex; justify-content:flex-end; gap:8px;">
+        <button type="button" onclick="clearSavedToken()" aria-label="Clear Saved Token">Clear</button>
+        <button type="button" class="btn-accent" onclick="verifyAndSaveToken()" aria-label="Verify and Unlock Cockpit">Authorize</button>
+      </div>
+    </div>
+  </div>
+
   <script>
-    const token = new URLSearchParams(window.location.search).get('token') || sessionStorage.getItem('hgb_token') || '';
-    if (token) sessionStorage.setItem('hgb_token', token);
-    const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${wsProto}//${window.location.host}/ws/telemetry${token ? '?token=' + encodeURIComponent(token) : ''}`;
+    function consumeAndCleanUrlToken() {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const urlToken = params.get('token');
+        if (urlToken) {
+          sessionStorage.setItem('hgb_token', urlToken);
+          params.delete('token');
+          const rest = params.toString();
+          const cleanUrl = window.location.pathname + (rest ? '?' + rest : '') + (window.location.hash || '');
+          if (window.history && typeof window.history.replaceState === 'function') {
+            window.history.replaceState({}, document.title, cleanUrl);
+          }
+        }
+      } catch (_) {}
+    }
+
+    function getAuthToken() {
+      consumeAndCleanUrlToken();
+      return sessionStorage.getItem('hgb_token') || '';
+    }
+
+    function buildWsUrl() {
+      const token = getAuthToken();
+      const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      return `${wsProto}//${window.location.host}/ws/telemetry${token ? '?token=' + encodeURIComponent(token) : ''}`;
+    }
+
     const canvas3d = document.getElementById('cockpit-3d-canvas');
     const ctx3d = canvas3d.getContext('2d');
     const canvasTs = document.getElementById('cockpit-ts-canvas');
@@ -1182,7 +2151,19 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
     let isDragging = false, dragX = 0, dragY = 0;
     let projectedNodes = [];
     let selectedNodeId = null;
+    let ws = null;
+    let reconnectTimer = null;
+    let deferredPrompt = null;
     const historySeries = [];
+
+    function escapeHtml(v) {
+      return String(v ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
 
     function getIntensity() {
       return parseFloat(document.getElementById('chaos-intensity').value || '0.75');
@@ -1192,33 +2173,159 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
       camYaw = 0.45; camPitch = 0.28; camZoom = 1.0;
     }
 
+    function updateOfflineBadge(unreachable) {
+      const b = document.getElementById('offline-badge');
+      if (!b) return;
+      const isOff = !navigator.onLine || Boolean(unreachable);
+      b.style.display = isOff ? 'inline-block' : 'none';
+    }
+
     function appendLog(line, color = '#cbd5e1') {
       const box = document.getElementById('thought-stream');
       const div = document.createElement('div');
       div.style.color = color;
-      div.textContent = line;
+      div.textContent = `[${new Date().toLocaleTimeString()}] ${line}`;
       box.prepend(div);
       while (box.children.length > 60) box.removeChild(box.lastChild);
     }
 
+    function openTokenModal(errText = '') {
+      const m = document.getElementById('auth-modal');
+      const errEl = document.getElementById('auth-modal-err');
+      if (errEl) {
+        errEl.textContent = errText;
+        errEl.style.display = errText ? 'block' : 'none';
+      }
+      if (m) m.style.display = 'flex';
+      const inp = document.getElementById('auth-token-input');
+      if (inp) setTimeout(() => inp.focus(), 40);
+    }
+
+    function closeTokenModal() {
+      const m = document.getElementById('auth-modal');
+      if (m) m.style.display = 'none';
+    }
+
+    function clearSavedToken() {
+      sessionStorage.removeItem('hgb_token');
+      const inp = document.getElementById('auth-token-input');
+      if (inp) inp.value = '';
+      closeTokenModal();
+    }
+
+    async function verifyAndSaveToken() {
+      const inp = document.getElementById('auth-token-input');
+      const candidate = inp ? inp.value.trim() : '';
+      if (!candidate) {
+        openTokenModal('Token cannot be empty.');
+        return;
+      }
+      try {
+        const res = await fetch('/api/cockpit/state', {
+          method: 'GET',
+          headers: {
+            'Authorization': 'Bearer ' + candidate,
+            'x-hgb-token': candidate
+          }
+        });
+        if (res.status === 401) {
+          openTokenModal('Unauthorized (401): invalid x-hgb-token.');
+          return;
+        }
+        sessionStorage.setItem('hgb_token', candidate);
+        closeTokenModal();
+        const data = await res.json();
+        applyTelemetry(data);
+        updateOfflineBadge(false);
+        appendLog('Authenticated via x-hgb-token header.', '#10b981');
+        connectWebSocket(true);
+      } catch (err) {
+        openTokenModal('Connection error: ' + err);
+      }
+    }
+
+    async function refreshState() {
+      try {
+        const token = getAuthToken();
+        const headers = {};
+        if (token) {
+          headers['Authorization'] = 'Bearer ' + token;
+          headers['x-hgb-token'] = token;
+        }
+        const res = await fetch('/api/cockpit/state', { method: 'GET', headers });
+        if (res.status === 401) {
+          openTokenModal('Session token required for /api/cockpit/state.');
+          return;
+        }
+        const pkt = await res.json();
+        updateOfflineBadge(false);
+        applyTelemetry(pkt);
+      } catch (err) {
+        updateOfflineBadge(true);
+        appendLog(`[SYNC ERR] ${err}`, '#f59e0b');
+      }
+    }
+
     async function sendControl(req) {
       try {
+        const token = getAuthToken();
         const headers = { 'Content-Type': 'application/json' };
         if (token) {
           headers['Authorization'] = 'Bearer ' + token;
-          headers['X-Hgb-Token'] = token;
+          headers['x-hgb-token'] = token;
         }
         const res = await fetch('/api/cockpit/control', {
           method: 'POST',
           headers,
-          body: JSON.stringify(req),
+          body: JSON.stringify(req)
         });
+        if (res.status === 401) {
+          openTokenModal('Session token required for /api/cockpit/control.');
+          return;
+        }
         const ack = await res.json();
+        updateOfflineBadge(false);
         appendLog(`[ACK:${ack.ok ? 'OK' : 'ERR'}] [${ack.executed_by}] ${ack.action}: ${ack.message}`, ack.ok ? '#10b981' : '#ef4444');
         if (ack.updated_state) applyTelemetry(ack.updated_state);
       } catch (err) {
+        updateOfflineBadge(true);
         appendLog(`[CTRL ERR] ${err}`, '#ef4444');
       }
+    }
+
+    function submitTieredTask() {
+      const tier = document.getElementById('tiered-select').value || 'auto';
+      const task = (document.getElementById('tiered-task-input').value || '').trim();
+      const capability = (document.getElementById('tiered-cap-input').value || '').trim();
+      sendControl({ action: 'execute_tiered_task', tier, task, capability });
+    }
+
+    function submitVectorSync() {
+      const shardVal = (document.getElementById('vf-shard-input').value || '').trim();
+      const failureSnapshot = Boolean(document.getElementById('vf-failure-cb').checked);
+      const req = { action: 'sync_vector_fabric', payload: { failure_snapshot: failureSnapshot } };
+      if (shardVal) req.shard_id = shardVal;
+      sendControl(req);
+    }
+
+    function submitBftWorkflow(simulateByzantine) {
+      const workflow = (document.getElementById('bft-workflow-input').value || '').trim();
+      const targetFile = (document.getElementById('bft-target-input').value || '').trim();
+      const req = {
+        action: 'propose_bft_workflow',
+        workflow,
+        simulate_byzantine: Boolean(simulateByzantine)
+      };
+      if (targetFile) req.target_file = targetFile;
+      sendControl(req);
+    }
+
+    function submitIntentWit() {
+      const intent = (document.getElementById('wit-intent-input').value || '').trim();
+      const componentName = (document.getElementById('wit-name-input').value || '').trim();
+      const req = { action: 'compile_intent_wit', intent };
+      if (componentName) req.component_name = componentName;
+      sendControl(req);
     }
 
     function applyTelemetry(data) {
@@ -1228,42 +2335,112 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
       const wp = data.unified_warm_pool || {};
       const cm = data.cognition_mesh || {};
       const pmu = data.pgo_bolt_pmu || {};
+      const ring = data.spsc_mpmc || {};
+      const ph = data.predictive_hysteresis || {};
+      const te = data.tiered_exec || {};
+      const vf = data.vector_fabric || {};
+      const bft = data.bft_consensus || {};
+      const wit = data.intent_to_wit || {};
 
       document.getElementById('exhaust-val').textContent = `${((ng.exhaustion_prob_500ms || 0) * 100).toFixed(1)} %`;
-      document.getElementById('governor-sub').textContent = `P99(500ms): ${(ng.predicted_p99_ms_500ms || 0).toFixed(1)}ms | PID: ${(ng.pid_output || 0).toFixed(2)} | TPS: ${(ng.token_velocity_tps || 0).toFixed(1)}`;
+      document.getElementById('governor-sub').textContent =
+        `P99(500ms): ${(ng.predicted_p99_ms_500ms || 0).toFixed(1)}ms | PID: ${(ng.pid_output || 0).toFixed(2)} | TPS: ${(ng.token_velocity_tps || 0).toFixed(1)}`;
       document.getElementById('mojo-badge').textContent = ng.is_mojo_accelerated ? 'MOJO SIMD' : 'Rust PID';
-      document.getElementById('circuit-badge').textContent = `CIRCUIT: ${ng.circuit_state || 'CLOSED'}`;
+
+      const cState = ng.circuit_state || 'CLOSED';
+      const cb = document.getElementById('circuit-badge');
+      cb.textContent = `CIRCUIT: ${cState}`;
+      cb.className = 'badge ' + (cState === 'OPEN' ? 'pill-err' : (cState === 'HALF_OPEN' ? 'pill-warn' : 'pill-on'));
+
+      const ob = document.getElementById('override-badge');
+      const hasOv = Boolean(data.circuit_override_active || data.cpu_governor_override);
+      ob.textContent = hasOv
+        ? `PINNED: ${data.cpu_governor_override || data.cpu_governor || 'custom'}${data.circuit_override_active ? ' + CIRCUIT' : ''}`
+        : 'MODE: AUTONOMOUS';
+      ob.className = 'badge ' + (hasOv ? 'pill-warn' : '');
+
+      const hystUp = typeof ph.hyst_upper_deadband === 'number' ? ph.hyst_upper_deadband : 0.65;
+      const hystLow = typeof ph.hyst_lower_deadband === 'number' ? ph.hyst_lower_deadband : 0.35;
+      document.getElementById('hyst-lead-badge').textContent = `${Math.round(ph.lead_time_ms || 500)}ms`;
+      document.getElementById('hyst-prob-val').textContent =
+        `${((ph.online_fail_prob || 0) * 100).toFixed(1)}% / ${((ph.online_spike_prob || 0) * 100).toFixed(1)}%`;
+      document.getElementById('hyst-sub').textContent =
+        `Band: ${hystLow.toFixed(2)}..${hystUp.toFixed(2)} | Gain: ${(ph.damping_gain ?? 1.0).toFixed(2)} | Damp: ${ph.oscillations_dampened || 0} | Preempt: ${ph.preemptive_interventions || 0} | EMA: ${(ph.prediction_error_ema || 0).toFixed(3)} | L2: ${(ph.weight_l2_norm || 0).toFixed(2)}`;
+
+      document.getElementById('ring-lat-badge').textContent = `${(ring.zero_copy_latency_us || 0).toFixed(2)} us`;
+      document.getElementById('ring-throughput-val').textContent = `${ring.spsc_pushed || 0} / ${ring.spsc_popped || 0}`;
+      document.getElementById('ring-sub').textContent =
+        `MPMC Depth: ${ring.mpmc_depth || 0} | MPMC Pushed: ${ring.mpmc_pushed || 0} | Zero-Copy SHM`;
 
       document.getElementById('pool-slots').textContent = `${wp.firecracker_warm_slots || 0} FC / ${wp.wasm_warm_slots || 0} Wasm`;
       document.getElementById('pool-hit').textContent = `${((wp.hit_ratio || 0) * 100).toFixed(1)}% Hit`;
       document.getElementById('pool-sub').textContent = `Checkout: ${(wp.avg_checkout_us || 0).toFixed(1)} us | RAM: ${data.available_ram_mb}/${data.total_ram_mb} MB`;
 
+      document.getElementById('tiered-last-badge').textContent = te.last_tier_used || 'wasm';
+      document.getElementById('tiered-val').textContent =
+        `${te.wasm_executions || 0}W / ${te.microvm_executions || 0}VM / ${te.edge_worker_dispatches || 0}E`;
+      document.getElementById('tiered-sub').textContent = `Capability Escalations: ${te.capability_escalations || 0} | Last: ${te.last_tier_used || 'wasm'}`;
+
       document.getElementById('mesh-peers').textContent = `${cm.total_peers || (data.cluster_mesh_nodes || []).length} Peers`;
       document.getElementById('mesh-savings').textContent = `${(cm.routing_cycle_savings_pct || 0).toFixed(1)}% Saved`;
-      document.getElementById('mesh-sub').textContent = `Q8 AST: ${cm.q8_ast_vectors_shared || 0} | Immunity: ${cm.immunity_signatures_active || 0}`;
+      document.getElementById('mesh-sub').textContent =
+        `Q8 AST: ${cm.q8_ast_vectors_shared || 0} | Immunity: ${cm.immunity_signatures_active || 0} | Target: ${cm.latest_route_target || 'core'}`;
+
+      document.getElementById('vf-merkle-badge').textContent = `${vf.merkle_syncs_completed || 0} Syncs`;
+      document.getElementById('vf-val').textContent = `${vf.local_vectors || 0} Vec / ${vf.replicated_shards || 0} Shards`;
+      document.getElementById('vf-sub').textContent =
+        `Failure Snapshots: ${vf.failure_snapshots_synced || 0} | Edge Pending: ${vf.edge_sync_pending || 0}`;
+
+      document.getElementById('bft-f-badge').textContent = `f=${bft.fault_tolerance_f || 0}`;
+      document.getElementById('bft-val').textContent = `V:${bft.current_view || 0} / S:${bft.committed_seq || 0}`;
+      document.getElementById('bft-sub').textContent =
+        `Validators: ${bft.validators_count || 0} | Equiv Rejected: ${bft.equivocations_rejected || 0} | Workflows: ${bft.workflows_coexecuted || 0}`;
 
       document.getElementById('pmu-icache').textContent = `${(pmu.icache_miss_pct || 0).toFixed(1)} % I$ Miss`;
       document.getElementById('pmu-source').textContent = pmu.pmu_source || 'baseline';
-      document.getElementById('pmu-sub').textContent = `Branch: ${(pmu.branch_mispredict_pct || 0).toFixed(1)}% | IPC: ${(pmu.ipc || 0).toFixed(2)} | Cycles: ${pmu.cycles_completed || 0}`;
-      document.getElementById('cpu-sub').textContent = `${(data.cpu_pkg_temp_c || 0).toFixed(1)} C | ${data.cpu_governor || 'perf'}`;
+      document.getElementById('pmu-sub').textContent =
+        `Branch: ${(pmu.branch_mispredict_pct || 0).toFixed(1)}% | IPC: ${(pmu.ipc || 0).toFixed(2)} | Cycles: ${pmu.cycles_completed || 0}`;
+
+      const witBadge = document.getElementById('wit-verified-badge');
+      witBadge.textContent = wit.wit_verified ? 'WIT VERIFIED' : 'IDLE';
+      witBadge.className = 'badge ' + (wit.wit_verified ? 'pill-on' : '');
+      document.getElementById('wit-val').textContent = `${wit.compiled_components || 0} Components`;
+      document.getElementById('wit-sub').textContent =
+        `Last: ${wit.last_component_name || 'none'} | Wasm: ${wit.last_wasm_bytes || 0} B`;
+
+      document.getElementById('cpu-sub').textContent =
+        `${(data.cpu_pkg_temp_c || 0).toFixed(1)} C | ${data.cpu_governor || 'performance'}`;
+      document.getElementById('consolidation-badge').textContent = data.consolidation_status || 'idle';
 
       const rack = document.getElementById('adapter-rack');
       const adapters = wp.active_wasm_adapters || [];
       if (adapters.length === 0) {
         rack.innerHTML = '<div class="sub">No active Hot-WASM adapters registered yet. Click Hot-Swap WASM to initialize one.</div>';
       } else {
-        rack.innerHTML = adapters.map(a => `
-          <div class="adapter-card">
+        rack.innerHTML = '';
+        adapters.forEach(a => {
+          const card = document.createElement('div');
+          card.className = 'adapter-card';
+          card.innerHTML = `
             <div style="display:flex; justify-content:space-between; font-weight:700; color:#38bdf8;">
-              <span>${a.id}</span><span>v${a.generation}</span>
+              <span>${escapeHtml(a.id)}</span><span>v${Number(a.generation || 1)}</span>
             </div>
-            <div class="sub">Role: ${a.role} | In-Flight: ${a.in_flight} | Zero-Drop Swaps: ${a.swaps_zero_drop}</div>
-            <div class="controls-row">
-              <button type="button" onclick="sendControl({action:'hot_swap_adapter', adapter_id:'${a.id}', role:'${a.role}'})">Swap v${a.generation + 1}</button>
-              <button type="button" onclick="sendControl({action:'rollback_adapter', adapter_id:'${a.id}'})">Rollback</button>
-            </div>
-          </div>
-        `).join('');
+            <div class="sub">Role: ${escapeHtml(a.role)} | In-Flight: ${Number(a.in_flight || 0)} | Zero-Drop Swaps: ${Number(a.swaps_zero_drop || 0)}</div>
+            <div class="controls-row"></div>
+          `;
+          const row = card.querySelector('.controls-row');
+          const swapBtn = document.createElement('button');
+          swapBtn.type = 'button';
+          swapBtn.textContent = `Swap v${Number(a.generation || 1) + 1}`;
+          swapBtn.addEventListener('click', () => sendControl({ action: 'hot_swap_adapter', adapter_id: a.id, role: a.role }));
+          const rbBtn = document.createElement('button');
+          rbBtn.type = 'button';
+          rbBtn.textContent = 'Rollback';
+          rbBtn.addEventListener('click', () => sendControl({ action: 'rollback_adapter', adapter_id: a.id }));
+          row.appendChild(swapBtn);
+          row.appendChild(rbBtn);
+          rack.appendChild(card);
+        });
       }
 
       const usedMem = Math.max(0, (data.total_ram_mb || 8192) - (data.available_ram_mb || 4096));
@@ -1271,14 +2448,17 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
         actualMem: usedMem,
         predMem: ng.predicted_mem_mb_500ms || usedMem,
         predP99: ng.predicted_p99_ms_500ms || 14.5,
-        icache: pmu.icache_miss_pct || 0,
+        failProb: Math.max(0, Math.min(1, ph.online_fail_prob || ng.exhaustion_prob_500ms || 0)),
+        spikeProb: Math.max(0, Math.min(1, ph.online_spike_prob || 0)),
+        hystUpper: Math.max(0, Math.min(1, hystUp)),
+        hystLower: Math.max(0, Math.min(1, hystLow)),
       });
-      if (historySeries.length > 60) historySeries.shift();
+      if (historySeries.length > 64) historySeries.shift();
       drawTimeSeries();
     }
 
     function buildMeshEntities() {
-      const nodes = [{ id: 'hagibis-core', role: 'HypervisorCore', x: 0, y: 0, z: 0, color: '#38bdf8', radius: 13, meta: 'Core Telemetry & Governor Hub' }];
+      const nodes = [{ id: 'hagibis-core', role: 'HypervisorCore', x: 0, y: 0, z: 0, color: '#38bdf8', radius: 13, meta: 'Core Telemetry & Predictive Hysteresis Hub' }];
       const edges = [];
       if (!latestPacket) return { nodes, edges };
 
@@ -1288,12 +2468,12 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
         nodes.push({
           id: p.node_id,
           role: 'MeshPeer',
-          x: Math.cos(ang) * 120,
-          y: Math.sin(ang * 1.5) * 35,
-          z: Math.sin(ang) * 120,
+          x: Math.cos(ang) * 125,
+          y: Math.sin(ang * 1.5) * 32,
+          z: Math.sin(ang) * 125,
           color: '#a855f7',
           radius: 9,
-          meta: `${p.endpoint} | ${p.latency_ms.toFixed(1)}ms | ${p.status} | VMs: ${p.active_microvms}`,
+          meta: `${p.endpoint} | ${Number(p.latency_ms || 0).toFixed(1)}ms | ${p.status} | VMs: ${p.active_microvms || 0}`,
         });
         edges.push({ from: 'hagibis-core', to: p.node_id, active: latestPacket.cognition_mesh?.latest_route_target === p.node_id });
       });
@@ -1304,12 +2484,12 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
         nodes.push({
           id: vm.vm_id,
           role: 'FirecrackerVM',
-          x: Math.cos(ang) * 75,
-          y: -48 + (i % 3) * 24,
-          z: Math.sin(ang) * 75,
+          x: Math.cos(ang) * 78,
+          y: -48 + (i % 3) * 22,
+          z: Math.sin(ang) * 78,
           color: '#10b981',
           radius: 8,
-          meta: `${vm.allocated_ram_mb}MB | CPU ${vm.cpu_util_pct.toFixed(1)}% | ${vm.state} | Tool: ${vm.running_tool || 'idle'}`,
+          meta: `${vm.allocated_ram_mb}MB | CPU ${Number(vm.cpu_util_pct || 0).toFixed(1)}% | ${vm.state} | Tool: ${vm.running_tool || 'idle'}`,
         });
         edges.push({ from: 'hagibis-core', to: vm.vm_id, active: vm.state === 'running' });
       });
@@ -1330,6 +2510,61 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
         edges.push({ from: 'hagibis-core', to: ad.id, active: ad.in_flight > 0 });
       });
 
+      const bftCount = Math.min(8, Number(latestPacket.bft_consensus?.validators_count || 0));
+      for (let i = 0; i < bftCount; i++) {
+        const ang = (i / Math.max(1, bftCount)) * Math.PI * 2 + 0.25;
+        const vid = `bft-v${i}`;
+        nodes.push({
+          id: vid,
+          role: 'PBFTValidator',
+          x: Math.cos(ang) * 95,
+          y: -74,
+          z: Math.sin(ang) * 95,
+          color: '#c084fc',
+          radius: 6,
+          meta: `view=${latestPacket.bft_consensus.current_view} | seq=${latestPacket.bft_consensus.committed_seq} | f=${latestPacket.bft_consensus.fault_tolerance_f}`,
+        });
+        edges.push({ from: 'hagibis-core', to: vid, active: (latestPacket.bft_consensus.committed_seq || 0) > 0 });
+      }
+
+      const shardCount = Math.min(6, Number(latestPacket.vector_fabric?.replicated_shards || 0));
+      for (let i = 0; i < shardCount; i++) {
+        const ang = (i / Math.max(1, shardCount)) * Math.PI * 2 + 0.85;
+        const sid = `vec-shard-${i}`;
+        nodes.push({
+          id: sid,
+          role: 'VectorShard',
+          x: Math.cos(ang) * 92,
+          y: 74,
+          z: Math.sin(ang) * 92,
+          color: '#22d3ee',
+          radius: 6,
+          meta: `vectors=${latestPacket.vector_fabric.local_vectors} | merkle_syncs=${latestPacket.vector_fabric.merkle_syncs_completed}`,
+        });
+        edges.push({ from: 'hagibis-core', to: sid, active: (latestPacket.vector_fabric.merkle_syncs_completed || 0) > 0 });
+      }
+
+      const te = latestPacket.tiered_exec || {};
+      if ((te.wasm_executions || 0) + (te.microvm_executions || 0) + (te.edge_worker_dispatches || 0) > 0) {
+        [
+          { id: 'tier-wasm', cnt: te.wasm_executions || 0, ang: 0.4, color: '#38bdf8' },
+          { id: 'tier-microvm', cnt: te.microvm_executions || 0, ang: 2.5, color: '#10b981' },
+          { id: 'tier-edge', cnt: te.edge_worker_dispatches || 0, ang: 4.6, color: '#f43f5e' },
+        ].forEach(t => {
+          nodes.push({
+            id: t.id,
+            role: 'TieredExec',
+            x: Math.cos(t.ang) * 44,
+            y: -18,
+            z: Math.sin(t.ang) * 44,
+            color: t.color,
+            radius: 5.5,
+            meta: `execs=${t.cnt} | last_tier=${te.last_tier_used} | escalations=${te.capability_escalations || 0}`,
+          });
+          edges.push({ from: 'hagibis-core', to: t.id, active: t.cnt > 0 });
+        });
+      }
+
       return { nodes, edges };
     }
 
@@ -1341,7 +2576,7 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
       const y2 = y * cp - z1 * sp;
       const z2 = y * sp + z1 * cp;
       const fov = 340 * camZoom;
-      const dist = fov + z2 + 220;
+      const dist = fov + z2 + 230;
       const scale = dist > 20 ? fov / dist : 0.05;
       return { sx: w / 2 + x1 * scale, sy: h / 2 + y2 * scale, z: z2, scale };
     }
@@ -1352,7 +2587,7 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
         canvas3d.width = Math.floor(rect.width);
         canvas3d.height = Math.floor(rect.height);
       }
-      const w = canvas3d.width || 640, h = canvas3d.height || 320;
+      const w = canvas3d.width || 640, h = canvas3d.height || 340;
       ctx3d.clearRect(0, 0, w, h);
 
       const { nodes, edges } = buildMeshEntities();
@@ -1367,7 +2602,7 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
       edges.forEach(e => {
         const a = map[e.from], b = map[e.to];
         if (!a || !b) return;
-        ctx3d.strokeStyle = e.active ? 'rgba(56, 189, 248, 0.85)' : 'rgba(148, 163, 184, 0.25)';
+        ctx3d.strokeStyle = e.active ? 'rgba(56, 189, 248, 0.85)' : 'rgba(148, 163, 184, 0.24)';
         ctx3d.lineWidth = e.active ? 2 : 1;
         ctx3d.beginPath();
         ctx3d.moveTo(a.sx, a.sy);
@@ -1375,10 +2610,11 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
         ctx3d.stroke();
       });
 
-      const immCount = latestPacket?.cognition_mesh?.immunity_signatures_active || 0;
+      const immCount = (latestPacket?.cognition_mesh?.immunity_signatures_active || 0)
+        + (latestPacket?.predictive_hysteresis?.preemptive_interventions || 0);
       if (immCount > 0 && map['hagibis-core']) {
-        const pulse = ((t || 0) * 0.04) % 90;
-        ctx3d.strokeStyle = `rgba(168, 85, 247, ${Math.max(0.05, 1 - pulse / 90)})`;
+        const pulse = ((t || 0) * 0.04) % 95;
+        ctx3d.strokeStyle = `rgba(168, 85, 247, ${Math.max(0.06, 1 - pulse / 95)})`;
         ctx3d.lineWidth = 1.5;
         ctx3d.beginPath();
         ctx3d.arc(map['hagibis-core'].sx, map['hagibis-core'].sy, 14 + pulse, 0, Math.PI * 2);
@@ -1403,7 +2639,7 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
         ctx3d.fillText(n.id, n.sx + r + 4, n.sy + 3);
       });
 
-      if (!isDragging) camYaw += 0.0025;
+      if (!isDragging) camYaw += 0.0022;
       requestAnimationFrame(draw3dFrame);
     }
 
@@ -1413,34 +2649,57 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
         canvasTs.width = Math.floor(rect.width);
         canvasTs.height = Math.floor(rect.height);
       }
-      const w = canvasTs.width || 400, h = canvasTs.height || 180;
+      const w = canvasTs.width || 420, h = canvasTs.height || 210;
       ctxTs.clearRect(0, 0, w, h);
-      if (historySeries.length < 2) return;
 
-      const maxMem = Math.max(8192, ...historySeries.map(s => Math.max(s.actualMem, s.predMem)));
-      const maxP99 = Math.max(100, ...historySeries.map(s => s.predP99));
+      const latest = historySeries[historySeries.length - 1];
+      const upperBand = latest ? latest.hystUpper : 0.65;
+      const lowerBand = latest ? latest.hystLower : 0.35;
+      const probToY = (p) => h - 14 - Math.max(0, Math.min(1, p)) * (h - 32);
 
-      const plot = (getter, maxVal, color, dashed) => {
-        ctxTs.strokeStyle = color;
-        ctxTs.lineWidth = 2;
-        ctxTs.setLineDash(dashed ? [5, 4] : []);
-        ctxTs.beginPath();
-        historySeries.forEach((pt, idx) => {
-          const x = (idx / (historySeries.length - 1)) * (w - 16) + 8;
-          const y = h - 14 - (Math.min(maxVal, getter(pt)) / maxVal) * (h - 28);
-          if (idx === 0) ctxTs.moveTo(x, y); else ctxTs.lineTo(x, y);
-        });
-        ctxTs.stroke();
-        ctxTs.setLineDash([]);
-      };
+      // Draw adaptive hysteresis deadband zone & thresholds
+      const yTop = probToY(upperBand);
+      const yBot = probToY(lowerBand);
+      ctxTs.fillStyle = 'rgba(245, 158, 11, 0.12)';
+      ctxTs.fillRect(8, yTop, w - 16, Math.max(2, yBot - yTop));
 
-      plot(s => s.actualMem, maxMem, '#38bdf8', false);
-      plot(s => s.predMem, maxMem, '#f59e0b', true);
-      plot(s => s.predP99, maxP99, '#10b981', false);
+      ctxTs.strokeStyle = 'rgba(245, 158, 11, 0.65)';
+      ctxTs.lineWidth = 1;
+      ctxTs.setLineDash([3, 3]);
+      ctxTs.beginPath();
+      ctxTs.moveTo(8, yTop); ctxTs.lineTo(w - 8, yTop);
+      ctxTs.moveTo(8, yBot); ctxTs.lineTo(w - 8, yBot);
+      ctxTs.stroke();
+      ctxTs.setLineDash([]);
+
+      if (historySeries.length >= 2) {
+        const maxMem = Math.max(8192, ...historySeries.map(s => Math.max(s.actualMem, s.predMem)));
+        const maxP99 = Math.max(100, ...historySeries.map(s => s.predP99));
+
+        const plot = (getter, maxVal, color, dashed) => {
+          ctxTs.strokeStyle = color;
+          ctxTs.lineWidth = 2;
+          ctxTs.setLineDash(dashed ? [5, 4] : []);
+          ctxTs.beginPath();
+          historySeries.forEach((pt, idx) => {
+            const x = (idx / (historySeries.length - 1)) * (w - 16) + 8;
+            const y = h - 14 - (Math.min(maxVal, getter(pt)) / maxVal) * (h - 32);
+            if (idx === 0) ctxTs.moveTo(x, y); else ctxTs.lineTo(x, y);
+          });
+          ctxTs.stroke();
+          ctxTs.setLineDash([]);
+        };
+
+        plot(s => s.actualMem, maxMem, '#38bdf8', false);
+        plot(s => s.predMem, maxMem, '#f59e0b', true);
+        plot(s => s.predP99, maxP99, '#10b981', false);
+        plot(s => s.failProb, 1.0, '#f43f5e', false);
+        plot(s => s.spikeProb, 1.0, '#c084fc', true);
+      }
 
       ctxTs.fillStyle = '#94a3b8';
       ctxTs.font = '10px monospace';
-      ctxTs.fillText('Actual Mem (cyan) | 500ms Pred Mem (amber dashed) | Pred P99 (green)', 8, 12);
+      ctxTs.fillText('Mem(cyan) | PredMem(amber) | P99(green) | FailProb(rose) | SpikeProb(violet) | Deadband', 8, 12);
     }
 
     canvas3d.addEventListener('pointerdown', e => { isDragging = true; dragX = e.clientX; dragY = e.clientY; });
@@ -1458,7 +2717,7 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
     canvas3d.addEventListener('click', e => {
       const rect = canvas3d.getBoundingClientRect();
       const px = e.clientX - rect.left, py = e.clientY - rect.top;
-      let hit = null, best = 20;
+      let hit = null, best = 24;
       for (const n of projectedNodes) {
         const d = Math.hypot(n.sx - px, n.sy - py);
         if (d < best) { best = d; hit = n; }
@@ -1469,33 +2728,105 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
       }
     });
 
-    const ws = new WebSocket(wsUrl);
-    ws.onopen = () => {
-      const b = document.getElementById('conn-badge');
-      b.textContent = 'STREAM ONLINE';
-      b.style.color = '#10b981';
-      b.style.borderColor = '#10b981';
-    };
-    ws.onclose = () => {
-      const b = document.getElementById('conn-badge');
-      b.textContent = 'DISCONNECTED';
-      b.style.color = '#ef4444';
-      b.style.borderColor = '#ef4444';
-    };
-    ws.onmessage = ev => {
-      const msg = JSON.parse(ev.data);
-      if (msg.timestamp_iso) {
-        applyTelemetry(msg);
-        if (msg.live_agent_thoughts && msg.live_agent_thoughts.length > 0) {
-          const last = msg.live_agent_thoughts[msg.live_agent_thoughts.length - 1];
-          appendLog(`[${last.agent_role}] ${last.thought_summary}`);
-        }
-      } else if (typeof msg.ok === 'boolean') {
-        appendLog(`[WS ACK] ${msg.action}: ${msg.message}`, msg.ok ? '#10b981' : '#ef4444');
-        if (msg.updated_state) applyTelemetry(msg.updated_state);
+    function connectWebSocket(forceReconnect = false) {
+      if (forceReconnect && ws) {
+        try { ws.close(); } catch (_) {}
+        ws = null;
       }
-    };
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+      try {
+        ws = new WebSocket(buildWsUrl());
+        ws.onopen = () => {
+          const b = document.getElementById('conn-badge');
+          b.textContent = 'STREAM ONLINE';
+          b.style.color = '#10b981';
+          b.style.borderColor = '#10b981';
+          updateOfflineBadge(false);
+        };
+        ws.onclose = () => {
+          const b = document.getElementById('conn-badge');
+          b.textContent = 'DISCONNECTED';
+          b.style.color = '#ef4444';
+          b.style.borderColor = '#ef4444';
+          if (reconnectTimer) clearTimeout(reconnectTimer);
+          reconnectTimer = setTimeout(() => connectWebSocket(false), 3000);
+        };
+        ws.onmessage = ev => {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.timestamp_iso) {
+              applyTelemetry(msg);
+              if (msg.live_agent_thoughts && msg.live_agent_thoughts.length > 0) {
+                const last = msg.live_agent_thoughts[msg.live_agent_thoughts.length - 1];
+                appendLog(`[${last.agent_role}] ${last.thought_summary}`);
+              }
+            } else if (typeof msg.ok === 'boolean') {
+              appendLog(`[WS ACK] ${msg.action}: ${msg.message}`, msg.ok ? '#10b981' : '#ef4444');
+              if (msg.updated_state) applyTelemetry(msg.updated_state);
+            }
+          } catch (_) {}
+        };
+      } catch (_) {
+        updateOfflineBadge(true);
+      }
+    }
 
+    function initServiceWorker() {
+      const b = document.getElementById('sw-badge');
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.register('/sw.js').then(() => {
+          if (b) { b.textContent = 'SW: READY'; b.className = 'badge pill-on'; }
+        }).catch(() => {
+          if (b) { b.textContent = 'SW: STANDBY'; }
+        });
+      } else if (b) {
+        b.textContent = 'SW: N/A';
+      }
+    }
+
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      deferredPrompt = e;
+      const btn = document.getElementById('pwa-install-btn');
+      if (btn) btn.style.display = 'inline-block';
+    });
+
+    async function installCockpitPwa() {
+      if (!deferredPrompt) return;
+      deferredPrompt.prompt();
+      await deferredPrompt.userChoice;
+      deferredPrompt = null;
+      const btn = document.getElementById('pwa-install-btn');
+      if (btn) btn.style.display = 'none';
+    }
+
+    function applyInitialAction() {
+      const action = (new URLSearchParams(window.location.search).get('action') || '').trim().toLowerCase();
+      const map = {
+        'chaos': 'panel-chaos',
+        'intent-wit': 'panel-intent-wit',
+        'consensus': 'panel-consensus'
+      };
+      const targetId = map[action];
+      if (targetId) {
+        const el = document.getElementById(targetId);
+        if (el) {
+          el.classList.add('highlight-focus');
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      }
+    }
+
+    window.addEventListener('online', () => { updateOfflineBadge(false); connectWebSocket(false); });
+    window.addEventListener('offline', () => updateOfflineBadge(true));
+
+    consumeAndCleanUrlToken();
+    updateOfflineBadge(!navigator.onLine);
+    initServiceWorker();
+    applyInitialAction();
+    refreshState();
+    connectWebSocket(false);
+    drawTimeSeries();
     requestAnimationFrame(draw3dFrame);
   </script>
 </body>

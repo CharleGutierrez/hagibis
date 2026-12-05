@@ -949,3 +949,99 @@ impl DistributedAgentOrchestrator {
         })
     }
 }
+
+/// Specification of a single federated subtask distributed after PBFT commit quorum.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FederatedSubtaskSpec {
+    pub subtask_id: String,
+    pub role: SwarmAgentRole,
+    pub payload: SwarmTaskPayload,
+    pub weight: u32,
+}
+
+impl FederatedSubtaskSpec {
+    pub fn audit_code(
+        subtask_id: impl Into<String>,
+        file_path: impl Into<String>,
+        code_content: impl Into<String>,
+    ) -> Self {
+        Self {
+            subtask_id: subtask_id.into(),
+            role: SwarmAgentRole::CodeAuditor,
+            payload: SwarmTaskPayload::AuditCode {
+                file_path: file_path.into(),
+                code_content: code_content.into(),
+                security_rules: vec!["no-unsafe-raw-ptr".to_string(), "no-os-exec".to_string()],
+            },
+            weight: 1,
+        }
+    }
+
+    pub fn tune_performance(
+        subtask_id: impl Into<String>,
+        component_name: impl Into<String>,
+        execution_trace: Vec<u64>,
+        target_bandwidth_gbps: f64,
+    ) -> Self {
+        Self {
+            subtask_id: subtask_id.into(),
+            role: SwarmAgentRole::PerformanceTuner,
+            payload: SwarmTaskPayload::TunePerformance {
+                component_name: component_name.into(),
+                execution_trace,
+                target_bandwidth_gbps,
+                enable_npu_quantization: true,
+            },
+            weight: 1,
+        }
+    }
+
+    pub fn generate_tests(
+        subtask_id: impl Into<String>,
+        function_name: impl Into<String>,
+        signature: impl Into<String>,
+        spec_invariants: Vec<String>,
+    ) -> Self {
+        Self {
+            subtask_id: subtask_id.into(),
+            role: SwarmAgentRole::TestGenerator,
+            payload: SwarmTaskPayload::GenerateTests {
+                function_name: function_name.into(),
+                signature: signature.into(),
+                spec_invariants,
+            },
+            weight: 1,
+        }
+    }
+}
+
+/// Deterministically assigns `subtasks` across `healthy_peers`, returning
+/// `(assigned_peer_id, subtask_index, subtask)` tuples.
+pub fn split_subtasks_deterministically(
+    subtasks: &[FederatedSubtaskSpec],
+    healthy_peers: &[String],
+) -> Result<Vec<(String, usize, FederatedSubtaskSpec)>> {
+    if healthy_peers.is_empty() {
+        return Err(MeshError::InvalidState(
+            "Cannot split federated subtasks across empty healthy peer set".to_string(),
+        ));
+    }
+    let mut assignments = Vec::with_capacity(subtasks.len());
+    for (idx, subtask) in subtasks.iter().enumerate() {
+        let peer_idx = idx % healthy_peers.len();
+        assignments.push((healthy_peers[peer_idx].clone(), idx, subtask.clone()));
+    }
+    Ok(assignments)
+}
+
+/// Executes a `FederatedSubtaskSpec` deterministically via `WasmComponentGuestRunner`
+/// and returns `(SwarmTaskResult, blake3_result_digest)`.
+pub fn execute_federated_subtask_payload(
+    spec: &FederatedSubtaskSpec,
+) -> Result<(SwarmTaskResult, String)> {
+    let result = WasmComponentGuestRunner::execute_payload(spec.role, &spec.payload)?;
+    let bytes = serde_json::to_vec(&result)
+        .map_err(|e| MeshError::Serialization(format!("Serialize SwarmTaskResult: {e}")))?;
+    let digest = blake3::hash(&bytes).to_hex().to_string();
+    Ok((result, digest))
+}
