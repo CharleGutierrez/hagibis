@@ -27,6 +27,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORKSPACE_ROOT="${WORKSPACE_ROOT:-$(cd "${SCRIPT_DIR}/.." 2>/dev/null && pwd || pwd)}"
 HGB_BRAIN_DIR="${HGB_BRAIN_DIR:-${HOME}/.gemini/antigravity-cli/brain/567f5815-da08-438c-8b98-4a61b4c3ef0e}"
 PYTHON_GOVERNOR="${PYTHON_GOVERNOR:-${SCRIPT_DIR}/../skills/observability-otel/ch8_circuit_breaker_governor.py}"
 if [ ! -f "$PYTHON_GOVERNOR" ]; then
