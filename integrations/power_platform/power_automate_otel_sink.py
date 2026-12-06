@@ -34,6 +34,7 @@ from integrations.telemetry.otel_hardware_collector import (  # noqa: E402
     EVENT_AUTONOMOUS_HEALING,
     EVENT_CANARY_ROLLBACK,
     EVENT_NODE_HEALTH,
+    EVENT_OFFICE365_SYNC,
     HardwareTelemetrySample,
     OtelHardwareCollector,
     OtelSinkEvent,
@@ -146,6 +147,7 @@ def build_power_automate_envelope(event: OtelSinkEvent, nonce: str) -> Dict[str,
         EVENT_CANARY_ROLLBACK: "inspect_microvm_canary_artifacts",
         EVENT_AUTONOMOUS_HEALING: "review_ast_patch_provenance",
         EVENT_NODE_HEALTH: "evaluate_dynatune_governor_and_psi",
+        EVENT_OFFICE365_SYNC: "inspect_office365_sync_and_replay_queue",
     }.get(event.event_type, "inspect_telemetry")
 
     return {

@@ -40,6 +40,7 @@ pub enum OtelSinkEventKind {
     NodeHealth,
     MicrovmCanaryRollback,
     AutonomousHealingEvent,
+    Office365SyncEvent,
 }
 
 impl OtelSinkEventKind {
@@ -48,6 +49,7 @@ impl OtelSinkEventKind {
             Self::NodeHealth => "node_health",
             Self::MicrovmCanaryRollback => "microvm_canary_rollback",
             Self::AutonomousHealingEvent => "autonomous_healing_event",
+            Self::Office365SyncEvent => "office365_sync_event",
         }
     }
 
@@ -56,6 +58,7 @@ impl OtelSinkEventKind {
             Self::NodeHealth => "otel/metrics",
             Self::MicrovmCanaryRollback => "otel/canary-events",
             Self::AutonomousHealingEvent => "otel/healing-events",
+            Self::Office365SyncEvent => "otel/office365-events",
         }
     }
 }
@@ -346,6 +349,70 @@ impl OtelSinkEvent {
                 "healing_duration_ms": healing_duration_ms,
                 "first_green": first_green,
                 "compiler_backend": backend,
+            }),
+        }
+    }
+
+    /// Builds an OTel span event describing a Microsoft Office 365 Web or Desktop operation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn office365_sync(
+        tenant_id: impl Into<String>,
+        node_id: impl Into<String>,
+        operation: impl Into<String>,
+        document_id: impl Into<String>,
+        app: impl Into<String>,
+        surface: impl Into<String>,
+        sync_latency_ms: f64,
+        conflict_resolved: bool,
+        queued_offline: bool,
+        status_ok: bool,
+        circuit_state: impl Into<String>,
+        hardware_sample: Option<HardwareTelemetrySample>,
+    ) -> Self {
+        let (iso, now_ms, now_ns) = utc_now_parts();
+        let trace_id = Uuid::new_v4().simple().to_string();
+        let span_id = Uuid::new_v4().simple().to_string()[..16].to_string();
+        let op = operation.into();
+        let doc = document_id.into();
+        let app_s = app.into();
+        let surf_s = surface.into();
+        let cb_s = circuit_state.into();
+        let severity = if !status_ok && !queued_offline {
+            "CRITICAL"
+        } else if queued_offline || conflict_resolved || !status_ok {
+            "WARN"
+        } else {
+            "INFO"
+        };
+
+        Self {
+            event_id: Uuid::new_v4().to_string(),
+            event_kind: OtelSinkEventKind::Office365SyncEvent,
+            event_type: OtelSinkEventKind::Office365SyncEvent.as_str().to_string(),
+            tenant_id: tenant_id.into(),
+            node_id: node_id.into(),
+            severity: severity.to_string(),
+            timestamp_iso: iso,
+            timestamp_unix_ms: now_ms,
+            timestamp_unix_nano: now_ns,
+            traceparent: format!("00-{}-{}-01", trace_id, span_id),
+            trace_id,
+            span_id,
+            summary: format!(
+                "Office365 {} [{}/{}] doc={} latency={:.2}ms offline_queued={} circuit={}",
+                op, app_s, surf_s, doc, sync_latency_ms, queued_offline, cb_s
+            ),
+            hardware_sample,
+            attributes: json!({
+                "office.operation": op,
+                "office.document_id": doc,
+                "office.app": app_s,
+                "office.surface": surf_s,
+                "office.sync_latency_ms": sync_latency_ms,
+                "office.conflict_resolved": conflict_resolved,
+                "office.queued_offline": queued_offline,
+                "office.status_ok": status_ok,
+                "office.circuit_state": cb_s,
             }),
         }
     }
@@ -1528,6 +1595,7 @@ pub fn build_power_automate_envelope(event: &OtelSinkEvent, nonce: &str) -> Valu
                 OtelSinkEventKind::MicrovmCanaryRollback => "inspect_microvm_canary_artifacts",
                 OtelSinkEventKind::AutonomousHealingEvent => "review_ast_patch_provenance",
                 OtelSinkEventKind::NodeHealth => "evaluate_dynatune_governor_and_psi",
+                OtelSinkEventKind::Office365SyncEvent => "inspect_office365_sync_and_replay_queue",
             },
             "attributes": event.attributes,
         },

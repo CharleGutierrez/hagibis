@@ -1,0 +1,185 @@
+// Hagibis WASI 0.2 Component Model Specification for Microsoft Office 365 Integration
+// Bridges Office.js / Microsoft Graph Web edits, Desktop protocol URIs, resilient offline
+// SPSC/SQLite replay queues, LanceDB/Raft vector snapshots, and OpenTelemetry governance.
+package hagibis:office365@0.2.0;
+
+/// Office.js Host Bridge & Microsoft Graph API Document Synchronization
+interface office-graph-client {
+    /// Target Microsoft 365 desktop/web application
+    enum office-app {
+        word,
+        excel,
+        powerpoint,
+    }
+
+    /// Execution transport / surface originating the document action
+    enum edit-surface {
+        web-office-js,
+        desktop-handler,
+        offline-queued,
+        cockpit-wasm,
+    }
+
+    /// Conflict resolution strategy when ETag or version diverges
+    enum conflict-policy {
+        prefer-latest,
+        keep-local,
+        keep-remote,
+        auto-merge-sections,
+    }
+
+    /// Reference to a local or OneDrive/SharePoint document
+    record office-document-ref {
+        document-id: string,
+        drive-id: string,
+        item-id: string,
+        title: string,
+        app: office-app,
+        web-url: string,
+        local-path: string,
+        etag: string,
+        version: u64,
+    }
+
+    /// Document save / incremental diff sync command invoked across Rust, Python, and WASM
+    record office-sync-command {
+        document-id: string,
+        app: office-app,
+        surface: edit-surface,
+        content: string,
+        base-etag: string,
+        author: string,
+        conflict-policy: conflict-policy,
+        tenant-id: string,
+    }
+
+    /// Signed sync receipt emitted after Graph commit or offline spooling
+    record graph-sync-receipt {
+        document-id: string,
+        new-etag: string,
+        version: u64,
+        surface: edit-surface,
+        queued-offline: bool,
+        conflict-detected: bool,
+        conflict-resolution: string,
+        diff-blake3: string,
+        sync-latency-ms: f64,
+        snapshot-id: string,
+    }
+
+    /// Open a Microsoft 365 document via Graph / Office.js metadata lookup
+    open-document: func(doc-ref: office-document-ref, surface: edit-surface) -> result<office-document-ref, string>;
+
+    /// Save document revisions, compute incremental diff snapshot, or spool on dropout
+    save-document: func(cmd: office-sync-command) -> result<graph-sync-receipt, string>;
+
+    /// Resolve a conflicting remote ETag vs local draft revision
+    resolve-conflict: func(document-id: string, local-content: string, remote-content: string, policy: conflict-policy) -> result<graph-sync-receipt, string>;
+}
+
+/// Microsoft Office URI Desktop Launcher & Protocol Handler
+interface desktop-launcher {
+    use office-graph-client.{office-app};
+
+    /// Office desktop command prefix (`ofe|u|`, `ofv|u|`, `nft|u|`)
+    enum desktop-open-mode {
+        edit-ofe,
+        view-ofv,
+        template-nft,
+    }
+
+    /// Desktop handoff launch request managed by hgb-daemon
+    record desktop-launch-request {
+        document-id: string,
+        app: office-app,
+        target-uri-or-path: string,
+        mode: desktop-open-mode,
+        dry-run: bool,
+    }
+
+    /// Built URI and process launch audit receipt
+    record desktop-launch-receipt {
+        document-id: string,
+        app: office-app,
+        protocol-uri: string,
+        launched: bool,
+        pid: u32,
+        diagnostic: string,
+    }
+
+    /// Construct validated Office protocol URI (`ms-word:ofe|u|...`, `ms-excel:...`, etc.)
+    build-protocol-uri: func(app: office-app, target-uri-or-path: string, mode: desktop-open-mode) -> result<string, string>;
+
+    /// Execute or validate Desktop Office protocol handoff
+    launch-desktop: func(req: desktop-launch-request) -> result<desktop-launch-receipt, string>;
+}
+
+/// Offline Network-Dropout Resilience Queue (POSIX SHM SPSC Ring + SQLite WAL)
+interface resilience-queue {
+    use office-graph-client.{office-app, conflict-policy};
+
+    /// Queued mutation stored in SPSC ring buffer & SQLite WAL on network failure
+    record queued-office-op {
+        op-id: string,
+        document-id: string,
+        app: office-app,
+        payload-json: string,
+        base-etag: string,
+        conflict-policy: conflict-policy,
+        enqueued-at-ms: u64,
+        attempts: u32,
+    }
+
+    /// Result summary from replaying queued edits once Graph connectivity recovers
+    record replay-report {
+        replayed-count: u32,
+        failed-count: u32,
+        remaining-depth: u32,
+        elapsed-ms: f64,
+        last-error: string,
+    }
+
+    /// Queue an offline operation into SHM ring + durable SQLite store
+    enqueue-offline-edit: func(op: queued-office-op) -> result<u32, string>;
+
+    /// Drain queued mutations against Graph endpoint when healthy
+    drain-offline-queue: func(max-batch: u32) -> result<replay-report, string>;
+
+    /// Query current pending queue depth
+    queue-depth: func() -> u32;
+}
+
+/// OpenTelemetry Span & Adaptive Circuit-Breaker Governance Instrumentation
+interface office-telemetry {
+    use office-graph-client.{office-app, edit-surface};
+
+    /// Structured OTel span emitted on open, save, conflict resolution, and launch
+    record office-otel-span {
+        trace-id: string,
+        span-id: string,
+        traceparent: string,
+        operation: string,
+        document-id: string,
+        app: office-app,
+        surface: edit-surface,
+        sync-latency-ms: f64,
+        conflict-resolved: bool,
+        queued-offline: bool,
+        circuit-state: string,
+        status-ok: bool,
+    }
+
+    /// Emit OTel span into collector / daemon sink and update PID circuit governor
+    emit-office-span: func(span: office-otel-span) -> result<bool, string>;
+
+    /// Query current circuit-breaker state (`CLOSED`, `HALF_OPEN`, `OPEN`)
+    circuit-state: func() -> string;
+}
+
+/// World exported by the Hagibis Microsoft Office 365 Component Runtime
+world office365-bridge-runtime {
+    export office-graph-client;
+    export desktop-launcher;
+    export resilience-queue;
+    export office-telemetry;
+}

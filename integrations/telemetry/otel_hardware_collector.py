@@ -35,10 +35,12 @@ from urllib.parse import urlparse
 EVENT_NODE_HEALTH = "node_health"
 EVENT_CANARY_ROLLBACK = "microvm_canary_rollback"
 EVENT_AUTONOMOUS_HEALING = "autonomous_healing_event"
+EVENT_OFFICE365_SYNC = "office365_sync_event"
 VALID_EVENT_TYPES = (
     EVENT_NODE_HEALTH,
     EVENT_CANARY_ROLLBACK,
     EVENT_AUTONOMOUS_HEALING,
+    EVENT_OFFICE365_SYNC,
 )
 
 
@@ -785,6 +787,68 @@ class OtelHardwareCollector:
             summary=(
                 f"Autonomous healing {'first-green' if first_green else 'repaired'} "
                 f"{target_crate} ({diagnostic_code}) via {compiler_backend} in {healing_duration_ms:.1f}ms"
+            ),
+            hardware_sample=hw,
+            attributes=attrs,
+        )
+
+    def build_office365_event(
+        self,
+        operation: str,
+        document_id: str,
+        app: str,
+        surface: str,
+        sync_latency_ms: float,
+        conflict_resolved: bool = False,
+        queued_offline: bool = False,
+        status_ok: bool = True,
+        circuit_state: str = "CLOSED",
+        sample: Optional[HardwareTelemetrySample] = None,
+        extra_attributes: Optional[Dict[str, Any]] = None,
+    ) -> OtelSinkEvent:
+        """Builds a structured OpenTelemetry span event for Microsoft Office 365 activity."""
+        hw = sample or self.collect_hardware_sample(include_hgbd=False)
+        iso, now_ms, now_ns = _utc_now_parts()
+        trace_id = _new_trace_id()
+        span_id = _new_span_id()
+
+        if not status_ok and not queued_offline:
+            severity = "CRITICAL"
+        elif queued_offline or conflict_resolved or not status_ok:
+            severity = "WARN"
+        else:
+            severity = "INFO"
+
+        attrs: Dict[str, Any] = {
+            "office.operation": operation,
+            "office.document_id": document_id,
+            "office.app": app,
+            "office.surface": surface,
+            "office.sync_latency_ms": round(float(sync_latency_ms), 3),
+            "office.conflict_resolved": bool(conflict_resolved),
+            "office.queued_offline": bool(queued_offline),
+            "office.status_ok": bool(status_ok),
+            "office.circuit_state": circuit_state,
+        }
+        if extra_attributes:
+            attrs.update(extra_attributes)
+
+        return OtelSinkEvent(
+            event_id=str(uuid.uuid4()),
+            event_type=EVENT_OFFICE365_SYNC,
+            tenant_id=self.config.tenant_id,
+            node_id=self.config.node_id,
+            severity=severity,
+            timestamp_iso=iso,
+            timestamp_unix_ms=now_ms,
+            timestamp_unix_nano=now_ns,
+            trace_id=trace_id,
+            span_id=span_id,
+            traceparent=f"00-{trace_id}-{span_id}-01",
+            summary=(
+                f"Office365 {operation} [{app}/{surface}] doc={document_id} "
+                f"latency={sync_latency_ms:.2f}ms conflict={conflict_resolved} "
+                f"offline_queued={queued_offline} circuit={circuit_state}"
             ),
             hardware_sample=hw,
             attributes=attrs,

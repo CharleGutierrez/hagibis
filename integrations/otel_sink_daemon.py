@@ -32,6 +32,7 @@ from integrations.power_platform.power_automate_otel_sink import (  # noqa: E402
 from integrations.telemetry.otel_hardware_collector import (  # noqa: E402
     HardwareCollectorConfig,
     OtelHardwareCollector,
+    OtelSinkEvent,
 )
 
 
@@ -157,6 +158,40 @@ class OtelSinkDaemon:
             "power_health_alert": power_health,
             "power_canary_alert": power_canary,
             "power_replay": power_replay,
+        }
+
+    def emit_office365_span(
+        self,
+        operation: str,
+        document_id: str,
+        app: str,
+        surface: str,
+        sync_latency_ms: float,
+        conflict_resolved: bool = False,
+        queued_offline: bool = False,
+        status_ok: bool = True,
+        circuit_state: str = "CLOSED",
+        extra_attributes: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Builds an Office 365 OTel span and forwards it to configured APEX / Power Automate sinks."""
+        event: OtelSinkEvent = self.collector.build_office365_event(
+            operation=operation,
+            document_id=document_id,
+            app=app,
+            surface=surface,
+            sync_latency_ms=sync_latency_ms,
+            conflict_resolved=conflict_resolved,
+            queued_offline=queued_offline,
+            status_ok=status_ok,
+            circuit_state=circuit_state,
+            extra_attributes=extra_attributes,
+        )
+        apex_result = self.apex_streamer.send_batch([event]) if self.apex_streamer is not None else None
+        power_result = self.power_sink.dispatch_event(event) if self.power_sink is not None else None
+        return {
+            "event": event.to_dict(),
+            "apex_result": apex_result,
+            "power_result": power_result,
         }
 
     def run_forever(self, max_cycles: Optional[int] = None) -> None:

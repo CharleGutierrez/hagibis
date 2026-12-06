@@ -121,6 +121,8 @@ pub const COCKPIT_WASM_HOST_HTML: &str = r#"<!DOCTYPE html>
     <div class="controls">
       <button onclick="sendControl('reset_circuit_breaker')">Reset PID Circuit</button>
       <button onclick="sendControl('trigger_pgo_bolt')">Evaluate Predictive PGO</button>
+      <button onclick="sendControl('office365_sync')">Office 365 Sync</button>
+      <button onclick="sendControl('office365_desktop_handoff')">Office 365 Desktop URI</button>
       <a class="nav-btn" href="/cockpit/snapshot.json" target="_blank">Snapshot JSON</a>
       <a class="nav-btn" href="/mcp/tools" target="_blank">MCP Catalog</a>
       <a class="nav-btn" href="/cockpit/legacy">Legacy PWA HUD</a>
@@ -410,8 +412,24 @@ pub async fn build_cockpit_wasm_snapshot(state: &Arc<EnterpriseControlPlane>) ->
                 "hgb_self_heal",
                 "hgb_provenance_rollback",
                 "hgb_wasm_sandbox_exec",
+                "hgb_office365_sync",
+                "hgb_office365_desktop_launch",
             ]),
         );
+
+        let office_snap = match state.cognitive_substrate.ensure_office_bridge().await {
+            Ok(engine) => serde_json::to_value(engine.cockpit_snapshot()).unwrap_or_default(),
+            Err(_) => json!({
+                "connected": false,
+                "active_documents": 0,
+                "pending_offline_queue": 0,
+                "total_saves": 0,
+                "total_conflicts_resolved": 0,
+                "circuit_state": "CLOSED",
+                "wit_validated": false,
+            }),
+        };
+        obj.insert("office365".to_string(), office_snap);
 
         obj.insert(
             "forecast".to_string(),

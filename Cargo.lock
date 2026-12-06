@@ -2088,6 +2088,7 @@ dependencies = [
  "hgb-mesh",
  "hgb-nextgen",
  "hgb-npu-router",
+ "hgb-office-bridge",
  "hgb-storage",
  "hgb-wasm-kernel",
  "libc",
@@ -2205,6 +2206,30 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "hgb-office-bridge"
+version = "1.0.0"
+dependencies = [
+ "axum",
+ "blake3",
+ "chrono",
+ "hex",
+ "hgb-core",
+ "hgb-storage",
+ "hgb-wasm-kernel",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "uuid",
+ "wit-parser",
 ]
 
 [[package]]

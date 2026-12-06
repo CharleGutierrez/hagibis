@@ -141,6 +141,18 @@ pub struct CockpitWasmState {
     pub last_action_name: String,
     pub last_action_message: String,
 
+    // Panel 5: Microsoft Office 365 Web/Desktop Sync & Resilience
+    pub office_connected: bool,
+    pub office_active_docs: u64,
+    pub office_offline_queue: u64,
+    pub office_total_saves: u64,
+    pub office_conflicts_resolved: u64,
+    pub office_desktop_launches: u64,
+    pub office_circuit_state: String,
+    pub office_last_protocol_uri: String,
+    pub office_wit_validated: bool,
+    pub office_last_latency_ms: f64,
+
     pub last_rendered_html: String,
 }
 
@@ -299,6 +311,17 @@ impl CockpitWasmState {
             last_action_ok: None,
             last_action_name: String::new(),
             last_action_message: "WASM Control Plane Cockpit initialized".to_string(),
+
+            office_connected: true,
+            office_active_docs: 0,
+            office_offline_queue: 0,
+            office_total_saves: 0,
+            office_conflicts_resolved: 0,
+            office_desktop_launches: 0,
+            office_circuit_state: "CLOSED".to_string(),
+            office_last_protocol_uri: "ms-word:ofe|u|ready".to_string(),
+            office_wit_validated: true,
+            office_last_latency_ms: 0.0,
 
             last_rendered_html: String::new(),
         }
@@ -700,6 +723,41 @@ impl CockpitWasmState {
                 self.pgo_state = st.to_string();
             }
         }
+
+        if let Some(o365) = val.get("office365") {
+            if let Some(conn) = o365.get_bool("connected") {
+                self.office_connected = conn;
+            }
+            if let Some(docs) = o365.get_u64("active_documents") {
+                self.office_active_docs = docs;
+            }
+            if let Some(q) = o365.get_u64("pending_offline_queue") {
+                self.office_offline_queue = q;
+            }
+            if let Some(s) = o365.get_u64("total_saves") {
+                self.office_total_saves = s;
+            }
+            if let Some(c) = o365.get_u64("total_conflicts_resolved") {
+                self.office_conflicts_resolved = c;
+            }
+            if let Some(d) = o365.get_u64("total_desktop_launches") {
+                self.office_desktop_launches = d;
+            }
+            if let Some(cs) = o365.get_str("circuit_state") {
+                self.office_circuit_state = cs.to_string();
+            }
+            if let Some(uri) = o365.get_str("last_protocol_uri") {
+                if !uri.is_empty() {
+                    self.office_last_protocol_uri = uri.to_string();
+                }
+            }
+            if let Some(wv) = o365.get_bool("wit_validated") {
+                self.office_wit_validated = wv;
+            }
+            if let Some(lat) = o365.get_f64("last_sync_latency_ms") {
+                self.office_last_latency_ms = lat;
+            }
+        }
     }
 
     fn ingest_lookahead_forecast(&mut self, fc: &JsonValue) {
@@ -821,6 +879,8 @@ impl CockpitWasmState {
                 <button class=\"btn btn-warn\" data-action=\"canary_rollback\">Canary Rollback</button>\
                 <button class=\"btn\" data-action=\"predictive_pgo_advice\">Predictive PGO Advice</button>\
                 <button class=\"btn btn-accent\" data-action=\"lookahead_probe\">500ms Lookahead Probe</button>\
+                <button class=\"btn\" data-action=\"office365_sync\">Office 365 Sync</button>\
+                <button class=\"btn\" data-action=\"office365_desktop_handoff\">Office 365 Desktop</button>\
               </div>\
             </header>\n",
             circuit_cls = circuit_cls,
@@ -854,6 +914,7 @@ impl CockpitWasmState {
         self.render_npu_router_panel(&mut out);
         self.render_microvm_canary_panel(&mut out);
         self.render_pid_hysteresis_panel(&mut out);
+        self.render_office365_panel(&mut out);
         out.push_str("</div>\n</div>\n");
         out
     }
@@ -1184,6 +1245,38 @@ impl CockpitWasmState {
 
         out.push_str("</div>\n</section>\n");
     }
+
+    fn render_office365_panel(&self, out: &mut String) {
+        out.push_str("<section class=\"panel\" id=\"panel-office365\">\n");
+        let _ = write!(
+            out,
+            "<h2>5. Microsoft Office 365 Bridge <span class=\"sub\">WIT={} • Circuit {} • Latency {}ms</span></h2>\n",
+            if self.office_wit_validated { "VERIFIED" } else { "UNVERIFIED" },
+            escape_html(&self.office_circuit_state),
+            f2(self.office_last_latency_ms),
+        );
+        let status_cls = if self.office_connected && self.office_offline_queue == 0 {
+            "badge-ok"
+        } else {
+            "badge-warn"
+        };
+        let _ = write!(
+            out,
+            "<div class=\"dp-budget\">\
+              <div class=\"dp-row\"><span class=\"badge {cls}\">Link: {link}</span><span>Docs: {docs} • Saves: {saves} • Conflicts: {conf} • Offline Queue: {q} • Desktop Launches: {dl}</span></div>\
+              <div class=\"dp-row\"><span>Last Desktop URI:</span><code>{uri}</code></div>\
+            </div>\n",
+            cls = status_cls,
+            link = if self.office_connected { "ONLINE" } else { "QUEUED_SPSC_SQLITE" },
+            docs = self.office_active_docs,
+            saves = self.office_total_saves,
+            conf = self.office_conflicts_resolved,
+            q = self.office_offline_queue,
+            dl = self.office_desktop_launches,
+            uri = escape_html(&self.office_last_protocol_uri),
+        );
+        out.push_str("</section>\n");
+    }
 }
 
 fn push_capped(vec: &mut Vec<f64>, val: f64, cap: usize) {
@@ -1455,6 +1548,31 @@ mod tests {
         assert!(html.contains("Hysteresis Loop"));
         assert!(html.contains("500ms Forecast"));
         assert!(html.contains("Rolled back safely in 12ms"));
+    }
+
+    #[test]
+    fn test_office365_cockpit_snapshot_ingestion_and_render() {
+        let mut st = CockpitWasmState::new();
+        let o365_json = r#"{
+            "office365": {
+                "connected": true,
+                "active_documents": 3,
+                "pending_offline_queue": 0,
+                "total_saves": 12,
+                "total_conflicts_resolved": 2,
+                "total_desktop_launches": 4,
+                "circuit_state": "CLOSED",
+                "last_protocol_uri": "ms-word:ofe|u|https://contoso.sharepoint.com/Spec.docx",
+                "wit_validated": true,
+                "last_sync_latency_ms": 14.25
+            }
+        }"#;
+        st.ingest_json(o365_json).expect("ingest office365 snapshot");
+        let html = st.render_dashboard();
+        assert!(html.contains("panel-office365"));
+        assert!(html.contains("Microsoft Office 365 Bridge"));
+        assert!(html.contains("Saves: 12"));
+        assert!(html.contains("ms-word:ofe|u|https://contoso.sharepoint.com/Spec.docx"));
     }
 
     #[test]

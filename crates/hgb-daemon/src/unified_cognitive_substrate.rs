@@ -101,6 +101,11 @@ use hgb_npu_router::omniroute_router::{
     OmnirouteRequest, OmnirouteRouter, PrivacySensitivity, TaskComplexity,
 };
 use hgb_npu_router::shm_spsc_mojo_ffi::{ShmMojoFfiBridge, ShmMojoSpscChannel};
+use hgb_office_bridge::graph_client::OfficeGraphConfig;
+use hgb_office_bridge::{
+    DesktopLaunchRequest, DesktopOpenMode, EditSurface, OfficeApp, OfficeBridgeEngine,
+    OfficeSyncCommand,
+};
 use hgb_storage::codebase_function_ast_index::{FunctionAstMetadata, FUNCTION_AST_VECTOR_DIM};
 use hgb_storage::elephant_goldfish_memory::{
     ChaosOutcomeEpisode, CompilerErrorEpisode, ElephantGoldfishMemory, EpisodeKind,
@@ -181,6 +186,7 @@ pub struct UnifiedCognitiveSubstrate {
     pub wasm_capability_mgr: Arc<DynamicCapabilityManager>,
     pub wasm_sandbox: TokioMutex<Option<Arc<MultiTenantComponentSandbox>>>,
     pub federated_privacy: TokioMutex<FederatedPrivacyRuntime>,
+    pub office_bridge: TokioMutex<Option<Arc<OfficeBridgeEngine>>>,
 }
 
 /// Live Differential Privacy & SMPC runtime state tracked by the daemon.
@@ -368,6 +374,7 @@ impl UnifiedCognitiveSubstrate {
             wasm_capability_mgr: Arc::new(DynamicCapabilityManager::new()),
             wasm_sandbox: TokioMutex::new(None),
             federated_privacy: TokioMutex::new(FederatedPrivacyRuntime::default()),
+            office_bridge: TokioMutex::new(None),
         }
     }
 
@@ -1074,6 +1081,7 @@ pub struct AgentReachDispatchHttpRequest {
 // ==============================================================================
 
 pub fn unified_cognitive_routes(enterprise: Arc<EnterpriseControlPlane>) -> Router {
+    let enterprise_for_office = Arc::clone(&enterprise);
     Router::new()
         .route("/api/v1/telemetry/ring/metrics", get(handle_ring_metrics))
         .route(
@@ -1179,6 +1187,9 @@ pub fn unified_cognitive_routes(enterprise: Arc<EnterpriseControlPlane>) -> Rout
         .route("/api/v1/mesh/privacy/status", get(handle_federated_privacy_status))
         .route("/api/v1/mesh/privacy/round", post(handle_federated_privacy_round))
         .with_state(enterprise)
+        .merge(crate::office365_bridge_routes::office365_routes(
+            enterprise_for_office,
+        ))
 }
 
 impl UnifiedCognitiveSubstrate {
@@ -1301,6 +1312,20 @@ impl UnifiedCognitiveSubstrate {
         let sb = MultiTenantComponentSandbox::new(Arc::clone(&self.wasm_capability_mgr))
             .map_err(|e| format!("Failed to initialize MultiTenantComponentSandbox: {}", e))?;
         let arc = Arc::new(sb);
+        *guard = Some(Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    /// Lazily initializes the Microsoft Office 365 Web & Desktop orchestration engine.
+    pub async fn ensure_office_bridge(&self) -> std::result::Result<Arc<OfficeBridgeEngine>, String> {
+        let mut guard = self.office_bridge.lock().await;
+        if let Some(ref engine) = *guard {
+            return Ok(Arc::clone(engine));
+        }
+
+        let engine = OfficeBridgeEngine::open(&self.runtime_dir, OfficeGraphConfig::default())
+            .map_err(|e| format!("Failed to initialize OfficeBridgeEngine: {}", e))?;
+        let arc = Arc::new(engine);
         *guard = Some(Arc::clone(&arc));
         Ok(arc)
     }
@@ -4302,6 +4327,84 @@ pub async fn handle_extended_cockpit_action(
                     ))
                 }
                 Err(e) => Some((false, format!("Vector shard sync failed: {}", e))),
+            }
+        }
+        "office365_sync" => {
+            let doc_id = req
+                .param_str(&None, "document_id")
+                .unwrap_or("cockpit-office-spec")
+                .to_string();
+            let app = req
+                .param_str(&None, "app")
+                .and_then(OfficeApp::from_hint)
+                .unwrap_or(OfficeApp::Word);
+            let content = req
+                .param_str(&None, "content")
+                .unwrap_or("# Hagibis Office 365 Sync\nSynced from Rust/WASM Cockpit control bridge.")
+                .to_string();
+            match cs.ensure_office_bridge().await {
+                Ok(engine) => {
+                    let cmd = OfficeSyncCommand {
+                        document_id: doc_id.clone(),
+                        app,
+                        surface: EditSurface::CockpitWasm,
+                        content,
+                        base_etag: String::new(),
+                        author: "cockpit-wasm".to_string(),
+                        conflict_policy: hgb_office_bridge::ConflictPolicy::AutoMergeSections,
+                        tenant_id: "default".to_string(),
+                        item_id: None,
+                        drive_id: None,
+                        title: None,
+                    };
+                    match engine.save_document(cmd).await {
+                        Ok((receipt, _, _)) => Some((
+                            true,
+                            format!(
+                                "Office365 synced '{}' v{} etag={} (offline={})",
+                                receipt.document_id,
+                                receipt.version,
+                                receipt.new_etag,
+                                receipt.queued_offline
+                            ),
+                        )),
+                        Err(e) => Some((false, format!("Office365 sync failed: {}", e))),
+                    }
+                }
+                Err(e) => Some((false, e)),
+            }
+        }
+        "office365_desktop_handoff" => {
+            let doc_id = req
+                .param_str(&None, "document_id")
+                .unwrap_or("cockpit-office-spec")
+                .to_string();
+            let app = req
+                .param_str(&None, "app")
+                .and_then(OfficeApp::from_hint)
+                .unwrap_or(OfficeApp::Word);
+            let target = req
+                .param_str(&None, "target_uri_or_path")
+                .unwrap_or("https://onedrive.live.com/edit.aspx?doc=cockpit-office-spec")
+                .to_string();
+            match cs.ensure_office_bridge().await {
+                Ok(engine) => {
+                    let launch_req = DesktopLaunchRequest {
+                        document_id: doc_id,
+                        app,
+                        target_uri_or_path: target,
+                        mode: DesktopOpenMode::EditOfe,
+                        dry_run: true,
+                    };
+                    match engine.launch_desktop(&launch_req) {
+                        Ok((receipt, _)) => Some((
+                            true,
+                            format!("Office365 desktop URI ready: {}", receipt.protocol_uri),
+                        )),
+                        Err(e) => Some((false, format!("Office365 desktop handoff failed: {}", e))),
+                    }
+                }
+                Err(e) => Some((false, e)),
             }
         }
         _ => None,

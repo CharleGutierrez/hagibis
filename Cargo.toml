@@ -11,6 +11,7 @@ members = [
     "crates/hgb-compiler",
     "crates/hgb-npu-router",
     "crates/hgb-autopoietic",
+    "crates/hgb-office-bridge",
 ]
 resolver = "2"
 

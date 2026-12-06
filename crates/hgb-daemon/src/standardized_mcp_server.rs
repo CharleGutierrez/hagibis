@@ -35,6 +35,11 @@ use hgb_core::tiered_execution_scheduler::{
 use hgb_mesh::grpc_raft_vector_stream::{GrpcRaftVectorConfig, GrpcRaftVectorNode};
 use hgb_mesh::lancedb_raft_swarm::{AstOptimizationProposal, AstVectorQueryRequest};
 use hgb_npu_router::predictive_pgo_router::PredictivePgoRouter;
+use hgb_office_bridge::graph_client::OfficeGraphConfig;
+use hgb_office_bridge::{
+    ConflictPolicy, DesktopLaunchRequest, DesktopOpenMode, EditSurface, OfficeApp,
+    OfficeBridgeEngine, OfficeSyncCommand,
+};
 use hgb_wasm_kernel::dynamic_capability_manager::DynamicCapabilityManager;
 use hgb_wasm_kernel::multitenant_component_sandbox::{
     MultiTenantComponentSandbox, PathJailedMount, TenantSandboxPolicy, HGB_EVAL_OP_PING,
@@ -72,6 +77,7 @@ pub struct StandaloneMcpRuntime {
     pub provenance_engine: TokioMutex<Option<Arc<AutopoieticProvenanceEngine>>>,
     pub grpc_raft_node: TokioMutex<Option<Arc<GrpcRaftVectorNode>>>,
     pub zeroslop_pipeline: TokioMutex<Option<Arc<ZeroSlopCompilerIngestPipeline>>>,
+    pub office_bridge: TokioMutex<Option<Arc<OfficeBridgeEngine>>>,
 }
 
 impl StandaloneMcpRuntime {
@@ -95,6 +101,7 @@ impl StandaloneMcpRuntime {
             provenance_engine: TokioMutex::new(None),
             grpc_raft_node: TokioMutex::new(None),
             zeroslop_pipeline: TokioMutex::new(None),
+            office_bridge: TokioMutex::new(None),
         }
     }
 
@@ -150,6 +157,18 @@ impl StandaloneMcpRuntime {
         let sb = MultiTenantComponentSandbox::new(Arc::clone(&self.wasm_capability_mgr))
             .map_err(|e| format!("Failed initializing MultiTenantComponentSandbox: {}", e))?;
         let arc = Arc::new(sb);
+        *guard = Some(Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    async fn ensure_office_bridge(&self) -> Result<Arc<OfficeBridgeEngine>, String> {
+        let mut guard = self.office_bridge.lock().await;
+        if let Some(ref eng) = *guard {
+            return Ok(Arc::clone(eng));
+        }
+        let eng = OfficeBridgeEngine::open(&self.runtime_dir, OfficeGraphConfig::default())
+            .map_err(|e| format!("Failed opening OfficeBridgeEngine: {}", e))?;
+        let arc = Arc::new(eng);
         *guard = Some(Arc::clone(&arc));
         Ok(arc)
     }
@@ -341,6 +360,36 @@ impl StandardizedMcpServer {
                     "required": ["tenant_id"]
                 }
             }),
+            json!({
+                "name": "hgb_office365_sync",
+                "description": "Synchronize a Microsoft Office 365 Web/Desktop document (Word/Excel/PowerPoint) through Graph/Office.js, LanceDB vector indexing, and SPSC offline resilience spooling.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "document_id": { "type": "string" },
+                        "app": { "type": "string", "enum": ["word", "excel", "powerpoint"] },
+                        "content": { "type": "string" },
+                        "base_etag": { "type": "string" },
+                        "title": { "type": "string" }
+                    },
+                    "required": ["document_id", "content"]
+                }
+            }),
+            json!({
+                "name": "hgb_office365_desktop_launch",
+                "description": "Generate and optionally launch a validated Microsoft Office Desktop protocol URI (ms-word:ofe|u|..., ms-excel:ofe|u|..., ms-powerpoint:ofe|u|...).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "document_id": { "type": "string" },
+                        "app": { "type": "string", "enum": ["word", "excel", "powerpoint"] },
+                        "target_uri_or_path": { "type": "string" },
+                        "mode": { "type": "string", "enum": ["ofe", "ofv", "nft"] },
+                        "dry_run": { "type": "boolean" }
+                    },
+                    "required": ["document_id", "target_uri_or_path"]
+                }
+            }),
         ];
 
         if let Value::Array(extra) = HagibisMcpServer::list_tools_for_profile(HgbMcpProfile::Full) {
@@ -394,6 +443,12 @@ impl StandardizedMcpServer {
                 "uri": "hagibis://privacy/budget",
                 "name": "Hagibis Federated Privacy & SMPC Budget",
                 "description": "Rényi Differential Privacy epsilon/delta accountant budget and Bonawitz SMPC round count",
+                "mimeType": "application/json"
+            }),
+            json!({
+                "uri": "hagibis://office365/status",
+                "name": "Hagibis Microsoft Office 365 Bridge Status",
+                "description": "Live Office.js / Graph sync state, desktop protocol handoffs, offline queue depth, and OTel circuit state",
                 "mimeType": "application/json"
             }),
         ]
@@ -549,6 +604,13 @@ impl StandardizedMcpServer {
                     "smpc_rounds_completed": 0,
                 })),
             },
+            "hagibis://office365/status" => {
+                let eng = match &self.backend {
+                    McpRuntimeBackend::Daemon(cp) => cp.cognitive_substrate.ensure_office_bridge().await?,
+                    McpRuntimeBackend::Standalone(rt) => rt.ensure_office_bridge().await?,
+                };
+                Ok(serde_json::to_value(eng.cockpit_snapshot()).unwrap_or_default())
+            }
             other => Err(format!("Resource '{}' not found", other)),
         }
     }
@@ -947,6 +1009,89 @@ impl StandardizedMcpServer {
             "hgb_self_heal" => self.call_self_heal(args).await,
             "hgb_provenance_rollback" => self.call_provenance_rollback(args).await,
             "hgb_wasm_sandbox_exec" => self.call_wasm_sandbox_exec(args).await,
+            "hgb_office365_sync" => {
+                let doc_id = args
+                    .get("document_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing 'document_id'".to_string())?;
+                let content = args
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing 'content'".to_string())?;
+                let app = args
+                    .get("app")
+                    .and_then(|v| v.as_str())
+                    .and_then(OfficeApp::from_hint)
+                    .unwrap_or(OfficeApp::Word);
+                let eng = match &self.backend {
+                    McpRuntimeBackend::Daemon(cp) => cp.cognitive_substrate.ensure_office_bridge().await?,
+                    McpRuntimeBackend::Standalone(rt) => rt.ensure_office_bridge().await?,
+                };
+                let cmd = OfficeSyncCommand {
+                    document_id: doc_id.to_string(),
+                    app,
+                    surface: EditSurface::WebOfficeJs,
+                    content: content.to_string(),
+                    base_etag: args
+                        .get("base_etag")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    author: "mcp-client".to_string(),
+                    conflict_policy: ConflictPolicy::AutoMergeSections,
+                    tenant_id: "default".to_string(),
+                    item_id: None,
+                    drive_id: None,
+                    title: args.get("title").and_then(|v| v.as_str()).map(str::to_string),
+                };
+                let (receipt, raft_prop, span) = eng
+                    .save_document(cmd)
+                    .await
+                    .map_err(|e| format!("Office365 sync failed: {}", e))?;
+                Ok(json!({
+                    "receipt": receipt,
+                    "raft_vector_proposal": raft_prop,
+                    "otel_span": span,
+                }))
+            }
+            "hgb_office365_desktop_launch" => {
+                let doc_id = args
+                    .get("document_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing 'document_id'".to_string())?;
+                let target = args
+                    .get("target_uri_or_path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing 'target_uri_or_path'".to_string())?;
+                let app = args
+                    .get("app")
+                    .and_then(|v| v.as_str())
+                    .and_then(OfficeApp::from_hint)
+                    .unwrap_or(OfficeApp::Word);
+                let mode = match args.get("mode").and_then(|v| v.as_str()).unwrap_or("ofe") {
+                    "ofv" | "view_ofv" => DesktopOpenMode::ViewOfv,
+                    "nft" | "template_nft" => DesktopOpenMode::TemplateNft,
+                    _ => DesktopOpenMode::EditOfe,
+                };
+                let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
+                let eng = match &self.backend {
+                    McpRuntimeBackend::Daemon(cp) => cp.cognitive_substrate.ensure_office_bridge().await?,
+                    McpRuntimeBackend::Standalone(rt) => rt.ensure_office_bridge().await?,
+                };
+                let (receipt, span) = eng
+                    .launch_desktop(&DesktopLaunchRequest {
+                        document_id: doc_id.to_string(),
+                        app,
+                        target_uri_or_path: target.to_string(),
+                        mode,
+                        dry_run,
+                    })
+                    .map_err(|e| format!("Office365 desktop launch failed: {}", e))?;
+                Ok(json!({
+                    "receipt": receipt,
+                    "otel_span": span,
+                }))
+            }
             other => {
                 let raw = self
                     .legacy_mcp

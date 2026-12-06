@@ -38,6 +38,7 @@ from integrations.telemetry.otel_hardware_collector import (  # noqa: E402
     EVENT_AUTONOMOUS_HEALING,
     EVENT_CANARY_ROLLBACK,
     EVENT_NODE_HEALTH,
+    EVENT_OFFICE365_SYNC,
     HardwareTelemetrySample,
     OtelSinkEvent,
 )
@@ -46,6 +47,7 @@ ENDPOINT_SUBPATHS = {
     EVENT_NODE_HEALTH: "otel/metrics",
     EVENT_CANARY_ROLLBACK: "otel/canary-events",
     EVENT_AUTONOMOUS_HEALING: "otel/healing-events",
+    EVENT_OFFICE365_SYNC: "otel/office365-events",
 }
 
 

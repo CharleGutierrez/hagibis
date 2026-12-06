@@ -4,6 +4,7 @@ pub mod cockpit_wasm_host;
 pub mod standardized_mcp_server;
 pub mod unified_cognitive_substrate;
 pub mod enterprise_control_plane;
+pub mod office365_bridge_routes;
 pub use cockpit_wasm_host::{
     build_cockpit_wasm_snapshot, create_cockpit_wasm_router, execute_cockpit_wasm_render,
     COCKPIT_WASM_BYTES, COCKPIT_WASM_HOST_HTML,

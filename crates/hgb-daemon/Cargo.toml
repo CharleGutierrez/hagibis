@@ -18,6 +18,7 @@ hgb-compiler = { path = "../hgb-compiler" }
 hgb-autopoietic = { path = "../hgb-autopoietic" }
 hgb-nextgen = { path = "../hgb-nextgen" }
 hgb-wasm-kernel = { path = "../hgb-wasm-kernel" }
+hgb-office-bridge = { path = "../hgb-office-bridge" }
 wat = { path = "../wat" }
 tokio = { workspace = true }
 async-trait = { workspace = true }
