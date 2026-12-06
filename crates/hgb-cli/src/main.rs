@@ -11482,26 +11482,8 @@ async fn test_calc() { assert!(calculate(5)); }".to_string()
 }
 
 async fn run_mcp_stdio_server(_client: HgbClient) -> Result<(), Box<dyn std::error::Error>> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
-    let mut lines = BufReader::new(stdin).lines();
     let ws_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let mcp_server = hgb_core::HagibisMcpServer::new(&ws_dir);
-
-    while let Ok(Some(line)) = lines.next_line().await {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        if let Some(resp_str) = mcp_server.handle_message(trimmed).await {
-            stdout.write_all(resp_str.as_bytes()).await?;
-            stdout.write_all(b"\n").await?;
-            stdout.flush().await?;
-        }
-    }
-    Ok(())
+    hgb_cli::mcp_stdio::run_standardized_mcp_stdio(&ws_dir).await
 }
 
 async fn handle_diff_ui(

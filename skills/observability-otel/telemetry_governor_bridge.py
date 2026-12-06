@@ -4730,6 +4730,9 @@ class TelemetryGovernorBridge:
         self.ar_hysteresis_tracker = ArHysteresisTelemetryTracker(lib_path=mojo_lib_path)
         self.neural_pid_rl_governor = NeuralPidRlGovernor(lib_path=mojo_lib_path)
         self.last_neural_pid_rl_guidance: Optional[Dict[str, Any]] = None
+        self.lookahead_governor = LookaheadNeuralGovernorClient(lib_path=mojo_lib_path)
+        self._lookahead_sample_window: deque = deque(maxlen=LOOKAHEAD_MAX_SEQ)
+        self.last_predictive_pgo_advice: Optional[Dict[str, Any]] = None
 
         resolved_shm = shm_spsc_path
         unlink_shm = False
@@ -4937,6 +4940,116 @@ class TelemetryGovernorBridge:
         )
         self.last_neural_pid_rl_guidance = guidance
         return guidance
+
+    def evaluate_predictive_pgo_advisor(
+        self,
+        telemetry_sample: Optional[Union[Dict[str, Any], Any]] = None,
+        shm_path: Optional[str] = None,
+        state_file: Optional[str] = None,
+        advice_file: Optional[str] = None,
+        target: str = "all",
+        max_jobs: Optional[int] = None,
+        update_shm: bool = False,
+        proc_root: str = "/proc",
+        sys_root: str = "/sys",
+    ) -> Dict[str, Any]:
+        """Bridges live host/SHM telemetry & `LookaheadNeuralGovernorClient` into
+        `predictive_pgo_advisor` to compute pre-emptive NPU/iGPU/CPU weight adjustments
+        and PGO/BOLT scheduling policy before thermal or CPU throttling occurs.
+        """
+        import predictive_pgo_advisor as ppa
+
+        advisor = ppa.PredictivePgoAdvisor(
+            state_file=state_file,
+            advice_file=advice_file,
+            proc_root=proc_root,
+            sys_root=sys_root,
+        )
+        metrics = self.collector.compute_percentiles()
+
+        if telemetry_sample is None:
+            prev_s = advisor.history[-1] if advisor.history else None
+            sample_obj = advisor.probe.sample(
+                prev_sample=prev_s,
+                npu_queue_depth=float(metrics.get("queue_depth", 0.0)),
+                p99_ms=float(metrics.get("p99_ms", 10.0)),
+                shm_path=shm_path,
+            )
+        elif isinstance(telemetry_sample, ppa.TelemetryFeatureSample):
+            sample_obj = telemetry_sample
+        else:
+            sample_obj = ppa.TelemetryFeatureSample.from_dict(dict(telemetry_sample))
+
+        lk_dict = {
+            "cpu_load_pct": sample_obj.cpu_util * 100.0,
+            "current_mem_mb": sample_obj.mem_used_mb,
+            "mem_limit_mb": max(1.0, sample_obj.mem_total_mb),
+            "mem_alloc_trend_mb_s": sample_obj.mem_trend,
+            "p99_latency_ms": sample_obj.p99_ms,
+            "queue_depth": sample_obj.npu_queue_depth,
+            "thermal_c": sample_obj.thermal_c,
+            "ast_token_velocity": max(0.0, sample_obj.cpu_util * 4000.0 + sample_obj.npu_queue_depth * 300.0),
+            "error_rate": float(metrics.get("error_rate", 0.0)),
+        }
+        with self._lock:
+            self._lookahead_sample_window.append(lk_dict)
+            win = list(self._lookahead_sample_window)
+
+        if shm_path and os.path.isfile(shm_path) and telemetry_sample is None:
+            try:
+                lk_forecast = self.lookahead_governor.infer_from_shm(
+                    shm_path, window_len=8, mem_limit_mb=max(1.0, sample_obj.mem_total_mb)
+                )
+            except Exception:
+                lk_forecast = self.lookahead_governor.infer_500ms(
+                    win,
+                    current_mem_mb=sample_obj.mem_used_mb,
+                    mem_limit_mb=max(1.0, sample_obj.mem_total_mb),
+                    current_thermal_c=sample_obj.thermal_c,
+                )
+        else:
+            lk_forecast = self.lookahead_governor.infer_500ms(
+                win,
+                current_mem_mb=sample_obj.mem_used_mb,
+                mem_limit_mb=max(1.0, sample_obj.mem_total_mb),
+                current_thermal_c=sample_obj.thermal_c,
+            )
+
+        advice = advisor.evaluate(
+            sample=sample_obj,
+            target=target,
+            max_jobs=max_jobs,
+            shm_path=shm_path,
+            update_shm=update_shm,
+            lookahead_forecast=lk_forecast,
+            advice_file=advice_file,
+        )
+        advice["lookahead_governor_forecast"] = lk_forecast
+        self.last_predictive_pgo_advice = advice
+        return advice
+
+    def compute_predictive_npu_weight_adjustments(
+        self,
+        telemetry_sample: Optional[Union[Dict[str, Any], Any]] = None,
+        shm_path: Optional[str] = None,
+        state_file: Optional[str] = None,
+        advice_file: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Returns pre-emptive (npu_weight, igpu_weight, cpu_weight) and Lookahead clock-gate
+        adjustments fused from live/SHM telemetry and `LookaheadNeuralGovernorClient`.
+        """
+        advice = self.evaluate_predictive_pgo_advisor(
+            telemetry_sample=telemetry_sample,
+            shm_path=shm_path,
+            state_file=state_file,
+            advice_file=advice_file,
+        )
+        return {
+            "preemptive_npu_weights": advice["preemptive_npu_weights"],
+            "policy": advice["policy"],
+            "forecast": advice["forecast"],
+            "lookahead_governor_forecast": advice["lookahead_governor_forecast"],
+        }
 
     def step_mojo_pid(
         self,

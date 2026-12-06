@@ -48,6 +48,10 @@ ONCE_MODE=false
 JSON_OUTPUT=false
 STATUS_MODE=false
 DRY_RUN=false
+PREDICTIVE_TELEMETRY="auto"
+PREDICTIVE_STATE_FILE="${HGB_PREDICTIVE_STATE_FILE:-/tmp/hgb_predictive_pgo_state.json}"
+NPU_ROUTING_ADVICE_FILE="${HGB_NPU_ROUTING_ADVICE_FILE:-/tmp/npu_routing_advice.json}"
+TELEMETRY_SAMPLE_ARG="${HGB_TELEMETRY_SAMPLE:-}"
 
 # Auto-detect CI environment
 if [ "${CI:-false}" = "true" ] || [ "${GITHUB_ACTIONS:-false}" = "true" ] || [ ! -t 1 ]; then
@@ -76,6 +80,11 @@ Options:
   --verify          Verify ELF headers, relocations, basic-block alignment & smoke tests
   --pgo-only        Execute PGO + Fat LTO compilation only, skipping BOLT passes
   --bolt-only       Execute post-link BOLT reordering only on existing release binaries
+  --predictive-telemetry     Enable online Ridge + neural lookahead PGO/NPU planner (default when available)
+  --no-predictive-telemetry  Disable predictive telemetry planner and job/BOLT throttling
+  --predictive-state-file=PATH  Path to persistent predictive model state JSON
+  --advice-file=PATH            Path to emit signed atomic npu_routing_advice.json
+  --telemetry-sample=JSON|PATH  Optional telemetry sample JSON or file override
   -h, --help        Show this help message
 EOF
 }
@@ -113,6 +122,21 @@ for arg in "$@"; do
             ;;
         --bolt-only)
             BOLT_ONLY=true
+            ;;
+        --predictive-telemetry)
+            PREDICTIVE_TELEMETRY="true"
+            ;;
+        --no-predictive-telemetry)
+            PREDICTIVE_TELEMETRY="false"
+            ;;
+        --predictive-state-file=*)
+            PREDICTIVE_STATE_FILE="${arg#*=}"
+            ;;
+        --advice-file=*)
+            NPU_ROUTING_ADVICE_FILE="${arg#*=}"
+            ;;
+        --telemetry-sample=*)
+            TELEMETRY_SAMPLE_ARG="${arg#*=}"
             ;;
         -h|--help)
             show_help
@@ -257,11 +281,116 @@ if [ -z "$READELF_BIN" ] && [ -n "$RUSTC_SYSROOT" ] && [ -n "$RUSTC_HOST" ]; the
     if [ -x "$cand" ]; then READELF_BIN="$cand --elf-output-style=GNU"; fi
 fi
 
+PREDICTIVE_ADVISOR_SCRIPT="${HGB_PREDICTIVE_PGO_ADVISOR:-}"
+if [ -z "$PREDICTIVE_ADVISOR_SCRIPT" ]; then
+    if [ -f "$WORKSPACE_ROOT/skills/observability-otel/predictive_pgo_advisor.py" ]; then
+        PREDICTIVE_ADVISOR_SCRIPT="$WORKSPACE_ROOT/skills/observability-otel/predictive_pgo_advisor.py"
+    elif [ -f "$SCRIPT_DIR/../skills/observability-otel/predictive_pgo_advisor.py" ]; then
+        PREDICTIVE_ADVISOR_SCRIPT="$SCRIPT_DIR/../skills/observability-otel/predictive_pgo_advisor.py"
+    fi
+fi
+
+PREDICTIVE_ENABLED=false
+PREDICTIVE_ADVISOR_JSON=""
+PREDICTIVE_BUILD_INTENSITY="full_pgo_bolt"
+PREDICTIVE_RECOMMENDED_JOBS="${CARGO_BUILD_JOBS:-$(nproc 2>/dev/null || echo 4)}"
+PREDICTIVE_WORKLOAD_FOCUS="all_targets_masterclass_full_bolt"
+PREDICTIVE_DEFERRED=false
+HGB_NPU_WEIGHT="${HGB_NPU_WEIGHT:-0.40}"
+HGB_IGPU_WEIGHT="${HGB_IGPU_WEIGHT:-0.25}"
+HGB_CPU_WEIGHT="${HGB_CPU_WEIGHT:-0.35}"
+
+run_predictive_pgo_advisor() {
+    local should_run=false
+    if [ "$PREDICTIVE_TELEMETRY" = "true" ]; then
+        if ! command -v python3 >/dev/null 2>&1 || [ -z "$PREDICTIVE_ADVISOR_SCRIPT" ] || [ ! -f "$PREDICTIVE_ADVISOR_SCRIPT" ]; then
+            echo "[WARN] --predictive-telemetry requested but python3 or predictive_pgo_advisor.py not found." >&2
+            return 0
+        fi
+        should_run=true
+    elif [ "$PREDICTIVE_TELEMETRY" = "auto" ]; then
+        if command -v python3 >/dev/null 2>&1 && [ -n "$PREDICTIVE_ADVISOR_SCRIPT" ] && [ -f "$PREDICTIVE_ADVISOR_SCRIPT" ]; then
+            should_run=true
+        fi
+    fi
+
+    if [ "$should_run" != true ]; then
+        PREDICTIVE_ENABLED=false
+        return 0
+    fi
+
+    local adv_args=(
+        "$PREDICTIVE_ADVISOR_SCRIPT"
+        "--target" "$TARGET_CHOICE"
+        "--state-file" "$PREDICTIVE_STATE_FILE"
+        "--advice-file" "$NPU_ROUTING_ADVICE_FILE"
+        "--json"
+    )
+    if [ -n "$TELEMETRY_SAMPLE_ARG" ]; then
+        adv_args+=("--telemetry-sample" "$TELEMETRY_SAMPLE_ARG")
+    fi
+    if [ -n "${HGB_TELEMETRY_SHM_PATH:-}" ]; then
+        adv_args+=("--shm-path" "$HGB_TELEMETRY_SHM_PATH")
+    fi
+    if [ "${HGB_PREDICTIVE_SIMULATE_RAMP:-false}" = "true" ]; then
+        adv_args+=("--simulate-ramp")
+    fi
+
+    local raw_json=""
+    if raw_json="$(python3 "${adv_args[@]}" 2>/dev/null)"; then
+        PREDICTIVE_ENABLED=true
+        PREDICTIVE_ADVISOR_JSON="$raw_json"
+        eval "$(HGB_ADV_JSON="$raw_json" python3 - <<'PY'
+import json, os, shlex
+d = json.loads(os.environ["HGB_ADV_JSON"])
+pol = d.get("policy", {})
+w = d.get("preemptive_npu_weights", pol.get("preemptive_npu_weights", {}))
+items = {
+    "PREDICTIVE_BUILD_INTENSITY": str(pol.get("build_intensity", "full_pgo_bolt")),
+    "PREDICTIVE_RECOMMENDED_JOBS": str(int(pol.get("recommended_jobs", 4))),
+    "PREDICTIVE_WORKLOAD_FOCUS": str(pol.get("profile_workload_focus", "all_targets_masterclass_full_bolt")),
+    "PREDICTIVE_DEFERRED": "true" if pol.get("defer_build", False) else "false",
+    "HGB_NPU_WEIGHT": str(w.get("npu_weight", 0.40)),
+    "HGB_IGPU_WEIGHT": str(w.get("igpu_weight", 0.25)),
+    "HGB_CPU_WEIGHT": str(w.get("cpu_weight", 0.35)),
+}
+for k, v in items.items():
+    print(f"{k}={shlex.quote(v)}")
+PY
+)"
+        export HGB_NPU_WEIGHT HGB_IGPU_WEIGHT HGB_CPU_WEIGHT
+        export HGB_NPU_ROUTING_ADVICE_FILE="$NPU_ROUTING_ADVICE_FILE"
+        export HGB_PGO_BUILD_INTENSITY="$PREDICTIVE_BUILD_INTENSITY"
+        export HGB_PGO_WORKLOAD_FOCUS="$PREDICTIVE_WORKLOAD_FOCUS"
+        if [ "${HGB_LOCK_CARGO_BUILD_JOBS:-false}" != "true" ]; then
+            export CARGO_BUILD_JOBS="$PREDICTIVE_RECOMMENDED_JOBS"
+        fi
+    else
+        PREDICTIVE_ENABLED=false
+    fi
+}
+
+run_predictive_pgo_advisor
+
+EFFECTIVE_PGO_ONLY="$PGO_ONLY"
+if [ "$PREDICTIVE_ENABLED" = true ] && [ "$PREDICTIVE_BUILD_INTENSITY" = "pgo_profile_only" ] && [ "$BOLT_ONLY" != true ]; then
+    EFFECTIVE_PGO_ONLY=true
+fi
+
 if [ "$STATUS_MODE" = true ] || [ "$DRY_RUN" = true ]; then
     PMU_JSON="$(sample_host_pmu_json)"
     if [ "$JSON_OUTPUT" = true ]; then
-        python3 - "$TARGET_CHOICE" "$LLVM_PROFDATA" "$LLVM_BOLT" "$PERF_BIN" "$DRY_RUN" "$PMU_JSON" <<'PY'
-import json, sys
+        HGB_PREDICTIVE_RAW="$PREDICTIVE_ADVISOR_JSON" python3 - \
+            "$TARGET_CHOICE" "$LLVM_PROFDATA" "$LLVM_BOLT" "$PERF_BIN" "$DRY_RUN" "$PMU_JSON" \
+            "$PREDICTIVE_ENABLED" "$PREDICTIVE_BUILD_INTENSITY" "$PREDICTIVE_RECOMMENDED_JOBS" \
+            "$PREDICTIVE_WORKLOAD_FOCUS" "$HGB_NPU_WEIGHT" "$HGB_IGPU_WEIGHT" "$HGB_CPU_WEIGHT" \
+            "$EFFECTIVE_PGO_ONLY" "$BOLT_ONLY" "$PREDICTIVE_DEFERRED" "$NPU_ROUTING_ADVICE_FILE" <<'PY'
+import json, os, sys
+raw_adv = os.environ.get("HGB_PREDICTIVE_RAW", "").strip()
+adv_obj = json.loads(raw_adv) if raw_adv else None
+pgo_only_eff = sys.argv[14] == "true"
+bolt_only = sys.argv[15] == "true"
+deferred = sys.argv[16] == "true"
 print(json.dumps({
     'mode': 'dry_run' if sys.argv[5] == 'true' else 'status',
     'target': sys.argv[1],
@@ -275,14 +404,83 @@ print(json.dumps({
         'has_perf': bool(sys.argv[4]),
     },
     'pmu_sample': json.loads(sys.argv[6]),
+    'predictive_telemetry_enabled': sys.argv[7] == 'true',
+    'predictive_advisor': adv_obj,
+    'applied_plan': {
+        'build_intensity': sys.argv[8],
+        'cargo_build_jobs': int(sys.argv[9]),
+        'profile_workload_focus': sys.argv[10],
+        'preemptive_npu_weights': {
+            'npu_weight': float(sys.argv[11]),
+            'igpu_weight': float(sys.argv[12]),
+            'cpu_weight': float(sys.argv[13]),
+        },
+        'pgo_only_effective': pgo_only_eff,
+        'bolt_enabled_effective': (not pgo_only_eff) and (not deferred) and bool(sys.argv[3]),
+        'bolt_only': bolt_only,
+        'deferred': deferred,
+        'advice_file': sys.argv[17],
+    },
 }))
 PY
     else
         echo "Target: $TARGET_CHOICE | DryRun: $DRY_RUN"
         echo "LLVM Profdata: ${LLVM_PROFDATA:-not found} | LLVM BOLT: ${LLVM_BOLT:-not found} | Perf: ${PERF_BIN:-not found}"
         echo "PMU: $PMU_JSON"
+        echo "Predictive Telemetry: $PREDICTIVE_ENABLED | Intensity: $PREDICTIVE_BUILD_INTENSITY | Jobs: $PREDICTIVE_RECOMMENDED_JOBS | Focus: $PREDICTIVE_WORKLOAD_FOCUS | Weights(NPU/iGPU/CPU): ${HGB_NPU_WEIGHT}/${HGB_IGPU_WEIGHT}/${HGB_CPU_WEIGHT}"
     fi
     exit 0
+fi
+
+if [ "$ONCE_MODE" = true ] && [ "$JSON_OUTPUT" = true ]; then
+    PMU_JSON="$(sample_host_pmu_json)"
+    HGB_PREDICTIVE_RAW="$PREDICTIVE_ADVISOR_JSON" python3 - \
+        "$TARGET_CHOICE" "$LLVM_PROFDATA" "$LLVM_BOLT" "$PERF_BIN" "$PMU_JSON" \
+        "$PREDICTIVE_ENABLED" "$PREDICTIVE_BUILD_INTENSITY" "$PREDICTIVE_RECOMMENDED_JOBS" \
+        "$PREDICTIVE_WORKLOAD_FOCUS" "$HGB_NPU_WEIGHT" "$HGB_IGPU_WEIGHT" "$HGB_CPU_WEIGHT" \
+        "$EFFECTIVE_PGO_ONLY" "$BOLT_ONLY" "$PREDICTIVE_DEFERRED" "$NPU_ROUTING_ADVICE_FILE" <<'PY'
+import json, os, sys
+raw_adv = os.environ.get("HGB_PREDICTIVE_RAW", "").strip()
+adv_obj = json.loads(raw_adv) if raw_adv else None
+pgo_only_eff = sys.argv[13] == "true"
+bolt_only = sys.argv[14] == "true"
+deferred = sys.argv[15] == "true"
+print(json.dumps({
+    'mode': 'once',
+    'target': sys.argv[1],
+    'toolchain': {
+        'llvm_profdata': sys.argv[2] or None,
+        'has_llvm_profdata': bool(sys.argv[2]),
+        'llvm_bolt': sys.argv[3] or None,
+        'has_llvm_bolt': bool(sys.argv[3]),
+        'perf': sys.argv[4] or None,
+        'has_perf': bool(sys.argv[4]),
+    },
+    'pmu_sample': json.loads(sys.argv[5]),
+    'predictive_telemetry_enabled': sys.argv[6] == 'true',
+    'predictive_advisor': adv_obj,
+    'applied_plan': {
+        'build_intensity': sys.argv[7],
+        'cargo_build_jobs': int(sys.argv[8]),
+        'profile_workload_focus': sys.argv[9],
+        'preemptive_npu_weights': {
+            'npu_weight': float(sys.argv[10]),
+            'igpu_weight': float(sys.argv[11]),
+            'cpu_weight': float(sys.argv[12]),
+        },
+        'pgo_only_effective': pgo_only_eff,
+        'bolt_enabled_effective': (not pgo_only_eff) and (not deferred) and bool(sys.argv[3]),
+        'bolt_only': bolt_only,
+        'deferred': deferred,
+        'advice_file': sys.argv[16],
+    },
+}))
+PY
+    exit 0
+fi
+
+if [ "$EFFECTIVE_PGO_ONLY" = true ]; then
+    PGO_ONLY=true
 fi
 
 echo "========================================================================"
@@ -295,7 +493,14 @@ echo " Data Dir:    $DATA_DIR"
 echo " Cache Dir:   $CACHE_DIR"
 echo " LLVM Prof:   ${LLVM_PROFDATA:-not found}"
 echo " LLVM BOLT:   ${LLVM_BOLT:-not found (graceful fallback active)}"
+echo " Predictive:  $PREDICTIVE_ENABLED | Policy: $PREDICTIVE_BUILD_INTENSITY | Jobs: ${CARGO_BUILD_JOBS:-auto} | Focus: $PREDICTIVE_WORKLOAD_FOCUS"
+echo " NPU Weights: NPU=${HGB_NPU_WEIGHT} iGPU=${HGB_IGPU_WEIGHT} CPU=${HGB_CPU_WEIGHT} (advice: $NPU_ROUTING_ADVICE_FILE)"
 echo "========================================================================"
+
+if [ "$PREDICTIVE_ENABLED" = true ] && [ "$PREDICTIVE_DEFERRED" = true ] && [ "${HGB_IGNORE_THERMAL_DEFER:-false}" != "true" ]; then
+    echo "⚠ [PredictivePGO] Thermal/CPU throttling risk critical (policy=defer_cooldown). Deferring compilation cleanly until cooldown."
+    exit 0
+fi
 
 optimize_binary() {
     local BIN_NAME="$1"
@@ -361,20 +566,26 @@ optimize_binary() {
                 export LLVM_PROFILE_FILE
                 export DYNATUNE_DIR="${DYNATUNE_DIR:-/tmp/dynatune}"
 
-                echo "  • Executing representative Masterclass live simulation suite..."
-                if [ -f "$WORKSPACE_ROOT/docs/masterclass/test_masterclass_live_simulations.py" ]; then
-                    python3 "$WORKSPACE_ROOT/docs/masterclass/test_masterclass_live_simulations.py" || true
+                echo "  • Executing representative profiling workloads (focus: ${PREDICTIVE_WORKLOAD_FOCUS})..."
+                if [ "$PREDICTIVE_WORKLOAD_FOCUS" != "low_thermal_wasm_simd_lite" ] || [ "$WORKLOAD_PROFILE" = true ]; then
+                    if [ -f "$WORKSPACE_ROOT/docs/masterclass/test_masterclass_live_simulations.py" ]; then
+                        python3 "$WORKSPACE_ROOT/docs/masterclass/test_masterclass_live_simulations.py" || true
+                    fi
                 fi
 
-                echo "  • Training on hgb-core benchmark kernels (pgo_workload.rs)..."
-                cargo bench -p hgb-core --bench pgo_workload --target-dir "$TARGET_DIR" -- --nocapture 2>/dev/null || true
+                if [ "$PREDICTIVE_WORKLOAD_FOCUS" != "low_thermal_wasm_simd_lite" ] || [ "$WORKLOAD_PROFILE" = true ]; then
+                    echo "  • Training on hgb-core benchmark kernels (pgo_workload.rs)..."
+                    cargo bench -p hgb-core --bench pgo_workload --target-dir "$TARGET_DIR" -- --nocapture 2>/dev/null || true
+                fi
 
-                # Masterclass chapter training
-                for ch in "$WORKSPACE_ROOT"/docs/masterclass/ch*.py; do
-                    if [ -f "$ch" ]; then
-                        python3 "$ch" --test-mode >/dev/null 2>&1 || python3 "$ch" >/dev/null 2>&1 || true
-                    fi
-                done
+                # Masterclass chapter training (skip heavy full chapter sweep during profile-only thermal throttling unless --workload-profile)
+                if [ "$PREDICTIVE_BUILD_INTENSITY" = "full_pgo_bolt" ] || [ "$WORKLOAD_PROFILE" = true ]; then
+                    for ch in "$WORKSPACE_ROOT"/docs/masterclass/ch*.py; do
+                        if [ -f "$ch" ]; then
+                            python3 "$ch" --test-mode >/dev/null 2>&1 || python3 "$ch" >/dev/null 2>&1 || true
+                        fi
+                    done
+                fi
                 
                 if [ "$BIN_NAME" = "hgb" ]; then
                     "$INSTRUMENTED_BIN" --help >/dev/null 2>&1 || true
@@ -514,28 +725,7 @@ optimize_binary() {
     ci_group_end
 }
 
-if [ "$ONCE_MODE" = true ] && [ "$JSON_OUTPUT" = true ]; then
-    PMU_JSON="$(sample_host_pmu_json)"
-    python3 - "$TARGET_CHOICE" "$LLVM_PROFDATA" "$LLVM_BOLT" "$PERF_BIN" "$PMU_JSON" <<'PY'
-import json, sys
-print(json.dumps({
-    'mode': 'once',
-    'target': sys.argv[1],
-    'toolchain': {
-        'llvm_profdata': sys.argv[2] or None,
-        'has_llvm_profdata': bool(sys.argv[2]),
-        'llvm_bolt': sys.argv[3] or None,
-        'has_llvm_bolt': bool(sys.argv[3]),
-        'perf': sys.argv[4] or None,
-        'has_perf': bool(sys.argv[4]),
-    },
-    'pmu_sample': json.loads(sys.argv[5]),
-}))
-PY
-    exit 0
-fi
-
-# Execute optimization per chosen target
+# Execute optimization per chosen target (top-level --once --json already handled before build)
 case "$TARGET_CHOICE" in
     hgb|cli)
         optimize_binary "hgb" "hgb-cli" "crates/hgb-cli"

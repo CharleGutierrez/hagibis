@@ -36,6 +36,18 @@ pub struct AstFunctionTarget {
     pub end_line: usize,
 }
 
+/// Receipt returned when an AST patch is validated, applied atomically,
+/// and anchored in `AutopoieticProvenanceEngine`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PatchedWithProvenance {
+    pub target_file: PathBuf,
+    pub function_name: String,
+    pub pre_source_blake3: String,
+    pub post_source_blake3: String,
+    pub post_source: String,
+    pub proof: crate::state_transition_provenance::StateTransitionProof,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ArchitecturalTier {
     Tier1Core,      // hgb-core, hgb-wasm-kernel, wat
@@ -341,6 +353,72 @@ impl AstPatcher {
         let new_code = file.into_token_stream().to_string();
         SyntaxInvariantValidator::verify_all(&new_code)?;
         Ok(new_code)
+    }
+
+    /// Validates `syn` invariants, performs AST function replacement, records an
+    /// Ed25519 + BLAKE3 Merkle-chained `CompilerSelfHeal` state-transition proof,
+    /// and atomically writes the patched source file to disk.
+    pub fn apply_patch_with_provenance(
+        provenance_engine: &crate::state_transition_provenance::AutopoieticProvenanceEngine,
+        target_file: &Path,
+        fn_name: &str,
+        patched_fn_str: &str,
+        crate_name: &str,
+        strategy: &str,
+        circuit_safe_checkpoint: bool,
+    ) -> std::result::Result<
+        PatchedWithProvenance,
+        crate::state_transition_provenance::StateProvenanceError,
+    > {
+        use crate::state_transition_provenance::StateProvenanceError;
+
+        let pre_source = fs::read_to_string(target_file)?;
+        let target_ast = Self::isolate_function(&pre_source, fn_name, target_file)
+            .map_err(|e| StateProvenanceError::AstPatchError(e.to_string()))?;
+        let post_source = Self::replace_function_in_source(&pre_source, fn_name, patched_fn_str)
+            .map_err(|e| StateProvenanceError::AstPatchError(e.to_string()))?;
+
+        let patch_diff = format!(
+            "fn {}:\n- {}\n+ {}",
+            fn_name, target_ast.full_fn_code, patched_fn_str
+        );
+        let artifact_key = format!("{}:{}", crate_name, fn_name);
+
+        let proof = provenance_engine.apply_compiler_self_heal(
+            crate_name,
+            fn_name,
+            artifact_key,
+            target_file,
+            &pre_source,
+            &post_source,
+            patch_diff,
+            strategy,
+            circuit_safe_checkpoint,
+        )?;
+
+        Ok(PatchedWithProvenance {
+            target_file: target_file.to_path_buf(),
+            function_name: fn_name.to_string(),
+            pre_source_blake3: proof.pre_state_blake3.clone(),
+            post_source_blake3: proof.post_state_blake3.clone(),
+            post_source,
+            proof,
+        })
+    }
+
+    /// Executes a cryptographically verified rollback of patched code artifacts to
+    /// either an explicit `target_sequence_id` or the last known good checkpoint.
+    pub fn rollback_verified_patch(
+        provenance_engine: &crate::state_transition_provenance::AutopoieticProvenanceEngine,
+        target_sequence_id: Option<u64>,
+    ) -> std::result::Result<
+        crate::state_transition_provenance::VerifiedRollbackReport,
+        crate::state_transition_provenance::StateProvenanceError,
+    > {
+        match target_sequence_id {
+            Some(seq) => provenance_engine.verify_and_rollback_to_sequence(seq),
+            None => provenance_engine.verify_and_rollback_to_last_good(),
+        }
     }
 
     pub fn audit_codebase_dag(

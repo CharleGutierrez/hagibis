@@ -2461,3 +2461,16 @@ pub use lookahead_neural_governor::{
     TaskSheddingPlan, TelemetryFeatureSample, TelemetryRingWindow,
     LOOKAHEAD_MAGIC, LOOKAHEAD_QWEIGHTS_LEN, LOOKAHEAD_SCALES_LEN, LOOKAHEAD_TRAIN_STATE_LEN,
 };
+
+// Cross-Language Zero-Copy Apache Arrow C Data / IPC & FlatBuffers ("HGBF")
+pub mod arrow_flatbuffers_ipc;
+pub use arrow_flatbuffers_ipc::{
+    build_arrow_ipc_stream, build_ast_vector_envelope, build_ast_vector_envelope_negative_soffset,
+    build_telemetry_frame, build_tensor_weight_frame, parse_arrow_ipc_stream_metadata,
+    verify_and_read_ast_vector_envelope, verify_and_read_telemetry_frame,
+    verify_and_read_tensor_weight_frame, ArrowArray, ArrowIpcColumnData, ArrowIpcFieldKind,
+    ArrowIpcFieldSpec, ArrowSchema, ArrowWasmIpcBridge, AstVectorEnvelope, DecodedArrowIpcBatch,
+    FlatBufferBuilder, HgbFlatBufferTable, MojoArrowIpcFfi, PosixMmapArrowIpcRegion,
+    TelemetryFrame, TensorWeightFrame, ARROW_IPC_ALIGNMENT, ARROW_IPC_CONTINUATION_TOKEN,
+    ARROW_IPC_EOS_MARKER, HGB_FLATBUF_FILE_IDENTIFIER,
+};

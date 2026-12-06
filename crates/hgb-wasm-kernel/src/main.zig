@@ -37,15 +37,23 @@ var heap_initialized: bool = false;
 // Host test memory fallback when executing `zig test` on native platforms
 var host_heap_buf: [if (is_wasm) 0 else 16 * 1024 * 1024]u8 align(64) = undefined;
 
+const wasm_linker_syms = struct {
+    extern var __heap_base: u8;
+};
+
 fn initHeapIfNeeded() void {
     if (heap_initialized) return;
 
     if (is_wasm) {
-        const current_pages = @wasmMemorySize(0);
-        if (current_pages < 4) {
-            _ = @wasmMemoryGrow(0, 4 - current_pages);
+        const heap_base_addr = alignUp(@intFromPtr(&wasm_linker_syms.__heap_base), ALIGNMENT);
+        const start_addr = @max(@as(usize, 0x10000), heap_base_addr);
+        const min_pages = (start_addr + 65535) / 65536;
+        const target_pages = @max(@as(usize, 4), min_pages);
+        const current_pages = @as(usize, @intCast(@wasmMemorySize(0)));
+        if (current_pages < target_pages) {
+            _ = @wasmMemoryGrow(0, @intCast(target_pages - current_pages));
         }
-        heap_top = 0x10000; // 64 KiB base offset
+        heap_top = start_addr;
     } else {
         heap_top = if (host_heap_buf.len > 0) @intFromPtr(&host_heap_buf[0]) else 0;
     }
@@ -57,7 +65,7 @@ fn alignUp(val: usize, alignment: usize) usize {
 }
 
 pub fn allocBytesAligned(size: usize, alignment: usize) ?[*]u8 {
-    if (size == 0) return null;
+    if (size == 0 or size > 512 * 1024 * 1024) return null;
     initHeapIfNeeded();
 
     const eff_align = if (alignment < ALIGNMENT) ALIGNMENT else alignment;
@@ -136,6 +144,7 @@ pub fn allocBytes(size: usize) ?[*]u8 {
 
 pub fn freeBytes(ptr: [*]u8, size: usize) void {
     _ = size;
+    if (@intFromPtr(ptr) < @sizeOf(BlockHeader)) return;
     const header_ptr = ptr - @sizeOf(BlockHeader);
     const b: *BlockHeader = @ptrCast(@alignCast(header_ptr));
 
@@ -2552,4 +2561,443 @@ test "wasm simd 128-bit vector primitives: dot product, cosine similarity, l2 di
     // Zero distance between identical vectors
     const zero_l2 = wasm_simd_l2_f32(&v1, &v1, len);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), zero_l2, 0.0001);
+}
+
+// ============================================================================
+// 12. MULTI-TENANT ZERO-TRUST CAPABILITY SANDBOX KERNEL
+// ============================================================================
+
+pub const CAP_OK: i32 = 0;
+pub const CAP_ERR_DENIED: i32 = -1;
+pub const CAP_ERR_INVALID_ARG: i32 = -2;
+pub const CAP_ERR_BUFFER_TOO_SMALL: i32 = -3;
+pub const CAP_ERR_NOT_FOUND: i32 = -4;
+pub const CAP_ERR_IO: i32 = -5;
+pub const CAP_ERR_QUOTA_EXCEEDED: i32 = -6;
+
+pub const HGB_EVAL_OP_PING: u32 = 0;
+pub const HGB_EVAL_OP_FS_READ: u32 = 1;
+pub const HGB_EVAL_OP_FS_WRITE: u32 = 2;
+pub const HGB_EVAL_OP_NET_CONNECT: u32 = 3;
+pub const HGB_EVAL_OP_ENV_GET: u32 = 4;
+pub const HGB_EVAL_OP_CONTROLLED_ALLOC: u32 = 5;
+
+/// Zero-trust capability imports supplied by the host Wasmtime Linker (`env.*`).
+const host_cap = struct {
+    extern "env" fn hgb_cap_fs_read(path_ptr: [*]const u8, path_len: u32, out_ptr: [*]u8, out_cap: u32) callconv(.C) i32;
+    extern "env" fn hgb_cap_fs_write(path_ptr: [*]const u8, path_len: u32, data_ptr: [*]const u8, data_len: u32) callconv(.C) i32;
+    extern "env" fn hgb_cap_net_connect(host_ptr: [*]const u8, host_len: u32, port: u32) callconv(.C) i32;
+    extern "env" fn hgb_cap_env_get(key_ptr: [*]const u8, key_len: u32, out_ptr: [*]u8, out_cap: u32) callconv(.C) i32;
+};
+
+/// Native-only in-memory mock capability enforcer for `zig test` verification.
+const native_cap_mock = struct {
+    const MockFile = struct {
+        used: bool = false,
+        read_only: bool = false,
+        path_len: usize = 0,
+        path: [128]u8 = undefined,
+        data_len: usize = 0,
+        data: [1024]u8 = undefined,
+    };
+
+    var files: [16]MockFile = [_]MockFile{.{}} ** 16;
+    var initialized: bool = false;
+
+    fn ensureInit() void {
+        if (initialized) return;
+        initialized = true;
+        seedFile("tenant_a/ro/config.txt", "ro_tenant_a_cfg", true);
+    }
+
+    fn reset() void {
+        files = [_]MockFile{.{}} ** 16;
+        initialized = false;
+        ensureInit();
+    }
+
+    fn seedFile(path: []const u8, data: []const u8, read_only: bool) void {
+        for (&files) |*f| {
+            if (!f.used) {
+                f.used = true;
+                f.read_only = read_only;
+                f.path_len = @min(path.len, f.path.len);
+                @memcpy(f.path[0..f.path_len], path[0..f.path_len]);
+                f.data_len = @min(data.len, f.data.len);
+                @memcpy(f.data[0..f.data_len], data[0..f.data_len]);
+                return;
+            }
+        }
+    }
+
+    fn isSafeTenantPath(path: []const u8) bool {
+        if (path.len == 0 or path[0] == '/') return false;
+        if (std.mem.indexOfScalar(u8, path, 0) != null) return false;
+        if (std.mem.indexOf(u8, path, "..") != null) return false;
+        return std.mem.startsWith(u8, path, "tenant_a/rw/") or std.mem.startsWith(u8, path, "tenant_a/ro/");
+    }
+
+    fn fsRead(path: []const u8, out_buf: []u8) i32 {
+        ensureInit();
+        if (!isSafeTenantPath(path)) return CAP_ERR_DENIED;
+        for (&files) |*f| {
+            if (f.used and std.mem.eql(u8, f.path[0..f.path_len], path)) {
+                if (f.data_len > out_buf.len) return CAP_ERR_BUFFER_TOO_SMALL;
+                @memcpy(out_buf[0..f.data_len], f.data[0..f.data_len]);
+                return @as(i32, @intCast(f.data_len));
+            }
+        }
+        return CAP_ERR_IO;
+    }
+
+    fn fsWrite(path: []const u8, data: []const u8) i32 {
+        ensureInit();
+        if (!isSafeTenantPath(path)) return CAP_ERR_DENIED;
+        if (std.mem.startsWith(u8, path, "tenant_a/ro/")) return CAP_ERR_DENIED;
+        if (data.len > 1024) return CAP_ERR_QUOTA_EXCEEDED;
+        for (&files) |*f| {
+            if (f.used and std.mem.eql(u8, f.path[0..f.path_len], path)) {
+                if (f.read_only) return CAP_ERR_DENIED;
+                @memcpy(f.data[0..data.len], data);
+                f.data_len = data.len;
+                return @as(i32, @intCast(data.len));
+            }
+        }
+        for (&files) |*f| {
+            if (!f.used) {
+                f.used = true;
+                f.read_only = false;
+                f.path_len = @min(path.len, f.path.len);
+                @memcpy(f.path[0..f.path_len], path[0..f.path_len]);
+                @memcpy(f.data[0..data.len], data);
+                f.data_len = data.len;
+                return @as(i32, @intCast(data.len));
+            }
+        }
+        return CAP_ERR_IO;
+    }
+
+    fn isSsrfBlockedHost(host: []const u8) bool {
+        if (host.len == 0) return true;
+        if (std.mem.startsWith(u8, host, "169.254.")) return true;
+        if (std.mem.startsWith(u8, host, "127.")) return true;
+        if (std.mem.startsWith(u8, host, "10.")) return true;
+        if (std.mem.startsWith(u8, host, "192.168.")) return true;
+        if (std.mem.startsWith(u8, host, "172.16.")) return true;
+        if (std.mem.eql(u8, host, "localhost") or std.mem.eql(u8, host, "::1")) return true;
+        return false;
+    }
+
+    fn netConnect(host: []const u8, port: u32) i32 {
+        if (isSsrfBlockedHost(host)) return CAP_ERR_DENIED;
+        if (std.mem.eql(u8, host, "api.tenant-a.internal") and port == 443) {
+            return CAP_OK;
+        }
+        return CAP_ERR_DENIED;
+    }
+
+    fn envGet(key: []const u8, out_buf: []u8) i32 {
+        var val: []const u8 = undefined;
+        if (std.mem.eql(u8, key, "TENANT_ID")) {
+            val = "tenant_a";
+        } else if (std.mem.eql(u8, key, "HGB_MODE")) {
+            val = "zero_trust";
+        } else {
+            return CAP_ERR_DENIED;
+        }
+        if (val.len > out_buf.len) return CAP_ERR_BUFFER_TOO_SMALL;
+        @memcpy(out_buf[0..val.len], val);
+        return @as(i32, @intCast(val.len));
+    }
+};
+
+/// Capability-checked filesystem read bound to tenant preopen mounts.
+pub fn capFsRead(path: []const u8, out_buf: []u8) i32 {
+    if (path.len == 0) return CAP_ERR_INVALID_ARG;
+    if (is_wasm) {
+        var dummy_out: [1]u8 = .{0};
+        const dst_ptr: [*]u8 = if (out_buf.len > 0) out_buf.ptr else dummy_out[0..].ptr;
+        return host_cap.hgb_cap_fs_read(
+            path.ptr,
+            @as(u32, @intCast(path.len)),
+            dst_ptr,
+            @as(u32, @intCast(out_buf.len)),
+        );
+    } else {
+        return native_cap_mock.fsRead(path, out_buf);
+    }
+}
+
+/// Capability-checked filesystem write bound to writable tenant mounts.
+pub fn capFsWrite(path: []const u8, data: []const u8) i32 {
+    if (path.len == 0) return CAP_ERR_INVALID_ARG;
+    if (is_wasm) {
+        const empty_data: [1]u8 = .{0};
+        const src_ptr: [*]const u8 = if (data.len > 0) data.ptr else empty_data[0..].ptr;
+        return host_cap.hgb_cap_fs_write(
+            path.ptr,
+            @as(u32, @intCast(path.len)),
+            src_ptr,
+            @as(u32, @intCast(data.len)),
+        );
+    } else {
+        return native_cap_mock.fsWrite(path, data);
+    }
+}
+
+/// Capability-checked outbound network connect guarded by endpoint allowlist & SSRF filter.
+pub fn capNetConnect(host: []const u8, port: u32) i32 {
+    if (host.len == 0 or port == 0 or port > 65535) return CAP_ERR_INVALID_ARG;
+    if (is_wasm) {
+        return host_cap.hgb_cap_net_connect(
+            host.ptr,
+            @as(u32, @intCast(host.len)),
+            port,
+        );
+    } else {
+        return native_cap_mock.netConnect(host, port);
+    }
+}
+
+/// Capability-checked environment variable lookup restricted to tenant env allowlist.
+pub fn capEnvGet(key: []const u8, out_buf: []u8) i32 {
+    if (key.len == 0) return CAP_ERR_INVALID_ARG;
+    if (is_wasm) {
+        var dummy_out: [1]u8 = .{0};
+        const dst_ptr: [*]u8 = if (out_buf.len > 0) out_buf.ptr else dummy_out[0..].ptr;
+        return host_cap.hgb_cap_env_get(
+            key.ptr,
+            @as(u32, @intCast(key.len)),
+            dst_ptr,
+            @as(u32, @intCast(out_buf.len)),
+        );
+    } else {
+        return native_cap_mock.envGet(key, out_buf);
+    }
+}
+
+pub export fn hgb_kernel_cap_fs_read(path_ptr: [*]const u8, path_len: u32, out_ptr: [*]u8, out_cap: u32) callconv(.C) i32 {
+    const path = if (path_len > 0) path_ptr[0..path_len] else &[_]u8{};
+    var empty_out = [_]u8{};
+    const out: []u8 = if (out_cap > 0) out_ptr[0..out_cap] else empty_out[0..];
+    return capFsRead(path, out);
+}
+
+pub export fn hgb_kernel_cap_fs_write(path_ptr: [*]const u8, path_len: u32, data_ptr: [*]const u8, data_len: u32) callconv(.C) i32 {
+    const path = if (path_len > 0) path_ptr[0..path_len] else &[_]u8{};
+    const data = if (data_len > 0) data_ptr[0..data_len] else &[_]u8{};
+    return capFsWrite(path, data);
+}
+
+pub export fn hgb_kernel_cap_net_connect(host_ptr: [*]const u8, host_len: u32, port: u32) callconv(.C) i32 {
+    const host = if (host_len > 0) host_ptr[0..host_len] else &[_]u8{};
+    return capNetConnect(host, port);
+}
+
+pub export fn hgb_kernel_cap_env_get(key_ptr: [*]const u8, key_len: u32, out_ptr: [*]u8, out_cap: u32) callconv(.C) i32 {
+    const key = if (key_len > 0) key_ptr[0..key_len] else &[_]u8{};
+    var empty_out = [_]u8{};
+    const out: []u8 = if (out_cap > 0) out_ptr[0..out_cap] else empty_out[0..];
+    return capEnvGet(key, out);
+}
+
+fn parseHostPortArg(arg: []const u8) ?struct { host: []const u8, port: u32 } {
+    if (arg.len == 0) return null;
+    if (arg[0] == '[') {
+        const close_idx = std.mem.indexOfScalar(u8, arg, ']') orelse return null;
+        if (close_idx + 2 > arg.len or arg[close_idx + 1] != ':') return null;
+        const host = arg[1..close_idx];
+        const port_str = arg[close_idx + 2 ..];
+        const port = std.fmt.parseInt(u32, port_str, 10) catch return null;
+        if (host.len == 0 or port == 0 or port > 65535) return null;
+        return .{ .host = host, .port = port };
+    }
+    const colon_idx = std.mem.lastIndexOfScalar(u8, arg, ':') orelse return null;
+    if (colon_idx == 0 or colon_idx + 1 >= arg.len) return null;
+    const host = arg[0..colon_idx];
+    const port_str = arg[colon_idx + 1 ..];
+    const port = std.fmt.parseInt(u32, port_str, 10) catch return null;
+    if (port == 0 or port > 65535) return null;
+    return .{ .host = host, .port = port };
+}
+
+fn parseAllocSizeArg(arg: []const u8) ?usize {
+    if (arg.len == 0) return 256;
+    var all_digits = true;
+    for (arg) |b| {
+        if (b < '0' or b > '9') {
+            all_digits = false;
+            break;
+        }
+    }
+    if (all_digits) {
+        const parsed = std.fmt.parseInt(u64, arg, 10) catch return null;
+        if (parsed > std.math.maxInt(usize)) return null;
+        return @as(usize, @intCast(parsed));
+    }
+    if (arg.len == 4) {
+        const val = std.mem.readInt(u32, arg[0..4], .little);
+        return @as(usize, val);
+    }
+    return null;
+}
+
+fn writeEvalStatus(out: []u8, msg: []const u8) i32 {
+    if (out.len == 0) return CAP_OK;
+    const n = @min(out.len, msg.len);
+    @memcpy(out[0..n], msg[0..n]);
+    return @as(i32, @intCast(n));
+}
+
+/// Multi-tenant sandbox evaluation entrypoint exported to Wasmtime host coordinator.
+/// OpCodes:
+/// - `0`: Ping / echo capability probe
+/// - `1`: FS read (`arg` = path)
+/// - `2`: FS write (`arg` = `<path>\0<payload>`)
+/// - `3`: Net connect (`arg` = `<host>:<port>`)
+/// - `4`: Env get (`arg` = env key)
+/// - `5`: Controlled linear memory allocation (`arg` = ASCII byte size or little-endian u32)
+pub export fn hgb_tenant_sandbox_eval(
+    op_code: u32,
+    arg_ptr: [*]const u8,
+    arg_len: u32,
+    out_ptr: [*]u8,
+    out_cap: u32,
+) callconv(.C) i32 {
+    const arg = if (arg_len > 0) arg_ptr[0..arg_len] else &[_]u8{};
+    var empty_out = [_]u8{};
+    const out: []u8 = if (out_cap > 0) out_ptr[0..out_cap] else empty_out[0..];
+
+    switch (op_code) {
+        HGB_EVAL_OP_PING => {
+            if (arg.len == 0) {
+                return writeEvalStatus(out, "hgb_tenant_eval_ok");
+            }
+            const prefix = "eval:";
+            if (out.len == 0) return CAP_OK;
+            const p_len = @min(out.len, prefix.len);
+            @memcpy(out[0..p_len], prefix[0..p_len]);
+            const rem = out.len - p_len;
+            const a_len = @min(rem, arg.len);
+            if (a_len > 0) {
+                @memcpy(out[p_len .. p_len + a_len], arg[0..a_len]);
+            }
+            return @as(i32, @intCast(p_len + a_len));
+        },
+        HGB_EVAL_OP_FS_READ => {
+            return capFsRead(arg, out);
+        },
+        HGB_EVAL_OP_FS_WRITE => {
+            const sep = std.mem.indexOfScalar(u8, arg, 0) orelse return CAP_ERR_INVALID_ARG;
+            if (sep == 0) return CAP_ERR_INVALID_ARG;
+            const path = arg[0..sep];
+            const payload = arg[sep + 1 ..];
+            return capFsWrite(path, payload);
+        },
+        HGB_EVAL_OP_NET_CONNECT => {
+            const hp = parseHostPortArg(arg) orelse return CAP_ERR_INVALID_ARG;
+            const rc = capNetConnect(hp.host, hp.port);
+            if (rc < 0) return rc;
+            return CAP_OK;
+        },
+        HGB_EVAL_OP_ENV_GET => {
+            return capEnvGet(arg, out);
+        },
+        HGB_EVAL_OP_CONTROLLED_ALLOC => {
+            const req_size = parseAllocSizeArg(arg) orelse return CAP_ERR_INVALID_ARG;
+            if (req_size == 0 or req_size > 256 * 1024 * 1024) {
+                return CAP_ERR_QUOTA_EXCEEDED;
+            }
+            const mem_ptr = allocBytes(req_size) orelse return CAP_ERR_QUOTA_EXCEEDED;
+            defer freeBytes(mem_ptr, req_size);
+
+            mem_ptr[0] = 0x5A;
+            mem_ptr[req_size - 1] = 0xA5;
+            if (mem_ptr[0] != 0x5A or mem_ptr[req_size - 1] != 0xA5) {
+                return CAP_ERR_IO;
+            }
+            return writeEvalStatus(out, "alloc_ok");
+        },
+        else => return CAP_ERR_INVALID_ARG,
+    }
+}
+
+test "multi-tenant capability-aware sandbox eval: fs, net, env, and controlled alloc" {
+    native_cap_mock.reset();
+    var out: [512]u8 = undefined;
+
+    // 1. Ping eval
+    const ping_arg = "tenant_a";
+    const ping_len = hgb_tenant_sandbox_eval(HGB_EVAL_OP_PING, ping_arg.ptr, ping_arg.len, &out, out.len);
+    try std.testing.expect(ping_len > 0);
+    try std.testing.expectEqualStrings("eval:tenant_a", out[0..@intCast(ping_len)]);
+
+    // 2. Permitted FS write & read roundtrip inside tenant_a/rw/
+    const write_arg = "tenant_a/rw/notes.txt\x00zero_trust_payload";
+    const write_rc = hgb_tenant_sandbox_eval(HGB_EVAL_OP_FS_WRITE, write_arg.ptr, write_arg.len, &out, out.len);
+    try std.testing.expectEqual(@as(i32, 18), write_rc);
+
+    const read_arg = "tenant_a/rw/notes.txt";
+    const read_rc = hgb_tenant_sandbox_eval(HGB_EVAL_OP_FS_READ, read_arg.ptr, read_arg.len, &out, out.len);
+    try std.testing.expectEqual(@as(i32, 18), read_rc);
+    try std.testing.expectEqualStrings("zero_trust_payload", out[0..@intCast(read_rc)]);
+
+    // 3. Permitted read on read-only mount + denied write on read-only mount + path traversal blocked
+    const ro_path = "tenant_a/ro/config.txt";
+    const ro_read_rc = hgb_tenant_sandbox_eval(HGB_EVAL_OP_FS_READ, ro_path.ptr, ro_path.len, &out, out.len);
+    try std.testing.expectEqual(@as(i32, 15), ro_read_rc);
+    try std.testing.expectEqualStrings("ro_tenant_a_cfg", out[0..@intCast(ro_read_rc)]);
+
+    const ro_write_arg = "tenant_a/ro/config.txt\x00tamper";
+    try std.testing.expectEqual(
+        CAP_ERR_DENIED,
+        hgb_tenant_sandbox_eval(HGB_EVAL_OP_FS_WRITE, ro_write_arg.ptr, ro_write_arg.len, &out, out.len),
+    );
+
+    const trav_path = "../../etc/passwd";
+    try std.testing.expectEqual(
+        CAP_ERR_DENIED,
+        hgb_tenant_sandbox_eval(HGB_EVAL_OP_FS_READ, trav_path.ptr, trav_path.len, &out, out.len),
+    );
+
+    // 4. Net connect allowlist & SSRF block
+    const good_net = "api.tenant-a.internal:443";
+    try std.testing.expectEqual(
+        CAP_OK,
+        hgb_tenant_sandbox_eval(HGB_EVAL_OP_NET_CONNECT, good_net.ptr, good_net.len, &out, out.len),
+    );
+    const ssrf_net = "169.254.169.254:80";
+    try std.testing.expectEqual(
+        CAP_ERR_DENIED,
+        hgb_tenant_sandbox_eval(HGB_EVAL_OP_NET_CONNECT, ssrf_net.ptr, ssrf_net.len, &out, out.len),
+    );
+    const bad_port_net = "api.tenant-a.internal:8080";
+    try std.testing.expectEqual(
+        CAP_ERR_DENIED,
+        hgb_tenant_sandbox_eval(HGB_EVAL_OP_NET_CONNECT, bad_port_net.ptr, bad_port_net.len, &out, out.len),
+    );
+
+    // 5. Env var allowlist
+    const good_env = "HGB_MODE";
+    const env_rc = hgb_tenant_sandbox_eval(HGB_EVAL_OP_ENV_GET, good_env.ptr, good_env.len, &out, out.len);
+    try std.testing.expectEqual(@as(i32, 10), env_rc);
+    try std.testing.expectEqualStrings("zero_trust", out[0..@intCast(env_rc)]);
+
+    const bad_env = "AWS_SECRET_ACCESS_KEY";
+    try std.testing.expectEqual(
+        CAP_ERR_DENIED,
+        hgb_tenant_sandbox_eval(HGB_EVAL_OP_ENV_GET, bad_env.ptr, bad_env.len, &out, out.len),
+    );
+
+    // 6. Controlled allocation (within cap succeeds, excessive cap denied cleanly)
+    const small_alloc = "2048";
+    const alloc_rc = hgb_tenant_sandbox_eval(HGB_EVAL_OP_CONTROLLED_ALLOC, small_alloc.ptr, small_alloc.len, &out, out.len);
+    try std.testing.expectEqual(@as(i32, 8), alloc_rc);
+    try std.testing.expectEqualStrings("alloc_ok", out[0..@intCast(alloc_rc)]);
+
+    const bomb_alloc = "67108864"; // 64 MiB > 16 MiB host mock heap
+    try std.testing.expectEqual(
+        CAP_ERR_QUOTA_EXCEEDED,
+        hgb_tenant_sandbox_eval(HGB_EVAL_OP_CONTROLLED_ALLOC, bomb_alloc.ptr, bomb_alloc.len, &out, out.len),
+    );
 }

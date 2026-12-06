@@ -1370,13 +1370,13 @@ impl TelemetryWebSocketHub {
         })
     }
 
-    /// Build reusable Axum routes for the zero-install self-contained Cockpit PWA,
-    /// live `/ws/telemetry` WebSocket stream, and `/api/cockpit/*` control endpoints.
-    /// Safe to merge into `hgb-daemon` routers (`:8084`, `:8085`) or wrap in `router()`.
-    pub fn pwa_cockpit_routes(self: Arc<Self>) -> Router {
+    /// Build shared base Axum routes without registering `/cockpit` so `hgb-daemon`
+    /// can mount the Rust/WASM Control Plane Cockpit on `/cockpit` while preserving
+    /// `/cockpit/legacy`, `/ws/telemetry`, PWA assets, and `/api/cockpit/*`.
+    pub fn pwa_cockpit_wasm_base_routes(self: Arc<Self>) -> Router {
         Router::new()
             .route("/", get(|| async { Html(COCKPIT_PWA_HTML) }))
-            .route("/cockpit", get(|| async { Html(COCKPIT_PWA_HTML) }))
+            .route("/cockpit/legacy", get(|| async { Html(COCKPIT_PWA_HTML) }))
             .route(
                 "/manifest.json",
                 get(|| async {
@@ -1456,6 +1456,15 @@ impl TelemetryWebSocketHub {
                 get(|| async { "{\"status\":\"ok\",\"service\":\"telemetry_hub\"}" }),
             )
             .with_state(self)
+    }
+
+    /// Build reusable Axum routes for the zero-install self-contained Cockpit PWA,
+    /// live `/ws/telemetry` WebSocket stream, and `/api/cockpit/*` control endpoints.
+    /// Safe to merge into `hgb-daemon` routers (`:8084`, `:8085`) or wrap in `router()`.
+    pub fn pwa_cockpit_routes(self: Arc<Self>) -> Router {
+        Router::new()
+            .route("/cockpit", get(|| async { Html(COCKPIT_PWA_HTML) }))
+            .merge(self.pwa_cockpit_wasm_base_routes())
     }
 
     /// Build the Axum router for telemetry WebSocket, HTTP cockpit control/state, and Zero-Install PWA UI

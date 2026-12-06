@@ -1,7 +1,16 @@
 pub mod server;
 pub mod ambient_service;
+pub mod cockpit_wasm_host;
+pub mod standardized_mcp_server;
 pub mod unified_cognitive_substrate;
 pub mod enterprise_control_plane;
+pub use cockpit_wasm_host::{
+    build_cockpit_wasm_snapshot, create_cockpit_wasm_router, execute_cockpit_wasm_render,
+    COCKPIT_WASM_BYTES, COCKPIT_WASM_HOST_HTML,
+};
+pub use standardized_mcp_server::{
+    create_standardized_mcp_router, StandardizedMcpServer, MCP_PROTOCOL_VERSION,
+};
 pub use enterprise_control_plane::{
     create_enterprise_control_plane_router, spawn_enterprise_control_plane_server,
     EnterpriseControlPlane, DEFAULT_ENTERPRISE_CONTROL_PORT,

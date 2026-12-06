@@ -19,6 +19,7 @@ pub mod pid_hysteresis_quarantine;
 pub mod enterprise_compliance_governor;
 pub mod pq_dilithium;
 pub mod zk_semantic_equivalence;
+pub mod state_transition_provenance;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,7 +31,7 @@ use uuid::Uuid;
 use hgb_core::error::{HgbError, Result};
 
 pub use anomaly_monitor::{AnomalyAlert, AnomalyKind, AnomalySeverity, OtelMetricSample, TelemetryAnomalyMonitor};
-pub use ast_patcher::{AstFunctionTarget, AstPatcher, SyntaxInvariantValidator};
+pub use ast_patcher::{AstFunctionTarget, AstPatcher, PatchedWithProvenance, SyntaxInvariantValidator};
 pub use slm_synthesis_pipeline::{OptimizationStrategy, PatchCandidate, SlmPatchSynthesizer};
 pub use sandbox_verifier::{SandboxVerificationReport, SandboxVerificationSpec, SandboxVerifier};
 pub use evolution_ledger::{EvolutionLedger, EvolutionReceipt, GENESIS_PARENT_HASH};
@@ -77,11 +78,11 @@ pub use provenance_merkle_ledger::{
 };
 pub use pid_hysteresis_quarantine::{
     HysteresisCircuitState, LoopDecision, OscillationPattern, PidAdaptiveHysteresisLoop,
-    PidHysteresisConfig, PidTerms, QuarantineManifest, DEFAULT_BASE_DELAY_SECS,
-    DEFAULT_BASE_EXPLORATION_BUDGET, DEFAULT_MAX_BACKOFF_SECS, DEFAULT_MAX_REPAIR_ITERATIONS,
-    DEFAULT_MIN_EXPLORATION_BUDGET, DEFAULT_OSCILLATION_PENALTY, DEFAULT_PID_IMAX,
-    DEFAULT_PID_IMIN, DEFAULT_PID_KD, DEFAULT_PID_KI, DEFAULT_PID_KP, DEFAULT_PID_SETPOINT,
-    DEFAULT_QUARANTINE_DIR,
+    PidHysteresisConfig, PidHysteresisQuarantine, PidTerms, QuarantineManifest,
+    DEFAULT_BASE_DELAY_SECS, DEFAULT_BASE_EXPLORATION_BUDGET, DEFAULT_MAX_BACKOFF_SECS,
+    DEFAULT_MAX_REPAIR_ITERATIONS, DEFAULT_MIN_EXPLORATION_BUDGET, DEFAULT_OSCILLATION_PENALTY,
+    DEFAULT_PID_IMAX, DEFAULT_PID_IMIN, DEFAULT_PID_KD, DEFAULT_PID_KI, DEFAULT_PID_KP,
+    DEFAULT_PID_SETPOINT, DEFAULT_QUARANTINE_DIR,
 };
 pub use enterprise_compliance_governor::{
     ComplianceGovernorConfig, ComplianceGovernorError, ComplianceProofRecord,
@@ -89,6 +90,14 @@ pub use enterprise_compliance_governor::{
     GovernedPatchOutcome, OracleAuditLedgerRecord, OraclePolicyVerdict,
     OrganizationalPolicyRule, PatchGovernanceSubmission, PatchProvenancePayload,
     PolicyCheckResult, ProvenanceLedger, DEFAULT_COMPLIANCE_PROOFS_PATH,
+};
+pub use state_transition_provenance::{
+    atomic_write_bytes, blake3_hex, load_compaction_script_transitions,
+    verify_compaction_script_chain, AutopoieticMutationKind, AutopoieticProvenanceEngine,
+    CompactionScriptTransitionEntry, RestoredArtifactSummary, RollbackAuditRecord,
+    StateProvenanceError, StateTransitionProof, TelemetryCircuitEvaluation,
+    TelemetryHealthObservation, TelemetryTripCriteria, VerifiedRollbackReport,
+    DEFAULT_AUTOPOIETIC_PROVENANCE_DIR, GENESIS_TRANSITION_HASH,
 };
 
 /// Zero-Downtime Binary Hot-Swapper using atomic symlinks & connection draining

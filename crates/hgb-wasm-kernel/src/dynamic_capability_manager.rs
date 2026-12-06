@@ -144,6 +144,12 @@ impl DynamicCapabilityManager {
         Ok(was_new)
     }
 
+    /// Alias for [`Self::revoke_capability`] supporting atomic live token revocation.
+    #[inline]
+    pub fn revoke_token(&self, token_id: u64, reason: impl Into<String>) -> Result<bool, AbiError> {
+        self.revoke_capability(token_id, reason)
+    }
+
     /// Check if a capability token is revoked (lock-free O(1) for IDs < 65536)
     #[inline(always)]
     pub fn is_capability_revoked(&self, token_id: u64) -> bool {

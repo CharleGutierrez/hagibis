@@ -25,6 +25,7 @@ pub mod distributed_consensus_mesh;
 pub mod mojo_accelerator_bridge;
 pub mod shm_spsc_mojo_ffi;
 pub mod omniroute_router;
+pub mod predictive_pgo_router;
 
 pub use error::{NpuRouterError, Result};
 pub use mojo_accelerator_bridge::*;
@@ -106,6 +107,12 @@ pub use realtime_telemetry_load_balancer::{
 };
 pub use speculative_thermal_router::*;
 pub use distributed_consensus_mesh::*;
+pub use predictive_pgo_router::{
+    HardwareThermalForecast, OnlineSeriesTrainingSummary, OnlineStepTrainingMetrics,
+    PgoBoltPolicyDecision, PgoBoltSchedulingAction, PredictiveNpuWeights,
+    PredictivePgoAdvisorAdvice, PredictivePgoRouter, PredictivePgoWorkloadModel,
+    PredictiveTelemetrySample,
+};
 
 #[cfg(test)]
 mod integration_tests {

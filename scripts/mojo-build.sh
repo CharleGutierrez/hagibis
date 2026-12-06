@@ -88,6 +88,7 @@ trap 'rm -rf "${BUILD_TMP}"' EXIT
 
 NPU_SRC="${MOJO_DIR}/kernels/npu_tensor_router.mojo"
 GOV_SRC="${MOJO_DIR}/governance/pid_adaptive_governor.mojo"
+ARROW_SRC="${MOJO_DIR}/ipc/arrow_flatbuffers_bridge.mojo"
 
 if [ ! -f "${NPU_SRC}" ]; then
     log_err "NPU tensor router source missing at: ${NPU_SRC}"
@@ -137,6 +138,22 @@ if [ ! -f "${TMP_GOV_SO}" ] || [ ! -s "${TMP_GOV_SO}" ]; then
 fi
 log_ok "Successfully compiled libhgb_mojo_governor.so ($(stat -c%s "${TMP_GOV_SO}") bytes)"
 
+TMP_ARROW_SO="${BUILD_TMP}/libhgb_mojo_arrow_ipc.so"
+if [ -f "${ARROW_SRC}" ]; then
+    log_section "Compiling libhgb_mojo_arrow_ipc.so"
+    "${MOJO_BIN}" build \
+        -I "${MOJO_DIR}" \
+        --optimization-level 3 \
+        --emit shared-lib \
+        -o "${TMP_ARROW_SO}" \
+        "${ARROW_SRC}"
+    if [ ! -f "${TMP_ARROW_SO}" ] || [ ! -s "${TMP_ARROW_SO}" ]; then
+        log_err "Failed to produce libhgb_mojo_arrow_ipc.so"
+        exit 1
+    fi
+    log_ok "Successfully compiled libhgb_mojo_arrow_ipc.so ($(stat -c%s "${TMP_ARROW_SO}") bytes)"
+fi
+
 # ------------------------------------------------------------------------------
 # 3. Distribute to target directories
 # ------------------------------------------------------------------------------
@@ -154,6 +171,10 @@ for dest in "${DEST_DIRS[@]}"; do
         cp -f "${TMP_NPU_SO}" "${dest}/libhgb_mojo_npu.so"
         cp -f "${TMP_GOV_SO}" "${dest}/libhgb_mojo_governor.so"
         chmod 755 "${dest}/libhgb_mojo_npu.so" "${dest}/libhgb_mojo_governor.so"
+        if [ -f "${TMP_ARROW_SO}" ]; then
+            cp -f "${TMP_ARROW_SO}" "${dest}/libhgb_mojo_arrow_ipc.so"
+            chmod 755 "${dest}/libhgb_mojo_arrow_ipc.so"
+        fi
         log_ok "Installed into: ${dest}"
     else
         log_warn "Target directory unwritable or inaccessible: ${dest}"
@@ -193,6 +214,11 @@ for target in verification_targets:
         assert hasattr(gov, "hgb_mojo_spsc_ring_drain"), "Missing hgb_mojo_spsc_ring_drain"
         assert hasattr(gov, "hgb_mojo_pid_get_state"), "Missing hgb_mojo_pid_get_state"
         assert hasattr(gov, "hgb_mojo_pid_reset"), "Missing hgb_mojo_pid_reset"
+        arrow_so = f"{target}/libhgb_mojo_arrow_ipc.so"
+        arrow = ctypes.CDLL(arrow_so)
+        assert hasattr(arrow, "hgb_mojo_arrow_cosine_batch"), "Missing hgb_mojo_arrow_cosine_batch"
+        assert hasattr(arrow, "hgb_mojo_arrow_int8_dequant_dot"), "Missing hgb_mojo_arrow_int8_dequant_dot"
+        assert hasattr(arrow, "hgb_mojo_flatbuf_verify_and_sum_f32"), "Missing hgb_mojo_flatbuf_verify_and_sum_f32"
         print(f"✔ [C-ABI OK] All symbols verified in {target}")
     except Exception as err:
         print(f"✖ [C-ABI FAIL] Verification failure in {target}: {err}", file=sys.stderr)

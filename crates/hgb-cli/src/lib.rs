@@ -34,7 +34,10 @@ pub use vibe_autonomous_loop::{
     PatchFile, PatchHunk, PatchLine, SpeculativeTestRunner, TestFailureDetail,
     TestRunReport, UnifiedPatch, VibeAutonomousConfig, VibeAutonomousLoop, VibeAutonomousStatus,
 };
+pub mod mcp_stdio;
+
 pub use cockpit_tui::{
     run_cockpit_tui, CockpitTab, CockpitTuiState, HardwareTelemetry, McpToolCallEvent,
     MemoryTelemetry, AgentLoopTelemetry,
 };
+pub use mcp_stdio::{run_standardized_mcp_stdio, serve_mcp_streams};

@@ -1,0 +1,21 @@
+[package]
+name = "hgb-cockpit-wasm"
+version = "1.0.0"
+edition = "2021"
+authors = ["Charle Gutierrez"]
+license = "MIT OR Apache-2.0"
+description = "Standalone pure-Rust wasm32-unknown-unknown Cockpit Control Plane UI renderer"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -35,6 +35,7 @@ pub mod lockfree_telemetry_ring;
 pub mod lancedb_raft_swarm;
 pub mod agent_reach;
 pub mod grpc_raft_vector_stream;
+pub mod federated_privacy;
 
 // Public re-exports
 pub use error::{MeshError, Result};
@@ -169,6 +170,23 @@ pub use grpc_raft_vector_stream::{
 };
 pub use hgb_storage::lancedb_vector_engine::{
     LanceDatasetSnapshotBundle, LanceSnapshotFragmentBlob,
+};
+pub use federated_privacy::{
+    add_gaussian_noise, add_laplace_noise, calibrate_gaussian_sigma, calibrate_laplace_scale,
+    convert_rdp_to_dp, csprng_fill_bytes, csprng_seed32, decode_fixed_point,
+    decode_fixed_point_vec, encode_fixed_point, encode_fixed_point_vec,
+    expand_seed_to_field_vector, gaussian_rdp_order, gf_add, gf_inv, gf_mul, gf_neg, gf_pow,
+    gf_reduce_u64, gf_sub, l1_clip_vector, l1_norm, l2_clip_vector, l2_norm,
+    lagrange_interpolate_at_zero, laplace_rdp_order, privatize_telemetry_and_weights_for_mesh,
+    privatize_telemetry_summary_with_identity, sample_gaussian_noise_vec, sample_laplace_noise_vec,
+    shamir_reconstruct, shamir_reconstruct_seed32, shamir_split, shamir_split_for_peers,
+    shamir_split_seed32, try_l2_clip_vector, FederatedPrivacyError, GaussianMechanism,
+    LaplaceMechanism, MaskedSubmission, MeshTelemetrySummary, PairwiseSeedOffer,
+    PrivacyBudgetExhausted, PrivacyResult, PrivatizedAstVectorRecord, PrivatizedMeshBundle,
+    RdpPrivacyAccountant, RoundKeyDistribution, Seed32Share, SeedShareEnvelope, SeedShareKind,
+    ShamirShare, SmpcAggregateResult, SmpcParticipantState, SmpcRoundConfig,
+    SmpcRoundCoordinator, UnmaskShareRelease, FIXED_POINT_SCALE, GF_HALF_P,
+    HGB_PRIVACY_BINARY_MAGIC, HGB_PRIVACY_BINARY_VERSION, MAX_RDP_ORDER, MERSENNE_P, MIN_RDP_ORDER,
 };
 
 #[cfg(test)]

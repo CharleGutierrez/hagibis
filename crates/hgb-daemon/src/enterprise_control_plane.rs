@@ -1688,7 +1688,13 @@ pub fn create_enterprise_control_plane_router(enterprise: Arc<EnterpriseControlP
         .route("/api/v1/cockpit/snapshot", get(handle_cockpit_snapshot))
         .route("/api/v1/cockpit/control", post(handle_cockpit_control_bridge))
         .with_state(enterprise)
-        .merge(Arc::clone(&enterprise_for_routes.telemetry_hub).pwa_cockpit_routes())
+        .merge(Arc::clone(&enterprise_for_routes.telemetry_hub).pwa_cockpit_wasm_base_routes())
+        .merge(crate::cockpit_wasm_host::create_cockpit_wasm_router(
+            Arc::clone(&enterprise_for_routes),
+        ))
+        .merge(crate::standardized_mcp_server::create_standardized_mcp_router(
+            Arc::clone(&enterprise_for_routes),
+        ))
         .merge(crate::unified_cognitive_substrate::unified_cognitive_routes(
             Arc::clone(&enterprise_for_routes),
         ))

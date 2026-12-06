@@ -199,6 +199,9 @@ pub struct PidAdaptiveHysteresisLoop {
     state: HysteresisCircuitState,
 }
 
+/// Public alias for telemetry circuit-breaker & quarantine callers.
+pub type PidHysteresisQuarantine = PidAdaptiveHysteresisLoop;
+
 impl PidAdaptiveHysteresisLoop {
     pub fn new(config: PidHysteresisConfig) -> Self {
         Self {
@@ -216,6 +219,14 @@ impl PidAdaptiveHysteresisLoop {
     pub fn with_quarantine_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.config.quarantine_dir = path.into();
         self
+    }
+
+    pub fn config(&self) -> &PidHysteresisConfig {
+        &self.config
+    }
+
+    pub fn quarantine_dir(&self) -> &Path {
+        &self.config.quarantine_dir
     }
 
     pub fn state(&self) -> HysteresisCircuitState {
@@ -437,10 +448,127 @@ impl PidAdaptiveHysteresisLoop {
         }
     }
 
+    /// Immediately trips the circuit breaker into `Quarantined` state on a telemetry
+    /// or regression breach and isolates the failing artifact (text or binary bytes).
+    #[allow(clippy::too_many_arguments)]
+    pub fn force_quarantine_on_breach(
+        &mut self,
+        target_file: &Path,
+        symbol_name: &str,
+        crate_name: &str,
+        error_code: &str,
+        error_msg: &str,
+        severity_error: f64,
+        oscillation: OscillationPattern,
+    ) -> io::Result<QuarantineManifest> {
+        let now = Instant::now();
+        let dt = match self.last_time {
+            Some(prev) => now.duration_since(prev).as_secs_f64(),
+            None => 1.0,
+        };
+        self.last_time = Some(now);
+        if self.iteration_count == 0 {
+            self.iteration_count = 1;
+        }
+        let pid_terms = self.calculate_pid(severity_error.max(1.0), dt);
+        self.state = HysteresisCircuitState::Quarantined;
+
+        self.quarantine_target(
+            target_file,
+            symbol_name,
+            crate_name,
+            error_code,
+            error_msg,
+            pid_terms,
+            oscillation,
+            error_msg,
+        )
+    }
+
+    /// Executes an iteration step and, if the circuit breaker trips to `Quarantine`,
+    /// performs cryptographically verified provenance rollback to the last known good checkpoint.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_provenance_rollback(
+        &mut self,
+        provenance_engine: &crate::state_transition_provenance::AutopoieticProvenanceEngine,
+        current_error_count: usize,
+        ast_state_hash: &str,
+        target_file: &Path,
+        symbol_name: &str,
+        crate_name: &str,
+        error_code: &str,
+        error_msg: &str,
+    ) -> std::result::Result<
+        (
+            LoopDecision,
+            Option<crate::state_transition_provenance::VerifiedRollbackReport>,
+        ),
+        crate::state_transition_provenance::StateProvenanceError,
+    > {
+        if current_error_count > 0
+            && self.iteration_count + 1 >= self.config.max_repair_iterations
+        {
+            provenance_engine.preflight_verify_last_good()?;
+        }
+
+        let decision = self.step(
+            current_error_count,
+            ast_state_hash,
+            target_file,
+            symbol_name,
+            crate_name,
+            error_code,
+            error_msg,
+        )?;
+
+        if matches!(decision, LoopDecision::Quarantine { .. }) {
+            let report = provenance_engine.verify_and_rollback_to_last_good()?;
+            Ok((decision, Some(report)))
+        } else {
+            Ok((decision, None))
+        }
+    }
+
+    /// Verifies rollback proofs & snapshots FIRST, then quarantines the failing artifact
+    /// before atomically restoring the last known good state on disk.
+    #[allow(clippy::too_many_arguments)]
+    pub fn quarantine_and_rollback_with_provenance(
+        &mut self,
+        provenance_engine: &crate::state_transition_provenance::AutopoieticProvenanceEngine,
+        target_file: &Path,
+        symbol_name: &str,
+        crate_name: &str,
+        error_code: &str,
+        error_msg: &str,
+        severity_error: f64,
+        oscillation: OscillationPattern,
+    ) -> std::result::Result<
+        (
+            QuarantineManifest,
+            crate::state_transition_provenance::VerifiedRollbackReport,
+        ),
+        crate::state_transition_provenance::StateProvenanceError,
+    > {
+        provenance_engine.preflight_verify_last_good()?;
+
+        let manifest = self.force_quarantine_on_breach(
+            target_file,
+            symbol_name,
+            crate_name,
+            error_code,
+            error_msg,
+            severity_error,
+            oscillation,
+        )?;
+        let mut report = provenance_engine.verify_and_rollback_to_last_good()?;
+        report.quarantine_manifests.push(manifest.clone());
+        Ok((manifest, report))
+    }
+
     /// Executes physical quarantine isolation:
-    /// - Copies failing source file into `.hgb/quarantine/<crate>/<timestamp>/`
+    /// - Copies failing target artifact (text or binary) into `.hgb/quarantine/<crate>/<timestamp>/`
     /// - Emits `quarantine_manifest.json`
-    /// - Revokes write permissions (chmod 0444) on the quarantined source copy
+    /// - Revokes write permissions (chmod 0444) on the quarantined copy and manifest
     pub fn quarantine_target(
         &self,
         target_file: &Path,
@@ -459,19 +587,33 @@ impl PidAdaptiveHysteresisLoop {
         let timestamp_iso = chrono::Utc::now().to_rfc3339();
 
         let quarantine_base = &self.config.quarantine_dir;
-        let incident_dir = quarantine_base
+        let base_incident_dir = quarantine_base
             .join(crate_name)
             .join(timestamp_epoch.to_string());
+
+        let (incident_dir, manifest_suffix) =
+            if base_incident_dir.join("quarantine_manifest.json").exists() {
+                let unique = uuid::Uuid::new_v4().to_string();
+                let short = &unique[..8];
+                (
+                    quarantine_base
+                        .join(crate_name)
+                        .join(format!("{}-{}", timestamp_epoch, short)),
+                    format!("-{}", short),
+                )
+            } else {
+                (base_incident_dir, String::new())
+            };
         fs::create_dir_all(&incident_dir)?;
 
-        let source_content = if target_file.exists() {
-            fs::read_to_string(target_file)?
+        let source_bytes = if target_file.exists() {
+            fs::read(target_file)?
         } else {
-            String::new()
+            Vec::new()
         };
 
         let mut hasher = Blake3Hasher::new();
-        hasher.update(source_content.as_bytes());
+        hasher.update(&source_bytes);
         let blake3_hash = hasher.finalize().to_hex().to_string();
 
         let filename = target_file
@@ -480,8 +622,8 @@ impl PidAdaptiveHysteresisLoop {
             .unwrap_or("quarantined_source.rs");
         let quarantined_source_path = incident_dir.join(format!("quarantined_{}", filename));
 
-        if !source_content.is_empty() {
-            fs::write(&quarantined_source_path, &source_content)?;
+        if !source_bytes.is_empty() {
+            fs::write(&quarantined_source_path, &source_bytes)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -490,7 +632,10 @@ impl PidAdaptiveHysteresisLoop {
             }
         }
 
-        let manifest_id = format!("quarantine-{}-{}", crate_name, timestamp_epoch);
+        let manifest_id = format!(
+            "quarantine-{}-{}{}",
+            crate_name, timestamp_epoch, manifest_suffix
+        );
         let manifest = QuarantineManifest {
             manifest_id,
             crate_name: crate_name.to_string(),

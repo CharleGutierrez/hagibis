@@ -25,7 +25,30 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Mutex as TokioMutex;
 
+use hgb_autopoietic::pid_hysteresis_quarantine::{
+    PidAdaptiveHysteresisLoop, PidHysteresisConfig,
+};
+use hgb_autopoietic::state_transition_provenance::{
+    blake3_hex, AutopoieticProvenanceEngine, TelemetryCircuitEvaluation, TelemetryHealthObservation,
+    TelemetryTripCriteria,
+};
 use hgb_autopoietic::AttestationEngine;
+use hgb_core::arrow_flatbuffers_ipc::{
+    build_arrow_ipc_stream, build_ast_vector_envelope, parse_arrow_ipc_stream_metadata,
+    verify_and_read_ast_vector_envelope, ArrowArray, ArrowIpcColumnData, ArrowIpcFieldKind,
+    ArrowIpcFieldSpec, AstVectorEnvelope, MojoArrowIpcFfi, HGB_FRAME_KIND_AST_VECTOR,
+};
+use hgb_mesh::federated_privacy::{
+    GaussianMechanism, RdpPrivacyAccountant, SmpcParticipantState, SmpcRoundConfig,
+    SmpcRoundCoordinator,
+};
+use hgb_mesh::secure_transport::NodeIdentity;
+use hgb_npu_router::predictive_pgo_router::{PredictivePgoRouter, PredictiveTelemetrySample};
+use hgb_wasm_kernel::dynamic_capability_manager::DynamicCapabilityManager;
+use hgb_wasm_kernel::multitenant_component_sandbox::{
+    AllowedNetEndpoint, MultiTenantComponentSandbox, PathJailedMount, TenantSandboxPolicy,
+    HGB_EVAL_OP_PING,
+};
 use hgb_compiler::ast_neural_rewriter::AstFeatureExtractor;
 use hgb_compiler::intent_to_wit_compiler::{
     smoke_test_compiled_component, IntentCompileBackend, IntentCompileRequest,
@@ -153,6 +176,40 @@ pub struct UnifiedCognitiveSubstrate {
     pub grpc_raft_node: TokioMutex<Option<Arc<GrpcRaftVectorNode>>>,
     pub zeroslop_pipeline: TokioMutex<Option<Arc<ZeroSlopCompilerIngestPipeline>>>,
     pub otel_sink_manager: TokioMutex<Option<Arc<EnterpriseOtelSinkManager>>>,
+    pub provenance_engine: TokioMutex<Option<Arc<AutopoieticProvenanceEngine>>>,
+    pub pgo_router: StdMutex<PredictivePgoRouter>,
+    pub wasm_capability_mgr: Arc<DynamicCapabilityManager>,
+    pub wasm_sandbox: TokioMutex<Option<Arc<MultiTenantComponentSandbox>>>,
+    pub federated_privacy: TokioMutex<FederatedPrivacyRuntime>,
+}
+
+/// Live Differential Privacy & SMPC runtime state tracked by the daemon.
+pub struct FederatedPrivacyRuntime {
+    pub accountant: RdpPrivacyAccountant,
+    pub mechanism: GaussianMechanism,
+    pub max_epsilon: f64,
+    pub delta: f64,
+    pub smpc_rounds_completed: u64,
+    pub last_round_summary: Option<Value>,
+}
+
+impl Default for FederatedPrivacyRuntime {
+    fn default() -> Self {
+        let max_epsilon = 10.0;
+        let delta = 1e-5;
+        let accountant = RdpPrivacyAccountant::new(max_epsilon, delta)
+            .expect("valid default RDP accountant");
+        let mechanism = GaussianMechanism::from_sigma(4.0, 6.0, delta)
+            .expect("valid default Gaussian mechanism");
+        Self {
+            accountant,
+            mechanism,
+            max_epsilon,
+            delta,
+            smpc_rounds_completed: 0,
+            last_round_summary: None,
+        }
+    }
 }
 
 /// Live telemetry mirrors mapped directly into `TelemetryBroadcastPacket` on WebSocket/HTTP ticks.
@@ -306,6 +363,11 @@ impl UnifiedCognitiveSubstrate {
             grpc_raft_node: TokioMutex::new(None),
             zeroslop_pipeline: TokioMutex::new(None),
             otel_sink_manager: TokioMutex::new(None),
+            provenance_engine: TokioMutex::new(None),
+            pgo_router: StdMutex::new(PredictivePgoRouter::new()),
+            wasm_capability_mgr: Arc::new(DynamicCapabilityManager::new()),
+            wasm_sandbox: TokioMutex::new(None),
+            federated_privacy: TokioMutex::new(FederatedPrivacyRuntime::default()),
         }
     }
 
@@ -1097,6 +1159,25 @@ pub fn unified_cognitive_routes(enterprise: Arc<EnterpriseControlPlane>) -> Rout
             "/api/v1/integrations/otel-sinks/flush",
             post(handle_otel_sinks_flush),
         )
+        .route(
+            "/api/v1/ipc/arrow-flatbuffers",
+            post(handle_arrow_flatbuffers_ipc),
+        )
+        .route(
+            "/api/v1/autopoietic/provenance/status",
+            get(handle_provenance_status),
+        )
+        .route(
+            "/api/v1/autopoietic/provenance/rollback",
+            post(handle_provenance_rollback),
+        )
+        .route("/api/v1/npu/predictive-pgo", post(handle_predictive_pgo))
+        .route(
+            "/api/v1/wasm/multitenant-sandbox/exec",
+            post(handle_multitenant_sandbox_exec),
+        )
+        .route("/api/v1/mesh/privacy/status", get(handle_federated_privacy_status))
+        .route("/api/v1/mesh/privacy/round", post(handle_federated_privacy_round))
         .with_state(enterprise)
 }
 
@@ -1191,6 +1272,37 @@ impl UnifiedCognitiveSubstrate {
         );
         *guard = Some(Arc::clone(&mgr));
         Ok(mgr)
+    }
+
+    pub async fn ensure_provenance_engine(
+        &self,
+    ) -> std::result::Result<Arc<AutopoieticProvenanceEngine>, String> {
+        let mut guard = self.provenance_engine.lock().await;
+        if let Some(ref engine) = *guard {
+            return Ok(Arc::clone(engine));
+        }
+
+        let store_dir = self.runtime_dir.join("autopoietic_provenance");
+        let engine = AutopoieticProvenanceEngine::with_store_dir(&self.workspace_root, store_dir, None)
+            .map_err(|e| format!("Failed to initialize AutopoieticProvenanceEngine: {}", e))?;
+        let arc = Arc::new(engine);
+        *guard = Some(Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    pub async fn ensure_wasm_sandbox(
+        &self,
+    ) -> std::result::Result<Arc<MultiTenantComponentSandbox>, String> {
+        let mut guard = self.wasm_sandbox.lock().await;
+        if let Some(ref sb) = *guard {
+            return Ok(Arc::clone(sb));
+        }
+
+        let sb = MultiTenantComponentSandbox::new(Arc::clone(&self.wasm_capability_mgr))
+            .map_err(|e| format!("Failed to initialize MultiTenantComponentSandbox: {}", e))?;
+        let arc = Arc::new(sb);
+        *guard = Some(Arc::clone(&arc));
+        Ok(arc)
     }
 }
 
@@ -1769,6 +1881,556 @@ async fn handle_otel_sinks_flush(
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("OTel spool flush failed: {}", e) })),
+        ),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ArrowFlatbuffersIpcHttpRequest {
+    #[serde(default)]
+    pub symbol_name: Option<String>,
+    #[serde(default)]
+    pub query: Vec<f32>,
+    #[serde(default)]
+    pub vectors: Vec<Vec<f32>>,
+}
+
+async fn handle_arrow_flatbuffers_ipc(
+    Json(req): Json<ArrowFlatbuffersIpcHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let query = if req.query.is_empty() {
+        vec![1.0f32, 0.0, 0.0, 0.0]
+    } else {
+        req.query
+    };
+    let dim = query.len();
+    let vecs: Vec<Vec<f32>> = if req.vectors.is_empty() {
+        vec![
+            query.clone(),
+            vec![0.8f32; dim],
+            vec![0.1f32; dim],
+        ]
+    } else {
+        req.vectors
+    };
+    for v in &vecs {
+        if v.len() != dim {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Vector dim mismatch: expected {}, got {}", dim, v.len()) })),
+            );
+        }
+    }
+    let num_rows = vecs.len();
+    let flat_vecs: Vec<f32> = vecs.iter().flat_map(|v| v.iter().copied()).collect();
+    let fields = vec![ArrowIpcFieldSpec::new(
+        "embedding",
+        ArrowIpcFieldKind::FixedSizeListF32(dim as i32),
+        false,
+    )];
+    let ipc_stream = match build_arrow_ipc_stream(
+        &fields,
+        &[ArrowIpcColumnData::FixedSizeListF32(&flat_vecs)],
+        num_rows,
+    ) {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    };
+    let (dec_fields, dec_batches) = match parse_arrow_ipc_stream_metadata(&ipc_stream) {
+        Ok(parsed) => parsed,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    };
+
+    let env = AstVectorEnvelope {
+        symbol_name: req
+            .symbol_name
+            .unwrap_or_else(|| "hgbd_ipc::ast_hotpath".to_string()),
+        file_path: "crates/hgb-daemon/src/unified_cognitive_substrate.rs".to_string(),
+        dim: dim as u32,
+        num_vectors: num_rows as u32,
+        vectors: flat_vecs.clone(),
+        flags: 1,
+        timestamp_ns: (now_secs() * 1e9) as u64,
+        frame_kind: HGB_FRAME_KIND_AST_VECTOR,
+    };
+    let fb_bytes = match build_ast_vector_envelope(&env) {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    };
+    let (verified_env, zero_copy_slice) = match verify_and_read_ast_vector_envelope(&fb_bytes) {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    };
+
+    let q_arr = ArrowArray::from_f32_vec(query.clone(), 0);
+    let d_arr = ArrowArray::from_f32_vec(flat_vecs.clone(), 0);
+    let mojo_scores = MojoArrowIpcFfi::discover()
+        .ok()
+        .and_then(|ffi| ffi.arrow_cosine_batch(&q_arr, &d_arr, num_rows, dim).ok());
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "arrow_ipc_bytes": ipc_stream.len(),
+            "arrow_fields": dec_fields.len(),
+            "arrow_batches": dec_batches.len(),
+            "flatbuffer_hgbf_bytes": fb_bytes.len(),
+            "verified_symbol": verified_env.symbol_name,
+            "verified_elements": zero_copy_slice.len(),
+            "mojo_ffi_active": mojo_scores.is_some(),
+            "mojo_cosine_scores": mojo_scores,
+        })),
+    )
+}
+
+async fn handle_provenance_status(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+) -> (StatusCode, Json<Value>) {
+    match state.cognitive_substrate.ensure_provenance_engine().await {
+        Ok(engine) => {
+            let transitions = engine.transitions();
+            let verified_count = engine.verify_all_transitions().unwrap_or(0);
+            let latest_safe = engine.latest_safe_checkpoint().map(|t| t.sequence_id);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "merkle_root": engine.merkle_root(),
+                    "verifying_key_hex": engine.verifying_key_hex(),
+                    "transitions_count": transitions.len(),
+                    "verified_chain_count": verified_count,
+                    "latest_safe_sequence": latest_safe,
+                    "store_dir": engine.store_dir(),
+                    "transitions": transitions.into_iter().rev().take(16).collect::<Vec<_>>(),
+                })),
+            )
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))),
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProvenanceRollbackHttpRequest {
+    pub target_sequence_id: Option<u64>,
+    #[serde(default)]
+    pub simulate_regression: bool,
+    pub p99_latency_ms: Option<f64>,
+    pub compile_error_rate: Option<f64>,
+}
+
+pub fn evaluate_provenance_circuit_rollback(
+    engine: &AutopoieticProvenanceEngine,
+    observed_p99_latency_ms: f64,
+    observed_panic_rate: f64,
+    error_count: usize,
+    crate_name: &str,
+) -> std::result::Result<TelemetryCircuitEvaluation, String> {
+    let obs = TelemetryHealthObservation {
+        observed_p99_latency_ms,
+        observed_cpu_temp_celsius: Some(82.0),
+        observed_panic_rate,
+        baseline_loss: Some(0.1),
+        observed_loss: Some(0.5),
+        error_count,
+        ast_state_hash: blake3_hex(format!("{}:{:.2}", crate_name, observed_p99_latency_ms).as_bytes()),
+        target_crate: crate_name.to_string(),
+        symbol_name: "autonomous_mutation".to_string(),
+        error_code: "TELEMETRY_CIRCUIT_TRIP".to_string(),
+        error_message: format!("Simulated regression on {}: p99={:.1}ms", crate_name, observed_p99_latency_ms),
+    };
+    let mut hyst = PidAdaptiveHysteresisLoop::new(PidHysteresisConfig {
+        quarantine_dir: engine.store_dir().join("quarantine"),
+        ..Default::default()
+    });
+    let criteria = TelemetryTripCriteria::default();
+    engine
+        .evaluate_telemetry_and_rollback_if_tripped(&mut hyst, &obs, &criteria)
+        .map_err(|e| format!("Circuit-breaker evaluation failed: {}", e))
+}
+
+async fn handle_provenance_rollback(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<ProvenanceRollbackHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let engine = match state.cognitive_substrate.ensure_provenance_engine().await {
+        Ok(e) => e,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))),
+    };
+
+    if req.simulate_regression {
+        let eval = match evaluate_provenance_circuit_rollback(
+            &engine,
+            req.p99_latency_ms.unwrap_or(950.0),
+            req.compile_error_rate.unwrap_or(0.25),
+            1,
+            "hgb-daemon",
+        ) {
+            Ok(ev) => ev,
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        };
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "circuit_tripped": eval.tripped,
+                "trip_reasons": eval.trip_reasons,
+                "circuit_state": eval.circuit_state,
+                "rollback_report": eval.rollback_report,
+                "quarantine_manifests": eval.quarantine_manifests,
+                "merkle_root": engine.merkle_root(),
+            })),
+        );
+    }
+
+    let res = match req.target_sequence_id {
+        Some(seq) => engine.verify_and_rollback_to_sequence(seq),
+        None => engine.verify_and_rollback_to_last_good(),
+    };
+    match res {
+        Ok(report) => (
+            StatusCode::OK,
+            Json(json!({
+                "rolled_back": true,
+                "report": report,
+                "merkle_root": engine.merkle_root(),
+            })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "rolled_back": false,
+                "error": format!("{}", e),
+                "merkle_root": engine.merkle_root(),
+            })),
+        ),
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PredictivePgoHttpRequest {
+    pub target: Option<String>,
+    pub max_jobs: Option<usize>,
+    pub cpu_util: Option<f64>,
+    pub mem_ratio: Option<f64>,
+    pub thermal_c: Option<f64>,
+    pub thermal_slope: Option<f64>,
+    pub npu_queue_depth: Option<f64>,
+    pub p99_ms: Option<f64>,
+    #[serde(default)]
+    pub use_python_bridge: bool,
+}
+
+async fn handle_predictive_pgo(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<PredictivePgoHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let target = req.target.as_deref().unwrap_or("all");
+    let has_overrides = req.cpu_util.is_some()
+        || req.mem_ratio.is_some()
+        || req.thermal_c.is_some()
+        || req.thermal_slope.is_some()
+        || req.npu_queue_depth.is_some()
+        || req.p99_ms.is_some();
+
+    let mut router = state.cognitive_substrate.pgo_router.lock().unwrap();
+    let sample = if has_overrides {
+        let mut base = router.poll_sample(router.history.last());
+        if let Some(v) = req.cpu_util {
+            base.cpu_util = v;
+        }
+        if let Some(v) = req.mem_ratio {
+            base.mem_ratio = v;
+        }
+        if let Some(v) = req.thermal_c {
+            base.thermal_c = v;
+        }
+        if let Some(v) = req.thermal_slope {
+            base.thermal_slope = v;
+        }
+        if let Some(v) = req.npu_queue_depth {
+            base.npu_queue_depth = v;
+        }
+        if let Some(v) = req.p99_ms {
+            base.p99_ms = v;
+        }
+        base
+    } else {
+        router.poll_sample(router.history.last())
+    };
+
+    let advice_res = if req.use_python_bridge {
+        router.evaluate_with_python_fallback(Some(&sample), target, req.max_jobs)
+    } else {
+        router.evaluate_in_process(&sample, target, req.max_jobs)
+    };
+    match advice_res {
+        Ok(advice) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(advice).unwrap_or_default()),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Predictive PGO evaluation failed: {}", e) })),
+        ),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MultitenantSandboxExecHttpRequest {
+    pub tenant_id: String,
+    pub wat_or_wasm_base64: Option<String>,
+    pub entrypoint: Option<String>,
+    #[serde(default)]
+    pub input_text: String,
+    pub max_memory_bytes: Option<usize>,
+    pub max_fuel: Option<u64>,
+    pub max_wall_time_ms: Option<u64>,
+    #[serde(default)]
+    pub allowed_ro_mounts: Vec<String>,
+    #[serde(default)]
+    pub allowed_net_endpoints: Vec<String>,
+    #[serde(default)]
+    pub revoke_token_after: bool,
+}
+
+async fn handle_multitenant_sandbox_exec(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<MultitenantSandboxExecHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let sandbox = match state.cognitive_substrate.ensure_wasm_sandbox().await {
+        Ok(sb) => sb,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))),
+    };
+
+    let mut policy = TenantSandboxPolicy::new(&req.tenant_id)
+        .with_max_memory_bytes(req.max_memory_bytes.unwrap_or(24 * 1024 * 1024))
+        .with_max_fuel(req.max_fuel.unwrap_or(5_000_000))
+        .with_max_wall_time_ms(req.max_wall_time_ms.unwrap_or(2_000));
+    for m in &req.allowed_ro_mounts {
+        policy = policy.with_mount(PathJailedMount::read_only(m));
+    }
+    for ep in &req.allowed_net_endpoints {
+        if let Some((host, port_str)) = ep.split_once(':') {
+            if let Ok(port) = port_str.parse::<u16>() {
+                policy = policy.with_net_endpoint(AllowedNetEndpoint::tcp_loopback(host, port));
+            }
+        }
+    }
+    let token_id = 0x5A00_0001u64;
+    if req.revoke_token_after {
+        policy = policy.with_token_id(token_id);
+    }
+
+    let exec_res = if let Some(ref raw) = req.wat_or_wasm_base64 {
+        use base64::Engine as _;
+        let payload_bytes = if raw.trim_start().starts_with('(') {
+            raw.as_bytes().to_vec()
+        } else {
+            match base64::engine::general_purpose::STANDARD.decode(raw.trim()) {
+                Ok(b) => b,
+                Err(_) => raw.as_bytes().to_vec(),
+            }
+        };
+        let entry = req.entrypoint.as_deref().unwrap_or("run");
+        sandbox.execute_plugin_consolidated(&policy, &payload_bytes, entry, req.input_text.as_bytes())
+    } else {
+        const ZIG_WASM_CANDIDATE: &[u8] =
+            include_bytes!("../../hgb-wasm-kernel/zig-out/bin/hgb_kernel.wasm");
+        sandbox.execute_zig_kernel_eval(
+            &policy,
+            ZIG_WASM_CANDIDATE,
+            HGB_EVAL_OP_PING,
+            req.input_text.as_bytes(),
+        )
+    };
+
+    if req.revoke_token_after {
+        let _ = state
+            .cognitive_substrate
+            .wasm_capability_mgr
+            .revoke_token(token_id, "requested_post_exec_revocation");
+    }
+
+    match exec_res {
+        Ok(audit) => {
+            let output_utf8 = String::from_utf8_lossy(&audit.output).to_string();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "audit": audit,
+                    "output_text": output_utf8,
+                    "token_revoked": req.revoke_token_after,
+                })),
+            )
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": format!("{:?}", e) })),
+        ),
+    }
+}
+
+async fn handle_federated_privacy_status(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+) -> (StatusCode, Json<Value>) {
+    let fp = state.cognitive_substrate.federated_privacy.lock().await;
+    let (rem_eps, rem_delta) = fp.accountant.remaining_budget();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "dp_epsilon_spent": fp.accountant.current_epsilon(),
+            "dp_epsilon_budget": fp.max_epsilon,
+            "dp_epsilon_remaining": rem_eps,
+            "delta": rem_delta,
+            "rounds_recorded": fp.accountant.rounds_recorded(),
+            "smpc_rounds_completed": fp.smpc_rounds_completed,
+            "last_round_summary": fp.last_round_summary,
+        })),
+    )
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FederatedPrivacyRoundHttpRequest {
+    #[serde(default)]
+    pub participant_vectors: Vec<Vec<f64>>,
+    #[serde(default)]
+    pub drop_last_participant: bool,
+    pub threshold: Option<usize>,
+}
+
+async fn handle_federated_privacy_round(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<FederatedPrivacyRoundHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let inputs = if req.participant_vectors.is_empty() {
+        vec![
+            vec![1.0, -0.5, 0.25, 0.75],
+            vec![0.5, 1.5, -0.25, 0.25],
+            vec![-0.5, 0.5, 1.0, -0.5],
+            vec![0.25, 0.25, 0.5, 0.5],
+        ]
+    } else {
+        req.participant_vectors
+    };
+    if inputs.len() < 3 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "SMPC round requires at least 3 participants" })),
+        );
+    }
+    let dim = inputs[0].len();
+    if dim == 0 || inputs.iter().any(|v| v.len() != dim) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "All participant vectors must be non-empty and uniform length" })),
+        );
+    }
+
+    let node_ids: Vec<String> = (0..inputs.len()).map(|i| format!("mesh-node-{}", i)).collect();
+    let threshold = req.threshold.unwrap_or_else(|| (inputs.len() * 2 + 2) / 3).max(2).min(inputs.len());
+    let round_id = format!("hgbd-smpc-{}", uuid::Uuid::new_v4().simple());
+
+    let cfg = match SmpcRoundConfig::new(round_id.clone(), dim, threshold, node_ids.clone()) {
+        Ok(c) => c,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("{:?}", e) }))),
+    };
+
+    let identities: Vec<NodeIdentity> = (0..inputs.len())
+        .map(|_| NodeIdentity::generate())
+        .collect();
+    let mut participants: Vec<SmpcParticipantState> = node_ids
+        .iter()
+        .zip(identities.iter())
+        .map(|(nid, id)| SmpcParticipantState::new(nid.clone(), id.clone(), cfg.clone()).unwrap())
+        .collect();
+    let mut coord = SmpcRoundCoordinator::new(cfg);
+
+    for (nid, id) in node_ids.iter().zip(identities.iter()) {
+        let pk = id.public_key();
+        coord.register_peer_pubkey(nid, pk.clone());
+        for p in &mut participants {
+            if p.node_id() != nid {
+                p.register_peer_pubkey(nid, pk.clone());
+            }
+        }
+    }
+
+    let mut dists = Vec::with_capacity(participants.len());
+    for p in &mut participants {
+        match p.generate_round_keys() {
+            Ok(d) => dists.push(d),
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("{:?}", e) }))),
+        }
+    }
+    for (owner_idx, d) in dists.iter().enumerate() {
+        for offer in &d.pairwise_offers {
+            let target_idx = node_ids.iter().position(|n| n == &offer.to_node).unwrap();
+            if let Err(e) = participants[target_idx].receive_pairwise_offer(offer) {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("{:?}", e) })));
+            }
+        }
+        for env in d.self_share_envelopes.iter().chain(d.pairwise_share_envelopes.iter()) {
+            let rec_idx = node_ids.iter().position(|n| n == &env.recipient_node).unwrap();
+            if rec_idx != owner_idx {
+                if let Err(e) = participants[rec_idx].receive_seed_share(env) {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("{:?}", e) })));
+                }
+            }
+        }
+    }
+
+    let mut fp = state.cognitive_substrate.federated_privacy.lock().await;
+    let active_count = if req.drop_last_participant && participants.len() - 1 >= threshold {
+        participants.len() - 1
+    } else {
+        participants.len()
+    };
+
+    for idx in 0..active_count {
+        let mech = fp.mechanism.clone();
+        let sub = match participants[idx].clip_perturb_and_mask(&inputs[idx], &mech, &mut fp.accountant, 1.0, idx as u64 + 1) {
+            Ok(s) => s,
+            Err(e) => return (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": format!("{:?}", e) }))),
+        };
+        if let Err(e) = coord.submit_masked_vector(sub) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("{:?}", e) })));
+        }
+    }
+
+    let active = coord.active_submitters();
+    for idx in 0..active_count {
+        match participants[idx].generate_unmask_shares(&active) {
+            Ok(rel) => {
+                if let Err(e) = coord.submit_unmask_shares(&rel) {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("{:?}", e) })));
+                }
+            }
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("{:?}", e) }))),
+        }
+    }
+
+    match coord.finalize_aggregate() {
+        Ok(res) => {
+            fp.smpc_rounds_completed += 1;
+            let (rem_eps, rem_delta) = fp.accountant.remaining_budget();
+            let payload = json!({
+                "round_id": res.round_id,
+                "active_participants": res.active_participants,
+                "dropped_participants": res.dropped_participants,
+                "aggregate_sum": res.aggregate_sum,
+                "aggregate_mean": res.aggregate_mean,
+                "reconstructed_pairwise_pairs": res.reconstructed_pairwise_pairs,
+                "dp_epsilon_spent": fp.accountant.current_epsilon(),
+                "dp_epsilon_budget": fp.max_epsilon,
+                "dp_epsilon_remaining": rem_eps,
+                "delta": rem_delta,
+                "smpc_rounds_completed": fp.smpc_rounds_completed,
+            });
+            fp.last_round_summary = Some(payload.clone());
+            (StatusCode::OK, Json(payload))
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("{:?}", e) })),
         ),
     }
 }

@@ -1,0 +1,576 @@
+# ==============================================================================
+# arrow_flatbuffers_bridge.mojo - Zero-Copy Arrow C Data & FlatBuffers Bridge
+# Project Hagibis - Pillar 1/3: Cross-Language Zero-Copy IPC Kernels
+# ==============================================================================
+# Exports official Apache Arrow C Data Interface ABI structs (`ArrowSchema`,
+# `ArrowArray`) and zero-copy SIMD C-ABI kernels operating directly on Arrow
+# `buffers` pointers and `"HGBF"` FlatBuffers binary payloads in POSIX `mmap`:
+#   - hgb_mojo_arrow_cosine_batch
+#   - hgb_mojo_arrow_int8_dequant_dot
+#   - hgb_mojo_flatbuf_verify_and_sum_f32
+#   - hgb_mojo_arrow_abi_sizes
+# ==============================================================================
+
+from std.memory import Pointer, bitcast
+from std.ffi import c_char
+from std.math import sqrt
+
+# Mojo 1.2.0 external C-FFI pointer origin alias (non-deprecated Pointer API)
+comptime MutExternalOrigin = MutUntrackedOrigin
+
+comptime SIMD_LANES: Int = 8
+comptime COSINE_EPSILON: Float32 = 1e-12
+
+# FlatBuffers `"HGBF"` file identifier bytes
+comptime HGBF_B0: UInt8 = 0x48  # 'H'
+comptime HGBF_B1: UInt8 = 0x47  # 'G'
+comptime HGBF_B2: UInt8 = 0x42  # 'B'
+comptime HGBF_B3: UInt8 = 0x46  # 'F'
+comptime HGBF_VECTOR_FIELD_VTABLE_OFFSET: Int = 12  # field 4: 4 + 2 * 4
+
+
+@fieldwise_init
+struct ArrowSchema(TrivialRegisterPassable):
+    """Official Apache Arrow C Data Interface `ArrowSchema` ABI struct (72 bytes)."""
+
+    var format: Pointer[c_char, MutExternalOrigin]
+    var name: Pointer[c_char, MutExternalOrigin]
+    var metadata: Pointer[c_char, MutExternalOrigin]
+    var flags: Int64
+    var n_children: Int64
+    var children: Pointer[Pointer[ArrowSchema, MutExternalOrigin], MutExternalOrigin]
+    var dictionary: Pointer[ArrowSchema, MutExternalOrigin]
+    var release: Pointer[UInt8, MutExternalOrigin]
+    var private_data: Pointer[UInt8, MutExternalOrigin]
+
+
+@fieldwise_init
+struct ArrowArray(TrivialRegisterPassable):
+    """Official Apache Arrow C Data Interface `ArrowArray` ABI struct (80 bytes)."""
+
+    var length: Int64
+    var null_count: Int64
+    var offset: Int64
+    var n_buffers: Int64
+    var n_children: Int64
+    var buffers: Pointer[Int, MutExternalOrigin]
+    var children: Pointer[Pointer[ArrowArray, MutExternalOrigin], MutExternalOrigin]
+    var dictionary: Pointer[ArrowArray, MutExternalOrigin]
+    var release: Pointer[UInt8, MutExternalOrigin]
+    var private_data: Pointer[UInt8, MutExternalOrigin]
+
+
+@fieldwise_init
+struct _ResolvedF32Buffer(TrivialRegisterPassable):
+    var addr: Int
+    var err: Int32
+
+
+@fieldwise_init
+struct _ResolvedI8Buffer(TrivialRegisterPassable):
+    var addr: Int
+    var rows: Int64
+    var is_fixed_list: Bool
+    var err: Int32
+
+
+@always_inline
+def _read_u16_le(buf: Pointer[UInt8, MutExternalOrigin], off: Int) -> UInt16:
+    var b0 = UInt16(buf[unsafe_offset=off])
+    var b1 = UInt16(buf[unsafe_offset=off + 1])
+    return b0 | (b1 << 8)
+
+
+@always_inline
+def _read_u32_le(buf: Pointer[UInt8, MutExternalOrigin], off: Int) -> UInt32:
+    var b0 = UInt32(buf[unsafe_offset=off])
+    var b1 = UInt32(buf[unsafe_offset=off + 1])
+    var b2 = UInt32(buf[unsafe_offset=off + 2])
+    var b3 = UInt32(buf[unsafe_offset=off + 3])
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+
+@always_inline
+def _read_i32_le(buf: Pointer[UInt8, MutExternalOrigin], off: Int) -> Int32:
+    return Int32(_read_u32_le(buf, off))
+
+
+@always_inline
+def _read_f32_le_unaligned(buf: Pointer[UInt8, MutExternalOrigin], off: Int) -> Float32:
+    var bits = _read_u32_le(buf, off)
+    return bitcast[DType.float32](bits)
+
+
+@always_inline
+def _validity_bitmap_has_nulls(
+    bitmap_addr: Int,
+    offset: Int64,
+    length: Int64,
+) -> Bool:
+    """Checks Arrow LSB-first validity bitmap across [offset, offset + length)."""
+    if bitmap_addr == 0 or length <= 0:
+        return False
+    var bitmap = Pointer[UInt8, MutExternalOrigin](unsafe_from_address=bitmap_addr)
+    var i: Int64 = 0
+    while i < length:
+        var bit_idx = offset + i
+        var byte_idx = Int(bit_idx >> 3)
+        var bit_mask = UInt8(1) << UInt8(bit_idx & 7)
+        if (bitmap[unsafe_offset=byte_idx] & bit_mask) == 0:
+            return True
+        i += 1
+    return False
+
+
+@always_inline
+def _check_array_non_null(arr: ArrowArray) -> Int32:
+    if arr.null_count > 0:
+        return -3
+    if arr.null_count < 0:
+        if arr.n_buffers >= 1 and Int(arr.buffers) != 0:
+            var validity_addr = arr.buffers[unsafe_offset=0]
+            if validity_addr != 0:
+                if _validity_bitmap_has_nulls(validity_addr, arr.offset, arr.length):
+                    return -3
+    return 0
+
+
+def _resolve_f32_arrow_buffer(
+    arr_ptr: Pointer[ArrowArray, MutExternalOrigin],
+    required_elems: Int64,
+    expected_dim: Int64,
+) -> _ResolvedF32Buffer:
+    if Int(arr_ptr) == 0:
+        return _ResolvedF32Buffer(0, -1)
+
+    var arr = arr_ptr[]
+    if arr.length < 0 or arr.offset < 0:
+        return _ResolvedF32Buffer(0, -2)
+
+    var null_rc = _check_array_non_null(arr)
+    if null_rc != 0:
+        return _ResolvedF32Buffer(0, null_rc)
+
+    if arr.n_children == 0:
+        if arr.length < required_elems:
+            return _ResolvedF32Buffer(0, -4)
+        if arr.n_buffers < 2 or Int(arr.buffers) == 0:
+            return _ResolvedF32Buffer(0, -5)
+        var data_raw = arr.buffers[unsafe_offset=1]
+        if required_elems > 0 and data_raw == 0:
+            return _ResolvedF32Buffer(0, -6)
+        var addr = data_raw + Int(arr.offset) * 4
+        if required_elems > 0 and (addr & 3) != 0:
+            return _ResolvedF32Buffer(0, -7)
+        return _ResolvedF32Buffer(addr, 0)
+
+    if arr.n_children == 1 and expected_dim > 0:
+        if arr.length * expected_dim < required_elems:
+            return _ResolvedF32Buffer(0, -4)
+        if Int(arr.children) == 0:
+            return _ResolvedF32Buffer(0, -5)
+        var child_ptr = arr.children[unsafe_offset=0]
+        if Int(child_ptr) == 0:
+            return _ResolvedF32Buffer(0, -5)
+        var child = child_ptr[]
+        if child.length < 0 or child.offset < 0:
+            return _ResolvedF32Buffer(0, -2)
+        var child_null_rc = _check_array_non_null(child)
+        if child_null_rc != 0:
+            return _ResolvedF32Buffer(0, child_null_rc)
+        if child.length < (arr.offset * expected_dim + required_elems):
+            return _ResolvedF32Buffer(0, -4)
+        if child.n_buffers < 2 or Int(child.buffers) == 0:
+            return _ResolvedF32Buffer(0, -5)
+        var data_raw = child.buffers[unsafe_offset=1]
+        if required_elems > 0 and data_raw == 0:
+            return _ResolvedF32Buffer(0, -6)
+        var elem_offset = Int(arr.offset) * Int(expected_dim) + Int(child.offset)
+        var addr = data_raw + elem_offset * 4
+        if required_elems > 0 and (addr & 3) != 0:
+            return _ResolvedF32Buffer(0, -7)
+        return _ResolvedF32Buffer(addr, 0)
+
+    return _ResolvedF32Buffer(0, -8)
+
+
+def _resolve_i8_arrow_buffer(
+    arr_ptr: Pointer[ArrowArray, MutExternalOrigin],
+    required_elems: Int64,
+) -> _ResolvedI8Buffer:
+    if Int(arr_ptr) == 0:
+        return _ResolvedI8Buffer(0, 0, False, -1)
+
+    var arr = arr_ptr[]
+    if arr.length < 0 or arr.offset < 0:
+        return _ResolvedI8Buffer(0, 0, False, -2)
+
+    var null_rc = _check_array_non_null(arr)
+    if null_rc != 0:
+        return _ResolvedI8Buffer(0, 0, False, null_rc)
+
+    if arr.n_children == 0:
+        if arr.length < required_elems:
+            return _ResolvedI8Buffer(0, 0, False, -4)
+        if arr.n_buffers < 2 or Int(arr.buffers) == 0:
+            return _ResolvedI8Buffer(0, 0, False, -5)
+        var data_raw = arr.buffers[unsafe_offset=1]
+        if required_elems > 0 and data_raw == 0:
+            return _ResolvedI8Buffer(0, 0, False, -6)
+        var addr = data_raw + Int(arr.offset)
+        return _ResolvedI8Buffer(addr, 1, False, 0)
+
+    if arr.n_children == 1:
+        if arr.length <= 0 or (required_elems > 0 and (required_elems % arr.length) != 0):
+            return _ResolvedI8Buffer(0, 0, True, -4)
+        var row_dim = required_elems // arr.length
+        if Int(arr.children) == 0:
+            return _ResolvedI8Buffer(0, 0, True, -5)
+        var child_ptr = arr.children[unsafe_offset=0]
+        if Int(child_ptr) == 0:
+            return _ResolvedI8Buffer(0, 0, True, -5)
+        var child = child_ptr[]
+        if child.length < 0 or child.offset < 0:
+            return _ResolvedI8Buffer(0, 0, True, -2)
+        var child_null_rc = _check_array_non_null(child)
+        if child_null_rc != 0:
+            return _ResolvedI8Buffer(0, 0, True, child_null_rc)
+        if child.length < (arr.offset * row_dim + required_elems):
+            return _ResolvedI8Buffer(0, 0, True, -4)
+        if child.n_buffers < 2 or Int(child.buffers) == 0:
+            return _ResolvedI8Buffer(0, 0, True, -5)
+        var data_raw = child.buffers[unsafe_offset=1]
+        if required_elems > 0 and data_raw == 0:
+            return _ResolvedI8Buffer(0, 0, True, -6)
+        var elem_offset = Int(arr.offset) * Int(row_dim) + Int(child.offset)
+        var addr = data_raw + elem_offset
+        return _ResolvedI8Buffer(addr, arr.length, True, 0)
+
+    return _ResolvedI8Buffer(0, 0, False, -8)
+
+
+@export("hgb_mojo_arrow_abi_sizes")
+def hgb_mojo_arrow_abi_sizes(
+    out_schema_bytes: Pointer[Int32, MutExternalOrigin],
+    out_array_bytes: Pointer[Int32, MutExternalOrigin],
+) abi("C") -> Int32:
+    """Exports sizeof(ArrowSchema) and sizeof(ArrowArray) for ABI parity checks."""
+    if Int(out_schema_bytes) == 0 or Int(out_array_bytes) == 0:
+        return -1
+    out_schema_bytes[] = Int32(72)
+    out_array_bytes[] = Int32(80)
+    return 0
+
+
+@export("hgb_mojo_arrow_cosine_batch")
+def hgb_mojo_arrow_cosine_batch(
+    query_array: Pointer[ArrowArray, MutExternalOrigin],
+    keys_array: Pointer[ArrowArray, MutExternalOrigin],
+    out_scores: Pointer[Float32, MutExternalOrigin],
+    num_rows: Int32,
+    dim: Int32,
+) abi("C") -> Int32:
+    """Zero-copy batch cosine similarity directly over Arrow C Data `ArrowArray` buffers.
+
+    Supports both flat `Float32` Arrow arrays and `FixedSizeList<Float32, dim>` arrays.
+    Validates `null_count`, `offset`, `length`, and `buffers` pointers without copying.
+    Returns `num_rows` on success, or negative status code on validation failure.
+    """
+    if num_rows < 0 or dim <= 0:
+        return -1
+    if num_rows > 0 and Int(out_scores) == 0:
+        return -1
+
+    var d = Int(dim)
+    var rows = Int(num_rows)
+
+    var q_res = _resolve_f32_arrow_buffer(query_array, Int64(d), Int64(d))
+    if q_res.err != 0:
+        return q_res.err
+
+    var k_res = _resolve_f32_arrow_buffer(keys_array, Int64(rows) * Int64(d), Int64(d))
+    if k_res.err != 0:
+        return k_res.err
+
+    if rows == 0:
+        return 0
+    if q_res.addr == 0 or k_res.addr == 0:
+        return -6
+
+    var q_ptr = Pointer[Float32, MutExternalOrigin](unsafe_from_address=q_res.addr)
+    var k_ptr = Pointer[Float32, MutExternalOrigin](unsafe_from_address=k_res.addr)
+
+    # Pre-compute query L2 norm once in 8-wide SIMD
+    var q_norm_acc = SIMD[DType.float32, SIMD_LANES](0.0)
+    var i = 0
+    while i + SIMD_LANES <= d:
+        var qv = q_ptr.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
+        q_norm_acc += qv * qv
+        i += SIMD_LANES
+    var q_norm_sq: Float32 = q_norm_acc.reduce_add()
+    while i < d:
+        var qs = q_ptr[unsafe_offset=i]
+        q_norm_sq += qs * qs
+        i += 1
+    var q_norm = sqrt(q_norm_sq)
+
+    for r in range(rows):
+        var k_row = k_ptr.unsafe_offset(r * d)
+        var dot_acc = SIMD[DType.float32, SIMD_LANES](0.0)
+        var k_norm_acc = SIMD[DType.float32, SIMD_LANES](0.0)
+
+        var j = 0
+        while j + SIMD_LANES <= d:
+            var qv = q_ptr.unsafe_offset(j).unsafe_load[width=SIMD_LANES]()
+            var kv = k_row.unsafe_offset(j).unsafe_load[width=SIMD_LANES]()
+            dot_acc += qv * kv
+            k_norm_acc += kv * kv
+            j += SIMD_LANES
+
+        var dot: Float32 = dot_acc.reduce_add()
+        var k_norm_sq: Float32 = k_norm_acc.reduce_add()
+        while j < d:
+            var qs = q_ptr[unsafe_offset=j]
+            var ks = k_row[unsafe_offset=j]
+            dot += qs * ks
+            k_norm_sq += ks * ks
+            j += 1
+
+        var denom = q_norm * sqrt(k_norm_sq)
+        var score: Float32 = 0.0
+        if denom > COSINE_EPSILON:
+            score = dot / denom
+            if score > 1.0:
+                score = 1.0
+            elif score < -1.0:
+                score = -1.0
+        out_scores[unsafe_offset=r] = score
+
+    return Int32(rows)
+
+
+@export("hgb_mojo_arrow_int8_dequant_dot")
+def hgb_mojo_arrow_int8_dequant_dot(
+    weights_array: Pointer[ArrowArray, MutExternalOrigin],
+    scales_ptr: Pointer[Float32, MutExternalOrigin],
+    input_ptr: Pointer[Float32, MutExternalOrigin],
+    out_val: Pointer[Float64, MutExternalOrigin],
+    len: Int32,
+) abi("C") -> Int32:
+    """Zero-copy INT8 dequantized dot product over an Arrow C Data `ArrowArray`.
+
+    - For flat `Int8` `ArrowArray` (`n_children == 0`), `scales_ptr` supplies `len`
+      per-element scales: sum_i (Float64(w[i]) * Float64(scales[i]) * Float64(input[i])).
+    - For `FixedSizeList<Int8, row_dim>` (`n_children == 1`), `scales_ptr` supplies
+      `weights_array.length` per-row scales applied to each contiguous row slice.
+    """
+    if len < 0 or Int(out_val) == 0:
+        return -1
+
+    var n = Int(len)
+    var w_res = _resolve_i8_arrow_buffer(weights_array, Int64(n))
+    if w_res.err != 0:
+        return w_res.err
+
+    if n == 0:
+        out_val[] = 0.0
+        return 0
+
+    if w_res.addr == 0 or Int(scales_ptr) == 0 or Int(input_ptr) == 0:
+        return -6
+
+    var w_ptr = Pointer[Int8, MutExternalOrigin](unsafe_from_address=w_res.addr)
+    var total_acc: Float64 = 0.0
+
+    if not w_res.is_fixed_list:
+        var acc_simd = SIMD[DType.float64, SIMD_LANES](0.0)
+        var i = 0
+        while i + SIMD_LANES <= n:
+            var wv = w_ptr.unsafe_offset(i).unsafe_load[width=SIMD_LANES]().cast[DType.float32]()
+            var sv = scales_ptr.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
+            var xv = input_ptr.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
+            acc_simd += (wv * sv * xv).cast[DType.float64]()
+            i += SIMD_LANES
+        total_acc = acc_simd.reduce_add()
+        while i < n:
+            total_acc += (
+                Float64(w_ptr[unsafe_offset=i])
+                * Float64(scales_ptr[unsafe_offset=i])
+                * Float64(input_ptr[unsafe_offset=i])
+            )
+            i += 1
+    else:
+        var rows = Int(w_res.rows)
+        var row_dim = n // rows
+        for r in range(rows):
+            var row_scale = Float64(scales_ptr[unsafe_offset=r])
+            var w_row = w_ptr.unsafe_offset(r * row_dim)
+            var x_row = input_ptr.unsafe_offset(r * row_dim)
+            var row_acc = SIMD[DType.float64, SIMD_LANES](0.0)
+            var j = 0
+            while j + SIMD_LANES <= row_dim:
+                var wv = w_row.unsafe_offset(j).unsafe_load[width=SIMD_LANES]().cast[DType.float32]()
+                var xv = x_row.unsafe_offset(j).unsafe_load[width=SIMD_LANES]()
+                row_acc += (wv * xv).cast[DType.float64]()
+                j += SIMD_LANES
+            var row_dot = row_acc.reduce_add()
+            while j < row_dim:
+                row_dot += Float64(w_row[unsafe_offset=j]) * Float64(x_row[unsafe_offset=j])
+                j += 1
+            total_acc += row_dot * row_scale
+
+    out_val[] = total_acc
+    return Int32(n)
+
+
+@export("hgb_mojo_flatbuf_verify_and_sum_f32")
+def hgb_mojo_flatbuf_verify_and_sum_f32(
+    buf: Pointer[UInt8, MutExternalOrigin],
+    buf_len: Int32,
+    out_sum: Pointer[Float64, MutExternalOrigin],
+) abi("C") -> Int32:
+    """Strictly verifies `"HGBF"` FlatBuffers root/vtable/vector bounds and sums Float32 field 4 in SIMD.
+
+    Supports both positive and negative `i32` vtable `soffset`, enforces vtable/table
+    non-overlap, alignment, and buffer bounds before touching the vector payload.
+    Returns element count (>= 0) on success, or negative error code on corruption/truncation.
+    """
+    if Int(buf) == 0 or Int(out_sum) == 0 or buf_len < 12:
+        return -1
+
+    var n = Int64(buf_len)
+
+    # Verify FlatBuffers 4-byte file identifier "HGBF" at bytes [4..8)
+    if (
+        buf[unsafe_offset=4] != HGBF_B0
+        or buf[unsafe_offset=5] != HGBF_B1
+        or buf[unsafe_offset=6] != HGBF_B2
+        or buf[unsafe_offset=7] != HGBF_B3
+    ):
+        return -2
+
+    # Root table uoffset32
+    var root_off = Int64(_read_u32_le(buf, 0))
+    if root_off < 8 or root_off + 4 > n or (root_off & 3) != 0:
+        return -3
+
+    # Signed i32 vtable soffset: vtable_pos = root_off - vtable_soff
+    var vtable_soff = Int64(_read_i32_le(buf, Int(root_off)))
+    if vtable_soff == 0:
+        return -4
+
+    var vtable_pos = root_off - vtable_soff
+    if vtable_pos < 8 or vtable_pos + 4 > n or (vtable_pos & 1) != 0:
+        return -5
+
+    var vtable_len = Int64(_read_u16_le(buf, Int(vtable_pos)))
+    var table_len = Int64(_read_u16_le(buf, Int(vtable_pos) + 2))
+    if vtable_len < 4 or (vtable_len & 1) != 0 or vtable_pos + vtable_len > n:
+        return -6
+    if table_len < 4 or root_off + table_len > n:
+        return -7
+
+    # VTable must not overlap the table body
+    if not (vtable_pos + vtable_len <= root_off or vtable_pos >= root_off + table_len):
+        return -8
+
+    # Verify every field entry in the vtable points inside [4, table_len) or is 0
+    var slot_off: Int64 = 4
+    while slot_off < vtable_len:
+        var f_off = Int64(_read_u16_le(buf, Int(vtable_pos + slot_off)))
+        if f_off != 0 and (f_off < 4 or f_off >= table_len):
+            return -9
+        slot_off += 2
+
+    # Verify required primary string field 0 (`symbol_name` / `layer_name` / `span_name`)
+    if vtable_len > 4:
+        var s0_off = Int64(_read_u16_le(buf, Int(vtable_pos) + 4))
+        if s0_off != 0:
+            if s0_off < 4 or s0_off + 4 > table_len:
+                return -14
+            var s0_fpos = root_off + s0_off
+            var s0_rel = Int64(_read_u32_le(buf, Int(s0_fpos)))
+            if s0_rel < 4:
+                return -15
+            var s0_pos = s0_fpos + s0_rel
+            if s0_pos + 4 > n or (s0_pos & 3) != 0:
+                return -16
+            var s0_len = Int64(_read_u32_le(buf, Int(s0_pos)))
+            var s0_end = s0_pos + 4 + s0_len + 1
+            if s0_len < 0 or s0_end > n or buf[unsafe_offset=Int(s0_pos + 4 + s0_len)] != 0:
+                return -17
+
+    # In `AstVectorEnvelope` (8 fields => vtable_len >= 20), field 1 is `file_path` string
+    if vtable_len >= 20:
+        var s1_off = Int64(_read_u16_le(buf, Int(vtable_pos) + 6))
+        if s1_off != 0:
+            if s1_off < 4 or s1_off + 4 > table_len:
+                return -18
+            var s1_fpos = root_off + s1_off
+            var s1_rel = Int64(_read_u32_le(buf, Int(s1_fpos)))
+            if s1_rel < 4:
+                return -19
+            var s1_pos = s1_fpos + s1_rel
+            if s1_pos + 4 > n or (s1_pos & 3) != 0:
+                return -20
+            var s1_len = Int64(_read_u32_le(buf, Int(s1_pos)))
+            var s1_end = s1_pos + 4 + s1_len + 1
+            if s1_len < 0 or s1_end > n or buf[unsafe_offset=Int(s1_pos + 4 + s1_len)] != 0:
+                return -21
+
+    # Field 4 (vtable byte offset 12) holds the [Float32] vector across AstVectorEnvelope /
+    # TensorWeightFrame / TelemetryFrame
+    if vtable_len <= Int64(HGBF_VECTOR_FIELD_VTABLE_OFFSET):
+        out_sum[] = 0.0
+        return 0
+
+    var vec_field_off = Int64(_read_u16_le(buf, Int(vtable_pos) + HGBF_VECTOR_FIELD_VTABLE_OFFSET))
+    if vec_field_off == 0:
+        out_sum[] = 0.0
+        return 0
+    if vec_field_off < 4 or vec_field_off + 4 > table_len:
+        return -10
+
+    var field_pos = root_off + vec_field_off
+    var vec_rel = Int64(_read_u32_le(buf, Int(field_pos)))
+    if vec_rel < 4:
+        return -11
+
+    var vec_pos = field_pos + vec_rel
+    if vec_pos + 4 > n or (vec_pos & 3) != 0:
+        return -12
+
+    var vec_len = Int64(_read_u32_le(buf, Int(vec_pos)))
+    var data_pos = vec_pos + 4
+    var byte_len = vec_len * 4
+    if vec_len < 0 or data_pos + byte_len > n:
+        return -13
+
+    var count = Int(vec_len)
+    if count == 0:
+        out_sum[] = 0.0
+        return 0
+
+    var data_addr = Int(buf) + Int(data_pos)
+    var total_sum: Float64 = 0.0
+
+    if (data_addr & 3) == 0:
+        var f32_ptr = Pointer[Float32, MutExternalOrigin](unsafe_from_address=data_addr)
+        var acc_simd = SIMD[DType.float64, SIMD_LANES](0.0)
+        var i = 0
+        while i + SIMD_LANES <= count:
+            var v = f32_ptr.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
+            acc_simd += v.cast[DType.float64]()
+            i += SIMD_LANES
+        total_sum = acc_simd.reduce_add()
+        while i < count:
+            total_sum += Float64(f32_ptr[unsafe_offset=i])
+            i += 1
+    else:
+        var byte_off = Int(data_pos)
+        for _ in range(count):
+            total_sum += Float64(_read_f32_le_unaligned(buf, byte_off))
+            byte_off += 4
+
+    out_sum[] = total_sum
+    return Int32(count)

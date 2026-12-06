@@ -1,0 +1,1711 @@
+#!/usr/bin/env python3
+"""
+arrow_flatbuffers_ipc.py
+
+Production Zero-Copy Apache Arrow C Data Interface, Apache Arrow IPC Encapsulated
+Streaming, and FlatBuffers ("HGBF") Cross-Language IPC Client over POSIX `MAP_SHARED` `mmap`.
+
+Provides bit-exact binary layout parity with:
+  - `crates/hgb-core/src/arrow_flatbuffers_ipc.rs`
+  - `mojo/ipc/arrow_flatbuffers_bridge.mojo` (`libhgb_mojo_arrow_ipc.so`)
+"""
+
+from __future__ import annotations
+
+import array
+import ctypes
+from dataclasses import dataclass
+import math
+import mmap
+import os
+import struct
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+
+# ============================================================================
+# OFFICIAL APACHE ARROW & FLATBUFFERS CONSTANTS
+# ============================================================================
+
+ARROW_IPC_CONTINUATION_TOKEN = (-1).to_bytes(4, "little", signed=True)  # 0xFFFFFFFF
+ARROW_IPC_EOS_MARKER = ARROW_IPC_CONTINUATION_TOKEN + b"\x00\x00\x00\x00"
+ARROW_IPC_ALIGNMENT = 64
+
+ARROW_FLAG_DICTIONARY_ORDERED = 1
+ARROW_FLAG_NULLABLE = 2
+ARROW_FLAG_MAP_KEYS_SORTED = 4
+
+# Apache Arrow FlatBuffers enums (Message.fbs / Schema.fbs)
+ARROW_METADATA_VERSION_V5 = 4
+ARROW_MESSAGE_HEADER_NONE = 0
+ARROW_MESSAGE_HEADER_SCHEMA = 1
+ARROW_MESSAGE_HEADER_DICTIONARY_BATCH = 2
+ARROW_MESSAGE_HEADER_RECORD_BATCH = 3
+
+ARROW_ENDIANNESS_LITTLE = 0
+
+ARROW_TYPE_NONE = 0
+ARROW_TYPE_INT = 2
+ARROW_TYPE_FLOATING_POINT = 3
+ARROW_TYPE_BINARY = 4
+ARROW_TYPE_UTF8 = 5
+ARROW_TYPE_FIXED_SIZE_LIST = 16
+
+ARROW_PRECISION_HALF = 0
+ARROW_PRECISION_SINGLE = 1
+ARROW_PRECISION_DOUBLE = 2
+
+HGB_FLATBUF_FILE_IDENTIFIER = b"HGBF"
+HGB_FRAME_KIND_AST_VECTOR = 1
+HGB_FRAME_KIND_TENSOR_WEIGHT = 2
+HGB_FRAME_KIND_TELEMETRY = 3
+
+
+def align_up(value: int, alignment: int = ARROW_IPC_ALIGNMENT) -> int:
+    if alignment <= 0 or (alignment & (alignment - 1)) != 0:
+        raise ValueError(f"Alignment must be a non-zero power of two, got {alignment}")
+    mask = alignment - 1
+    return (value + mask) & ~mask
+
+
+def default_posix_shm_dir() -> str:
+    if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
+        return "/dev/shm"
+    return "/tmp"
+
+
+# ============================================================================
+# OFFICIAL APACHE ARROW C DATA INTERFACE ABI STRUCTS (72B & 80B)
+# ============================================================================
+
+class ArrowSchema(ctypes.Structure):
+    pass
+
+
+class ArrowArray(ctypes.Structure):
+    pass
+
+
+ArrowSchemaReleaseCallback = ctypes.CFUNCTYPE(None, ctypes.POINTER(ArrowSchema))
+ArrowArrayReleaseCallback = ctypes.CFUNCTYPE(None, ctypes.POINTER(ArrowArray))
+
+ArrowSchema._fields_ = [
+    ("format", ctypes.c_char_p),
+    ("name", ctypes.c_char_p),
+    ("metadata", ctypes.c_char_p),
+    ("flags", ctypes.c_int64),
+    ("n_children", ctypes.c_int64),
+    ("children", ctypes.POINTER(ctypes.POINTER(ArrowSchema))),
+    ("dictionary", ctypes.POINTER(ArrowSchema)),
+    ("release", ctypes.c_void_p),
+    ("private_data", ctypes.c_void_p),
+]
+
+ArrowArray._fields_ = [
+    ("length", ctypes.c_int64),
+    ("null_count", ctypes.c_int64),
+    ("offset", ctypes.c_int64),
+    ("n_buffers", ctypes.c_int64),
+    ("n_children", ctypes.c_int64),
+    ("buffers", ctypes.POINTER(ctypes.c_void_p)),
+    ("children", ctypes.POINTER(ctypes.POINTER(ArrowArray))),
+    ("dictionary", ctypes.POINTER(ArrowArray)),
+    ("release", ctypes.c_void_p),
+    ("private_data", ctypes.c_void_p),
+]
+
+assert ctypes.sizeof(ArrowSchema) == 72
+assert ctypes.sizeof(ArrowArray) == 80
+
+# Registry keeping pinned C backing objects & CFUNCTYPE callbacks alive until release()
+_PINNED_ARROW_BACKINGS: Dict[int, Any] = {}
+_NEXT_ARROW_TOKEN = 1
+
+
+def _alloc_arrow_token(payload: Any) -> int:
+    global _NEXT_ARROW_TOKEN
+    tok = _NEXT_ARROW_TOKEN
+    _NEXT_ARROW_TOKEN += 1
+    _PINNED_ARROW_BACKINGS[tok] = payload
+    return tok
+
+
+@ArrowSchemaReleaseCallback
+def _py_release_arrow_schema(schema_ptr: ctypes.POINTER(ArrowSchema)) -> None:
+    if not schema_ptr:
+        return
+    schema = schema_ptr.contents
+    if not schema.release:
+        return
+    if schema.n_children > 0 and schema.children:
+        for i in range(schema.n_children):
+            child_ptr = schema.children[i]
+            if child_ptr and child_ptr.contents.release:
+                rel_fn = ArrowSchemaReleaseCallback(child_ptr.contents.release)
+                rel_fn(child_ptr)
+    if schema.dictionary and schema.dictionary.contents.release:
+        rel_fn = ArrowSchemaReleaseCallback(schema.dictionary.contents.release)
+        rel_fn(schema.dictionary)
+    token = schema.private_data
+    schema.release = None
+    schema.private_data = None
+    if token:
+        _PINNED_ARROW_BACKINGS.pop(int(token), None)
+
+
+@ArrowArrayReleaseCallback
+def _py_release_arrow_array(array_ptr: ctypes.POINTER(ArrowArray)) -> None:
+    if not array_ptr:
+        return
+    arr = array_ptr.contents
+    if not arr.release:
+        return
+    if arr.n_children > 0 and arr.children:
+        for i in range(arr.n_children):
+            child_ptr = arr.children[i]
+            if child_ptr and child_ptr.contents.release:
+                rel_fn = ArrowArrayReleaseCallback(child_ptr.contents.release)
+                rel_fn(child_ptr)
+    if arr.dictionary and arr.dictionary.contents.release:
+        rel_fn = ArrowArrayReleaseCallback(arr.dictionary.contents.release)
+        rel_fn(arr.dictionary)
+    token = arr.private_data
+    arr.release = None
+    arr.private_data = None
+    if token:
+        _PINNED_ARROW_BACKINGS.pop(int(token), None)
+
+
+_SCHEMA_RELEASE_ADDR = ctypes.cast(_py_release_arrow_schema, ctypes.c_void_p).value
+_ARRAY_RELEASE_ADDR = ctypes.cast(_py_release_arrow_array, ctypes.c_void_p).value
+
+
+def release_arrow_schema(schema: ArrowSchema) -> None:
+    if schema.release:
+        fn = ArrowSchemaReleaseCallback(schema.release)
+        fn(ctypes.byref(schema))
+
+
+def release_arrow_array(arr: ArrowArray) -> None:
+    if arr.release:
+        fn = ArrowArrayReleaseCallback(arr.release)
+        fn(ctypes.byref(arr))
+
+
+def make_arrow_schema(
+    fmt: str,
+    name: str = "",
+    *,
+    flags: int = 0,
+    children: Optional[List[ArrowSchema]] = None,
+) -> ArrowSchema:
+    fmt_b = fmt.encode("utf-8")
+    name_b = name.encode("utf-8") if name else b""
+    schema = ArrowSchema()
+    schema.format = fmt_b
+    schema.name = name_b
+    schema.metadata = None
+    schema.flags = flags
+    child_list = children or []
+    schema.n_children = len(child_list)
+    if child_list:
+        child_ptrs = (ctypes.POINTER(ArrowSchema) * len(child_list))(
+            *[ctypes.pointer(c) for c in child_list]
+        )
+        schema.children = child_ptrs
+    else:
+        child_ptrs = None
+        schema.children = None
+    schema.dictionary = None
+    schema.release = _SCHEMA_RELEASE_ADDR
+    schema.private_data = _alloc_arrow_token((fmt_b, name_b, child_list, child_ptrs))
+    return schema
+
+
+def make_arrow_array_from_buffer_addrs(
+    length: int,
+    buffer_addrs: Sequence[int],
+    *,
+    null_count: int = 0,
+    offset: int = 0,
+    children: Optional[List[ArrowArray]] = None,
+    keep_alive: Any = None,
+) -> ArrowArray:
+    """Constructs a zero-copy `ArrowArray` pointing directly to raw memory/mmap addresses."""
+    arr = ArrowArray()
+    arr.length = int(length)
+    arr.null_count = int(null_count)
+    arr.offset = int(offset)
+    arr.n_buffers = len(buffer_addrs)
+    if buffer_addrs:
+        buf_ptrs = (ctypes.c_void_p * len(buffer_addrs))(*[int(a) for a in buffer_addrs])
+        arr.buffers = ctypes.cast(buf_ptrs, ctypes.POINTER(ctypes.c_void_p))
+    else:
+        buf_ptrs = None
+        arr.buffers = None
+    child_list = children or []
+    arr.n_children = len(child_list)
+    if child_list:
+        child_ptrs = (ctypes.POINTER(ArrowArray) * len(child_list))(
+            *[ctypes.pointer(c) for c in child_list]
+        )
+        arr.children = child_ptrs
+    else:
+        child_ptrs = None
+        arr.children = None
+    arr.dictionary = None
+    arr.release = _ARRAY_RELEASE_ADDR
+    arr.private_data = _alloc_arrow_token((buf_ptrs, child_list, child_ptrs, keep_alive))
+    return arr
+
+
+def mmap_address(mm: Union[mmap.mmap, bytearray, memoryview], byte_offset: int = 0) -> int:
+    """Returns the native process virtual address of `mm[byte_offset]` without copying."""
+    if isinstance(mm, memoryview):
+        c_buf = (ctypes.c_uint8 * 1).from_buffer(mm, byte_offset)
+        addr = ctypes.addressof(c_buf)
+        del c_buf
+        return addr
+    mv = memoryview(mm)
+    c_buf = (ctypes.c_uint8 * 1).from_buffer(mv, byte_offset)
+    try:
+        return ctypes.addressof(c_buf)
+    finally:
+        del c_buf
+        mv.release()
+
+
+def make_arrow_f32_array_from_values(values: Sequence[float], *, offset: int = 0) -> ArrowArray:
+    arr_f32 = array.array("f", values)
+    addr, _count = arr_f32.buffer_info()
+    return make_arrow_array_from_buffer_addrs(
+        length=len(arr_f32) - offset,
+        buffer_addrs=[0, addr],
+        null_count=0,
+        offset=offset,
+        keep_alive=arr_f32,
+    )
+
+
+def make_arrow_i8_array_from_values(values: Sequence[int], *, offset: int = 0) -> ArrowArray:
+    arr_i8 = array.array("b", values)
+    addr, _count = arr_i8.buffer_info()
+    return make_arrow_array_from_buffer_addrs(
+        length=len(arr_i8) - offset,
+        buffer_addrs=[0, addr],
+        null_count=0,
+        offset=offset,
+        keep_alive=arr_i8,
+    )
+
+
+def make_arrow_fixed_size_list_f32(
+    values: Sequence[float],
+    num_rows: int,
+    dim: int,
+    *,
+    parent_offset: int = 0,
+    child_offset: int = 0,
+) -> ArrowArray:
+    arr_f32 = array.array("f", values)
+    addr, _count = arr_f32.buffer_info()
+    child = make_arrow_array_from_buffer_addrs(
+        length=len(arr_f32) - child_offset,
+        buffer_addrs=[0, addr],
+        null_count=0,
+        offset=child_offset,
+        keep_alive=arr_f32,
+    )
+    return make_arrow_array_from_buffer_addrs(
+        length=num_rows - parent_offset,
+        buffer_addrs=[0],
+        null_count=0,
+        offset=parent_offset,
+        children=[child],
+        keep_alive=child,
+    )
+
+
+# ============================================================================
+# REAL FLATBUFFERS BINARY BUILDER, VERIFIER & ZERO-COPY READER
+# ============================================================================
+
+class FlatBufferVerificationError(ValueError):
+    """Raised when FlatBuffers binary verification fails any bounds/alignment check."""
+
+
+class FlatBufferBuilder:
+    """Standard backwards-growing FlatBuffers binary builder."""
+
+    def __init__(self, initial_size: int = 256) -> None:
+        self._buf = bytearray(max(64, initial_size))
+        self._space = len(self._buf)
+        self._min_align = 1
+        self._vtables: List[int] = []
+        self._object_start = 0
+        self._slots: List[int] = []
+        self._nested = False
+
+    def _grow(self, needed: int) -> None:
+        old_len = len(self._buf)
+        used = old_len - self._space
+        new_len = old_len
+        while new_len - used < needed:
+            new_len *= 2
+        grown = bytearray(new_len)
+        grown[new_len - used :] = self._buf[self._space :]
+        self._buf = grown
+        self._space = new_len - used
+
+    def head(self) -> int:
+        return len(self._buf) - self._space
+
+    def _prep(self, size: int, additional_bytes: int) -> None:
+        if size > self._min_align:
+            self._min_align = size
+        align_size = ((~(len(self._buf) - self._space + additional_bytes)) + 1) & (size - 1)
+        needed = align_size + size + additional_bytes
+        if self._space < needed:
+            self._grow(needed)
+        if align_size > 0:
+            self._space -= align_size
+            self._buf[self._space : self._space + align_size] = b"\x00" * align_size
+
+    def _place_bytes(self, data: bytes) -> int:
+        n = len(data)
+        if self._space < n:
+            self._grow(n)
+        self._space -= n
+        self._buf[self._space : self._space + n] = data
+        return self.head()
+
+    def _place_u8(self, v: int) -> None:
+        self._prep(1, 0)
+        self._space -= 1
+        self._buf[self._space] = v & 0xFF
+
+    def _place_i8(self, v: int) -> None:
+        self._prep(1, 0)
+        self._space -= 1
+        struct.pack_into("<b", self._buf, self._space, v)
+
+    def _place_u16(self, v: int) -> None:
+        self._prep(2, 0)
+        self._space -= 2
+        struct.pack_into("<H", self._buf, self._space, v)
+
+    def _place_i16(self, v: int) -> None:
+        self._prep(2, 0)
+        self._space -= 2
+        struct.pack_into("<h", self._buf, self._space, v)
+
+    def _place_u32(self, v: int) -> None:
+        self._prep(4, 0)
+        self._space -= 4
+        struct.pack_into("<I", self._buf, self._space, v)
+
+    def _place_i32(self, v: int) -> None:
+        self._prep(4, 0)
+        self._space -= 4
+        struct.pack_into("<i", self._buf, self._space, v)
+
+    def _place_u64(self, v: int) -> None:
+        self._prep(8, 0)
+        self._space -= 8
+        struct.pack_into("<Q", self._buf, self._space, v)
+
+    def _place_i64(self, v: int) -> None:
+        self._prep(8, 0)
+        self._space -= 8
+        struct.pack_into("<q", self._buf, self._space, v)
+
+    def _place_f32(self, v: float) -> None:
+        self._prep(4, 0)
+        self._space -= 4
+        struct.pack_into("<f", self._buf, self._space, float(v))
+
+    def _place_offset(self, target_head: int) -> None:
+        self._prep(4, 0)
+        rel = self.head() - target_head + 4
+        self._space -= 4
+        struct.pack_into("<I", self._buf, self._space, rel)
+
+    def create_string(self, s: Union[str, bytes]) -> int:
+        if self._nested:
+            raise RuntimeError("Cannot create string while building table")
+        raw = s.encode("utf-8") if isinstance(s, str) else bytes(s)
+        self._prep(4, len(raw) + 1)
+        self._place_bytes(b"\x00")
+        self._place_bytes(raw)
+        self._place_u32(len(raw))
+        return self.head()
+
+    def create_f32_vector(self, values: Sequence[float]) -> int:
+        if self._nested:
+            raise RuntimeError("Cannot create vector while building table")
+        n = len(values)
+        self._prep(4, n * 4)
+        if n > 0:
+            packed = array.array("f", values).tobytes()
+            self._place_bytes(packed)
+        self._place_u32(n)
+        return self.head()
+
+    def create_i8_vector(self, values: Sequence[int]) -> int:
+        if self._nested:
+            raise RuntimeError("Cannot create vector while building table")
+        n = len(values)
+        self._prep(4, n)
+        if n > 0:
+            packed = array.array("b", values).tobytes()
+            self._place_bytes(packed)
+        self._place_u32(n)
+        return self.head()
+
+    def create_u32_vector(self, values: Sequence[int]) -> int:
+        if self._nested:
+            raise RuntimeError("Cannot create vector while building table")
+        n = len(values)
+        self._prep(4, n * 4)
+        if n > 0:
+            packed = array.array("I", values).tobytes()
+            self._place_bytes(packed)
+        self._place_u32(n)
+        return self.head()
+
+    def create_offset_vector(self, offsets: Sequence[int]) -> int:
+        if self._nested:
+            raise RuntimeError("Cannot create offset vector while building table")
+        n = len(offsets)
+        self._prep(4, n * 4)
+        for off in reversed(offsets):
+            self._place_offset(off)
+        self._place_u32(n)
+        return self.head()
+
+    def create_struct_vector(
+        self, struct_bytes_list: Sequence[bytes], elem_size: int, elem_align: int
+    ) -> int:
+        if self._nested:
+            raise RuntimeError("Cannot create struct vector while building table")
+        n = len(struct_bytes_list)
+        total = n * elem_size
+        self._prep(max(4, elem_align), total)
+        if elem_align > 4 and total > 0:
+            # Ensure data area starts aligned to elem_align before writing length u32
+            cur_after_data = self.head() + total
+            pad = ((-cur_after_data) & (elem_align - 1))
+            if pad > 0:
+                if self._space < pad:
+                    self._grow(pad)
+                self._space -= pad
+                self._buf[self._space : self._space + pad] = b"\x00" * pad
+        for raw in reversed(struct_bytes_list):
+            if len(raw) != elem_size:
+                raise ValueError(f"Expected {elem_size} bytes per struct, got {len(raw)}")
+            self._place_bytes(raw)
+        self._place_u32(n)
+        return self.head()
+
+    def start_table(self, num_fields: int) -> None:
+        if self._nested:
+            raise RuntimeError("Nested start_table not allowed")
+        self._nested = True
+        self._slots = [0] * num_fields
+        self._object_start = self.head()
+
+    def add_u8(self, slot: int, val: int, default: int = 0) -> None:
+        if val != default:
+            self._place_u8(val)
+            self._slots[slot] = self.head()
+
+    def add_i16(self, slot: int, val: int, default: int = 0) -> None:
+        if val != default:
+            self._place_i16(val)
+            self._slots[slot] = self.head()
+
+    def add_u16(self, slot: int, val: int, default: int = 0) -> None:
+        if val != default:
+            self._place_u16(val)
+            self._slots[slot] = self.head()
+
+    def add_i32(self, slot: int, val: int, default: int = 0) -> None:
+        if val != default:
+            self._place_i32(val)
+            self._slots[slot] = self.head()
+
+    def add_u32(self, slot: int, val: int, default: int = 0) -> None:
+        if val != default:
+            self._place_u32(val)
+            self._slots[slot] = self.head()
+
+    def add_i64(self, slot: int, val: int, default: int = 0) -> None:
+        if val != default:
+            self._place_i64(val)
+            self._slots[slot] = self.head()
+
+    def add_u64(self, slot: int, val: int, default: int = 0) -> None:
+        if val != default:
+            self._place_u64(val)
+            self._slots[slot] = self.head()
+
+    def add_offset(self, slot: int, off: Optional[int]) -> None:
+        if off:
+            self._place_offset(off)
+            self._slots[slot] = self.head()
+
+    def end_table(self, *, vtable_after_table: bool = False) -> int:
+        if not self._nested:
+            raise RuntimeError("end_table without start_table")
+        # Write placeholder soffset
+        self._place_i32(0)
+        table_head = self.head()
+        table_size = table_head - self._object_start
+
+        # Trim trailing empty vtable slots
+        used_slots = len(self._slots)
+        while used_slots > 0 and self._slots[used_slots - 1] == 0:
+            used_slots -= 1
+
+        vtable_entries = [0] * used_slots
+        for i in range(used_slots):
+            if self._slots[i] != 0:
+                vtable_entries[i] = table_head - self._slots[i]
+
+        vtable_len = 4 + 2 * used_slots
+        if not vtable_after_table:
+            # Standard FlatBuffers placement: vtable right before table (positive soffset)
+            for val in reversed(vtable_entries):
+                self._place_u16(val)
+            self._place_u16(table_size)
+            self._place_u16(vtable_len)
+            vtable_head = self.head()
+            soffset = vtable_head - table_head
+            struct.pack_into(
+                "<i", self._buf, len(self._buf) - table_head, soffset
+            )
+        else:
+            # Negative soffset test placement: emit vtable at an address > table_pos
+            # In backwards layout, higher buffer address == smaller head().
+            # We append vtable bytes at the very end (after existing data) by shifting
+            # or emitting after table_head via a temporary suffix only at root finish.
+            # Simpler: put a 2-byte aligned vtable AFTER the table in final byte order
+            # by placing it BEFORE calling finish with negative soffset marker.
+            raise ValueError("Use build_hgbf_with_negative_soffset() for negative vtable layout")
+
+        self._nested = False
+        self._slots = []
+        return table_head
+
+    def finish(self, root_table: int, file_identifier: Optional[bytes] = None) -> bytes:
+        if file_identifier is not None:
+            if len(file_identifier) != 4:
+                raise ValueError("FlatBuffers file identifier must be 4 bytes")
+            self._prep(max(4, self._min_align), 8)
+            self._place_bytes(file_identifier)
+        else:
+            self._prep(max(4, self._min_align), 4)
+        self._place_offset(root_table)
+        return bytes(self._buf[self._space :])
+
+
+class HgbFlatBufferTable:
+    """Zero-copy FlatBuffers table view backed by `bytes` / `memoryview` / `mmap`."""
+
+    def __init__(self, buf: Union[bytes, bytearray, memoryview, mmap.mmap], table_pos: int) -> None:
+        self.buf = buf
+        self.table_pos = table_pos
+        soff = struct.unpack_from("<i", buf, table_pos)[0]
+        self.vtable_pos = table_pos - soff
+        self.vtable_len, self.table_len = struct.unpack_from("<HH", buf, self.vtable_pos)
+
+    def field_offset(self, field_id: int) -> int:
+        slot = 4 + 2 * field_id
+        if slot >= self.vtable_len:
+            return 0
+        rel = struct.unpack_from("<H", self.buf, self.vtable_pos + slot)[0]
+        return 0 if rel == 0 else self.table_pos + rel
+
+    def get_u16(self, field_id: int, default: int = 0) -> int:
+        off = self.field_offset(field_id)
+        return default if off == 0 else struct.unpack_from("<H", self.buf, off)[0]
+
+    def get_i16(self, field_id: int, default: int = 0) -> int:
+        off = self.field_offset(field_id)
+        return default if off == 0 else struct.unpack_from("<h", self.buf, off)[0]
+
+    def get_u32(self, field_id: int, default: int = 0) -> int:
+        off = self.field_offset(field_id)
+        return default if off == 0 else struct.unpack_from("<I", self.buf, off)[0]
+
+    def get_i32(self, field_id: int, default: int = 0) -> int:
+        off = self.field_offset(field_id)
+        return default if off == 0 else struct.unpack_from("<i", self.buf, off)[0]
+
+    def get_u64(self, field_id: int, default: int = 0) -> int:
+        off = self.field_offset(field_id)
+        return default if off == 0 else struct.unpack_from("<Q", self.buf, off)[0]
+
+    def get_i64(self, field_id: int, default: int = 0) -> int:
+        off = self.field_offset(field_id)
+        return default if off == 0 else struct.unpack_from("<q", self.buf, off)[0]
+
+    def get_u8(self, field_id: int, default: int = 0) -> int:
+        off = self.field_offset(field_id)
+        return default if off == 0 else struct.unpack_from("<B", self.buf, off)[0]
+
+    def get_string(self, field_id: int, default: str = "") -> str:
+        off = self.field_offset(field_id)
+        if off == 0:
+            return default
+        rel = struct.unpack_from("<I", self.buf, off)[0]
+        str_pos = off + rel
+        str_len = struct.unpack_from("<I", self.buf, str_pos)[0]
+        raw = bytes(self.buf[str_pos + 4 : str_pos + 4 + str_len])
+        return raw.decode("utf-8")
+
+    def get_vector_memoryview(self, field_id: int, fmt: str, elem_size: int) -> Optional[memoryview]:
+        """Returns a zero-copy typed `memoryview` over a FlatBuffers vector field."""
+        off = self.field_offset(field_id)
+        if off == 0:
+            return None
+        rel = struct.unpack_from("<I", self.buf, off)[0]
+        vec_pos = off + rel
+        count = struct.unpack_from("<I", self.buf, vec_pos)[0]
+        data_start = vec_pos + 4
+        data_end = data_start + count * elem_size
+        mv = memoryview(self.buf)[data_start:data_end]
+        return mv.cast(fmt)
+
+    def get_table(self, field_id: int) -> Optional["HgbFlatBufferTable"]:
+        off = self.field_offset(field_id)
+        if off == 0:
+            return None
+        rel = struct.unpack_from("<I", self.buf, off)[0]
+        return HgbFlatBufferTable(self.buf, off + rel)
+
+    def get_struct_vector_slices(self, field_id: int, elem_size: int) -> List[bytes]:
+        off = self.field_offset(field_id)
+        if off == 0:
+            return []
+        rel = struct.unpack_from("<I", self.buf, off)[0]
+        vec_pos = off + rel
+        count = struct.unpack_from("<I", self.buf, vec_pos)[0]
+        base = vec_pos + 4
+        return [
+            bytes(self.buf[base + i * elem_size : base + (i + 1) * elem_size])
+            for i in range(count)
+        ]
+
+    def get_table_vector(self, field_id: int) -> List["HgbFlatBufferTable"]:
+        off = self.field_offset(field_id)
+        if off == 0:
+            return []
+        rel = struct.unpack_from("<I", self.buf, off)[0]
+        vec_pos = off + rel
+        count = struct.unpack_from("<I", self.buf, vec_pos)[0]
+        out: List[HgbFlatBufferTable] = []
+        for i in range(count):
+            elem_off_pos = vec_pos + 4 + i * 4
+            elem_rel = struct.unpack_from("<I", self.buf, elem_off_pos)[0]
+            out.append(HgbFlatBufferTable(self.buf, elem_off_pos + elem_rel))
+        return out
+
+
+class FlatBufferVerifier:
+    """Strict bounds-checked FlatBuffers binary verifier."""
+
+    MAX_DEPTH = 64
+
+    def __init__(
+        self,
+        buf: Union[bytes, bytearray, memoryview, mmap.mmap],
+        *,
+        file_identifier: Optional[bytes] = HGB_FLATBUF_FILE_IDENTIFIER,
+    ) -> None:
+        self.buf = buf
+        self.length = len(buf)
+        self.file_identifier = file_identifier
+        self.min_offset = 8 if file_identifier is not None else 4
+
+    def verify_root(self) -> HgbFlatBufferTable:
+        min_hdr = 12 if self.file_identifier is not None else 8
+        if self.length < min_hdr:
+            raise FlatBufferVerificationError(
+                f"FlatBuffer truncated: len={self.length} < {min_hdr}"
+            )
+        if self.file_identifier is not None:
+            ident = bytes(self.buf[4:8])
+            if ident != self.file_identifier:
+                raise FlatBufferVerificationError(
+                    f"FlatBuffer file identifier mismatch: expected {self.file_identifier!r}, got {ident!r}"
+                )
+        root_off = struct.unpack_from("<I", self.buf, 0)[0]
+        if root_off < self.min_offset or root_off + 4 > self.length or (root_off % 4) != 0:
+            raise FlatBufferVerificationError(
+                f"Invalid root table offset {root_off} for len={self.length}"
+            )
+        self.verify_table_header(root_off, depth=0)
+        return HgbFlatBufferTable(self.buf, root_off)
+
+    def verify_table_header(self, table_pos: int, *, depth: int = 0) -> Tuple[int, int, int]:
+        if depth > self.MAX_DEPTH:
+            raise FlatBufferVerificationError("FlatBuffer recursion depth exceeded")
+        if table_pos < self.min_offset or table_pos + 4 > self.length or (table_pos % 4) != 0:
+            raise FlatBufferVerificationError(f"Invalid table offset {table_pos}")
+
+        soff = struct.unpack_from("<i", self.buf, table_pos)[0]
+        if soff == 0:
+            raise FlatBufferVerificationError("Zero vtable soffset")
+
+        # Supports both positive and negative i32 soffsets!
+        vtable_pos = table_pos - soff
+        if vtable_pos < self.min_offset or vtable_pos + 4 > self.length or (vtable_pos % 2) != 0:
+            raise FlatBufferVerificationError(
+                f"Out-of-bounds/unaligned vtable_pos={vtable_pos} (table_pos={table_pos}, soff={soff})"
+            )
+
+        vtable_len, table_len = struct.unpack_from("<HH", self.buf, vtable_pos)
+        if vtable_len < 4 or (vtable_len % 2) != 0 or vtable_pos + vtable_len > self.length:
+            raise FlatBufferVerificationError(
+                f"Invalid vtable_len={vtable_len} at {vtable_pos} (buf_len={self.length})"
+            )
+        if table_len < 4 or table_pos + table_len > self.length:
+            raise FlatBufferVerificationError(
+                f"Invalid table_len={table_len} at {table_pos} (buf_len={self.length})"
+            )
+        if not (vtable_pos + vtable_len <= table_pos or vtable_pos >= table_pos + table_len):
+            raise FlatBufferVerificationError(
+                f"VTable [{vtable_pos}..{vtable_pos+vtable_len}) overlaps table [{table_pos}..{table_pos+table_len})"
+            )
+
+        for slot_off in range(4, vtable_len, 2):
+            f_off = struct.unpack_from("<H", self.buf, vtable_pos + slot_off)[0]
+            if f_off != 0 and (f_off < 4 or f_off >= table_len):
+                raise FlatBufferVerificationError(
+                    f"VTable slot offset {f_off} out of table bounds [4, {table_len})"
+                )
+
+        return vtable_pos, vtable_len, table_len
+
+    def _get_verified_field_pos(
+        self, table_pos: int, vtable_pos: int, vtable_len: int, table_len: int, field_id: int, size: int, align: int
+    ) -> Optional[int]:
+        slot = 4 + 2 * field_id
+        if slot >= vtable_len:
+            return None
+        f_off = struct.unpack_from("<H", self.buf, vtable_pos + slot)[0]
+        if f_off == 0:
+            return None
+        if f_off < 4 or f_off + size > table_len:
+            raise FlatBufferVerificationError(
+                f"Field {field_id} offset {f_off} size {size} exceeds table_len {table_len}"
+            )
+        pos = table_pos + f_off
+        if (pos % align) != 0:
+            raise FlatBufferVerificationError(f"Field {field_id} at {pos} misaligned for {align}")
+        return pos
+
+    def verify_scalar(
+        self, table_pos: int, vtable_pos: int, vtable_len: int, table_len: int, field_id: int, size: int, align: int
+    ) -> None:
+        self._get_verified_field_pos(table_pos, vtable_pos, vtable_len, table_len, field_id, size, align)
+
+    def verify_string(
+        self, table_pos: int, vtable_pos: int, vtable_len: int, table_len: int, field_id: int
+    ) -> None:
+        pos = self._get_verified_field_pos(table_pos, vtable_pos, vtable_len, table_len, field_id, 4, 4)
+        if pos is None:
+            return
+        rel = struct.unpack_from("<I", self.buf, pos)[0]
+        if rel < 4:
+            raise FlatBufferVerificationError(f"String field {field_id} invalid rel={rel}")
+        str_pos = pos + rel
+        if str_pos + 4 > self.length or (str_pos % 4) != 0:
+            raise FlatBufferVerificationError(f"String header out of bounds at {str_pos}")
+        str_len = struct.unpack_from("<I", self.buf, str_pos)[0]
+        end = str_pos + 4 + str_len + 1
+        if end > self.length:
+            raise FlatBufferVerificationError(f"String payload truncated: end={end} > {self.length}")
+        if self.buf[str_pos + 4 + str_len] != 0:
+            raise FlatBufferVerificationError("FlatBuffers string missing trailing NUL byte")
+        try:
+            bytes(self.buf[str_pos + 4 : str_pos + 4 + str_len]).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise FlatBufferVerificationError(f"Invalid UTF-8 string in field {field_id}: {exc}") from exc
+
+    def verify_vector(
+        self,
+        table_pos: int,
+        vtable_pos: int,
+        vtable_len: int,
+        table_len: int,
+        field_id: int,
+        elem_size: int,
+        elem_align: int,
+    ) -> Optional[Tuple[int, int]]:
+        pos = self._get_verified_field_pos(table_pos, vtable_pos, vtable_len, table_len, field_id, 4, 4)
+        if pos is None:
+            return None
+        rel = struct.unpack_from("<I", self.buf, pos)[0]
+        if rel < 4:
+            raise FlatBufferVerificationError(f"Vector field {field_id} invalid rel={rel}")
+        vec_pos = pos + rel
+        if vec_pos + 4 > self.length or (vec_pos % 4) != 0:
+            raise FlatBufferVerificationError(f"Vector header out of bounds at {vec_pos}")
+        count = struct.unpack_from("<I", self.buf, vec_pos)[0]
+        data_start = vec_pos + 4
+        if (data_start % elem_align) != 0:
+            raise FlatBufferVerificationError(f"Vector elements misaligned at {data_start} for {elem_align}")
+        data_end = data_start + count * elem_size
+        if data_end > self.length:
+            raise FlatBufferVerificationError(
+                f"Vector payload truncated: end={data_end} > {self.length}"
+            )
+        return data_start, count
+
+
+@dataclass(frozen=True)
+class AstVectorEnvelope:
+    symbol_name: str
+    file_path: str
+    dim: int
+    num_vectors: int
+    vectors: Sequence[float]
+    flags: int = 0
+    timestamp_ns: int = 0
+    frame_kind: int = HGB_FRAME_KIND_AST_VECTOR
+
+
+@dataclass(frozen=True)
+class TensorWeightFrame:
+    layer_name: str
+    rows: int
+    cols: int
+    weights_i8: Sequence[int]
+    scales_f32: Sequence[float]
+    checksum: int = 0
+    quant_mode: int = 1
+
+
+@dataclass(frozen=True)
+class TelemetryFrame:
+    span_name: str
+    trace_id_hi: int
+    trace_id_lo: int
+    timestamp_ns: int
+    metrics_f32: Sequence[float]
+    status_code: int = 0
+    service_name: str = "hgb-otel"
+
+
+def build_ast_vector_envelope(env: AstVectorEnvelope) -> bytes:
+    fbb = FlatBufferBuilder(256 + len(env.vectors) * 4)
+    sym_off = fbb.create_string(env.symbol_name)
+    path_off = fbb.create_string(env.file_path)
+    vec_off = fbb.create_f32_vector(env.vectors)
+    fbb.start_table(8)
+    fbb.add_offset(0, sym_off)
+    fbb.add_offset(1, path_off)
+    fbb.add_u32(2, env.dim)
+    fbb.add_u32(3, env.num_vectors)
+    fbb.add_offset(4, vec_off)
+    fbb.add_u32(5, env.flags)
+    fbb.add_u64(6, env.timestamp_ns)
+    fbb.add_u16(7, env.frame_kind)
+    root = fbb.end_table()
+    return fbb.finish(root, HGB_FLATBUF_FILE_IDENTIFIER)
+
+
+def build_ast_vector_envelope_negative_soffset(env: AstVectorEnvelope) -> bytes:
+    """Builds a valid `"HGBF"` FlatBuffer where the vtable sits AFTER the root table (soffset < 0)."""
+    # Build standard buffer first, then relocate root table's vtable to the tail with negative soffset.
+    std = bytearray(build_ast_vector_envelope(env))
+    root_off = struct.unpack_from("<I", std, 0)[0]
+    soff = struct.unpack_from("<i", std, root_off)[0]
+    vt_pos = root_off - soff
+    vt_len, tbl_len = struct.unpack_from("<HH", std, vt_pos)
+    vt_bytes = bytes(std[vt_pos : vt_pos + vt_len])
+    # Zero old vtable (proving reader uses new negative soffset) and append vtable at 2-byte aligned tail
+    std[vt_pos : vt_pos + vt_len] = b"\x00" * vt_len
+    if len(std) % 2 != 0:
+        std.append(0)
+    new_vt_pos = len(std)
+    std.extend(vt_bytes)
+    new_soff = root_off - new_vt_pos  # strictly negative!
+    assert new_soff < 0
+    struct.pack_into("<i", std, root_off, new_soff)
+    return bytes(std)
+
+
+def build_tensor_weight_frame(frame: TensorWeightFrame) -> bytes:
+    fbb = FlatBufferBuilder(256 + len(frame.weights_i8) + len(frame.scales_f32) * 4)
+    layer_off = fbb.create_string(frame.layer_name)
+    w_off = fbb.create_i8_vector(frame.weights_i8)
+    s_off = fbb.create_f32_vector(frame.scales_f32)
+    fbb.start_table(7)
+    fbb.add_offset(0, layer_off)
+    fbb.add_u32(1, frame.rows)
+    fbb.add_u32(2, frame.cols)
+    fbb.add_offset(3, w_off)
+    fbb.add_offset(4, s_off)
+    fbb.add_u64(5, frame.checksum)
+    fbb.add_u32(6, frame.quant_mode)
+    root = fbb.end_table()
+    return fbb.finish(root, HGB_FLATBUF_FILE_IDENTIFIER)
+
+
+def build_telemetry_frame(frame: TelemetryFrame) -> bytes:
+    fbb = FlatBufferBuilder(256 + len(frame.metrics_f32) * 4)
+    span_off = fbb.create_string(frame.span_name)
+    vec_off = fbb.create_f32_vector(frame.metrics_f32)
+    svc_off = fbb.create_string(frame.service_name)
+    fbb.start_table(7)
+    fbb.add_offset(0, span_off)
+    fbb.add_u64(1, frame.trace_id_hi)
+    fbb.add_u64(2, frame.trace_id_lo)
+    fbb.add_u64(3, frame.timestamp_ns)
+    fbb.add_offset(4, vec_off)
+    fbb.add_i32(5, frame.status_code)
+    fbb.add_offset(6, svc_off)
+    root = fbb.end_table()
+    return fbb.finish(root, HGB_FLATBUF_FILE_IDENTIFIER)
+
+
+def verify_and_read_ast_vector_envelope(
+    buf: Union[bytes, bytearray, memoryview, mmap.mmap]
+) -> Tuple[AstVectorEnvelope, Optional[memoryview]]:
+    verifier = FlatBufferVerifier(buf, file_identifier=HGB_FLATBUF_FILE_IDENTIFIER)
+    tbl = verifier.verify_root()
+    vt, vl, tl = verifier.verify_table_header(tbl.table_pos)
+    verifier.verify_string(tbl.table_pos, vt, vl, tl, 0)
+    verifier.verify_string(tbl.table_pos, vt, vl, tl, 1)
+    verifier.verify_scalar(tbl.table_pos, vt, vl, tl, 2, 4, 4)
+    verifier.verify_scalar(tbl.table_pos, vt, vl, tl, 3, 4, 4)
+    verifier.verify_vector(tbl.table_pos, vt, vl, tl, 4, 4, 4)
+    verifier.verify_scalar(tbl.table_pos, vt, vl, tl, 5, 4, 4)
+    verifier.verify_scalar(tbl.table_pos, vt, vl, tl, 6, 8, 8)
+    verifier.verify_scalar(tbl.table_pos, vt, vl, tl, 7, 2, 2)
+
+    mv_f32 = tbl.get_vector_memoryview(4, "f", 4)
+    env = AstVectorEnvelope(
+        symbol_name=tbl.get_string(0),
+        file_path=tbl.get_string(1),
+        dim=tbl.get_u32(2),
+        num_vectors=tbl.get_u32(3),
+        vectors=list(mv_f32) if mv_f32 is not None else [],
+        flags=tbl.get_u32(5),
+        timestamp_ns=tbl.get_u64(6),
+        frame_kind=tbl.get_u16(7, HGB_FRAME_KIND_AST_VECTOR),
+    )
+    return env, mv_f32
+
+
+def verify_and_read_tensor_weight_frame(
+    buf: Union[bytes, bytearray, memoryview, mmap.mmap]
+) -> Tuple[TensorWeightFrame, Optional[memoryview], Optional[memoryview]]:
+    verifier = FlatBufferVerifier(buf, file_identifier=HGB_FLATBUF_FILE_IDENTIFIER)
+    tbl = verifier.verify_root()
+    vt, vl, tl = verifier.verify_table_header(tbl.table_pos)
+    verifier.verify_string(tbl.table_pos, vt, vl, tl, 0)
+    verifier.verify_scalar(tbl.table_pos, vt, vl, tl, 1, 4, 4)
+    verifier.verify_scalar(tbl.table_pos, vt, vl, tl, 2, 4, 4)
+    verifier.verify_vector(tbl.table_pos, vt, vl, tl, 3, 1, 1)
+    verifier.verify_vector(tbl.table_pos, vt, vl, tl, 4, 4, 4)
+    verifier.verify_scalar(tbl.table_pos, vt, vl, tl, 5, 8, 8)
+    verifier.verify_scalar(tbl.table_pos, vt, vl, tl, 6, 4, 4)
+
+    mv_w = tbl.get_vector_memoryview(3, "b", 1)
+    mv_s = tbl.get_vector_memoryview(4, "f", 4)
+    frame = TensorWeightFrame(
+        layer_name=tbl.get_string(0),
+        rows=tbl.get_u32(1),
+        cols=tbl.get_u32(2),
+        weights_i8=list(mv_w) if mv_w is not None else [],
+        scales_f32=list(mv_s) if mv_s is not None else [],
+        checksum=tbl.get_u64(5),
+        quant_mode=tbl.get_u32(6, 1),
+    )
+    return frame, mv_w, mv_s
+
+
+def verify_and_read_telemetry_frame(
+    buf: Union[bytes, bytearray, memoryview, mmap.mmap]
+) -> Tuple[TelemetryFrame, Optional[memoryview]]:
+    verifier = FlatBufferVerifier(buf, file_identifier=HGB_FLATBUF_FILE_IDENTIFIER)
+    tbl = verifier.verify_root()
+    vt, vl, tl = verifier.verify_table_header(tbl.table_pos)
+    verifier.verify_string(tbl.table_pos, vt, vl, tl, 0)
+    verifier.verify_scalar(tbl.table_pos, vt, vl, tl, 1, 8, 8)
+    verifier.verify_scalar(tbl.table_pos, vt, vl, tl, 2, 8, 8)
+    verifier.verify_scalar(tbl.table_pos, vt, vl, tl, 3, 8, 8)
+    verifier.verify_vector(tbl.table_pos, vt, vl, tl, 4, 4, 4)
+    verifier.verify_scalar(tbl.table_pos, vt, vl, tl, 5, 4, 4)
+    verifier.verify_string(tbl.table_pos, vt, vl, tl, 6)
+
+    mv_f32 = tbl.get_vector_memoryview(4, "f", 4)
+    frame = TelemetryFrame(
+        span_name=tbl.get_string(0),
+        trace_id_hi=tbl.get_u64(1),
+        trace_id_lo=tbl.get_u64(2),
+        timestamp_ns=tbl.get_u64(3),
+        metrics_f32=list(mv_f32) if mv_f32 is not None else [],
+        status_code=tbl.get_i32(5),
+        service_name=tbl.get_string(6, "hgb-otel"),
+    )
+    return frame, mv_f32
+
+
+# ============================================================================
+# APACHE ARROW IPC ENCAPSULATED STREAMING BUILDER & ZERO-COPY MMAP READER
+# ============================================================================
+
+@dataclass(frozen=True)
+class ArrowIpcFieldSpec:
+    name: str
+    kind: str  # "f32", "i8", "u32", "utf8", "fixed_list_f32", "fixed_list_i8"
+    list_size: int = 0
+    nullable: bool = False
+
+
+@dataclass(frozen=True)
+class ArrowIpcBufferSlice:
+    offset: int
+    length: int
+
+
+@dataclass(frozen=True)
+class ArrowIpcFieldNode:
+    length: int
+    null_count: int
+
+
+def _build_arrow_field_fb(fbb: FlatBufferBuilder, spec: ArrowIpcFieldSpec) -> int:
+    if spec.kind == "f32":
+        fbb.start_table(1)
+        fbb.add_i16(0, ARROW_PRECISION_SINGLE, default=-1)
+        t_off = fbb.end_table()
+        t_type = ARROW_TYPE_FLOATING_POINT
+        children_vec = None
+    elif spec.kind == "i8":
+        fbb.start_table(2)
+        fbb.add_i32(0, 8, default=0)
+        fbb.add_u8(1, 1, default=0)
+        t_off = fbb.end_table()
+        t_type = ARROW_TYPE_INT
+        children_vec = None
+    elif spec.kind == "u32":
+        fbb.start_table(2)
+        fbb.add_i32(0, 32, default=0)
+        fbb.add_u8(1, 0, default=1)
+        t_off = fbb.end_table()
+        t_type = ARROW_TYPE_INT
+        children_vec = None
+    elif spec.kind == "utf8":
+        fbb.start_table(0)
+        t_off = fbb.end_table()
+        t_type = ARROW_TYPE_UTF8
+        children_vec = None
+    elif spec.kind in ("fixed_list_f32", "fixed_list_i8"):
+        child_kind = "f32" if spec.kind == "fixed_list_f32" else "i8"
+        child_off = _build_arrow_field_fb(
+            fbb, ArrowIpcFieldSpec("item", child_kind, nullable=False)
+        )
+        children_vec = fbb.create_offset_vector([child_off])
+        fbb.start_table(1)
+        fbb.add_i32(0, spec.list_size, default=0)
+        t_off = fbb.end_table()
+        t_type = ARROW_TYPE_FIXED_SIZE_LIST
+    else:
+        raise ValueError(f"Unsupported Arrow IPC field kind: {spec.kind}")
+
+    name_off = fbb.create_string(spec.name)
+    fbb.start_table(7)
+    fbb.add_offset(0, name_off)
+    fbb.add_u8(1, 1 if spec.nullable else 0, default=0)
+    fbb.add_u8(2, t_type, default=0)
+    fbb.add_offset(3, t_off)
+    if children_vec is not None:
+        fbb.add_offset(5, children_vec)
+    return fbb.end_table()
+
+
+def encode_arrow_ipc_schema_message(fields: Sequence[ArrowIpcFieldSpec]) -> bytes:
+    fbb = FlatBufferBuilder(512)
+    field_offs = [_build_arrow_field_fb(fbb, f) for f in fields]
+    fields_vec = fbb.create_offset_vector(field_offs)
+    fbb.start_table(4)
+    fbb.add_i16(0, ARROW_ENDIANNESS_LITTLE, default=-1)
+    fbb.add_offset(1, fields_vec)
+    schema_off = fbb.end_table()
+
+    fbb.start_table(5)
+    fbb.add_i16(0, ARROW_METADATA_VERSION_V5, default=-1)
+    fbb.add_u8(1, ARROW_MESSAGE_HEADER_SCHEMA, default=0)
+    fbb.add_offset(2, schema_off)
+    fbb.add_i64(3, 0, default=-1)
+    msg_off = fbb.end_table()
+    fb = fbb.finish(msg_off, file_identifier=None)
+
+    padded_meta_len = align_up(8 + len(fb), ARROW_IPC_ALIGNMENT) - 8
+    pad = padded_meta_len - len(fb)
+    return ARROW_IPC_CONTINUATION_TOKEN + struct.pack("<i", padded_meta_len) + fb + (b"\x00" * pad)
+
+
+def encode_arrow_ipc_record_batch(
+    fields: Sequence[ArrowIpcFieldSpec],
+    columns: Sequence[Any],
+    num_rows: int,
+    *,
+    validity_bitmaps: Optional[Sequence[Optional[bytes]]] = None,
+) -> bytes:
+    """Encodes a 64-byte aligned encapsulated Arrow IPC RecordBatch Message + body."""
+    if len(fields) != len(columns):
+        raise ValueError("Field count must match column count")
+
+    nodes: List[ArrowIpcFieldNode] = []
+    body_chunks: List[bytes] = []
+    buffers_meta: List[ArrowIpcBufferSlice] = []
+    cursor = 0
+
+    def append_buf(raw: bytes) -> None:
+        nonlocal cursor
+        padded_len = align_up(len(raw), ARROW_IPC_ALIGNMENT) if len(raw) > 0 else 0
+        buffers_meta.append(ArrowIpcBufferSlice(offset=cursor, length=len(raw)))
+        if len(raw) > 0:
+            body_chunks.append(raw)
+            pad = padded_len - len(raw)
+            if pad > 0:
+                body_chunks.append(b"\x00" * pad)
+            cursor += padded_len
+
+    for idx, (spec, col) in enumerate(zip(fields, columns)):
+        v_bmp = validity_bitmaps[idx] if validity_bitmaps else None
+        if v_bmp is not None:
+            null_cnt = sum(
+                1 for r in range(num_rows) if ((v_bmp[r >> 3] >> (r & 7)) & 1) == 0
+            )
+            append_buf(v_bmp)
+        else:
+            null_cnt = 0
+            # Emit packed all-valid bitmap when rows > 0 for explicit validity coverage
+            if num_rows > 0:
+                nbytes = (num_rows + 7) // 8
+                bmp = bytearray([0xFF] * nbytes)
+                rem = num_rows & 7
+                if rem != 0:
+                    bmp[-1] = (1 << rem) - 1
+                append_buf(bytes(bmp))
+            else:
+                append_buf(b"")
+
+        if spec.kind == "f32":
+            nodes.append(ArrowIpcFieldNode(length=num_rows, null_count=null_cnt))
+            raw = array.array("f", col).tobytes()
+            append_buf(raw)
+        elif spec.kind == "i8":
+            nodes.append(ArrowIpcFieldNode(length=num_rows, null_count=null_cnt))
+            raw = array.array("b", col).tobytes()
+            append_buf(raw)
+        elif spec.kind == "u32":
+            nodes.append(ArrowIpcFieldNode(length=num_rows, null_count=null_cnt))
+            raw = array.array("I", col).tobytes()
+            append_buf(raw)
+        elif spec.kind == "utf8":
+            nodes.append(ArrowIpcFieldNode(length=num_rows, null_count=null_cnt))
+            offsets = [0]
+            data_parts: List[bytes] = []
+            running = 0
+            for s in col:
+                b = s.encode("utf-8") if isinstance(s, str) else bytes(s)
+                data_parts.append(b)
+                running += len(b)
+                offsets.append(running)
+            append_buf(array.array("i", offsets).tobytes())
+            append_buf(b"".join(data_parts))
+        elif spec.kind in ("fixed_list_f32", "fixed_list_i8"):
+            nodes.append(ArrowIpcFieldNode(length=num_rows, null_count=null_cnt))
+            child_len = num_rows * spec.list_size
+            nodes.append(ArrowIpcFieldNode(length=child_len, null_count=0))
+            append_buf(b"")  # child validity bitmap empty (non-null)
+            fmt = "f" if spec.kind == "fixed_list_f32" else "b"
+            append_buf(array.array(fmt, col).tobytes())
+        else:
+            raise ValueError(f"Unsupported Arrow IPC column kind: {spec.kind}")
+
+    body = b"".join(body_chunks)
+
+    fbb = FlatBufferBuilder(512 + len(buffers_meta) * 16)
+    node_structs = [struct.pack("<qq", n.length, n.null_count) for n in nodes]
+    buf_structs = [struct.pack("<qq", b.offset, b.length) for b in buffers_meta]
+    nodes_vec = fbb.create_struct_vector(node_structs, 16, 8)
+    bufs_vec = fbb.create_struct_vector(buf_structs, 16, 8)
+
+    fbb.start_table(5)
+    fbb.add_i64(0, num_rows, default=-1)
+    fbb.add_offset(1, nodes_vec)
+    fbb.add_offset(2, bufs_vec)
+    rb_off = fbb.end_table()
+
+    fbb.start_table(5)
+    fbb.add_i16(0, ARROW_METADATA_VERSION_V5, default=-1)
+    fbb.add_u8(1, ARROW_MESSAGE_HEADER_RECORD_BATCH, default=0)
+    fbb.add_offset(2, rb_off)
+    fbb.add_i64(3, len(body), default=-1)
+    msg_off = fbb.end_table()
+    fb = fbb.finish(msg_off, file_identifier=None)
+
+    padded_meta_len = align_up(8 + len(fb), ARROW_IPC_ALIGNMENT) - 8
+    pad = padded_meta_len - len(fb)
+    return (
+        ARROW_IPC_CONTINUATION_TOKEN
+        + struct.pack("<i", padded_meta_len)
+        + fb
+        + (b"\x00" * pad)
+        + body
+    )
+
+
+def build_arrow_ipc_stream(
+    fields: Sequence[ArrowIpcFieldSpec],
+    columns: Sequence[Any],
+    num_rows: int,
+    *,
+    validity_bitmaps: Optional[Sequence[Optional[bytes]]] = None,
+) -> bytes:
+    return (
+        encode_arrow_ipc_schema_message(fields)
+        + encode_arrow_ipc_record_batch(
+            fields, columns, num_rows, validity_bitmaps=validity_bitmaps
+        )
+        + ARROW_IPC_EOS_MARKER
+    )
+
+
+@dataclass
+class DecodedArrowIpcBatch:
+    num_rows: int
+    fields: List[ArrowIpcFieldSpec]
+    nodes: List[ArrowIpcFieldNode]
+    buffers: List[ArrowIpcBufferSlice]
+    body_offset: int
+    body_length: int
+
+
+def parse_arrow_ipc_stream_metadata(
+    buf: Union[bytes, bytearray, memoryview, mmap.mmap]
+) -> Tuple[List[ArrowIpcFieldSpec], List[DecodedArrowIpcBatch]]:
+    """Verifies encapsulated Arrow IPC framing and FlatBuffers headers zero-copy."""
+    total_len = len(buf)
+    pos = 0
+    schema_fields: Optional[List[ArrowIpcFieldSpec]] = None
+    batches: List[DecodedArrowIpcBatch] = []
+
+    while pos + 8 <= total_len:
+        token = bytes(buf[pos : pos + 4])
+        if token != ARROW_IPC_CONTINUATION_TOKEN:
+            raise FlatBufferVerificationError(
+                f"Missing Arrow IPC continuation token at {pos}: got {token!r}"
+            )
+        meta_len = struct.unpack_from("<i", buf, pos + 4)[0]
+        if meta_len == 0:
+            break
+        if meta_len < 0 or pos + 8 + meta_len > total_len:
+            raise FlatBufferVerificationError(
+                f"Invalid Arrow IPC metadata_size={meta_len} at {pos}"
+            )
+
+        msg_slice = memoryview(buf)[pos + 8 : pos + 8 + meta_len]
+        try:
+            verifier = FlatBufferVerifier(msg_slice, file_identifier=None)
+            msg_tbl = verifier.verify_root()
+            vt, vl, tl = verifier.verify_table_header(msg_tbl.table_pos)
+            verifier.verify_scalar(msg_tbl.table_pos, vt, vl, tl, 0, 2, 2)
+            verifier.verify_scalar(msg_tbl.table_pos, vt, vl, tl, 1, 1, 1)
+            verifier.verify_scalar(msg_tbl.table_pos, vt, vl, tl, 3, 8, 8)
+
+            hdr_type = msg_tbl.get_u8(1)
+            body_len = msg_tbl.get_i64(3, 0)
+            hdr_tbl = msg_tbl.get_table(2)
+            if hdr_tbl is None:
+                raise FlatBufferVerificationError("Arrow IPC Message missing header table")
+            hvt, hvl, htl = verifier.verify_table_header(hdr_tbl.table_pos, depth=1)
+
+            body_start = pos + 8 + meta_len
+            if body_len < 0 or body_start + body_len > total_len:
+                raise FlatBufferVerificationError(
+                    f"Arrow IPC body out of bounds: start={body_start}, len={body_len}, total={total_len}"
+                )
+
+            if hdr_type == ARROW_MESSAGE_HEADER_SCHEMA:
+                verifier.verify_vector(hdr_tbl.table_pos, hvt, hvl, htl, 1, 4, 4)
+                parsed_fields: List[ArrowIpcFieldSpec] = []
+                for f_tbl in hdr_tbl.get_table_vector(1):
+                    fvt, fvl, ftl = verifier.verify_table_header(f_tbl.table_pos, depth=2)
+                    verifier.verify_string(f_tbl.table_pos, fvt, fvl, ftl, 0)
+                    f_name = f_tbl.get_string(0)
+                    f_nullable = f_tbl.get_u8(1) != 0
+                    f_ttype = f_tbl.get_u8(2)
+                    t_tbl = f_tbl.get_table(3)
+                    list_sz = 0
+                    if f_ttype == ARROW_TYPE_FLOATING_POINT:
+                        f_kind = "f32"
+                    elif f_ttype == ARROW_TYPE_INT and t_tbl is not None:
+                        tvt, tvl, ttl = verifier.verify_table_header(t_tbl.table_pos, depth=3)
+                        verifier.verify_scalar(t_tbl.table_pos, tvt, tvl, ttl, 0, 4, 4)
+                        bw = t_tbl.get_i32(0)
+                        is_signed = t_tbl.get_u8(1) != 0
+                        f_kind = "i8" if (bw == 8 and is_signed) else "u32"
+                    elif f_ttype == ARROW_TYPE_UTF8:
+                        f_kind = "utf8"
+                    elif f_ttype == ARROW_TYPE_FIXED_SIZE_LIST and t_tbl is not None:
+                        tvt, tvl, ttl = verifier.verify_table_header(t_tbl.table_pos, depth=3)
+                        verifier.verify_scalar(t_tbl.table_pos, tvt, tvl, ttl, 0, 4, 4)
+                        list_sz = t_tbl.get_i32(0)
+                        child_tbls = f_tbl.get_table_vector(5)
+                        child_ttype = child_tbls[0].get_u8(2) if child_tbls else ARROW_TYPE_FLOATING_POINT
+                        f_kind = (
+                            "fixed_list_i8" if child_ttype == ARROW_TYPE_INT else "fixed_list_f32"
+                        )
+                    else:
+                        raise FlatBufferVerificationError(f"Unsupported Arrow Type tag {f_ttype}")
+                    parsed_fields.append(
+                        ArrowIpcFieldSpec(
+                            name=f_name, kind=f_kind, list_size=list_sz, nullable=f_nullable
+                        )
+                    )
+                schema_fields = parsed_fields
+
+            elif hdr_type == ARROW_MESSAGE_HEADER_RECORD_BATCH:
+                if schema_fields is None:
+                    raise FlatBufferVerificationError("RecordBatch encountered before Schema")
+                verifier.verify_scalar(hdr_tbl.table_pos, hvt, hvl, htl, 0, 8, 8)
+                verifier.verify_vector(hdr_tbl.table_pos, hvt, hvl, htl, 1, 16, 8)
+                verifier.verify_vector(hdr_tbl.table_pos, hvt, hvl, htl, 2, 16, 8)
+                num_rows = hdr_tbl.get_i64(0)
+                nodes = [
+                    ArrowIpcFieldNode(*struct.unpack("<qq", raw))
+                    for raw in hdr_tbl.get_struct_vector_slices(1, 16)
+                ]
+                bufs = [
+                    ArrowIpcBufferSlice(*struct.unpack("<qq", raw))
+                    for raw in hdr_tbl.get_struct_vector_slices(2, 16)
+                ]
+                for b in bufs:
+                    if b.offset < 0 or b.length < 0 or b.offset + b.length > body_len:
+                        raise FlatBufferVerificationError(
+                            f"Arrow IPC Buffer out of body bounds: {b} > body_len={body_len}"
+                        )
+                batches.append(
+                    DecodedArrowIpcBatch(
+                        num_rows=num_rows,
+                        fields=list(schema_fields),
+                        nodes=nodes,
+                        buffers=bufs,
+                        body_offset=body_start,
+                        body_length=body_len,
+                    )
+                )
+
+            pos = body_start + body_len
+        finally:
+            msg_slice.release()
+
+    if schema_fields is None:
+        raise FlatBufferVerificationError("Arrow IPC stream missing Schema message")
+    return schema_fields, batches
+
+
+class PosixMmapArrowIpcRegion:
+    """POSIX `MAP_SHARED` `mmap` region hosting Arrow IPC streams or `"HGBF"` FlatBuffers."""
+
+    def __init__(
+        self,
+        path: str,
+        size: int = 0,
+        *,
+        create: bool = True,
+        unlink_on_close: bool = False,
+    ) -> None:
+        self.path = path
+        self.unlink_on_close = unlink_on_close
+        self._file = None
+        self.mm: Optional[mmap.mmap] = None
+        self.size = 0
+
+        if create:
+            if size <= 0:
+                raise ValueError("size must be > 0 when creating mmap region")
+            parent = os.path.dirname(os.path.abspath(path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(path, "wb") as f:
+                f.seek(size - 1)
+                f.write(b"\x00")
+            self._file = open(path, "r+b")
+            self.size = size
+        else:
+            if not os.path.exists(path):
+                raise FileNotFoundError(path)
+            self.size = os.path.getsize(path)
+            self._file = open(path, "r+b")
+
+        self.mm = mmap.mmap(
+            self._file.fileno(),
+            self.size,
+            mmap.MAP_SHARED,
+            mmap.PROT_READ | mmap.PROT_WRITE,
+        )
+
+    def write_bytes_at(self, offset: int, data: bytes) -> int:
+        if self.mm is None:
+            raise RuntimeError("PosixMmapArrowIpcRegion is closed")
+        end = offset + len(data)
+        if end > self.size:
+            raise ValueError(f"Write out of bounds: {end} > {self.size}")
+        mv = memoryview(self.mm)
+        try:
+            mv[offset:end] = data
+        finally:
+            mv.release()
+        return len(data)
+
+    def base_address(self, offset: int = 0) -> int:
+        if self.mm is None:
+            raise RuntimeError("PosixMmapArrowIpcRegion is closed")
+        return mmap_address(self.mm, offset)
+
+    def memoryview_slice(self, offset: int, length: int, fmt: Optional[str] = None) -> memoryview:
+        if self.mm is None:
+            raise RuntimeError("PosixMmapArrowIpcRegion is closed")
+        mv = memoryview(self.mm)[offset : offset + length]
+        if fmt is not None:
+            return mv.cast(fmt)
+        return mv
+
+    def export_arrow_f32_column_from_batch(
+        self, batch: DecodedArrowIpcBatch, field_idx: int
+    ) -> ArrowArray:
+        """Exports a zero-copy `ArrowArray` pointing directly into POSIX `mmap` memory."""
+        if self.mm is None:
+            raise RuntimeError("PosixMmapArrowIpcRegion is closed")
+
+        buf_cursor = 0
+        for idx, spec in enumerate(batch.fields):
+            if spec.kind in ("f32", "i8", "u32"):
+                n_bufs = 2
+            elif spec.kind == "utf8":
+                n_bufs = 3
+            elif spec.kind in ("fixed_list_f32", "fixed_list_i8"):
+                n_bufs = 3
+            else:
+                raise ValueError(f"Unsupported field kind {spec.kind}")
+
+            if idx == field_idx:
+                if spec.kind in ("f32", "i8", "u32"):
+                    b_val = batch.buffers[buf_cursor]
+                    b_dat = batch.buffers[buf_cursor + 1]
+                    val_addr = (
+                        self.base_address(batch.body_offset + b_val.offset) if b_val.length > 0 else 0
+                    )
+                    dat_addr = (
+                        self.base_address(batch.body_offset + b_dat.offset) if b_dat.length > 0 else 0
+                    )
+                    return make_arrow_array_from_buffer_addrs(
+                        length=batch.num_rows,
+                        buffer_addrs=[val_addr, dat_addr],
+                        null_count=batch.nodes[idx].null_count,
+                        keep_alive=self.mm,
+                    )
+                if spec.kind in ("fixed_list_f32", "fixed_list_i8"):
+                    b_list_val = batch.buffers[buf_cursor]
+                    b_child_val = batch.buffers[buf_cursor + 1]
+                    b_child_dat = batch.buffers[buf_cursor + 2]
+                    lval_addr = (
+                        self.base_address(batch.body_offset + b_list_val.offset)
+                        if b_list_val.length > 0
+                        else 0
+                    )
+                    cval_addr = (
+                        self.base_address(batch.body_offset + b_child_val.offset)
+                        if b_child_val.length > 0
+                        else 0
+                    )
+                    cdat_addr = (
+                        self.base_address(batch.body_offset + b_child_dat.offset)
+                        if b_child_dat.length > 0
+                        else 0
+                    )
+                    child = make_arrow_array_from_buffer_addrs(
+                        length=batch.num_rows * spec.list_size,
+                        buffer_addrs=[cval_addr, cdat_addr],
+                        null_count=0,
+                        keep_alive=self.mm,
+                    )
+                    return make_arrow_array_from_buffer_addrs(
+                        length=batch.num_rows,
+                        buffer_addrs=[lval_addr],
+                        null_count=0,
+                        children=[child],
+                        keep_alive=child,
+                    )
+                raise ValueError(f"Field {field_idx} is kind {spec.kind}, not numeric vector")
+            buf_cursor += n_bufs
+        raise IndexError(f"field_idx {field_idx} out of range")
+
+    def close(self) -> None:
+        if self.mm is not None:
+            self.mm.close()
+            self.mm = None
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+        if self.unlink_on_close and self.path and os.path.exists(self.path):
+            try:
+                os.remove(self.path)
+            except OSError:
+                pass
+
+    def __enter__(self) -> "PosixMmapArrowIpcRegion":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+# ============================================================================
+# MOJO C-FFI ZERO-COPY BRIDGE (`libhgb_mojo_arrow_ipc.so`)
+# ============================================================================
+
+class MojoArrowIpcBridge:
+    """Loads `libhgb_mojo_arrow_ipc.so` and executes SIMD kernels zero-copy over mmap."""
+
+    def __init__(self, lib_path: Optional[str] = None) -> None:
+        resolved = self._discover_library(lib_path)
+        self.lib_path = resolved
+        self.lib = ctypes.CDLL(resolved)
+
+        self.lib.hgb_mojo_arrow_abi_sizes.argtypes = [
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int32),
+        ]
+        self.lib.hgb_mojo_arrow_abi_sizes.restype = ctypes.c_int32
+
+        self.lib.hgb_mojo_arrow_cosine_batch.argtypes = [
+            ctypes.POINTER(ArrowArray),
+            ctypes.POINTER(ArrowArray),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_int32,
+            ctypes.c_int32,
+        ]
+        self.lib.hgb_mojo_arrow_cosine_batch.restype = ctypes.c_int32
+
+        self.lib.hgb_mojo_arrow_int8_dequant_dot.argtypes = [
+            ctypes.POINTER(ArrowArray),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.c_int32,
+        ]
+        self.lib.hgb_mojo_arrow_int8_dequant_dot.restype = ctypes.c_int32
+
+        self.lib.hgb_mojo_flatbuf_verify_and_sum_f32.argtypes = [
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_double),
+        ]
+        self.lib.hgb_mojo_flatbuf_verify_and_sum_f32.restype = ctypes.c_int32
+
+    @staticmethod
+    def _discover_library(explicit: Optional[str]) -> str:
+        candidates: List[str] = []
+        if explicit:
+            candidates.append(explicit)
+        env_path = os.environ.get("HGB_MOJO_ARROW_LIB")
+        if env_path:
+            candidates.append(env_path)
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        candidates.extend(
+            [
+                "/var/tmp/hagibis-target/release/libhgb_mojo_arrow_ipc.so",
+                "/home/toshiba/hagibis/target/release/libhgb_mojo_arrow_ipc.so",
+                os.path.join(repo_root, "target", "release", "libhgb_mojo_arrow_ipc.so"),
+                "/var/tmp/hagibis-target/debug/libhgb_mojo_arrow_ipc.so",
+                "libhgb_mojo_arrow_ipc.so",
+            ]
+        )
+        for path in candidates:
+            if os.path.isfile(path):
+                return path
+        raise FileNotFoundError(
+            f"Could not locate libhgb_mojo_arrow_ipc.so in candidates: {candidates}"
+        )
+
+    def abi_sizes(self) -> Tuple[int, int]:
+        s_sz = ctypes.c_int32(0)
+        a_sz = ctypes.c_int32(0)
+        rc = self.lib.hgb_mojo_arrow_abi_sizes(ctypes.byref(s_sz), ctypes.byref(a_sz))
+        if rc != 0:
+            raise RuntimeError(f"hgb_mojo_arrow_abi_sizes failed: rc={rc}")
+        return int(s_sz.value), int(a_sz.value)
+
+    def arrow_cosine_batch(
+        self, query_array: ArrowArray, keys_array: ArrowArray, num_rows: int, dim: int
+    ) -> List[float]:
+        out_buf = (ctypes.c_float * max(1, num_rows))()
+        rc = self.lib.hgb_mojo_arrow_cosine_batch(
+            ctypes.byref(query_array),
+            ctypes.byref(keys_array),
+            out_buf,
+            ctypes.c_int32(num_rows),
+            ctypes.c_int32(dim),
+        )
+        if rc < 0:
+            raise RuntimeError(f"hgb_mojo_arrow_cosine_batch failed with code {rc}")
+        return [float(out_buf[i]) for i in range(num_rows)]
+
+    def arrow_int8_dequant_dot(
+        self,
+        weights_array: ArrowArray,
+        scales: Sequence[float],
+        inputs: Sequence[float],
+        length: int,
+    ) -> float:
+        s_arr = (ctypes.c_float * len(scales))(*scales)
+        x_arr = (ctypes.c_float * len(inputs))(*inputs)
+        out_val = ctypes.c_double(0.0)
+        rc = self.lib.hgb_mojo_arrow_int8_dequant_dot(
+            ctypes.byref(weights_array),
+            s_arr,
+            x_arr,
+            ctypes.byref(out_val),
+            ctypes.c_int32(length),
+        )
+        if rc < 0:
+            raise RuntimeError(f"hgb_mojo_arrow_int8_dequant_dot failed with code {rc}")
+        return float(out_val.value)
+
+    def flatbuf_verify_and_sum_f32_mmap(
+        self, buf: Union[mmap.mmap, bytearray, memoryview, bytes], offset: int = 0, length: Optional[int] = None
+    ) -> Tuple[int, float]:
+        """Calls Mojo directly on POSIX `mmap` memory without copying payload bytes."""
+        n = (len(buf) - offset) if length is None else int(length)
+        out_sum = ctypes.c_double(0.0)
+        if isinstance(buf, bytes):
+            c_arr = (ctypes.c_uint8 * n).from_buffer_copy(buf[offset : offset + n])
+            ptr = ctypes.cast(c_arr, ctypes.POINTER(ctypes.c_uint8))
+            rc = self.lib.hgb_mojo_flatbuf_verify_and_sum_f32(
+                ptr, ctypes.c_int32(n), ctypes.byref(out_sum)
+            )
+            del ptr, c_arr
+        else:
+            addr = mmap_address(buf, offset)
+            ptr = ctypes.cast(ctypes.c_void_p(addr), ctypes.POINTER(ctypes.c_uint8))
+            rc = self.lib.hgb_mojo_flatbuf_verify_and_sum_f32(
+                ptr, ctypes.c_int32(n), ctypes.byref(out_sum)
+            )
+            del ptr
+        if rc < 0:
+            raise FlatBufferVerificationError(
+                f"Mojo FlatBuffer verification failed with code {rc}"
+            )
+        return int(rc), float(out_sum.value)

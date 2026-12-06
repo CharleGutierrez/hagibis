@@ -121,6 +121,18 @@ pub use posix_shm_spsc_cabi::{
     CABI_SLOT_FLAG_ZERO_COPY_ARENA, WASM_ZERO_COPY_SHM_DISPATCHER_WAT,
 };
 
+pub mod multitenant_component_sandbox;
+pub use multitenant_component_sandbox::{
+    authorize_net_endpoint, is_ssrf_blocked_host, is_ssrf_blocked_ip, resolve_jailed_path,
+    AllowedNetEndpoint, DeniedCapabilityEvent, MultiTenantComponentSandbox, PathJailedMount,
+    SandboxExecutionAudit, TenantRuntimeInstance, TenantSandboxPolicy, TenantStoreState,
+    CAP_ERR_BUFFER_TOO_SMALL, CAP_ERR_DENIED, CAP_ERR_INVALID_ARG, CAP_ERR_IO,
+    CAP_ERR_NOT_FOUND, CAP_ERR_QUOTA_EXCEEDED, CAP_OK, DEFAULT_EPOCH_TICK_MS,
+    DEFAULT_MAX_FS_READ_BYTES, DEFAULT_MAX_NET_PAYLOAD_BYTES, HGB_EVAL_OP_CONTROLLED_ALLOC,
+    HGB_EVAL_OP_ENV_GET, HGB_EVAL_OP_FS_READ, HGB_EVAL_OP_FS_WRITE, HGB_EVAL_OP_NET_CONNECT,
+    HGB_EVAL_OP_PING,
+};
+
 /// Tool input/output manifest exported by the WASM guest
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PluginManifest {
