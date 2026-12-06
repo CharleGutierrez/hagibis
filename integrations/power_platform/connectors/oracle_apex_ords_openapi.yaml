@@ -1,0 +1,659 @@
+openapi: 3.0.1
+info:
+  title: Hagibis Oracle APEX ORDS & Autonomous Database 23ai Connector
+  version: 1.0.0
+  description: >
+    Production Microsoft Power Platform Custom Connector OpenAPI 3.0.1
+    specification exposing Oracle APEX ORDS modules (`hagibis.v1`,
+    `hagibis.otel.v1`, and `hagibis.powerplatform.v1`) for bidirectional event
+    sync, Teams Adaptive Card HITL approvals, OTel distributed tracing
+    (`traceparent`), 23ai VECTOR similarity search, and network-partition
+    circuit-breaker recovery.
+  contact:
+    name: Hagibis Enterprise Platform Architecture
+    url: https://hagibis.internal.mesh/docs
+    email: sre-platform@hagibis.internal.mesh
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0.html
+
+x-ms-connector-metadata:
+  - propertyName: Website
+    propertyValue: https://hagibis.internal.mesh
+  - propertyName: Privacy policy
+    propertyValue: https://hagibis.internal.mesh/security/zero-trust-pep
+  - propertyName: Categories
+    propertyValue: IT Operations;Data;AI;DevOps
+
+servers:
+  - url: https://{ordsHost}/ords/{ordsSchema}
+    description: Oracle Autonomous Database 23ai ORDS Server
+    variables:
+      ordsHost:
+        default: adb.example.oraclecloudapps.com
+        description: ORDS hostname (or on-premises host:port behind Power Platform On-Premises Data Gateway)
+      ordsSchema:
+        default: hagibis
+        description: Oracle schema base alias enabled for ORDS
+  - url: http://127.0.0.1:8080/ords/hagibis
+    description: Local / On-Premises ORDS Development Endpoint
+
+tags:
+  - name: PowerPlatformBridge
+    description: Bidirectional Power Automate <-> Oracle APEX outbox, callbacks, and circuit-breaker controls
+  - name: OTelSinks
+    description: Real-time W3C-traced OpenTelemetry ingestion into Oracle 23ai JSON/relational tables
+  - name: ApexCoreOrds
+    description: Oracle 23ai AI Vector search, telemetry streams, MicroVM lifecycles, and Copilot correlation
+
+security:
+  - OAuth2EntraId: []
+    HmacSignatureAuth: []
+  - BearerAuth: []
+    HmacSignatureAuth: []
+  - ApiKeyAuth: []
+
+paths:
+  /v1/power-platform/events:
+    get:
+      tags:
+        - PowerPlatformBridge
+      operationId: ListOrdsPowerPlatformOutbox
+      summary: List Outbound/Inbound Power Platform Events in Oracle APEX
+      x-ms-summary: List APEX Power Platform Outbox Events
+      x-ms-visibility: important
+      parameters:
+        - $ref: "#/components/parameters/TenantIdQuery"
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [QUEUED, SENT, DEAD_LETTER]
+          description: Optional outbox status filter
+        - $ref: "#/components/parameters/TraceparentHeader"
+      responses:
+        "200":
+          description: Paged ORDS feed of outbox events
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OutboxListResponse"
+    post:
+      tags:
+        - PowerPlatformBridge
+      operationId: IngestPowerPlatformEventToApex
+      summary: Publish Power Platform Event into Oracle APEX Outbox
+      x-ms-summary: Send Power Platform Event to APEX
+      x-ms-visibility: important
+      parameters:
+        - $ref: "#/components/parameters/TraceparentHeader"
+        - $ref: "#/components/parameters/NonceHeader"
+        - $ref: "#/components/parameters/CorrelationIdHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PowerPlatformEventRequest"
+      responses:
+        "201":
+          description: Event persisted atomically to Oracle APEX
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AcceptedOutboxResponse"
+        "200":
+          description: Idempotent duplicate deduplicated by idempotency_key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GenericStatusResponse"
+
+  /v1/power-platform/approvals:
+    get:
+      tags:
+        - PowerPlatformBridge
+      operationId: ListAdaptiveCardApprovals
+      summary: Query Recorded Power Automate Adaptive Card Approvals
+      x-ms-summary: List Adaptive Card Approvals
+      x-ms-visibility: important
+      parameters:
+        - name: correlation_id
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Recorded approval callbacks
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApprovalsFeedResponse"
+    post:
+      tags:
+        - PowerPlatformBridge
+      operationId: SubmitAdaptiveCardApprovalToApex
+      summary: Record Teams Adaptive Card HITL Approval in Oracle APEX
+      description: >
+        Verifies replay nonce uniqueness and HMAC provenance and stores the
+        operator approval decision inside HGB_POWER_PLATFORM_CALLBACKS.
+      x-ms-summary: Submit Adaptive Card Approval
+      x-ms-visibility: important
+      parameters:
+        - $ref: "#/components/parameters/TraceparentHeader"
+        - $ref: "#/components/parameters/NonceHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdaptiveCardApprovalRequest"
+      responses:
+        "201":
+          description: Approval callback recorded with child W3C traceparent
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApprovalRecordedResponse"
+        "409":
+          description: Replay nonce already consumed
+
+  /v1/power-platform/workflow-trigger:
+    post:
+      tags:
+        - PowerPlatformBridge
+      operationId: TriggerPowerAutomateFromApex
+      summary: Dispatch Power Automate Cloud Flow from Oracle APEX
+      x-ms-summary: Trigger Power Automate Flow
+      x-ms-visibility: important
+      parameters:
+        - $ref: "#/components/parameters/TraceparentHeader"
+        - $ref: "#/components/parameters/NonceHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PowerPlatformEventRequest"
+      responses:
+        "202":
+          description: Dispatched to Power Automate or queued to outbox on partition
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AcceptedOutboxResponse"
+
+  /v1/power-platform/outbox/replay:
+    post:
+      tags:
+        - PowerPlatformBridge
+      operationId: ReplayApexPowerOutbox
+      summary: Replay Queued Outbox Payloads After Cloud Partition Recovery
+      x-ms-summary: Replay APEX Outbox Batch
+      x-ms-visibility: important
+      parameters:
+        - $ref: "#/components/parameters/TraceparentHeader"
+      responses:
+        "200":
+          description: Outbox replay batch summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OutboxReplayResponse"
+
+  /v1/power-platform/circuit-state:
+    get:
+      tags:
+        - PowerPlatformBridge
+      operationId: GetPowerApexCircuitState
+      summary: Inspect Oracle APEX <-> Power Platform Circuit-Breaker & Partition Mode
+      x-ms-summary: Get Bridge Circuit State
+      x-ms-visibility: important
+      responses:
+        "200":
+          description: Current channel circuit and partition state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CircuitStateFeedResponse"
+    put:
+      tags:
+        - PowerPlatformBridge
+      operationId: UpdatePowerApexCircuitState
+      summary: Transition or Operator-Reset Bridge Circuit-Breaker State
+      x-ms-summary: Update Bridge Circuit State
+      x-ms-visibility: advanced
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CircuitStateUpdateRequest"
+      responses:
+        "200":
+          description: Circuit state updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GenericStatusResponse"
+
+  /v1/otel/metrics:
+    get:
+      tags:
+        - OTelSinks
+      operationId: QueryOtelHardwareMetrics
+      summary: Query Hardware OTel Metrics Stored in Oracle 23ai
+      x-ms-summary: Query Hardware OTel Metrics
+      parameters:
+        - name: node_id
+          in: query
+          schema:
+            type: string
+        - $ref: "#/components/parameters/TenantIdQuery"
+      responses:
+        "200":
+          description: ORDS hardware metric feed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GenericFeedResponse"
+    post:
+      tags:
+        - OTelSinks
+      operationId: IngestOtelHardwareMetricsBatch
+      summary: Ingest Batched Hardware OTel Metrics into Oracle APEX ORDS
+      x-ms-summary: Ingest Hardware OTel Batch
+      parameters:
+        - $ref: "#/components/parameters/TraceparentHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OtelBatchEnvelope"
+      responses:
+        "201":
+          description: Batch ingested into HGB_OTEL_HARDWARE_METRICS
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OtelIngestAckResponse"
+
+  /v1/otel/canary-events:
+    post:
+      tags:
+        - OTelSinks
+      operationId: IngestOtelCanaryEventsBatch
+      summary: Ingest MicroVM Canary Rollback OTel Events
+      x-ms-summary: Ingest Canary Rollback OTel Events
+      parameters:
+        - $ref: "#/components/parameters/TraceparentHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OtelBatchEnvelope"
+      responses:
+        "201":
+          description: Canary events accepted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OtelIngestAckResponse"
+
+  /v1/otel/healing-events:
+    post:
+      tags:
+        - OTelSinks
+      operationId: IngestOtelHealingEventsBatch
+      summary: Ingest Autonomous Compiler Self-Healing OTel Events
+      x-ms-summary: Ingest Healing OTel Events
+      parameters:
+        - $ref: "#/components/parameters/TraceparentHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OtelBatchEnvelope"
+      responses:
+        "201":
+          description: Healing events accepted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OtelIngestAckResponse"
+
+  /hagibis/v1/telemetry/ingest:
+    post:
+      tags:
+        - ApexCoreOrds
+      operationId: IngestApexCoreTelemetry
+      summary: Ingest Control-Plane Telemetry Stream via hagibis.v1
+      x-ms-summary: Ingest Control-Plane Telemetry
+      parameters:
+        - $ref: "#/components/parameters/TraceparentHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        "201":
+          description: Stream records committed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GenericStatusResponse"
+
+  /hagibis/v1/vectors/sync:
+    post:
+      tags:
+        - ApexCoreOrds
+      operationId: SyncOracle23aiVectors
+      summary: Merge 128-D FLOAT32 Vectors and Run Cosine Similarity in Oracle 23ai
+      x-ms-summary: Sync 23ai AST Vectors
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        "200":
+          description: Vector merge and top-K cosine neighbor result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GenericStatusResponse"
+
+  /hagibis/v1/copilot/report:
+    get:
+      tags:
+        - ApexCoreOrds
+      operationId: GetOracleCopilotCorrelationReport
+      summary: Fetch Multi-Table Correlation Report for Copilot Studio & Power BI
+      x-ms-summary: Get Copilot & APEX Correlation Report
+      parameters:
+        - $ref: "#/components/parameters/TenantIdQuery"
+        - name: node_id
+          in: query
+          schema:
+            type: string
+        - name: crate_name
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Aggregated multi-table JSON report
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+
+  /hagibis/v1/mcp/nl-query:
+    post:
+      tags:
+        - ApexCoreOrds
+      operationId: ExecuteOracleNlMcpQuery
+      summary: Execute Allowlisted Natural-Language Query in Oracle APEX Bridge
+      x-ms-summary: Execute NL Query via APEX ORDS
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [nl_prompt]
+              properties:
+                nl_prompt:
+                  type: string
+                tenant_id:
+                  type: string
+                  default: default
+                max_rows:
+                  type: integer
+                  default: 25
+      responses:
+        "200":
+          description: Allowlisted query response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+
+components:
+  securitySchemes:
+    OAuth2EntraId:
+      type: oauth2
+      flows:
+        authorizationCode:
+          authorizationUrl: https://login.microsoftonline.com/common/oauth2/v2.0/authorize
+          tokenUrl: https://login.microsoftonline.com/common/oauth2/v2.0/token
+          scopes:
+            api://hagibis-control-plane/OracleApex.Bridge: Full bidirectional Power Platform and Oracle APEX ORDS access
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-Hgb-Api-Key
+    HmacSignatureAuth:
+      type: apiKey
+      in: header
+      name: X-Hagibis-Signature-256
+
+  parameters:
+    TenantIdQuery:
+      name: tenant_id
+      in: query
+      required: false
+      schema:
+        type: string
+      description: Optional tenant filter
+    TraceparentHeader:
+      name: traceparent
+      in: header
+      required: false
+      schema:
+        type: string
+        pattern: "^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$"
+      description: W3C Trace Context propagated end-to-end across Power Platform and Oracle APEX
+    NonceHeader:
+      name: X-Hagibis-Nonce
+      in: header
+      required: false
+      schema:
+        type: string
+      description: Single-use replay protection nonce
+    CorrelationIdHeader:
+      name: X-Hagibis-Correlation-Id
+      in: header
+      required: false
+      schema:
+        type: string
+
+  schemas:
+    PowerPlatformEventRequest:
+      type: object
+      required: [event_type]
+      properties:
+        correlation_id:
+          type: string
+        idempotency_key:
+          type: string
+        tenant_id:
+          type: string
+          default: default
+        flow_name:
+          type: string
+          default: hagibis_power_automate_flow
+        event_type:
+          type: string
+        traceparent:
+          type: string
+        payload:
+          type: object
+          additionalProperties: true
+    AcceptedOutboxResponse:
+      type: object
+      properties:
+        status:
+          type: string
+        outbox_id:
+          type: string
+        correlation_id:
+          type: string
+        traceparent:
+          type: string
+        circuit_state:
+          type: string
+    OutboxListResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+    AdaptiveCardApprovalRequest:
+      type: object
+      required: [card_action, nonce]
+      properties:
+        correlation_id:
+          type: string
+        flow_run_id:
+          type: string
+        tenant_id:
+          type: string
+        card_action:
+          type: string
+          enum: [approve_and_sync, reject_quarantine, trigger_outbox_replay]
+        operator_id:
+          type: string
+        nonce:
+          type: string
+        signature_verified:
+          type: boolean
+        traceparent:
+          type: string
+    ApprovalRecordedResponse:
+      type: object
+      properties:
+        status:
+          type: string
+        callback_id:
+          type: string
+        correlation_id:
+          type: string
+        card_action:
+          type: string
+        traceparent:
+          type: string
+    ApprovalsFeedResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+    OutboxReplayResponse:
+      type: object
+      properties:
+        status:
+          type: string
+        delivered:
+          type: integer
+        failed:
+          type: integer
+        circuit_state:
+          type: string
+    CircuitStateFeedResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              channel_id:
+                type: string
+              circuit_state:
+                type: string
+              partition_mode:
+                type: string
+              consecutive_failures:
+                type: integer
+              total_trips:
+                type: integer
+    CircuitStateUpdateRequest:
+      type: object
+      required: [channel_id, circuit_state]
+      properties:
+        channel_id:
+          type: string
+        circuit_state:
+          type: string
+          enum: [CLOSED, OPEN, HALF_OPEN]
+        partition_mode:
+          type: string
+          enum: [HEALTHY_BIDIRECTIONAL, DEGRADED_APEX_PARTITION, DEGRADED_CLOUD_PARTITION, ISOLATED_LOCAL_SPOOL]
+    OtelBatchEnvelope:
+      type: object
+      required: [items]
+      properties:
+        schema_version:
+          type: string
+        batch_id:
+          type: string
+        event_type:
+          type: string
+        node_id:
+          type: string
+        tenant_id:
+          type: string
+        cadence_mode:
+          type: string
+        items:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+    OtelIngestAckResponse:
+      type: object
+      properties:
+        status:
+          type: string
+        endpoint:
+          type: string
+        batch_id:
+          type: string
+        ingested_count:
+          type: integer
+    GenericStatusResponse:
+      type: object
+      properties:
+        status:
+          type: string
+        message:
+          type: string
+    GenericFeedResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            additionalProperties: true

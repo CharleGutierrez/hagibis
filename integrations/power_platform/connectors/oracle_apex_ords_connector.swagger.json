@@ -1,0 +1,395 @@
+{
+  "swagger": "2.0",
+  "info": {
+    "title": "Hagibis Oracle APEX ORDS Power Platform Connector",
+    "description": "Microsoft Power Platform Custom Connector (Swagger 2.0) for bidirectional integration with Oracle APEX ORDS modules (hagibis.powerplatform.v1, hagibis.otel.v1, hagibis.v1), W3C traceparent OTel correlation, Teams Adaptive Card HITL approvals, and network-partition resilience.",
+    "version": "1.0.0",
+    "contact": {
+      "name": "Hagibis Platform Architecture",
+      "url": "https://hagibis.internal.mesh/docs",
+      "email": "sre-platform@hagibis.internal.mesh"
+    }
+  },
+  "host": "adb.example.oraclecloudapps.com",
+  "basePath": "/ords/hagibis",
+  "schemes": [
+    "https",
+    "http"
+  ],
+  "consumes": [
+    "application/json"
+  ],
+  "produces": [
+    "application/json"
+  ],
+  "x-ms-connector-metadata": [
+    {
+      "propertyName": "Website",
+      "propertyValue": "https://hagibis.internal.mesh"
+    },
+    {
+      "propertyName": "Privacy policy",
+      "propertyValue": "https://hagibis.internal.mesh/security/zero-trust-pep"
+    },
+    {
+      "propertyName": "Categories",
+      "propertyValue": "IT Operations;Data;AI;DevOps"
+    }
+  ],
+  "securityDefinitions": {
+    "api_key": {
+      "type": "apiKey",
+      "in": "header",
+      "name": "X-Hgb-Api-Key",
+      "description": "Hagibis / ORDS API Key paired with X-Hagibis-Signature-256 HMAC and W3C traceparent"
+    }
+  },
+  "security": [
+    {
+      "api_key": []
+    }
+  ],
+  "paths": {
+    "/v1/power-platform/events": {
+      "get": {
+        "operationId": "ListOrdsPowerPlatformOutbox",
+        "summary": "List Power Platform Outbox Events in Oracle APEX",
+        "x-ms-summary": "List APEX Power Platform Events",
+        "x-ms-visibility": "important",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "type": "string",
+            "enum": ["QUEUED", "SENT", "DEAD_LETTER"]
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Outbox event list",
+            "schema": { "$ref": "#/definitions/GenericFeed" }
+          }
+        }
+      },
+      "post": {
+        "operationId": "IngestPowerPlatformEventToApex",
+        "summary": "Publish Power Platform Event into Oracle APEX",
+        "x-ms-summary": "Send Power Platform Event to APEX",
+        "x-ms-visibility": "important",
+        "parameters": [
+          {
+            "name": "traceparent",
+            "in": "header",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "X-Hagibis-Signature-256",
+            "in": "header",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": { "$ref": "#/definitions/PowerPlatformEventRequest" }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Accepted into APEX outbox",
+            "schema": { "$ref": "#/definitions/AcceptedResponse" }
+          }
+        }
+      }
+    },
+    "/v1/power-platform/approvals": {
+      "get": {
+        "operationId": "ListAdaptiveCardApprovals",
+        "summary": "Query Adaptive Card HITL Approvals in Oracle APEX",
+        "x-ms-summary": "List APEX Approvals",
+        "parameters": [
+          {
+            "name": "correlation_id",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Approval callbacks",
+            "schema": { "$ref": "#/definitions/GenericFeed" }
+          }
+        }
+      },
+      "post": {
+        "operationId": "SubmitAdaptiveCardApprovalToApex",
+        "summary": "Submit Teams Adaptive Card Approval Callback to Oracle APEX",
+        "x-ms-summary": "Submit Approval to APEX",
+        "x-ms-visibility": "important",
+        "parameters": [
+          {
+            "name": "traceparent",
+            "in": "header",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": { "$ref": "#/definitions/ApprovalCallbackRequest" }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Approval recorded in Oracle 23ai",
+            "schema": { "$ref": "#/definitions/AcceptedResponse" }
+          },
+          "409": {
+            "description": "Replay nonce rejected"
+          }
+        }
+      }
+    },
+    "/v1/power-platform/workflow-trigger": {
+      "post": {
+        "operationId": "TriggerPowerAutomateFromApex",
+        "summary": "Trigger Power Automate Flow from Oracle APEX with Partition Fallback",
+        "x-ms-summary": "Trigger Power Automate Flow from APEX",
+        "parameters": [
+          {
+            "name": "traceparent",
+            "in": "header",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": { "$ref": "#/definitions/PowerPlatformEventRequest" }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Flow triggered or spooled for partition retry",
+            "schema": { "$ref": "#/definitions/AcceptedResponse" }
+          }
+        }
+      }
+    },
+    "/v1/power-platform/outbox/replay": {
+      "post": {
+        "operationId": "ReplayApexPowerOutbox",
+        "summary": "Drain Queued APEX Outbox Batch After Partition Recovery",
+        "x-ms-summary": "Replay APEX Outbox",
+        "responses": {
+          "200": {
+            "description": "Replay result",
+            "schema": { "$ref": "#/definitions/GenericStatus" }
+          }
+        }
+      }
+    },
+    "/v1/power-platform/circuit-state": {
+      "get": {
+        "operationId": "GetPowerApexCircuitState",
+        "summary": "Read Dual-Plane Partition & Circuit-Breaker State",
+        "x-ms-summary": "Get Bridge Circuit State",
+        "responses": {
+          "200": {
+            "description": "Circuit state feed",
+            "schema": { "$ref": "#/definitions/GenericFeed" }
+          }
+        }
+      },
+      "put": {
+        "operationId": "UpdatePowerApexCircuitState",
+        "summary": "Update or Reset Bridge Circuit State",
+        "x-ms-summary": "Update Bridge Circuit State",
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": { "$ref": "#/definitions/CircuitStateUpdateRequest" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Updated",
+            "schema": { "$ref": "#/definitions/GenericStatus" }
+          }
+        }
+      }
+    },
+    "/v1/otel/metrics": {
+      "post": {
+        "operationId": "IngestOtelHardwareMetricsBatch",
+        "summary": "Ingest Hardware OTel Metrics into Oracle 23ai ORDS",
+        "x-ms-summary": "Ingest Hardware OTel Batch",
+        "parameters": [
+          {
+            "name": "traceparent",
+            "in": "header",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": { "$ref": "#/definitions/OtelBatchRequest" }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OTel batch ingested",
+            "schema": { "$ref": "#/definitions/GenericStatus" }
+          }
+        }
+      }
+    },
+    "/hagibis/v1/copilot/report": {
+      "get": {
+        "operationId": "GetOracleCopilotCorrelationReport",
+        "summary": "Multi-Table Copilot Studio <-> Oracle 23ai Correlation Report",
+        "x-ms-summary": "Get Copilot Correlation Report",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "node_id",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Aggregated report",
+            "schema": { "$ref": "#/definitions/GenericStatus" }
+          }
+        }
+      }
+    },
+    "/hagibis/v1/mcp/nl-query": {
+      "post": {
+        "operationId": "ExecuteOracleNlMcpQuery",
+        "summary": "Execute Allowlisted Natural-Language Query in Oracle APEX",
+        "x-ms-summary": "Execute NL Query in APEX",
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": { "$ref": "#/definitions/NlQueryRequest" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "NL query result",
+            "schema": { "$ref": "#/definitions/GenericStatus" }
+          }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "PowerPlatformEventRequest": {
+      "type": "object",
+      "required": ["event_type"],
+      "properties": {
+        "correlation_id": { "type": "string" },
+        "idempotency_key": { "type": "string" },
+        "tenant_id": { "type": "string" },
+        "flow_name": { "type": "string" },
+        "event_type": { "type": "string" },
+        "traceparent": { "type": "string" }
+      }
+    },
+    "ApprovalCallbackRequest": {
+      "type": "object",
+      "required": ["card_action", "nonce"],
+      "properties": {
+        "correlation_id": { "type": "string" },
+        "flow_run_id": { "type": "string" },
+        "tenant_id": { "type": "string" },
+        "card_action": { "type": "string" },
+        "operator_id": { "type": "string" },
+        "nonce": { "type": "string" },
+        "signature_verified": { "type": "boolean" },
+        "traceparent": { "type": "string" }
+      }
+    },
+    "CircuitStateUpdateRequest": {
+      "type": "object",
+      "required": ["channel_id", "circuit_state"],
+      "properties": {
+        "channel_id": { "type": "string" },
+        "circuit_state": { "type": "string" },
+        "partition_mode": { "type": "string" }
+      }
+    },
+    "OtelBatchRequest": {
+      "type": "object",
+      "required": ["items"],
+      "properties": {
+        "batch_id": { "type": "string" },
+        "event_type": { "type": "string" },
+        "cadence_mode": { "type": "string" },
+        "items": {
+          "type": "array",
+          "items": { "type": "object" }
+        }
+      }
+    },
+    "NlQueryRequest": {
+      "type": "object",
+      "required": ["nl_prompt"],
+      "properties": {
+        "nl_prompt": { "type": "string" },
+        "tenant_id": { "type": "string" },
+        "max_rows": { "type": "integer" }
+      }
+    },
+    "AcceptedResponse": {
+      "type": "object",
+      "properties": {
+        "status": { "type": "string" },
+        "outbox_id": { "type": "string" },
+        "correlation_id": { "type": "string" },
+        "traceparent": { "type": "string" }
+      }
+    },
+    "GenericFeed": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": { "type": "object" }
+        }
+      }
+    },
+    "GenericStatus": {
+      "type": "object",
+      "properties": {
+        "status": { "type": "string" }
+      }
+    }
+  }
+}

@@ -1,0 +1,74 @@
+{
+  "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+  "type": "AdaptiveCard",
+  "version": "1.5",
+  "speak": "Hagibis Power Platform and Oracle APEX bridge state ${partition_mode} for correlation ${correlation_id}.",
+  "body": [
+    {
+      "type": "Container",
+      "style": "warning",
+      "bleed": true,
+      "items": [
+        {
+          "type": "TextBlock",
+          "text": "HAGIBIS POWER PLATFORM <-> ORACLE APEX BRIDGE",
+          "size": "Small",
+          "weight": "Bolder",
+          "color": "Warning"
+        },
+        {
+          "type": "TextBlock",
+          "text": "Partition & Outbox Sync: ${partition_mode}",
+          "size": "Large",
+          "weight": "Bolder",
+          "wrap": true
+        }
+      ]
+    },
+    {
+      "type": "FactSet",
+      "spacing": "Medium",
+      "facts": [
+        { "title": "Correlation ID", "value": "${correlation_id}" },
+        { "title": "Traceparent", "value": "${traceparent}" },
+        { "title": "Oracle ORDS Circuit", "value": "${apex_circuit_state}" },
+        { "title": "Power Automate Circuit", "value": "${cloud_circuit_state}" },
+        { "title": "Pending ORDS Replay", "value": "${pending_apex_spool}" },
+        { "title": "Pending Cloud Replay", "value": "${pending_cloud_spool}" },
+        { "title": "Replay Nonce", "value": "${nonce}" }
+      ]
+    },
+    {
+      "type": "TextBlock",
+      "text": "${summary}",
+      "wrap": true,
+      "spacing": "Medium"
+    }
+  ],
+  "actions": [
+    {
+      "type": "Action.Submit",
+      "id": "approve_and_sync_apex",
+      "title": "Approve & Replay Outbox",
+      "style": "positive",
+      "data": {
+        "card_action": "approve_and_sync",
+        "correlation_id": "${correlation_id}",
+        "traceparent": "${traceparent}",
+        "nonce": "${nonce}"
+      }
+    },
+    {
+      "type": "Action.Submit",
+      "id": "reset_bridge_circuits",
+      "title": "Reset Partition Circuits",
+      "style": "destructive",
+      "data": {
+        "card_action": "trigger_outbox_replay",
+        "correlation_id": "${correlation_id}",
+        "traceparent": "${traceparent}",
+        "nonce": "${nonce}"
+      }
+    }
+  ]
+}

@@ -1563,6 +1563,18 @@ pub fn create_enterprise_control_plane_router(enterprise: Arc<EnterpriseControlP
             "/api/v1/power-platform/connector.swagger.json",
             get(handle_power_platform_connector_swagger),
         )
+        .route(
+            "/api/v1/power-platform/oracle-apex/swagger.json",
+            get(handle_oracle_apex_connector_swagger),
+        )
+        .route(
+            "/api/v1/enterprise/power-apex/status",
+            get(handle_enterprise_power_apex_status),
+        )
+        .route(
+            "/api/v1/enterprise/power-apex/sync",
+            post(handle_enterprise_power_apex_sync),
+        )
         .route("/api/v1/healing/trigger", post(handle_section_a_healing_trigger))
         .route("/api/v1/ai/npu-route", post(handle_section_a_npu_route))
         .route(
@@ -2995,15 +3007,16 @@ fn enforce_optional_entra_or_hmac(
     }
 }
 
-async fn handle_power_platform_connector_swagger(
-    State(state): State<Arc<EnterpriseControlPlane>>,
+fn serve_power_platform_connector_json(
+    state: &EnterpriseControlPlane,
+    file_name: &str,
 ) -> (StatusCode, Json<Value>) {
     let swagger_path = state
         .workspace_root
         .join("integrations")
         .join("power_platform")
         .join("connectors")
-        .join("hagibis_connector.swagger.json");
+        .join(file_name);
     match std::fs::read_to_string(&swagger_path) {
         Ok(raw) => match serde_json::from_str::<Value>(&raw) {
             Ok(doc) => (StatusCode::OK, Json(doc)),
@@ -3015,6 +3028,185 @@ async fn handle_power_platform_connector_swagger(
         Err(e) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("Swagger file '{}': {}", swagger_path.display(), e) })),
+        ),
+    }
+}
+
+async fn handle_power_platform_connector_swagger(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+) -> (StatusCode, Json<Value>) {
+    serve_power_platform_connector_json(&state, "hagibis_connector.swagger.json")
+}
+
+async fn handle_oracle_apex_connector_swagger(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+) -> (StatusCode, Json<Value>) {
+    serve_power_platform_connector_json(&state, "oracle_apex_ords_connector.swagger.json")
+}
+
+async fn handle_enterprise_power_apex_status(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+) -> (StatusCode, Json<Value>) {
+    let connector_dir = state
+        .workspace_root
+        .join("integrations")
+        .join("power_platform")
+        .join("connectors");
+    let oracle_openapi_exists = connector_dir.join("oracle_apex_ords_openapi.yaml").exists();
+    let oracle_swagger_exists = connector_dir
+        .join("oracle_apex_ords_connector.swagger.json")
+        .exists();
+    let jobs_count = state
+        .oracle_bridge
+        .list_oracle_bridge_jobs(50)
+        .map(|jobs| jobs.len())
+        .unwrap_or(0);
+    let mojo_accel = global_mojo_accelerator();
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ready",
+            "partition_mode": "HEALTHY_BIDIRECTIONAL",
+            "oracle_bridge_jobs_count": jobs_count,
+            "oracle_apex_openapi_available": oracle_openapi_exists,
+            "oracle_apex_swagger_available": oracle_swagger_exists,
+            "mojo_accelerator_available": mojo_accel.is_accelerated(),
+            "endpoints": {
+                "oracle_swagger": "/api/v1/power-platform/oracle-apex/swagger.json",
+                "federated_sync": "/api/v1/enterprise/power-apex/sync",
+                "federated_status": "/api/v1/enterprise/power-apex/status"
+            }
+        })),
+    )
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PowerApexSyncRequest {
+    #[serde(default = "default_power_apex_job_type")]
+    pub job_type: String,
+    #[serde(default)]
+    pub event_type: Option<String>,
+    #[serde(default)]
+    pub correlation_id: Option<String>,
+    #[serde(default)]
+    pub traceparent: Option<String>,
+    #[serde(default)]
+    pub simulate_partition: Option<String>,
+    #[serde(default)]
+    pub payload: Value,
+}
+
+fn default_power_apex_job_type() -> String {
+    "TELEMETRY".to_string()
+}
+
+fn derive_child_w3c_traceparent(parent: Option<&str>) -> String {
+    let trace_id = parent
+        .and_then(|tp| {
+            let parts: Vec<&str> = tp.trim().split('-').collect();
+            if parts.len() == 4 && parts[1].len() == 32 && parts[1].chars().all(|c| c.is_ascii_hexdigit()) {
+                Some(parts[1].to_ascii_lowercase())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+    let span_id: String = Uuid::new_v4().simple().to_string().chars().take(16).collect();
+    format!("00-{}-{}-01", trace_id, span_id)
+}
+
+async fn handle_enterprise_power_apex_sync(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> (StatusCode, Json<Value>) {
+    let auth_info = match enforce_optional_entra_or_hmac(&state, &headers, &body) {
+        Ok(v) => v,
+        Err(err) => return err,
+    };
+
+    let req: PowerApexSyncRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("Invalid Power-APEX sync payload: {e}") })),
+            )
+        }
+    };
+
+    let header_tp = headers.get("traceparent").and_then(|v| v.to_str().ok());
+    let child_tp = derive_child_w3c_traceparent(req.traceparent.as_deref().or(header_tp));
+    let correlation_id = req
+        .correlation_id
+        .clone()
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let payload_obj = if req.payload.is_object() {
+        req.payload.clone()
+    } else {
+        json!({ "value": req.payload })
+    };
+
+    let partition_mode = match req.simulate_partition.as_deref() {
+        Some("apex") => "DEGRADED_APEX_PARTITION",
+        Some("cloud") => "DEGRADED_CLOUD_PARTITION",
+        Some("both") => "ISOLATED_LOCAL_SPOOL",
+        _ => "HEALTHY_BIDIRECTIONAL",
+    };
+
+    let oracle_req = OracleBridgeJobRequest {
+        job_type: req.job_type.clone(),
+        payload: json!({
+            "correlation_id": correlation_id,
+            "traceparent": child_tp,
+            "event_type": req.event_type.clone().unwrap_or_else(|| "power_apex_sync".to_string()),
+            "partition_mode": partition_mode,
+            "data": payload_obj,
+        }),
+        operator_id: Some("power_apex_federation".to_string()),
+        trace_id: Some(child_tp.clone()),
+    };
+
+    match state.oracle_bridge.dispatch_oracle_bridge_job(&oracle_req) {
+        Ok(receipt) => (
+            StatusCode::OK,
+            Json(json!({
+                "status": "synced",
+                "correlation_id": correlation_id,
+                "traceparent": child_tp,
+                "partition_mode": partition_mode,
+                "auth": auth_info,
+                "oracle_receipt": receipt,
+                "adaptive_card": {
+                    "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                    "type": "AdaptiveCard",
+                    "version": "1.5",
+                    "body": [
+                        {
+                            "type": "TextBlock",
+                            "text": format!("Power Platform <-> Oracle APEX Sync ({})", partition_mode),
+                            "weight": "Bolder"
+                        },
+                        {
+                            "type": "FactSet",
+                            "facts": [
+                                { "title": "Correlation", "value": correlation_id },
+                                { "title": "Traceparent", "value": child_tp },
+                                { "title": "Oracle Job ID", "value": receipt.job_id }
+                            ]
+                        }
+                    ]
+                }
+            })),
+        ),
+        Err(HgbError::InvalidInput(msg)) | Err(HgbError::InvalidParameter(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": msg })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": e.to_string(), "traceparent": child_tp })),
         ),
     }
 }

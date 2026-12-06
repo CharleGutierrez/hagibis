@@ -2793,3 +2793,106 @@ async fn test_unified_cognitive_substrate_all_pillars_and_plugins_live_e2e() {
 
     let _ = std::fs::remove_file(&state.zero_copy_shm_server.descriptor().ring_path);
 }
+
+#[tokio::test]
+async fn test_power_platform_oracle_apex_connector_and_federation_sync() {
+    let temp = TempDir::new().unwrap();
+    let (base_url, state) = spawn_live_control_plane(&temp).await;
+
+    let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let conn_dir = state
+        .workspace_root
+        .join("integrations/power_platform/connectors");
+    fs::create_dir_all(&conn_dir).unwrap();
+    fs::copy(
+        repo_root.join("integrations/power_platform/connectors/oracle_apex_ords_connector.swagger.json"),
+        conn_dir.join("oracle_apex_ords_connector.swagger.json"),
+    )
+    .unwrap();
+    fs::copy(
+        repo_root.join("integrations/power_platform/connectors/oracle_apex_ords_openapi.yaml"),
+        conn_dir.join("oracle_apex_ords_openapi.yaml"),
+    )
+    .unwrap();
+
+    let client = reqwest::Client::new();
+
+    // 1. Custom Connector Swagger 2.0 endpoint
+    let swagger: Value = client
+        .get(format!("{}/api/v1/power-platform/oracle-apex/swagger.json", base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(swagger["swagger"], "2.0");
+    assert!(swagger["paths"]["/v1/power-platform/events"]["post"]["operationId"]
+        .as_str()
+        .is_some());
+    assert!(swagger["paths"]["/v1/power-platform/approvals"]["post"]["operationId"]
+        .as_str()
+        .is_some());
+
+    // 2. Status readiness endpoint
+    let status_doc: Value = client
+        .get(format!("{}/api/v1/enterprise/power-apex/status", base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_doc["status"], "ready");
+    assert_eq!(status_doc["oracle_apex_openapi_available"], true);
+    assert_eq!(status_doc["oracle_apex_swagger_available"], true);
+
+    // 3. Federated sync with HMAC + W3C traceparent continuity
+    let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let parent_tp = format!("00-{}-00f067aa0ba902b7-01", trace_id);
+    let body_bytes = serde_json::to_vec(&json!({
+        "job_type": "TELEMETRY",
+        "event_type": "power_apex_workflow_sync",
+        "correlation_id": "corr-rust-fed-1",
+        "payload": { "node": "hgb-edge-01", "latency_ms": 4.2 }
+    }))
+    .unwrap();
+
+    let sig = state
+        .power_platform
+        .compute_approval_hmac(&body_bytes)
+        .unwrap();
+
+    let sync_resp: Value = client
+        .post(format!("{}/api/v1/enterprise/power-apex/sync", base_url))
+        .header("Content-Type", "application/json")
+        .header("traceparent", &parent_tp)
+        .header("X-Hagibis-Signature-256", &sig)
+        .body(body_bytes)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(sync_resp["status"], "synced");
+    assert_eq!(sync_resp["correlation_id"], "corr-rust-fed-1");
+    let child_tp = sync_resp["traceparent"].as_str().unwrap();
+    assert!(child_tp.starts_with(&format!("00-{}-", trace_id)));
+    assert_ne!(child_tp, parent_tp);
+    assert_eq!(sync_resp["adaptive_card"]["type"], "AdaptiveCard");
+
+    let _ = std::fs::remove_file(&state.zero_copy_shm_server.descriptor().ring_path);
+}

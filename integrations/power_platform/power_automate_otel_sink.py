@@ -29,7 +29,15 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from integrations.oracle_apex.apex_otel_streamer import KeepAliveHttpPool  # noqa: E402
+from integrations.resilience import (  # noqa: E402
+    CB_CLOSED,
+    CB_HALF_OPEN,
+    CB_OPEN,
+    CircuitBreaker,
+    KeepAliveHttpPool,
+    compute_hmac_sha256_signature,
+    verify_hmac_sha256_signature,
+)
 from integrations.telemetry.otel_hardware_collector import (  # noqa: E402
     EVENT_AUTONOMOUS_HEALING,
     EVENT_CANARY_ROLLBACK,
@@ -40,25 +48,6 @@ from integrations.telemetry.otel_hardware_collector import (  # noqa: E402
     OtelHardwareCollector,
     OtelSinkEvent,
 )
-
-CB_CLOSED = "CLOSED"
-CB_OPEN = "OPEN"
-CB_HALF_OPEN = "HALF_OPEN"
-
-
-def compute_hmac_sha256_signature(secret: str, raw_body: bytes) -> str:
-    digest = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
-    return f"sha256={digest}"
-
-
-def verify_hmac_sha256_signature(secret: str, raw_body: bytes, signature_header: str) -> bool:
-    clean = signature_header.strip()
-    if clean.lower().startswith("sha256="):
-        provided_hex = clean[7:].strip().lower()
-    else:
-        provided_hex = clean.lower()
-    expected_hex = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest().lower()
-    return hmac.compare_digest(expected_hex, provided_hex)
 
 
 def build_adaptive_card_v1_5(event: OtelSinkEvent, nonce: str) -> Dict[str, Any]:
@@ -172,54 +161,6 @@ def build_power_automate_envelope(event: OtelSinkEvent, nonce: str) -> Dict[str,
         },
         "adaptive_card": build_adaptive_card_v1_5(event, nonce),
     }
-
-
-class CircuitBreaker:
-    """Thread-safe CLOSED / OPEN / HALF_OPEN circuit breaker."""
-
-    def __init__(
-        self,
-        failure_threshold: int = 3,
-        recovery_timeout_secs: float = 5.0,
-        clock: Callable[[], float] = time.monotonic,
-    ) -> None:
-        self.failure_threshold = max(1, int(failure_threshold))
-        self.recovery_timeout_secs = max(0.05, float(recovery_timeout_secs))
-        self._clock = clock
-        self._lock = threading.Lock()
-        self.state = CB_CLOSED
-        self.consecutive_failures = 0
-        self.opened_at: Optional[float] = None
-        self.last_error: Optional[str] = None
-        self.total_trips = 0
-
-    def allow_request(self) -> Tuple[bool, str]:
-        with self._lock:
-            if self.state in (CB_CLOSED, CB_HALF_OPEN):
-                return True, self.state
-            if self.opened_at is not None and (self._clock() - self.opened_at) >= self.recovery_timeout_secs:
-                self.state = CB_HALF_OPEN
-                return True, self.state
-            return False, self.state
-
-    def record_success(self) -> str:
-        with self._lock:
-            self.state = CB_CLOSED
-            self.consecutive_failures = 0
-            self.opened_at = None
-            self.last_error = None
-            return self.state
-
-    def record_failure(self, error: str) -> str:
-        with self._lock:
-            self.consecutive_failures += 1
-            self.last_error = error
-            if self.state == CB_HALF_OPEN or self.consecutive_failures >= self.failure_threshold:
-                if self.state != CB_OPEN:
-                    self.total_trips += 1
-                self.state = CB_OPEN
-                self.opened_at = self._clock()
-            return self.state
 
 
 @dataclass

@@ -89,6 +89,7 @@ trap 'rm -rf "${BUILD_TMP}"' EXIT
 NPU_SRC="${MOJO_DIR}/kernels/npu_tensor_router.mojo"
 GOV_SRC="${MOJO_DIR}/governance/pid_adaptive_governor.mojo"
 ARROW_SRC="${MOJO_DIR}/ipc/arrow_flatbuffers_bridge.mojo"
+POWER_APEX_SRC="${MOJO_DIR}/kernels/power_apex_bridge_kernel.mojo"
 
 if [ ! -f "${NPU_SRC}" ]; then
     log_err "NPU tensor router source missing at: ${NPU_SRC}"
@@ -154,6 +155,22 @@ if [ -f "${ARROW_SRC}" ]; then
     log_ok "Successfully compiled libhgb_mojo_arrow_ipc.so ($(stat -c%s "${TMP_ARROW_SO}") bytes)"
 fi
 
+TMP_POWER_APEX_SO="${BUILD_TMP}/libhgb_mojo_power_apex.so"
+if [ -f "${POWER_APEX_SRC}" ]; then
+    log_section "Compiling libhgb_mojo_power_apex.so"
+    "${MOJO_BIN}" build \
+        -I "${MOJO_DIR}" \
+        --optimization-level 3 \
+        --emit shared-lib \
+        -o "${TMP_POWER_APEX_SO}" \
+        "${POWER_APEX_SRC}"
+    if [ ! -f "${TMP_POWER_APEX_SO}" ] || [ ! -s "${TMP_POWER_APEX_SO}" ]; then
+        log_err "Failed to produce libhgb_mojo_power_apex.so"
+        exit 1
+    fi
+    log_ok "Successfully compiled libhgb_mojo_power_apex.so ($(stat -c%s "${TMP_POWER_APEX_SO}") bytes)"
+fi
+
 # ------------------------------------------------------------------------------
 # 3. Distribute to target directories
 # ------------------------------------------------------------------------------
@@ -174,6 +191,10 @@ for dest in "${DEST_DIRS[@]}"; do
         if [ -f "${TMP_ARROW_SO}" ]; then
             cp -f "${TMP_ARROW_SO}" "${dest}/libhgb_mojo_arrow_ipc.so"
             chmod 755 "${dest}/libhgb_mojo_arrow_ipc.so"
+        fi
+        if [ -f "${TMP_POWER_APEX_SO}" ]; then
+            cp -f "${TMP_POWER_APEX_SO}" "${dest}/libhgb_mojo_power_apex.so"
+            chmod 755 "${dest}/libhgb_mojo_power_apex.so"
         fi
         log_ok "Installed into: ${dest}"
     else
@@ -219,6 +240,11 @@ for target in verification_targets:
         assert hasattr(arrow, "hgb_mojo_arrow_cosine_batch"), "Missing hgb_mojo_arrow_cosine_batch"
         assert hasattr(arrow, "hgb_mojo_arrow_int8_dequant_dot"), "Missing hgb_mojo_arrow_int8_dequant_dot"
         assert hasattr(arrow, "hgb_mojo_flatbuf_verify_and_sum_f32"), "Missing hgb_mojo_flatbuf_verify_and_sum_f32"
+        power_apex_so = f"{target}/libhgb_mojo_power_apex.so"
+        pa = ctypes.CDLL(power_apex_so)
+        assert hasattr(pa, "hgb_mojo_apex_fibonacci_backoff_ms"), "Missing hgb_mojo_apex_fibonacci_backoff_ms"
+        assert hasattr(pa, "hgb_mojo_apex_batch_latency_stats"), "Missing hgb_mojo_apex_batch_latency_stats"
+        assert hasattr(pa, "hgb_mojo_apex_partition_health_score"), "Missing hgb_mojo_apex_partition_health_score"
         print(f"✔ [C-ABI OK] All symbols verified in {target}")
     except Exception as err:
         print(f"✖ [C-ABI FAIL] Verification failure in {target}: {err}", file=sys.stderr)

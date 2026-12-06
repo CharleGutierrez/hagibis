@@ -25,6 +25,7 @@ npu_tensor_router = { path = "kernels/npu_tensor_router.mojo", output = "libhgb_
 ast_vector_compact = { path = "kernels/ast_vector_compact.mojo", output = "libhgb_mojo_ast_compact.so" }
 ast_weight_compiler = { path = "kernels/ast_weight_compiler.mojo", output = "libhgb_mojo_ast_weights.so" }
 pid_adaptive_governor = { path = "governance/pid_adaptive_governor.mojo", output = "libhgb_mojo_governor.so" }
+power_apex_bridge_kernel = { path = "kernels/power_apex_bridge_kernel.mojo", output = "libhgb_mojo_power_apex.so" }
 
 [build]
 backend = "mojo"

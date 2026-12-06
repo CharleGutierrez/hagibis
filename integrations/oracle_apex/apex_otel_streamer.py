@@ -34,6 +34,16 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from integrations.resilience import (  # noqa: E402
+    CB_CLOSED,
+    CB_HALF_OPEN,
+    CB_OPEN,
+    CircuitBreaker,
+    KeepAliveHttpPool,
+    MojoPowerApexKernelBridge,
+    RetryPolicy,
+    compute_hmac_sha256_signature,
+)
 from integrations.telemetry.otel_hardware_collector import (  # noqa: E402
     EVENT_AUTONOMOUS_HEALING,
     EVENT_CANARY_ROLLBACK,
@@ -203,6 +213,9 @@ class ApexStreamerConfig:
     base_interval_ms: int = 1500
     thermal_spike_c: float = 75.0
     psi_spike_avg10: float = 10.0
+    failure_threshold: int = 3
+    recovery_timeout_secs: float = 0.25
+    retry_attempts: int = 1
 
 
 class ApexOtelStreamer:
@@ -212,6 +225,16 @@ class ApexOtelStreamer:
         self.config = config
         scheme, host, port, _ = resolve_ords_endpoint(config.base_url, "otel/metrics")
         self._pool = KeepAliveHttpPool(scheme, host, port, timeout_secs=config.timeout_secs)
+        self.circuit_breaker = CircuitBreaker(
+            failure_threshold=config.failure_threshold,
+            recovery_timeout_secs=config.recovery_timeout_secs,
+        )
+        self._retry_policy = RetryPolicy(
+            max_attempts=max(1, int(config.retry_attempts)),
+            base_delay_ms=25.0,
+            max_delay_ms=250.0,
+        )
+        self._mojo_kernel = MojoPowerApexKernelBridge()
         self._buffer_lock = threading.Lock()
         self._buffer: List[OtelSinkEvent] = []
         self._db_lock = threading.Lock()
@@ -326,33 +349,61 @@ class ApexOtelStreamer:
             traceparent = group[0].traceparent
 
             headers = self._build_headers(sha_hex, hmac_sig, traceparent)
-            try:
-                status, resp_body = self._pool.post_json(full_path, body_bytes, headers)
-                statuses.append(status)
-                if 200 <= status < 300:
-                    delivered += len(group)
-                    self.delivered_events += len(group)
-                else:
-                    err = f"HTTP {status} from {full_path}: {resp_body[:200]}"
-                    errors.append(err)
-                    if status >= 500 or status == 429:
-                        self._spool_payload(
-                            full_path, ev_type, payload_json, sha_hex, hmac_sig, traceparent, status, err
-                        )
-                        spooled += len(group)
-            except Exception as exc:
-                err = str(exc)
+            allowed, cb_state = self.circuit_breaker.allow_request()
+            if not allowed:
+                err = f"Oracle ORDS circuit breaker {cb_state} ({self.circuit_breaker.last_error or 'partition'})"
                 errors.append(err)
                 self._spool_payload(
                     full_path, ev_type, payload_json, sha_hex, hmac_sig, traceparent, None, err
                 )
                 spooled += len(group)
+                continue
+
+            delivered_group = False
+            last_status: Optional[int] = None
+            last_err = ""
+            for attempt in range(1, self._retry_policy.max_attempts + 1):
+                try:
+                    status, resp_body = self._pool.post_json(full_path, body_bytes, headers)
+                    statuses.append(status)
+                    last_status = status
+                    if 200 <= status < 300:
+                        self.circuit_breaker.record_success()
+                        delivered += len(group)
+                        self.delivered_events += len(group)
+                        delivered_group = True
+                        break
+                    last_err = f"HTTP {status} from {full_path}: {resp_body[:200]}"
+                    if status >= 500 or status == 429:
+                        if attempt < self._retry_policy.max_attempts and self._retry_policy.sleep_enabled:
+                            time.sleep(self._retry_policy.delay_secs_for_attempt(attempt, self._mojo_kernel))
+                            continue
+                        self.circuit_breaker.record_failure(last_err)
+                        break
+                    # Non-retryable 4xx client/validation error: report directly without tripping partition CB
+                    break
+                except Exception as exc:
+                    last_err = str(exc)
+                    if attempt < self._retry_policy.max_attempts and self._retry_policy.sleep_enabled:
+                        time.sleep(self._retry_policy.delay_secs_for_attempt(attempt, self._mojo_kernel))
+                        continue
+                    self.circuit_breaker.record_failure(last_err)
+                    break
+
+            if not delivered_group:
+                errors.append(last_err)
+                if last_status is None or last_status >= 500 or last_status == 429:
+                    self._spool_payload(
+                        full_path, ev_type, payload_json, sha_hex, hmac_sig, traceparent, last_status, last_err
+                    )
+                    spooled += len(group)
 
         return {
             "batches": batches,
             "delivered": delivered,
             "spooled": spooled,
             "http_statuses": statuses,
+            "circuit_state": self.circuit_breaker.state,
             "errors": errors,
         }
 
@@ -374,11 +425,18 @@ class ApexOtelStreamer:
         errors: List[str] = []
 
         for spool_id, endpoint_path, payload_json, sha_hex, hmac_sig, traceparent in rows:
+            allowed, cb_state = self.circuit_breaker.allow_request()
+            if not allowed:
+                errors.append(f"Skipped {spool_id}: circuit breaker {cb_state}")
+                failed += 1
+                continue
+
             body_bytes = payload_json.encode("utf-8")
             headers = self._build_headers(sha_hex, hmac_sig, traceparent)
             try:
                 status, resp_body = self._pool.post_json(endpoint_path, body_bytes, headers)
                 if 200 <= status < 300:
+                    self.circuit_breaker.record_success()
                     with self._db_lock:
                         self._conn.execute(
                             """
@@ -393,11 +451,14 @@ class ApexOtelStreamer:
                     self.replayed_batches += 1
                 else:
                     err = f"Replay HTTP {status}: {resp_body[:200]}"
+                    if status >= 500 or status == 429:
+                        self.circuit_breaker.record_failure(err)
                     errors.append(err)
                     self._mark_retry(spool_id, status, err)
                     failed += 1
             except Exception as exc:
                 err = str(exc)
+                self.circuit_breaker.record_failure(err)
                 errors.append(err)
                 self._mark_retry(spool_id, None, err)
                 failed += 1
@@ -407,6 +468,7 @@ class ApexOtelStreamer:
             "replayed": replayed,
             "failed": failed,
             "remaining_pending": self.pending_spool_count(),
+            "circuit_state": self.circuit_breaker.state,
             "errors": errors,
         }
 
@@ -438,13 +500,15 @@ class ApexOtelStreamer:
             "http_connections_opened": self._pool.connections_opened,
             "http_requests_sent": self._pool.requests_sent,
             "http_keepalive_reuses": self._pool.keepalive_reuses,
+            "circuit_state": self.circuit_breaker.state,
+            "consecutive_failures": self.circuit_breaker.consecutive_failures,
+            "total_trips": self.circuit_breaker.total_trips,
         }
 
     def _sign(self, body_bytes: bytes) -> str:
         if not self.config.hmac_secret:
             return ""
-        digest = hmac.new(self.config.hmac_secret.encode("utf-8"), body_bytes, hashlib.sha256).hexdigest()
-        return f"sha256={digest}"
+        return compute_hmac_sha256_signature(self.config.hmac_secret, body_bytes)
 
     def _build_headers(self, sha_hex: str, hmac_sig: str, traceparent: str) -> Dict[str, str]:
         headers = {
