@@ -212,4 +212,97 @@ async fn test_daemon_office365_http_mcp_otel_and_wasm_cockpit() {
     assert!(html.contains("panel-office365"), "rendered HTML missing Panel 5");
     assert!(html.contains("Microsoft Office 365 Bridge"));
     assert!(html.contains("ms-powerpoint:ofe|u|"));
+
+    // 6. Top 10 Open Source Office HTTP routes & MCP tool (`hgb_oss_office_process`)
+    let oss_catalog: Value = client
+        .get(format!("{}/api/v1/oss-office/catalog", base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(oss_catalog["count"], 10);
+    assert_eq!(oss_catalog["wit"]["package_name"], "hagibis:oss-office@0.2.0");
+
+    let oss_load: Value = client
+        .post(format!("{}/api/v1/oss-office/load", base_url))
+        .json(&json!({
+            "document_id": "oss-ethercalc-1",
+            "software": "ethercalc",
+            "filename": "metrics.sc",
+            "source_format": "social_calc",
+            "content": "version:1.5\ncell:A1:t:Service\ncell:B1:t:Latency\ncell:A2:t:hgbd\ncell:B2:v:2.4",
+            "run_wasm_parser": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(oss_load["otel_span"]["status_ok"].as_bool().unwrap_or(false));
+
+    let oss_stream: Value = client
+        .post(format!("{}/api/v1/oss-office/stream-arrow", base_url))
+        .json(&json!({
+            "document": oss_load["document"],
+            "chunk_rows": 4
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(oss_stream["frame_count"].as_u64().unwrap_or(0) >= 1);
+
+    let oss_export: Value = client
+        .post(format!("{}/api/v1/oss-office/export", base_url))
+        .json(&json!({
+            "document": oss_load["document"],
+            "target_format": "csv"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(oss_export["text_preview"].as_str().unwrap_or("").contains("Service,Latency"));
+
+    let mcp_oss: Value = client
+        .post(format!("{}/mcp", base_url))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "hgb_oss_office_process",
+                "arguments": {
+                    "software": "logseq",
+                    "document_id": "oss-logseq-2",
+                    "filename": "journal.md",
+                    "content": "owner:: architect\n- Unified Arrow pipeline\n- OTel instrumented",
+                    "target_format": "html"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_oss["result"]["isError"], false, "mcp_oss={}", mcp_oss);
 }

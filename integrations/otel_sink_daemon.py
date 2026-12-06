@@ -194,6 +194,40 @@ class OtelSinkDaemon:
             "power_result": power_result,
         }
 
+    def emit_oss_office_span(
+        self,
+        software: str,
+        category: str,
+        operation: str,
+        document_id: str,
+        duration_ms: float,
+        sandbox_tier: str = "inline",
+        circuit_state: str = "CLOSED",
+        throttled: bool = False,
+        status_ok: bool = True,
+        extra_attributes: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Builds an OSS Office OTel span and forwards it to configured APEX / Power Automate sinks."""
+        event: OtelSinkEvent = self.collector.build_oss_office_event(
+            software=software,
+            category=category,
+            operation=operation,
+            document_id=document_id,
+            duration_ms=duration_ms,
+            sandbox_tier=sandbox_tier,
+            circuit_state=circuit_state,
+            throttled=throttled,
+            status_ok=status_ok,
+            extra_attributes=extra_attributes,
+        )
+        apex_result = self.apex_streamer.send_batch([event]) if self.apex_streamer is not None else None
+        power_result = self.power_sink.dispatch_event(event) if self.power_sink is not None else None
+        return {
+            "event": event.to_dict(),
+            "apex_result": apex_result,
+            "power_result": power_result,
+        }
+
     def run_forever(self, max_cycles: Optional[int] = None) -> None:
         cycles = 0
         while not self._stop_event.is_set():

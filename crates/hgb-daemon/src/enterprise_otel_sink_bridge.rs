@@ -41,6 +41,7 @@ pub enum OtelSinkEventKind {
     MicrovmCanaryRollback,
     AutonomousHealingEvent,
     Office365SyncEvent,
+    OssOfficeEvent,
 }
 
 impl OtelSinkEventKind {
@@ -50,6 +51,7 @@ impl OtelSinkEventKind {
             Self::MicrovmCanaryRollback => "microvm_canary_rollback",
             Self::AutonomousHealingEvent => "autonomous_healing_event",
             Self::Office365SyncEvent => "office365_sync_event",
+            Self::OssOfficeEvent => "oss_office_event",
         }
     }
 
@@ -59,6 +61,7 @@ impl OtelSinkEventKind {
             Self::MicrovmCanaryRollback => "otel/canary-events",
             Self::AutonomousHealingEvent => "otel/healing-events",
             Self::Office365SyncEvent => "otel/office365-events",
+            Self::OssOfficeEvent => "otel/oss-office-events",
         }
     }
 }
@@ -413,6 +416,71 @@ impl OtelSinkEvent {
                 "office.queued_offline": queued_offline,
                 "office.status_ok": status_ok,
                 "office.circuit_state": cb_s,
+            }),
+        }
+    }
+
+    /// Builds an OTel span event for any Top 10 Open Source Office integration operation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn oss_office(
+        tenant_id: impl Into<String>,
+        node_id: impl Into<String>,
+        software: impl Into<String>,
+        category: impl Into<String>,
+        operation: impl Into<String>,
+        document_id: impl Into<String>,
+        duration_ms: f64,
+        sandbox_tier: impl Into<String>,
+        circuit_state: impl Into<String>,
+        throttled: bool,
+        status_ok: bool,
+        hardware_sample: Option<HardwareTelemetrySample>,
+    ) -> Self {
+        let (iso, now_ms, now_ns) = utc_now_parts();
+        let trace_id = Uuid::new_v4().simple().to_string();
+        let span_id = Uuid::new_v4().simple().to_string()[..16].to_string();
+        let sw = software.into();
+        let cat = category.into();
+        let op = operation.into();
+        let doc = document_id.into();
+        let sb = sandbox_tier.into();
+        let cb_s = circuit_state.into();
+        let severity = if !status_ok && !throttled {
+            "CRITICAL"
+        } else if throttled || !status_ok {
+            "WARN"
+        } else {
+            "INFO"
+        };
+
+        Self {
+            event_id: Uuid::new_v4().to_string(),
+            event_kind: OtelSinkEventKind::OssOfficeEvent,
+            event_type: OtelSinkEventKind::OssOfficeEvent.as_str().to_string(),
+            tenant_id: tenant_id.into(),
+            node_id: node_id.into(),
+            severity: severity.to_string(),
+            timestamp_iso: iso,
+            timestamp_unix_ms: now_ms,
+            timestamp_unix_nano: now_ns,
+            traceparent: format!("00-{}-{}-01", trace_id, span_id),
+            trace_id,
+            span_id,
+            summary: format!(
+                "OSS-Office {} [{}/{}] doc={} dur={:.2}ms sandbox={} circuit={}",
+                op, sw, cat, doc, duration_ms, sb, cb_s
+            ),
+            hardware_sample,
+            attributes: json!({
+                "oss_office.software": sw,
+                "oss_office.category": cat,
+                "oss_office.operation": op,
+                "oss_office.document_id": doc,
+                "oss_office.duration_ms": duration_ms,
+                "oss_office.sandbox_tier": sb,
+                "oss_office.circuit_state": cb_s,
+                "oss_office.throttled": throttled,
+                "oss_office.status_ok": status_ok,
             }),
         }
     }
@@ -1596,6 +1664,7 @@ pub fn build_power_automate_envelope(event: &OtelSinkEvent, nonce: &str) -> Valu
                 OtelSinkEventKind::AutonomousHealingEvent => "review_ast_patch_provenance",
                 OtelSinkEventKind::NodeHealth => "evaluate_dynatune_governor_and_psi",
                 OtelSinkEventKind::Office365SyncEvent => "inspect_office365_sync_and_replay_queue",
+                OtelSinkEventKind::OssOfficeEvent => "inspect_oss_office_sandbox_and_pid_governor",
             },
             "attributes": event.attributes,
         },

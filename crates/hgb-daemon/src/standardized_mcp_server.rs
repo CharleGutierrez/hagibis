@@ -38,7 +38,7 @@ use hgb_npu_router::predictive_pgo_router::PredictivePgoRouter;
 use hgb_office_bridge::graph_client::OfficeGraphConfig;
 use hgb_office_bridge::{
     ConflictPolicy, DesktopLaunchRequest, DesktopOpenMode, EditSurface, OfficeApp,
-    OfficeBridgeEngine, OfficeSyncCommand,
+    OfficeBridgeEngine, OfficeSyncCommand, OssFormat, OssLoadRequest, OssOfficeSoftware,
 };
 use hgb_wasm_kernel::dynamic_capability_manager::DynamicCapabilityManager;
 use hgb_wasm_kernel::multitenant_component_sandbox::{
@@ -390,6 +390,24 @@ impl StandardizedMcpServer {
                     "required": ["document_id", "target_uri_or_path"]
                 }
             }),
+            json!({
+                "name": "hgb_oss_office_process",
+                "description": "Load, Arrow/FlatBuffers-stream, and export documents across the Top 10 Open Source Office suites (LibreOffice, OnlyOffice, CryptPad, Etherpad, Joplin, Logseq, Calligra, Collabora/Nextcloud, EtherCalc, Pandoc) with Firecracker/Wasm sandboxing and PID protection.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "software": {
+                            "type": "string",
+                            "enum": ["libreoffice", "onlyoffice", "cryptpad", "etherpad", "joplin", "logseq", "calligra", "collabora_nextcloud", "ethercalc", "pandoc"]
+                        },
+                        "document_id": { "type": "string" },
+                        "filename": { "type": "string" },
+                        "content": { "type": "string" },
+                        "target_format": { "type": "string", "enum": ["markdown", "html", "csv", "json_blocks", "socialcalc", "latex"] }
+                    },
+                    "required": ["software", "document_id", "content"]
+                }
+            }),
         ];
 
         if let Value::Array(extra) = HagibisMcpServer::list_tools_for_profile(HgbMcpProfile::Full) {
@@ -449,6 +467,12 @@ impl StandardizedMcpServer {
                 "uri": "hagibis://office365/status",
                 "name": "Hagibis Microsoft Office 365 Bridge Status",
                 "description": "Live Office.js / Graph sync state, desktop protocol handoffs, offline queue depth, and OTel circuit state",
+                "mimeType": "application/json"
+            }),
+            json!({
+                "uri": "hagibis://oss-office/catalog",
+                "name": "Hagibis Top 10 Open Source Office Catalog & Telemetry",
+                "description": "Capabilities, WIT verification report, and PID telemetry for LibreOffice, OnlyOffice, CryptPad, Etherpad, Joplin, Logseq, Calligra, Collabora, EtherCalc, and Pandoc",
                 "mimeType": "application/json"
             }),
         ]
@@ -610,6 +634,18 @@ impl StandardizedMcpServer {
                     McpRuntimeBackend::Standalone(rt) => rt.ensure_office_bridge().await?,
                 };
                 Ok(serde_json::to_value(eng.cockpit_snapshot()).unwrap_or_default())
+            }
+            "hagibis://oss-office/catalog" => {
+                let eng = match &self.backend {
+                    McpRuntimeBackend::Daemon(cp) => cp.cognitive_substrate.ensure_office_bridge().await?,
+                    McpRuntimeBackend::Standalone(rt) => rt.ensure_office_bridge().await?,
+                };
+                Ok(json!({
+                    "count": eng.oss_catalog().len(),
+                    "wit": eng.oss_wit_report(),
+                    "softwares": eng.oss_catalog(),
+                    "telemetry": eng.oss_telemetry(),
+                }))
             }
             other => Err(format!("Resource '{}' not found", other)),
         }
@@ -1089,6 +1125,64 @@ impl StandardizedMcpServer {
                     .map_err(|e| format!("Office365 desktop launch failed: {}", e))?;
                 Ok(json!({
                     "receipt": receipt,
+                    "otel_span": span,
+                }))
+            }
+            "hgb_oss_office_process" => {
+                let sw_val = args
+                    .get("software")
+                    .cloned()
+                    .ok_or_else(|| "Missing 'software'".to_string())?;
+                let software: OssOfficeSoftware = serde_json::from_value(sw_val)
+                    .map_err(|e| format!("Invalid 'software': {}", e))?;
+                let doc_id = args
+                    .get("document_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing 'document_id'".to_string())?;
+                let content = args
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing 'content'".to_string())?;
+                let filename = args
+                    .get("filename")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("document.md");
+                let target_format: OssFormat = args
+                    .get("target_format")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|e| format!("Invalid 'target_format': {}", e))?
+                    .unwrap_or(OssFormat::Markdown);
+
+                let eng = match &self.backend {
+                    McpRuntimeBackend::Daemon(cp) => cp.cognitive_substrate.ensure_office_bridge().await?,
+                    McpRuntimeBackend::Standalone(rt) => rt.ensure_office_bridge().await?,
+                };
+                let (doc, span) = eng
+                    .load_oss_document(&OssLoadRequest {
+                        document_id: doc_id.to_string(),
+                        software,
+                        filename: filename.to_string(),
+                        source_format: None,
+                        raw_bytes: content.as_bytes().to_vec(),
+                        source_url_or_path: None,
+                        execute_real_subprocess: false,
+                        run_wasm_parser: software.category() == hgb_office_bridge::DriverCategory::WebWasmContainer,
+                        metadata: HashMap::new(),
+                    })
+                    .map_err(|e| format!("OSS Office load failed: {}", e))?;
+                let frames = eng
+                    .stream_oss_arrow(&doc, 16)
+                    .map_err(|e| format!("OSS Arrow stream failed: {}", e))?;
+                let artifact = eng
+                    .export_oss_document(&doc, target_format)
+                    .map_err(|e| format!("OSS export failed: {}", e))?;
+
+                Ok(json!({
+                    "document": doc,
+                    "arrow_frame_count": frames.len(),
+                    "exported_text": String::from_utf8_lossy(&artifact.bytes),
                     "otel_span": span,
                 }))
             }

@@ -1,0 +1,146 @@
+// Hagibis WASI 0.2 Component Model Specification for Top 10 Open Source Office Productivity Softwares
+// Covers lightweight format parsers, Apache Arrow / HGBF FlatBuffers streaming IPC,
+// and Firecracker MicroVM + PID Adaptive Governor resource protection.
+package hagibis:oss-office@0.2.0;
+
+/// Lightweight format parsers & unified operations across Top 10 OSS Office suites
+interface oss-format-parser {
+    /// Supported Top 10 Open Source Office productivity suites
+    enum oss-software {
+        libreoffice,
+        onlyoffice,
+        cryptpad,
+        etherpad,
+        joplin,
+        logseq,
+        calligra,
+        collabora-nextcloud,
+        ethercalc,
+        pandoc,
+    }
+
+    /// Unified 3-category driver architecture
+    enum driver-category {
+        headless-cli-uno,
+        web-wasm-container,
+        structured-json-markdown,
+    }
+
+    /// Supported interchange formats
+    enum oss-format {
+        odt,
+        ods,
+        odp,
+        docx,
+        xlsx,
+        pptx,
+        markdown,
+        json-blocks,
+        csv,
+        html,
+        socialcalc,
+        latex,
+    }
+
+    /// Parsed document payload returned across Wasm, Rust, and Python boundaries
+    record parsed-oss-document {
+        document-id: string,
+        software: oss-software,
+        category: driver-category,
+        source-format: oss-format,
+        title: string,
+        markdown-body: string,
+        sections: list<string>,
+        tabular-rows-json: string,
+        metadata-json: string,
+        blake3-digest: string,
+    }
+
+    /// Parses raw format bytes inside a Wasm sandboxed component
+    parse-lightweight-format: func(
+        software: oss-software,
+        filename: string,
+        source-format: oss-format,
+        raw-bytes: list<u8>,
+    ) -> result<parsed-oss-document, string>;
+
+    /// Converts parsed document into target interchange format
+    export-lightweight-format: func(
+        doc: parsed-oss-document,
+        target-format: oss-format,
+    ) -> result<list<u8>, string>;
+}
+
+/// Zero-copy Apache Arrow & FlatBuffers ("HGBF") Interchange Interface
+interface oss-stream-ipc {
+    use oss-format-parser.{oss-software};
+
+    /// Encapsulated Arrow IPC + HGBF FlatBuffers stream frame
+    record arrow-stream-frame {
+        document-id: string,
+        software: oss-software,
+        chunk-index: u32,
+        total-chunks: u32,
+        row-count: u32,
+        col-count: u32,
+        schema-format: string,
+        arrow-ipc-bytes: list<u8>,
+        flatbuf-hgbf-bytes: list<u8>,
+        blake3-checksum: string,
+    }
+
+    /// Encodes parsed tabular rows or embedding chunks into zero-copy Arrow + HGBF frames
+    encode-arrow-chunk: func(
+        document-id: string,
+        software: oss-software,
+        f32-column: list<f32>,
+        text-snippet: string,
+    ) -> result<arrow-stream-frame, string>;
+}
+
+/// MicroVM / Landlock Sandbox & Mojo PID Adaptive Governor Control
+interface oss-sandbox-governor {
+    use oss-format-parser.{oss-software, driver-category};
+
+    /// PID adaptive governance & circuit-breaker decision protecting CPU/RAM headroom
+    record resource-governance-decision {
+        allow-execution: bool,
+        circuit-state: string,
+        pid-output: f64,
+        recommended-mem-mb: u32,
+        sandbox-tier: string,
+        mojo-accelerated: bool,
+        reason: string,
+    }
+
+    /// OpenTelemetry span emitted for OSS Office load, stream, export, and sandbox events
+    record oss-otel-span {
+        traceparent: string,
+        operation: string,
+        document-id: string,
+        software: oss-software,
+        category: driver-category,
+        duration-ms: f64,
+        sandbox-tier: string,
+        circuit-state: string,
+        status-ok: bool,
+    }
+
+    /// Evaluates CPU/RAM load through PID adaptive governor before launching heavy runtimes
+    check-resource-budget: func(
+        software: oss-software,
+        mem-used-pct: f64,
+        cpu-load-pct: f64,
+        payload-bytes: u64,
+    ) -> resource-governance-decision;
+
+    /// Emits telemetry span into OpenTelemetry sink daemon
+    emit-oss-otel-span: func(span: oss-otel-span) -> result<bool, string>;
+}
+
+/// World exported by Hagibis Open Source Office WASI Component Runtime
+world oss-office-parser-runtime {
+    export oss-format-parser;
+    export oss-stream-ipc;
+    export oss-sandbox-governor;
+}

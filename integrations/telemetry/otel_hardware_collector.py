@@ -36,11 +36,13 @@ EVENT_NODE_HEALTH = "node_health"
 EVENT_CANARY_ROLLBACK = "microvm_canary_rollback"
 EVENT_AUTONOMOUS_HEALING = "autonomous_healing_event"
 EVENT_OFFICE365_SYNC = "office365_sync_event"
+EVENT_OSS_OFFICE = "oss_office_event"
 VALID_EVENT_TYPES = (
     EVENT_NODE_HEALTH,
     EVENT_CANARY_ROLLBACK,
     EVENT_AUTONOMOUS_HEALING,
     EVENT_OFFICE365_SYNC,
+    EVENT_OSS_OFFICE,
 )
 
 
@@ -849,6 +851,67 @@ class OtelHardwareCollector:
                 f"Office365 {operation} [{app}/{surface}] doc={document_id} "
                 f"latency={sync_latency_ms:.2f}ms conflict={conflict_resolved} "
                 f"offline_queued={queued_offline} circuit={circuit_state}"
+            ),
+            hardware_sample=hw,
+            attributes=attrs,
+        )
+
+    def build_oss_office_event(
+        self,
+        software: str,
+        category: str,
+        operation: str,
+        document_id: str,
+        duration_ms: float,
+        sandbox_tier: str = "inline",
+        circuit_state: str = "CLOSED",
+        throttled: bool = False,
+        status_ok: bool = True,
+        sample: Optional[HardwareTelemetrySample] = None,
+        extra_attributes: Optional[Dict[str, Any]] = None,
+    ) -> OtelSinkEvent:
+        """Builds an OpenTelemetry span event for any Top 10 Open Source Office integration."""
+        hw = sample or self.collect_hardware_sample(include_hgbd=False)
+        iso, now_ms, now_ns = _utc_now_parts()
+        trace_id = _new_trace_id()
+        span_id = _new_span_id()
+
+        if not status_ok and not throttled:
+            severity = "CRITICAL"
+        elif throttled or not status_ok:
+            severity = "WARN"
+        else:
+            severity = "INFO"
+
+        attrs: Dict[str, Any] = {
+            "oss_office.software": software,
+            "oss_office.category": category,
+            "oss_office.operation": operation,
+            "oss_office.document_id": document_id,
+            "oss_office.duration_ms": round(float(duration_ms), 3),
+            "oss_office.sandbox_tier": sandbox_tier,
+            "oss_office.circuit_state": circuit_state,
+            "oss_office.throttled": bool(throttled),
+            "oss_office.status_ok": bool(status_ok),
+        }
+        if extra_attributes:
+            attrs.update(extra_attributes)
+
+        return OtelSinkEvent(
+            event_id=str(uuid.uuid4()),
+            event_type=EVENT_OSS_OFFICE,
+            tenant_id=self.config.tenant_id,
+            node_id=self.config.node_id,
+            severity=severity,
+            timestamp_iso=iso,
+            timestamp_unix_ms=now_ms,
+            timestamp_unix_nano=now_ns,
+            trace_id=trace_id,
+            span_id=span_id,
+            traceparent=f"00-{trace_id}-{span_id}-01",
+            summary=(
+                f"OSS-Office {operation} [{software}/{category}] doc={document_id} "
+                f"dur={duration_ms:.2f}ms sandbox={sandbox_tier} circuit={circuit_state}"
             ),
             hardware_sample=hw,
             attributes=attrs,

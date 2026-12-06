@@ -1,5 +1,6 @@
 //! Axum HTTP Control-Plane Routes for Hagibis Microsoft Office 365 Integration.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -8,7 +9,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use hgb_office_bridge::{
     ConflictPolicy, DesktopLaunchRequest, DesktopOpenMode, EditSurface, OfficeApp,
-    OfficeDocumentRef, OfficeOtelSpan, OfficeSyncCommand,
+    OfficeDocumentRef, OfficeOtelSpan, OfficeSyncCommand, OssDocument, OssFormat, OssLoadRequest,
+    OssOfficeSoftware,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -86,6 +88,39 @@ pub struct OfficeReplayHttpRequest {
     pub max_batch: usize,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct OssLoadHttpRequest {
+    pub document_id: String,
+    pub software: OssOfficeSoftware,
+    pub filename: String,
+    #[serde(default)]
+    pub source_format: Option<OssFormat>,
+    pub content: String,
+    #[serde(default)]
+    pub execute_real_subprocess: bool,
+    #[serde(default)]
+    pub run_wasm_parser: bool,
+    #[serde(default)]
+    pub metadata: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OssStreamArrowHttpRequest {
+    pub document: OssDocument,
+    #[serde(default = "default_chunk_rows")]
+    pub chunk_rows: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OssExportHttpRequest {
+    pub document: OssDocument,
+    pub target_format: OssFormat,
+}
+
+fn default_chunk_rows() -> usize {
+    16
+}
+
 fn default_word_app() -> OfficeApp {
     OfficeApp::Word
 }
@@ -117,6 +152,11 @@ pub fn office365_routes(enterprise: Arc<EnterpriseControlPlane>) -> Router {
             post(handle_office_desktop_launch),
         )
         .route("/api/v1/office365/replay", post(handle_office_replay))
+        .route("/api/v1/oss-office/catalog", get(handle_oss_catalog))
+        .route("/api/v1/oss-office/telemetry", get(handle_oss_telemetry))
+        .route("/api/v1/oss-office/load", post(handle_oss_load))
+        .route("/api/v1/oss-office/stream-arrow", post(handle_oss_stream_arrow))
+        .route("/api/v1/oss-office/export", post(handle_oss_export))
         .with_state(enterprise)
 }
 
@@ -323,5 +363,131 @@ async fn handle_office_replay(
             StatusCode::BAD_GATEWAY,
             Json(json!({ "error": e.to_string() })),
         ),
+    }
+}
+
+async fn forward_oss_span_to_otel(
+    state: &EnterpriseControlPlane,
+    doc: &OssDocument,
+    operation: &str,
+    span: &OfficeOtelSpan,
+) {
+    if let Ok(mgr) = state.cognitive_substrate.ensure_otel_sink_manager().await {
+        let cfg = mgr.config();
+        let hw = mgr.collect_hardware_telemetry();
+        let evt = OtelSinkEvent::oss_office(
+            cfg.tenant_id.clone(),
+            cfg.node_id.clone(),
+            doc.software.canonical_id(),
+            doc.category.as_str(),
+            operation,
+            doc.document_id.clone(),
+            span.sync_latency_ms,
+            doc.sandbox_tier.clone(),
+            format!("{:?}", span.circuit_state).to_ascii_uppercase(),
+            false,
+            span.status_ok,
+            Some(hw),
+        );
+        let _ = mgr.record_and_stream_event(evt).await;
+    }
+}
+
+async fn handle_oss_catalog(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+) -> (StatusCode, Json<Value>) {
+    match state.cognitive_substrate.ensure_office_bridge().await {
+        Ok(engine) => (
+            StatusCode::OK,
+            Json(json!({
+                "count": engine.oss_catalog().len(),
+                "wit": engine.oss_wit_report(),
+                "softwares": engine.oss_catalog(),
+            })),
+        ),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))),
+    }
+}
+
+async fn handle_oss_telemetry(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+) -> (StatusCode, Json<Value>) {
+    match state.cognitive_substrate.ensure_office_bridge().await {
+        Ok(engine) => (
+            StatusCode::OK,
+            Json(json!({
+                "mojo_pid_accelerated": engine.oss_registry().governor().is_mojo_accelerated(),
+                "telemetry": engine.oss_telemetry(),
+            })),
+        ),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))),
+    }
+}
+
+async fn handle_oss_load(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<OssLoadHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let engine = match state.cognitive_substrate.ensure_office_bridge().await {
+        Ok(e) => e,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))),
+    };
+    let load_req = OssLoadRequest {
+        document_id: req.document_id,
+        software: req.software,
+        filename: req.filename,
+        source_format: req.source_format,
+        raw_bytes: req.content.into_bytes(),
+        source_url_or_path: None,
+        execute_real_subprocess: req.execute_real_subprocess,
+        run_wasm_parser: req.run_wasm_parser,
+        metadata: req.metadata,
+    };
+    match engine.load_oss_document(&load_req) {
+        Ok((doc, span)) => {
+            forward_oss_span_to_otel(&state, &doc, "load", &span).await;
+            (
+                StatusCode::OK,
+                Json(json!({ "document": doc, "otel_span": span })),
+            )
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn handle_oss_stream_arrow(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<OssStreamArrowHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let engine = match state.cognitive_substrate.ensure_office_bridge().await {
+        Ok(e) => e,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))),
+    };
+    match engine.stream_oss_arrow(&req.document, req.chunk_rows) {
+        Ok(frames) => (
+            StatusCode::OK,
+            Json(json!({ "frame_count": frames.len(), "frames": frames })),
+        ),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn handle_oss_export(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<OssExportHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let engine = match state.cognitive_substrate.ensure_office_bridge().await {
+        Ok(e) => e,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))),
+    };
+    match engine.export_oss_document(&req.document, req.target_format) {
+        Ok(artifact) => {
+            let text_preview = String::from_utf8_lossy(&artifact.bytes).to_string();
+            (
+                StatusCode::OK,
+                Json(json!({ "artifact": artifact, "text_preview": text_preview })),
+            )
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
     }
 }

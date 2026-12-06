@@ -9,6 +9,9 @@
 //! - WASI 0.2 Component Model WIT schema verification (`validate_office_wit_contract`)
 
 pub mod graph_client;
+pub mod oss_drivers;
+pub mod oss_governor;
+pub mod oss_traits;
 pub mod protocol_handler;
 pub mod resilience_queue;
 pub mod storage_sync;
@@ -18,13 +21,18 @@ pub mod types;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use graph_client::{resolve_document_conflict, OfficeGraphClient, OfficeGraphConfig};
 use protocol_handler::DesktopLauncher;
 use resilience_queue::OfficeResilienceQueue;
 use storage_sync::OfficeStorageHook;
 use telemetry_governor::OfficeTelemetryGovernor;
 use wit_parser::{Resolve, UnresolvedPackage, WorldItem};
 
+pub use graph_client::{resolve_document_conflict, OfficeGraphClient, OfficeGraphConfig};
+pub use oss_drivers::*;
+pub use oss_governor::{
+    validate_oss_office_wit_contract, OssSandboxAndGovernor, OSS_LIGHTWEIGHT_WAT_PARSER,
+};
+pub use oss_traits::*;
 pub use types::*;
 
 /// Validates `wit/office365-bridge.wit` using `wit-parser` and summarizes exported interfaces.
@@ -80,16 +88,21 @@ pub struct OfficeBridgeEngine {
     storage: OfficeStorageHook,
     telemetry: OfficeTelemetryGovernor,
     wit_report: OfficeWitValidationReport,
+    oss_registry: OssOfficeRegistry,
+    oss_wit_report: OssWitValidationReport,
 }
 
 impl OfficeBridgeEngine {
-    /// Initializes the Office 365 engine with SQLite, SPSC SHM ring, LanceDB, and OTel governance.
+    /// Initializes the Office 365 + Top 10 OSS Office engine with SQLite, SPSC SHM ring,
+    /// LanceDB, Firecracker/Wasm sandboxes, Mojo PID governor, and OTel telemetry.
     pub fn open(runtime_dir: impl AsRef<Path>, graph_config: OfficeGraphConfig) -> OfficeResult<Self> {
         let rt = runtime_dir.as_ref().to_path_buf();
         let office_dir = rt.join("office365");
         let queue = OfficeResilienceQueue::open(&office_dir, "default")?;
         let storage = OfficeStorageHook::open(&rt)?;
         let wit_report = validate_office_wit_contract()?;
+        let oss_wit_report = validate_oss_office_wit_contract()?;
+        let oss_registry = OssOfficeRegistry::new(&rt);
 
         Ok(Self {
             runtime_dir: rt,
@@ -99,6 +112,8 @@ impl OfficeBridgeEngine {
             storage,
             telemetry: OfficeTelemetryGovernor::default(),
             wit_report,
+            oss_registry,
+            oss_wit_report,
         })
     }
 
@@ -120,6 +135,98 @@ impl OfficeBridgeEngine {
 
     pub fn telemetry(&self) -> &OfficeTelemetryGovernor {
         &self.telemetry
+    }
+
+    pub fn oss_registry(&self) -> &OssOfficeRegistry {
+        &self.oss_registry
+    }
+
+    pub fn oss_wit_report(&self) -> &OssWitValidationReport {
+        &self.oss_wit_report
+    }
+
+    /// Loads any of the Top 10 OSS Office documents, indexes into `hgb-storage` LanceDB,
+    /// and emits an OTel telemetry span with circuit-breaker tracking.
+    pub fn load_oss_document(
+        &self,
+        req: &OssLoadRequest,
+    ) -> OfficeResult<(OssDocument, OfficeOtelSpan)> {
+        let start = Instant::now();
+        let drv = self.oss_registry.driver(req.software)?;
+        let doc = drv.load_document(req)?;
+        let app_hint = match doc.source_format {
+            OssFormat::Ods | OssFormat::Xlsx | OssFormat::Csv | OssFormat::SocialCalc => {
+                OfficeApp::Excel
+            }
+            OssFormat::Odp | OssFormat::Pptx => OfficeApp::PowerPoint,
+            _ => OfficeApp::Word,
+        };
+        let _ = self.storage.record_diff_and_index(
+            &doc.document_id,
+            app_hint,
+            &doc.title,
+            &format!("\"{}\"", &doc.blake3_digest[..12.min(doc.blake3_digest.len())]),
+            &doc.markdown_body,
+            doc.software.canonical_id(),
+        )?;
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let span = self.telemetry.record_span(
+            &format!("oss_{}_load", doc.software.canonical_id()),
+            &doc.document_id,
+            app_hint,
+            EditSurface::WebOfficeJs,
+            elapsed_ms,
+            false,
+            false,
+            true,
+            None,
+        );
+        Ok((doc, span))
+    }
+
+    /// Streams an OSS document into zero-copy Apache Arrow IPC + `"HGBF"` FlatBuffers chunks.
+    pub fn stream_oss_arrow(
+        &self,
+        doc: &OssDocument,
+        chunk_rows: usize,
+    ) -> OfficeResult<Vec<OssStreamFrame>> {
+        self.oss_registry
+            .driver(doc.software)?
+            .stream_chunks(doc, chunk_rows)
+    }
+
+    /// Exports an OSS document into target interchange format via its unified driver.
+    pub fn export_oss_document(
+        &self,
+        doc: &OssDocument,
+        target_format: OssFormat,
+    ) -> OfficeResult<OssExportArtifact> {
+        self.oss_registry
+            .driver(doc.software)?
+            .export_document(doc, target_format)
+    }
+
+    pub fn oss_catalog(&self) -> Vec<OssDriverCapabilities> {
+        self.oss_registry.catalog()
+    }
+
+    pub fn oss_telemetry(&self) -> Vec<OssDriverTelemetry> {
+        self.oss_registry.all_telemetry()
+    }
+
+    pub fn check_oss_resource_budget(
+        &self,
+        software: OssOfficeSoftware,
+        mem_used_pct: f64,
+        cpu_load_pct: f64,
+        payload_bytes: u64,
+    ) -> OssResourceBudgetDecision {
+        self.oss_registry.governor().evaluate_resource_budget(
+            software,
+            mem_used_pct,
+            cpu_load_pct,
+            payload_bytes,
+        )
     }
 
     /// Configures simulated offline mode cleanly for chaos & dropout testing.
