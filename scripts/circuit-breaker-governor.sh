@@ -468,7 +468,12 @@ hgb_cb_record_failure() {
         local ret=0
         res=$("${cmd[@]}" 2>&1) || ret=$?
 
-        IFS=':' read -r tag state detail extra <<< "$res"
+        local status_line=""
+        status_line=$(printf '%s\n' "$res" | grep -E '^(PERM_CRYPTOLOCKED|PERM_TRIP|TRIP|RECORDED|OK|FAILED):' | tail -n 1 || true)
+        if [ -z "$status_line" ]; then
+            status_line=$(printf '%s\n' "$res" | tail -n 1)
+        fi
+        IFS=':' read -r tag state detail extra <<< "$status_line"
 
         if [ "$tag" = "PERM_CRYPTOLOCKED" ]; then
             log_cryptolock "⚡ [PERM_TRIPPED_CRYPTOLOCKED] Flapping detected for [${skill_id}]!"

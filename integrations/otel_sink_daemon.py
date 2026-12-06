@@ -50,6 +50,7 @@ class OtelSinkDaemonConfig:
     psi_threshold: float = 10.0
     node_id: str = socket.gethostname()
     tenant_id: str = "default"
+    jsonl_sink: Optional[Path] = None
 
 
 class OtelSinkDaemon:
@@ -144,6 +145,13 @@ class OtelSinkDaemon:
         next_interval_ms = self.config.interval_ms
         if self.apex_streamer is not None and not self.config.fixed_interval:
             next_interval_ms = self.apex_streamer.cadence.interval_ms
+
+        if self.config.jsonl_sink is not None:
+            self.config.jsonl_sink.parent.mkdir(parents=True, exist_ok=True)
+            events_to_write = [health_event] + ([canary_event] if canary_event is not None else [])
+            with self.config.jsonl_sink.open("a", encoding="utf-8") as fh:
+                for ev in events_to_write:
+                    fh.write(json.dumps(ev.to_dict(), sort_keys=True) + "\n")
 
         return {
             "node_id": sample.node_id,
@@ -267,6 +275,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument("--hgbd-url", default=os.environ.get("HGB_DAEMON_URL"))
     parser.add_argument("--spool-dir", default=".hgb/otel_sinks")
+    parser.add_argument(
+        "--jsonl-sink",
+        default=os.environ.get("HGB_OTEL_SINK"),
+        help="Optional JSONL sink path to append emitted OTel events",
+    )
     parser.add_argument("--once", action="store_true", help="Run a single telemetry cycle and exit")
     parser.add_argument("--interval-ms", type=int, default=1500, help="Base collection interval in ms")
     parser.add_argument("--fixed-interval", action="store_true", help="Disable dynamic cadence modulation")
@@ -294,6 +307,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             psi_threshold=args.psi_threshold,
             node_id=args.node_id,
             tenant_id=args.tenant_id,
+            jsonl_sink=Path(args.jsonl_sink) if args.jsonl_sink else None,
         )
     )
 

@@ -5793,8 +5793,68 @@ def main():
         brief = bridge.synthesize_copilot_telemetry_brief(memory_utilization_pct=mem_pct)
         print(json.dumps(brief, indent=2))
 
+    elif action == "tick":
+        import shutil
+        from pathlib import Path
+        repo_root = Path(__file__).resolve().parents[2]
+        if str(repo_root) not in sys.path:
+            sys.path.insert(0, str(repo_root))
+        from integrations.telemetry.otel_hardware_collector import (
+            HardwareCollectorConfig,
+            OtelHardwareCollector,
+        )
+
+        hgbd_url = os.environ.get("HGB_DAEMON_URL", "http://127.0.0.1:8085")
+        if "--hgbd-url" in sys.argv:
+            idx = sys.argv.index("--hgbd-url")
+            if idx + 1 < len(sys.argv):
+                hgbd_url = sys.argv[idx + 1]
+        jsonl_sink = None
+        if "--jsonl-sink" in sys.argv:
+            idx = sys.argv.index("--jsonl-sink")
+            if idx + 1 < len(sys.argv):
+                jsonl_sink = Path(sys.argv[idx + 1])
+
+        collector = OtelHardwareCollector(HardwareCollectorConfig(hgbd_base_url=hgbd_url))
+        sample = collector.collect_hardware_sample(include_hgbd=bool(hgbd_url))
+        snap = sample.hgbd_snapshot
+        live_p99 = (
+            float(snap.shm_zero_copy_latency_us) / 1000.0
+            if (snap and snap.available and snap.shm_zero_copy_latency_us > 0)
+            else max(1.0, sample.load_1m * 10.0)
+        )
+        live_q = int(snap.mpmc_depth) if (snap and snap.available) else int(round(sample.load_1m))
+        du = shutil.disk_usage("/")
+        disk_pct = (du.used / max(1, du.total)) * 100.0
+
+        bridge.collector.record_span("live_hw_tick", live_p99)
+        bridge.collector.set_queue_depth(live_q)
+        decision = bridge.evaluate_and_tune(predictive=True)
+        brief = bridge.synthesize_copilot_telemetry_brief(
+            memory_utilization_pct=sample.mem_used_pct,
+            disk_utilization_pct=disk_pct,
+        )
+        record = {
+            "timestamp_iso": sample.timestamp_iso,
+            "node_id": sample.node_id,
+            "cpu_pkg_temp_c": sample.cpu_pkg_temp_c,
+            "mem_used_pct": sample.mem_used_pct,
+            "disk_used_pct": round(disk_pct, 2),
+            "load_1m": sample.load_1m,
+            "active_governor": sample.active_governor,
+            "hgbd_available": bool(snap and snap.available),
+            "decision": decision.to_dict(),
+            "npu_routing": brief["npu_routing"],
+            "memory_compaction": brief["memory_compaction"],
+        }
+        if jsonl_sink is not None:
+            jsonl_sink.parent.mkdir(parents=True, exist_ok=True)
+            with jsonl_sink.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, sort_keys=True) + "\n")
+        print(json.dumps(record, indent=2))
+
     else:
-        print(f"Usage: {sys.argv[0]} [status|evaluate <p99_ms> <queue> <settle_s> [--predictive]|brief <p99_ms> <queue> [mem_pct]]")
+        print(f"Usage: {sys.argv[0]} [status|evaluate <p99_ms> <queue> <settle_s> [--predictive]|brief <p99_ms> <queue> [mem_pct]|tick [--hgbd-url <url>] [--jsonl-sink <path>]]")
 
 
 if __name__ == "__main__":

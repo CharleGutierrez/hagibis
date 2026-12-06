@@ -86,11 +86,14 @@ if command -v zig >/dev/null 2>&1; then
         echo "Please install Zig 0.13.0 or ensure ~/.cargo/bin/zig points to Zig 0.13.0." >&2
         exit 1
     fi
+    ZIG_CACHE_DIR="${CARGO_TARGET_DIR:-/var/tmp/hagibis-target}/zig-wasm-cache"
+    ZIG_OUT_DIR="${CARGO_TARGET_DIR:-/var/tmp/hagibis-target}/zig-wasm-out"
+    mkdir -p "$ZIG_CACHE_DIR" "$ZIG_OUT_DIR"
     cd "$KERNEL_DIR"
-    zig build --release=small --summary all
+    zig build --cache-dir "$ZIG_CACHE_DIR" --prefix "$ZIG_OUT_DIR" --release=small --summary all
     
     # Locate built artifacts
-    ZIG_OUT_WASM=$(find "$KERNEL_DIR/zig-out" -name "*.wasm" 2>/dev/null | head -n 1 || true)
+    ZIG_OUT_WASM=$(find "$ZIG_OUT_DIR" "$KERNEL_DIR/zig-out" -name "*.wasm" 2>/dev/null | head -n 1 || true)
     if [ -n "$ZIG_OUT_WASM" ] && [ -f "$ZIG_OUT_WASM" ]; then
         cp -f "$ZIG_OUT_WASM" "$CACHED_WASM"
         cp -f "$ZIG_OUT_WASM" "$TARGET_OUT_DIR/hgb_kernel.wasm"
