@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Unified real-time OpenTelemetry sink daemon for Oracle APEX ORDS & Power Automate.
+
+Combines:
+- OtelHardwareCollector (Linux sysfs/procfs + optional hgbd HTTP snapshot)
+- ApexOtelStreamer (batched HTTP keep-alive ORDS streamer + dynamic cadence + SQLite spool)
+- PowerAutomateOtelSink (HMAC-SHA256 signed Adaptive Card v1.5 webhooks + circuit breaker)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import socket
+import sys
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from integrations.oracle_apex.apex_otel_streamer import ApexOtelStreamer, ApexStreamerConfig  # noqa: E402
+from integrations.power_platform.power_automate_otel_sink import (  # noqa: E402
+    PowerAutomateConfig,
+    PowerAutomateOtelSink,
+)
+from integrations.telemetry.otel_hardware_collector import (  # noqa: E402
+    HardwareCollectorConfig,
+    OtelHardwareCollector,
+)
+
+
+@dataclass
+class OtelSinkDaemonConfig:
+    apex_url: Optional[str] = None
+    apex_token: Optional[str] = None
+    power_webhook_url: Optional[str] = None
+    hmac_secret: str = "hagibis-enterprise-otel-hmac-secret"
+    hgbd_url: Optional[str] = None
+    spool_dir: Path = Path(".hgb/otel_sinks")
+    interval_ms: int = 1500
+    fixed_interval: bool = False
+    temp_threshold_c: float = 78.0
+    psi_threshold: float = 10.0
+    node_id: str = socket.gethostname()
+    tenant_id: str = "default"
+
+
+class OtelSinkDaemon:
+    """Threaded real-time OTel collector, APEX streamer, and Power Automate webhook daemon."""
+
+    def __init__(self, config: OtelSinkDaemonConfig) -> None:
+        self.config = config
+        self._stop_event = threading.Event()
+        self._last_canary_rollback_count: Optional[int] = None
+
+        self.collector = OtelHardwareCollector(
+            HardwareCollectorConfig(
+                node_id=config.node_id,
+                tenant_id=config.tenant_id,
+                hgbd_base_url=config.hgbd_url,
+                thermal_spike_c=config.temp_threshold_c,
+                psi_mem_spike_avg10=config.psi_threshold,
+            )
+        )
+        self.apex_streamer: Optional[ApexOtelStreamer] = None
+        if config.apex_url:
+            self.apex_streamer = ApexOtelStreamer(
+                ApexStreamerConfig(
+                    base_url=config.apex_url,
+                    bearer_token=config.apex_token,
+                    hmac_secret=config.hmac_secret,
+                    spool_db_path=config.spool_dir / "apex_otel_spool.db",
+                    base_interval_ms=config.interval_ms,
+                    thermal_spike_c=config.temp_threshold_c,
+                    psi_spike_avg10=config.psi_threshold,
+                )
+            )
+
+        self.power_sink: Optional[PowerAutomateOtelSink] = None
+        if config.power_webhook_url:
+            self.power_sink = PowerAutomateOtelSink(
+                PowerAutomateConfig(
+                    webhook_url=config.power_webhook_url,
+                    hmac_secret=config.hmac_secret,
+                    spool_db_path=config.spool_dir / "power_automate_spool.db",
+                    temp_threshold_c=config.temp_threshold_c,
+                    psi_mem_threshold_avg10=config.psi_threshold,
+                )
+            )
+
+    def run_once(self, flush_batch: bool = True, replay_spool: bool = True) -> Dict[str, Any]:
+        sample = self.collector.collect_hardware_sample(include_hgbd=bool(self.config.hgbd_url))
+        health_event = self.collector.build_node_health_event(sample=sample)
+
+        canary_event = None
+        snap = sample.hgbd_snapshot
+        if snap and snap.available:
+            prev = self._last_canary_rollback_count
+            self._last_canary_rollback_count = snap.canary_rollback_count
+            if (prev is not None and snap.canary_rollback_count > prev) or (
+                prev is None and snap.canary_rollback_count > 0 and snap.canary_failed_sha256
+            ):
+                canary_event = self.collector.build_canary_rollback_event(
+                    vm_id="hgbd-canary-vm",
+                    failed_sha256=snap.canary_failed_sha256 or "unknown",
+                    restored_sha256=snap.canary_last_healthy_sha256 or snap.canary_active_sha256 or "unknown",
+                    reason=snap.canary_last_rollback_reason or "canary_boot_failure",
+                    boot_duration_ms=float(snap.canary_last_boot_duration_ms),
+                    rollback_count=snap.canary_rollback_count,
+                    sample=sample,
+                )
+
+        apex_result: Optional[Dict[str, Any]] = None
+        apex_replay: Optional[Dict[str, Any]] = None
+        if self.apex_streamer is not None:
+            self.apex_streamer.update_cadence(sample)
+            if flush_batch:
+                batch_events = [health_event] + ([canary_event] if canary_event else [])
+                apex_result = self.apex_streamer.send_batch(batch_events)
+            else:
+                apex_result = self.apex_streamer.enqueue(health_event)
+                if canary_event is not None:
+                    self.apex_streamer.enqueue(canary_event)
+            if replay_spool and self.apex_streamer.pending_spool_count() > 0:
+                apex_replay = self.apex_streamer.flush_spool()
+
+        power_health: Optional[Dict[str, Any]] = None
+        power_canary: Optional[Dict[str, Any]] = None
+        power_replay: Optional[Dict[str, Any]] = None
+        if self.power_sink is not None:
+            power_health = self.power_sink.evaluate_and_dispatch_health(sample, collector=self.collector)
+            if canary_event is not None:
+                power_canary = self.power_sink.dispatch_event(canary_event)
+            if replay_spool and self.power_sink.pending_spool_count() > 0:
+                power_replay = self.power_sink.flush_spool()
+
+        next_interval_ms = self.config.interval_ms
+        if self.apex_streamer is not None and not self.config.fixed_interval:
+            next_interval_ms = self.apex_streamer.cadence.interval_ms
+
+        return {
+            "node_id": sample.node_id,
+            "timestamp_iso": sample.timestamp_iso,
+            "cpu_pkg_temp_c": sample.cpu_pkg_temp_c,
+            "mem_used_pct": sample.mem_used_pct,
+            "load_1m": sample.load_1m,
+            "psi_mem_some_avg10": sample.psi_memory.some_avg10,
+            "next_interval_ms": next_interval_ms,
+            "apex_result": apex_result,
+            "apex_replay": apex_replay,
+            "power_health_alert": power_health,
+            "power_canary_alert": power_canary,
+            "power_replay": power_replay,
+        }
+
+    def run_forever(self, max_cycles: Optional[int] = None) -> None:
+        cycles = 0
+        while not self._stop_event.is_set():
+            report = self.run_once(flush_batch=False, replay_spool=True)
+            cycles += 1
+            if max_cycles is not None and cycles >= max_cycles:
+                break
+            sleep_secs = max(0.05, float(report["next_interval_ms"]) / 1000.0)
+            self._stop_event.wait(timeout=sleep_secs)
+
+        if self.apex_streamer is not None:
+            self.apex_streamer.flush()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def close(self) -> None:
+        self.stop()
+        if self.apex_streamer is not None:
+            self.apex_streamer.close()
+        if self.power_sink is not None:
+            self.power_sink.close()
+
+
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Hagibis Enterprise OpenTelemetry Sink Daemon")
+    parser.add_argument("--apex-url", default=os.environ.get("HGB_ORACLE_ORDS_URL"))
+    parser.add_argument("--apex-token", default=os.environ.get("HGB_ORACLE_ORDS_TOKEN"))
+    parser.add_argument("--power-webhook-url", default=os.environ.get("HGB_POWER_AUTOMATE_WEBHOOK_URL"))
+    parser.add_argument(
+        "--hmac-secret",
+        default=(
+            os.environ.get("HGB_POWER_AUTOMATE_SECRET")
+            or os.environ.get("HGB_ORACLE_HMAC_SECRET")
+            or "hagibis-enterprise-otel-hmac-secret"
+        ),
+    )
+    parser.add_argument("--hgbd-url", default=os.environ.get("HGB_DAEMON_URL"))
+    parser.add_argument("--spool-dir", default=".hgb/otel_sinks")
+    parser.add_argument("--once", action="store_true", help="Run a single telemetry cycle and exit")
+    parser.add_argument("--interval-ms", type=int, default=1500, help="Base collection interval in ms")
+    parser.add_argument("--fixed-interval", action="store_true", help="Disable dynamic cadence modulation")
+    parser.add_argument("--temp-threshold-c", type=float, default=78.0)
+    parser.add_argument("--psi-threshold", type=float, default=10.0)
+    parser.add_argument("--node-id", default=os.environ.get("HGB_NODE_ID") or socket.gethostname())
+    parser.add_argument("--tenant-id", default=os.environ.get("HGB_TENANT_ID") or "default")
+    parser.add_argument("--json-status", action="store_true", help="Emit JSON report to stdout")
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = parse_args(argv)
+    daemon = OtelSinkDaemon(
+        OtelSinkDaemonConfig(
+            apex_url=args.apex_url,
+            apex_token=args.apex_token,
+            power_webhook_url=args.power_webhook_url,
+            hmac_secret=args.hmac_secret,
+            hgbd_url=args.hgbd_url,
+            spool_dir=Path(args.spool_dir),
+            interval_ms=args.interval_ms,
+            fixed_interval=args.fixed_interval,
+            temp_threshold_c=args.temp_threshold_c,
+            psi_threshold=args.psi_threshold,
+            node_id=args.node_id,
+            tenant_id=args.tenant_id,
+        )
+    )
+
+    def _handle_signal(_signum: int, _frame: Any) -> None:
+        daemon.stop()
+
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+
+    try:
+        if args.once:
+            report = daemon.run_once(flush_batch=True, replay_spool=True)
+            if args.json_status:
+                print(json.dumps(report, indent=2))
+            else:
+                print(
+                    f"[otel_sink_daemon] node={report['node_id']} temp={report['cpu_pkg_temp_c']:.1f}C "
+                    f"mem={report['mem_used_pct']:.1f}% load1m={report['load_1m']:.2f} "
+                    f"next_interval_ms={report['next_interval_ms']}"
+                )
+        else:
+            daemon.run_forever()
+    finally:
+        daemon.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

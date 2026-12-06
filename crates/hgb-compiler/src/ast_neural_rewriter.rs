@@ -27,6 +27,9 @@ use serde::{Deserialize, Serialize};
 use syn::visit::Visit;
 
 use crate::unslop_sanitizer::{UnslopMode, UnslopReport, UnslopSanitizer};
+use crate::zeroslop_mutation_cache::{
+    ZeroSlopCompilerIngestPipeline, ZeroSlopIngestResult,
+};
 use hgb_core::error::{HgbError, Result};
 use hgb_storage::codebase_function_ast_index::{
     CodebaseFunctionAstStore, FunctionAstMetadata, FUNCTION_AST_VECTOR_DIM,
@@ -453,6 +456,44 @@ impl AstFeatureExtractor {
 pub struct CodebaseAstCrawler;
 
 impl CodebaseAstCrawler {
+    fn extract_functions_from_syn_file(
+        syntax_tree: &syn::File,
+        crate_name: &str,
+        file_path: &str,
+    ) -> Vec<(FunctionAstMetadata, Vec<f32>)> {
+        let mut results = Vec::new();
+        for item in &syntax_tree.items {
+            match item {
+                syn::Item::Fn(item_fn) => {
+                    results.push(AstFeatureExtractor::extract_from_item_fn(
+                        item_fn,
+                        crate_name,
+                        file_path,
+                    ));
+                }
+                syn::Item::Impl(item_impl) => {
+                    let self_type = item_impl
+                        .self_ty
+                        .to_token_stream()
+                        .to_string()
+                        .replace(' ', "");
+                    for impl_item in &item_impl.items {
+                        if let syn::ImplItem::Fn(method) = impl_item {
+                            results.push(AstFeatureExtractor::extract_from_impl_method(
+                                method,
+                                crate_name,
+                                file_path,
+                                &self_type,
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        results
+    }
+
     /// Parses a single Rust source string (after `UnslopSanitizer` cleanup) and extracts all function and method ASTs
     pub fn crawl_source_string(
         source: &str,
@@ -467,45 +508,58 @@ impl CodebaseAstCrawler {
         };
         let syntax_tree = match syn::parse_file(effective_source) {
             Ok(tree) => tree,
-            Err(_e) => {
-                // If full file fails to parse, return empty or non-fatal
-                return Ok(Vec::new());
-            }
+            Err(_e) => return Ok(Vec::new()),
         };
+        Ok(Self::extract_functions_from_syn_file(
+            &syntax_tree,
+            crate_name,
+            file_path,
+        ))
+    }
 
-        let mut results = Vec::new();
-
-        for item in &syntax_tree.items {
-            match item {
-                syn::Item::Fn(item_fn) => {
-                    let extracted = AstFeatureExtractor::extract_from_item_fn(item_fn, crate_name, file_path);
-                    results.push(extracted);
-                }
-                syn::Item::Impl(item_impl) => {
-                    let self_type = item_impl.self_ty.to_token_stream().to_string().replace(' ', "");
-                    for impl_item in &item_impl.items {
-                        if let syn::ImplItem::Fn(method) = impl_item {
-                            let extracted = AstFeatureExtractor::extract_from_impl_method(
-                                method,
-                                crate_name,
-                                file_path,
-                                &self_type,
-                            );
-                            results.push(extracted);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        Ok(results)
+    /// Intercepts raw source through `ZeroSlopCompilerIngestPipeline` (exact BLAKE3 cache,
+    /// 128-D AST vector auto-refactoring, or Stage 2 sanitization + learning) BEFORE `syn` parsing.
+    pub fn crawl_source_string_with_cache(
+        source: &str,
+        crate_name: &str,
+        file_path: &str,
+        ingest_pipeline: &ZeroSlopCompilerIngestPipeline,
+    ) -> Result<(Vec<(FunctionAstMetadata, Vec<f32>)>, ZeroSlopIngestResult)> {
+        let ingest = ingest_pipeline.ingest(source, UnslopMode::RustSource)?;
+        let effective_source = if ingest.ast_syntax_valid {
+            ingest.healed_code.as_str()
+        } else {
+            source
+        };
+        let syntax_tree = match syn::parse_file(effective_source) {
+            Ok(tree) => tree,
+            Err(_e) => return Ok((Vec::new(), ingest)),
+        };
+        let extracted = Self::extract_functions_from_syn_file(&syntax_tree, crate_name, file_path);
+        Ok((extracted, ingest))
     }
 
     /// Recursively crawls all `.rs` files in a crate directory
     pub fn crawl_crate(
         crate_dir: &Path,
         crate_name: &str,
+    ) -> Result<Vec<(FunctionAstMetadata, Vec<f32>)>> {
+        Self::crawl_crate_inner(crate_dir, crate_name, None)
+    }
+
+    /// Recursively crawls all `.rs` files in a crate directory through `ZeroSlopCompilerIngestPipeline`.
+    pub fn crawl_crate_with_cache(
+        crate_dir: &Path,
+        crate_name: &str,
+        ingest_pipeline: &ZeroSlopCompilerIngestPipeline,
+    ) -> Result<Vec<(FunctionAstMetadata, Vec<f32>)>> {
+        Self::crawl_crate_inner(crate_dir, crate_name, Some(ingest_pipeline))
+    }
+
+    fn crawl_crate_inner(
+        crate_dir: &Path,
+        crate_name: &str,
+        ingest_pipeline: Option<&ZeroSlopCompilerIngestPipeline>,
     ) -> Result<Vec<(FunctionAstMetadata, Vec<f32>)>> {
         let mut results = Vec::new();
         let src_dir = crate_dir.join("src");
@@ -523,7 +577,17 @@ impl CodebaseAstCrawler {
                     } else if p.is_file() && p.extension().map_or(false, |ext| ext == "rs") {
                         if let Ok(content) = fs::read_to_string(&p) {
                             let rel_path = p.strip_prefix(crate_dir).unwrap_or(&p).to_string_lossy();
-                            if let Ok(fns) = Self::crawl_source_string(&content, crate_name, &rel_path) {
+                            let fns = match ingest_pipeline {
+                                Some(pipeline) => Self::crawl_source_string_with_cache(
+                                    &content,
+                                    crate_name,
+                                    &rel_path,
+                                    pipeline,
+                                )
+                                .map(|(items, _)| items),
+                                None => Self::crawl_source_string(&content, crate_name, &rel_path),
+                            };
+                            if let Ok(fns) = fns {
                                 results.extend(fns);
                             }
                         }
@@ -1251,6 +1315,7 @@ pub type AutonomousNeuralAstRewriter = AutonomousNeuralRewriter;
 pub struct AutonomousNeuralRewriter {
     ast_store: CodebaseFunctionAstStore,
     healing_cache: Option<PrecompiledHealingTensorCache>,
+    zeroslop_pipeline: Option<Arc<ZeroSlopCompilerIngestPipeline>>,
 }
 
 impl AutonomousNeuralRewriter {
@@ -1258,7 +1323,23 @@ impl AutonomousNeuralRewriter {
         Self {
             ast_store,
             healing_cache: None,
+            zeroslop_pipeline: None,
         }
+    }
+
+    /// Attaches a `ZeroSlopCompilerIngestPipeline` to intercept and auto-refactor raw inputs
+    /// before `syn` AST parsing and neural rewriting, and learn newly healed AST mutations.
+    pub fn with_zeroslop_pipeline(mut self, pipeline: Arc<ZeroSlopCompilerIngestPipeline>) -> Self {
+        self.zeroslop_pipeline = Some(pipeline);
+        self
+    }
+
+    pub fn set_zeroslop_pipeline(&mut self, pipeline: Arc<ZeroSlopCompilerIngestPipeline>) {
+        self.zeroslop_pipeline = Some(pipeline);
+    }
+
+    pub fn zeroslop_pipeline(&self) -> Option<&Arc<ZeroSlopCompilerIngestPipeline>> {
+        self.zeroslop_pipeline.as_ref()
     }
 
     /// Returns a reference to the pre-compiled INT8 healing weight tensor cache, if populated.
@@ -1459,27 +1540,77 @@ impl AutonomousNeuralRewriter {
         ))
     }
 
-    /// Handles a telemetry incident by querying LanceDB for similar pre-optimized AST patterns
-    /// and executing verified AST rewriting without human intervention.
+    /// Handles a telemetry incident by running `ZeroSlopCompilerIngestPipeline` (if attached) or
+    /// `UnslopSanitizer` first, querying LanceDB for similar pre-optimized AST patterns,
+    /// executing verified AST rewriting, and teaching newly healed mutations back into cache.
     pub fn handle_telemetry_incident(
         &self,
         incident: &TelemetryIncident,
         source_code: &str,
     ) -> Result<AstRefactoringResult> {
-        // 0. Sanitize incoming source code through `UnslopSanitizer` before AST extraction
-        let unslop_input = UnslopSanitizer::with_mode(UnslopMode::RustSource).sanitize(source_code);
-        let clean_source = if unslop_input.ast_syntax_valid {
-            unslop_input.sanitized_code.as_str()
-        } else {
-            source_code
-        };
+        self.ingest_and_handle_telemetry_incident(incident, source_code)
+            .map(|(res, _)| res)
+    }
+
+    /// Like `handle_telemetry_incident`, also returning the `ZeroSlopIngestResult` telemetry
+    /// when a `ZeroSlopCompilerIngestPipeline` is attached.
+    pub fn ingest_and_handle_telemetry_incident(
+        &self,
+        incident: &TelemetryIncident,
+        source_code: &str,
+    ) -> Result<(AstRefactoringResult, Option<ZeroSlopIngestResult>)> {
+        let (clean_source, ingest_opt): (String, Option<ZeroSlopIngestResult>) =
+            if let Some(ref pipeline) = self.zeroslop_pipeline {
+                let ingest = pipeline.ingest(source_code, UnslopMode::RustSource)?;
+                if ingest.cache_hit && ingest.semantic_mutation && ingest.ast_syntax_valid {
+                    let fn_name = extract_fn_ident_fast(&ingest.healed_code);
+                    let diff_str = format!(
+                        "--- {}\n+++ {}\n@@ -1,{} +1,{} @@\n- {}\n+ {}",
+                        incident.affected_file,
+                        incident.affected_file,
+                        source_code.lines().count(),
+                        ingest.healed_code.lines().count(),
+                        source_code.trim(),
+                        ingest.healed_code.trim(),
+                    );
+                    let cached_result = AstRefactoringResult {
+                        incident_id: incident.incident_id.clone(),
+                        function_name: fn_name,
+                        original_source: source_code.to_string(),
+                        refactored_source: ingest.healed_code.clone(),
+                        unified_diff: diff_str,
+                        matched_pattern_id: ingest.matched_blake3_hash.clone(),
+                        similarity_score: ingest.similarity_score,
+                        applied_rule: format!(
+                            "ZEROSLOP_CACHED_AST_MUTATION ({:?}, sim={:.3})",
+                            ingest.hit_kind, ingest.similarity_score
+                        ),
+                        syntax_verified: true,
+                    };
+                    return Ok((cached_result, Some(ingest)));
+                }
+                let eff = if ingest.ast_syntax_valid {
+                    ingest.healed_code.clone()
+                } else {
+                    source_code.to_string()
+                };
+                (eff, Some(ingest))
+            } else {
+                let unslop_input =
+                    UnslopSanitizer::with_mode(UnslopMode::RustSource).sanitize(source_code);
+                let eff = if unslop_input.ast_syntax_valid {
+                    unslop_input.sanitized_code
+                } else {
+                    source_code.to_string()
+                };
+                (eff, None)
+            };
 
         // 1. Parse the target function AST
-        let parsed_fn: syn::ItemFn = match syn::parse_str(clean_source) {
+        let parsed_fn: syn::ItemFn = match syn::parse_str(&clean_source) {
             Ok(f) => f,
             Err(_) => {
-                // If source contains an impl or snippet, attempt to parse file
-                let file = syn::parse_file(clean_source)
+                let file = syn::parse_file(&clean_source)
                     .map_err(|e| HgbError::syntax(format!("Syntax parse error: {}", e)))?;
                 let mut found = None;
                 for item in file.items {
@@ -1497,7 +1628,7 @@ impl AutonomousNeuralRewriter {
             &incident.affected_crate,
             &incident.affected_file,
         );
-        let query_vector = AstFeatureExtractor::generate_unslopped_ast_vector(&meta, clean_source);
+        let query_vector = AstFeatureExtractor::generate_unslopped_ast_vector(&meta, &clean_source);
 
         // 2. Query LanceDB for semantically similar, pre-optimized patterns
         let tag_filter = match incident.kind {
@@ -1507,12 +1638,13 @@ impl AutonomousNeuralRewriter {
             AnomalyKind::UnboundedConcurrency => Some("circuit_breaker_guarded"),
         };
 
-        let matches = self.ast_store.search_similar_optimized_functions(&query_vector, tag_filter, 5)?;
+        let matches = self
+            .ast_store
+            .search_similar_optimized_functions(&query_vector, tag_filter, 5)?;
 
         let (best_pattern, score) = if let Some((m, s)) = matches.first() {
             (m.clone(), *s)
         } else {
-            // Fallback default pattern
             (
                 FunctionAstMetadata::new(
                     "hgb-compiler",
@@ -1538,9 +1670,13 @@ impl AutonomousNeuralRewriter {
             raw_refactored
         };
         let syntax_check = syn::parse_file(&refactored);
-        let syntax_verified = syntax_check.is_ok();
-        if !syntax_verified {
+        if syntax_check.is_err() {
             return Err(HgbError::syntax("Refactored code failed syntax validation"));
+        }
+
+        // Teach newly synthesized healing mutation back to ZeroSlopMutationCache
+        if let Some(ref pipeline) = self.zeroslop_pipeline {
+            let _ = pipeline.learn_healed_mutation(source_code, &refactored, UnslopMode::RustSource);
         }
 
         // 5. Generate unified diff
@@ -1554,17 +1690,20 @@ impl AutonomousNeuralRewriter {
             refactored.trim(),
         );
 
-        Ok(AstRefactoringResult {
-            incident_id: incident.incident_id.clone(),
-            function_name: meta.function_name,
-            original_source: source_code.to_string(),
-            refactored_source: refactored,
-            unified_diff: diff_str,
-            matched_pattern_id: best_pattern.id,
-            similarity_score: score,
-            applied_rule: rule,
-            syntax_verified: true,
-        })
+        Ok((
+            AstRefactoringResult {
+                incident_id: incident.incident_id.clone(),
+                function_name: meta.function_name,
+                original_source: source_code.to_string(),
+                refactored_source: refactored,
+                unified_diff: diff_str,
+                matched_pattern_id: best_pattern.id,
+                similarity_score: score,
+                applied_rule: rule,
+                syntax_verified: true,
+            },
+            ingest_opt,
+        ))
     }
 
     /// Synthesizes refactored Rust code based on the telemetry anomaly kind and matched pattern

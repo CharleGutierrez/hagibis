@@ -17,10 +17,17 @@ pub mod neural_symbolic_verifier;
 pub mod ast_neural_rewriter;
 pub mod intent_to_wit_compiler;
 pub mod unslop_sanitizer;
+pub mod zeroslop_mutation_cache;
 
 // Re-exports
 pub use formal_verification::*;
 pub use unslop_sanitizer::{UnslopMode, UnslopReport, UnslopSanitizer};
+pub use zeroslop_mutation_cache::{
+    compute_zeroslop_ast_vector, PythonUnslopBridge, PythonUnslopResult,
+    ZeroSlopCacheHitKind, ZeroSlopCacheTelemetry, ZeroSlopCompilerIngestPipeline,
+    ZeroSlopIngestResult, ZeroSlopMutationCache, ZeroSlopMutationRecord,
+    DEFAULT_SIMILARITY_THRESHOLD, ZEROSLOP_LANCE_PARTITION, ZEROSLOP_VECTOR_DIM,
+};
 pub use intent_to_wit_compiler::{
     locate_mojo_binary, locate_zig_binary, verify_wit_source, CompiledIntentArtifact,
     IntentCompileBackend, IntentCompileRequest, IntentDomainKind, IntentFunctionSpec,

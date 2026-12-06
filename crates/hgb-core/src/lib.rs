@@ -2452,5 +2452,12 @@ pub use humanizer::{
     HagibisHumanizer, HumanToneProfile, HumanizerConfig, HumanizedOutput,
 };
 
-
-
+// Enhancement 1: Predictive Quantized INT8 Lookahead Neural Governor (500ms Pre-Breach)
+pub mod lookahead_neural_governor;
+pub use lookahead_neural_governor::{
+    LookaheadActionCode, LookaheadForecast500ms, LookaheadNeuralGovernor,
+    LookaheadQuantizedModelState, LookaheadShmTrainReport, LookaheadTrainMetrics,
+    NpuClockGateState, RegisteredAgentTask, SheddableTaskTier, SheddingExecutionReceipt,
+    TaskSheddingPlan, TelemetryFeatureSample, TelemetryRingWindow,
+    LOOKAHEAD_MAGIC, LOOKAHEAD_QWEIGHTS_LEN, LOOKAHEAD_SCALES_LEN, LOOKAHEAD_TRAIN_STATE_LEN,
+};

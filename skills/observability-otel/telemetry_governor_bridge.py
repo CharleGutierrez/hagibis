@@ -3609,6 +3609,1093 @@ class NeuralPidRlTrainer:
         }
 
 
+# ==============================================================================
+# 5c. Quantized INT8 Temporal Lookahead Neural Governor Client (Enhancement #1)
+# ==============================================================================
+
+LOOKAHEAD_FEATURE_DIM: int = 8
+LOOKAHEAD_MAX_SEQ: int = 16
+LOOKAHEAD_NUM_WEIGHTS: int = 600
+LOOKAHEAD_NUM_SCALES: int = 75
+LOOKAHEAD_NUM_BIASES: int = 35
+LOOKAHEAD_NUM_PARAMS: int = 635
+LOOKAHEAD_QWEIGHTS_LEN: int = 640
+LOOKAHEAD_SCALES_LEN: int = 128
+LOOKAHEAD_TRAIN_STATE_LEN: int = 2048
+LOOKAHEAD_MAGIC: float = 1280002888.0
+
+SPSC_LKHD_EXT_MAGIC: int = 0x4C4B4844
+
+SHED_TIER_SPECULATIVE_INDEXING: int = 1 << 0
+SHED_TIER_DOC_HARVEST: int = 1 << 1
+SHED_TIER_BACKGROUND_DREAM: int = 1 << 2
+SHED_TIER_VERBOSE_TRACING: int = 1 << 3
+SHED_TIER_PREFETCH_WARMUP: int = 1 << 4
+SHED_TIER_LOW_PRIORITY_COMPACTION: int = 1 << 5
+
+SHED_TIER_NAMES: Dict[int, str] = {
+    SHED_TIER_SPECULATIVE_INDEXING: "speculative_indexing",
+    SHED_TIER_DOC_HARVEST: "doc_harvest",
+    SHED_TIER_BACKGROUND_DREAM: "background_dream",
+    SHED_TIER_VERBOSE_TRACING: "verbose_telemetry_tracing",
+    SHED_TIER_PREFETCH_WARMUP: "prefetch_warmup",
+    SHED_TIER_LOW_PRIORITY_COMPACTION: "low_priority_compaction",
+}
+
+LOOKAHEAD_ACTION_LABELS: Dict[int, str] = {
+    0: "NOMINAL",
+    1: "PREEMPTIVE_SHED_LIGHT",
+    2: "PREEMPTIVE_SHED_MODERATE",
+    3: "CRITICAL_SHED_ALL",
+}
+
+_LK_OFF_WC0 = 0
+_LK_OFF_WC1 = 64
+_LK_OFF_WC2 = 128
+_LK_OFF_WZ = 192
+_LK_OFF_UZ = 256
+_LK_OFF_WR = 320
+_LK_OFF_UR = 384
+_LK_OFF_WH = 448
+_LK_OFF_UH = 512
+_LK_OFF_WOUT = 576
+
+_LK_SC_WC0 = 0
+_LK_SC_WC1 = 8
+_LK_SC_WC2 = 16
+_LK_SC_WZ = 24
+_LK_SC_UZ = 32
+_LK_SC_WR = 40
+_LK_SC_UR = 48
+_LK_SC_WH = 56
+_LK_SC_UH = 64
+_LK_SC_WOUT = 72
+_LK_SC_BC = 75
+_LK_SC_BZ = 83
+_LK_SC_BR = 91
+_LK_SC_BH = 99
+_LK_SC_BOUT = 107
+_LK_SC_MAGIC = 110
+_LK_SC_UPDATES = 111
+_LK_SC_EMA_MSE = 112
+_LK_SC_LAST_MSE = 113
+_LK_SC_QERR_RMS = 114
+
+_LK_TR_MASTER_W = 0
+_LK_TR_MASTER_B = 600
+_LK_TR_ADAM_M = 635
+_LK_TR_ADAM_V = 1270
+_LK_TR_ADAM_T = 1905
+_LK_TR_LR = 1906
+_LK_TR_L2 = 1907
+_LK_TR_CLIP = 1908
+_LK_TR_EMA_MSE = 1909
+_LK_TR_LAST_MSE = 1910
+_LK_TR_MAGIC = 1911
+
+
+def decode_shed_task_mask(mask: int) -> List[str]:
+    return [name for bit, name in SHED_TIER_NAMES.items() if (mask & bit) != 0]
+
+
+class LookaheadNeuralGovernorClient:
+    """
+    ctypes FFI client for the Mojo Quantized INT8 Temporal Lookahead Neural Governor
+    (`hgb_mojo_lookahead_temporal_*` in `libhgb_mojo_governor.so`).
+
+    Trains directly on POSIX Shared Memory SPSC telemetry ring frames (`ZeroCopySpscTelemetryRing`)
+    or structured windows, predicts resource spikes 500ms in advance, and outputs pre-emptive
+    agent task-shedding bitmasks + NPU clock-gating levels [0..100].
+    """
+
+    def __init__(
+        self,
+        lib_path: Optional[str] = None,
+        force_fallback: bool = False,
+        seed: int = 42,
+    ):
+        self._lib = None
+        self._lib_path: Optional[str] = None
+        self._q_weights = (ctypes.c_int8 * LOOKAHEAD_QWEIGHTS_LEN)()
+        self._scales = (ctypes.c_double * LOOKAHEAD_SCALES_LEN)()
+        self._train_state = (ctypes.c_double * LOOKAHEAD_TRAIN_STATE_LEN)()
+        self._lock = threading.Lock()
+
+        if not force_fallback:
+            self._discover_and_bind(lib_path)
+
+        self.init_weights(seed=seed)
+
+    def _discover_and_bind(self, explicit_path: Optional[str] = None):
+        candidates: List[str] = []
+        if explicit_path is not None:
+            candidates = [explicit_path]
+        else:
+            if "HGB_MOJO_GOVERNOR_LIB_PATH" in os.environ:
+                candidates.append(os.environ["HGB_MOJO_GOVERNOR_LIB_PATH"])
+            repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+            candidates.extend([
+                "/var/tmp/hagibis-target/release/libhgb_mojo_governor.so",
+                "/home/toshiba/hagibis/target/release/libhgb_mojo_governor.so",
+                os.path.join(repo_root, "target", "release", "libhgb_mojo_governor.so"),
+                "/var/tmp/hagibis-target/debug/libhgb_mojo_governor.so",
+                os.path.join(repo_root, "target", "debug", "libhgb_mojo_governor.so"),
+                os.path.expanduser("~/.cargo/bin/libhgb_mojo_governor.so"),
+                "libhgb_mojo_governor.so",
+            ])
+
+        required = (
+            "hgb_mojo_lookahead_temporal_init_weights",
+            "hgb_mojo_lookahead_temporal_train_step",
+            "hgb_mojo_lookahead_temporal_train_from_shm",
+            "hgb_mojo_lookahead_temporal_infer_500ms",
+            "hgb_mojo_lookahead_temporal_infer_from_shm",
+        )
+        for c in candidates:
+            if c and (os.path.exists(c) or c == "libhgb_mojo_governor.so"):
+                try:
+                    loaded = ctypes.CDLL(c)
+                    if all(hasattr(loaded, sym) for sym in required):
+                        self._lib = loaded
+                        self._lib_path = c
+                        self._setup_bindings()
+                        return
+                except Exception:
+                    continue
+
+    def _setup_bindings(self):
+        try:
+            init_fn = self._lib.hgb_mojo_lookahead_temporal_init_weights
+            init_fn.argtypes = [
+                ctypes.POINTER(ctypes.c_int8),
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.c_int32,
+                ctypes.c_uint64,
+            ]
+            init_fn.restype = ctypes.c_int32
+
+            ts_fn = self._lib.hgb_mojo_lookahead_temporal_train_step
+            ts_fn.argtypes = [
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.c_int32,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.POINTER(ctypes.c_int8),
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_double),
+            ]
+            ts_fn.restype = ctypes.c_int32
+
+            tshm_fn = self._lib.hgb_mojo_lookahead_temporal_train_from_shm
+            tshm_fn.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_int8),
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_double),
+            ]
+            tshm_fn.restype = ctypes.c_int32
+
+            inf_fn = self._lib.hgb_mojo_lookahead_temporal_infer_500ms
+            inf_fn.argtypes = [
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.c_int32,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.POINTER(ctypes.c_int8),
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_int32),
+            ]
+            inf_fn.restype = ctypes.c_int32
+
+            ishm_fn = self._lib.hgb_mojo_lookahead_temporal_infer_from_shm
+            ishm_fn.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_int32,
+                ctypes.c_double,
+                ctypes.POINTER(ctypes.c_int8),
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_int32),
+            ]
+            ishm_fn.restype = ctypes.c_int32
+        except Exception:
+            self._lib = None
+
+    @property
+    def is_available(self) -> bool:
+        return self._lib is not None
+
+    @property
+    def loaded_path(self) -> Optional[str]:
+        return self._lib_path
+
+    @staticmethod
+    def normalize_sample(
+        sample: Union[Dict[str, Any], Sequence[float]],
+        default_mem_limit_mb: float = 2048.0,
+    ) -> List[float]:
+        if isinstance(sample, (list, tuple)):
+            if len(sample) != 8:
+                raise ValueError(f"Expected 8 feature values, got {len(sample)}")
+            lo = (0.0, 0.0, -2.0, 0.0, 0.0, -0.5, 0.0, 0.0)
+            hi = (1.5, 1.5, 4.0, 5.0, 4.0, 2.0, 4.0, 2.0)
+            return [max(lo[i], min(hi[i], float(sample[i]))) for i in range(8)]
+
+        mem_lim = max(1.0, float(sample.get("mem_limit_mb", default_mem_limit_mb)))
+        mem_mb = float(sample.get("current_mem_mb", 512.0))
+        mem_trend = float(sample.get("mem_alloc_trend_mb_s", 0.0))
+        cpu_load = float(sample.get("cpu_load_pct", 20.0))
+        p99_ms = float(sample.get("p99_latency_ms", 20.0))
+        q_depth = float(sample.get("queue_depth", 0.0))
+        thermal_c = float(sample.get("thermal_c", 46.0))
+        tok_vel = float(sample.get("ast_token_velocity", 800.0))
+        err_rate = float(sample.get("error_rate", 0.0))
+        return [
+            max(0.0, min(1.5, cpu_load / 100.0)),
+            max(0.0, min(1.5, mem_mb / mem_lim)),
+            max(-2.0, min(4.0, mem_trend / 256.0)),
+            max(0.0, min(5.0, p99_ms / 200.0)),
+            max(0.0, min(4.0, q_depth / 32.0)),
+            max(-0.5, min(2.0, (thermal_c - 45.0) / 45.0)),
+            max(0.0, min(4.0, tok_vel / 10000.0)),
+            max(0.0, min(2.0, err_rate / 0.25)),
+        ]
+
+    @staticmethod
+    def push_lookahead_frame_to_shm(
+        ring: ZeroCopySpscTelemetryRing,
+        name: str = "lkhd_frame",
+        cpu_load_pct: float = 20.0,
+        current_mem_mb: float = 512.0,
+        mem_limit_mb: float = 2048.0,
+        mem_alloc_trend_mb_s: float = 0.0,
+        p99_latency_ms: float = 20.0,
+        queue_depth: int = 0,
+        thermal_c: float = 46.0,
+        ast_token_velocity: float = 800.0,
+        error_rate: float = 0.002,
+        active_workers: int = 4,
+        npu_util_pct: float = 25.0,
+    ) -> Optional[int]:
+        """Writes a checksummed 256-byte `SpscTelemetryRecord` with embedded LKHD lookahead
+        telemetry fields directly into `ZeroCopySpscTelemetryRing` POSIX shared memory.
+        """
+        head = ring.get_head()
+        tail = ring.get_tail()
+        if (head - tail) >= ring.capacity:
+            return None
+
+        slot_idx = head & ring.mask
+        slot_offset = SPSC_HEADER_SIZE + slot_idx * ring.slot_size
+        now_ns = int(time.time() * 1e9)
+        dur_ns = int(max(0.0, float(p99_latency_ms)) * 1e6)
+        status_code = 2 if error_rate >= 0.05 else 1
+        temp_x100 = int(max(0.0, min(20000.0, round(float(thermal_c) * 100.0))))
+        err_ppm = int(max(0.0, min(1000000.0, round(float(error_rate) * 1_000_000.0))))
+
+        name_bytes = name.encode("utf-8")[:63].ljust(64, b"\0")
+        srv_bytes = b"lookahead-governor".ljust(32, b"\0")
+
+        pre_checksum = struct.pack(
+            "<Q16s8s8sQQBBBBIIII64s32sI",
+            head,
+            b"\0" * 16,
+            b"\0" * 8,
+            b"\0" * 8,
+            max(0, now_ns - dur_ns),
+            dur_ns,
+            status_code,
+            0,
+            0,
+            1,
+            max(0, int(queue_depth)),
+            max(1, int(active_workers)),
+            temp_x100,
+            err_ppm,
+            name_bytes,
+            srv_bytes,
+            0,
+        )
+        chk = zlib.adler32(pre_checksum) & 0xFFFFFFFF
+        ext_pad = struct.pack(
+            "<Ifffffff44s",
+            SPSC_LKHD_EXT_MAGIC,
+            float(current_mem_mb),
+            float(mem_limit_mb),
+            float(mem_alloc_trend_mb_s),
+            float(cpu_load_pct),
+            float(ast_token_velocity),
+            float(npu_util_pct),
+            float(p99_latency_ms),
+            b"\0" * 44,
+        )
+        record_bytes = pre_checksum + struct.pack("<I", chk) + ext_pad
+        ring.mm[slot_offset:slot_offset + ring.slot_size] = record_bytes
+        ring.set_head(head + 1)
+        return head
+
+    def init_weights(self, seed: int = 42) -> bool:
+        with self._lock:
+            if self.is_available:
+                rc = self._lib.hgb_mojo_lookahead_temporal_init_weights(
+                    self._q_weights,
+                    ctypes.c_int32(LOOKAHEAD_QWEIGHTS_LEN),
+                    self._scales,
+                    ctypes.c_int32(LOOKAHEAD_SCALES_LEN),
+                    self._train_state,
+                    ctypes.c_int32(LOOKAHEAD_TRAIN_STATE_LEN),
+                    ctypes.c_uint64(int(seed)),
+                )
+                if rc == 0:
+                    return True
+            self._init_weights_fallback_locked(int(seed))
+            return False
+
+    def quantized_weights_summary(self) -> Dict[str, Any]:
+        with self._lock:
+            qw = [int(self._q_weights[i]) for i in range(LOOKAHEAD_NUM_WEIGHTS)]
+            sc = [float(self._scales[i]) for i in range(LOOKAHEAD_NUM_SCALES)]
+            nonzero = sum(1 for v in qw if v != 0)
+            return {
+                "initialized": abs(float(self._scales[_LK_SC_MAGIC]) - LOOKAHEAD_MAGIC) < 1e-6,
+                "num_weights": LOOKAHEAD_NUM_WEIGHTS,
+                "nonzero_int8_weights": nonzero,
+                "min_int8": min(qw),
+                "max_int8": max(qw),
+                "min_scale": min(sc),
+                "max_scale": max(sc),
+                "quant_error_rms": float(self._scales[_LK_SC_QERR_RMS]),
+                "updates_count": int(round(max(0.0, float(self._scales[_LK_SC_UPDATES])))),
+                "ema_mse": float(self._scales[_LK_SC_EMA_MSE]),
+                "mojo_accelerated": self.is_available,
+            }
+
+    def train_step(
+        self,
+        window_samples: Sequence[Union[Dict[str, Any], Sequence[float]]],
+        target_spike_500ms: float,
+        target_mem_mb_500ms: float,
+        target_p99_ms_500ms: float,
+        mem_limit_mb: float = 2048.0,
+        learning_rate: float = 0.015,
+    ) -> Dict[str, Any]:
+        if not window_samples:
+            raise ValueError("window_samples must contain at least 1 sample")
+        norm_rows = [self.normalize_sample(s, mem_limit_mb) for s in window_samples]
+        flat = [v for row in norm_rows for v in row]
+
+        with self._lock:
+            if self.is_available:
+                arr = (ctypes.c_double * len(flat))(*flat)
+                out_m = (ctypes.c_double * 8)()
+                rc = self._lib.hgb_mojo_lookahead_temporal_train_step(
+                    arr,
+                    ctypes.c_int32(len(norm_rows)),
+                    ctypes.c_double(float(target_spike_500ms)),
+                    ctypes.c_double(float(target_mem_mb_500ms)),
+                    ctypes.c_double(float(target_p99_ms_500ms)),
+                    ctypes.c_double(float(mem_limit_mb)),
+                    ctypes.c_double(float(learning_rate)),
+                    self._q_weights,
+                    ctypes.c_int32(LOOKAHEAD_QWEIGHTS_LEN),
+                    self._scales,
+                    ctypes.c_int32(LOOKAHEAD_SCALES_LEN),
+                    self._train_state,
+                    ctypes.c_int32(LOOKAHEAD_TRAIN_STATE_LEN),
+                    out_m,
+                )
+                if rc >= 0:
+                    return {
+                        "mse_before": float(out_m[0]),
+                        "mse_after": float(out_m[1]),
+                        "pred_spike_prob": float(out_m[2]),
+                        "pred_mem_mb": float(out_m[3]),
+                        "pred_p99_ms": float(out_m[4]),
+                        "grad_norm": float(out_m[5]),
+                        "quant_error_rms": float(out_m[6]),
+                        "mojo_accelerated": True,
+                    }
+
+            return self._train_step_fallback_locked(
+                norm_rows,
+                float(target_spike_500ms),
+                float(target_mem_mb_500ms),
+                float(target_p99_ms_500ms),
+                float(mem_limit_mb),
+                float(learning_rate),
+            )
+
+    def train_from_shm(
+        self,
+        shm_path: str,
+        window_len: int = 8,
+        lookahead_steps: int = 5,
+        mem_limit_mb: float = 2048.0,
+        learning_rate: float = 0.015,
+        epochs: int = 24,
+        advance_tail: bool = False,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if self.is_available:
+                out_m = (ctypes.c_double * 6)()
+                rc = self._lib.hgb_mojo_lookahead_temporal_train_from_shm(
+                    shm_path.encode("utf-8"),
+                    ctypes.c_int32(int(window_len)),
+                    ctypes.c_int32(int(lookahead_steps)),
+                    ctypes.c_double(float(mem_limit_mb)),
+                    ctypes.c_double(float(learning_rate)),
+                    ctypes.c_int32(int(epochs)),
+                    ctypes.c_int32(1 if advance_tail else 0),
+                    self._q_weights,
+                    ctypes.c_int32(LOOKAHEAD_QWEIGHTS_LEN),
+                    self._scales,
+                    ctypes.c_int32(LOOKAHEAD_SCALES_LEN),
+                    self._train_state,
+                    ctypes.c_int32(LOOKAHEAD_TRAIN_STATE_LEN),
+                    out_m,
+                )
+                if rc < 0:
+                    raise RuntimeError(f"hgb_mojo_lookahead_temporal_train_from_shm failed with rc={rc}")
+                return {
+                    "records_read": int(round(max(0.0, float(out_m[0])))),
+                    "windows_trained": int(round(max(0.0, float(out_m[1])))),
+                    "initial_epoch_mse": float(out_m[2]),
+                    "final_epoch_mse": float(out_m[3]),
+                    "quant_error_rms": float(out_m[4]),
+                    "total_updates": int(round(max(0.0, float(out_m[5])))),
+                    "mojo_accelerated": True,
+                }
+
+            samples = self._read_shm_samples(shm_path, mem_limit_mb, unread_only=True)
+            avail = len(samples)
+            if avail <= lookahead_steps:
+                return {
+                    "records_read": avail,
+                    "windows_trained": 0,
+                    "initial_epoch_mse": 0.0,
+                    "final_epoch_mse": 0.0,
+                    "quant_error_rms": float(self._scales[_LK_SC_QERR_RMS]),
+                    "total_updates": int(round(float(self._scales[_LK_SC_UPDATES]))),
+                    "mojo_accelerated": False,
+                }
+            eff_win = min(LOOKAHEAD_MAX_SEQ, max(1, int(window_len)))
+            init_mse = 0.0
+            final_mse = 0.0
+            total_win = 0
+            last_qerr = float(self._scales[_LK_SC_QERR_RMS])
+            safe_lim = max(1.0, float(mem_limit_mb))
+            for ep in range(max(1, int(epochs))):
+                ep_lr = float(learning_rate) / (1.0 + 0.06 * ep)
+                ep_sum = 0.0
+                ep_cnt = 0
+                for idx in range(avail - lookahead_steps):
+                    w_start = max(0, idx - eff_win + 1)
+                    norm_win = [self.normalize_sample(s, safe_lim) for s in samples[w_start:idx + 1]]
+                    fut = samples[idx + lookahead_steps]
+                    is_spike = (
+                        (fut["current_mem_mb"] / safe_lim) >= 0.80
+                        or fut["p99_latency_ms"] >= 180.0
+                        or fut["thermal_c"] >= 80.0
+                        or fut["queue_depth"] >= 10.0
+                        or fut["error_rate"] >= 0.05
+                    )
+                    res = self._train_step_fallback_locked(
+                        norm_win,
+                        1.0 if is_spike else 0.0,
+                        fut["current_mem_mb"],
+                        fut["p99_latency_ms"],
+                        safe_lim,
+                        ep_lr,
+                    )
+                    ep_sum += res["mse_before"]
+                    ep_cnt += 1
+                    total_win += 1
+                    last_qerr = res["quant_error_rms"]
+                if ep_cnt > 0:
+                    m = ep_sum / ep_cnt
+                    if ep == 0:
+                        init_mse = m
+                    final_mse = m
+            return {
+                "records_read": avail,
+                "windows_trained": total_win,
+                "initial_epoch_mse": init_mse,
+                "final_epoch_mse": final_mse,
+                "quant_error_rms": last_qerr,
+                "total_updates": int(round(float(self._scales[_LK_SC_UPDATES]))),
+                "mojo_accelerated": False,
+            }
+
+    def infer_500ms(
+        self,
+        window_samples: Sequence[Union[Dict[str, Any], Sequence[float]]],
+        current_mem_mb: Optional[float] = None,
+        mem_limit_mb: float = 2048.0,
+        current_thermal_c: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        if not window_samples:
+            raise ValueError("window_samples must contain at least 1 sample")
+        norm_rows = [self.normalize_sample(s, mem_limit_mb) for s in window_samples]
+        last = window_samples[-1]
+        if current_mem_mb is None:
+            curr_mem = float(last["current_mem_mb"]) if isinstance(last, dict) else (norm_rows[-1][1] * mem_limit_mb)
+        else:
+            curr_mem = float(current_mem_mb)
+        if current_thermal_c is None:
+            curr_temp = float(last["thermal_c"]) if isinstance(last, dict) else (45.0 + norm_rows[-1][5] * 45.0)
+        else:
+            curr_temp = float(current_thermal_c)
+
+        flat = [v for row in norm_rows for v in row]
+        with self._lock:
+            if self.is_available:
+                arr = (ctypes.c_double * len(flat))(*flat)
+                out_prob = ctypes.c_double(0.0)
+                out_mem = ctypes.c_double(0.0)
+                out_p99 = ctypes.c_double(0.0)
+                out_gate = ctypes.c_double(0.0)
+                out_mask = ctypes.c_uint64(0)
+                out_action = ctypes.c_int32(0)
+                rc = self._lib.hgb_mojo_lookahead_temporal_infer_500ms(
+                    arr,
+                    ctypes.c_int32(len(norm_rows)),
+                    ctypes.c_double(curr_mem),
+                    ctypes.c_double(float(mem_limit_mb)),
+                    ctypes.c_double(curr_temp),
+                    self._q_weights,
+                    ctypes.c_int32(LOOKAHEAD_QWEIGHTS_LEN),
+                    self._scales,
+                    ctypes.c_int32(LOOKAHEAD_SCALES_LEN),
+                    ctypes.byref(out_prob),
+                    ctypes.byref(out_mem),
+                    ctypes.byref(out_p99),
+                    ctypes.byref(out_gate),
+                    ctypes.byref(out_mask),
+                    ctypes.byref(out_action),
+                )
+                if rc >= 0:
+                    return self._pack_forecast(
+                        float(out_prob.value),
+                        float(out_mem.value),
+                        float(out_p99.value),
+                        float(out_gate.value),
+                        int(out_mask.value),
+                        int(out_action.value),
+                        mojo_accelerated=True,
+                    )
+            return self._infer_500ms_fallback_locked(norm_rows, curr_mem, float(mem_limit_mb), curr_temp)
+
+    def infer_from_shm(
+        self,
+        shm_path: str,
+        window_len: int = 8,
+        mem_limit_mb: float = 2048.0,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if self.is_available:
+                out_prob = ctypes.c_double(0.0)
+                out_mem = ctypes.c_double(0.0)
+                out_p99 = ctypes.c_double(0.0)
+                out_gate = ctypes.c_double(0.0)
+                out_mask = ctypes.c_uint64(0)
+                out_action = ctypes.c_int32(0)
+                rc = self._lib.hgb_mojo_lookahead_temporal_infer_from_shm(
+                    shm_path.encode("utf-8"),
+                    ctypes.c_int32(int(window_len)),
+                    ctypes.c_double(float(mem_limit_mb)),
+                    self._q_weights,
+                    ctypes.c_int32(LOOKAHEAD_QWEIGHTS_LEN),
+                    self._scales,
+                    ctypes.c_int32(LOOKAHEAD_SCALES_LEN),
+                    ctypes.byref(out_prob),
+                    ctypes.byref(out_mem),
+                    ctypes.byref(out_p99),
+                    ctypes.byref(out_gate),
+                    ctypes.byref(out_mask),
+                    ctypes.byref(out_action),
+                )
+                if rc < 0:
+                    raise RuntimeError(f"hgb_mojo_lookahead_temporal_infer_from_shm failed with rc={rc}")
+                return self._pack_forecast(
+                    float(out_prob.value),
+                    float(out_mem.value),
+                    float(out_p99.value),
+                    float(out_gate.value),
+                    int(out_mask.value),
+                    int(out_action.value),
+                    mojo_accelerated=True,
+                )
+
+            samples = self._read_shm_samples(shm_path, mem_limit_mb, unread_only=False)
+            if not samples:
+                raise RuntimeError(f"No valid telemetry records found in SHM '{shm_path}'")
+            tail_samples = samples[-min(LOOKAHEAD_MAX_SEQ, max(1, int(window_len))):]
+            norm_rows = [self.normalize_sample(s, mem_limit_mb) for s in tail_samples]
+            return self._infer_500ms_fallback_locked(
+                norm_rows,
+                float(tail_samples[-1]["current_mem_mb"]),
+                float(mem_limit_mb),
+                float(tail_samples[-1]["thermal_c"]),
+            )
+
+    @staticmethod
+    def evaluate_shedding_plan(
+        forecast: Dict[str, Any],
+        registered_tasks: Sequence[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        mask = int(forecast.get("shed_task_mask", 0))
+        shed_ids: List[str] = []
+        retained_ids: List[str] = []
+        for task in registered_tasks:
+            tid = str(task["task_id"])
+            tier_bit = int(task.get("tier_bit", 0))
+            if tier_bit != 0 and (mask & tier_bit) != 0:
+                shed_ids.append(tid)
+            else:
+                retained_ids.append(tid)
+        gate_pct = float(forecast.get("npu_clock_gate_pct", 0.0))
+        return {
+            "shed_task_mask": mask,
+            "shed_task_ids": shed_ids,
+            "retained_task_ids": retained_ids,
+            "applied_npu_clock_gate_pct": gate_pct,
+            "active_npu_clock_scale": round(max(0.0, min(1.0, 1.0 - gate_pct / 100.0)), 4),
+            "action_label": forecast.get("action_label", "NOMINAL"),
+        }
+
+    @staticmethod
+    def _pack_forecast(
+        spike_prob: float,
+        pred_mem: float,
+        pred_p99: float,
+        npu_gate: float,
+        shed_mask: int,
+        action_code: int,
+        mojo_accelerated: bool,
+    ) -> Dict[str, Any]:
+        gate = max(0.0, min(100.0, float(npu_gate)))
+        return {
+            "spike_prob_500ms": float(spike_prob),
+            "pred_mem_mb_500ms": float(pred_mem),
+            "pred_p99_ms_500ms": float(pred_p99),
+            "npu_clock_gate_pct": gate,
+            "active_npu_clock_scale": max(0.0, min(1.0, 1.0 - gate / 100.0)),
+            "shed_task_mask": int(shed_mask),
+            "shed_tiers": decode_shed_task_mask(int(shed_mask)),
+            "action_code": int(action_code),
+            "action_label": LOOKAHEAD_ACTION_LABELS.get(int(action_code), "NOMINAL"),
+            "preemptive_shed_active": bool(int(shed_mask) != 0 or int(action_code) > 0),
+            "mojo_accelerated": bool(mojo_accelerated),
+        }
+
+    # -- Pure-Python fallback parity helpers --
+
+    @staticmethod
+    def _read_shm_samples(shm_path: str, mem_limit_mb: float, unread_only: bool) -> List[Dict[str, Any]]:
+        file_size = os.path.getsize(shm_path)
+        if file_size < SPSC_HEADER_SIZE:
+            raise RuntimeError(f"SHM file too small: {file_size}")
+        with open(shm_path, "rb") as fh:
+            mm = mmap.mmap(fh.fileno(), file_size, access=mmap.ACCESS_READ)
+            try:
+                magic, _, slot_size, capacity, _, _ = struct.unpack_from("<QIIIIQ", mm, 0)
+                if magic != SPSC_RING_MAGIC or capacity <= 0 or slot_size < SPSC_SLOT_SIZE:
+                    raise RuntimeError("Invalid SHM SPSC ring header")
+                head = struct.unpack_from("<Q", mm, 64)[0]
+                tail = struct.unpack_from("<Q", mm, 128)[0]
+                mask = capacity - 1
+                avail = max(0, head - tail) if (unread_only or head > tail) else head
+                avail = min(avail, capacity)
+                start_seq = (head - avail) if (head > tail and (head - tail) > capacity) else (tail if (unread_only or head > tail) else head - avail)
+                samples: List[Dict[str, Any]] = []
+                prev_mem: Optional[Tuple[float, int]] = None
+                safe_lim = max(1.0, float(mem_limit_mb))
+                for i in range(avail):
+                    seq = start_seq + i
+                    slot_off = SPSC_HEADER_SIZE + (seq & mask) * slot_size
+                    slot_bytes = mm[slot_off:slot_off + SPSC_SLOT_SIZE]
+                    chk_calc = zlib.adler32(slot_bytes[:176]) & 0xFFFFFFFF
+                    unp = struct.unpack_from("<Q16s8s8sQQBBBBIIII64s32sII", slot_bytes, 0)
+                    if chk_calc != unp[17]:
+                        continue
+                    start_ns, dur_ns, status_code = unp[4], unp[5], unp[6]
+                    q_depth, workers, temp_x100, err_ppm = unp[10], unp[11], unp[12], unp[13]
+                    p99_ms = dur_ns / 1e6
+                    thermal_c = temp_x100 / 100.0
+                    if thermal_c < 15.0 or thermal_c > 130.0:
+                        thermal_c = 45.0
+                    err_rate = err_ppm / 1e6
+                    if status_code == 2 and err_rate < 0.05:
+                        err_rate = 0.05
+                    lkhd_magic = struct.unpack_from("<I", slot_bytes, 180)[0]
+                    if lkhd_magic == SPSC_LKHD_EXT_MAGIC:
+                        _, m_mb, m_lim, m_tr, cpu_l, tok_v, npu_u, p99_ovr = struct.unpack_from("<Ifffffff", slot_bytes, 180)
+                        if m_lim <= 1.0:
+                            m_lim = safe_lim
+                        if p99_ovr > 0.0:
+                            p99_ms = p99_ovr
+                    else:
+                        cpu_l = _rl_clamp(15.0 + 7.5 * workers + 3.0 * q_depth, 5.0, 120.0)
+                        m_lim = safe_lim
+                        m_mb = _rl_clamp(0.25 + 0.03 * q_depth + 0.0022 * p99_ms, 0.15, 1.15) * safe_lim
+                        if prev_mem is not None:
+                            dt_s = _rl_clamp((start_ns - prev_mem[1]) * 1e-9, 0.01, 5.0) if start_ns > prev_mem[1] else 0.1
+                            m_tr = (m_mb - prev_mem[0]) / dt_s
+                        else:
+                            m_tr = 0.0
+                        tok_v = workers * 850.0 + q_depth * 450.0
+                        npu_u = 30.0
+                    prev_mem = (m_mb, start_ns)
+                    samples.append({
+                        "cpu_load_pct": cpu_l,
+                        "current_mem_mb": m_mb,
+                        "mem_limit_mb": m_lim,
+                        "mem_alloc_trend_mb_s": m_tr,
+                        "p99_latency_ms": p99_ms,
+                        "queue_depth": float(q_depth),
+                        "thermal_c": thermal_c,
+                        "ast_token_velocity": tok_v,
+                        "error_rate": err_rate,
+                    })
+                return samples
+            finally:
+                mm.close()
+
+    def _init_weights_fallback_locked(self, seed: int):
+        for i in range(LOOKAHEAD_QWEIGHTS_LEN):
+            self._q_weights[i] = 0
+        for i in range(LOOKAHEAD_SCALES_LEN):
+            self._scales[i] = 0.0
+        for i in range(LOOKAHEAD_TRAIN_STATE_LEN):
+            self._train_state[i] = 0.0
+
+        state = [seed ^ 0x517CC1B727220A95]
+        mask64 = 0xFFFFFFFFFFFFFFFF
+
+        def rand_sym(amp: float) -> float:
+            state[0] = (state[0] + 0x9E3779B97F4A7C15) & mask64
+            z = state[0]
+            z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & mask64
+            z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & mask64
+            z = z ^ (z >> 31)
+            u = float(z >> 11) / float(1 << 53)
+            return (2.0 * u - 1.0) * amp
+
+        for r in range(8):
+            for c in range(8):
+                diag = 1.0 if r == c else 0.0
+                idx = r * 8 + c
+                self._train_state[_LK_OFF_WC0 + idx] = 0.55 * diag + rand_sym(0.10)
+                self._train_state[_LK_OFF_WC1 + idx] = -0.25 * diag + rand_sym(0.08)
+                self._train_state[_LK_OFF_WC2 + idx] = -0.10 * diag + rand_sym(0.06)
+                self._train_state[_LK_OFF_WZ + idx] = 0.30 * diag + rand_sym(0.12)
+                self._train_state[_LK_OFF_UZ + idx] = 0.25 * diag + rand_sym(0.10)
+                self._train_state[_LK_OFF_WR + idx] = 0.30 * diag + rand_sym(0.12)
+                self._train_state[_LK_OFF_UR + idx] = 0.25 * diag + rand_sym(0.10)
+                self._train_state[_LK_OFF_WH + idx] = 0.65 * diag + rand_sym(0.12)
+                self._train_state[_LK_OFF_UH + idx] = 0.25 * diag + rand_sym(0.10)
+
+        for r in range(3):
+            for c in range(8):
+                if r == 0:
+                    prior = 0.35 if c in (1, 2, 3, 5) else 0.20
+                elif r == 1:
+                    prior = 0.55 if c in (1, 2) else 0.10
+                else:
+                    prior = 0.55 if c in (3, 4) else 0.10
+                self._train_state[_LK_OFF_WOUT + r * 8 + c] = prior + rand_sym(0.08)
+
+        for r in range(8):
+            self._train_state[_LK_TR_MASTER_B + r] = -0.15
+            self._train_state[_LK_TR_MASTER_B + 8 + r] = -0.35
+            self._train_state[_LK_TR_MASTER_B + 16 + r] = 0.20
+            self._train_state[_LK_TR_MASTER_B + 24 + r] = 0.0
+        self._train_state[_LK_TR_MASTER_B + 32] = -1.35
+        self._train_state[_LK_TR_MASTER_B + 33] = 0.28
+        self._train_state[_LK_TR_MASTER_B + 34] = 0.15
+
+        for b in range(LOOKAHEAD_NUM_BIASES):
+            self._scales[_LK_SC_BC + b] = self._train_state[_LK_TR_MASTER_B + b]
+        self._train_state[_LK_TR_LR] = 0.015
+        self._train_state[_LK_TR_L2] = 0.0001
+        self._train_state[_LK_TR_CLIP] = 2.0
+        self._train_state[_LK_TR_MAGIC] = LOOKAHEAD_MAGIC
+        self._scales[_LK_SC_MAGIC] = LOOKAHEAD_MAGIC
+        self._quantize_all_layers_locked()
+
+    def _quantize_all_layers_locked(self) -> float:
+        specs = (
+            (_LK_OFF_WC0, 8, _LK_SC_WC0),
+            (_LK_OFF_WC1, 8, _LK_SC_WC1),
+            (_LK_OFF_WC2, 8, _LK_SC_WC2),
+            (_LK_OFF_WZ, 8, _LK_SC_WZ),
+            (_LK_OFF_UZ, 8, _LK_SC_UZ),
+            (_LK_OFF_WR, 8, _LK_SC_WR),
+            (_LK_OFF_UR, 8, _LK_SC_UR),
+            (_LK_OFF_WH, 8, _LK_SC_WH),
+            (_LK_OFF_UH, 8, _LK_SC_UH),
+            (_LK_OFF_WOUT, 3, _LK_SC_WOUT),
+        )
+        sq_sum = 0.0
+        for w_off, rows, s_off in specs:
+            for r in range(rows):
+                row_off = w_off + r * 8
+                w_row = [float(self._train_state[row_off + c]) for c in range(8)]
+                scale = max(1e-8, max(abs(x) for x in w_row) / 127.0)
+                self._scales[s_off + r] = scale
+                for c in range(8):
+                    qi = int(round(max(-127.0, min(127.0, w_row[c] / scale))))
+                    self._q_weights[row_off + c] = qi
+                    diff = w_row[c] - qi * scale
+                    sq_sum += diff * diff
+        rms = math.sqrt(sq_sum / LOOKAHEAD_NUM_WEIGHTS)
+        self._scales[_LK_SC_QERR_RMS] = rms
+        return rms
+
+    @staticmethod
+    def _quantize_act8(v: Sequence[float]) -> Tuple[List[int], float]:
+        max_abs = max(abs(x) for x in v)
+        if max_abs < 1e-12:
+            return [0] * 8, 0.0
+        scale = max_abs / 127.0
+        return [int(round(max(-127.0, min(127.0, x / scale)))) for x in v], scale
+
+    def _int8_matvec_locked(self, w_off: int, s_off: int, rows: int, act_q: List[int], act_scale: float) -> List[float]:
+        if act_scale <= 0.0:
+            return [0.0] * rows
+        out = []
+        for r in range(rows):
+            row_off = w_off + r * 8
+            dot_i32 = sum(act_q[c] * int(self._q_weights[row_off + c]) for c in range(8))
+            out.append(float(dot_i32) * act_scale * float(self._scales[s_off + r]))
+        return out
+
+    def _forward_seq_fallback_locked(self, x_seq: List[List[float]]):
+        t_count = len(x_seq)
+        c_seq, z_seq, r_seq, g_seq, ht_seq, h_seq = [], [], [], [], [], []
+        h_prev = [0.0] * 8
+        for t in range(t_count):
+            t1 = max(0, t - 1)
+            t2 = max(0, t - 2)
+            qx0, sx0 = self._quantize_act8(x_seq[t])
+            qx1, sx1 = self._quantize_act8(x_seq[t1])
+            qx2, sx2 = self._quantize_act8(x_seq[t2])
+            p0 = self._int8_matvec_locked(_LK_OFF_WC0, _LK_SC_WC0, 8, qx0, sx0)
+            p1 = self._int8_matvec_locked(_LK_OFF_WC1, _LK_SC_WC1, 8, qx1, sx1)
+            p2 = self._int8_matvec_locked(_LK_OFF_WC2, _LK_SC_WC2, 8, qx2, sx2)
+            c_t = [math.tanh(_rl_clamp(p0[i] + p1[i] + p2[i] + float(self._scales[_LK_SC_BC + i]), -20.0, 20.0)) for i in range(8)]
+            qc, sc = self._quantize_act8(c_t)
+            qh, sh = self._quantize_act8(h_prev)
+            wz = self._int8_matvec_locked(_LK_OFF_WZ, _LK_SC_WZ, 8, qc, sc)
+            uz = self._int8_matvec_locked(_LK_OFF_UZ, _LK_SC_UZ, 8, qh, sh)
+            wr = self._int8_matvec_locked(_LK_OFF_WR, _LK_SC_WR, 8, qc, sc)
+            ur = self._int8_matvec_locked(_LK_OFF_UR, _LK_SC_UR, 8, qh, sh)
+            z_t = [_rl_sigmoid(wz[i] + uz[i] + float(self._scales[_LK_SC_BZ + i])) for i in range(8)]
+            r_t = [_rl_sigmoid(wr[i] + ur[i] + float(self._scales[_LK_SC_BR + i])) for i in range(8)]
+            g_t = [r_t[i] * h_prev[i] for i in range(8)]
+            qg, sg = self._quantize_act8(g_t)
+            wh = self._int8_matvec_locked(_LK_OFF_WH, _LK_SC_WH, 8, qc, sc)
+            uh = self._int8_matvec_locked(_LK_OFF_UH, _LK_SC_UH, 8, qg, sg)
+            ht_t = [math.tanh(_rl_clamp(wh[i] + uh[i] + float(self._scales[_LK_SC_BH + i]), -20.0, 20.0)) for i in range(8)]
+            h_t = [(1.0 - z_t[i]) * h_prev[i] + z_t[i] * ht_t[i] for i in range(8)]
+            c_seq.append(c_t)
+            z_seq.append(z_t)
+            r_seq.append(r_t)
+            g_seq.append(g_t)
+            ht_seq.append(ht_t)
+            h_seq.append(h_t)
+            h_prev = h_t
+        qh_last, sh_last = self._quantize_act8(h_prev)
+        head = self._int8_matvec_locked(_LK_OFF_WOUT, _LK_SC_WOUT, 3, qh_last, sh_last)
+        raw_out = [head[r] + float(self._scales[_LK_SC_BOUT + r]) for r in range(3)]
+        return c_seq, z_seq, r_seq, g_seq, ht_seq, h_seq, raw_out
+
+    def _dequant_mat_t_vec_locked(self, w_off: int, s_off: int, rows: int, d_out: Sequence[float]) -> List[float]:
+        acc = [0.0] * 8
+        for r in range(rows):
+            sc = float(self._scales[s_off + r])
+            row_off = w_off + r * 8
+            for c in range(8):
+                acc[c] += float(self._q_weights[row_off + c]) * sc * d_out[r]
+        return acc
+
+    def _train_step_fallback_locked(
+        self,
+        norm_rows: List[List[float]],
+        target_spike: float,
+        target_mem_mb: float,
+        target_p99_ms: float,
+        mem_limit_mb: float,
+        learning_rate: float,
+    ) -> Dict[str, Any]:
+        x_seq = norm_rows[-LOOKAHEAD_MAX_SEQ:]
+        t_count = len(x_seq)
+        c_seq, z_seq, r_seq, g_seq, ht_seq, h_seq, raw_out = self._forward_seq_fallback_locked(x_seq)
+        safe_lim = max(1.0, mem_limit_mb)
+        y_spike = _rl_clamp(target_spike, 0.0, 1.0)
+        y_mem = _rl_clamp(target_mem_mb / safe_lim, 0.0, 2.0)
+        y_p99 = _rl_clamp(target_p99_ms / 200.0, 0.0, 5.0)
+        p_spike = _rl_sigmoid(raw_out[0])
+        d_out = [p_spike - y_spike, raw_out[1] - y_mem, raw_out[2] - y_p99]
+        pre_mse = sum(e * e for e in d_out) / 3.0
+
+        grads = [0.0] * LOOKAHEAD_NUM_PARAMS
+        last_t = t_count - 1
+        for r in range(3):
+            for c in range(8):
+                grads[_LK_OFF_WOUT + r * 8 + c] = h_seq[last_t][c] * d_out[r]
+            grads[_LK_TR_MASTER_B + 32 + r] = d_out[r]
+
+        dh_next = self._dequant_mat_t_vec_locked(_LK_OFF_WOUT, _LK_SC_WOUT, 3, d_out)
+        for t in range(last_t, -1, -1):
+            h_prev = h_seq[t - 1] if t > 0 else [0.0] * 8
+            dh = dh_next
+            dz_raw = [dh[i] * (ht_seq[t][i] - h_prev[i]) * z_seq[t][i] * (1.0 - z_seq[t][i]) for i in range(8)]
+            dht_raw = [dh[i] * z_seq[t][i] * (1.0 - ht_seq[t][i] * ht_seq[t][i]) for i in range(8)]
+            dg = self._dequant_mat_t_vec_locked(_LK_OFF_UH, _LK_SC_UH, 8, dht_raw)
+            dr_raw = [dg[i] * h_prev[i] * r_seq[t][i] * (1.0 - r_seq[t][i]) for i in range(8)]
+            uz_t = self._dequant_mat_t_vec_locked(_LK_OFF_UZ, _LK_SC_UZ, 8, dz_raw)
+            ur_t = self._dequant_mat_t_vec_locked(_LK_OFF_UR, _LK_SC_UR, 8, dr_raw)
+            dh_next = [dh[i] * (1.0 - z_seq[t][i]) + uz_t[i] + ur_t[i] + dg[i] * r_seq[t][i] for i in range(8)]
+            for r in range(8):
+                for c in range(8):
+                    grads[_LK_OFF_WZ + r * 8 + c] += dz_raw[r] * c_seq[t][c]
+                    grads[_LK_OFF_UZ + r * 8 + c] += dz_raw[r] * h_prev[c]
+                    grads[_LK_OFF_WR + r * 8 + c] += dr_raw[r] * c_seq[t][c]
+                    grads[_LK_OFF_UR + r * 8 + c] += dr_raw[r] * h_prev[c]
+                    grads[_LK_OFF_WH + r * 8 + c] += dht_raw[r] * c_seq[t][c]
+                    grads[_LK_OFF_UH + r * 8 + c] += dht_raw[r] * g_seq[t][c]
+                grads[_LK_TR_MASTER_B + 8 + r] += dz_raw[r]
+                grads[_LK_TR_MASTER_B + 16 + r] += dr_raw[r]
+                grads[_LK_TR_MASTER_B + 24 + r] += dht_raw[r]
+            wz_t = self._dequant_mat_t_vec_locked(_LK_OFF_WZ, _LK_SC_WZ, 8, dz_raw)
+            wr_t = self._dequant_mat_t_vec_locked(_LK_OFF_WR, _LK_SC_WR, 8, dr_raw)
+            wh_t = self._dequant_mat_t_vec_locked(_LK_OFF_WH, _LK_SC_WH, 8, dht_raw)
+            dc_raw = [(wz_t[i] + wr_t[i] + wh_t[i]) * (1.0 - c_seq[t][i] * c_seq[t][i]) for i in range(8)]
+            t1 = max(0, t - 1)
+            t2 = max(0, t - 2)
+            for r in range(8):
+                for c in range(8):
+                    grads[_LK_OFF_WC0 + r * 8 + c] += dc_raw[r] * x_seq[t][c]
+                    grads[_LK_OFF_WC1 + r * 8 + c] += dc_raw[r] * x_seq[t1][c]
+                    grads[_LK_OFF_WC2 + r * 8 + c] += dc_raw[r] * x_seq[t2][c]
+                grads[_LK_TR_MASTER_B + r] += dc_raw[r]
+
+        l2 = max(0.0, float(self._train_state[_LK_TR_L2]))
+        for i in range(LOOKAHEAD_NUM_WEIGHTS):
+            grads[i] += l2 * float(self._train_state[_LK_TR_MASTER_W + i])
+        grad_norm = math.sqrt(sum(g * g for g in grads))
+        max_clip = float(self._train_state[_LK_TR_CLIP]) or 2.0
+        clip_scale = min(1.0, max_clip / max(grad_norm, 1e-12))
+        lr = learning_rate if learning_rate > 0.0 else 0.015
+        step_t = float(self._train_state[_LK_TR_ADAM_T]) + 1.0
+        self._train_state[_LK_TR_ADAM_T] = step_t
+        b1, b2 = 0.9, 0.999
+        b1c = max(1e-6, 1.0 - (b1 ** step_t))
+        b2c = max(1e-6, 1.0 - (b2 ** step_t))
+        for i in range(LOOKAHEAD_NUM_PARAMS):
+            g = grads[i] * clip_scale
+            m = b1 * float(self._train_state[_LK_TR_ADAM_M + i]) + (1.0 - b1) * g
+            v = b2 * float(self._train_state[_LK_TR_ADAM_V + i]) + (1.0 - b2) * g * g
+            self._train_state[_LK_TR_ADAM_M + i] = m
+            self._train_state[_LK_TR_ADAM_V + i] = v
+            upd = float(self._train_state[_LK_TR_MASTER_W + i]) - lr * (m / b1c) / (math.sqrt(v / b2c) + 1e-8)
+            self._train_state[_LK_TR_MASTER_W + i] = _rl_clamp(upd, -6.0, 6.0)
+        for b in range(LOOKAHEAD_NUM_BIASES):
+            self._scales[_LK_SC_BC + b] = self._train_state[_LK_TR_MASTER_B + b]
+        qerr_rms = self._quantize_all_layers_locked()
+
+        _, _, _, _, _, _, post_raw = self._forward_seq_fallback_locked(x_seq)
+        post_spike = _rl_sigmoid(post_raw[0])
+        post_mse = ((post_spike - y_spike) ** 2 + (post_raw[1] - y_mem) ** 2 + (post_raw[2] - y_p99) ** 2) / 3.0
+        prev_upd = float(self._scales[_LK_SC_UPDATES])
+        ema_mse = (0.85 * float(self._scales[_LK_SC_EMA_MSE]) + 0.15 * post_mse) if prev_upd > 0.0 else post_mse
+        self._scales[_LK_SC_UPDATES] = prev_upd + 1.0
+        self._scales[_LK_SC_EMA_MSE] = ema_mse
+        self._scales[_LK_SC_LAST_MSE] = post_mse
+        self._train_state[_LK_TR_EMA_MSE] = ema_mse
+        self._train_state[_LK_TR_LAST_MSE] = post_mse
+
+        return {
+            "mse_before": pre_mse,
+            "mse_after": post_mse,
+            "pred_spike_prob": post_spike,
+            "pred_mem_mb": _rl_clamp(post_raw[1], 0.0, 2.0) * safe_lim,
+            "pred_p99_ms": _rl_clamp(post_raw[2], 0.01, 6.0) * 200.0,
+            "grad_norm": grad_norm,
+            "quant_error_rms": qerr_rms,
+            "mojo_accelerated": False,
+        }
+
+    def _infer_500ms_fallback_locked(
+        self,
+        norm_rows: List[List[float]],
+        curr_mem_mb: float,
+        mem_limit_mb: float,
+        curr_thermal_c: float,
+    ) -> Dict[str, Any]:
+        x_seq = norm_rows[-LOOKAHEAD_MAX_SEQ:]
+        _, _, _, _, _, _, raw_out = self._forward_seq_fallback_locked(x_seq)
+        safe_lim = max(1.0, mem_limit_mb)
+        spike_prob = _rl_sigmoid(raw_out[0])
+        pred_mem = _rl_clamp(raw_out[1], 0.0, 2.0) * safe_lim
+        pred_p99 = _rl_clamp(raw_out[2], 0.01, 6.0) * 200.0
+        eff_mem_ratio = max(pred_mem / safe_lim, curr_mem_mb / safe_lim)
+        if spike_prob >= 0.80 or eff_mem_ratio >= 0.88 or pred_p99 >= 220.0 or curr_thermal_c >= 82.0:
+            action_code = 3
+            shed_mask = 0x3F
+            sev = max(spike_prob, eff_mem_ratio, curr_thermal_c / 90.0)
+            npu_gate = _rl_clamp(70.0 + 25.0 * sev, 70.0, 95.0)
+        elif spike_prob >= 0.55 or eff_mem_ratio >= 0.78 or pred_p99 >= 170.0 or curr_thermal_c >= 76.0:
+            action_code = 2
+            shed_mask = 0x0F
+            sev = max(spike_prob, eff_mem_ratio, pred_p99 / 240.0)
+            npu_gate = _rl_clamp(40.0 + 40.0 * sev, 40.0, 75.0)
+        elif spike_prob >= 0.35 or eff_mem_ratio >= 0.70 or pred_p99 >= 130.0 or curr_thermal_c >= 72.0:
+            action_code = 1
+            shed_mask = 0x03
+            npu_gate = _rl_clamp(15.0 + 35.0 * spike_prob, 15.0, 40.0)
+        else:
+            action_code = 0
+            shed_mask = 0
+            npu_gate = 0.0
+        return self._pack_forecast(spike_prob, pred_mem, pred_p99, npu_gate, shed_mask, action_code, mojo_accelerated=False)
+
+
 class TelemetryGovernorBridge:
     """
     Unified OpenTelemetry Governor Bridge connecting real-time span metrics with:

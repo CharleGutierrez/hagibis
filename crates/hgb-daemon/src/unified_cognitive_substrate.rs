@@ -88,12 +88,24 @@ use hgb_storage::oracle_autonomous_bridge::NlPlsqlQueryRequest;
 use hgb_storage::ponytail_manestream::{
     BraidConfig, PonytailManestream, PonytailStrandNode, DEFAULT_PONYTAIL_VECTOR_DIM,
 };
+use hgb_compiler::zeroslop_mutation_cache::{
+    PythonUnslopBridge, ZeroSlopCompilerIngestPipeline, ZeroSlopMutationCache,
+};
+use hgb_core::lookahead_neural_governor::{
+    LookaheadNeuralGovernor, RegisteredAgentTask, SheddableTaskTier, TelemetryFeatureSample,
+    TelemetryRingWindow,
+};
+use hgb_mesh::grpc_raft_vector_stream::{GrpcRaftVectorConfig, GrpcRaftVectorNode};
 use hgb_wasm_kernel::component_abi_ipc::{
     validate_component_model_wit, CanonicalLinearArena, MojoComponentAbiFfi, CABI_METRIC_COSINE,
     CABI_METRIC_DOT_PRODUCT,
 };
+use hgb_wasm_kernel::posix_shm_spsc_cabi::{PosixShmTensorBridge, WasmZeroCopyShmDispatcher};
 
 use crate::enterprise_control_plane::EnterpriseControlPlane;
+use crate::enterprise_otel_sink_bridge::{
+    EnterpriseOtelSinkConfig, EnterpriseOtelSinkManager, OtelSinkEvent,
+};
 use crate::wasm_edge_hotloader::{AdapterRole, HotSwapHandoffConfig};
 use crate::zero_copy_ipc::ZeroCopyIpcTransport;
 
@@ -135,6 +147,12 @@ pub struct UnifiedCognitiveSubstrate {
     pub agent_reach_swarm: TokioMutex<Option<(Arc<AgentReachNode>, AgentReachServerHandle)>>,
     pub pbft_initialized: AtomicBool,
     pub telemetry_state: Arc<TokioMutex<CognitiveSubstrateTelemetry>>,
+    pub lookahead_governor: StdMutex<LookaheadNeuralGovernor>,
+    pub cabi_shm_bridge: StdMutex<Option<PosixShmTensorBridge>>,
+    pub cabi_shm_wasm_dispatcher: StdMutex<Option<WasmZeroCopyShmDispatcher>>,
+    pub grpc_raft_node: TokioMutex<Option<Arc<GrpcRaftVectorNode>>>,
+    pub zeroslop_pipeline: TokioMutex<Option<Arc<ZeroSlopCompilerIngestPipeline>>>,
+    pub otel_sink_manager: TokioMutex<Option<Arc<EnterpriseOtelSinkManager>>>,
 }
 
 /// Live telemetry mirrors mapped directly into `TelemetryBroadcastPacket` on WebSocket/HTTP ticks.
@@ -279,6 +297,15 @@ impl UnifiedCognitiveSubstrate {
             agent_reach_swarm: TokioMutex::new(None),
             pbft_initialized: AtomicBool::new(false),
             telemetry_state: Arc::new(TokioMutex::new(initial_telemetry)),
+            lookahead_governor: StdMutex::new(
+                LookaheadNeuralGovernor::discover(42)
+                    .unwrap_or_else(|_| LookaheadNeuralGovernor::fallback_only()),
+            ),
+            cabi_shm_bridge: StdMutex::new(None),
+            cabi_shm_wasm_dispatcher: StdMutex::new(None),
+            grpc_raft_node: TokioMutex::new(None),
+            zeroslop_pipeline: TokioMutex::new(None),
+            otel_sink_manager: TokioMutex::new(None),
         }
     }
 
@@ -1038,7 +1065,712 @@ pub fn unified_cognitive_routes(enterprise: Arc<EnterpriseControlPlane>) -> Rout
             "/api/v1/mesh/agent-reach/dispatch",
             post(handle_agent_reach_dispatch),
         )
+        .route(
+            "/api/v1/governor/lookahead-500ms",
+            post(handle_governor_lookahead_500ms),
+        )
+        .route(
+            "/api/v1/wasm/cabi-shm-ring/status",
+            get(handle_cabi_shm_ring_status),
+        )
+        .route(
+            "/api/v1/wasm/cabi-shm-ring/dispatch",
+            post(handle_cabi_shm_ring_dispatch),
+        )
+        .route(
+            "/api/v1/mesh/grpc-raft/status",
+            get(handle_grpc_raft_status),
+        )
+        .route(
+            "/api/v1/compiler/zeroslop-ingest",
+            post(handle_zeroslop_ingest),
+        )
+        .route(
+            "/api/v1/integrations/otel-sinks/status",
+            get(handle_otel_sinks_status),
+        )
+        .route(
+            "/api/v1/integrations/otel-sinks/emit",
+            post(handle_otel_sinks_emit),
+        )
+        .route(
+            "/api/v1/integrations/otel-sinks/flush",
+            post(handle_otel_sinks_flush),
+        )
         .with_state(enterprise)
+}
+
+impl UnifiedCognitiveSubstrate {
+    fn ensure_cabi_shm_bridge_and_dispatcher(&self) -> std::result::Result<(), String> {
+        {
+            let mut bridge_guard = self.cabi_shm_bridge.lock().unwrap();
+            if bridge_guard.is_none() {
+                let shm_dir = self.runtime_dir.join("cabi_shm");
+                let bridge = if std::fs::create_dir_all(&shm_dir).is_ok() {
+                    let ring_path = shm_dir.join("cabi_spsc_ring.shm");
+                    let arena_path = shm_dir.join("cabi_spsc_arena.shm");
+                    PosixShmTensorBridge::create_shared_files(
+                        &ring_path,
+                        &arena_path,
+                        64,
+                        1024 * 1024,
+                        true,
+                    )
+                    .or_else(|_| PosixShmTensorBridge::create_anonymous(64, 1024 * 1024))
+                } else {
+                    PosixShmTensorBridge::create_anonymous(64, 1024 * 1024)
+                }
+                .map_err(|e| format!("Failed to init POSIX SHM CABI bridge: {}", e))?;
+                *bridge_guard = Some(bridge);
+            }
+        }
+        {
+            let mut disp_guard = self.cabi_shm_wasm_dispatcher.lock().unwrap();
+            if disp_guard.is_none() {
+                let disp = WasmZeroCopyShmDispatcher::new(10_000_000)
+                    .map_err(|e| format!("Failed to init WasmZeroCopyShmDispatcher: {}", e))?;
+                *disp_guard = Some(disp);
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn ensure_grpc_raft_node(
+        &self,
+    ) -> std::result::Result<Arc<GrpcRaftVectorNode>, String> {
+        let mut guard = self.grpc_raft_node.lock().await;
+        if let Some(ref node) = *guard {
+            return Ok(Arc::clone(node));
+        }
+
+        let mut cfg = GrpcRaftVectorConfig::default();
+        cfg.node_id = "daemon-grpc-raft-primary".to_string();
+        cfg.bind_addr = "127.0.0.1:0".to_string();
+        cfg.lancedb_dir = self.runtime_dir.join("grpc_raft_lancedb");
+
+        let node = GrpcRaftVectorNode::start(cfg)
+            .await
+            .map_err(|e| format!("Failed to start GrpcRaftVectorNode: {}", e))?;
+        let _ = node.elect_leader().await;
+        *guard = Some(Arc::clone(&node));
+        Ok(node)
+    }
+
+    pub async fn ensure_zeroslop_pipeline(
+        &self,
+    ) -> std::result::Result<Arc<ZeroSlopCompilerIngestPipeline>, String> {
+        let mut guard = self.zeroslop_pipeline.lock().await;
+        if let Some(ref pipeline) = *guard {
+            return Ok(Arc::clone(pipeline));
+        }
+
+        let cache_dir = self.runtime_dir.join("zeroslop_cache");
+        let cache = ZeroSlopMutationCache::open_or_create(&cache_dir)
+            .map_err(|e| format!("Failed to open ZeroSlopMutationCache: {}", e))?;
+        let py_cache = cache_dir.join("py_unslop_cache.sqlite");
+        let bridge = PythonUnslopBridge::auto_discover(Some(py_cache));
+        let pipeline = Arc::new(
+            ZeroSlopCompilerIngestPipeline::new(cache).with_python_bridge(bridge),
+        );
+        *guard = Some(Arc::clone(&pipeline));
+        Ok(pipeline)
+    }
+
+    pub async fn ensure_otel_sink_manager(
+        &self,
+    ) -> std::result::Result<Arc<EnterpriseOtelSinkManager>, String> {
+        let mut guard = self.otel_sink_manager.lock().await;
+        if let Some(ref mgr) = *guard {
+            return Ok(Arc::clone(mgr));
+        }
+
+        let cfg = EnterpriseOtelSinkConfig::from_env(&self.runtime_dir);
+        let mgr = Arc::new(
+            EnterpriseOtelSinkManager::new(cfg)
+                .map_err(|e| format!("Failed to initialize EnterpriseOtelSinkManager: {}", e))?,
+        );
+        *guard = Some(Arc::clone(&mgr));
+        Ok(mgr)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LookaheadSampleDto {
+    pub cpu_load_pct: f64,
+    pub current_mem_mb: f64,
+    pub mem_limit_mb: Option<f64>,
+    pub mem_alloc_trend_mb_s: Option<f64>,
+    pub p99_latency_ms: f64,
+    pub queue_depth: Option<f64>,
+    pub thermal_c: Option<f64>,
+    pub ast_token_velocity: Option<f64>,
+    pub error_rate: Option<f64>,
+    pub active_workers: Option<u32>,
+    pub npu_util_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RegisteredAgentTaskDto {
+    pub task_id: String,
+    pub tier: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Lookahead500msHttpRequest {
+    #[serde(default)]
+    pub samples: Vec<LookaheadSampleDto>,
+    pub mem_limit_mb: Option<f64>,
+    #[serde(default)]
+    pub train_steps: usize,
+    pub target_spike_500ms: Option<f64>,
+    pub target_mem_mb_500ms: Option<f64>,
+    pub target_p99_ms_500ms: Option<f64>,
+    pub learning_rate: Option<f64>,
+    #[serde(default)]
+    pub registered_tasks: Vec<RegisteredAgentTaskDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CabiShmRingDispatchHttpRequest {
+    #[serde(default)]
+    pub query: Vec<f32>,
+    #[serde(default)]
+    pub vectors: Vec<Vec<f32>>,
+    pub op_code: Option<u32>,
+    pub verify_adler32: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ZeroSlopIngestHttpRequest {
+    pub code: String,
+    pub dialect: Option<String>,
+    pub learn_healed_from_slop: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OtelSinkEmitHttpRequest {
+    pub kind: Option<String>,
+    pub tenant_id: Option<String>,
+    pub node_id: Option<String>,
+    pub summary: Option<String>,
+    pub vm_id: Option<String>,
+    pub failed_sha256: Option<String>,
+    pub restored_sha256: Option<String>,
+    pub reason: Option<String>,
+    pub boot_duration_ms: Option<u64>,
+    pub rollback_count: Option<u64>,
+    pub target_crate: Option<String>,
+    pub target_file: Option<String>,
+    pub diagnostic_code: Option<String>,
+    pub patch_blake3: Option<String>,
+    pub healing_duration_ms: Option<f64>,
+    pub first_green: Option<bool>,
+    pub compiler_backend: Option<String>,
+    pub apex_ords_base_url: Option<String>,
+    pub power_automate_webhook_url: Option<String>,
+    pub hmac_secret: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OtelSinkFlushHttpRequest {
+    pub max_items: Option<usize>,
+}
+
+fn parse_sheddable_tier(raw: Option<&str>) -> Option<SheddableTaskTier> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("speculative_indexing") => Some(SheddableTaskTier::SpeculativeIndexing),
+        Some("doc_harvest") => Some(SheddableTaskTier::DocHarvest),
+        Some("background_dream") => Some(SheddableTaskTier::BackgroundDream),
+        Some("verbose_telemetry_tracing") => Some(SheddableTaskTier::VerboseTelemetryTracing),
+        Some("prefetch_warmup") => Some(SheddableTaskTier::PrefetchWarmup),
+        Some("low_priority_compaction") => Some(SheddableTaskTier::LowPriorityCompaction),
+        _ => None,
+    }
+}
+
+async fn handle_governor_lookahead_500ms(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<Lookahead500msHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let cs = &state.cognitive_substrate;
+    let default_mem_lim = req.mem_limit_mb.unwrap_or(2048.0).max(1.0);
+    let mut samples: Vec<TelemetryFeatureSample> = req
+        .samples
+        .iter()
+        .enumerate()
+        .map(|(i, s)| TelemetryFeatureSample {
+            cpu_load_pct: s.cpu_load_pct,
+            current_mem_mb: s.current_mem_mb,
+            mem_limit_mb: s.mem_limit_mb.unwrap_or(default_mem_lim),
+            mem_alloc_trend_mb_s: s.mem_alloc_trend_mb_s.unwrap_or(0.0),
+            p99_latency_ms: s.p99_latency_ms,
+            queue_depth: s.queue_depth.unwrap_or(2.0),
+            thermal_c: s.thermal_c.unwrap_or(48.0),
+            ast_token_velocity: s.ast_token_velocity.unwrap_or(1000.0),
+            error_rate: s.error_rate.unwrap_or(0.0),
+            active_workers: s.active_workers.unwrap_or(4),
+            npu_util_pct: s.npu_util_pct.unwrap_or(25.0),
+            timestamp_ns: (i as u64 + 1) * 50_000_000,
+        })
+        .collect();
+
+    if samples.is_empty() {
+        for i in 0..8 {
+            let mut s = TelemetryFeatureSample::default();
+            s.mem_limit_mb = default_mem_lim;
+            s.timestamp_ns = (i as u64 + 1) * 50_000_000;
+            samples.push(s);
+        }
+    }
+
+    let window = TelemetryRingWindow::new(samples, default_mem_lim);
+    let tasks: Vec<RegisteredAgentTask> = if req.registered_tasks.is_empty() {
+        vec![
+            RegisteredAgentTask::critical("core_wasm_runtime"),
+            RegisteredAgentTask::sheddable(
+                "speculative_ast_indexer",
+                SheddableTaskTier::SpeculativeIndexing,
+            ),
+            RegisteredAgentTask::sheddable("doc_harvest_worker", SheddableTaskTier::DocHarvest),
+            RegisteredAgentTask::sheddable(
+                "background_dream_compactor",
+                SheddableTaskTier::BackgroundDream,
+            ),
+        ]
+    } else {
+        req.registered_tasks
+            .iter()
+            .map(|t| match parse_sheddable_tier(t.tier.as_deref()) {
+                Some(tier) => RegisteredAgentTask::sheddable(&t.task_id, tier),
+                None => RegisteredAgentTask::critical(&t.task_id),
+            })
+            .collect()
+    };
+
+    let mut gov = cs.lookahead_governor.lock().unwrap();
+    let mut train_metrics = None;
+    let steps = req.train_steps.min(32);
+    if steps > 0 {
+        let last = window.samples.last().copied().unwrap_or_default();
+        let t_spike = req.target_spike_500ms.unwrap_or_else(|| {
+            if last.current_mem_mb / default_mem_lim >= 0.78 || last.p99_latency_ms >= 140.0 {
+                0.92
+            } else {
+                0.10
+            }
+        });
+        let t_mem = req.target_mem_mb_500ms.unwrap_or(last.current_mem_mb);
+        let t_p99 = req.target_p99_ms_500ms.unwrap_or(last.p99_latency_ms);
+        let lr = req.learning_rate.unwrap_or(0.03).clamp(1e-4, 0.25);
+
+        for _ in 0..steps {
+            match gov.train_step(&window.samples, t_spike, t_mem, t_p99, default_mem_lim, lr) {
+                Ok(m) => train_metrics = Some(m),
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": format!("Lookahead train_step failed: {}", e) })),
+                    );
+                }
+            }
+        }
+    }
+
+    let forecast = match gov.infer_500ms(&window) {
+        Ok(f) => f,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Lookahead infer_500ms failed: {}", e) })),
+            );
+        }
+    };
+    let receipt = gov.execute_shedding_and_gate_plan(&forecast, &tasks);
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "forecast": forecast,
+            "execution_receipt": receipt,
+            "training_metrics": train_metrics,
+            "mojo_accelerated": gov.is_mojo_accelerated(),
+            "mojo_lib_path": gov.loaded_path().map(|p| p.display().to_string()),
+            "quantized_updates_count": gov.model_state().updates_count(),
+        })),
+    )
+}
+
+async fn handle_cabi_shm_ring_status(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+) -> (StatusCode, Json<Value>) {
+    let cs = &state.cognitive_substrate;
+    if let Err(e) = cs.ensure_cabi_shm_bridge_and_dispatcher() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e })));
+    }
+
+    let (ring_path, arena_path, hdr, avail, rem, arena_cap) = {
+        let guard = cs.cabi_shm_bridge.lock().unwrap();
+        let bridge = guard.as_ref().unwrap();
+        (
+            bridge.ring_path().map(|p| p.display().to_string()),
+            bridge.arena_path().map(|p| p.display().to_string()),
+            bridge.ring.header_snapshot(),
+            bridge.ring.available(),
+            bridge.ring.remaining_capacity(),
+            bridge.arena.capacity(),
+        )
+    };
+    let (fuel, guest_mem) = {
+        let guard = cs.cabi_shm_wasm_dispatcher.lock().unwrap();
+        let disp = guard.as_ref().unwrap();
+        (disp.remaining_fuel().ok(), disp.guest_memory_size())
+    };
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "zero_copy_posix_shm": true,
+            "ring_path": ring_path,
+            "arena_path": arena_path,
+            "arena_capacity_bytes": arena_cap,
+            "available_slots": avail,
+            "remaining_capacity": rem,
+            "wasm_remaining_fuel": fuel,
+            "wasm_guest_memory_bytes": guest_mem,
+            "ring_header": {
+                "magic": format!("0x{:016x}", hdr.magic),
+                "version": hdr.version,
+                "capacity_slots": hdr.capacity_slots,
+                "slot_size": hdr.slot_size,
+                "head": hdr.head,
+                "tail": hdr.tail,
+                "total_enqueued": hdr.total_enqueued,
+                "total_consumed": hdr.total_consumed,
+            }
+        })),
+    )
+}
+
+async fn handle_cabi_shm_ring_dispatch(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<CabiShmRingDispatchHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let cs = &state.cognitive_substrate;
+    if let Err(e) = cs.ensure_cabi_shm_bridge_and_dispatcher() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e })));
+    }
+
+    let mut payloads: Vec<Vec<f32>> = Vec::new();
+    if !req.query.is_empty() {
+        payloads.push(req.query);
+    }
+    for v in req.vectors {
+        if !v.is_empty() {
+            payloads.push(v);
+        }
+    }
+    if payloads.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Expected non-empty `query` or `vectors` f32 tensor payload" })),
+        );
+    }
+
+    let op_code = req.op_code.unwrap_or(1);
+    let verify_adler32 = req.verify_adler32.unwrap_or(true);
+
+    let mut bridge_guard = cs.cabi_shm_bridge.lock().unwrap();
+    let bridge = bridge_guard.as_mut().unwrap();
+    if bridge.ring.is_empty()
+        && bridge
+            .arena
+            .header()
+            .map(|h| h.bump_cursor > (bridge.arena.capacity() as u32 * 3 / 4))
+            .unwrap_or(false)
+    {
+        let _ = bridge.arena.reset();
+    }
+
+    let mut enqueued_seqs = Vec::with_capacity(payloads.len());
+    for vec in &payloads {
+        match bridge.enqueue_f32_tensor(
+            vec,
+            vec.len() as u32,
+            1,
+            op_code,
+            enqueued_seqs.len() as u64 + 1,
+            verify_adler32,
+        ) {
+            Ok(slot) => enqueued_seqs.push(slot.seq),
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("SHM ring enqueue failed: {}", e) })),
+                );
+            }
+        }
+    }
+
+    let mut disp_guard = cs.cabi_shm_wasm_dispatcher.lock().unwrap();
+    let disp = disp_guard.as_mut().unwrap();
+    let (consumed_slots, wasm_dot_accumulator) = match disp.drain_ring_f32_dot_via_wasm(
+        &bridge.ring,
+        &bridge.arena,
+        payloads.len() as u32,
+    ) {
+        Ok(res) => res,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Wasmtime SHM zero-copy dispatch failed: {}", e) })),
+            );
+        }
+    };
+    let last_slice = disp.last_dispatched_slice().ok();
+    let hdr = bridge.ring.header_snapshot();
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "zero_copy": true,
+            "enqueued_count": enqueued_seqs.len(),
+            "enqueued_seqs": enqueued_seqs,
+            "wasm_consumed_slots": consumed_slots,
+            "wasm_f32_dot_accumulator": wasm_dot_accumulator,
+            "last_dispatched_slice": last_slice.map(|(off, elems, meta)| json!({
+                "arena_offset": off,
+                "elem_count": elems,
+                "meta": meta,
+            })),
+            "wasm_remaining_fuel": disp.remaining_fuel().ok(),
+            "ring_header": {
+                "head": hdr.head,
+                "tail": hdr.tail,
+                "total_enqueued": hdr.total_enqueued,
+                "total_consumed": hdr.total_consumed,
+            },
+        })),
+    )
+}
+
+async fn handle_grpc_raft_status(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+) -> (StatusCode, Json<Value>) {
+    match state.cognitive_substrate.ensure_grpc_raft_node().await {
+        Ok(node) => {
+            let st = node.status().await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "protocol": "http2_grpc_raft_p2p",
+                    "node_id": st.node_id,
+                    "peer_id": st.peer_id,
+                    "endpoint": st.endpoint,
+                    "role": format!("{:?}", st.role),
+                    "current_term": st.current_term,
+                    "current_leader": st.current_leader,
+                    "commit_index": st.commit_index,
+                    "last_applied": st.last_applied,
+                    "last_included_index": st.last_included_index,
+                    "last_included_term": st.last_included_term,
+                    "log_len": st.log_len,
+                    "lancedb_record_count": st.lancedb_record_count,
+                    "events_pushed": st.events_pushed,
+                    "events_received": st.events_received,
+                })),
+            )
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))),
+    }
+}
+
+async fn handle_zeroslop_ingest(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<ZeroSlopIngestHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let pipeline = match state.cognitive_substrate.ensure_zeroslop_pipeline().await {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))),
+    };
+
+    let dialect_str = req.dialect.as_deref().unwrap_or("auto");
+    if let Some(ref raw_slop) = req.learn_healed_from_slop {
+        let mode = match dialect_str.trim().to_ascii_lowercase().as_str() {
+            "rust" | "rust_source" => UnslopMode::RustSource,
+            "diff" | "unified_diff" => UnslopMode::UnifiedDiff,
+            "wit" | "wit_interface" => UnslopMode::WitInterface,
+            "zig" | "c" | "zig_or_c" => UnslopMode::ZigOrC,
+            _ => UnslopMode::AutoDetect,
+        };
+        if let Err(e) = pipeline.learn_healed_mutation(raw_slop, &req.code, mode) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("ZeroSlop learn_healed_mutation failed: {}", e) })),
+            );
+        }
+    }
+
+    match pipeline.ingest_with_dialect_str(&req.code, dialect_str) {
+        Ok(res) => {
+            let tel = pipeline.telemetry();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ingest_result": res,
+                    "cache_telemetry": tel,
+                    "cache_entries": pipeline.cache().len(),
+                    "lance_entries": pipeline.cache().lance_count(),
+                })),
+            )
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("ZeroSlop ingest failed: {}", e) })),
+        ),
+    }
+}
+
+async fn handle_otel_sinks_status(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+) -> (StatusCode, Json<Value>) {
+    let mgr = match state.cognitive_substrate.ensure_otel_sink_manager().await {
+        Ok(m) => m,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))),
+    };
+
+    match mgr.status_snapshot() {
+        Ok(snapshot) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(snapshot).unwrap_or_default()),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("OTel sink status snapshot failed: {}", e) })),
+        ),
+    }
+}
+
+async fn handle_otel_sinks_emit(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<OtelSinkEmitHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let base_mgr = match state.cognitive_substrate.ensure_otel_sink_manager().await {
+        Ok(m) => m,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))),
+    };
+
+    let override_mgr = if req.apex_ords_base_url.is_some()
+        || req.power_automate_webhook_url.is_some()
+        || req.hmac_secret.is_some()
+    {
+        let mut cfg = base_mgr.config().clone();
+        if let Some(url) = req.apex_ords_base_url.clone() {
+            cfg.apex_ords_base_url = Some(url);
+        }
+        if let Some(url) = req.power_automate_webhook_url.clone() {
+            cfg.power_automate_webhook_url = Some(url);
+        }
+        if let Some(sec) = req.hmac_secret.clone() {
+            cfg.hmac_secret = sec;
+        }
+        match EnterpriseOtelSinkManager::new(cfg) {
+            Ok(m) => Some(Arc::new(m)),
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("Failed to configure OTel sink override: {}", e) })),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    let active_mgr = override_mgr.as_ref().unwrap_or(&base_mgr);
+    let hw = active_mgr.collect_hardware_telemetry();
+    let tenant = req
+        .tenant_id
+        .unwrap_or_else(|| active_mgr.config().tenant_id.clone());
+    let node = req
+        .node_id
+        .unwrap_or_else(|| active_mgr.config().node_id.clone());
+
+    let event = match req.kind.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("canary_rollback") => OtelSinkEvent::canary_rollback(
+            tenant,
+            node,
+            req.vm_id.unwrap_or_else(|| "microvm-canary-01".to_string()),
+            req.failed_sha256.unwrap_or_else(|| "deadbeef0000".to_string()),
+            req.restored_sha256.unwrap_or_else(|| "cafebabe0000".to_string()),
+            req.reason.unwrap_or_else(|| "canary health check rollback".to_string()),
+            req.boot_duration_ms.unwrap_or(145),
+            req.rollback_count.unwrap_or(1),
+            Some(hw.clone()),
+        ),
+        Some("autonomous_healing") => OtelSinkEvent::autonomous_healing(
+            tenant,
+            node,
+            req.target_crate.unwrap_or_else(|| "hgb-compiler".to_string()),
+            req.target_file.unwrap_or_else(|| "src/lib.rs".to_string()),
+            req.diagnostic_code.unwrap_or_else(|| "E0308".to_string()),
+            req.patch_blake3.unwrap_or_else(|| "0000blake3digest".to_string()),
+            req.healing_duration_ms.unwrap_or(42.5),
+            req.first_green.unwrap_or(true),
+            req.compiler_backend.unwrap_or_else(|| "zeroslop-syn".to_string()),
+            Some(hw.clone()),
+        ),
+        _ => OtelSinkEvent::node_health(
+            hw.clone(),
+            json!({
+                "reason": req.reason,
+                "summary": req.summary,
+            }),
+        ),
+    };
+
+    match active_mgr.record_and_stream_event(event).await {
+        Ok(receipt) => (
+            StatusCode::OK,
+            Json(json!({
+                "receipt": receipt,
+                "hardware_sample": hw,
+            })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("OTel sink emit failed: {}", e) })),
+        ),
+    }
+}
+
+async fn handle_otel_sinks_flush(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    body: String,
+) -> (StatusCode, Json<Value>) {
+    let mgr = match state.cognitive_substrate.ensure_otel_sink_manager().await {
+        Ok(m) => m,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))),
+    };
+
+    let max_items = if body.trim().is_empty() {
+        64
+    } else {
+        serde_json::from_str::<OtelSinkFlushHttpRequest>(&body)
+            .ok()
+            .and_then(|r| r.max_items)
+            .unwrap_or(64)
+    };
+
+    match mgr.flush_spooled_events(max_items).await {
+        Ok(report) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(report).unwrap_or_default()),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("OTel spool flush failed: {}", e) })),
+        ),
+    }
 }
 
 async fn handle_ring_metrics(

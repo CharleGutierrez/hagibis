@@ -107,6 +107,20 @@ pub use canonical_abi_wit_component_mediator::{
     MIN_GUARDED_ARENA_CAPACITY,
 };
 
+pub mod posix_shm_spsc_cabi;
+pub use posix_shm_spsc_cabi::{
+    default_posix_shm_dir, CabiPosixShmRingHeader, CabiPosixShmRingHeaderSnapshot,
+    CabiPosixShmSpscRing, CabiShmDtypeTag, CabiTensorDescriptorSlot, PosixShmTensorBridge,
+    WasmZeroCopyShmDispatcher, CABI_SHM_ACTIVE_FLAGS_OFFSET, CABI_SHM_DTYPE_F32,
+    CABI_SHM_DTYPE_I8, CABI_SHM_DTYPE_OTEL, CABI_SHM_DTYPE_U8, CABI_SHM_FLAG_ACTIVE,
+    CABI_SHM_FLAG_ADLER32_ENABLED, CABI_SHM_FLAG_CACHE_PADDED, CABI_SHM_FLAG_MMAP_SHARED,
+    CABI_SHM_FLAG_PAIRED_ARENA, CABI_SHM_HEAD_OFFSET, CABI_SHM_OP_OTEL_SPAN,
+    CABI_SHM_OP_RAW_TENSOR, CABI_SHM_OP_SUM_ACCUMULATE, CABI_SHM_SPSC_HEADER_SIZE,
+    CABI_SHM_SPSC_MAGIC, CABI_SHM_SPSC_SLOT_SIZE, CABI_SHM_SPSC_VERSION, CABI_SHM_TAIL_OFFSET,
+    CABI_SLOT_FLAG_HAS_ADLER32, CABI_SLOT_FLAG_VALID, CABI_SLOT_FLAG_WASM_DISPATCH,
+    CABI_SLOT_FLAG_ZERO_COPY_ARENA, WASM_ZERO_COPY_SHM_DISPATCHER_WAT,
+};
+
 /// Tool input/output manifest exported by the WASM guest
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PluginManifest {

@@ -1,0 +1,791 @@
+#!/usr/bin/env python3
+"""Real-time Linux sysfs/procfs hardware & hgbd OpenTelemetry collector.
+
+Reads live kernel telemetry from:
+- /sys/class/thermal/thermal_zone*/temp (+ type)
+- /proc/meminfo
+- /proc/loadavg
+- /proc/pressure/memory
+- /proc/pressure/cpu
+- /sys/devices/system/cpu/cpufreq/ (and /proc/cpuinfo fallback)
+- Optional hgbd HTTP endpoints:
+    GET /api/v1/telemetry/ring/metrics
+    GET /api/v1/microvm/canary/status
+
+Normalizes observations into OTLP-compatible `HardwareTelemetrySample` and
+`OtelSinkEvent` records (`node_health`, `microvm_canary_rollback`,
+`autonomous_healing_event`).
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import re
+import socket
+import time
+import uuid
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
+
+EVENT_NODE_HEALTH = "node_health"
+EVENT_CANARY_ROLLBACK = "microvm_canary_rollback"
+EVENT_AUTONOMOUS_HEALING = "autonomous_healing_event"
+VALID_EVENT_TYPES = (
+    EVENT_NODE_HEALTH,
+    EVENT_CANARY_ROLLBACK,
+    EVENT_AUTONOMOUS_HEALING,
+)
+
+
+def _utc_now_parts() -> Tuple[str, int, int]:
+    now_ns = time.time_ns()
+    now_ms = now_ns // 1_000_000
+    iso = datetime.fromtimestamp(now_ns / 1_000_000_000, tz=timezone.utc).isoformat()
+    return iso, now_ms, now_ns
+
+
+def _new_trace_id() -> str:
+    return uuid.uuid4().hex
+
+
+def _new_span_id() -> str:
+    return uuid.uuid4().hex[:16]
+
+
+def _otlp_attr(key: str, value: Any) -> Dict[str, Any]:
+    if isinstance(value, bool):
+        return {"key": key, "value": {"boolValue": value}}
+    if isinstance(value, int):
+        return {"key": key, "value": {"intValue": str(value)}}
+    if isinstance(value, float):
+        return {"key": key, "value": {"doubleValue": value}}
+    return {"key": key, "value": {"stringValue": str(value)}}
+
+
+@dataclass
+class HardwareCollectorConfig:
+    node_id: str = field(default_factory=socket.gethostname)
+    tenant_id: str = "default"
+    thermal_sysfs_base: Path = Path("/sys/class/thermal")
+    cpufreq_sysfs_base: Path = Path("/sys/devices/system/cpu")
+    meminfo_path: Path = Path("/proc/meminfo")
+    loadavg_path: Path = Path("/proc/loadavg")
+    psi_memory_path: Path = Path("/proc/pressure/memory")
+    psi_cpu_path: Path = Path("/proc/pressure/cpu")
+    cpuinfo_path: Path = Path("/proc/cpuinfo")
+    hgbd_base_url: Optional[str] = None
+    hgbd_timeout_secs: float = 1.5
+    thermal_spike_c: float = 75.0
+    thermal_critical_c: float = 82.0
+    psi_mem_spike_avg10: float = 10.0
+    psi_cpu_spike_avg10: float = 25.0
+    mem_used_spike_pct: float = 85.0
+
+
+@dataclass
+class ThermalZoneSample:
+    name: str
+    zone_type: str
+    temp_c: float
+
+
+@dataclass
+class PsiPressureSample:
+    available: bool = False
+    some_avg10: float = 0.0
+    some_avg60: float = 0.0
+    some_avg300: float = 0.0
+    some_total_us: int = 0
+    full_avg10: float = 0.0
+    full_avg60: float = 0.0
+    full_avg300: float = 0.0
+    full_total_us: int = 0
+
+
+@dataclass
+class HgbdRuntimeSnapshot:
+    available: bool = False
+    mpmc_depth: int = 0
+    mpmc_pushed: int = 0
+    mpmc_popped: int = 0
+    mpmc_full_drops: int = 0
+    shm_zero_copy_latency_us: float = 0.0
+    canary_status_label: Optional[str] = None
+    canary_active_sha256: Optional[str] = None
+    canary_last_healthy_sha256: Optional[str] = None
+    canary_failed_sha256: Optional[str] = None
+    canary_deploy_count: int = 0
+    canary_rollback_count: int = 0
+    canary_last_rollback_reason: Optional[str] = None
+    canary_last_boot_duration_ms: int = 0
+    ring_metrics_raw: Optional[Dict[str, Any]] = None
+    canary_status_raw: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
+
+
+@dataclass
+class HardwareTelemetrySample:
+    node_id: str
+    tenant_id: str
+    timestamp_iso: str
+    timestamp_unix_ms: int
+    timestamp_unix_nano: int
+    cpu_count: int
+    cpu_frequencies_mhz: List[float]
+    cpu_avg_freq_mhz: float
+    active_governor: str
+    thermal_available: bool
+    thermal_zones: List[ThermalZoneSample]
+    cpu_pkg_temp_c: float
+    max_temp_c: float
+    mem_total_mb: int
+    mem_available_mb: int
+    mem_used_mb: int
+    mem_used_pct: float
+    load_1m: float
+    load_5m: float
+    load_15m: float
+    running_threads: int
+    total_threads: int
+    psi_memory: PsiPressureSample
+    psi_cpu: PsiPressureSample
+    is_thermal_throttled: bool
+    is_memory_pressured: bool
+    is_cpu_pressured: bool
+    hgbd_snapshot: Optional[HgbdRuntimeSnapshot] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    def to_otlp_resource_metrics(self) -> Dict[str, Any]:
+        ts_ns = str(self.timestamp_unix_nano)
+        metrics: List[Dict[str, Any]] = [
+            self._gauge("system.cpu.count", "{cpu}", float(self.cpu_count), ts_ns),
+            self._gauge("system.cpu.frequency.avg_mhz", "MHz", self.cpu_avg_freq_mhz, ts_ns),
+            self._gauge("system.load_average.1m", "1", self.load_1m, ts_ns),
+            self._gauge("system.load_average.5m", "1", self.load_5m, ts_ns),
+            self._gauge("system.load_average.15m", "1", self.load_15m, ts_ns),
+            self._gauge("system.memory.total_mb", "MiBy", float(self.mem_total_mb), ts_ns),
+            self._gauge("system.memory.available_mb", "MiBy", float(self.mem_available_mb), ts_ns),
+            self._gauge("system.memory.used_mb", "MiBy", float(self.mem_used_mb), ts_ns),
+            self._gauge("system.memory.utilization_pct", "%", self.mem_used_pct, ts_ns),
+            self._gauge("system.thermal.cpu_pkg_temp_c", "Cel", self.cpu_pkg_temp_c, ts_ns),
+            self._gauge("system.thermal.max_temp_c", "Cel", self.max_temp_c, ts_ns),
+            self._gauge("system.psi.memory.some.avg10", "%", self.psi_memory.some_avg10, ts_ns),
+            self._gauge("system.psi.memory.full.avg10", "%", self.psi_memory.full_avg10, ts_ns),
+            self._gauge("system.psi.cpu.some.avg10", "%", self.psi_cpu.some_avg10, ts_ns),
+        ]
+        if self.hgbd_snapshot and self.hgbd_snapshot.available:
+            metrics.extend(
+                [
+                    self._gauge("hagibis.ring.mpmc_depth", "1", float(self.hgbd_snapshot.mpmc_depth), ts_ns),
+                    self._gauge(
+                        "hagibis.ring.shm_zero_copy_latency_us",
+                        "us",
+                        self.hgbd_snapshot.shm_zero_copy_latency_us,
+                        ts_ns,
+                    ),
+                    self._gauge(
+                        "hagibis.microvm.canary_rollback_count",
+                        "1",
+                        float(self.hgbd_snapshot.canary_rollback_count),
+                        ts_ns,
+                    ),
+                ]
+            )
+
+        return {
+            "resourceMetrics": [
+                {
+                    "resource": {
+                        "attributes": [
+                            _otlp_attr("service.name", "hagibis-otel-hardware-collector"),
+                            _otlp_attr("host.name", self.node_id),
+                            _otlp_attr("hagibis.tenant_id", self.tenant_id),
+                            _otlp_attr("hagibis.cpu.governor", self.active_governor),
+                        ]
+                    },
+                    "scopeMetrics": [
+                        {
+                            "scope": {"name": "hagibis.telemetry.hardware", "version": "1.0.0"},
+                            "metrics": metrics,
+                        }
+                    ],
+                }
+            ]
+        }
+
+    @staticmethod
+    def _gauge(name: str, unit: str, value: float, ts_ns: str) -> Dict[str, Any]:
+        return {
+            "name": name,
+            "unit": unit,
+            "gauge": {
+                "dataPoints": [
+                    {
+                        "timeUnixNano": ts_ns,
+                        "asDouble": round(float(value), 4),
+                    }
+                ]
+            },
+        }
+
+
+@dataclass
+class OtelSinkEvent:
+    event_id: str
+    event_type: str
+    tenant_id: str
+    node_id: str
+    severity: str
+    timestamp_iso: str
+    timestamp_unix_ms: int
+    timestamp_unix_nano: int
+    trace_id: str
+    span_id: str
+    traceparent: str
+    summary: str
+    hardware_sample: Optional[HardwareTelemetrySample] = None
+    attributes: Dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.event_type not in VALID_EVENT_TYPES:
+            raise ValueError(
+                f"Unsupported event_type '{self.event_type}'; expected one of {VALID_EVENT_TYPES}"
+            )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "event_id": self.event_id,
+            "event_type": self.event_type,
+            "tenant_id": self.tenant_id,
+            "node_id": self.node_id,
+            "severity": self.severity,
+            "timestamp_iso": self.timestamp_iso,
+            "timestamp_unix_ms": self.timestamp_unix_ms,
+            "timestamp_unix_nano": self.timestamp_unix_nano,
+            "trace_id": self.trace_id,
+            "span_id": self.span_id,
+            "traceparent": self.traceparent,
+            "summary": self.summary,
+            "attributes": self.attributes,
+            "hardware_sample": self.hardware_sample.to_dict() if self.hardware_sample else None,
+        }
+
+    def to_otlp_resource_spans(self) -> Dict[str, Any]:
+        span_attrs = [
+            _otlp_attr("hagibis.event_id", self.event_id),
+            _otlp_attr("hagibis.event_type", self.event_type),
+            _otlp_attr("hagibis.severity", self.severity),
+            _otlp_attr("hagibis.tenant_id", self.tenant_id),
+        ]
+        for k, v in sorted(self.attributes.items()):
+            if v is not None:
+                span_attrs.append(_otlp_attr(f"hagibis.attr.{k}", v))
+        if self.hardware_sample is not None:
+            span_attrs.extend(
+                [
+                    _otlp_attr("host.cpu_pkg_temp_c", self.hardware_sample.cpu_pkg_temp_c),
+                    _otlp_attr("host.mem_used_pct", self.hardware_sample.mem_used_pct),
+                    _otlp_attr("host.load_1m", self.hardware_sample.load_1m),
+                    _otlp_attr("host.psi_mem_some_avg10", self.hardware_sample.psi_memory.some_avg10),
+                ]
+            )
+
+        status_code = 2 if self.severity == "CRITICAL" else 1
+        return {
+            "resourceSpans": [
+                {
+                    "resource": {
+                        "attributes": [
+                            _otlp_attr("service.name", "hagibis-enterprise-otel-sink"),
+                            _otlp_attr("host.name", self.node_id),
+                            _otlp_attr("hagibis.tenant_id", self.tenant_id),
+                        ]
+                    },
+                    "scopeSpans": [
+                        {
+                            "scope": {"name": "hagibis.otel.events", "version": "1.0.0"},
+                            "spans": [
+                                {
+                                    "traceId": self.trace_id,
+                                    "spanId": self.span_id,
+                                    "name": f"hagibis.{self.event_type}",
+                                    "kind": 1,
+                                    "startTimeUnixNano": str(self.timestamp_unix_nano),
+                                    "endTimeUnixNano": str(self.timestamp_unix_nano + 1_000_000),
+                                    "attributes": span_attrs,
+                                    "status": {
+                                        "code": status_code,
+                                        "message": self.summary,
+                                    },
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+
+    def to_otlp_envelope(self) -> Dict[str, Any]:
+        payload = self.to_dict()
+        payload["otlp_resource_spans"] = self.to_otlp_resource_spans()
+        if self.hardware_sample is not None:
+            payload["otlp_resource_metrics"] = self.hardware_sample.to_otlp_resource_metrics()
+        return payload
+
+
+class OtelHardwareCollector:
+    """Collects real Linux procfs/sysfs hardware metrics and optional hgbd HTTP state."""
+
+    def __init__(self, config: Optional[HardwareCollectorConfig] = None) -> None:
+        self.config = config or HardwareCollectorConfig()
+
+    def read_thermal_zones(self) -> Tuple[bool, List[ThermalZoneSample], float, float]:
+        zones: List[ThermalZoneSample] = []
+        base = self.config.thermal_sysfs_base
+        if base.is_dir():
+            entries = sorted(
+                (p for p in base.iterdir() if p.name.startswith("thermal_zone")),
+                key=lambda p: p.name,
+            )
+            for zone_dir in entries:
+                try:
+                    raw_temp = (zone_dir / "temp").read_text(encoding="utf-8").strip()
+                    milli_c = int(raw_temp)
+                except (OSError, ValueError):
+                    continue
+                temp_c = round(milli_c / 1000.0, 2)
+                if temp_c < -40.0 or temp_c > 150.0:
+                    continue
+                try:
+                    zone_type = (zone_dir / "type").read_text(encoding="utf-8").strip() or "unknown"
+                except OSError:
+                    zone_type = "unknown"
+                zones.append(ThermalZoneSample(name=zone_dir.name, zone_type=zone_type, temp_c=temp_c))
+
+        if not zones:
+            return False, [], 0.0, 0.0
+
+        pkg_temp: Optional[float] = None
+        for preferred in ("x86_pkg_temp", "cpu-thermal", "k10temp", "acpitz"):
+            for z in zones:
+                if z.zone_type == preferred and 0.0 < z.temp_c < 125.0:
+                    pkg_temp = z.temp_c
+                    break
+            if pkg_temp is not None:
+                break
+
+        max_temp = max(z.temp_c for z in zones)
+        if pkg_temp is None:
+            pkg_temp = max_temp
+        return True, zones, round(pkg_temp, 2), round(max_temp, 2)
+
+    def read_meminfo(self) -> Tuple[int, int, int, float]:
+        total_kb = available_kb = free_kb = buffers_kb = cached_kb = 0
+        try:
+            content = self.config.meminfo_path.read_text(encoding="utf-8")
+        except OSError:
+            return 0, 0, 0, 0.0
+
+        for line in content.splitlines():
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            key = parts[0].rstrip(":")
+            try:
+                val = int(parts[1])
+            except ValueError:
+                continue
+            if key == "MemTotal":
+                total_kb = val
+            elif key == "MemAvailable":
+                available_kb = val
+            elif key == "MemFree":
+                free_kb = val
+            elif key == "Buffers":
+                buffers_kb = val
+            elif key == "Cached":
+                cached_kb = val
+
+        if available_kb == 0 and total_kb > 0:
+            available_kb = free_kb + buffers_kb + cached_kb
+
+        total_mb = total_kb // 1024
+        available_mb = available_kb // 1024
+        used_mb = max(0, total_mb - available_mb)
+        used_pct = round(((total_kb - available_kb) / total_kb) * 100.0, 2) if total_kb > 0 else 0.0
+        return total_mb, available_mb, used_mb, max(0.0, min(100.0, used_pct))
+
+    def read_loadavg(self) -> Tuple[float, float, float, int, int]:
+        try:
+            parts = self.config.loadavg_path.read_text(encoding="utf-8").strip().split()
+            run_s, tot_s = parts[3].split("/", 1)
+            return float(parts[0]), float(parts[1]), float(parts[2]), int(run_s), int(tot_s)
+        except (OSError, ValueError, IndexError):
+            return 0.0, 0.0, 0.0, 0, 0
+
+    @staticmethod
+    def parse_psi_content(content: str) -> PsiPressureSample:
+        psi = PsiPressureSample(available=True)
+        for line in content.splitlines():
+            parts = line.split()
+            if not parts:
+                continue
+            kind = parts[0]
+            kv: Dict[str, float] = {}
+            for token in parts[1:]:
+                if "=" in token:
+                    k, v = token.split("=", 1)
+                    try:
+                        kv[k] = float(v)
+                    except ValueError:
+                        pass
+            if kind == "some":
+                psi.some_avg10 = kv.get("avg10", 0.0)
+                psi.some_avg60 = kv.get("avg60", 0.0)
+                psi.some_avg300 = kv.get("avg300", 0.0)
+                psi.some_total_us = int(kv.get("total", 0.0))
+            elif kind == "full":
+                psi.full_avg10 = kv.get("avg10", 0.0)
+                psi.full_avg60 = kv.get("avg60", 0.0)
+                psi.full_avg300 = kv.get("avg300", 0.0)
+                psi.full_total_us = int(kv.get("total", 0.0))
+        return psi
+
+    def read_psi_memory(self) -> PsiPressureSample:
+        try:
+            return self.parse_psi_content(self.config.psi_memory_path.read_text(encoding="utf-8"))
+        except OSError:
+            return PsiPressureSample(available=False)
+
+    def read_psi_cpu(self) -> PsiPressureSample:
+        try:
+            return self.parse_psi_content(self.config.psi_cpu_path.read_text(encoding="utf-8"))
+        except OSError:
+            return PsiPressureSample(available=False)
+
+    def read_cpu_frequencies_and_governor(self) -> Tuple[List[float], float, str]:
+        freqs: List[float] = []
+        base = self.config.cpufreq_sysfs_base
+        governor = "unknown"
+
+        cpufreq_dir = base / "cpufreq"
+        if cpufreq_dir.is_dir():
+            for policy in sorted(
+                (p for p in cpufreq_dir.iterdir() if p.name.startswith("policy")),
+                key=lambda p: p.name,
+            ):
+                try:
+                    khz = float((policy / "scaling_cur_freq").read_text(encoding="utf-8").strip())
+                    freqs.append(round(khz / 1000.0, 2))
+                except (OSError, ValueError):
+                    pass
+                if governor == "unknown":
+                    try:
+                        governor = (policy / "scaling_governor").read_text(encoding="utf-8").strip() or "unknown"
+                    except OSError:
+                        pass
+
+        if not freqs and base.is_dir():
+            cpu_dirs = sorted(
+                (p for p in base.iterdir() if re.match(r"^cpu\d+$", p.name)),
+                key=lambda p: int(p.name[3:]),
+            )
+            for cpu_dir in cpu_dirs:
+                try:
+                    khz = float((cpu_dir / "cpufreq" / "scaling_cur_freq").read_text(encoding="utf-8").strip())
+                    freqs.append(round(khz / 1000.0, 2))
+                except (OSError, ValueError):
+                    pass
+                if governor == "unknown":
+                    try:
+                        governor = (cpu_dir / "cpufreq" / "scaling_governor").read_text(encoding="utf-8").strip() or "unknown"
+                    except OSError:
+                        pass
+
+        if not freqs:
+            try:
+                for line in self.config.cpuinfo_path.read_text(encoding="utf-8").splitlines():
+                    if line.lower().startswith("cpu mhz"):
+                        _, val = line.split(":", 1)
+                        freqs.append(round(float(val.strip()), 2))
+            except (OSError, ValueError):
+                pass
+
+        avg_freq = round(sum(freqs) / len(freqs), 2) if freqs else 0.0
+        return freqs, avg_freq, governor
+
+    def fetch_hgbd_snapshot(self) -> Optional[HgbdRuntimeSnapshot]:
+        if not self.config.hgbd_base_url:
+            return None
+
+        parsed = urlparse(self.config.hgbd_base_url)
+        if not parsed.hostname:
+            return HgbdRuntimeSnapshot(available=False, error="Invalid hgbd_base_url")
+
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        base_path = parsed.path.rstrip("/")
+
+        def make_conn() -> http.client.HTTPConnection:
+            if parsed.scheme == "https":
+                return http.client.HTTPSConnection(parsed.hostname, port, timeout=self.config.hgbd_timeout_secs)
+            return http.client.HTTPConnection(parsed.hostname, port, timeout=self.config.hgbd_timeout_secs)
+
+        conn: Optional[http.client.HTTPConnection] = None
+        try:
+            conn = make_conn()
+            ring_raw, will_close = self._get_json(conn, f"{base_path}/api/v1/telemetry/ring/metrics")
+            if will_close:
+                conn.close()
+                conn = make_conn()
+            canary_raw, _ = self._get_json(conn, f"{base_path}/api/v1/microvm/canary/status")
+
+            mpmc = (ring_raw or {}).get("mpmc_stats") or {}
+            shm = (ring_raw or {}).get("shm_mojo_spsc") or {}
+            canary = canary_raw or {}
+
+            return HgbdRuntimeSnapshot(
+                available=(ring_raw is not None or canary_raw is not None),
+                mpmc_depth=int(mpmc.get("depth", 0)),
+                mpmc_pushed=int(mpmc.get("pushed", 0)),
+                mpmc_popped=int(mpmc.get("popped", 0)),
+                mpmc_full_drops=int(mpmc.get("full_drops", 0)),
+                shm_zero_copy_latency_us=float(shm.get("latency_us", 0.0)),
+                canary_status_label=canary.get("status"),
+                canary_active_sha256=canary.get("active_sha256"),
+                canary_last_healthy_sha256=canary.get("last_healthy_sha256"),
+                canary_failed_sha256=canary.get("failed_sha256"),
+                canary_deploy_count=int(canary.get("deploy_count", 0)),
+                canary_rollback_count=int(canary.get("rollback_count", 0)),
+                canary_last_rollback_reason=canary.get("last_rollback_reason"),
+                canary_last_boot_duration_ms=int(canary.get("last_boot_duration_ms", 0)),
+                ring_metrics_raw=ring_raw,
+                canary_status_raw=canary_raw,
+            )
+        except Exception as exc:
+            return HgbdRuntimeSnapshot(available=False, error=str(exc))
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _get_json(conn: http.client.HTTPConnection, path: str) -> Tuple[Optional[Dict[str, Any]], bool]:
+        conn.request("GET", path, headers={"Accept": "application/json", "Connection": "keep-alive"})
+        resp = conn.getresponse()
+        body = resp.read()
+        will_close = bool(resp.will_close)
+        if 200 <= resp.status < 300 and body:
+            decoded = json.loads(body.decode("utf-8"))
+            if isinstance(decoded, dict):
+                return decoded, will_close
+        return None, will_close
+
+    def collect_hardware_sample(self, include_hgbd: bool = True) -> HardwareTelemetrySample:
+        iso, now_ms, now_ns = _utc_now_parts()
+        cpu_count = os.cpu_count() or 1
+        freqs, avg_freq, governor = self.read_cpu_frequencies_and_governor()
+        thermal_avail, zones, pkg_temp, max_temp = self.read_thermal_zones()
+        mem_total, mem_avail, mem_used, mem_used_pct = self.read_meminfo()
+        load_1m, load_5m, load_15m, running_threads, total_threads = self.read_loadavg()
+        psi_mem = self.read_psi_memory()
+        psi_cpu = self.read_psi_cpu()
+        hgbd_snap = self.fetch_hgbd_snapshot() if include_hgbd else None
+
+        is_thermal_throttled = thermal_avail and (
+            pkg_temp >= self.config.thermal_spike_c or max_temp >= self.config.thermal_spike_c
+        )
+        is_memory_pressured = (
+            psi_mem.available and psi_mem.some_avg10 >= self.config.psi_mem_spike_avg10
+        ) or mem_used_pct >= self.config.mem_used_spike_pct
+        is_cpu_pressured = (
+            psi_cpu.available and psi_cpu.some_avg10 >= self.config.psi_cpu_spike_avg10
+        ) or load_1m >= (cpu_count * 0.90)
+
+        return HardwareTelemetrySample(
+            node_id=self.config.node_id,
+            tenant_id=self.config.tenant_id,
+            timestamp_iso=iso,
+            timestamp_unix_ms=now_ms,
+            timestamp_unix_nano=now_ns,
+            cpu_count=cpu_count,
+            cpu_frequencies_mhz=freqs,
+            cpu_avg_freq_mhz=avg_freq,
+            active_governor=governor,
+            thermal_available=thermal_avail,
+            thermal_zones=zones,
+            cpu_pkg_temp_c=pkg_temp,
+            max_temp_c=max_temp,
+            mem_total_mb=mem_total,
+            mem_available_mb=mem_avail,
+            mem_used_mb=mem_used,
+            mem_used_pct=mem_used_pct,
+            load_1m=load_1m,
+            load_5m=load_5m,
+            load_15m=load_15m,
+            running_threads=running_threads,
+            total_threads=total_threads,
+            psi_memory=psi_mem,
+            psi_cpu=psi_cpu,
+            is_thermal_throttled=is_thermal_throttled,
+            is_memory_pressured=is_memory_pressured,
+            is_cpu_pressured=is_cpu_pressured,
+            hgbd_snapshot=hgbd_snap,
+        )
+
+    def build_node_health_event(
+        self,
+        sample: Optional[HardwareTelemetrySample] = None,
+        extra_attributes: Optional[Dict[str, Any]] = None,
+    ) -> OtelSinkEvent:
+        hw = sample or self.collect_hardware_sample(include_hgbd=True)
+        trace_id = _new_trace_id()
+        span_id = _new_span_id()
+
+        if hw.thermal_available and hw.max_temp_c >= self.config.thermal_critical_c:
+            severity = "CRITICAL"
+        elif hw.is_thermal_throttled or hw.is_memory_pressured or hw.is_cpu_pressured:
+            severity = "WARN"
+        else:
+            severity = "INFO"
+
+        attrs: Dict[str, Any] = {
+            "cpu_count": hw.cpu_count,
+            "cpu_pkg_temp_c": hw.cpu_pkg_temp_c,
+            "max_temp_c": hw.max_temp_c,
+            "mem_used_pct": hw.mem_used_pct,
+            "mem_available_mb": hw.mem_available_mb,
+            "load_1m": hw.load_1m,
+            "psi_mem_some_avg10": hw.psi_memory.some_avg10,
+            "psi_cpu_some_avg10": hw.psi_cpu.some_avg10,
+            "active_governor": hw.active_governor,
+        }
+        if hw.hgbd_snapshot and hw.hgbd_snapshot.available:
+            attrs["ring_mpmc_depth"] = hw.hgbd_snapshot.mpmc_depth
+            attrs["shm_zero_copy_latency_us"] = hw.hgbd_snapshot.shm_zero_copy_latency_us
+            attrs["canary_rollback_count"] = hw.hgbd_snapshot.canary_rollback_count
+        if extra_attributes:
+            attrs.update(extra_attributes)
+
+        summary = (
+            f"Node {hw.node_id} health ({severity}): temp={hw.cpu_pkg_temp_c:.1f}C, "
+            f"mem={hw.mem_used_pct:.1f}% ({hw.mem_available_mb}MB free), "
+            f"load1m={hw.load_1m:.2f}, psi_mem10={hw.psi_memory.some_avg10:.2f}"
+        )
+        return OtelSinkEvent(
+            event_id=str(uuid.uuid4()),
+            event_type=EVENT_NODE_HEALTH,
+            tenant_id=hw.tenant_id,
+            node_id=hw.node_id,
+            severity=severity,
+            timestamp_iso=hw.timestamp_iso,
+            timestamp_unix_ms=hw.timestamp_unix_ms,
+            timestamp_unix_nano=hw.timestamp_unix_nano,
+            trace_id=trace_id,
+            span_id=span_id,
+            traceparent=f"00-{trace_id}-{span_id}-01",
+            summary=summary,
+            hardware_sample=hw,
+            attributes=attrs,
+        )
+
+    def build_canary_rollback_event(
+        self,
+        vm_id: str,
+        failed_sha256: str,
+        restored_sha256: str,
+        reason: str,
+        boot_duration_ms: float = 0.0,
+        rollback_count: int = 1,
+        sample: Optional[HardwareTelemetrySample] = None,
+        extra_attributes: Optional[Dict[str, Any]] = None,
+    ) -> OtelSinkEvent:
+        hw = sample or self.collect_hardware_sample(include_hgbd=False)
+        iso, now_ms, now_ns = _utc_now_parts()
+        trace_id = _new_trace_id()
+        span_id = _new_span_id()
+
+        attrs: Dict[str, Any] = {
+            "vm_id": vm_id,
+            "failed_sha256": failed_sha256,
+            "restored_sha256": restored_sha256,
+            "rollback_reason": reason,
+            "boot_duration_ms": round(float(boot_duration_ms), 2),
+            "rollback_count": int(rollback_count),
+        }
+        if extra_attributes:
+            attrs.update(extra_attributes)
+
+        return OtelSinkEvent(
+            event_id=str(uuid.uuid4()),
+            event_type=EVENT_CANARY_ROLLBACK,
+            tenant_id=self.config.tenant_id,
+            node_id=self.config.node_id,
+            severity="CRITICAL",
+            timestamp_iso=iso,
+            timestamp_unix_ms=now_ms,
+            timestamp_unix_nano=now_ns,
+            trace_id=trace_id,
+            span_id=span_id,
+            traceparent=f"00-{trace_id}-{span_id}-01",
+            summary=f"MicroVM canary rollback on {vm_id}: {failed_sha256[:12]} -> {restored_sha256[:12]} ({reason})",
+            hardware_sample=hw,
+            attributes=attrs,
+        )
+
+    def build_autonomous_healing_event(
+        self,
+        target_crate: str,
+        target_file: str,
+        diagnostic_code: str,
+        patch_blake3: str,
+        healing_duration_ms: float,
+        first_green: bool = True,
+        compiler_backend: str = "intent-to-wit",
+        sample: Optional[HardwareTelemetrySample] = None,
+        extra_attributes: Optional[Dict[str, Any]] = None,
+    ) -> OtelSinkEvent:
+        hw = sample or self.collect_hardware_sample(include_hgbd=False)
+        iso, now_ms, now_ns = _utc_now_parts()
+        trace_id = _new_trace_id()
+        span_id = _new_span_id()
+
+        attrs: Dict[str, Any] = {
+            "target_crate": target_crate,
+            "target_file": target_file,
+            "diagnostic_code": diagnostic_code,
+            "patch_blake3": patch_blake3,
+            "healing_duration_ms": round(float(healing_duration_ms), 2),
+            "first_green": bool(first_green),
+            "compiler_backend": compiler_backend,
+        }
+        if extra_attributes:
+            attrs.update(extra_attributes)
+
+        return OtelSinkEvent(
+            event_id=str(uuid.uuid4()),
+            event_type=EVENT_AUTONOMOUS_HEALING,
+            tenant_id=self.config.tenant_id,
+            node_id=self.config.node_id,
+            severity="INFO" if first_green else "WARN",
+            timestamp_iso=iso,
+            timestamp_unix_ms=now_ms,
+            timestamp_unix_nano=now_ns,
+            trace_id=trace_id,
+            span_id=span_id,
+            traceparent=f"00-{trace_id}-{span_id}-01",
+            summary=(
+                f"Autonomous healing {'first-green' if first_green else 'repaired'} "
+                f"{target_crate} ({diagnostic_code}) via {compiler_backend} in {healing_duration_ms:.1f}ms"
+            ),
+            hardware_sample=hw,
+            attributes=attrs,
+        )

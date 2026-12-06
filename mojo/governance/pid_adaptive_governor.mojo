@@ -27,11 +27,16 @@
 #      - hgb_mojo_neural_pid_rl_init_weights
 #      - hgb_mojo_neural_pid_rl_step
 #      - hgb_mojo_neural_pid_rl_train_step
+#      - hgb_mojo_lookahead_temporal_init_weights
+#      - hgb_mojo_lookahead_temporal_train_step
+#      - hgb_mojo_lookahead_temporal_train_from_shm
+#      - hgb_mojo_lookahead_temporal_infer_500ms
+#      - hgb_mojo_lookahead_temporal_infer_from_shm
 # ==============================================================================
 
 from std.memory import Pointer, stack_allocation
 from std.ffi import c_char, external_call
-from std.math import abs, min, max, exp, tanh, fma, sqrt
+from std.math import abs, min, max, exp, tanh, fma, sqrt, round
 
 comptime ImmOrigin = ImmUntrackedOrigin
 comptime MutOrigin = MutUntrackedOrigin
@@ -2213,3 +2218,1581 @@ def hgb_mojo_neural_pid_rl_train_step(
         out_train_metrics_ptr[unsafe_offset=5] = pred_mse
 
     return 0
+
+
+# ==============================================================================
+# 9. Quantized INT8 Temporal Lookahead Neural Governor (500ms Pre-Breach)
+# ==============================================================================
+
+comptime LOOKAHEAD_FEATURE_DIM: Int = 8
+comptime LOOKAHEAD_HIDDEN_DIM: Int = 8
+comptime LOOKAHEAD_OUT_DIM: Int = 3
+comptime LOOKAHEAD_MAX_SEQ: Int = 16
+comptime LOOKAHEAD_NUM_WEIGHTS: Int = 600
+comptime LOOKAHEAD_NUM_SCALES: Int = 75
+comptime LOOKAHEAD_NUM_BIASES: Int = 35
+comptime LOOKAHEAD_NUM_PARAMS: Int = 635
+comptime LOOKAHEAD_QWEIGHTS_LEN: Int = 640
+comptime LOOKAHEAD_SCALES_LEN: Int = 128
+comptime LOOKAHEAD_TRAIN_STATE_LEN: Int = 2048
+comptime LOOKAHEAD_MAGIC: Float64 = 1280002888.0
+
+# Weight matrix offsets in q_weights_ptr [0..600) and master train_state_ptr [0..600)
+comptime LK_OFF_WC0: Int = 0
+comptime LK_OFF_WC1: Int = 64
+comptime LK_OFF_WC2: Int = 128
+comptime LK_OFF_WZ: Int = 192
+comptime LK_OFF_UZ: Int = 256
+comptime LK_OFF_WR: Int = 320
+comptime LK_OFF_UR: Int = 384
+comptime LK_OFF_WH: Int = 448
+comptime LK_OFF_UH: Int = 512
+comptime LK_OFF_WOUT: Int = 576
+
+# Per-channel INT8 symmetric dequant scale offsets in scales_ptr [0..75)
+comptime LK_SC_WC0: Int = 0
+comptime LK_SC_WC1: Int = 8
+comptime LK_SC_WC2: Int = 16
+comptime LK_SC_WZ: Int = 24
+comptime LK_SC_UZ: Int = 32
+comptime LK_SC_WR: Int = 40
+comptime LK_SC_UR: Int = 48
+comptime LK_SC_WH: Int = 56
+comptime LK_SC_UH: Int = 64
+comptime LK_SC_WOUT: Int = 72
+
+# Biases and telemetry metadata in scales_ptr [75..128)
+comptime LK_SC_BC: Int = 75
+comptime LK_SC_BZ: Int = 83
+comptime LK_SC_BR: Int = 91
+comptime LK_SC_BH: Int = 99
+comptime LK_SC_BOUT: Int = 107
+comptime LK_SC_MAGIC: Int = 110
+comptime LK_SC_UPDATES: Int = 111
+comptime LK_SC_EMA_MSE: Int = 112
+comptime LK_SC_LAST_MSE: Int = 113
+comptime LK_SC_QERR_RMS: Int = 114
+
+# Online Adam/SGD training state offsets in train_state_ptr [0..2048)
+comptime LK_TR_MASTER_W: Int = 0
+comptime LK_TR_MASTER_B: Int = 600
+comptime LK_TR_ADAM_M: Int = 635
+comptime LK_TR_ADAM_V: Int = 1270
+comptime LK_TR_ADAM_T: Int = 1905
+comptime LK_TR_LR: Int = 1906
+comptime LK_TR_L2: Int = 1907
+comptime LK_TR_CLIP: Int = 1908
+comptime LK_TR_EMA_MSE: Int = 1909
+comptime LK_TR_LAST_MSE: Int = 1910
+comptime LK_TR_MAGIC: Int = 1911
+
+# Sheddable non-critical agent task tier bitmask (UInt64)
+comptime SHED_TIER_SPECULATIVE_INDEXING: UInt64 = 1
+comptime SHED_TIER_DOC_HARVEST: UInt64 = 2
+comptime SHED_TIER_BACKGROUND_DREAM: UInt64 = 4
+comptime SHED_TIER_VERBOSE_TRACING: UInt64 = 8
+comptime SHED_TIER_PREFETCH_WARMUP: UInt64 = 16
+comptime SHED_TIER_LOW_PRIORITY_COMPACTION: UInt64 = 32
+
+# SPSC Telemetry slot layout offsets (matching crates/hgb-core/src/spsc_ring_buffer.rs)
+comptime SPSC_SLOT_BYTES: Int = 256
+comptime SPSC_REC_START_NS: Int = 40
+comptime SPSC_REC_DUR_NS: Int = 48
+comptime SPSC_REC_STATUS: Int = 56
+comptime SPSC_REC_QUEUE: Int = 60
+comptime SPSC_REC_WORKERS: Int = 64
+comptime SPSC_REC_TEMP_X100: Int = 68
+comptime SPSC_REC_ERR_PPM: Int = 72
+comptime SPSC_REC_CHECKSUM: Int = 176
+comptime SPSC_REC_LKHD_MAGIC: Int = 180
+comptime SPSC_REC_LKHD_MEM_MB: Int = 184
+comptime SPSC_REC_LKHD_MEM_LIM_MB: Int = 188
+comptime SPSC_REC_LKHD_MEM_TREND: Int = 192
+comptime SPSC_REC_LKHD_CPU_LOAD: Int = 196
+comptime SPSC_REC_LKHD_TOKEN_VEL: Int = 200
+comptime SPSC_REC_LKHD_NPU_UTIL: Int = 204
+comptime SPSC_REC_LKHD_P99_MS: Int = 208
+comptime SPSC_LKHD_EXT_MAGIC: UInt32 = 0x4C4B4844
+
+
+struct _LookaheadQuantVec8(TrivialRegisterPassable):
+    var q: SIMD[DType.int8, 8]
+    var scale: Float64
+
+    def __init__(out self, q: SIMD[DType.int8, 8], scale: Float64):
+        self.q = q
+        self.scale = scale
+
+
+struct _LookaheadExtractedSample(TrivialRegisterPassable):
+    var f0_cpu: Float64
+    var f1_mem_util: Float64
+    var f2_mem_trend: Float64
+    var f3_p99: Float64
+    var f4_queue: Float64
+    var f5_thermal: Float64
+    var f6_tok_vel: Float64
+    var f7_err_rate: Float64
+    var raw_mem_mb: Float64
+    var raw_p99_ms: Float64
+    var raw_queue: Float64
+    var raw_thermal_c: Float64
+    var raw_err_rate: Float64
+
+    def __init__(
+        out self,
+        f0_cpu: Float64,
+        f1_mem_util: Float64,
+        f2_mem_trend: Float64,
+        f3_p99: Float64,
+        f4_queue: Float64,
+        f5_thermal: Float64,
+        f6_tok_vel: Float64,
+        f7_err_rate: Float64,
+        raw_mem_mb: Float64,
+        raw_p99_ms: Float64,
+        raw_queue: Float64,
+        raw_thermal_c: Float64,
+        raw_err_rate: Float64,
+    ):
+        self.f0_cpu = f0_cpu
+        self.f1_mem_util = f1_mem_util
+        self.f2_mem_trend = f2_mem_trend
+        self.f3_p99 = f3_p99
+        self.f4_queue = f4_queue
+        self.f5_thermal = f5_thermal
+        self.f6_tok_vel = f6_tok_vel
+        self.f7_err_rate = f7_err_rate
+        self.raw_mem_mb = raw_mem_mb
+        self.raw_p99_ms = raw_p99_ms
+        self.raw_queue = raw_queue
+        self.raw_thermal_c = raw_thermal_c
+        self.raw_err_rate = raw_err_rate
+
+
+struct _LookaheadStepMetrics(TrivialRegisterPassable):
+    var pre_mse: Float64
+    var post_mse: Float64
+    var post_spike: Float64
+    var pred_mem_mb: Float64
+    var pred_p99_ms: Float64
+    var grad_norm: Float64
+    var qerr_rms: Float64
+
+    def __init__(
+        out self,
+        pre_mse: Float64,
+        post_mse: Float64,
+        post_spike: Float64,
+        pred_mem_mb: Float64,
+        pred_p99_ms: Float64,
+        grad_norm: Float64,
+        qerr_rms: Float64,
+    ):
+        self.pre_mse = pre_mse
+        self.post_mse = post_mse
+        self.post_spike = post_spike
+        self.pred_mem_mb = pred_mem_mb
+        self.pred_p99_ms = pred_p99_ms
+        self.grad_norm = grad_norm
+        self.qerr_rms = qerr_rms
+
+
+@always_inline
+def _lk_splitmix_next(rng_ptr: Pointer[UInt64, MutOrigin]) -> UInt64:
+    var s = rng_ptr[unsafe_offset=0] + UInt64(0x9E3779B97F4A7C15)
+    rng_ptr[unsafe_offset=0] = s
+    var z = s
+    z = (z ^ (z >> 30)) * UInt64(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)) * UInt64(0x94D049BB133111EB)
+    return z ^ (z >> 31)
+
+
+@always_inline
+def _lk_rand_sym(rng_ptr: Pointer[UInt64, MutOrigin], amp: Float64) -> Float64:
+    var r = _lk_splitmix_next(rng_ptr)
+    var u = Float64(r >> 11) / Float64(UInt64(1) << 53)
+    return (2.0 * u - 1.0) * amp
+
+
+@always_inline
+def _lk_quantize_simd8_act(vec: SIMD[DType.float64, 8]) -> _LookaheadQuantVec8:
+    """Symmetrically quantizes an 8-element Float64 activation vector into SIMD[DType.int8, 8]."""
+    var max_abs = abs(vec).reduce_max()
+    if max_abs < 1e-12:
+        return _LookaheadQuantVec8(SIMD[DType.int8, 8](0), 0.0)
+    var scale = max_abs / 127.0
+    var scaled = min(
+        max(vec / scale, SIMD[DType.float64, 8](-127.0)),
+        SIMD[DType.float64, 8](127.0),
+    )
+    var q_i8 = round(scaled).cast[DType.int8]()
+    return _LookaheadQuantVec8(q_i8, scale)
+
+
+@always_inline
+def _lk_int8_matvec8(
+    q_weights_ptr: Pointer[Int8, ImmOrigin],
+    w_off: Int,
+    scales_ptr: Pointer[Float64, ImmOrigin],
+    s_off: Int,
+    act_q: _LookaheadQuantVec8,
+) -> SIMD[DType.float64, 8]:
+    """Performs 8-row INT8 SIMD matrix-vector projection with Int32 accumulation & per-channel dequant."""
+    var out = SIMD[DType.float64, 8](0.0)
+    if act_q.scale <= 0.0:
+        return out
+    var qa_i32 = act_q.q.cast[DType.int32]()
+    for r in range(8):
+        var w_row_i8 = q_weights_ptr.unsafe_offset(w_off + r * 8).unsafe_load[width=8]()
+        var dot_i32 = (qa_i32 * w_row_i8.cast[DType.int32]()).reduce_add()
+        out[r] = Float64(dot_i32) * act_q.scale * scales_ptr[unsafe_offset=s_off + r]
+    return out
+
+
+@always_inline
+def _lk_int8_matvec8_mut(
+    q_weights_ptr: Pointer[Int8, MutOrigin],
+    w_off: Int,
+    scales_ptr: Pointer[Float64, MutOrigin],
+    s_off: Int,
+    act_q: _LookaheadQuantVec8,
+) -> SIMD[DType.float64, 8]:
+    var out = SIMD[DType.float64, 8](0.0)
+    if act_q.scale <= 0.0:
+        return out
+    var qa_i32 = act_q.q.cast[DType.int32]()
+    for r in range(8):
+        var w_row_i8 = q_weights_ptr.unsafe_offset(w_off + r * 8).unsafe_load[width=8]()
+        var dot_i32 = (qa_i32 * w_row_i8.cast[DType.int32]()).reduce_add()
+        out[r] = Float64(dot_i32) * act_q.scale * scales_ptr[unsafe_offset=s_off + r]
+    return out
+
+
+@always_inline
+def _lk_int8_matvec3(
+    q_weights_ptr: Pointer[Int8, ImmOrigin],
+    w_off: Int,
+    scales_ptr: Pointer[Float64, ImmOrigin],
+    s_off: Int,
+    act_q: _LookaheadQuantVec8,
+) -> SIMD[DType.float64, 4]:
+    """Performs 3-row INT8 SIMD matrix-vector projection for output heads."""
+    var out = SIMD[DType.float64, 4](0.0)
+    if act_q.scale <= 0.0:
+        return out
+    var qa_i32 = act_q.q.cast[DType.int32]()
+    for r in range(3):
+        var w_row_i8 = q_weights_ptr.unsafe_offset(w_off + r * 8).unsafe_load[width=8]()
+        var dot_i32 = (qa_i32 * w_row_i8.cast[DType.int32]()).reduce_add()
+        out[r] = Float64(dot_i32) * act_q.scale * scales_ptr[unsafe_offset=s_off + r]
+    return out
+
+
+@always_inline
+def _lk_int8_matvec3_mut(
+    q_weights_ptr: Pointer[Int8, MutOrigin],
+    w_off: Int,
+    scales_ptr: Pointer[Float64, MutOrigin],
+    s_off: Int,
+    act_q: _LookaheadQuantVec8,
+) -> SIMD[DType.float64, 4]:
+    var out = SIMD[DType.float64, 4](0.0)
+    if act_q.scale <= 0.0:
+        return out
+    var qa_i32 = act_q.q.cast[DType.int32]()
+    for r in range(3):
+        var w_row_i8 = q_weights_ptr.unsafe_offset(w_off + r * 8).unsafe_load[width=8]()
+        var dot_i32 = (qa_i32 * w_row_i8.cast[DType.int32]()).reduce_add()
+        out[r] = Float64(dot_i32) * act_q.scale * scales_ptr[unsafe_offset=s_off + r]
+    return out
+
+
+def _lk_quantize_matrix_rows(
+    master_ptr: Pointer[Float64, MutOrigin],
+    w_off: Int,
+    rows: Int,
+    q_weights_ptr: Pointer[Int8, MutOrigin],
+    scales_ptr: Pointer[Float64, MutOrigin],
+    s_off: Int,
+) -> Float64:
+    """Symmetric per-channel INT8 quantization of [rows x 8] matrix; returns sum of squared quant error."""
+    var sq_err_sum: Float64 = 0.0
+    for r in range(rows):
+        var row_off = w_off + r * 8
+        var w_vec = master_ptr.unsafe_offset(row_off).unsafe_load[width=8]()
+        var max_abs = abs(w_vec).reduce_max()
+        var scale = max_abs / 127.0
+        if scale < 1e-8:
+            scale = 1e-8
+        scales_ptr[unsafe_offset=s_off + r] = scale
+        var scaled = min(
+            max(w_vec / scale, SIMD[DType.float64, 8](-127.0)),
+            SIMD[DType.float64, 8](127.0),
+        )
+        var q_i8 = round(scaled).cast[DType.int8]()
+        q_weights_ptr.unsafe_offset(row_off).unsafe_store[width=8](q_i8)
+        var deq = q_i8.cast[DType.float64]() * scale
+        var diff = w_vec - deq
+        sq_err_sum += (diff * diff).reduce_add()
+    return sq_err_sum
+
+
+def _lk_quantize_all_layers(
+    master_ptr: Pointer[Float64, MutOrigin],
+    q_weights_ptr: Pointer[Int8, MutOrigin],
+    scales_ptr: Pointer[Float64, MutOrigin],
+) -> Float64:
+    """Quantizes all Conv1D, GRU, and output projection weights into per-channel INT8."""
+    var sq_sum: Float64 = 0.0
+    sq_sum += _lk_quantize_matrix_rows(master_ptr, LK_OFF_WC0, 8, q_weights_ptr, scales_ptr, LK_SC_WC0)
+    sq_sum += _lk_quantize_matrix_rows(master_ptr, LK_OFF_WC1, 8, q_weights_ptr, scales_ptr, LK_SC_WC1)
+    sq_sum += _lk_quantize_matrix_rows(master_ptr, LK_OFF_WC2, 8, q_weights_ptr, scales_ptr, LK_SC_WC2)
+    sq_sum += _lk_quantize_matrix_rows(master_ptr, LK_OFF_WZ, 8, q_weights_ptr, scales_ptr, LK_SC_WZ)
+    sq_sum += _lk_quantize_matrix_rows(master_ptr, LK_OFF_UZ, 8, q_weights_ptr, scales_ptr, LK_SC_UZ)
+    sq_sum += _lk_quantize_matrix_rows(master_ptr, LK_OFF_WR, 8, q_weights_ptr, scales_ptr, LK_SC_WR)
+    sq_sum += _lk_quantize_matrix_rows(master_ptr, LK_OFF_UR, 8, q_weights_ptr, scales_ptr, LK_SC_UR)
+    sq_sum += _lk_quantize_matrix_rows(master_ptr, LK_OFF_WH, 8, q_weights_ptr, scales_ptr, LK_SC_WH)
+    sq_sum += _lk_quantize_matrix_rows(master_ptr, LK_OFF_UH, 8, q_weights_ptr, scales_ptr, LK_SC_UH)
+    sq_sum += _lk_quantize_matrix_rows(master_ptr, LK_OFF_WOUT, 3, q_weights_ptr, scales_ptr, LK_SC_WOUT)
+    var qerr_rms = sqrt(sq_sum / Float64(LOOKAHEAD_NUM_WEIGHTS))
+    scales_ptr[unsafe_offset=LK_SC_QERR_RMS] = qerr_rms
+    return qerr_rms
+
+
+@always_inline
+def _lk_normalize_raw_features(
+    raw_ptr: Pointer[Float64, ImmOrigin],
+    t_idx: Int,
+) -> SIMD[DType.float64, 8]:
+    var v = raw_ptr.unsafe_offset(t_idx * LOOKAHEAD_FEATURE_DIM).unsafe_load[width=8]()
+    var lo = SIMD[DType.float64, 8](0.0, 0.0, -2.0, 0.0, 0.0, -0.5, 0.0, 0.0)
+    var hi = SIMD[DType.float64, 8](1.5, 1.5, 4.0, 5.0, 4.0, 2.0, 4.0, 2.0)
+    return min(max(v, lo), hi)
+
+
+@always_inline
+def _lk_load_bias8(scales_ptr: Pointer[Float64, ImmOrigin], b_off: Int) -> SIMD[DType.float64, 8]:
+    return scales_ptr.unsafe_offset(b_off).unsafe_load[width=8]()
+
+
+@always_inline
+def _lk_load_bias8_mut(scales_ptr: Pointer[Float64, MutOrigin], b_off: Int) -> SIMD[DType.float64, 8]:
+    return scales_ptr.unsafe_offset(b_off).unsafe_load[width=8]()
+
+
+@always_inline
+def _lk_adler32_bytes(ptr: Pointer[UInt8, ImmOrigin], length: Int) -> UInt32:
+    var a: UInt32 = 1
+    var b: UInt32 = 0
+    for i in range(length):
+        a = (a + UInt32(ptr[unsafe_offset=i])) % 65521
+        b = (b + a) % 65521
+    return (b << 16) | a
+
+
+def _lk_extract_spsc_slot(
+    slot_addr: Int,
+    default_mem_limit_mb: Float64,
+    prev_mem_mb: Float64,
+    prev_ts_ns: UInt64,
+    has_prev: Bool,
+) -> _LookaheadExtractedSample:
+    var dur_ns = Pointer[UInt64, ImmOrigin](unsafe_from_address=slot_addr + SPSC_REC_DUR_NS)[]
+    var start_ns = Pointer[UInt64, ImmOrigin](unsafe_from_address=slot_addr + SPSC_REC_START_NS)[]
+    var status_code = Pointer[UInt8, ImmOrigin](unsafe_from_address=slot_addr + SPSC_REC_STATUS)[]
+    var q_depth = Pointer[UInt32, ImmOrigin](unsafe_from_address=slot_addr + SPSC_REC_QUEUE)[]
+    var workers = Pointer[UInt32, ImmOrigin](unsafe_from_address=slot_addr + SPSC_REC_WORKERS)[]
+    var temp_x100 = Pointer[UInt32, ImmOrigin](unsafe_from_address=slot_addr + SPSC_REC_TEMP_X100)[]
+    var err_ppm = Pointer[UInt32, ImmOrigin](unsafe_from_address=slot_addr + SPSC_REC_ERR_PPM)[]
+
+    var p99_ms = Float64(dur_ns) / 1_000_000.0
+    var q_f = Float64(q_depth)
+    var workers_f = Float64(workers)
+    var thermal_c = Float64(temp_x100) / 100.0
+    if thermal_c < 15.0 or thermal_c > 130.0:
+        thermal_c = 45.0
+    var err_rate = Float64(err_ppm) / 1_000_000.0
+    if status_code == 2 and err_rate < 0.05:
+        err_rate = 0.05
+
+    var safe_lim = max(default_mem_limit_mb, 1.0)
+    var mem_mb: Float64
+    var mem_lim_mb: Float64 = safe_lim
+    var mem_trend: Float64 = 0.0
+    var cpu_load_pct: Float64
+    var tok_vel: Float64
+
+    var lkhd_magic = Pointer[UInt32, ImmOrigin](unsafe_from_address=slot_addr + SPSC_REC_LKHD_MAGIC)[]
+    if lkhd_magic == SPSC_LKHD_EXT_MAGIC:
+        mem_mb = Float64(Pointer[Float32, ImmOrigin](unsafe_from_address=slot_addr + SPSC_REC_LKHD_MEM_MB)[])
+        var rec_lim = Float64(Pointer[Float32, ImmOrigin](unsafe_from_address=slot_addr + SPSC_REC_LKHD_MEM_LIM_MB)[])
+        if rec_lim > 1.0:
+            mem_lim_mb = rec_lim
+        mem_trend = Float64(Pointer[Float32, ImmOrigin](unsafe_from_address=slot_addr + SPSC_REC_LKHD_MEM_TREND)[])
+        cpu_load_pct = Float64(Pointer[Float32, ImmOrigin](unsafe_from_address=slot_addr + SPSC_REC_LKHD_CPU_LOAD)[])
+        tok_vel = Float64(Pointer[Float32, ImmOrigin](unsafe_from_address=slot_addr + SPSC_REC_LKHD_TOKEN_VEL)[])
+        var p99_ovr = Float64(Pointer[Float32, ImmOrigin](unsafe_from_address=slot_addr + SPSC_REC_LKHD_P99_MS)[])
+        if p99_ovr > 0.0:
+            p99_ms = p99_ovr
+    else:
+        cpu_load_pct = _clamp_f64(15.0 + 7.5 * workers_f + 3.0 * q_f, 5.0, 120.0)
+        var est_ratio = _clamp_f64(0.25 + 0.03 * q_f + 0.0022 * p99_ms, 0.15, 1.15)
+        mem_mb = est_ratio * safe_lim
+        if has_prev:
+            var dt_s: Float64 = 0.1
+            if start_ns > prev_ts_ns:
+                dt_s = _clamp_f64(Float64(start_ns - prev_ts_ns) * 1e-9, 0.01, 5.0)
+            mem_trend = (mem_mb - prev_mem_mb) / dt_s
+        tok_vel = workers_f * 850.0 + q_f * 450.0
+
+    var f0 = _clamp_f64(cpu_load_pct / 100.0, 0.0, 1.5)
+    var f1 = _clamp_f64(mem_mb / max(mem_lim_mb, 1.0), 0.0, 1.5)
+    var f2 = _clamp_f64(mem_trend / 256.0, -2.0, 4.0)
+    var f3 = _clamp_f64(p99_ms / 200.0, 0.0, 5.0)
+    var f4 = _clamp_f64(q_f / 32.0, 0.0, 4.0)
+    var f5 = _clamp_f64((thermal_c - 45.0) / 45.0, -0.5, 2.0)
+    var f6 = _clamp_f64(tok_vel / 10000.0, 0.0, 4.0)
+    var f7 = _clamp_f64(err_rate / 0.25, 0.0, 2.0)
+
+    return _LookaheadExtractedSample(
+        f0, f1, f2, f3, f4, f5, f6, f7,
+        mem_mb, p99_ms, q_f, thermal_c, err_rate,
+    )
+
+
+def _lk_forward_quantized_seq(
+    x_seq_ptr: Pointer[Float64, MutOrigin],
+    t_count: Int,
+    q_weights_ptr: Pointer[Int8, ImmOrigin],
+    scales_ptr: Pointer[Float64, ImmOrigin],
+    c_seq: Pointer[Float64, MutOrigin],
+    z_seq: Pointer[Float64, MutOrigin],
+    r_seq: Pointer[Float64, MutOrigin],
+    g_seq: Pointer[Float64, MutOrigin],
+    ht_seq: Pointer[Float64, MutOrigin],
+    h_seq: Pointer[Float64, MutOrigin],
+) -> SIMD[DType.float64, 4]:
+    """Runs quantized INT8 Causal Conv1D + GRU forward pass across t_count timesteps."""
+    var b_c = _lk_load_bias8(scales_ptr, LK_SC_BC)
+    var b_z = _lk_load_bias8(scales_ptr, LK_SC_BZ)
+    var b_r = _lk_load_bias8(scales_ptr, LK_SC_BR)
+    var b_h = _lk_load_bias8(scales_ptr, LK_SC_BH)
+    var one_vec = SIMD[DType.float64, 8](1.0)
+    var h_prev = SIMD[DType.float64, 8](0.0)
+
+    for t in range(t_count):
+        var t1 = t - 1 if t >= 1 else 0
+        var t2 = t - 2 if t >= 2 else 0
+
+        var x0 = x_seq_ptr.unsafe_offset(t * 8).unsafe_load[width=8]()
+        var x1 = x_seq_ptr.unsafe_offset(t1 * 8).unsafe_load[width=8]()
+        var x2 = x_seq_ptr.unsafe_offset(t2 * 8).unsafe_load[width=8]()
+
+        var qx0 = _lk_quantize_simd8_act(x0)
+        var qx1 = _lk_quantize_simd8_act(x1)
+        var qx2 = _lk_quantize_simd8_act(x2)
+
+        var conv_pre = (
+            _lk_int8_matvec8(q_weights_ptr, LK_OFF_WC0, scales_ptr, LK_SC_WC0, qx0)
+            + _lk_int8_matvec8(q_weights_ptr, LK_OFF_WC1, scales_ptr, LK_SC_WC1, qx1)
+            + _lk_int8_matvec8(q_weights_ptr, LK_OFF_WC2, scales_ptr, LK_SC_WC2, qx2)
+            + b_c
+        )
+        var c_t = _tanh_simd8(conv_pre)
+
+        var qc = _lk_quantize_simd8_act(c_t)
+        var qh = _lk_quantize_simd8_act(h_prev)
+
+        var z_t = _sigmoid_simd8(
+            _lk_int8_matvec8(q_weights_ptr, LK_OFF_WZ, scales_ptr, LK_SC_WZ, qc)
+            + _lk_int8_matvec8(q_weights_ptr, LK_OFF_UZ, scales_ptr, LK_SC_UZ, qh)
+            + b_z
+        )
+        var r_t = _sigmoid_simd8(
+            _lk_int8_matvec8(q_weights_ptr, LK_OFF_WR, scales_ptr, LK_SC_WR, qc)
+            + _lk_int8_matvec8(q_weights_ptr, LK_OFF_UR, scales_ptr, LK_SC_UR, qh)
+            + b_r
+        )
+        var g_t = r_t * h_prev
+        var qg = _lk_quantize_simd8_act(g_t)
+
+        var ht_t = _tanh_simd8(
+            _lk_int8_matvec8(q_weights_ptr, LK_OFF_WH, scales_ptr, LK_SC_WH, qc)
+            + _lk_int8_matvec8(q_weights_ptr, LK_OFF_UH, scales_ptr, LK_SC_UH, qg)
+            + b_h
+        )
+        var h_t = (one_vec - z_t) * h_prev + z_t * ht_t
+
+        c_seq.unsafe_offset(t * 8).unsafe_store[width=8](c_t)
+        z_seq.unsafe_offset(t * 8).unsafe_store[width=8](z_t)
+        r_seq.unsafe_offset(t * 8).unsafe_store[width=8](r_t)
+        g_seq.unsafe_offset(t * 8).unsafe_store[width=8](g_t)
+        ht_seq.unsafe_offset(t * 8).unsafe_store[width=8](ht_t)
+        h_seq.unsafe_offset(t * 8).unsafe_store[width=8](h_t)
+        h_prev = h_t
+
+    var qh_last = _lk_quantize_simd8_act(h_prev)
+    var head_y = _lk_int8_matvec3(
+        q_weights_ptr, LK_OFF_WOUT, scales_ptr, LK_SC_WOUT, qh_last
+    )
+    return SIMD[DType.float64, 4](
+        head_y[0] + scales_ptr[unsafe_offset=LK_SC_BOUT + 0],
+        head_y[1] + scales_ptr[unsafe_offset=LK_SC_BOUT + 1],
+        head_y[2] + scales_ptr[unsafe_offset=LK_SC_BOUT + 2],
+        0.0,
+    )
+
+
+def _lk_forward_quantized_seq_mut(
+    x_seq_ptr: Pointer[Float64, MutOrigin],
+    t_count: Int,
+    q_weights_ptr: Pointer[Int8, MutOrigin],
+    scales_ptr: Pointer[Float64, MutOrigin],
+    c_seq: Pointer[Float64, MutOrigin],
+    z_seq: Pointer[Float64, MutOrigin],
+    r_seq: Pointer[Float64, MutOrigin],
+    g_seq: Pointer[Float64, MutOrigin],
+    ht_seq: Pointer[Float64, MutOrigin],
+    h_seq: Pointer[Float64, MutOrigin],
+) -> SIMD[DType.float64, 4]:
+    var b_c = _lk_load_bias8_mut(scales_ptr, LK_SC_BC)
+    var b_z = _lk_load_bias8_mut(scales_ptr, LK_SC_BZ)
+    var b_r = _lk_load_bias8_mut(scales_ptr, LK_SC_BR)
+    var b_h = _lk_load_bias8_mut(scales_ptr, LK_SC_BH)
+    var one_vec = SIMD[DType.float64, 8](1.0)
+    var h_prev = SIMD[DType.float64, 8](0.0)
+
+    for t in range(t_count):
+        var t1 = t - 1 if t >= 1 else 0
+        var t2 = t - 2 if t >= 2 else 0
+
+        var x0 = x_seq_ptr.unsafe_offset(t * 8).unsafe_load[width=8]()
+        var x1 = x_seq_ptr.unsafe_offset(t1 * 8).unsafe_load[width=8]()
+        var x2 = x_seq_ptr.unsafe_offset(t2 * 8).unsafe_load[width=8]()
+
+        var qx0 = _lk_quantize_simd8_act(x0)
+        var qx1 = _lk_quantize_simd8_act(x1)
+        var qx2 = _lk_quantize_simd8_act(x2)
+
+        var conv_pre = (
+            _lk_int8_matvec8_mut(q_weights_ptr, LK_OFF_WC0, scales_ptr, LK_SC_WC0, qx0)
+            + _lk_int8_matvec8_mut(q_weights_ptr, LK_OFF_WC1, scales_ptr, LK_SC_WC1, qx1)
+            + _lk_int8_matvec8_mut(q_weights_ptr, LK_OFF_WC2, scales_ptr, LK_SC_WC2, qx2)
+            + b_c
+        )
+        var c_t = _tanh_simd8(conv_pre)
+
+        var qc = _lk_quantize_simd8_act(c_t)
+        var qh = _lk_quantize_simd8_act(h_prev)
+
+        var z_t = _sigmoid_simd8(
+            _lk_int8_matvec8_mut(q_weights_ptr, LK_OFF_WZ, scales_ptr, LK_SC_WZ, qc)
+            + _lk_int8_matvec8_mut(q_weights_ptr, LK_OFF_UZ, scales_ptr, LK_SC_UZ, qh)
+            + b_z
+        )
+        var r_t = _sigmoid_simd8(
+            _lk_int8_matvec8_mut(q_weights_ptr, LK_OFF_WR, scales_ptr, LK_SC_WR, qc)
+            + _lk_int8_matvec8_mut(q_weights_ptr, LK_OFF_UR, scales_ptr, LK_SC_UR, qh)
+            + b_r
+        )
+        var g_t = r_t * h_prev
+        var qg = _lk_quantize_simd8_act(g_t)
+
+        var ht_t = _tanh_simd8(
+            _lk_int8_matvec8_mut(q_weights_ptr, LK_OFF_WH, scales_ptr, LK_SC_WH, qc)
+            + _lk_int8_matvec8_mut(q_weights_ptr, LK_OFF_UH, scales_ptr, LK_SC_UH, qg)
+            + b_h
+        )
+        var h_t = (one_vec - z_t) * h_prev + z_t * ht_t
+
+        c_seq.unsafe_offset(t * 8).unsafe_store[width=8](c_t)
+        z_seq.unsafe_offset(t * 8).unsafe_store[width=8](z_t)
+        r_seq.unsafe_offset(t * 8).unsafe_store[width=8](r_t)
+        g_seq.unsafe_offset(t * 8).unsafe_store[width=8](g_t)
+        ht_seq.unsafe_offset(t * 8).unsafe_store[width=8](ht_t)
+        h_seq.unsafe_offset(t * 8).unsafe_store[width=8](h_t)
+        h_prev = h_t
+
+    var qh_last = _lk_quantize_simd8_act(h_prev)
+    var head_y = _lk_int8_matvec3_mut(
+        q_weights_ptr, LK_OFF_WOUT, scales_ptr, LK_SC_WOUT, qh_last
+    )
+    return SIMD[DType.float64, 4](
+        head_y[0] + scales_ptr[unsafe_offset=LK_SC_BOUT + 0],
+        head_y[1] + scales_ptr[unsafe_offset=LK_SC_BOUT + 1],
+        head_y[2] + scales_ptr[unsafe_offset=LK_SC_BOUT + 2],
+        0.0,
+    )
+
+
+@always_inline
+def _lk_accum_outer8(
+    grads_ptr: Pointer[Float64, MutOrigin],
+    w_off: Int,
+    d_out: SIMD[DType.float64, 8],
+    inp: SIMD[DType.float64, 8],
+):
+    for r in range(8):
+        var row_off = w_off + r * 8
+        var cur = grads_ptr.unsafe_offset(row_off).unsafe_load[width=8]()
+        grads_ptr.unsafe_offset(row_off).unsafe_store[width=8](cur + inp * d_out[r])
+
+
+@always_inline
+def _lk_dequant_mat_t_vec(
+    q_weights_ptr: Pointer[Int8, MutOrigin],
+    w_off: Int,
+    scales_ptr: Pointer[Float64, MutOrigin],
+    s_off: Int,
+    rows: Int,
+    d_out: SIMD[DType.float64, 8],
+) -> SIMD[DType.float64, 8]:
+    """Computes W_dequant^T * d_out where W_dequant[r, c] = q[r, c] * scale[r]."""
+    var acc = SIMD[DType.float64, 8](0.0)
+    for r in range(rows):
+        var w_row = (
+            q_weights_ptr.unsafe_offset(w_off + r * 8)
+            .unsafe_load[width=8]()
+            .cast[DType.float64]()
+            * scales_ptr[unsafe_offset=s_off + r]
+        )
+        acc += w_row * d_out[r]
+    return acc
+
+
+def _lk_compute_decision_actions(
+    spike_prob: Float64,
+    pred_mem_mb: Float64,
+    pred_p99_ms: Float64,
+    current_mem_mb: Float64,
+    mem_limit_mb: Float64,
+    current_thermal_c: Float64,
+    out_npu_gate_pct: Pointer[Float64, MutOrigin],
+    out_shed_mask: Pointer[UInt64, MutOrigin],
+    out_action_code: Pointer[Int32, MutOrigin],
+):
+    var safe_lim = max(mem_limit_mb, 1.0)
+    var pred_mem_ratio = pred_mem_mb / safe_lim
+    var curr_mem_ratio = current_mem_mb / safe_lim
+    var eff_mem_ratio = max(pred_mem_ratio, curr_mem_ratio)
+
+    var action_code: Int32
+    var shed_mask: UInt64
+    var npu_gate_pct: Float64
+
+    if (
+        spike_prob >= 0.80
+        or eff_mem_ratio >= 0.88
+        or pred_p99_ms >= 220.0
+        or current_thermal_c >= 82.0
+    ):
+        action_code = 3
+        shed_mask = (
+            SHED_TIER_SPECULATIVE_INDEXING
+            | SHED_TIER_DOC_HARVEST
+            | SHED_TIER_BACKGROUND_DREAM
+            | SHED_TIER_VERBOSE_TRACING
+            | SHED_TIER_PREFETCH_WARMUP
+            | SHED_TIER_LOW_PRIORITY_COMPACTION
+        )
+        var sev = max(spike_prob, max(eff_mem_ratio, current_thermal_c / 90.0))
+        npu_gate_pct = _clamp_f64(70.0 + 25.0 * sev, 70.0, 95.0)
+    elif (
+        spike_prob >= 0.55
+        or eff_mem_ratio >= 0.78
+        or pred_p99_ms >= 170.0
+        or current_thermal_c >= 76.0
+    ):
+        action_code = 2
+        shed_mask = (
+            SHED_TIER_SPECULATIVE_INDEXING
+            | SHED_TIER_DOC_HARVEST
+            | SHED_TIER_BACKGROUND_DREAM
+            | SHED_TIER_VERBOSE_TRACING
+        )
+        var sev = max(spike_prob, max(eff_mem_ratio, pred_p99_ms / 240.0))
+        npu_gate_pct = _clamp_f64(40.0 + 40.0 * sev, 40.0, 75.0)
+    elif (
+        spike_prob >= 0.35
+        or eff_mem_ratio >= 0.70
+        or pred_p99_ms >= 130.0
+        or current_thermal_c >= 72.0
+    ):
+        action_code = 1
+        shed_mask = SHED_TIER_SPECULATIVE_INDEXING | SHED_TIER_DOC_HARVEST
+        npu_gate_pct = _clamp_f64(15.0 + 35.0 * spike_prob, 15.0, 40.0)
+    else:
+        action_code = 0
+        shed_mask = 0
+        npu_gate_pct = 0.0
+
+    out_npu_gate_pct[unsafe_offset=0] = npu_gate_pct
+    out_shed_mask[unsafe_offset=0] = shed_mask
+    out_action_code[unsafe_offset=0] = action_code
+
+
+def _lk_train_window_core(
+    x_seq_ptr: Pointer[Float64, MutOrigin],
+    t_count: Int,
+    target_spike_500ms: Float64,
+    target_mem_mb_500ms: Float64,
+    target_p99_ms_500ms: Float64,
+    mem_limit_mb: Float64,
+    learning_rate: Float64,
+    q_weights_ptr: Pointer[Int8, MutOrigin],
+    scales_ptr: Pointer[Float64, MutOrigin],
+    train_state_ptr: Pointer[Float64, MutOrigin],
+) -> _LookaheadStepMetrics:
+    var c_seq = stack_allocation[128, Float64]()
+    var z_seq = stack_allocation[128, Float64]()
+    var r_seq = stack_allocation[128, Float64]()
+    var g_seq = stack_allocation[128, Float64]()
+    var ht_seq = stack_allocation[128, Float64]()
+    var h_seq = stack_allocation[128, Float64]()
+
+    var raw1 = _lk_forward_quantized_seq_mut(
+        x_seq_ptr,
+        t_count,
+        q_weights_ptr,
+        scales_ptr,
+        c_seq,
+        z_seq,
+        r_seq,
+        g_seq,
+        ht_seq,
+        h_seq,
+    )
+
+    var safe_lim = max(mem_limit_mb, 1.0)
+    var y_spike = _clamp_f64(target_spike_500ms, 0.0, 1.0)
+    var y_mem_norm = _clamp_f64(target_mem_mb_500ms / safe_lim, 0.0, 2.0)
+    var y_p99_norm = _clamp_f64(target_p99_ms_500ms / 200.0, 0.0, 5.0)
+
+    var p_spike = _sigmoid_f64(raw1[0])
+    var p_mem_norm = raw1[1]
+    var p_p99_norm = raw1[2]
+
+    var e_spike = p_spike - y_spike
+    var e_mem = p_mem_norm - y_mem_norm
+    var e_p99 = p_p99_norm - y_p99_norm
+    var pre_mse = (e_spike * e_spike + e_mem * e_mem + e_p99 * e_p99) / 3.0
+
+    var grads = stack_allocation[LOOKAHEAD_NUM_PARAMS, Float64]()
+    for i in range(LOOKAHEAD_NUM_PARAMS):
+        grads[unsafe_offset=i] = 0.0
+
+    var d_out = SIMD[DType.float64, 8](e_spike, e_mem, e_p99, 0.0, 0.0, 0.0, 0.0, 0.0)
+    var last_t = t_count - 1
+    var h_last = h_seq.unsafe_offset(last_t * 8).unsafe_load[width=8]()
+
+    for r in range(3):
+        var row_off = LK_OFF_WOUT + r * 8
+        grads.unsafe_offset(row_off).unsafe_store[width=8](h_last * d_out[r])
+        grads[unsafe_offset=LK_TR_MASTER_B + 32 + r] = d_out[r]
+
+    var dh_next = _lk_dequant_mat_t_vec(q_weights_ptr, LK_OFF_WOUT, scales_ptr, LK_SC_WOUT, 3, d_out)
+    var one_vec = SIMD[DType.float64, 8](1.0)
+
+    var t = last_t
+    while t >= 0:
+        var c_t = c_seq.unsafe_offset(t * 8).unsafe_load[width=8]()
+        var z_t = z_seq.unsafe_offset(t * 8).unsafe_load[width=8]()
+        var r_t = r_seq.unsafe_offset(t * 8).unsafe_load[width=8]()
+        var g_t = g_seq.unsafe_offset(t * 8).unsafe_load[width=8]()
+        var ht_t = ht_seq.unsafe_offset(t * 8).unsafe_load[width=8]()
+        var h_prev = (
+            h_seq.unsafe_offset((t - 1) * 8).unsafe_load[width=8]()
+            if t > 0
+            else SIMD[DType.float64, 8](0.0)
+        )
+
+        var dh = dh_next
+        var dz_raw = dh * (ht_t - h_prev) * z_t * (one_vec - z_t)
+        var dht_raw = dh * z_t * (one_vec - ht_t * ht_t)
+        var dg = _lk_dequant_mat_t_vec(q_weights_ptr, LK_OFF_UH, scales_ptr, LK_SC_UH, 8, dht_raw)
+        var dr_raw = dg * h_prev * r_t * (one_vec - r_t)
+
+        dh_next = (
+            dh * (one_vec - z_t)
+            + _lk_dequant_mat_t_vec(q_weights_ptr, LK_OFF_UZ, scales_ptr, LK_SC_UZ, 8, dz_raw)
+            + _lk_dequant_mat_t_vec(q_weights_ptr, LK_OFF_UR, scales_ptr, LK_SC_UR, 8, dr_raw)
+            + dg * r_t
+        )
+
+        _lk_accum_outer8(grads, LK_OFF_WZ, dz_raw, c_t)
+        _lk_accum_outer8(grads, LK_OFF_UZ, dz_raw, h_prev)
+        _lk_accum_outer8(grads, LK_OFF_WR, dr_raw, c_t)
+        _lk_accum_outer8(grads, LK_OFF_UR, dr_raw, h_prev)
+        _lk_accum_outer8(grads, LK_OFF_WH, dht_raw, c_t)
+        _lk_accum_outer8(grads, LK_OFF_UH, dht_raw, g_t)
+
+        var g_bz = grads.unsafe_offset(LK_TR_MASTER_B + 8).unsafe_load[width=8]()
+        grads.unsafe_offset(LK_TR_MASTER_B + 8).unsafe_store[width=8](g_bz + dz_raw)
+        var g_br = grads.unsafe_offset(LK_TR_MASTER_B + 16).unsafe_load[width=8]()
+        grads.unsafe_offset(LK_TR_MASTER_B + 16).unsafe_store[width=8](g_br + dr_raw)
+        var g_bh = grads.unsafe_offset(LK_TR_MASTER_B + 24).unsafe_load[width=8]()
+        grads.unsafe_offset(LK_TR_MASTER_B + 24).unsafe_store[width=8](g_bh + dht_raw)
+
+        var dc = (
+            _lk_dequant_mat_t_vec(q_weights_ptr, LK_OFF_WZ, scales_ptr, LK_SC_WZ, 8, dz_raw)
+            + _lk_dequant_mat_t_vec(q_weights_ptr, LK_OFF_WR, scales_ptr, LK_SC_WR, 8, dr_raw)
+            + _lk_dequant_mat_t_vec(q_weights_ptr, LK_OFF_WH, scales_ptr, LK_SC_WH, 8, dht_raw)
+        )
+        var dc_raw = dc * (one_vec - c_t * c_t)
+
+        var t1 = t - 1 if t >= 1 else 0
+        var t2 = t - 2 if t >= 2 else 0
+        var x0 = x_seq_ptr.unsafe_offset(t * 8).unsafe_load[width=8]()
+        var x1 = x_seq_ptr.unsafe_offset(t1 * 8).unsafe_load[width=8]()
+        var x2 = x_seq_ptr.unsafe_offset(t2 * 8).unsafe_load[width=8]()
+
+        _lk_accum_outer8(grads, LK_OFF_WC0, dc_raw, x0)
+        _lk_accum_outer8(grads, LK_OFF_WC1, dc_raw, x1)
+        _lk_accum_outer8(grads, LK_OFF_WC2, dc_raw, x2)
+        var g_bc = grads.unsafe_offset(LK_TR_MASTER_B + 0).unsafe_load[width=8]()
+        grads.unsafe_offset(LK_TR_MASTER_B + 0).unsafe_store[width=8](g_bc + dc_raw)
+
+        t -= 1
+
+    var l2 = max(0.0, train_state_ptr[unsafe_offset=LK_TR_L2])
+    var sq_norm: Float64 = 0.0
+    for i in range(LOOKAHEAD_NUM_WEIGHTS):
+        var gi = grads[unsafe_offset=i] + l2 * train_state_ptr[unsafe_offset=LK_TR_MASTER_W + i]
+        grads[unsafe_offset=i] = gi
+        sq_norm += gi * gi
+    for i in range(LOOKAHEAD_NUM_WEIGHTS, LOOKAHEAD_NUM_PARAMS):
+        var gi = grads[unsafe_offset=i]
+        sq_norm += gi * gi
+
+    var grad_norm = sqrt(sq_norm)
+    var max_clip = train_state_ptr[unsafe_offset=LK_TR_CLIP]
+    if max_clip <= 1e-6:
+        max_clip = 2.0
+    var clip_scale = min(1.0, max_clip / max(grad_norm, 1e-12))
+
+    var lr = learning_rate if learning_rate > 0.0 else train_state_ptr[unsafe_offset=LK_TR_LR]
+    if lr <= 0.0:
+        lr = 0.015
+    var step_t = train_state_ptr[unsafe_offset=LK_TR_ADAM_T] + 1.0
+    train_state_ptr[unsafe_offset=LK_TR_ADAM_T] = step_t
+
+    var beta1: Float64 = 0.9
+    var beta2: Float64 = 0.999
+    var b1_corr = 1.0 - exp(step_t * _ln_f64(beta1))
+    var b2_corr = 1.0 - exp(step_t * _ln_f64(beta2))
+    if b1_corr < 1e-6:
+        b1_corr = 1.0
+    if b2_corr < 1e-6:
+        b2_corr = 1.0
+
+    for i in range(LOOKAHEAD_NUM_PARAMS):
+        var g = grads[unsafe_offset=i] * clip_scale
+        var m = beta1 * train_state_ptr[unsafe_offset=LK_TR_ADAM_M + i] + (1.0 - beta1) * g
+        var v = beta2 * train_state_ptr[unsafe_offset=LK_TR_ADAM_V + i] + (1.0 - beta2) * g * g
+        train_state_ptr[unsafe_offset=LK_TR_ADAM_M + i] = m
+        train_state_ptr[unsafe_offset=LK_TR_ADAM_V + i] = v
+        var m_hat = m / b1_corr
+        var v_hat = v / b2_corr
+        var updated = train_state_ptr[unsafe_offset=LK_TR_MASTER_W + i] - lr * m_hat / (sqrt(v_hat) + 1e-8)
+        train_state_ptr[unsafe_offset=LK_TR_MASTER_W + i] = _clamp_f64(updated, -6.0, 6.0)
+
+    for b_idx in range(LOOKAHEAD_NUM_BIASES):
+        scales_ptr[unsafe_offset=LK_SC_BC + b_idx] = train_state_ptr[unsafe_offset=LK_TR_MASTER_B + b_idx]
+
+    var qerr_rms = _lk_quantize_all_layers(train_state_ptr, q_weights_ptr, scales_ptr)
+
+    var raw2 = _lk_forward_quantized_seq_mut(
+        x_seq_ptr,
+        t_count,
+        q_weights_ptr,
+        scales_ptr,
+        c_seq,
+        z_seq,
+        r_seq,
+        g_seq,
+        ht_seq,
+        h_seq,
+    )
+    var post_spike = _sigmoid_f64(raw2[0])
+    var post_mem = raw2[1]
+    var post_p99 = raw2[2]
+    var pe0 = post_spike - y_spike
+    var pe1 = post_mem - y_mem_norm
+    var pe2 = post_p99 - y_p99_norm
+    var post_mse = (pe0 * pe0 + pe1 * pe1 + pe2 * pe2) / 3.0
+
+    var prev_upd = scales_ptr[unsafe_offset=LK_SC_UPDATES]
+    var ema_mse = (
+        0.85 * scales_ptr[unsafe_offset=LK_SC_EMA_MSE] + 0.15 * post_mse
+        if prev_upd > 0.0
+        else post_mse
+    )
+    scales_ptr[unsafe_offset=LK_SC_UPDATES] = prev_upd + 1.0
+    scales_ptr[unsafe_offset=LK_SC_EMA_MSE] = ema_mse
+    scales_ptr[unsafe_offset=LK_SC_LAST_MSE] = post_mse
+    train_state_ptr[unsafe_offset=LK_TR_EMA_MSE] = ema_mse
+    train_state_ptr[unsafe_offset=LK_TR_LAST_MSE] = post_mse
+
+    return _LookaheadStepMetrics(
+        pre_mse,
+        post_mse,
+        post_spike,
+        _clamp_f64(post_mem, 0.0, 2.0) * safe_lim,
+        _clamp_f64(post_p99, 0.01, 6.0) * 200.0,
+        grad_norm,
+        qerr_rms,
+    )
+
+
+@export("hgb_mojo_lookahead_temporal_init_weights")
+def hgb_mojo_lookahead_temporal_init_weights(
+    q_weights_ptr: Pointer[Int8, MutOrigin],
+    q_weights_len: Int32,
+    scales_ptr: Pointer[Float64, MutOrigin],
+    scales_len: Int32,
+    train_state_ptr: Pointer[Float64, MutOrigin],
+    train_state_len: Int32,
+    seed: UInt64,
+) abi("C") -> Int32:
+    """Initializes quantized INT8 symmetric per-channel temporal Conv1D+GRU weights,
+    dequantization scales, biases, and online Adam/SGD learning state.
+    """
+    if (
+        Int(q_weights_len) < LOOKAHEAD_QWEIGHTS_LEN
+        or Int(scales_len) < LOOKAHEAD_SCALES_LEN
+        or Int(train_state_len) < LOOKAHEAD_TRAIN_STATE_LEN
+    ):
+        return -1
+    if Int(q_weights_ptr) == 0 or Int(scales_ptr) == 0 or Int(train_state_ptr) == 0:
+        return -2
+
+    var rng = stack_allocation[1, UInt64]()
+    rng[unsafe_offset=0] = seed ^ UInt64(0x517CC1B727220A95)
+
+    for i in range(LOOKAHEAD_TRAIN_STATE_LEN):
+        train_state_ptr[unsafe_offset=i] = 0.0
+    for i in range(LOOKAHEAD_QWEIGHTS_LEN):
+        q_weights_ptr[unsafe_offset=i] = Int8(0)
+    for i in range(LOOKAHEAD_SCALES_LEN):
+        scales_ptr[unsafe_offset=i] = 0.0
+
+    for r in range(8):
+        for c in range(8):
+            var diag = 1.0 if r == c else 0.0
+            train_state_ptr[unsafe_offset=LK_OFF_WC0 + r * 8 + c] = 0.55 * diag + _lk_rand_sym(rng, 0.10)
+            train_state_ptr[unsafe_offset=LK_OFF_WC1 + r * 8 + c] = -0.25 * diag + _lk_rand_sym(rng, 0.08)
+            train_state_ptr[unsafe_offset=LK_OFF_WC2 + r * 8 + c] = -0.10 * diag + _lk_rand_sym(rng, 0.06)
+
+            train_state_ptr[unsafe_offset=LK_OFF_WZ + r * 8 + c] = 0.30 * diag + _lk_rand_sym(rng, 0.12)
+            train_state_ptr[unsafe_offset=LK_OFF_UZ + r * 8 + c] = 0.25 * diag + _lk_rand_sym(rng, 0.10)
+            train_state_ptr[unsafe_offset=LK_OFF_WR + r * 8 + c] = 0.30 * diag + _lk_rand_sym(rng, 0.12)
+            train_state_ptr[unsafe_offset=LK_OFF_UR + r * 8 + c] = 0.25 * diag + _lk_rand_sym(rng, 0.10)
+            train_state_ptr[unsafe_offset=LK_OFF_WH + r * 8 + c] = 0.65 * diag + _lk_rand_sym(rng, 0.12)
+            train_state_ptr[unsafe_offset=LK_OFF_UH + r * 8 + c] = 0.25 * diag + _lk_rand_sym(rng, 0.10)
+
+    for r in range(3):
+        for c in range(8):
+            var prior: Float64
+            if r == 0:
+                prior = 0.35 if (c == 1 or c == 2 or c == 3 or c == 5) else 0.20
+            elif r == 1:
+                prior = 0.55 if (c == 1 or c == 2) else 0.10
+            else:
+                prior = 0.55 if (c == 3 or c == 4) else 0.10
+            train_state_ptr[unsafe_offset=LK_OFF_WOUT + r * 8 + c] = prior + _lk_rand_sym(rng, 0.08)
+
+    for r in range(8):
+        train_state_ptr[unsafe_offset=LK_TR_MASTER_B + 0 + r] = -0.15
+        train_state_ptr[unsafe_offset=LK_TR_MASTER_B + 8 + r] = -0.35
+        train_state_ptr[unsafe_offset=LK_TR_MASTER_B + 16 + r] = 0.20
+        train_state_ptr[unsafe_offset=LK_TR_MASTER_B + 24 + r] = 0.0
+    train_state_ptr[unsafe_offset=LK_TR_MASTER_B + 32 + 0] = -1.35
+    train_state_ptr[unsafe_offset=LK_TR_MASTER_B + 32 + 1] = 0.28
+    train_state_ptr[unsafe_offset=LK_TR_MASTER_B + 32 + 2] = 0.15
+
+    for b_idx in range(LOOKAHEAD_NUM_BIASES):
+        scales_ptr[unsafe_offset=LK_SC_BC + b_idx] = train_state_ptr[unsafe_offset=LK_TR_MASTER_B + b_idx]
+
+    train_state_ptr[unsafe_offset=LK_TR_LR] = 0.015
+    train_state_ptr[unsafe_offset=LK_TR_L2] = 0.0001
+    train_state_ptr[unsafe_offset=LK_TR_CLIP] = 2.0
+    train_state_ptr[unsafe_offset=LK_TR_MAGIC] = LOOKAHEAD_MAGIC
+
+    scales_ptr[unsafe_offset=LK_SC_MAGIC] = LOOKAHEAD_MAGIC
+    scales_ptr[unsafe_offset=LK_SC_UPDATES] = 0.0
+    scales_ptr[unsafe_offset=LK_SC_EMA_MSE] = 0.0
+    scales_ptr[unsafe_offset=LK_SC_LAST_MSE] = 0.0
+
+    _ = _lk_quantize_all_layers(train_state_ptr, q_weights_ptr, scales_ptr)
+    return 0
+
+
+@export("hgb_mojo_lookahead_temporal_train_step")
+def hgb_mojo_lookahead_temporal_train_step(
+    window_features_ptr: Pointer[Float64, ImmOrigin],
+    timesteps: Int32,
+    target_spike_500ms: Float64,
+    target_mem_mb_500ms: Float64,
+    target_p99_ms_500ms: Float64,
+    mem_limit_mb: Float64,
+    learning_rate: Float64,
+    q_weights_ptr: Pointer[Int8, MutOrigin],
+    q_weights_len: Int32,
+    scales_ptr: Pointer[Float64, MutOrigin],
+    scales_len: Int32,
+    train_state_ptr: Pointer[Float64, MutOrigin],
+    train_state_len: Int32,
+    out_metrics_ptr: Pointer[Float64, MutOrigin],
+) abi("C") -> Int32:
+    """Executes one online Quantization-Aware Training (QAT) BPTT + Adam + INT8
+    re-quantization step over [timesteps x 8] normalized features against realized 500ms targets.
+    """
+    if Int(timesteps) <= 0:
+        return -1
+    if (
+        Int(q_weights_len) < LOOKAHEAD_QWEIGHTS_LEN
+        or Int(scales_len) < LOOKAHEAD_SCALES_LEN
+        or Int(train_state_len) < LOOKAHEAD_TRAIN_STATE_LEN
+    ):
+        return -1
+    if (
+        Int(window_features_ptr) == 0
+        or Int(q_weights_ptr) == 0
+        or Int(scales_ptr) == 0
+        or Int(train_state_ptr) == 0
+    ):
+        return -2
+
+    if scales_ptr[unsafe_offset=LK_SC_MAGIC] != LOOKAHEAD_MAGIC or train_state_ptr[unsafe_offset=LK_TR_MAGIC] != LOOKAHEAD_MAGIC:
+        _ = hgb_mojo_lookahead_temporal_init_weights(
+            q_weights_ptr,
+            q_weights_len,
+            scales_ptr,
+            scales_len,
+            train_state_ptr,
+            train_state_len,
+            UInt64(42),
+        )
+
+    var total_t = Int(timesteps)
+    var t_count = total_t if total_t <= LOOKAHEAD_MAX_SEQ else LOOKAHEAD_MAX_SEQ
+    var start_t = total_t - t_count
+
+    var x_seq = stack_allocation[128, Float64]()
+    for t in range(t_count):
+        var xn = _lk_normalize_raw_features(window_features_ptr, start_t + t)
+        x_seq.unsafe_offset(t * 8).unsafe_store[width=8](xn)
+
+    var m = _lk_train_window_core(
+        x_seq,
+        t_count,
+        target_spike_500ms,
+        target_mem_mb_500ms,
+        target_p99_ms_500ms,
+        mem_limit_mb,
+        learning_rate,
+        q_weights_ptr,
+        scales_ptr,
+        train_state_ptr,
+    )
+    if Int(out_metrics_ptr) != 0:
+        out_metrics_ptr[unsafe_offset=0] = m.pre_mse
+        out_metrics_ptr[unsafe_offset=1] = m.post_mse
+        out_metrics_ptr[unsafe_offset=2] = m.post_spike
+        out_metrics_ptr[unsafe_offset=3] = m.pred_mem_mb
+        out_metrics_ptr[unsafe_offset=4] = m.pred_p99_ms
+        out_metrics_ptr[unsafe_offset=5] = m.grad_norm
+        out_metrics_ptr[unsafe_offset=6] = m.qerr_rms
+
+    return 0
+
+
+@export("hgb_mojo_lookahead_temporal_train_from_shm")
+def hgb_mojo_lookahead_temporal_train_from_shm(
+    shm_path: Pointer[c_char, ImmOrigin],
+    window_len: Int32,
+    lookahead_steps: Int32,
+    mem_limit_mb: Float64,
+    learning_rate: Float64,
+    epochs: Int32,
+    advance_tail: Int32,
+    q_weights_ptr: Pointer[Int8, MutOrigin],
+    q_weights_len: Int32,
+    scales_ptr: Pointer[Float64, MutOrigin],
+    scales_len: Int32,
+    train_state_ptr: Pointer[Float64, MutOrigin],
+    train_state_len: Int32,
+    out_metrics_ptr: Pointer[Float64, MutOrigin],
+) abi("C") -> Int32:
+    """Reads telemetry frames directly from a POSIX Shared Memory SPSC ring buffer,
+    constructs causal sliding windows paired with realized 500ms-ahead targets,
+    and executes INT8 QAT BPTT training over `epochs` to reduce prediction MSE.
+    """
+    if (
+        Int(shm_path) == 0
+        or Int(q_weights_ptr) == 0
+        or Int(scales_ptr) == 0
+        or Int(train_state_ptr) == 0
+    ):
+        return -6
+    if (
+        Int(q_weights_len) < LOOKAHEAD_QWEIGHTS_LEN
+        or Int(scales_len) < LOOKAHEAD_SCALES_LEN
+        or Int(train_state_len) < LOOKAHEAD_TRAIN_STATE_LEN
+        or Int(window_len) <= 0
+        or Int(lookahead_steps) <= 0
+        or Int(epochs) <= 0
+    ):
+        return -5
+
+    if scales_ptr[unsafe_offset=LK_SC_MAGIC] != LOOKAHEAD_MAGIC or train_state_ptr[unsafe_offset=LK_TR_MAGIC] != LOOKAHEAD_MAGIC:
+        _ = hgb_mojo_lookahead_temporal_init_weights(
+            q_weights_ptr,
+            q_weights_len,
+            scales_ptr,
+            scales_len,
+            train_state_ptr,
+            train_state_len,
+            UInt64(42),
+        )
+
+    var open_flags: Int = 2 if advance_tail != 0 else 0
+    var mmap_prot: Int = 3 if advance_tail != 0 else 1
+    var fd = external_call["open", Int32](shm_path, open_flags, 0)
+    if fd < 0:
+        return -1
+
+    var file_size = external_call["lseek", Int64](fd, 0, 2)
+    if file_size < SPSC_CONTROL_HEADER_SIZE:
+        _ = external_call["close", Int32](fd)
+        return -2
+    _ = external_call["lseek", Int64](fd, 0, 0)
+
+    var mmap_size = Int(file_size)
+    var addr = external_call["mmap", Int](0, mmap_size, mmap_prot, 1, fd, 0)
+    _ = external_call["close", Int32](fd)
+    if addr <= 0:
+        return -3
+
+    var magic = Pointer[UInt64, ImmOrigin](unsafe_from_address=addr + OFFSET_MAGIC)[]
+    if magic != SPSC_RING_MAGIC:
+        _ = external_call["munmap", Int32](addr, mmap_size)
+        return -4
+
+    var capacity = Int(Pointer[UInt32, ImmOrigin](unsafe_from_address=addr + OFFSET_CAPACITY)[])
+    var slot_size = Int(Pointer[UInt32, ImmOrigin](unsafe_from_address=addr + OFFSET_SLOT_SIZE)[])
+    if capacity <= 0 or slot_size < SPSC_SLOT_BYTES:
+        _ = external_call["munmap", Int32](addr, mmap_size)
+        return -5
+    var required_bytes = Int(SPSC_CONTROL_HEADER_SIZE) + capacity * slot_size
+    if mmap_size < required_bytes:
+        _ = external_call["munmap", Int32](addr, mmap_size)
+        return -2
+
+    var head = Pointer[UInt64, ImmOrigin](unsafe_from_address=addr + OFFSET_HEAD)[]
+    var tail_ptr = Pointer[UInt64, MutOrigin](unsafe_from_address=addr + OFFSET_TAIL)
+    var tail = tail_ptr[]
+    var mask = UInt64(capacity - 1)
+
+    if head <= tail:
+        _ = external_call["munmap", Int32](addr, mmap_size)
+        if Int(out_metrics_ptr) != 0:
+            for k in range(6):
+                out_metrics_ptr[unsafe_offset=k] = 0.0
+        return 0
+
+    var avail = Int(head - tail)
+    if avail > capacity:
+        avail = capacity
+        tail = head - UInt64(capacity)
+
+    var win_len = Int(window_len)
+    if win_len > LOOKAHEAD_MAX_SEQ:
+        win_len = LOOKAHEAD_MAX_SEQ
+    var la_steps = Int(lookahead_steps)
+
+    if avail <= la_steps:
+        _ = external_call["munmap", Int32](addr, mmap_size)
+        if Int(out_metrics_ptr) != 0:
+            out_metrics_ptr[unsafe_offset=0] = Float64(avail)
+            for k in range(1, 6):
+                out_metrics_ptr[unsafe_offset=k] = 0.0
+        return 0
+
+    var safe_lim = max(mem_limit_mb, 1.0)
+    var base_lr = learning_rate if learning_rate > 0.0 else train_state_ptr[unsafe_offset=LK_TR_LR]
+    if base_lr <= 0.0:
+        base_lr = 0.015
+
+    var total_windows: Int = 0
+    var initial_epoch_mse: Float64 = 0.0
+    var final_epoch_mse: Float64 = 0.0
+    var last_qerr: Float64 = scales_ptr[unsafe_offset=LK_SC_QERR_RMS]
+
+    var x_seq = stack_allocation[128, Float64]()
+
+    var n_epochs = Int(epochs)
+    for ep in range(n_epochs):
+        var ep_lr = base_lr / (1.0 + 0.06 * Float64(ep))
+        var ep_mse_sum: Float64 = 0.0
+        var ep_cnt: Int = 0
+        var end_idx = avail - la_steps
+        for idx in range(end_idx):
+            var w_start = idx - win_len + 1
+            if w_start < 0:
+                w_start = 0
+            var t_count = idx - w_start + 1
+
+            var prev_mem_mb: Float64 = 0.0
+            var prev_ts_ns: UInt64 = 0
+            var has_prev = False
+            var valid_win = True
+
+            for step in range(t_count):
+                var seq = tail + UInt64(w_start + step)
+                var slot_idx = Int(seq & mask)
+                var slot_addr = addr + OFFSET_SLOTS + slot_idx * slot_size
+                var rec_bytes = Pointer[UInt8, ImmOrigin](unsafe_from_address=slot_addr)
+                var stored_ck = Pointer[UInt32, ImmOrigin](unsafe_from_address=slot_addr + SPSC_REC_CHECKSUM)[]
+                if _lk_adler32_bytes(rec_bytes, 176) != stored_ck:
+                    valid_win = False
+                    break
+                var ext = _lk_extract_spsc_slot(slot_addr, safe_lim, prev_mem_mb, prev_ts_ns, has_prev)
+                prev_mem_mb = ext.raw_mem_mb
+                prev_ts_ns = Pointer[UInt64, ImmOrigin](unsafe_from_address=slot_addr + SPSC_REC_START_NS)[]
+                has_prev = True
+                x_seq.unsafe_offset(step * 8).unsafe_store[width=8](
+                    SIMD[DType.float64, 8](
+                        ext.f0_cpu,
+                        ext.f1_mem_util,
+                        ext.f2_mem_trend,
+                        ext.f3_p99,
+                        ext.f4_queue,
+                        ext.f5_thermal,
+                        ext.f6_tok_vel,
+                        ext.f7_err_rate,
+                    )
+                )
+
+            if not valid_win:
+                continue
+
+            var fut_seq = tail + UInt64(idx + la_steps)
+            var fut_slot_addr = addr + OFFSET_SLOTS + Int(fut_seq & mask) * slot_size
+            var fut_bytes = Pointer[UInt8, ImmOrigin](unsafe_from_address=fut_slot_addr)
+            var fut_ck = Pointer[UInt32, ImmOrigin](unsafe_from_address=fut_slot_addr + SPSC_REC_CHECKSUM)[]
+            if _lk_adler32_bytes(fut_bytes, 176) != fut_ck:
+                continue
+
+            var fut_ext = _lk_extract_spsc_slot(fut_slot_addr, safe_lim, prev_mem_mb, prev_ts_ns, has_prev)
+            var fut_mem_ratio = fut_ext.raw_mem_mb / safe_lim
+            var is_spike = (
+                fut_mem_ratio >= 0.80
+                or fut_ext.raw_p99_ms >= 180.0
+                or fut_ext.raw_thermal_c >= 80.0
+                or fut_ext.raw_queue >= 10.0
+                or fut_ext.raw_err_rate >= 0.05
+            )
+            var target_spike: Float64 = 1.0 if is_spike else 0.0
+
+            var step_res = _lk_train_window_core(
+                x_seq,
+                t_count,
+                target_spike,
+                fut_ext.raw_mem_mb,
+                fut_ext.raw_p99_ms,
+                safe_lim,
+                ep_lr,
+                q_weights_ptr,
+                scales_ptr,
+                train_state_ptr,
+            )
+            ep_mse_sum += step_res.pre_mse
+            ep_cnt += 1
+            total_windows += 1
+            last_qerr = step_res.qerr_rms
+
+        if ep_cnt > 0:
+            var mean_ep = ep_mse_sum / Float64(ep_cnt)
+            if ep == 0:
+                initial_epoch_mse = mean_ep
+            final_epoch_mse = mean_ep
+
+    if advance_tail != 0:
+        tail_ptr[] = head
+
+    _ = external_call["munmap", Int32](addr, mmap_size)
+
+    if Int(out_metrics_ptr) != 0:
+        out_metrics_ptr[unsafe_offset=0] = Float64(avail)
+        out_metrics_ptr[unsafe_offset=1] = Float64(total_windows)
+        out_metrics_ptr[unsafe_offset=2] = initial_epoch_mse
+        out_metrics_ptr[unsafe_offset=3] = final_epoch_mse
+        out_metrics_ptr[unsafe_offset=4] = last_qerr
+        out_metrics_ptr[unsafe_offset=5] = scales_ptr[unsafe_offset=LK_SC_UPDATES]
+
+    return Int32(total_windows)
+
+
+@export("hgb_mojo_lookahead_temporal_infer_500ms")
+def hgb_mojo_lookahead_temporal_infer_500ms(
+    window_features_ptr: Pointer[Float64, ImmOrigin],
+    timesteps: Int32,
+    current_mem_mb: Float64,
+    mem_limit_mb: Float64,
+    current_thermal_c: Float64,
+    q_weights_ptr: Pointer[Int8, ImmOrigin],
+    q_weights_len: Int32,
+    scales_ptr: Pointer[Float64, ImmOrigin],
+    scales_len: Int32,
+    out_spike_prob_500ms: Pointer[Float64, MutOrigin],
+    out_pred_mem_mb_500ms: Pointer[Float64, MutOrigin],
+    out_pred_p99_ms_500ms: Pointer[Float64, MutOrigin],
+    out_npu_clock_gate_pct: Pointer[Float64, MutOrigin],
+    out_shed_task_mask: Pointer[UInt64, MutOrigin],
+    out_action_code: Pointer[Int32, MutOrigin],
+) abi("C") -> Int32:
+    """Runs the quantized INT8 temporal Conv1D+GRU model on [timesteps x 8] normalized
+    telemetry features and computes 500ms spike forecast, NPU clock gating [0..100],
+    and non-critical agent task shedding bitmask (UInt64).
+    """
+    if Int(timesteps) <= 0:
+        return -1
+    if Int(q_weights_len) < LOOKAHEAD_QWEIGHTS_LEN or Int(scales_len) < LOOKAHEAD_SCALES_LEN:
+        return -1
+    if (
+        Int(window_features_ptr) == 0
+        or Int(q_weights_ptr) == 0
+        or Int(scales_ptr) == 0
+        or Int(out_spike_prob_500ms) == 0
+        or Int(out_pred_mem_mb_500ms) == 0
+        or Int(out_pred_p99_ms_500ms) == 0
+        or Int(out_npu_clock_gate_pct) == 0
+        or Int(out_shed_task_mask) == 0
+        or Int(out_action_code) == 0
+    ):
+        return -2
+    if scales_ptr[unsafe_offset=LK_SC_MAGIC] != LOOKAHEAD_MAGIC:
+        return -3
+
+    var total_t = Int(timesteps)
+    var t_count = total_t if total_t <= LOOKAHEAD_MAX_SEQ else LOOKAHEAD_MAX_SEQ
+    var start_t = total_t - t_count
+
+    var x_seq = stack_allocation[128, Float64]()
+    for t in range(t_count):
+        x_seq.unsafe_offset(t * 8).unsafe_store[width=8](
+            _lk_normalize_raw_features(window_features_ptr, start_t + t)
+        )
+
+    var c_seq = stack_allocation[128, Float64]()
+    var z_seq = stack_allocation[128, Float64]()
+    var r_seq = stack_allocation[128, Float64]()
+    var g_seq = stack_allocation[128, Float64]()
+    var ht_seq = stack_allocation[128, Float64]()
+    var h_seq = stack_allocation[128, Float64]()
+
+    var raw_out = _lk_forward_quantized_seq(
+        x_seq,
+        t_count,
+        q_weights_ptr,
+        scales_ptr,
+        c_seq,
+        z_seq,
+        r_seq,
+        g_seq,
+        ht_seq,
+        h_seq,
+    )
+
+    var safe_lim = max(mem_limit_mb, 1.0)
+    var spike_prob = _sigmoid_f64(raw_out[0])
+    var pred_mem_mb = _clamp_f64(raw_out[1], 0.0, 2.0) * safe_lim
+    var pred_p99_ms = _clamp_f64(raw_out[2], 0.01, 6.0) * 200.0
+
+    out_spike_prob_500ms[unsafe_offset=0] = spike_prob
+    out_pred_mem_mb_500ms[unsafe_offset=0] = pred_mem_mb
+    out_pred_p99_ms_500ms[unsafe_offset=0] = pred_p99_ms
+
+    _lk_compute_decision_actions(
+        spike_prob,
+        pred_mem_mb,
+        pred_p99_ms,
+        current_mem_mb,
+        safe_lim,
+        current_thermal_c,
+        out_npu_clock_gate_pct,
+        out_shed_task_mask,
+        out_action_code,
+    )
+    return 0
+
+
+@export("hgb_mojo_lookahead_temporal_infer_from_shm")
+def hgb_mojo_lookahead_temporal_infer_from_shm(
+    shm_path: Pointer[c_char, ImmOrigin],
+    window_len: Int32,
+    mem_limit_mb: Float64,
+    q_weights_ptr: Pointer[Int8, ImmOrigin],
+    q_weights_len: Int32,
+    scales_ptr: Pointer[Float64, ImmOrigin],
+    scales_len: Int32,
+    out_spike_prob_500ms: Pointer[Float64, MutOrigin],
+    out_pred_mem_mb_500ms: Pointer[Float64, MutOrigin],
+    out_pred_p99_ms_500ms: Pointer[Float64, MutOrigin],
+    out_npu_clock_gate_pct: Pointer[Float64, MutOrigin],
+    out_shed_task_mask: Pointer[UInt64, MutOrigin],
+    out_action_code: Pointer[Int32, MutOrigin],
+) abi("C") -> Int32:
+    """Runs quantized INT8 temporal lookahead inference directly over the trailing
+    valid telemetry window in a POSIX Shared Memory SPSC ring buffer.
+    """
+    if (
+        Int(shm_path) == 0
+        or Int(q_weights_ptr) == 0
+        or Int(scales_ptr) == 0
+        or Int(out_spike_prob_500ms) == 0
+        or Int(out_pred_mem_mb_500ms) == 0
+        or Int(out_pred_p99_ms_500ms) == 0
+        or Int(out_npu_clock_gate_pct) == 0
+        or Int(out_shed_task_mask) == 0
+        or Int(out_action_code) == 0
+    ):
+        return -6
+    if Int(q_weights_len) < LOOKAHEAD_QWEIGHTS_LEN or Int(scales_len) < LOOKAHEAD_SCALES_LEN or Int(window_len) <= 0:
+        return -5
+    if scales_ptr[unsafe_offset=LK_SC_MAGIC] != LOOKAHEAD_MAGIC:
+        return -7
+
+    var fd = external_call["open", Int32](shm_path, 0, 0)
+    if fd < 0:
+        return -1
+
+    var file_size = external_call["lseek", Int64](fd, 0, 2)
+    if file_size < SPSC_CONTROL_HEADER_SIZE:
+        _ = external_call["close", Int32](fd)
+        return -2
+    _ = external_call["lseek", Int64](fd, 0, 0)
+
+    var mmap_size = Int(file_size)
+    var addr = external_call["mmap", Int](0, mmap_size, 1, 1, fd, 0)
+    _ = external_call["close", Int32](fd)
+    if addr <= 0:
+        return -3
+
+    var magic = Pointer[UInt64, ImmOrigin](unsafe_from_address=addr + OFFSET_MAGIC)[]
+    if magic != SPSC_RING_MAGIC:
+        _ = external_call["munmap", Int32](addr, mmap_size)
+        return -4
+
+    var capacity = Int(Pointer[UInt32, ImmOrigin](unsafe_from_address=addr + OFFSET_CAPACITY)[])
+    var slot_size = Int(Pointer[UInt32, ImmOrigin](unsafe_from_address=addr + OFFSET_SLOT_SIZE)[])
+    if capacity <= 0 or slot_size < SPSC_SLOT_BYTES:
+        _ = external_call["munmap", Int32](addr, mmap_size)
+        return -5
+    var required_bytes = Int(SPSC_CONTROL_HEADER_SIZE) + capacity * slot_size
+    if mmap_size < required_bytes:
+        _ = external_call["munmap", Int32](addr, mmap_size)
+        return -2
+
+    var head = Pointer[UInt64, ImmOrigin](unsafe_from_address=addr + OFFSET_HEAD)[]
+    var tail = Pointer[UInt64, ImmOrigin](unsafe_from_address=addr + OFFSET_TAIL)[]
+    if head == 0:
+        _ = external_call["munmap", Int32](addr, mmap_size)
+        return -8
+
+    var win_len = Int(window_len)
+    if win_len > LOOKAHEAD_MAX_SEQ:
+        win_len = LOOKAHEAD_MAX_SEQ
+    var span = Int(head - tail) if head > tail else Int(head)
+    if span > capacity:
+        span = capacity
+    var t_count = span if span <= win_len else win_len
+    if t_count <= 0:
+        _ = external_call["munmap", Int32](addr, mmap_size)
+        return -8
+
+    var start_seq = head - UInt64(t_count)
+    var mask = UInt64(capacity - 1)
+    var safe_lim = max(mem_limit_mb, 1.0)
+
+    var x_seq = stack_allocation[128, Float64]()
+    var prev_mem_mb: Float64 = 0.0
+    var prev_ts_ns: UInt64 = 0
+    var has_prev = False
+    var last_mem_mb: Float64 = 0.0
+    var last_thermal_c: Float64 = 45.0
+    var valid_count: Int = 0
+
+    for step in range(t_count):
+        var seq = start_seq + UInt64(step)
+        var slot_addr = addr + OFFSET_SLOTS + Int(seq & mask) * slot_size
+        var rec_bytes = Pointer[UInt8, ImmOrigin](unsafe_from_address=slot_addr)
+        var stored_ck = Pointer[UInt32, ImmOrigin](unsafe_from_address=slot_addr + SPSC_REC_CHECKSUM)[]
+        if _lk_adler32_bytes(rec_bytes, 176) != stored_ck:
+            continue
+        var ext = _lk_extract_spsc_slot(slot_addr, safe_lim, prev_mem_mb, prev_ts_ns, has_prev)
+        prev_mem_mb = ext.raw_mem_mb
+        prev_ts_ns = Pointer[UInt64, ImmOrigin](unsafe_from_address=slot_addr + SPSC_REC_START_NS)[]
+        has_prev = True
+        last_mem_mb = ext.raw_mem_mb
+        last_thermal_c = ext.raw_thermal_c
+        x_seq.unsafe_offset(valid_count * 8).unsafe_store[width=8](
+            SIMD[DType.float64, 8](
+                ext.f0_cpu,
+                ext.f1_mem_util,
+                ext.f2_mem_trend,
+                ext.f3_p99,
+                ext.f4_queue,
+                ext.f5_thermal,
+                ext.f6_tok_vel,
+                ext.f7_err_rate,
+            )
+        )
+        valid_count += 1
+
+    _ = external_call["munmap", Int32](addr, mmap_size)
+    if valid_count <= 0:
+        return -8
+
+    var c_seq = stack_allocation[128, Float64]()
+    var z_seq = stack_allocation[128, Float64]()
+    var r_seq = stack_allocation[128, Float64]()
+    var g_seq = stack_allocation[128, Float64]()
+    var ht_seq = stack_allocation[128, Float64]()
+    var h_seq = stack_allocation[128, Float64]()
+
+    var raw_out = _lk_forward_quantized_seq(
+        x_seq,
+        valid_count,
+        q_weights_ptr,
+        scales_ptr,
+        c_seq,
+        z_seq,
+        r_seq,
+        g_seq,
+        ht_seq,
+        h_seq,
+    )
+
+    var spike_prob = _sigmoid_f64(raw_out[0])
+    var pred_mem_mb = _clamp_f64(raw_out[1], 0.0, 2.0) * safe_lim
+    var pred_p99_ms = _clamp_f64(raw_out[2], 0.01, 6.0) * 200.0
+
+    out_spike_prob_500ms[unsafe_offset=0] = spike_prob
+    out_pred_mem_mb_500ms[unsafe_offset=0] = pred_mem_mb
+    out_pred_p99_ms_500ms[unsafe_offset=0] = pred_p99_ms
+
+    _lk_compute_decision_actions(
+        spike_prob,
+        pred_mem_mb,
+        pred_p99_ms,
+        last_mem_mb,
+        safe_lim,
+        last_thermal_c,
+        out_npu_clock_gate_pct,
+        out_shed_task_mask,
+        out_action_code,
+    )
+    return Int32(valid_count)

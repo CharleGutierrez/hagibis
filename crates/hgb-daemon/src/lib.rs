@@ -1059,4 +1059,13 @@ pub use predictive_microvm_warm_pool::{
     SUB_MILLISECOND_TARGET_US,
 };
 
-
+// Enhancement #5: Native Hardware-Aware Power Platform & Oracle APEX Real-Time OTel Sinks
+pub mod enterprise_otel_sink_bridge;
+pub use enterprise_otel_sink_bridge::{
+    build_adaptive_card_v1_5, build_power_automate_envelope, compute_dynamic_cadence,
+    ApexBatchDispatchReport, DynamicCadencePolicy, EnterpriseOtelSinkConfig,
+    EnterpriseOtelSinkManager, EnterpriseOtelSinkStatus, HardwareTelemetrySample,
+    OtelSinkEvent, OtelSinkEventKind, PowerAutomateDispatchReport, SinkCircuitState,
+    SpoolFlushReport, SysfsThermalZone, UnifiedSinkDispatchReceipt,
+    DEFAULT_HMAC_HEADER_NAME, DEFAULT_OTEL_SPOOL_DB_FILENAME,
+};

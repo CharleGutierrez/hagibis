@@ -34,6 +34,7 @@ pub mod cognition_mesh;
 pub mod lockfree_telemetry_ring;
 pub mod lancedb_raft_swarm;
 pub mod agent_reach;
+pub mod grpc_raft_vector_stream;
 
 // Public re-exports
 pub use error::{MeshError, Result};
@@ -159,6 +160,12 @@ pub use lancedb_raft_swarm::{
     LanceDbRaftSwarmConfig, LanceDbRaftSwarmNode, SwarmNodeStatus, SwarmRpcRequest,
     SwarmRpcResponse, DEFAULT_SNAPSHOT_CHUNK_BYTES, LANCE_RAFT_WIRE_MAGIC,
     MAX_SWARM_WIRE_FRAME_BYTES,
+};
+pub use grpc_raft_vector_stream::{
+    encode_grpc_frame, proto, GrpcFrameDecoder, GrpcNodeStatus, GrpcRaftVectorConfig,
+    GrpcRaftVectorNode, GrpcStreamMetrics, GRPC_METHOD_APPEND_ENTRIES,
+    GRPC_METHOD_INSTALL_SNAPSHOT, GRPC_METHOD_REQUEST_VOTE, GRPC_METHOD_SUBSCRIBE_LOG_EVENTS,
+    GRPC_RAFT_SERVICE_NAME, MAX_GRPC_FRAME_BYTES,
 };
 pub use hgb_storage::lancedb_vector_engine::{
     LanceDatasetSnapshotBundle, LanceSnapshotFragmentBlob,

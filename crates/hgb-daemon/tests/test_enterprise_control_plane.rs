@@ -2525,5 +2525,271 @@ async fn test_unified_cognitive_substrate_all_pillars_and_plugins_live_e2e() {
     assert_eq!(ar_disp["outcomes"].as_array().unwrap().len(), 2);
     assert!(ar_disp["all_verified"].as_bool().unwrap());
 
+    // ------------------------------------------------------------------------
+    // Verify the 5 Industrial Edge-AI Enhancements via Live HTTP Routes
+    // ------------------------------------------------------------------------
+
+    // 1. Predictive Lookahead Neural Governor (500ms horizon)
+    let lk_resp: Value = client
+        .post(format!("{}/api/v1/governor/lookahead-500ms", base_url))
+        .json(&json!({
+            "mem_limit_mb": 2048.0,
+            "train_steps": 4,
+            "target_spike_500ms": 0.96,
+            "samples": [
+                { "cpu_load_pct": 52.0, "current_mem_mb": 1220.0, "mem_alloc_trend_mb_s": 140.0, "p99_latency_ms": 88.0, "queue_depth": 8.0, "thermal_c": 62.0, "error_rate": 0.01 },
+                { "cpu_load_pct": 66.0, "current_mem_mb": 1460.0, "mem_alloc_trend_mb_s": 240.0, "p99_latency_ms": 128.0, "queue_depth": 14.0, "thermal_c": 68.0, "error_rate": 0.03 },
+                { "cpu_load_pct": 81.0, "current_mem_mb": 1720.0, "mem_alloc_trend_mb_s": 340.0, "p99_latency_ms": 182.0, "queue_depth": 22.0, "thermal_c": 75.0, "error_rate": 0.07 },
+                { "cpu_load_pct": 93.0, "current_mem_mb": 1920.0, "mem_alloc_trend_mb_s": 420.0, "p99_latency_ms": 238.0, "queue_depth": 29.0, "thermal_c": 81.0, "error_rate": 0.12 }
+            ],
+            "registered_tasks": [
+                { "task_id": "core_wasm_runtime", "tier": null },
+                { "task_id": "speculative_ast_indexer", "tier": "speculative_indexing" },
+                { "task_id": "doc_harvest_worker", "tier": "doc_harvest" },
+                { "task_id": "background_dream_compactor", "tier": "background_dream" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(lk_resp["forecast"]["preemptive_shed_active"].as_bool().unwrap());
+    assert!(lk_resp["forecast"]["spike_prob_500ms"].as_f64().unwrap() >= 0.35);
+    assert!(lk_resp["execution_receipt"]["execution_seq"].as_u64().unwrap() >= 1);
+    assert!(!lk_resp["execution_receipt"]["shed_task_ids"].as_array().unwrap().is_empty());
+    let retained = lk_resp["execution_receipt"]["retained_task_ids"]
+        .as_array()
+        .unwrap();
+    assert!(retained.iter().any(|v| v.as_str() == Some("core_wasm_runtime")));
+    assert!(lk_resp["training_metrics"]["mse_after"].is_f64());
+
+    // 2. Zero-Copy POSIX Shared Memory SPSC Ring for Wasm Component ABI
+    let shm_status: Value = client
+        .get(format!("{}/api/v1/wasm/cabi-shm-ring/status", base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(shm_status["zero_copy_posix_shm"].as_bool().unwrap());
+    assert_eq!(shm_status["ring_header"]["capacity_slots"].as_u64().unwrap(), 64);
+
+    let shm_dispatch: Value = client
+        .post(format!("{}/api/v1/wasm/cabi-shm-ring/dispatch", base_url))
+        .json(&json!({
+            "query": [1.0, 2.0, 3.0, 4.0],
+            "vectors": [[0.5, 0.5, 0.5, 0.5]],
+            "verify_adler32": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(shm_dispatch["zero_copy"].as_bool().unwrap());
+    assert_eq!(shm_dispatch["enqueued_count"].as_u64().unwrap(), 2);
+    assert_eq!(shm_dispatch["wasm_consumed_slots"].as_u64().unwrap(), 2);
+    let wasm_energy = shm_dispatch["wasm_f32_dot_accumulator"].as_f64().unwrap();
+    assert!(
+        (wasm_energy - 31.0).abs() < 1e-3,
+        "expected Wasm SHM energy 31.0, got {}",
+        wasm_energy
+    );
+
+    // 3. Event-Driven HTTP/2 gRPC Raft Consensus Mesh Status
+    let grpc_raft: Value = client
+        .get(format!("{}/api/v1/mesh/grpc-raft/status", base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(grpc_raft["protocol"].as_str().unwrap(), "http2_grpc_raft_p2p");
+    let grpc_ep = grpc_raft["endpoint"].as_str().unwrap();
+    assert!(grpc_ep.starts_with("127.0.0.1:") || grpc_ep.starts_with("http://"), "unexpected endpoint: {}", grpc_ep);
+    assert_eq!(grpc_raft["role"].as_str().unwrap(), "Leader");
+    assert!(grpc_raft["current_term"].as_u64().unwrap() >= 1);
+
+    // 4. Automated Zero-Slop Self-Optimizing Compiler Cache Ingest
+    let slop_rust = "Sure! Here is the Rust implementation you requested:\n\n```rust\npub fn add_nums(a: i32, b: i32) -> i32 {\n    let _ = ();\n    a + b\n}\n```\n\nLet me know if you need anything else!\n";
+    let zs_first: Value = client
+        .post(format!("{}/api/v1/compiler/zeroslop-ingest", base_url))
+        .json(&json!({
+            "dialect": "rust",
+            "code": slop_rust,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(zs_first["ingest_result"]["ast_syntax_valid"].as_bool().unwrap());
+    let healed = zs_first["ingest_result"]["healed_code"].as_str().unwrap();
+    assert!(healed.contains("pub fn add_nums"));
+    assert!(!healed.contains("Sure! Here is"));
+    assert!(!healed.contains("```"));
+    assert!(!healed.contains("Let me know"));
+
+    let zs_second: Value = client
+        .post(format!("{}/api/v1/compiler/zeroslop-ingest", base_url))
+        .json(&json!({
+            "dialect": "rust",
+            "code": slop_rust,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(zs_second["ingest_result"]["cache_hit"].as_bool().unwrap());
+    assert_eq!(
+        zs_second["ingest_result"]["hit_kind"].as_str().unwrap(),
+        "ExactContentAddressable"
+    );
+    assert!(zs_second["cache_telemetry"]["exact_cache_hits"].as_u64().unwrap() >= 1);
+
+    // 5. Native Hardware-Aware Power Platform & Oracle APEX OTel Sinks
+    let otel_status: Value = client
+        .get(format!("{}/api/v1/integrations/otel-sinks/status", base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(otel_status["latest_hardware"]["cpu_count"].as_u64().unwrap() >= 1);
+    assert!(otel_status["latest_hardware"]["mem_total_mb"].as_f64().unwrap() > 0.0);
+
+    // Start a real ephemeral Axum HTTP receiver to verify signed APEX ORDS + Power Automate delivery
+    let sink_hits = Arc::new(tokio::sync::Mutex::new(Vec::<(String, bool, Value)>::new()));
+    let receiver_secret = "control-plane-live-hmac-2026".to_string();
+    let receiver_router = {
+        use axum::body::Bytes;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        let hits_apex = Arc::clone(&sink_hits);
+        let hits_pa = Arc::clone(&sink_hits);
+        let sec_apex = receiver_secret.clone();
+        let sec_pa = receiver_secret.clone();
+
+        Router::new()
+            .route(
+                "/ords/hagibis/v1/otel/canary-events",
+                post(move |headers: HeaderMap, body: Bytes| {
+                    let hits = Arc::clone(&hits_apex);
+                    let secret = sec_apex.clone();
+                    async move {
+                        let sig = headers
+                            .get("x-hagibis-signature-256")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        let ok = hgb_core::webhook_gateway::WebhookGateway::new(&secret)
+                            .verify_signature(&body, sig);
+                        let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        hits.lock().await.push(("apex_canary".to_string(), ok, parsed));
+                        if ok {
+                            (StatusCode::CREATED, Json(json!({ "status": "ingested" })))
+                        } else {
+                            (StatusCode::UNAUTHORIZED, Json(json!({ "error": "bad hmac" })))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/power-automate/webhook",
+                post(move |headers: HeaderMap, body: Bytes| {
+                    let hits = Arc::clone(&hits_pa);
+                    let secret = sec_pa.clone();
+                    async move {
+                        let sig = headers
+                            .get("x-hagibis-signature-256")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        let ok = hgb_core::webhook_gateway::WebhookGateway::new(&secret)
+                            .verify_signature(&body, sig);
+                        let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        hits.lock().await.push(("power_automate".to_string(), ok, parsed));
+                        if ok {
+                            (StatusCode::ACCEPTED, Json(json!({ "accepted": true })))
+                        } else {
+                            (StatusCode::UNAUTHORIZED, Json(json!({ "error": "bad hmac" })))
+                        }
+                    }
+                }),
+            )
+    };
+    let sink_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = sink_listener.local_addr().unwrap();
+    let sink_handle = tokio::spawn(async move {
+        let _ = axum::serve(sink_listener, receiver_router).await;
+    });
+
+    let emit_resp: Value = client
+        .post(format!("{}/api/v1/integrations/otel-sinks/emit", base_url))
+        .json(&json!({
+            "kind": "canary_rollback",
+            "vm_id": "microvm-canary-control-plane",
+            "failed_sha256": "deadbeef12345678",
+            "restored_sha256": "cafebabe87654321",
+            "reason": "memory spike detected during canary smoke",
+            "apex_ords_base_url": format!("http://{}/ords/hagibis/v1", sink_addr),
+            "power_automate_webhook_url": format!("http://{}/power-automate/webhook", sink_addr),
+            "hmac_secret": receiver_secret,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(emit_resp["receipt"]["apex_report"]["delivered_events"].as_u64().unwrap(), 1);
+    assert!(emit_resp["receipt"]["power_automate_report"]["delivered"].as_bool().unwrap());
+
+    {
+        let recorded = sink_hits.lock().await;
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded.iter().all(|(_, ok, _)| *ok), "all HMAC signatures must verify");
+    }
+
+    let flush_resp: Value = client
+        .post(format!("{}/api/v1/integrations/otel-sinks/flush", base_url))
+        .json(&json!({ "max_items": 16 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(flush_resp["attempted"].as_u64().unwrap(), 0);
+    assert_eq!(flush_resp["failed"].as_u64().unwrap(), 0);
+    sink_handle.abort();
+
     let _ = std::fs::remove_file(&state.zero_copy_shm_server.descriptor().ring_path);
 }

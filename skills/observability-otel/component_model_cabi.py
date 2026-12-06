@@ -20,7 +20,9 @@ import math
 import mmap
 import os
 import struct
+import time
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple, Union
+import zlib
 
 
 # ============================================================================
@@ -1037,6 +1039,864 @@ class ComponentModelCabiClient:
                 pass
 
     def __enter__(self) -> "ComponentModelCabiClient":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+# ============================================================================
+# POSIX SHARED-MEMORY SPSC RING BUFFER (BYTE-EXACT PARITY WITH RUST)
+# ============================================================================
+
+CABI_SHM_SPSC_MAGIC = 0x5350534343414249  # "SPSCCABI"
+CABI_SHM_SPSC_VERSION = 1
+CABI_SHM_SPSC_SLOT_SIZE = 64
+CABI_SHM_SPSC_HEADER_SIZE = 256
+
+CABI_SHM_HEAD_OFFSET = 64
+CABI_SHM_TAIL_OFFSET = 128
+CABI_SHM_ACTIVE_FLAGS_OFFSET = 192
+
+CABI_SHM_FLAG_ACTIVE = 1 << 0
+CABI_SHM_FLAG_CACHE_PADDED = 1 << 1
+CABI_SHM_FLAG_MMAP_SHARED = 1 << 2
+CABI_SHM_FLAG_PAIRED_ARENA = 1 << 3
+CABI_SHM_FLAG_ADLER32_ENABLED = 1 << 4
+
+CABI_SHM_DTYPE_F32 = 0
+CABI_SHM_DTYPE_I8 = 1
+CABI_SHM_DTYPE_U8 = 2
+CABI_SHM_DTYPE_OTEL = 3
+
+CABI_SLOT_FLAG_VALID = 1 << 0
+CABI_SLOT_FLAG_HAS_ADLER32 = 1 << 1
+CABI_SLOT_FLAG_ZERO_COPY_ARENA = 1 << 2
+CABI_SLOT_FLAG_WASM_DISPATCH = 1 << 3
+
+CABI_SHM_OP_RAW_TENSOR = 10
+CABI_SHM_OP_SUM_ACCUMULATE = 11
+CABI_SHM_OP_OTEL_SPAN = 12
+
+# Exact binary layout matching Rust #[repr(C, align(64))] structs:
+# Cache line 0 (64 bytes): magic:u64, version:u32, capacity_slots:u32, slot_size:u32,
+#   mask:u32, slots_offset:u32, flags:u32, arena_shm_size:u64, ring_shm_size:u64,
+#   arena_magic:u64, reserved0:u64
+SHM_RING_META_STRUCT = struct.Struct("<QIIIIIIQQQQ")
+# Cache line 3 (64 bytes): active_flags:u32, arena_version:u32,
+#   total_enqueued:u64, total_consumed:u64, _pad_cl3:[u8;40]
+SHM_RING_CL3_STRUCT = struct.Struct("<IIQQ40s")
+# Full 256-byte control header (4 x 64-byte cache lines)
+SHM_RING_HEADER_STRUCT = struct.Struct("<QIIIIIIQQQQQ56sQ56sIIQQ40s")
+# Exact 64-byte CabiTensorDescriptorSlot:
+#   seq:u64, arena_offset:u32, elem_count:u32, elem_size:u32, dtype_tag:u32,
+#   op_code:u32, flags:u32, timestamp_ns:u64, meta:u64, payload_adler32:u32,
+#   dim0:u32, dim1:u32, reserved:u32
+SHM_TENSOR_SLOT_STRUCT = struct.Struct("<QIIIIIIQQIIII")
+
+assert SHM_RING_META_STRUCT.size == 64
+assert SHM_RING_CL3_STRUCT.size == 64
+assert SHM_RING_HEADER_STRUCT.size == CABI_SHM_SPSC_HEADER_SIZE
+assert SHM_TENSOR_SLOT_STRUCT.size == CABI_SHM_SPSC_SLOT_SIZE
+
+
+class PosixShmRingFullError(RuntimeError):
+    """Raised when a bounded POSIX SHM SPSC ring buffer is full."""
+
+
+def calculate_adler32_zerocopy(buf: Union[bytes, bytearray, memoryview]) -> int:
+    """Compute RFC 1950 Adler-32 checksum directly over a buffer/memoryview (parity with Rust)."""
+    return zlib.adler32(buf) & 0xFFFFFFFF
+
+
+def default_posix_shm_dir() -> str:
+    """Return `/dev/shm` when present and writable, else `/tmp`."""
+    if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
+        return "/dev/shm"
+    return "/tmp"
+
+
+@dataclass(frozen=True)
+class CabiPosixShmRingHeader:
+    """Snapshot of the 256-byte cache-line-aligned `CabiPosixShmRingHeader`."""
+
+    magic: int
+    version: int
+    capacity_slots: int
+    slot_size: int
+    mask: int
+    slots_offset: int
+    flags: int
+    arena_shm_size: int
+    ring_shm_size: int
+    arena_magic: int
+    head: int
+    tail: int
+    active_flags: int
+    arena_version: int
+    total_enqueued: int
+    total_consumed: int
+
+
+@dataclass(frozen=True)
+class CabiTensorDescriptorSlot:
+    """Exact 64-byte cache-line-aligned SPSC tensor descriptor slot (parity with Rust)."""
+
+    seq: int
+    arena_offset: int
+    elem_count: int
+    elem_size: int
+    dtype_tag: int
+    op_code: int = CABI_SHM_OP_RAW_TENSOR
+    flags: int = CABI_SLOT_FLAG_VALID | CABI_SLOT_FLAG_ZERO_COPY_ARENA
+    timestamp_ns: int = 0
+    meta: int = 0
+    payload_adler32: int = 0
+    dim0: int = 0
+    dim1: int = 0
+    reserved: int = 0
+
+    def payload_byte_len(self) -> int:
+        return int(self.elem_count) * int(self.elem_size)
+
+    def to_bytes(self) -> bytes:
+        return SHM_TENSOR_SLOT_STRUCT.pack(
+            self.seq,
+            self.arena_offset,
+            self.elem_count,
+            self.elem_size,
+            self.dtype_tag,
+            self.op_code,
+            self.flags,
+            self.timestamp_ns,
+            self.meta,
+            self.payload_adler32,
+            self.dim0,
+            self.dim1,
+            self.reserved,
+        )
+
+    def pack_into(self, buf: Union[bytearray, memoryview, mmap.mmap], offset: int) -> None:
+        SHM_TENSOR_SLOT_STRUCT.pack_into(
+            buf,
+            offset,
+            self.seq,
+            self.arena_offset,
+            self.elem_count,
+            self.elem_size,
+            self.dtype_tag,
+            self.op_code,
+            self.flags,
+            self.timestamp_ns,
+            self.meta,
+            self.payload_adler32,
+            self.dim0,
+            self.dim1,
+            self.reserved,
+        )
+
+    @classmethod
+    def unpack_from(
+        cls, buf: Union[bytes, bytearray, memoryview, mmap.mmap], offset: int
+    ) -> "CabiTensorDescriptorSlot":
+        fields = SHM_TENSOR_SLOT_STRUCT.unpack_from(buf, offset)
+        return cls(*fields)
+
+
+class PosixShmSpscRing:
+    """
+    Lock-free Single-Producer Single-Consumer descriptor ring over POSIX `MAP_SHARED` `mmap`.
+
+    Maintains `head` (`offset 64`) and `tail` (`offset 128`) as direct `ctypes.c_uint64`
+    views into the shared `mmap` region on separate 64-byte cache lines, providing
+    byte-exact parity with Rust `CabiPosixShmSpscRing`.
+    """
+
+    def __init__(
+        self,
+        path: Optional[str] = None,
+        capacity_slots: int = 256,
+        *,
+        arena_shm_size: int = 0,
+        arena_magic: int = CABI_ARENA_MAGIC,
+        anonymous: bool = False,
+        attach: bool = False,
+        unlink_on_close: bool = False,
+    ) -> None:
+        self.anonymous = bool(anonymous)
+        self.unlink_on_close = bool(unlink_on_close) and not self.anonymous
+        self._file = None
+        self._mm: Optional[mmap.mmap] = None
+        self._head_atomic: Optional[ctypes.c_uint64] = None
+        self._tail_atomic: Optional[ctypes.c_uint64] = None
+        self._active_flags_atomic: Optional[ctypes.c_uint32] = None
+        self._total_enqueued_atomic: Optional[ctypes.c_uint64] = None
+        self._total_consumed_atomic: Optional[ctypes.c_uint64] = None
+
+        if self.anonymous:
+            self.path = None
+            cap = int(capacity_slots)
+            if cap <= 0 or (cap & (cap - 1)) != 0:
+                raise ValueError(f"capacity_slots must be a non-zero power of two, got {cap}")
+            self.capacity_slots = cap
+            self.mask = cap - 1
+            self.byte_len = CABI_SHM_SPSC_HEADER_SIZE + cap * CABI_SHM_SPSC_SLOT_SIZE
+            self._mm = mmap.mmap(
+                -1,
+                self.byte_len,
+                mmap.MAP_SHARED,
+                mmap.PROT_READ | mmap.PROT_WRITE,
+            )
+            self._init_header(arena_shm_size=arena_shm_size, arena_magic=arena_magic)
+        else:
+            if path:
+                self.path = path
+            else:
+                self.path = os.path.join(default_posix_shm_dir(), "hgb_cabi_spsc_ring.shm")
+
+            if attach:
+                if not os.path.exists(self.path):
+                    raise FileNotFoundError(f"POSIX shm SPSC ring file does not exist: {self.path}")
+                file_size = os.path.getsize(self.path)
+                if file_size < CABI_SHM_SPSC_HEADER_SIZE:
+                    raise ValueError(f"POSIX shm ring file too small ({file_size} bytes): {self.path}")
+                self._file = open(self.path, "r+b")
+                self._mm = mmap.mmap(
+                    self._file.fileno(),
+                    file_size,
+                    mmap.MAP_SHARED,
+                    mmap.PROT_READ | mmap.PROT_WRITE,
+                )
+                self.byte_len = file_size
+                hdr = self._validate_and_unpack_header()
+                self.capacity_slots = hdr.capacity_slots
+                self.mask = hdr.mask
+                min_len = CABI_SHM_SPSC_HEADER_SIZE + self.capacity_slots * CABI_SHM_SPSC_SLOT_SIZE
+                if self.byte_len < min_len:
+                    self.close()
+                    raise ValueError(f"POSIX shm ring truncated: {self.byte_len} < {min_len}")
+            else:
+                cap = int(capacity_slots)
+                if cap <= 0 or (cap & (cap - 1)) != 0:
+                    raise ValueError(f"capacity_slots must be a non-zero power of two, got {cap}")
+                self.capacity_slots = cap
+                self.mask = cap - 1
+                self.byte_len = CABI_SHM_SPSC_HEADER_SIZE + cap * CABI_SHM_SPSC_SLOT_SIZE
+                os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+                with open(self.path, "wb") as f:
+                    f.seek(self.byte_len - 1)
+                    f.write(b"\x00")
+                self._file = open(self.path, "r+b")
+                self._mm = mmap.mmap(
+                    self._file.fileno(),
+                    self.byte_len,
+                    mmap.MAP_SHARED,
+                    mmap.PROT_READ | mmap.PROT_WRITE,
+                )
+                self._init_header(arena_shm_size=arena_shm_size, arena_magic=arena_magic)
+
+        self._bind_atomic_views()
+
+    def _require_mm(self) -> mmap.mmap:
+        if self._mm is None:
+            raise RuntimeError("PosixShmSpscRing is closed")
+        return self._mm
+
+    def _bind_atomic_views(self) -> None:
+        mm = self._require_mm()
+        self._head_atomic = ctypes.c_uint64.from_buffer(mm, CABI_SHM_HEAD_OFFSET)
+        self._tail_atomic = ctypes.c_uint64.from_buffer(mm, CABI_SHM_TAIL_OFFSET)
+        self._active_flags_atomic = ctypes.c_uint32.from_buffer(mm, CABI_SHM_ACTIVE_FLAGS_OFFSET)
+        self._total_enqueued_atomic = ctypes.c_uint64.from_buffer(mm, 200)
+        self._total_consumed_atomic = ctypes.c_uint64.from_buffer(mm, 208)
+
+    def _init_header(self, *, arena_shm_size: int, arena_magic: int) -> None:
+        mm = self._require_mm()
+        mv = memoryview(mm)
+        try:
+            mv[: self.byte_len] = b"\x00" * self.byte_len
+        finally:
+            mv.release()
+
+        flags = (
+            CABI_SHM_FLAG_ACTIVE
+            | CABI_SHM_FLAG_CACHE_PADDED
+            | CABI_SHM_FLAG_MMAP_SHARED
+            | CABI_SHM_FLAG_ADLER32_ENABLED
+        )
+        eff_arena_magic = arena_magic if arena_shm_size > 0 else 0
+        eff_arena_ver = CABI_ABI_VERSION if arena_shm_size > 0 else 0
+        if arena_shm_size > 0:
+            flags |= CABI_SHM_FLAG_PAIRED_ARENA
+
+        SHM_RING_HEADER_STRUCT.pack_into(
+            mm,
+            0,
+            CABI_SHM_SPSC_MAGIC,
+            CABI_SHM_SPSC_VERSION,
+            self.capacity_slots,
+            CABI_SHM_SPSC_SLOT_SIZE,
+            self.mask,
+            CABI_SHM_SPSC_HEADER_SIZE,
+            flags,
+            int(arena_shm_size),
+            self.byte_len,
+            eff_arena_magic,
+            0,
+            0,
+            b"\x00" * 56,
+            0,
+            b"\x00" * 56,
+            flags,
+            eff_arena_ver,
+            0,
+            0,
+            b"\x00" * 40,
+        )
+
+    def _validate_and_unpack_header(self) -> CabiPosixShmRingHeader:
+        mm = self._require_mm()
+        (
+            magic,
+            version,
+            capacity_slots,
+            slot_size,
+            mask,
+            slots_offset,
+            flags,
+            arena_shm_size,
+            ring_shm_size,
+            arena_magic,
+            _reserved0,
+            head,
+            _pad_h,
+            tail,
+            _pad_t,
+            active_flags,
+            arena_version,
+            total_enqueued,
+            total_consumed,
+            _pad_cl3,
+        ) = SHM_RING_HEADER_STRUCT.unpack_from(mm, 0)
+
+        if magic != CABI_SHM_SPSC_MAGIC:
+            raise ValueError(
+                f"Invalid POSIX shm SPSC magic: expected 0x{CABI_SHM_SPSC_MAGIC:x}, got 0x{magic:x}"
+            )
+        if version != CABI_SHM_SPSC_VERSION:
+            raise ValueError(f"Unsupported POSIX shm SPSC version: {version}")
+        if slot_size != CABI_SHM_SPSC_SLOT_SIZE or slots_offset != CABI_SHM_SPSC_HEADER_SIZE:
+            raise ValueError(f"Invalid slot geometry: slot_size={slot_size}, slots_offset={slots_offset}")
+        if capacity_slots <= 0 or (capacity_slots & (capacity_slots - 1)) != 0 or mask != capacity_slots - 1:
+            raise ValueError(f"Invalid ring capacity/mask: capacity={capacity_slots}, mask={mask}")
+        if (active_flags & CABI_SHM_FLAG_ACTIVE) == 0:
+            raise RuntimeError("POSIX shm SPSC ring is not active")
+
+        return CabiPosixShmRingHeader(
+            magic=magic,
+            version=version,
+            capacity_slots=capacity_slots,
+            slot_size=slot_size,
+            mask=mask,
+            slots_offset=slots_offset,
+            flags=flags,
+            arena_shm_size=arena_shm_size,
+            ring_shm_size=ring_shm_size,
+            arena_magic=arena_magic,
+            head=head,
+            tail=tail,
+            active_flags=active_flags,
+            arena_version=arena_version,
+            total_enqueued=total_enqueued,
+            total_consumed=total_consumed,
+        )
+
+    def read_header(self) -> CabiPosixShmRingHeader:
+        return self._validate_and_unpack_header()
+
+    def load_head(self) -> int:
+        if self._head_atomic is None:
+            raise RuntimeError("PosixShmSpscRing is closed")
+        return int(self._head_atomic.value)
+
+    def load_tail(self) -> int:
+        if self._tail_atomic is None:
+            raise RuntimeError("PosixShmSpscRing is closed")
+        return int(self._tail_atomic.value)
+
+    def available(self) -> int:
+        return (self.load_tail() - self.load_head()) & 0xFFFFFFFFFFFFFFFF
+
+    def remaining_capacity(self) -> int:
+        return max(0, self.capacity_slots - self.available())
+
+    def is_empty(self) -> bool:
+        return self.load_head() == self.load_tail()
+
+    def is_full(self) -> bool:
+        return self.available() >= self.capacity_slots
+
+    def slot_byte_offset(self, seq: int) -> int:
+        return CABI_SHM_SPSC_HEADER_SIZE + (int(seq) & self.mask) * CABI_SHM_SPSC_SLOT_SIZE
+
+    def buffer_address(self) -> int:
+        mm = self._require_mm()
+        buf = (ctypes.c_uint8 * self.byte_len).from_buffer(mm)
+        try:
+            return ctypes.addressof(buf)
+        finally:
+            del buf
+
+    def head_address(self) -> int:
+        if self._head_atomic is None:
+            raise RuntimeError("PosixShmSpscRing is closed")
+        return ctypes.addressof(self._head_atomic)
+
+    def tail_address(self) -> int:
+        if self._tail_atomic is None:
+            raise RuntimeError("PosixShmSpscRing is closed")
+        return ctypes.addressof(self._tail_atomic)
+
+    def try_enqueue_slot(self, slot: CabiTensorDescriptorSlot) -> Optional[int]:
+        """Enqueue a 64-byte tensor descriptor slot; returns sequence number or None if full."""
+        mm = self._require_mm()
+        assert self._tail_atomic is not None and self._head_atomic is not None
+        assert self._total_enqueued_atomic is not None
+
+        tail = int(self._tail_atomic.value)
+        head = int(self._head_atomic.value)
+        if ((tail - head) & 0xFFFFFFFFFFFFFFFF) >= self.capacity_slots:
+            return None
+
+        slot_offset = self.slot_byte_offset(tail)
+        ts = slot.timestamp_ns if slot.timestamp_ns != 0 else time.time_ns()
+        flags = slot.flags | CABI_SLOT_FLAG_VALID
+        SHM_TENSOR_SLOT_STRUCT.pack_into(
+            mm,
+            slot_offset,
+            tail,
+            slot.arena_offset,
+            slot.elem_count,
+            slot.elem_size,
+            slot.dtype_tag,
+            slot.op_code,
+            flags,
+            ts,
+            slot.meta,
+            slot.payload_adler32,
+            slot.dim0,
+            slot.dim1,
+            slot.reserved,
+        )
+        self._tail_atomic.value = (tail + 1) & 0xFFFFFFFFFFFFFFFF
+        self._total_enqueued_atomic.value = (int(self._total_enqueued_atomic.value) + 1) & 0xFFFFFFFFFFFFFFFF
+        return tail
+
+    def enqueue_slot(self, slot: CabiTensorDescriptorSlot) -> int:
+        seq = self.try_enqueue_slot(slot)
+        if seq is None:
+            raise PosixShmRingFullError(f"POSIX SHM SPSC ring full (capacity={self.capacity_slots})")
+        return seq
+
+    def peek_slot_with_offset(self) -> Optional[Tuple[int, CabiTensorDescriptorSlot]]:
+        mm = self._require_mm()
+        assert self._head_atomic is not None and self._tail_atomic is not None
+        head = int(self._head_atomic.value)
+        tail = int(self._tail_atomic.value)
+        if head == tail:
+            return None
+        slot_offset = self.slot_byte_offset(head)
+        return slot_offset, CabiTensorDescriptorSlot.unpack_from(mm, slot_offset)
+
+    def peek_slot(self) -> Optional[CabiTensorDescriptorSlot]:
+        peeked = self.peek_slot_with_offset()
+        return None if peeked is None else peeked[1]
+
+    def read_slot_at_offset(self, slot_offset: int) -> CabiTensorDescriptorSlot:
+        mm = self._require_mm()
+        if (
+            slot_offset < CABI_SHM_SPSC_HEADER_SIZE
+            or (slot_offset - CABI_SHM_SPSC_HEADER_SIZE) % CABI_SHM_SPSC_SLOT_SIZE != 0
+            or slot_offset + CABI_SHM_SPSC_SLOT_SIZE > self.byte_len
+        ):
+            raise ValueError(f"Invalid slot_offset {slot_offset} for ring length {self.byte_len}")
+        return CabiTensorDescriptorSlot.unpack_from(mm, slot_offset)
+
+    def commit_consume(self) -> int:
+        assert self._head_atomic is not None and self._total_consumed_atomic is not None
+        head = int(self._head_atomic.value)
+        self._head_atomic.value = (head + 1) & 0xFFFFFFFFFFFFFFFF
+        self._total_consumed_atomic.value = (int(self._total_consumed_atomic.value) + 1) & 0xFFFFFFFFFFFFFFFF
+        return head
+
+    def try_dequeue_slot(self) -> Optional[CabiTensorDescriptorSlot]:
+        peeked = self.peek_slot_with_offset()
+        if peeked is None:
+            return None
+        self.commit_consume()
+        return peeked[1]
+
+    def close(self) -> None:
+        self._head_atomic = None
+        self._tail_atomic = None
+        self._active_flags_atomic = None
+        self._total_enqueued_atomic = None
+        self._total_consumed_atomic = None
+        if self._mm is not None:
+            self._mm.close()
+            self._mm = None
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+        if self.unlink_on_close and self.path and os.path.exists(self.path):
+            try:
+                os.remove(self.path)
+            except OSError:
+                pass
+
+    def __enter__(self) -> "PosixShmSpscRing":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+class PosixShmTensorBridge:
+    """
+    Zero-copy POSIX shared-memory bridge pairing `PosixShmSpscRing` with `ComponentModelCabiClient`
+    (`CanonicalLinearArena` compatible).
+
+    Allows Python processes to create or attach to the exact same POSIX `MAP_SHARED` files as
+    Rust (`PosixShmTensorBridge` / `CabiPosixShmSpscRing` + `CanonicalLinearArena`) and perform
+    numpy-free zero-copy `memoryview` float32/int8 tensor read/write via 64-byte SPSC slots.
+    """
+
+    def __init__(
+        self,
+        ring_path: Optional[str] = None,
+        arena_path: Optional[str] = None,
+        *,
+        capacity_slots: int = 256,
+        arena_capacity_bytes: int = 1024 * 1024,
+        anonymous: bool = False,
+        attach: bool = False,
+        unlink_on_close: bool = False,
+        force_fallback: bool = False,
+    ) -> None:
+        self.anonymous = bool(anonymous)
+        if not self.anonymous:
+            if ring_path is None:
+                ring_path = os.path.join(default_posix_shm_dir(), "hgb_cabi_spsc_ring.shm")
+            if arena_path is None:
+                arena_path = f"{ring_path}.arena"
+
+        self.ring_path = None if self.anonymous else ring_path
+        self.arena_path = None if self.anonymous else arena_path
+
+        self.arena = ComponentModelCabiClient(
+            path=self.arena_path,
+            capacity_bytes=arena_capacity_bytes,
+            anonymous=self.anonymous,
+            attach=attach,
+            force_fallback=force_fallback,
+            unlink_on_close=unlink_on_close,
+        )
+        try:
+            self.ring = PosixShmSpscRing(
+                path=self.ring_path,
+                capacity_slots=capacity_slots,
+                arena_shm_size=self.arena.capacity_bytes,
+                arena_magic=CABI_ARENA_MAGIC,
+                anonymous=self.anonymous,
+                attach=attach,
+                unlink_on_close=unlink_on_close,
+            )
+        except Exception:
+            self.arena.close()
+            raise
+
+        if attach:
+            hdr = self.ring.read_header()
+            if hdr.arena_shm_size != 0 and hdr.arena_shm_size != self.arena.capacity_bytes:
+                self.close()
+                raise ValueError(
+                    f"Paired arena size mismatch: ring={hdr.arena_shm_size} != arena={self.arena.capacity_bytes}"
+                )
+
+    def _slot_to_slice(self, slot_or_slice: Union[CabiTensorDescriptorSlot, CabiSlice]) -> CabiSlice:
+        if isinstance(slot_or_slice, CabiTensorDescriptorSlot):
+            return CabiSlice(ptr=slot_or_slice.arena_offset, length=slot_or_slice.elem_count)
+        return slot_or_slice
+
+    def validate_slot_arena_range(self, slot: CabiTensorDescriptorSlot) -> Tuple[int, int]:
+        byte_len = slot.payload_byte_len()
+        start = slot.arena_offset
+        if start < CABI_ARENA_DATA_START:
+            raise MemoryError(f"Slot arena_offset {start} < CABI_ARENA_DATA_START ({CABI_ARENA_DATA_START})")
+        end = start + byte_len
+        if end > self.arena.capacity_bytes:
+            raise MemoryError(f"Slot arena range [{start}..{end}] > capacity {self.arena.capacity_bytes}")
+        if slot.dtype_tag == CABI_SHM_DTYPE_F32 and ((start % 4) != 0 or slot.elem_size != 4):
+            raise ValueError(f"Unaligned or invalid F32 slot: offset={start}, elem_size={slot.elem_size}")
+        return start, end
+
+    def verify_slot_adler32(self, slot: CabiTensorDescriptorSlot) -> None:
+        start, end = self.validate_slot_arena_range(slot)
+        raw_mv = memoryview(self.arena._require_mm())
+        sub = raw_mv[start:end]
+        try:
+            computed = calculate_adler32_zerocopy(sub)
+        finally:
+            sub.release()
+            raw_mv.release()
+        if computed != slot.payload_adler32:
+            raise ValueError(
+                f"POSIX SHM SPSC Adler-32 mismatch at seq {slot.seq}: "
+                f"slot=0x{slot.payload_adler32:08x} != computed=0x{computed:08x}"
+            )
+
+    def reserve_f32_slice(self, elem_count: int, align: int = 64) -> CabiSlice:
+        return self.arena.reserve_f32_slice(elem_count, align=align)
+
+    def reserve_i8_slice(self, elem_count: int, align: int = 64) -> CabiSlice:
+        ptr = self.arena.cabi_realloc(0, 0, max(1, align), elem_count)
+        return CabiSlice(ptr=ptr, length=elem_count)
+
+    def lower_i8_slice(
+        self,
+        values: Union[Sequence[int], array.array, bytes, bytearray, memoryview],
+        align: int = 64,
+    ) -> CabiSlice:
+        n = len(values)
+        ptr = self.arena.cabi_realloc(0, 0, max(1, align), n)
+        if n > 0:
+            mm = self.arena._require_mm()
+            raw_mv = memoryview(mm)
+            sub_mv = raw_mv[ptr : ptr + n]
+            b_mv = sub_mv.cast("b")
+            try:
+                if isinstance(values, array.array) and values.typecode == "b":
+                    b_mv[:] = values
+                elif isinstance(values, (bytes, bytearray)):
+                    sub_mv[:] = values
+                elif isinstance(values, memoryview):
+                    if values.format == "b":
+                        b_mv[:] = values
+                    else:
+                        sub_mv[:] = values
+                else:
+                    b_mv[:] = array.array("b", values)
+            finally:
+                b_mv.release()
+                sub_mv.release()
+                raw_mv.release()
+        return CabiSlice(ptr=ptr, length=n)
+
+    @contextmanager
+    def borrow_f32_view(self, target: Union[CabiTensorDescriptorSlot, CabiSlice]) -> Iterator[memoryview]:
+        sl = self._slot_to_slice(target)
+        with self.arena.borrow_f32_view(sl) as f_mv:
+            yield f_mv
+
+    @contextmanager
+    def borrow_i8_view(self, target: Union[CabiTensorDescriptorSlot, CabiSlice]) -> Iterator[memoryview]:
+        sl = self._slot_to_slice(target)
+        byte_len = self.arena.validate_slice(sl, 1, 1)
+        mm = self.arena._require_mm()
+        raw_mv = memoryview(mm)
+        sub = raw_mv[sl.ptr : sl.ptr + byte_len]
+        b_mv = sub.cast("b")
+        try:
+            yield b_mv
+        finally:
+            b_mv.release()
+            sub.release()
+            raw_mv.release()
+
+    @contextmanager
+    def borrow_u8_view(self, target: Union[CabiTensorDescriptorSlot, CabiSlice]) -> Iterator[memoryview]:
+        sl = self._slot_to_slice(target)
+        with self.arena.borrow_bytes_view(sl) as u_mv:
+            yield u_mv
+
+    def enqueue_borrowed_slice(
+        self,
+        cabi_slice: CabiSlice,
+        *,
+        dtype_tag: int,
+        elem_size: int,
+        dim0: int = 0,
+        dim1: int = 0,
+        op_code: int = CABI_SHM_OP_RAW_TENSOR,
+        meta: int = 0,
+        compute_adler32: bool = True,
+    ) -> CabiTensorDescriptorSlot:
+        flags = CABI_SLOT_FLAG_VALID | CABI_SLOT_FLAG_ZERO_COPY_ARENA
+        adler = 0
+        probe = CabiTensorDescriptorSlot(
+            seq=0,
+            arena_offset=cabi_slice.ptr,
+            elem_count=cabi_slice.length,
+            elem_size=elem_size,
+            dtype_tag=dtype_tag,
+            op_code=op_code,
+            flags=flags,
+            timestamp_ns=0,
+            meta=meta,
+            payload_adler32=0,
+            dim0=dim0,
+            dim1=dim1,
+            reserved=0,
+        )
+        start, end = self.validate_slot_arena_range(probe)
+        if compute_adler32:
+            flags |= CABI_SLOT_FLAG_HAS_ADLER32
+            raw_mv = memoryview(self.arena._require_mm())
+            sub = raw_mv[start:end]
+            try:
+                adler = calculate_adler32_zerocopy(sub)
+            finally:
+                sub.release()
+                raw_mv.release()
+        ts = time.time_ns()
+        slot = CabiTensorDescriptorSlot(
+            seq=0,
+            arena_offset=cabi_slice.ptr,
+            elem_count=cabi_slice.length,
+            elem_size=elem_size,
+            dtype_tag=dtype_tag,
+            op_code=op_code,
+            flags=flags,
+            timestamp_ns=ts,
+            meta=meta,
+            payload_adler32=adler,
+            dim0=dim0,
+            dim1=dim1,
+            reserved=0,
+        )
+        seq = self.ring.enqueue_slot(slot)
+        return CabiTensorDescriptorSlot(
+            seq=seq,
+            arena_offset=slot.arena_offset,
+            elem_count=slot.elem_count,
+            elem_size=slot.elem_size,
+            dtype_tag=slot.dtype_tag,
+            op_code=slot.op_code,
+            flags=slot.flags,
+            timestamp_ns=slot.timestamp_ns,
+            meta=slot.meta,
+            payload_adler32=slot.payload_adler32,
+            dim0=slot.dim0,
+            dim1=slot.dim1,
+            reserved=slot.reserved,
+        )
+
+    def enqueue_f32_tensor(
+        self,
+        values: Union[Sequence[float], array.array, memoryview],
+        *,
+        dim0: int = 0,
+        dim1: int = 0,
+        op_code: int = CABI_SHM_OP_RAW_TENSOR,
+        meta: int = 0,
+        compute_adler32: bool = True,
+        align: int = 64,
+    ) -> CabiTensorDescriptorSlot:
+        cabi_slice = self.arena.lower_f32_slice(values, align=align)
+        return self.enqueue_borrowed_slice(
+            cabi_slice,
+            dtype_tag=CABI_SHM_DTYPE_F32,
+            elem_size=4,
+            dim0=dim0,
+            dim1=dim1,
+            op_code=op_code,
+            meta=meta,
+            compute_adler32=compute_adler32,
+        )
+
+    def enqueue_i8_tensor(
+        self,
+        values: Union[Sequence[int], array.array, bytes, bytearray, memoryview],
+        *,
+        dim0: int = 0,
+        dim1: int = 0,
+        op_code: int = CABI_SHM_OP_RAW_TENSOR,
+        meta: int = 0,
+        compute_adler32: bool = True,
+        align: int = 64,
+    ) -> CabiTensorDescriptorSlot:
+        cabi_slice = self.lower_i8_slice(values, align=align)
+        return self.enqueue_borrowed_slice(
+            cabi_slice,
+            dtype_tag=CABI_SHM_DTYPE_I8,
+            elem_size=1,
+            dim0=dim0,
+            dim1=dim1,
+            op_code=op_code,
+            meta=meta,
+            compute_adler32=compute_adler32,
+        )
+
+    def enqueue_u8_payload(
+        self,
+        data: bytes,
+        *,
+        dtype_tag: int = CABI_SHM_DTYPE_U8,
+        dim0: int = 0,
+        dim1: int = 0,
+        op_code: int = CABI_SHM_OP_RAW_TENSOR,
+        meta: int = 0,
+        compute_adler32: bool = True,
+        align: int = 64,
+    ) -> CabiTensorDescriptorSlot:
+        cabi_slice = self.arena.lower_bytes(data, align=align)
+        return self.enqueue_borrowed_slice(
+            cabi_slice,
+            dtype_tag=dtype_tag,
+            elem_size=1,
+            dim0=dim0,
+            dim1=dim1,
+            op_code=op_code,
+            meta=meta,
+            compute_adler32=compute_adler32,
+        )
+
+    @contextmanager
+    def consume_tensor_view(
+        self, *, verify_adler32: bool = True
+    ) -> Iterator[Optional[Tuple[CabiTensorDescriptorSlot, memoryview]]]:
+        """
+        Zero-copy consumer context manager: acquires `tail`, validates Adler-32 directly in mmap,
+        yields `(slot, typed_memoryview)` (`'f'`/`'b'`/`'B'`), and releases `head` upon exit.
+        """
+        slot = self.ring.peek_slot()
+        if slot is None:
+            yield None
+            return
+
+        if verify_adler32 or (slot.flags & CABI_SLOT_FLAG_HAS_ADLER32) != 0:
+            self.verify_slot_adler32(slot)
+        else:
+            self.validate_slot_arena_range(slot)
+
+        if slot.dtype_tag == CABI_SHM_DTYPE_F32:
+            cm = self.borrow_f32_view(slot)
+        elif slot.dtype_tag == CABI_SHM_DTYPE_I8:
+            cm = self.borrow_i8_view(slot)
+        else:
+            cm = self.borrow_u8_view(slot)
+
+        with cm as mv:
+            yield slot, mv
+        self.ring.commit_consume()
+
+    def close(self) -> None:
+        try:
+            self.ring.close()
+        finally:
+            self.arena.close()
+
+    def __enter__(self) -> "PosixShmTensorBridge":
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
