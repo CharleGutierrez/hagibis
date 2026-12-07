@@ -1,0 +1,127 @@
+// Hagibis WASI 0.2 (Preview 2) Component Model Contract for Unified Enterprise Resource Planning (ERP) Connectors
+// Covers isolated Wasm protocol connectors (SAP S/4HANA, Oracle NetSuite, Microsoft Dynamics 365, Odoo, ERPNext),
+// zero-copy Apache Arrow & FlatBuffers ("HGBF") batch exchange, and Mojo PID Adaptive Governor protection.
+package hagibis:erp-connectors@0.2.0;
+
+/// Isolated protocol codecs & capability-jailed wire envelope validation for commercial & OSS ERPs
+interface erp-protocol-codec {
+    /// Supported Enterprise Resource Planning platforms
+    enum erp-provider {
+        sap-s4hana,
+        oracle-netsuite,
+        ms-dynamics365,
+        odoo,
+        erpnext,
+    }
+
+    /// Transport & wire protocol bindings implemented per isolated Wasm component
+    enum erp-protocol {
+        odata-v4,
+        sap-odata-rfc,
+        netsuite-suitetalk-restlet,
+        dynamics-dataverse-odata,
+        odoo-jsonrpc-xmlrpc,
+        erpnext-frappe-rest,
+    }
+
+    /// Standardized ERP domain operations enforced across every adapter
+    enum erp-operation {
+        sync-inventory,
+        post-invoice,
+        fetch-ledger,
+        validate-transaction,
+    }
+
+    /// Cryptographically attested Wasm execution envelope returned across Component Model boundary
+    record wasm-connector-envelope {
+        provider: erp-provider,
+        protocol: erp-protocol,
+        operation: erp-operation,
+        target-host: string,
+        target-port: u16,
+        ssrf-allowed: bool,
+        payload-bytes-len: u32,
+        fnv64-hex: string,
+        module-blake3: string,
+        output-blake3: string,
+        ed25519-signature: string,
+        fuel-consumed: u64,
+        memory-peak-bytes: u32,
+    }
+
+    /// Validates target endpoint against SSRF policy & digests outbound ERP wire payload inside Wasm sandbox
+    validate-and-attest-envelope: func(
+        provider: erp-provider,
+        protocol: erp-protocol,
+        operation: erp-operation,
+        target-host: string,
+        target-port: u16,
+        payload-bytes: list<u8>,
+    ) -> result<wasm-connector-envelope, string>;
+}
+
+/// Zero-Copy Apache Arrow & HGBF FlatBuffers Bulk Exchange for ERP Inventory & General Ledger
+interface erp-arrow-ipc {
+    use erp-protocol-codec.{erp-provider, erp-operation};
+
+    record erp-arrow-frame {
+        provider: erp-provider,
+        operation: erp-operation,
+        row-count: u32,
+        embed-dim: u32,
+        arrow-ipc-bytes: list<u8>,
+        flatbuf-hgbf-bytes: list<u8>,
+        mojo-accelerated: bool,
+        blake3-checksum: string,
+    }
+
+    encode-bulk-batch: func(
+        provider: erp-provider,
+        operation: erp-operation,
+        f32-embeddings: list<f32>,
+        canonical-rows-json: string,
+    ) -> result<erp-arrow-frame, string>;
+}
+
+/// PID Adaptive Governor, Idempotency & OpenTelemetry Sink Observability
+interface erp-governor-telemetry {
+    use erp-protocol-codec.{erp-provider, erp-protocol, erp-operation};
+
+    record erp-pid-decision {
+        allow-execution: bool,
+        circuit-state: string,
+        pid-output: f64,
+        throttle-delay-ms: u32,
+        mojo-accelerated: bool,
+        reason: string,
+    }
+
+    record erp-otel-span {
+        traceparent: string,
+        provider: erp-provider,
+        protocol: erp-protocol,
+        operation: erp-operation,
+        idempotency-key: string,
+        duration-ms: f64,
+        queued-offline: bool,
+        arrow-rows: u32,
+        status-ok: bool,
+    }
+
+    evaluate-rate-budget: func(
+        provider: erp-provider,
+        error-rate: f64,
+        rate-limit-ratio: f64,
+        mem-used-pct: f64,
+        cpu-load-pct: f64,
+    ) -> erp-pid-decision;
+
+    emit-erp-otel-span: func(span: erp-otel-span) -> result<bool, string>;
+}
+
+/// World exported by Hagibis Unified ERP WebAssembly Component Runtime
+world erp-connector-runtime {
+    export erp-protocol-codec;
+    export erp-arrow-ipc;
+    export erp-governor-telemetry;
+}

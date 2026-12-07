@@ -168,6 +168,20 @@ class OtelSinkDaemon:
             "power_replay": power_replay,
         }
 
+    def _forward_event(self, event: OtelSinkEvent, write_jsonl: bool = False) -> Dict[str, Any]:
+        """Forwards a normalized OTel event to APEX ORDS, Power Automate, and optional JSONL sink."""
+        apex_result = self.apex_streamer.send_batch([event]) if self.apex_streamer is not None else None
+        power_result = self.power_sink.dispatch_event(event) if self.power_sink is not None else None
+        if write_jsonl and self.config.jsonl_sink is not None:
+            self.config.jsonl_sink.parent.mkdir(parents=True, exist_ok=True)
+            with self.config.jsonl_sink.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(event.to_dict(), sort_keys=True) + "\n")
+        return {
+            "event": event.to_dict(),
+            "apex_result": apex_result,
+            "power_result": power_result,
+        }
+
     def emit_office365_span(
         self,
         operation: str,
@@ -194,13 +208,7 @@ class OtelSinkDaemon:
             circuit_state=circuit_state,
             extra_attributes=extra_attributes,
         )
-        apex_result = self.apex_streamer.send_batch([event]) if self.apex_streamer is not None else None
-        power_result = self.power_sink.dispatch_event(event) if self.power_sink is not None else None
-        return {
-            "event": event.to_dict(),
-            "apex_result": apex_result,
-            "power_result": power_result,
-        }
+        return self._forward_event(event)
 
     def emit_oss_office_span(
         self,
@@ -228,13 +236,47 @@ class OtelSinkDaemon:
             status_ok=status_ok,
             extra_attributes=extra_attributes,
         )
-        apex_result = self.apex_streamer.send_batch([event]) if self.apex_streamer is not None else None
-        power_result = self.power_sink.dispatch_event(event) if self.power_sink is not None else None
-        return {
-            "event": event.to_dict(),
-            "apex_result": apex_result,
-            "power_result": power_result,
-        }
+        return self._forward_event(event)
+
+    def emit_erp_span(
+        self,
+        provider: str,
+        protocol: str,
+        operation: str,
+        entity_id: str,
+        idempotency_key: str,
+        duration_ms: float,
+        circuit_state: str = "CLOSED",
+        pid_output: float = 0.0,
+        wasm_sandbox_tier: str = "wasmtime_component_sandbox",
+        arrow_rows: int = 0,
+        queued_offline: bool = False,
+        throttled: bool = False,
+        status_ok: bool = True,
+        traceparent: Optional[str] = None,
+        error_message: Optional[str] = None,
+        extra_attributes: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Builds an ERP integration OTel span and forwards it to configured sinks and JSONL log."""
+        event: OtelSinkEvent = self.collector.build_erp_event(
+            provider=provider,
+            protocol=protocol,
+            operation=operation,
+            entity_id=entity_id,
+            idempotency_key=idempotency_key,
+            duration_ms=duration_ms,
+            circuit_state=circuit_state,
+            pid_output=pid_output,
+            wasm_sandbox_tier=wasm_sandbox_tier,
+            arrow_rows=arrow_rows,
+            queued_offline=queued_offline,
+            throttled=throttled,
+            status_ok=status_ok,
+            traceparent=traceparent,
+            error_message=error_message,
+            extra_attributes=extra_attributes,
+        )
+        return self._forward_event(event, write_jsonl=True)
 
     def run_forever(self, max_cycles: Optional[int] = None) -> None:
         cycles = 0

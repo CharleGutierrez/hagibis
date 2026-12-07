@@ -37,12 +37,14 @@ EVENT_CANARY_ROLLBACK = "microvm_canary_rollback"
 EVENT_AUTONOMOUS_HEALING = "autonomous_healing_event"
 EVENT_OFFICE365_SYNC = "office365_sync_event"
 EVENT_OSS_OFFICE = "oss_office_event"
+EVENT_ERP_INTEGRATION = "erp_integration_event"
 VALID_EVENT_TYPES = (
     EVENT_NODE_HEALTH,
     EVENT_CANARY_ROLLBACK,
     EVENT_AUTONOMOUS_HEALING,
     EVENT_OFFICE365_SYNC,
     EVENT_OSS_OFFICE,
+    EVENT_ERP_INTEGRATION,
 )
 
 
@@ -912,6 +914,86 @@ class OtelHardwareCollector:
             summary=(
                 f"OSS-Office {operation} [{software}/{category}] doc={document_id} "
                 f"dur={duration_ms:.2f}ms sandbox={sandbox_tier} circuit={circuit_state}"
+            ),
+            hardware_sample=hw,
+            attributes=attrs,
+        )
+
+    def build_erp_event(
+        self,
+        provider: str,
+        protocol: str,
+        operation: str,
+        entity_id: str,
+        idempotency_key: str,
+        duration_ms: float,
+        circuit_state: str = "CLOSED",
+        pid_output: float = 0.0,
+        wasm_sandbox_tier: str = "wasmtime_component_sandbox",
+        arrow_rows: int = 0,
+        queued_offline: bool = False,
+        throttled: bool = False,
+        status_ok: bool = True,
+        traceparent: Optional[str] = None,
+        error_message: Optional[str] = None,
+        sample: Optional[HardwareTelemetrySample] = None,
+        extra_attributes: Optional[Dict[str, Any]] = None,
+    ) -> OtelSinkEvent:
+        """Builds an OpenTelemetry span event for Enterprise ERP Suite operations."""
+        hw = sample or self.collect_hardware_sample(include_hgbd=False)
+        iso, now_ms, now_ns = _utc_now_parts()
+        trace_id = _new_trace_id()
+        span_id = _new_span_id()
+        resolved_traceparent = traceparent or f"00-{trace_id}-{span_id}-01"
+        if traceparent and len(traceparent.split("-")) == 4:
+            parts = traceparent.split("-")
+            if len(parts[1]) == 32 and len(parts[2]) == 16:
+                trace_id = parts[1].lower()
+                span_id = parts[2].lower()
+
+        if not status_ok and not queued_offline:
+            severity = "CRITICAL"
+        elif queued_offline or throttled or not status_ok:
+            severity = "WARN"
+        else:
+            severity = "INFO"
+
+        attrs: Dict[str, Any] = {
+            "erp.provider": provider,
+            "erp.protocol": protocol,
+            "erp.operation": operation,
+            "erp.entity_id": entity_id,
+            "erp.idempotency_key": idempotency_key,
+            "erp.duration_ms": round(float(duration_ms), 3),
+            "erp.circuit_state": circuit_state,
+            "erp.pid_output": round(float(pid_output), 4),
+            "erp.wasm_sandbox_tier": wasm_sandbox_tier,
+            "erp.arrow_rows": int(arrow_rows),
+            "erp.queued_offline": bool(queued_offline),
+            "erp.throttled": bool(throttled),
+            "erp.status_ok": bool(status_ok),
+        }
+        if error_message:
+            attrs["erp.error_message"] = str(error_message)
+        if extra_attributes:
+            attrs.update(extra_attributes)
+
+        return OtelSinkEvent(
+            event_id=str(uuid.uuid4()),
+            event_type=EVENT_ERP_INTEGRATION,
+            tenant_id=self.config.tenant_id,
+            node_id=self.config.node_id,
+            severity=severity,
+            timestamp_iso=iso,
+            timestamp_unix_ms=now_ms,
+            timestamp_unix_nano=now_ns,
+            trace_id=trace_id,
+            span_id=span_id,
+            traceparent=resolved_traceparent,
+            summary=(
+                f"ERP {operation} [{provider}/{protocol}] id={entity_id} "
+                f"dur={duration_ms:.2f}ms arrow_rows={arrow_rows} "
+                f"offline={queued_offline} circuit={circuit_state}"
             ),
             hardware_sample=hw,
             attributes=attrs,

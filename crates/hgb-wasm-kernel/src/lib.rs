@@ -133,6 +133,13 @@ pub use multitenant_component_sandbox::{
     HGB_EVAL_OP_PING,
 };
 
+pub mod erp_connector_sandbox;
+pub use erp_connector_sandbox::{
+    compile_connector_wasm_bytes, hgb_wasm_erp_execute_codec, hgb_wasm_erp_free_string,
+    hgb_wasm_erp_validate_wit, validate_erp_connectors_wit, ErpProviderKind,
+    ErpWasmConnectorSandbox, ErpWasmExecutionReport, ErpWitSchemaReport, ERP_CONNECTORS_WIT_SOURCE,
+};
+
 /// Tool input/output manifest exported by the WASM guest
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PluginManifest {
