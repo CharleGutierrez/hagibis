@@ -1,0 +1,5 @@
+# Grant desktop user `toshiba` controlled access to CPUFreq / Intel P-State / MGLRU knobs
+# Deploy as root: sudo cp 99-hagibis-hardware-governor.rules /etc/udev/rules.d/ && sudo udevadm control --reload-rules && sudo udevadm trigger
+ACTION=="add|change", SUBSYSTEM=="cpu", RUN+="/usr/bin/setfacl -m u:toshiba:rw /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference"
+ACTION=="add", SUBSYSTEM=="module", KERNEL=="intel_pstate", RUN+="/usr/bin/setfacl -m u:toshiba:rw /sys/devices/system/cpu/intel_pstate/no_turbo"
+ACTION=="add", KERNEL=="lru_gen", RUN+="/usr/bin/setfacl -m u:toshiba:rw /sys/kernel/mm/lru_gen/enabled /sys/kernel/mm/lru_gen/min_ttl_ms"

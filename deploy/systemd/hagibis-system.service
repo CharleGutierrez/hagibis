@@ -1,0 +1,41 @@
+# System-wide standalone hagibis.service for bare-metal / server deployments
+# Install to /etc/systemd/system/hagibis.service if running without user session units.
+[Unit]
+Description=Hagibis Sovereign Resident Daemon & Host Control Plane
+Documentation=https://github.com/CharleGutierrez/hagibis
+After=media-toshiba-Lexar.mount network-online.target
+Wants=network-online.target
+BindsTo=media-toshiba-Lexar.mount
+RequiresMountsFor=/media/toshiba/Lexar
+ConditionPathIsMountPoint=/media/toshiba/Lexar
+ConditionPathExists=/media/toshiba/Lexar/hagibis
+StartLimitIntervalSec=120s
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=toshiba
+Group=toshiba
+WorkingDirectory=/media/toshiba/Lexar/hagibis
+Environment=RUST_LOG=info
+Environment=LD_LIBRARY_PATH=/home/toshiba/.local/lib:/var/tmp/hagibis-lexar-target/release
+Environment=CARGO_TARGET_DIR=/var/tmp/hagibis-lexar-target
+Environment=HGB_OTEL_SINK=/tmp/hgb_otel_events.jsonl
+ExecStart=/home/toshiba/.cargo/bin/hgbd --ambient
+Restart=always
+RestartSec=5
+TimeoutStopSec=15s
+Nice=5
+CPUWeight=150
+MemoryHigh=3G
+MemoryMax=4G
+TasksMax=512
+NoNewPrivileges=true
+PrivateTmp=false
+ProtectSystem=strict
+ReadWritePaths=/media/toshiba/Lexar/hagibis /var/tmp/hagibis-lexar-target /home/toshiba/.hgb /tmp /dev/shm
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

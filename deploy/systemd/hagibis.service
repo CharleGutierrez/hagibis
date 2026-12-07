@@ -1,0 +1,35 @@
+[Unit]
+Description=Hagibis Unified Host Integration, Hardware Governor & IPC Control Service
+Documentation=https://github.com/CharleGutierrez/hagibis
+After=media-toshiba-Lexar.mount network.target hgbd.service hgb-otel-sink.service
+Wants=hgbd.service hgb-otel-sink.service
+BindsTo=media-toshiba-Lexar.mount
+RequiresMountsFor=/media/toshiba/Lexar
+ConditionPathIsMountPoint=/media/toshiba/Lexar
+ConditionPathExists=/media/toshiba/Lexar/hagibis/scripts/hagibis-host-controller.py
+StartLimitIntervalSec=120s
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=/media/toshiba/Lexar/hagibis
+Environment=PYTHONUNBUFFERED=1
+Environment=LD_LIBRARY_PATH=/home/toshiba/.local/lib:/var/tmp/hagibis-lexar-target/release
+Environment=CARGO_TARGET_DIR=/var/tmp/hagibis-lexar-target
+Environment=HGB_OTEL_SINK=/tmp/hgb_otel_events.jsonl
+Environment=HGB_DAEMON_URL=http://127.0.0.1:8085
+ExecStart=/usr/bin/python3 /media/toshiba/Lexar/hagibis/scripts/hagibis-host-controller.py daemon --hgbd-url http://127.0.0.1:8085 --interval-secs 15
+Restart=always
+RestartSec=5
+TimeoutStopSec=15s
+KillMode=mixed
+Nice=5
+CPUWeight=100
+MemoryHigh=512M
+MemoryMax=768M
+TasksMax=128
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
