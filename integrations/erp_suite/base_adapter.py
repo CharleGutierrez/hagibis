@@ -34,6 +34,11 @@ from integrations.oss_office.arrow_mojo_ipc import (  # noqa: E402
     deterministic_row_embedding,
 )
 from integrations.otel_sink_daemon import OtelSinkDaemon  # noqa: E402
+from integrations.security_sandbox_guard import (  # noqa: E402
+    SandboxSecurityError,
+    validate_outbound_url,
+    validate_untrusted_payload,
+)
 from integrations.erp_suite.resilience_wrapper import (  # noqa: E402
     ErpReplayReport,
     ErpResilienceWrapper,
@@ -526,20 +531,17 @@ class WasmErpConnectorRuntime:
                 )
             return rep
 
-        # Pure-Python parity fallback with IMDS/host SSRF guard
-        if t_host.startswith("169.254.") or (t_host != a_host or t_port != a_port):
-            raise ErpValidationError(
-                f"Wasm SSRF policy denied target {t_host}:{t_port} (allowed {a_host}:{a_port})"
+        # Pure-Python parity fallback with DNS-resolving IMDS/host SSRF guard
+        try:
+            return validate_untrusted_payload(
+                provider,
+                payload_bytes,
+                allowed_url=allowed_url,
+                target_url=target_url,
+                allow_private_loopback=allow_private_loopback,
             )
-        digest = hashlib.blake2b(payload_bytes, digest_size=32).hexdigest()
-        return {
-            "provider": provider,
-            "wit_package": "hagibis:erp-connectors@0.2.0",
-            "ssrf_allowed": True,
-            "payload_len": len(payload_bytes),
-            "input_blake3_hex": digest,
-            "sandbox_tier": "python_wit_parity_sandbox",
-        }
+        except SandboxSecurityError as exc:
+            raise ErpValidationError(str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------

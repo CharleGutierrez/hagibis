@@ -113,8 +113,13 @@ def hgb_mojo_pid_hysteresis_step(current_err: Float64, dt_s: Float64) abi("C") -
     var cur_state = ptr[unsafe_offset=6]
 
     var dt = dt_s
-    if dt <= 0.0:
+    if (dt - dt) != 0.0 or dt <= 0.0:
         dt = 0.01
+
+    if (current_err - current_err) != 0.0:
+        # Reject NaN/Inf telemetry injection: immediately trip circuit OPEN
+        ptr[unsafe_offset=6] = 2.0
+        return 2.5
 
     # 1. Proportional Term
     var p_term = kp * current_err
@@ -986,6 +991,80 @@ def hgb_mojo_predictive_hysteresis_step(
         next_state = 0
 
     return next_state
+
+
+@export("hgb_mojo_security_anomaly_step")
+def hgb_mojo_security_anomaly_step(
+    error_rate: Float64,
+    mem_growth_mb_s: Float64,
+    syscall_anomaly_score: Float64,
+    loop_cycle_score: Float64,
+    dt_s: Float64,
+    upper_thresh: Float64,
+    lower_thresh: Float64,
+    current_state: Int32,
+    out_threat_score: Pointer[Float64, MutOrigin],
+    out_pid_u: Pointer[Float64, MutOrigin],
+) abi("C") -> Int32:
+    """Fused Purple-Team anomaly & resource-exhaustion PID circuit breaker with hysteresis.
+
+    Detects NaN/Inf telemetry poisoning, error bursts, memory leak spikes, syscall
+    escape scores, and execution-loop oscillation; returns next CircuitState
+    (0=CLOSED, 1=HALF_OPEN, 2=OPEN, 3=PERM_TRIPPED).
+    """
+    var any_nonfinite = (
+        (error_rate - error_rate) != 0.0
+        or (mem_growth_mb_s - mem_growth_mb_s) != 0.0
+        or (syscall_anomaly_score - syscall_anomaly_score) != 0.0
+        or (loop_cycle_score - loop_cycle_score) != 0.0
+        or (dt_s - dt_s) != 0.0
+    )
+    if any_nonfinite:
+        if Int(out_threat_score) != 0:
+            out_threat_score[] = 1.0
+        if Int(out_pid_u) != 0:
+            out_pid_u[] = 4.0
+        return 3
+
+    var e_norm = _clamp_f64(error_rate, 0.0, 1.0)
+    var m_norm = _clamp_f64(mem_growth_mb_s / 32.0, 0.0, 1.0)
+    var s_norm = _clamp_f64(syscall_anomaly_score, 0.0, 1.0)
+    var l_norm = _clamp_f64(loop_cycle_score, 0.0, 1.0)
+    var threat = _clamp_f64(0.35 * e_norm + 0.25 * m_norm + 0.25 * s_norm + 0.15 * l_norm, 0.0, 1.0)
+
+    var max_signal = max(max(e_norm, m_norm), max(s_norm, l_norm))
+    if max_signal >= 0.92 and threat < 0.85:
+        threat = 0.85
+
+    var pid_u = hgb_mojo_pid_hysteresis_step(threat, dt_s if dt_s > 0.0 else 0.1)
+    if Int(out_threat_score) != 0:
+        out_threat_score[] = threat
+    if Int(out_pid_u) != 0:
+        out_pid_u[] = pid_u
+
+    var hi = _clamp_f64(upper_thresh if (upper_thresh - upper_thresh) == 0.0 else 0.65, 0.35, 0.95)
+    var lo = _clamp_f64(lower_thresh if (lower_thresh - lower_thresh) == 0.0 else 0.25, 0.05, hi - 0.10)
+
+    if current_state == 3:
+        return 3
+    if s_norm >= 0.90 or threat >= 0.92:
+        return 3 if current_state == 2 else 2
+    if current_state == 0:
+        if threat >= hi or pid_u >= 2.5:
+            return 2
+        if threat >= (lo + 0.15):
+            return 1
+        return 0
+    elif current_state == 1:
+        if threat >= hi or pid_u >= 2.2:
+            return 2
+        if threat <= lo:
+            return 0
+        return 1
+    else:
+        if threat <= lo and pid_u < 0.8:
+            return 0
+        return 2
 
 
 # ==============================================================================

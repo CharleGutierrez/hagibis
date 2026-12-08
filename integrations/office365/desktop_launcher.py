@@ -18,6 +18,15 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import quote, unquote
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from integrations.security_sandbox_guard import (  # noqa: E402
+    confined_env,
+    validate_outbound_url,
+)
+
 _FORBIDDEN_CHARS = ("\x00", "\r", "\n", ";", "`", "$", "|", "&")
 
 _APP_SCHEMES: Dict[str, str] = {
@@ -76,6 +85,7 @@ def normalize_office_target(raw_target: str) -> str:
         raise ValueError("Path traversal segment '..' is forbidden")
 
     if trimmed.startswith(("https://", "http://")):
+        validate_outbound_url(trimmed, allow_private_loopback=True)
         return trimmed
     if trimmed.startswith("file://"):
         rest = trimmed[len("file://") :]
@@ -137,6 +147,8 @@ class DesktopProtocolLauncher:
     """Safely builds and launches Office Desktop URIs directly or via `hgbd`."""
 
     def __init__(self, hgbd_base_url: Optional[str] = None, opener_bin: Optional[str] = None) -> None:
+        if hgbd_base_url:
+            validate_outbound_url(hgbd_base_url, allow_private_loopback=True)
         self.hgbd_base_url = hgbd_base_url.rstrip("/") if hgbd_base_url else None
         if opener_bin:
             self.opener_bin = opener_bin
@@ -207,6 +219,7 @@ class DesktopProtocolLauncher:
         args = ["/C", "start", "", uri] if os.name == "nt" else [uri]
         proc = subprocess.Popen(
             [self.opener_bin, *args],
+            env=confined_env(enforce_seccomp=False),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

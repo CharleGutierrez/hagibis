@@ -1471,9 +1471,21 @@ case "$MODE" in
         setup_sccache
         run_clean_tiered
         ;;
-    gc|self-heal-build)
+    gc)
         setup_sccache
         run_garbage_collection
+        ;;
+    self-heal-build)
+        setup_sccache
+        run_garbage_collection
+        if [ "$DRY_RUN" != true ] && [ "${HGB_SKIP_CARGO_CHECK:-0}" != "1" ] && [ -f "$WORKSPACE_ROOT/Cargo.toml" ]; then
+            if ! CARGO_TARGET_DIR="$CARGO_TARGET_DIR" cargo check --offline --manifest-path "$WORKSPACE_ROOT/Cargo.toml" --workspace >/dev/null 2>&1; then
+                if [ -x "$WORKSPACE_ROOT/scripts/autonomous-compiler-healer.sh" ] || [ -f "$WORKSPACE_ROOT/scripts/autonomous-compiler-healer.sh" ]; then
+                    bash "$WORKSPACE_ROOT/scripts/autonomous-compiler-healer.sh" --security-incident '{"component":"build-hygiene","incident_type":"workspace_compile_failure","severity":"WARN","reason":"self-heal-build cargo check failed"}' --workspace "$WORKSPACE_ROOT" || true
+                    bash "$WORKSPACE_ROOT/scripts/autonomous-compiler-healer.sh" --llm-heal --workspace "$WORKSPACE_ROOT" || true
+                fi
+            fi
+        fi
         ;;
     clean-cache)
         clean_volatile_cache

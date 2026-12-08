@@ -239,10 +239,20 @@ pub const COCKPIT_WASM_HOST_HTML: &str = r#"<!DOCTYPE html>
 /// Executes `COCKPIT_WASM_BYTES` directly via `wasmtime` to verify linear-memory C-ABI
 /// roundtrip and render a real live HTML/SVG cockpit panel server-side.
 pub fn execute_cockpit_wasm_render(snapshot_json: &str) -> std::result::Result<(u32, String), String> {
-    let engine = wasmtime::Engine::default();
+    let mut config = wasmtime::Config::new();
+    config.consume_fuel(true);
+    config.wasm_memory64(false);
+    config.max_wasm_stack(512 * 1024);
+    let engine = wasmtime::Engine::new(&config)
+        .map_err(|e| format!("Failed initializing hardened cockpit Wasmtime engine: {}", e))?;
     let module = wasmtime::Module::new(&engine, COCKPIT_WASM_BYTES)
         .map_err(|e| format!("Failed compiling hgb_cockpit_wasm.wasm: {}", e))?;
-    let mut store = wasmtime::Store::new(&engine, ());
+    let limits = wasmtime::StoreLimitsBuilder::new()
+        .memory_size(32 * 1024 * 1024)
+        .build();
+    let mut store = wasmtime::Store::new(&engine, limits);
+    store.limiter(|lim| lim);
+    let _ = store.set_fuel(10_000_000);
     let instance = wasmtime::Instance::new(&mut store, &module, &[])
         .map_err(|e| format!("Failed instantiating hgb_cockpit_wasm.wasm: {}", e))?;
 

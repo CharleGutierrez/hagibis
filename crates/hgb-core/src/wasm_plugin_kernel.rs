@@ -34,6 +34,7 @@ pub struct WasmPluginHostState {
     pub fuel_limit: u64,
     pub logs: Vec<String>,
     pub memory_kv: HashMap<String, String>,
+    pub limits: StoreLimits,
 }
 
 /// Instance of a loaded sandboxed WebAssembly tool plugin
@@ -52,6 +53,8 @@ impl WasmPluginInstance {
 
         let mut config = Config::new();
         config.consume_fuel(true);
+        config.wasm_memory64(false);
+        config.max_wasm_stack(512 * 1024);
 
         let engine = Engine::new(&config).map_err(|e| {
             HgbError::Execution(format!("Failed to initialize Wasmtime engine: {}", e))
@@ -96,14 +99,19 @@ impl WasmPluginInstance {
 
     /// Execute the WASM plugin in a fresh, isolated sandbox store with fuel limits
     pub fn execute(&self, arguments: &serde_json::Value) -> Result<serde_json::Value> {
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(16 * 1024 * 1024)
+            .build();
         let mut store = Store::new(
             &self.engine,
             WasmPluginHostState {
                 fuel_limit: 10_000_000, // 10M instructions max
                 logs: Vec::new(),
                 memory_kv: HashMap::new(),
+                limits,
             },
         );
+        store.limiter(|s| &mut s.limits);
 
         // Add 10M fuel units
         store.set_fuel(10_000_000).map_err(|e| {

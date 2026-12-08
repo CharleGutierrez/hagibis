@@ -154,6 +154,9 @@ pub struct TenantSandboxPolicy {
     pub allow_private_loopback: bool,
     pub allowed_env_vars: HashMap<String, String>,
     pub capability_token_ids: Vec<u64>,
+    /// When true, fails closed if no capability token IDs are attached to this policy.
+    #[serde(default)]
+    pub require_capability_tokens: bool,
 }
 
 impl TenantSandboxPolicy {
@@ -168,7 +171,23 @@ impl TenantSandboxPolicy {
             allow_private_loopback: false,
             allowed_env_vars: HashMap::new(),
             capability_token_ids: Vec::new(),
+            require_capability_tokens: false,
         }
+    }
+
+    /// Preset strict zero-trust policy requiring explicit capability tokens and tighter limits.
+    pub fn zero_trust_strict(tenant_id: impl Into<String>) -> Self {
+        let mut policy = Self::new(tenant_id);
+        policy.max_memory_bytes = 8 * 1024 * 1024;
+        policy.max_fuel = 5_000_000;
+        policy.max_wall_time_ms = 1_000;
+        policy.require_capability_tokens = true;
+        policy
+    }
+
+    pub fn with_require_capability_tokens(mut self, require: bool) -> Self {
+        self.require_capability_tokens = require;
+        self
     }
 
     pub fn with_max_memory_bytes(mut self, max_memory_bytes: usize) -> Self {
@@ -777,6 +796,14 @@ impl TenantStoreState {
 
     fn verify_active_tokens(&mut self, capability: &str, target: &str) -> Result<(), i32> {
         let token_ids = self.policy.capability_token_ids.clone();
+        if self.policy.require_capability_tokens && token_ids.is_empty() {
+            self.record_denied(
+                capability,
+                target,
+                "Strict zero-trust policy requires at least one valid capability token",
+            );
+            return Err(CAP_ERR_DENIED);
+        }
         for tid in token_ids {
             if self.cap_mgr.assert_capability_valid(tid).is_err() {
                 self.record_denied(

@@ -277,6 +277,7 @@ impl McpSseServer {
         Router::new()
             .merge(protected_routes)
             .route("/status", get(handle_status))
+            .route("/api/v1/alerts", post(handle_security_alert))
             .with_state(state)
     }
 
@@ -1220,6 +1221,45 @@ async fn handle_status(State(state): State<Arc<McpSseState>>) -> impl IntoRespon
         tools_count,
     };
     Json(status)
+}
+
+/// POST /api/v1/alerts - Receive Purple Team / healer security alert telemetry
+async fn handle_security_alert(
+    State(state): State<Arc<McpSseState>>,
+    Json(mut payload): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    if !payload.is_object() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "alert payload must be a JSON object" })),
+        );
+    }
+    if let Some(obj) = payload.as_object_mut() {
+        obj.entry("event_type")
+            .or_insert_with(|| serde_json::json!("security_incident_event"));
+    }
+
+    let sink_path = std::env::var("HGB_OTEL_SINK")
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| state.workspace_root.join(".hgb").join("security_alerts.jsonl"));
+    if let Some(parent) = sink_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&sink_path)
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "{}", payload);
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "sink_path": sink_path.display().to_string() })),
+    )
 }
 
 #[cfg(test)]

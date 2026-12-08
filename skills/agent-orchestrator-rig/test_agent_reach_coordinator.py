@@ -10,6 +10,7 @@ if str(_DIR) not in sys.path:
     sys.path.insert(0, str(_DIR))
 
 from agent_reach_coordinator import (
+    AdversarialAttackSimulator,
     AgentReachCoordinator,
     AgentReachTcpWorker,
     Ed25519KeyPair,
@@ -112,6 +113,13 @@ class TestAgentReachCoordinator(unittest.TestCase):
             w1.shutdown()
             w2.shutdown()
             w3.shutdown()
+
+    def test_adversarial_attack_path_simulations(self) -> None:
+        sim = AdversarialAttackSimulator()
+        report = sim.run_all_simulations()
+        self.assertTrue(report["all_blocked"], f"Adversarial scenario bypassed shield: {report}")
+        for name, ok in report["scenarios"].items():
+            self.assertTrue(ok, f"Attack path failed defense check: {name}")
 
 
 if __name__ == "__main__":

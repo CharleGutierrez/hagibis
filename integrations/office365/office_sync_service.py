@@ -58,6 +58,7 @@ from integrations.office365.offline_resilience import (  # noqa: E402
     ReplaySummary,
 )
 from integrations.otel_sink_daemon import OtelSinkDaemon, OtelSinkDaemonConfig  # noqa: E402
+from integrations.security_sandbox_guard import run_confined_subprocess  # noqa: E402
 
 OFFICE_LANCE_PARTITION = "office365_docs"
 OFFICE_VECTOR_DIM = 32
@@ -489,7 +490,12 @@ class Office365SyncService:
             "HGB_CB_REGISTRY": str(self.governor.registry_path),
             "WORKSPACE_ROOT": str(_REPO_ROOT),
         }
-        return subprocess.run(args, env=env, capture_output=True, text=True, timeout=15)
+        return run_confined_subprocess(
+            args,
+            env=env,
+            timeout=15.0,
+            enforce_seccomp=False,
+        )
 
     def close(self) -> None:
         self.queue.close()

@@ -33,6 +33,7 @@ from kernels.ast_weight_compiler import (
     eval_weight_tensor_healing_impl,
     quantized_match_top_k_impl,
     canonical_abi_eval_i8_zero_copy_impl,
+    verify_ast_weights_checksum_impl,
 )
 
 comptime ImmOrigin = ImmUntrackedOrigin
@@ -351,6 +352,26 @@ def hgb_mojo_canonical_abi_eval_i8_zero_copy(
         dim,
         out_best_idx,
         out_best_score,
+    )
+
+
+@export("hgb_mojo_ast_weights_verify_checksum")
+def hgb_mojo_ast_weights_verify_checksum(
+    quantized_weights: Pointer[Int8, ImmOrigin],
+    scales: Pointer[Float32, ImmOrigin],
+    num_patterns: Int,
+    dim: Int,
+    expected_checksum: UInt64,
+    out_computed_checksum: Pointer[UInt64, MutOrigin],
+) abi("C") -> Int32:
+    """C-ABI Export: Verifies FNV-1a HGWT integrity checksum for compiled AST weight tensors."""
+    return verify_ast_weights_checksum_impl(
+        quantized_weights,
+        scales,
+        num_patterns,
+        dim,
+        expected_checksum,
+        out_computed_checksum,
     )
 
 

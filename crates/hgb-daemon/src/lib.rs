@@ -1079,3 +1079,11 @@ pub use enterprise_otel_sink_bridge::{
     SpoolFlushReport, SysfsThermalZone, UnifiedSinkDispatchReceipt,
     DEFAULT_HMAC_HEADER_NAME, DEFAULT_OTEL_SPOOL_DB_FILENAME,
 };
+
+// Purple Team Cyber-Resilience Controller & Telemetry Bridge
+pub mod purple_team_security;
+pub use purple_team_security::{
+    spawn_background_security_monitor, AppSecAuditHttpRequest, ExternalSecurityAlertRequest,
+    PurpleTeamSecurityController, PurpleTeamSecurityStatus, SecurityAnomalyEvaluationReceipt,
+    SecurityAnomalyEvaluationRequest, SecurityIncidentRecord,
+};

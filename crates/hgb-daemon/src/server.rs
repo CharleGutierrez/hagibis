@@ -1158,7 +1158,11 @@ impl HagibisDaemon {
 
         // Start Autonomous Telemetry & Closed-Loop Self-Healing Watchdog
         let _telemetry_watchdog_handle = self.state.governor_watchdog.start_autonomous_telemetry_loop(std::time::Duration::from_secs(5));
-        println!("🛡️ Unified Autonomous Telemetry & Self-Healing Watchdog active");
+        let _purple_security_handle = crate::purple_team_security::spawn_background_security_monitor(
+            Arc::clone(&self.state.enterprise_control),
+            std::time::Duration::from_secs(5),
+        );
+        println!("🛡️ Unified Autonomous Telemetry, Self-Healing Watchdog & Purple Team Monitor active");
 
         // Start Pillar 2: Autonomous Self-Profiling & PGO Feedback Loop Engine
         let _pgo_loop_handle = Arc::clone(&self.state.pgo_feedback).start_monitoring_loop(std::time::Duration::from_secs(5));
@@ -3488,18 +3492,32 @@ impl HagibisDaemon {
                 let report = hgb_core::AntiPlaceboGatekeeper::audit_tests(&source_code, &test_code);
                 HgbResponse::AntiPlaceboAuditResult(report)
             }
-            // 63. Circular Loop Circuit Breaker & Anti-Thrashing Gate
+            // 63. Circular Loop Circuit Breaker & Anti-Thrashing Gate (Stateful PID Governor + AppSec + OTel)
             HgbRequest::CircuitBreakerCheck { turn_number, files, error_output, intent } => {
-                let mut breaker = hgb_core::CircularCircuitBreaker::new(5, 3);
                 let files_ref: Vec<(&str, &str)> = files.iter().map(|(p, c)| (p.as_str(), c.as_str())).collect();
-                match breaker.record_and_evaluate(turn_number, &files_ref, error_output.as_deref(), &intent) {
+                match state
+                    .enterprise_control
+                    .purple_security
+                    .evaluate_daemon_request(
+                        "__daemon_uds_agent__",
+                        turn_number,
+                        &files_ref,
+                        error_output.as_deref(),
+                        &intent,
+                    )
+                    .await
+                {
                     Ok(rep) => HgbResponse::CircuitBreakerResult(rep),
                     Err(e) => HgbResponse::Error(format!("Circuit breaker error: {}", e)),
                 }
             }
             // 64. Autonomous AppSec Sentinel & Pre-Apply Vulnerability Gate
             HgbRequest::AppSecAudit { file_path, content } => {
-                let rep = hgb_core::AppSecSentinel::audit_content(&file_path, &content);
+                let rep = state
+                    .enterprise_control
+                    .purple_security
+                    .audit_code(&file_path, &content)
+                    .await;
                 HgbResponse::AppSecAuditResult(rep)
             }
             // 65. Cognitive Walkthrough & Invariant Diff Explainer

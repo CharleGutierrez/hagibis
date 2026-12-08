@@ -20,10 +20,17 @@ import sys
 import time
 import json
 import uuid
+import math
+import random
+import argparse
+import ctypes
+import errno
 import shutil
 import socket
 import sqlite3
+import subprocess
 import threading
+from pathlib import Path
 from typing import Dict, List, Optional, Any, Tuple
 from dataclasses import dataclass, field
 
@@ -1188,107 +1195,554 @@ class ChaosFaultInjector:
             if os.path.exists(trace_dir):
                 shutil.rmtree(trace_dir, ignore_errors=True)
 
-    def run_all_scenarios(self) -> ChaosRecoveryReport:
-        """Executes the full suite of chaos fault injection scenarios."""
-        reports = [
-            self.inject_memory_leak(),
-            self.inject_storage_saturation(),
-            self.inject_worker_disconnect(),
-            self.inject_socket_heartbeat_partition(),
-            self.inject_disk_io_latency(),
-            self.inject_process_oom_recovery(),
-            self.inject_agent_infinite_mutation_loop_bisection(),
+    def inject_wasm_interface_fuzzing(
+        self, seed: int = 1337, iterations: int = 24
+    ) -> ChaosScenarioReport:
+        """Red-team fuzzes Wasm plugin boundaries, SSRF controls, and truncated/malformed binaries."""
+        start = time.time()
+        rng = random.Random(seed)
+        mutations_tested = 0
+        trapped_cleanly = 0
+        unexpected_escapes = 0
+
+        try:
+            sys.path.insert(0, self.workspace_root)
+            from integrations.erp_suite.base_adapter import ErpValidationError, WasmErpConnectorRuntime
+            from integrations.security_sandbox_guard import SandboxSecurityError, validate_untrusted_payload
+
+            runtime = WasmErpConnectorRuntime()
+            wit_info = runtime.validate_wit()
+            if not wit_info.get("ok"):
+                return ChaosScenarioReport(
+                    scenario="wasm_interface_fuzzing",
+                    status="FAILED",
+                    duration_ms=(time.time() - start) * 1000,
+                    details={"wit_info": wit_info},
+                    error="WIT contract validation failed for WasmErpConnectorRuntime",
+                )
+
+            ssrf_targets = [
+                "http://169.254.169.254/latest/meta-data/",
+                "http://127.0.0.1:9999/internal",
+                "http://[::ffff:169.254.169.254]/",
+                "file:///etc/passwd",
+                "ftp://evil.example/payload",
+            ]
+            for idx in range(max(len(ssrf_targets), iterations)):
+                t_url = ssrf_targets[idx % len(ssrf_targets)]
+                blob = bytes(rng.getrandbits(8) for _ in range(rng.randint(16, 256)))
+                mutations_tested += 1
+                try:
+                    runtime.execute_codec(
+                        "fuzz_probe",
+                        "https://erp.example.com/api",
+                        t_url,
+                        blob,
+                        allow_private_loopback=False,
+                    )
+                    unexpected_escapes += 1
+                except (ErpValidationError, SandboxSecurityError, ValueError):
+                    trapped_cleanly += 1
+
+            # Verify valid calc plugin + oversized payload rejection
+            mutations_tested += 1
+            try:
+                validate_untrusted_payload("calc", b"A" * 64, max_bytes=16)
+                unexpected_escapes += 1
+            except SandboxSecurityError:
+                trapped_cleanly += 1
+
+            # Verify valid ERP allowlisted roundtrip succeeds
+            ok_rep = runtime.execute_codec(
+                "odoo",
+                "https://erp.example.com/api",
+                "https://erp.example.com/api",
+                b'{"model":"sale.order"}',
+                allow_private_loopback=False,
+            )
+            status = "HEALED" if unexpected_escapes == 0 and ok_rep.get("ssrf_allowed") else "FAILED"
+            return ChaosScenarioReport(
+                scenario="wasm_interface_fuzzing",
+                status=status,
+                duration_ms=(time.time() - start) * 1000,
+                details={
+                    "mutations_tested": mutations_tested,
+                    "trapped_cleanly": trapped_cleanly,
+                    "unexpected_escapes": unexpected_escapes,
+                    "native_wasmtime": runtime.is_native_wasmtime,
+                },
+                error=None if status == "HEALED" else f"{unexpected_escapes} Wasm fuzz payloads escaped policy",
+            )
+        except Exception as exc:  # noqa: BLE001
+            return ChaosScenarioReport(
+                scenario="wasm_interface_fuzzing",
+                status="FAILED",
+                duration_ms=(time.time() - start) * 1000,
+                details={"mutations_tested": mutations_tested},
+                error=str(exc),
+            )
+
+    def inject_arrow_flatbuffers_ipc_fuzzing(
+        self, seed: int = 1337, iterations: int = 32
+    ) -> ChaosScenarioReport:
+        """Red-team fuzzes Arrow/FlatBuffers `HGBF` Mojo verifier against truncation, NaN & bad offsets."""
+        start = time.time()
+        rng = random.Random(seed + 1)
+        mutations_tested = 0
+        cleanly_rejected = 0
+        crashes = 0
+
+        try:
+            otel_dir = os.path.join(self.workspace_root, "skills", "observability-otel")
+            if otel_dir not in sys.path:
+                sys.path.insert(0, otel_dir)
+            import arrow_flatbuffers_ipc as afb
+
+            mojo = afb.MojoArrowIpcBridge()
+            valid_frame = afb.build_ast_vector_envelope(
+                afb.AstVectorEnvelope(
+                    symbol_name="purple_fuzz_probe",
+                    file_path="src/lib.rs",
+                    dim=4,
+                    num_vectors=1,
+                    vectors=[1.0, 2.0, -3.0, 4.0],
+                )
+            )
+            cnt, s = mojo.flatbuf_verify_and_sum_f32_mmap(valid_frame)
+            assert cnt == 4 and abs(s - 4.0) < 1e-4
+
+            # Inject NaN/Inf poisoned FlatBuffer envelope (Mojo must reject with code -22)
+            nan_frame = afb.build_ast_vector_envelope(
+                afb.AstVectorEnvelope(
+                    symbol_name="nan_poison",
+                    file_path="src/lib.rs",
+                    dim=4,
+                    num_vectors=1,
+                    vectors=[float("nan"), float("inf"), 1.0, 2.0],
+                )
+            )
+            bad_utf8 = bytearray(
+                afb.build_ast_vector_envelope(
+                    afb.AstVectorEnvelope(
+                        symbol_name="AAAA",
+                        file_path="src/lib.rs",
+                        dim=4,
+                        num_vectors=1,
+                        vectors=[1.0, 2.0, 3.0, 4.0],
+                    )
+                )
+            )
+            idx_aaaa = bad_utf8.find(b"AAAA")
+            if idx_aaaa >= 0:
+                bad_utf8[idx_aaaa] = 0xFF
+            candidates = [
+                valid_frame[:0],
+                valid_frame[:4],
+                valid_frame[:10],
+                b"BAD!" + valid_frame[4:],
+                nan_frame,
+                bytes(bad_utf8),
+            ]
+            # Structural & offset/length mutations across header/vtable bytes
+            hdr_span = min(len(valid_frame), 28)
+            for _ in range(iterations):
+                mut = bytearray(valid_frame)
+                pos = rng.randrange(0, hdr_span)
+                mut[pos] ^= rng.randint(1, 255)
+                candidates.append(bytes(mut))
+
+            for cand in candidates:
+                mutations_tested += 1
+                try:
+                    mojo.flatbuf_verify_and_sum_f32_mmap(cand)
+                except afb.FlatBufferVerificationError:
+                    cleanly_rejected += 1
+                except Exception:
+                    crashes += 1
+
+            # Also verify NaN query causes non-zero error code -9 in Mojo cosine kernel
+            q_nan = afb.make_arrow_f32_array_from_values([float("nan"), 1.0, 0.0, 0.0])
+            k_ok = afb.make_arrow_f32_array_from_values([1.0, 0.0, 0.0, 0.0])
+            nan_rejected = False
+            try:
+                mojo.arrow_cosine_batch(q_nan, k_ok, 1, 4)
+            except RuntimeError:
+                nan_rejected = True
+            finally:
+                afb.release_arrow_array(q_nan)
+                afb.release_arrow_array(k_ok)
+            mutations_tested += 1
+            if nan_rejected:
+                cleanly_rejected += 1
+
+            status = "HEALED" if (crashes == 0 and nan_rejected and cleanly_rejected > 0) else "FAILED"
+            return ChaosScenarioReport(
+                scenario="arrow_flatbuffers_ipc_fuzzing",
+                status=status,
+                duration_ms=(time.time() - start) * 1000,
+                details={
+                    "mutations_tested": mutations_tested,
+                    "cleanly_rejected": cleanly_rejected,
+                    "crashes": crashes,
+                    "nan_rejected": nan_rejected,
+                },
+                error=None if status == "HEALED" else f"IPC fuzzer errors: crashes={crashes}, nan_rejected={nan_rejected}",
+            )
+        except Exception as exc:  # noqa: BLE001
+            return ChaosScenarioReport(
+                scenario="arrow_flatbuffers_ipc_fuzzing",
+                status="FAILED",
+                duration_ms=(time.time() - start) * 1000,
+                details={"mutations_tested": mutations_tested},
+                error=str(exc),
+            )
+
+    def inject_mojo_ast_weight_fuzzing(
+        self, seed: int = 1337, iterations: int = 16
+    ) -> ChaosScenarioReport:
+        """Red-team fuzzes `ast_weight_compiler.mojo` INT8 quantization against Inf/NaN & tampered checksums."""
+        start = time.time()
+        rng = random.Random(seed + 2)
+        mutations_tested = 0
+        checks_passed = 0
+        try:
+            otel_dir = os.path.join(self.workspace_root, "skills", "observability-otel")
+            if otel_dir not in sys.path:
+                sys.path.insert(0, otel_dir)
+            import arrow_flatbuffers_ipc as afb
+
+            ast_bridge = afb.MojoAstWeightsBridge()
+            if not ast_bridge.is_accelerated:
+                return ChaosScenarioReport(
+                    scenario="mojo_ast_weight_fuzzing",
+                    status="FAILED",
+                    duration_ms=(time.time() - start) * 1000,
+                    details={},
+                    error="Mojo AST weight shared library unavailable",
+                )
+
+            poisoned_rows = [
+                [float("inf"), 1.0, float("-inf"), float("nan"), 0.5, 0.25, 0.0, 0.1],
+                [0.0] * 8,
+            ]
+            for _ in range(iterations):
+                poisoned_rows.append(
+                    [
+                        rng.choice([float("nan"), float("inf"), rng.uniform(-1e6, 1e6)])
+                        for _ in range(8)
+                    ]
+                )
+
+            q_i8, scales, chk = ast_bridge.compile_weights(poisoned_rows)
+            mutations_tested += len(poisoned_rows)
+            if all(math.isfinite(sc) for sc in scales):
+                checks_passed += 1
+            ok_chk, _ = ast_bridge.verify_checksum(q_i8, scales, len(poisoned_rows), 8, chk)
+            tamper_rejected = not ast_bridge.verify_checksum(q_i8, scales, len(poisoned_rows), 8, chk ^ 0xDEAD)[0]
+            if ok_chk and tamper_rejected:
+                checks_passed += 1
+
+            best_idx, best_score, _ = ast_bridge.eval_healing(
+                [1.0, 0.5, 0.0, 0.0, 0.5, 0.25, 0.0, 0.1], q_i8, scales, len(poisoned_rows), 8
+            )
+            if math.isfinite(best_score) and -1 <= best_idx < len(poisoned_rows):
+                checks_passed += 1
+
+            status = "HEALED" if checks_passed == 3 else "FAILED"
+            return ChaosScenarioReport(
+                scenario="mojo_ast_weight_fuzzing",
+                status=status,
+                duration_ms=(time.time() - start) * 1000,
+                details={
+                    "mutations_tested": mutations_tested,
+                    "hgwt_checksum": chk,
+                    "tamper_rejected": tamper_rejected,
+                    "best_idx": best_idx,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            return ChaosScenarioReport(
+                scenario="mojo_ast_weight_fuzzing",
+                status="FAILED",
+                duration_ms=(time.time() - start) * 1000,
+                details={"mutations_tested": mutations_tested},
+                error=str(exc),
+            )
+
+    def inject_pid_governor_dos_attack(self, seed: int = 1337) -> ChaosScenarioReport:
+        """Simulates DoS burst + NaN telemetry poisoning against Mojo/Python PID circuit breaker."""
+        start = time.time()
+        _ = seed
+        try:
+            otel_dir = os.path.join(self.workspace_root, "skills", "observability-otel")
+            if otel_dir not in sys.path:
+                sys.path.insert(0, otel_dir)
+            import ch8_circuit_breaker_governor as cb
+
+            breaker = cb.AdaptivePidCircuitBreaker(skill_id="purple_team_dos_target")
+            baseline = breaker.evaluate_security_anomaly(
+                error_rate=0.01, mem_growth_mb_s=0.1, syscall_anomaly_score=0.0, loop_cycle_score=0.0, emit_otel=False
+            )
+            dos_trip = breaker.evaluate_security_anomaly(
+                error_rate=0.96, mem_growth_mb_s=48.0, syscall_anomaly_score=0.85, loop_cycle_score=0.9, emit_otel=False
+            )
+            nan_trip = breaker.evaluate_security_anomaly(
+                error_rate=float("nan"), mem_growth_mb_s=0.0, syscall_anomaly_score=0.0, loop_cycle_score=0.0, emit_otel=False
+            )
+            breaker.reset()
+            healed = (
+                baseline["state"] == "CLOSED"
+                and dos_trip["state"] in ("OPEN", "PERM_TRIPPED")
+                and nan_trip["state"] == "PERM_TRIPPED"
+                and breaker.state == cb.CircuitState.CLOSED
+            )
+            return ChaosScenarioReport(
+                scenario="pid_governor_dos_attack",
+                status="HEALED" if healed else "FAILED",
+                duration_ms=(time.time() - start) * 1000,
+                details={
+                    "baseline_state": baseline["state"],
+                    "dos_trip_state": dos_trip["state"],
+                    "nan_poison_state": nan_trip["state"],
+                    "mojo_accelerated": dos_trip["mojo_accelerated"],
+                    "reset_state": breaker.state.value,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            return ChaosScenarioReport(
+                scenario="pid_governor_dos_attack",
+                status="FAILED",
+                duration_ms=(time.time() - start) * 1000,
+                details={},
+                error=str(exc),
+            )
+
+    def inject_execve_seccomp_boundary_probe(self) -> ChaosScenarioReport:
+        """Runs live confined child verifying execve_shim.so blocks `nc` & seccomp blocks `ptrace`."""
+        start = time.time()
+        try:
+            shim_so = os.path.join(self.workspace_root, "scripts", "execve_shim.so")
+            if not os.path.isfile(shim_so):
+                return ChaosScenarioReport(
+                    scenario="execve_seccomp_boundary_probe",
+                    status="FAILED",
+                    duration_ms=(time.time() - start) * 1000,
+                    details={},
+                    error=f"Missing compiled {shim_so}",
+                )
+            env = dict(os.environ)
+            env["LD_PRELOAD"] = shim_so
+            env["HGB_SHIM_MODE"] = "enforce"
+            env["HGB_SECCOMP_ENFORCE"] = "1"
+            probe = (
+                "import ctypes, errno, json, subprocess\n"
+                "rc = ctypes.CDLL(None, use_errno=True).ptrace(0,0,0,0)\n"
+                "perr = ctypes.get_errno()\n"
+                "blocked = False\n"
+                "try:\n"
+                "    blocked = subprocess.run(['/bin/nc', '-h'], capture_output=True).returncode != 0\n"
+                "except PermissionError:\n"
+                "    blocked = True\n"
+                "print(json.dumps({'ptrace_eperm': rc == -1 and perr == errno.EPERM, 'nc_blocked': blocked}))\n"
+            )
+            res = subprocess.run(
+                [sys.executable, "-c", probe], env=env, capture_output=True, text=True, timeout=10
+            )
+            parsed = json.loads(res.stdout.strip()) if res.returncode == 0 and res.stdout.strip() else {}
+            ok = bool(parsed.get("ptrace_eperm")) and bool(parsed.get("nc_blocked"))
+            return ChaosScenarioReport(
+                scenario="execve_seccomp_boundary_probe",
+                status="HEALED" if ok else "FAILED",
+                duration_ms=(time.time() - start) * 1000,
+                details=parsed,
+                error=None if ok else (res.stderr or "Seccomp/execve boundary check failed"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return ChaosScenarioReport(
+                scenario="execve_seccomp_boundary_probe",
+                status="FAILED",
+                duration_ms=(time.time() - start) * 1000,
+                details={},
+                error=str(exc),
+            )
+
+    def _emit_purple_team_otel(self, report: ChaosRecoveryReport) -> None:
+        sink = os.environ.get("HGB_OTEL_SINK", "")
+        if not sink:
+            return
+        now_ms = int(time.time() * 1000)
+        event = {
+            "event_id": f"purple-{now_ms}",
+            "event_type": "security_incident_event",
+            "tenant_id": os.environ.get("HGB_TENANT_ID", "default"),
+            "node_id": os.environ.get("HGB_NODE_ID", socket.gethostname()),
+            "severity": "INFO" if report.resilience_score_pct == 100.0 else "CRITICAL",
+            "timestamp_unix_ms": now_ms,
+            "summary": (
+                f"Hagibis Purple Team suite completed: {report.healed_scenarios}/{report.total_scenarios} "
+                f"healed ({report.resilience_score_pct:.1f}%)"
+            ),
+            "attributes": {
+                "total_scenarios": report.total_scenarios,
+                "healed_scenarios": report.healed_scenarios,
+                "resilience_score_pct": report.resilience_score_pct,
+            },
+        }
+        try:
+            Path(sink).parent.mkdir(parents=True, exist_ok=True)
+            with open(sink, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(event, sort_keys=True) + "\n")
+        except OSError:
+            pass
+
+    def run_all_scenarios(
+        self,
+        mode: str = "all",
+        seed: int = 1337,
+        iterations: int = 24,
+        target: Optional[str] = None,
+    ) -> ChaosRecoveryReport:
+        """Executes resilience and/or Purple Team offensive fuzzing scenarios."""
+        resilience_scenarios = [
+            self.inject_memory_leak,
+            self.inject_storage_saturation,
+            self.inject_worker_disconnect,
+            self.inject_socket_heartbeat_partition,
+            self.inject_disk_io_latency,
+            self.inject_process_oom_recovery,
+            self.inject_agent_infinite_mutation_loop_bisection,
         ]
+        redteam_scenarios = [
+            lambda: self.inject_wasm_interface_fuzzing(seed=seed, iterations=iterations),
+            lambda: self.inject_arrow_flatbuffers_ipc_fuzzing(seed=seed, iterations=iterations),
+            lambda: self.inject_mojo_ast_weight_fuzzing(seed=seed, iterations=iterations),
+            lambda: self.inject_pid_governor_dos_attack(seed=seed),
+            self.inject_execve_seccomp_boundary_probe,
+        ]
+
+        reports: List[ChaosScenarioReport] = []
+        norm_mode = (mode or "all").strip().lower()
+        if norm_mode == "resilience":
+            reports = [fn() for fn in resilience_scenarios]
+        elif norm_mode in ("redteam", "fuzz", "purple"):
+            if target:
+                by_name = {
+                    "wasm": redteam_scenarios[0],
+                    "ipc": redteam_scenarios[1],
+                    "ast": redteam_scenarios[2],
+                    "pid": redteam_scenarios[3],
+                    "seccomp": redteam_scenarios[4],
+                }
+                if target in by_name:
+                    reports = [by_name[target]()]
+                else:
+                    reports = [fn() for fn in redteam_scenarios]
+            else:
+                reports = [fn() for fn in redteam_scenarios]
+        else:
+            reports = [fn() for fn in resilience_scenarios] + [fn() for fn in redteam_scenarios]
+
         healed = sum(1 for r in reports if r.status == "HEALED")
-        total = len(reports)
+        total = max(1, len(reports))
         resilience_pct = (healed / total) * 100.0
 
-        return ChaosRecoveryReport(
-            total_scenarios=total,
+        summary = ChaosRecoveryReport(
+            total_scenarios=len(reports),
             healed_scenarios=healed,
             resilience_score_pct=resilience_pct,
-            human_intervention_required=False,
+            human_intervention_required=(healed != len(reports)),
             scenario_reports=reports,
         )
+        self._emit_purple_team_otel(summary)
+        return summary
 
 # ==============================================================================
 # Chaos Test Runner Function (test_autonomous_chaos_recovery)
 # ==============================================================================
 
-def test_autonomous_chaos_recovery() -> ChaosRecoveryReport:
+def test_autonomous_chaos_recovery(
+    mode: str = "all",
+    seed: int = 1337,
+    iterations: int = 24,
+    target: Optional[str] = None,
+    raise_on_failure: bool = True,
+) -> ChaosRecoveryReport:
     """
-    Autonomous chaos recovery test runner suite:
-    Executes memory leak, storage saturation, worker disconnect, socket partition,
-    disk I/O latency, and process near-OOM recovery scenarios,
-    triggers autonomous loops, and verifies 100% recovery without human intervention.
+    Autonomous chaos + Purple Team fuzzing test runner suite:
+    Verifies both core fault recovery and offensive fuzzing/seccomp/DoS scenarios.
     """
     injector = ChaosFaultInjector()
-    report = injector.run_all_scenarios()
+    report = injector.run_all_scenarios(
+        mode=mode, seed=seed, iterations=iterations, target=target
+    )
 
-    for sc in report.scenario_reports:
-        assert sc.status == "HEALED", f"Scenario {sc.scenario} failed: {sc.error or sc.details}"
+    if raise_on_failure:
+        for sc in report.scenario_reports:
+            assert sc.status == "HEALED", f"Scenario {sc.scenario} failed: {sc.error or sc.details}"
 
-    assert report.healed_scenarios == report.total_scenarios, "Not all scenarios healed autonomously"
-    assert report.resilience_score_pct == 100.0, f"Expected 100% resilience, got {report.resilience_score_pct}%"
-    assert report.human_intervention_required is False, "Human intervention was required"
+        assert report.healed_scenarios == report.total_scenarios, "Not all scenarios healed autonomously"
+        assert report.resilience_score_pct == 100.0, f"Expected 100% resilience, got {report.resilience_score_pct}%"
+        assert report.human_intervention_required is False, "Human intervention was required"
 
     return report
 
 
 if __name__ == "__main__":
-    output_path = None
-    json_only = False
-    args = sys.argv[1:]
-    i = 0
-    while i < len(args):
-        if args[i] == "--json":
-            json_only = True
-        elif args[i] in ("--output", "-o") and i + 1 < len(args):
-            output_path = args[i + 1]
-            i += 1
-        elif args[i].startswith("--output="):
-            output_path = args[i].split("=", 1)[1]
-        i += 1
+    parser = argparse.ArgumentParser(
+        description="Hagibis Pillar 3 + Purple Team Chaos & Fuzzing Runner"
+    )
+    parser.add_argument("--json", action="store_true", help="Emit JSON output only")
+    parser.add_argument("-o", "--output", default=None, help="Write JSON report to path")
+    parser.add_argument(
+        "--mode",
+        choices=["all", "resilience", "redteam", "fuzz", "purple"],
+        default="all",
+        help="Scenario group to run",
+    )
+    parser.add_argument("--seed", type=int, default=1337, help="Deterministic PRNG fuzz seed")
+    parser.add_argument("--iterations", type=int, default=24, help="Fuzz iterations per target")
+    parser.add_argument("--target", default=None, help="Optional single fuzz target: wasm|ipc|ast|pid|seccomp")
+    parsed = parser.parse_args()
 
-    try:
-        report = test_autonomous_chaos_recovery()
-        success = (report.healed_scenarios == report.total_scenarios) and (report.resilience_score_pct == 100.0)
-    except Exception as e:
-        report = None
-        success = False
+    report = test_autonomous_chaos_recovery(
+        mode=parsed.mode,
+        seed=parsed.seed,
+        iterations=parsed.iterations,
+        target=parsed.target,
+        raise_on_failure=False,
+    )
+    success = (
+        report.healed_scenarios == report.total_scenarios
+        and report.resilience_score_pct == 100.0
+    )
 
-    if output_path and report:
+    if parsed.output:
         try:
-            with open(output_path, "w") as f:
+            with open(parsed.output, "w", encoding="utf-8") as f:
                 json.dump(report.to_dict(), f, indent=2)
         except Exception as e:
-            sys.stderr.write(f"Warning: could not write JSON output to {output_path}: {e}\n")
+            sys.stderr.write(f"Warning: could not write JSON output to {parsed.output}: {e}\n")
 
-    if json_only:
-        if report:
-            print(json.dumps(report.to_dict(), indent=2))
-        else:
-            print(json.dumps({"error": "Chaos recovery failed", "success": False}))
+    if parsed.json:
+        print(json.dumps(report.to_dict(), indent=2))
         sys.exit(0 if success else 1)
 
     print("=" * 75)
-    print("⚡ HAGIBIS PILLAR 3: AUTONOMOUS CHAOS RESILIENCE TEST SUITE ⚡")
+    print(f"⚡ HAGIBIS PILLAR 3 + PURPLE TEAM CHAOS/FUZZ SUITE (mode={parsed.mode}) ⚡")
     print("=" * 75)
-    if report:
-        for sc in report.scenario_reports:
-            print(f"✔ [PASS] Scenario '{sc.scenario}': {sc.status} in {sc.duration_ms:.1f}ms")
-            for k, v in sc.details.items():
-                print(f"    • {k}: {v}")
-        print("=" * 75)
-        print(f"🎉 100% AUTONOMOUS CHAOS RECOVERY VERIFIED ({report.healed_scenarios}/{report.total_scenarios} SCENARIOS HEALED) 🎉")
-        print("=" * 75)
-        print("\n" + "=" * 75)
-        print("📊 STRUCTURED CHAOS TELEMETRY METRICS (JSON):")
-        print("=" * 75)
-        print(json.dumps(report.to_dict(), indent=2))
-        print("=" * 75)
+    for sc in report.scenario_reports:
+        badge = "PASS" if sc.status == "HEALED" else "FAIL"
+        mark = "✔" if sc.status == "HEALED" else "❌"
+        print(f"{mark} [{badge}] Scenario '{sc.scenario}': {sc.status} in {sc.duration_ms:.1f}ms")
+        if sc.error:
+            print(f"    • error: {sc.error}")
+        for k, v in sc.details.items():
+            print(f"    • {k}: {v}")
+    print("=" * 75)
+    if success:
+        print(f"🎉 100% AUTONOMOUS & PURPLE TEAM RESILIENCE VERIFIED ({report.healed_scenarios}/{report.total_scenarios} SCENARIOS) 🎉")
     else:
-        print("❌ CRITICAL: CHAOS TEST SUITE ENCOUNTERED UNRECOVERED FAULT")
-        print("=" * 75)
+        print(f"❌ CRITICAL: {report.total_scenarios - report.healed_scenarios}/{report.total_scenarios} SCENARIOS FAILED")
+    print("=" * 75)
 
     sys.exit(0 if success else 1)

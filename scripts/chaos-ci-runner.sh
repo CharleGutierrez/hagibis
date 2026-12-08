@@ -25,6 +25,25 @@ NC='\033[0m' # No Color
 
 # SLA threshold in milliseconds (default: 5000ms per scenario)
 SLA_MAX_MS="${CHAOS_SLA_MS:-5000}"
+CHAOS_MODE="all"
+CHAOS_SEED="1337"
+CHAOS_ITERATIONS="24"
+CHAOS_TARGET=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --mode) CHAOS_MODE="$2"; shift 2 ;;
+        --seed) CHAOS_SEED="$2"; shift 2 ;;
+        --iterations) CHAOS_ITERATIONS="$2"; shift 2 ;;
+        --target) CHAOS_TARGET="$2"; shift 2 ;;
+        --sla-ms) SLA_MAX_MS="$2"; shift 2 ;;
+        --help|-h)
+            echo "Usage: $0 [--mode all|resilience|redteam|fuzz] [--seed N] [--iterations N] [--target T] [--sla-ms MS]"
+            exit 0
+            ;;
+        *) shift ;;
+    esac
+done
 
 echo -e "${CYAN}${BOLD}======================================================================${NC}"
 echo -e "${CYAN}${BOLD}⚡ HAGIBIS v1.0 PRODUCTION CHAOS REGRESSION RUNNER ⚡${NC}"
@@ -68,12 +87,17 @@ if [ ! -f "${CHAOS_SCRIPT}" ]; then
     exit 1
 fi
 
-# 3. Execute masterclass chaos injector
-echo -e "${BLUE}⚡ Executing Masterclass Chaos Fault Injector Suite (7 Scenarios)...${NC}\n"
+# 3. Execute masterclass chaos injector + Purple Team fuzzing scenarios
+echo -e "${BLUE}⚡ Executing Chaos & Purple Team Fuzzing Suite (mode=${CHAOS_MODE}, seed=${CHAOS_SEED})...${NC}\n"
 START_TIME_MS=$(python3 -c "import time; print(int(time.time() * 1000))")
 
+INJECTOR_ARGS=(--mode "${CHAOS_MODE}" --seed "${CHAOS_SEED}" --iterations "${CHAOS_ITERATIONS}" --output "${REPORT_JSON}")
+if [ -n "${CHAOS_TARGET}" ]; then
+    INJECTOR_ARGS+=(--target "${CHAOS_TARGET}")
+fi
+
 set +e
-python3 "${CHAOS_SCRIPT}" --output "${REPORT_JSON}"
+python3 "${CHAOS_SCRIPT}" "${INJECTOR_ARGS[@]}"
 INJECTOR_EXIT_CODE=$?
 set -e
 
@@ -146,6 +170,16 @@ for idx, r in enumerate(reports, 1):
         summary = f"Reclaimed {details.get('heap_reclaimed_mb', 0)}MB, {details.get('rehydrated_record_count', 0)} state objs"
     elif sc_name == "agent_infinite_mutation_loop_bisection":
         summary = f"Oscillation isolated at step {details.get('culprit_step')}, rollback verified in {details.get('healing_duration_ms', 0)}ms"
+    elif sc_name == "wasm_interface_fuzzing":
+        summary = f"Wasm fuzz: {details.get('trapped_cleanly', 0)}/{details.get('mutations_tested', 0)} blocked cleanly"
+    elif sc_name == "arrow_flatbuffers_ipc_fuzzing":
+        summary = f"IPC fuzz: {details.get('cleanly_rejected', 0)}/{details.get('mutations_tested', 0)} rejected (nan_rejected={details.get('nan_rejected')})"
+    elif sc_name == "mojo_ast_weight_fuzzing":
+        summary = f"AST weights: {details.get('mutations_tested', 0)} vectors fuzzed, tamper_rejected={details.get('tamper_rejected')}"
+    elif sc_name == "pid_governor_dos_attack":
+        summary = f"PID DoS: {details.get('baseline_state')} -> {details.get('dos_trip_state')}, NaN->{details.get('nan_poison_state')}"
+    elif sc_name == "execve_seccomp_boundary_probe":
+        summary = f"Seccomp EPERM={details.get('ptrace_eperm')}, nc blocked={details.get('nc_blocked')}"
 
     print(f"{idx:>2} | {sc_name:<38} | {status_colored} | {duration:>8.2f} ms | {sla_str:<13} | {summary}")
 
@@ -153,19 +187,21 @@ print("---+----------------------------------------+----------+--------------+--
 print(f" Total Scenarios: {total} | Healed: {healed} | Resilience Score: {resilience_pct:.1f}% | SLA Breaches: {sla_breaches}")
 print("===================================================================================================")
 
-# Validation rules:
-# 1. Injector exit code must be 0
-# 2. Total scenarios must be at least 7
-# 3. All scenarios must be HEALED (resilience_pct == 100.0)
-# 4. Zero SLA breaches (duration < sla_limit)
+chaos_mode = "${CHAOS_MODE}".lower()
+expected_min = 12 if chaos_mode == "all" and not "${CHAOS_TARGET}" else 1
+if chaos_mode == "resilience":
+    expected_min = 7
+elif chaos_mode in ("redteam", "fuzz", "purple") and not "${CHAOS_TARGET}":
+    expected_min = 5
+
 regression_detected = False
 
 if injector_rc != 0:
     print(f"\033[31m✖ REGRESSION: Chaos injector script exited with non-zero code {injector_rc}\033[0m")
     regression_detected = True
 
-if total < 7:
-    print(f"\033[31m✖ REGRESSION: Incomplete test suite execution (expected >=7 scenarios, ran {total})\033[0m")
+if total < expected_min:
+    print(f"\033[31m✖ REGRESSION: Incomplete test suite execution (expected >={expected_min} scenarios, ran {total})\033[0m")
     regression_detected = True
 
 if failed_scenarios > 0 or healed != total or resilience_pct < 100.0:

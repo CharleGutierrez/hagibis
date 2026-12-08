@@ -585,9 +585,12 @@ impl FirecrackerMicroVmRunner {
             code_or_wat.as_bytes().to_vec()
         };
 
-        // Initialize Wasmtime engine with fuel metering
+        // Initialize Wasmtime engine with fuel metering, memory limits, and epoch timeout
         let mut config = wasmtime::Config::new();
         config.consume_fuel(true);
+        config.epoch_interruption(true);
+        config.wasm_memory64(false);
+        config.max_wasm_stack(512 * 1024);
 
         let engine = wasmtime::Engine::new(&config).map_err(|e| {
             HgbError::Execution(format!("Failed to initialize Wasmtime: {}", e))
@@ -611,8 +614,36 @@ impl FirecrackerMicroVmRunner {
             }
         };
 
-        let mut store = wasmtime::Store::new(&engine, ());
+        let limits = wasmtime::StoreLimitsBuilder::new()
+            .memory_size(32 * 1024 * 1024)
+            .build();
+        let mut store = wasmtime::Store::new(&engine, limits);
+        store.limiter(|lim| lim);
         let _ = store.set_fuel(5_000_000);
+        store.set_epoch_deadline(1);
+
+        struct TickerStopGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for TickerStopGuard {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let epoch_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _ticker_guard = TickerStopGuard(epoch_done.clone());
+        let epoch_done_bg = epoch_done.clone();
+        let engine_bg = engine.clone();
+        let wait_ms = timeout_ms.max(50);
+        let ticker = std::thread::spawn(move || {
+            let step = std::time::Duration::from_millis(10);
+            let mut waited = 0u64;
+            while waited < wait_ms && !epoch_done_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(step);
+                waited += 10;
+            }
+            if !epoch_done_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                engine_bg.increment_epoch();
+            }
+        });
 
         let mut linker = wasmtime::Linker::new(&engine);
         let instance = match linker.instantiate(&mut store, &module) {
@@ -682,6 +713,9 @@ impl FirecrackerMicroVmRunner {
         } else {
             stdout_res = "WASM module instantiated successfully".to_string();
         }
+
+        epoch_done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = ticker.join();
 
         let total_us = start.elapsed().as_micros() as u64;
         let total_ms = total_us / 1000;

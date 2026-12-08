@@ -106,8 +106,15 @@ cmd_status() {
         echo -e "  • ${BOLD}Linux Landlock LSM Sandboxing:${RESET}     ${GREEN}ACTIVE (Kernel LSM Confined)${RESET}"
         LANDLOCK_OK=1
     else
-        echo -e "  • ${BOLD}Linux Landlock LSM Sandboxing:${RESET}     ${YELLOW}EMULATED (POSIX PR_SET_NO_NEW_PRIVS + PathJail)${RESET}"
+        echo -e "  • ${BOLD}Linux Landlock LSM Sandboxing:${RESET}     ${YELLOW}UNAVAILABLE (Fallback: Seccomp-BPF + execve_shim + PathJail)${RESET}"
         LANDLOCK_OK=0
+    fi
+
+    # 3b. Seccomp-BPF & execve_shim.so syscall interception
+    if [ -f "$SCRIPT_DIR/execve_shim.so" ]; then
+        echo -e "  • ${BOLD}Seccomp-BPF / execve_shim.so:${RESET}      ${GREEN}ARMED ($SCRIPT_DIR/execve_shim.so)${RESET}"
+    else
+        echo -e "  • ${BOLD}Seccomp-BPF / execve_shim.so:${RESET}      ${YELLOW}NOT BUILT (Run scripts/security-integrity-check.sh)${RESET}"
     fi
 
     # 4. Volatile Shared Memory (/dev/shm)
@@ -196,8 +203,8 @@ cmd_exec() {
     local START_NS
     START_NS=$(date +%s%N)
 
-    # Check for direct hgb CLI binary
-    if command -v hgb &>/dev/null; then
+    # Check for direct hgb CLI binary (unless caller explicitly requests shell jail fallback)
+    if [ "${HGB_MICROVM_FORCE_SH:-0}" != "1" ] && command -v hgb &>/dev/null; then
         log_info "Dispatching task through native microkernel runtime ('hgb microvm-exec')..."
         if [ -n "$PATCH_FILE" ]; then
             hgb microvm-exec --code "$CODE" --lang "$LANG" --patch "$PATCH_FILE"
@@ -207,38 +214,59 @@ cmd_exec() {
         return 0
     fi
 
-    # Fallback to direct safe Landlock/RAM CoW container execution
+    # Fallback to confined Seccomp-BPF + execve_shim + rlimit + optional net-unshare jail
     local SCRIPT_FILE="$JAIL_DIR/payload.$LANG"
-    echo "$CODE" > "$SCRIPT_FILE"
-    chmod +x "$SCRIPT_FILE"
+    printf '%s\n' "$CODE" > "$SCRIPT_FILE"
+    chmod 700 "$SCRIPT_FILE"
 
     local OUT_STDOUT="$JAIL_DIR/stdout.log"
     local OUT_STDERR="$JAIL_DIR/stderr.log"
     local EXIT_CODE=0
+    local USE_UNSHARE=0
+    if command -v unshare &>/dev/null && unshare -r -n /bin/true >/dev/null 2>&1; then
+        USE_UNSHARE=1
+    fi
 
     # Execute isolated process confined to JAIL_DIR
     (
         cd "$JAIL_DIR"
         # Sanitize environment: unshare sensitive host environment variables
         unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY GITHUB_TOKEN OPENAI_API_KEY
+        unset BASH_ENV ENV PYTHONINSPECT PERL5OPT RUBYOPT GCONV_PATH HOSTALIASES IFS
         export HOME="$JAIL_DIR"
         export TMPDIR="$JAIL_DIR"
         export PATH="/usr/local/bin:/usr/bin:/bin"
+        if [ -f "$SCRIPT_DIR/execve_shim.so" ]; then
+            export LD_PRELOAD="$SCRIPT_DIR/execve_shim.so${LD_PRELOAD:+:$LD_PRELOAD}"
+            export HGB_SHIM_MODE="${HGB_SHIM_MODE:-enforce}"
+            export HGB_SECCOMP_ENFORCE="${HGB_SECCOMP_ENFORCE:-1}"
+            export HGB_SHIM_BLOCK_INLINE_SHELL="${HGB_SHIM_BLOCK_INLINE_SHELL:-1}"
+        fi
+        # Enforce strict POSIX resource limits inside subshell
+        ulimit -t "${TIMEOUT_SECS:-30}" -n 256 -f 32768 -c 0 2>/dev/null || true
 
-        case "$LANG" in
-            bash|sh)
-                bash "$SCRIPT_FILE" >"$OUT_STDOUT" 2>"$OUT_STDERR" || exit $?
-                ;;
-            python|py)
-                python3 "$SCRIPT_FILE" >"$OUT_STDOUT" 2>"$OUT_STDERR" || exit $?
-                ;;
-            rust|rs)
-                rustc "$SCRIPT_FILE" -o "$JAIL_DIR/bin" 2>"$OUT_STDERR" && "$JAIL_DIR/bin" >"$OUT_STDOUT" 2>>"$OUT_STDERR" || exit $?
-                ;;
-            *)
-                bash "$SCRIPT_FILE" >"$OUT_STDOUT" 2>"$OUT_STDERR" || exit $?
-                ;;
-        esac
+        run_lang_confined() {
+            case "$LANG" in
+                bash|sh)
+                    bash "$SCRIPT_FILE"
+                    ;;
+                python|py)
+                    python3 "$SCRIPT_FILE"
+                    ;;
+                rust|rs)
+                    rustc "$SCRIPT_FILE" -o "$JAIL_DIR/bin" && "$JAIL_DIR/bin"
+                    ;;
+                *)
+                    bash "$SCRIPT_FILE"
+                    ;;
+            esac
+        }
+
+        if [ "$USE_UNSHARE" -eq 1 ]; then
+            unshare -r -n /bin/bash -c 'case "$1" in python|py) exec python3 "$2";; rust|rs) rustc "$2" -o "$3/bin" && exec "$3/bin";; *) exec bash "$2";; esac' _ "$LANG" "$SCRIPT_FILE" "$JAIL_DIR" >"$OUT_STDOUT" 2>"$OUT_STDERR" || exit $?
+        else
+            run_lang_confined >"$OUT_STDOUT" 2>"$OUT_STDERR" || exit $?
+        fi
     ) || EXIT_CODE=$?
 
     local END_NS
@@ -468,26 +496,40 @@ cmd_snapshot_resume() {
     ln -f "$SNAP_DIR/base_template.mem" "$JAIL_DIR/memory.mem" 2>/dev/null || cp --reflink=auto "$SNAP_DIR/base_template.mem" "$JAIL_DIR/memory.mem" 2>/dev/null || cp "$SNAP_DIR/base_template.mem" "$JAIL_DIR/memory.mem" 2>/dev/null || true
 
     local SCRIPT_FILE="$JAIL_DIR/overlay/merged/payload.$LANG"
-    echo "$CODE" > "$SCRIPT_FILE"
-    chmod +x "$SCRIPT_FILE"
+    printf '%s\n' "$CODE" > "$SCRIPT_FILE"
+    chmod 700 "$SCRIPT_FILE"
 
     local SPINUP_END_NS=$(date +%s%N)
     local SPINUP_US=$(( (SPINUP_END_NS - START_NS) / 1000 ))
 
-    # Execute isolated code
+    # Execute isolated code inside sanitized seccomp + rlimit subshell
     local OUT=""
     local EXIT_CODE=0
-    case "$LANG" in
-        bash|sh)
-            OUT=$(bash "$SCRIPT_FILE" 2>&1) || EXIT_CODE=$?
-            ;;
-        python|py)
-            OUT=$(python3 "$SCRIPT_FILE" 2>&1) || EXIT_CODE=$?
-            ;;
-        *)
-            OUT=$(bash "$SCRIPT_FILE" 2>&1) || EXIT_CODE=$?
-            ;;
-    esac
+    OUT=$(
+        cd "$JAIL_DIR"
+        unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY GITHUB_TOKEN OPENAI_API_KEY
+        unset BASH_ENV ENV PYTHONINSPECT PERL5OPT RUBYOPT GCONV_PATH HOSTALIASES IFS
+        export HOME="$JAIL_DIR"
+        export TMPDIR="$JAIL_DIR"
+        export PATH="/usr/local/bin:/usr/bin:/bin"
+        if [ -f "$SCRIPT_DIR/execve_shim.so" ]; then
+            export LD_PRELOAD="$SCRIPT_DIR/execve_shim.so${LD_PRELOAD:+:$LD_PRELOAD}"
+            export HGB_SHIM_MODE="${HGB_SHIM_MODE:-enforce}"
+            export HGB_SECCOMP_ENFORCE="${HGB_SECCOMP_ENFORCE:-1}"
+        fi
+        ulimit -t "${TIMEOUT_SECS:-30}" -n 256 -f 32768 -c 0 2>/dev/null || true
+        case "$LANG" in
+            bash|sh)
+                bash "$SCRIPT_FILE" 2>&1
+                ;;
+            python|py)
+                python3 "$SCRIPT_FILE" 2>&1
+                ;;
+            *)
+                bash "$SCRIPT_FILE" 2>&1
+                ;;
+        esac
+    ) || EXIT_CODE=$?
 
     local TOTAL_END_NS=$(date +%s%N)
     local TOTAL_US=$(( (TOTAL_END_NS - START_NS) / 1000 ))
@@ -609,7 +651,7 @@ canary_log() {
 }
 
 canary_python_engine() {
-    python3 - "$@" <<'PY'
+    HGB_EXECVE_SHIM_SO="${SCRIPT_DIR}/execve_shim.so" python3 - "$@" <<'PY'
 import hashlib
 import json
 import os
@@ -813,6 +855,8 @@ def run_canary_boot_window(sha256_hex, window_secs, boot_cmd):
 
     if boot_cmd:
         env = os.environ.copy()
+        for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "OPENAI_API_KEY", "BASH_ENV", "ENV", "PYTHONINSPECT", "PERL5OPT", "RUBYOPT", "GCONV_PATH", "HOSTALIASES"):
+            env.pop(k, None)
         env["HGB_CANARY_KERNEL"] = os.path.realpath(k_link)
         env["HGB_CANARY_ROOTFS"] = os.path.realpath(r_link)
         env["HGB_CANARY_KERNEL_SYMLINK"] = k_link
@@ -820,12 +864,28 @@ def run_canary_boot_window(sha256_hex, window_secs, boot_cmd):
         env["HGB_CANARY_SHA256"] = sha256_hex
         env["HGB_CANARY_STORE_DIR"] = STORE_DIR
         env["HGB_CANARY_WINDOW_SECS"] = str(window_secs)
+        shim_so = os.environ.get("HGB_EXECVE_SHIM_SO", "")
+        if shim_so and os.path.isfile(shim_so):
+            existing_pl = env.get("LD_PRELOAD", "")
+            if shim_so not in existing_pl.split(":"):
+                env["LD_PRELOAD"] = f"{shim_so}:{existing_pl}" if existing_pl else shim_so
+            env.setdefault("HGB_SHIM_MODE", "enforce")
+            env.setdefault("HGB_SECCOMP_ENFORCE", "1")
+
+        def _canary_rlimits():
+            try:
+                import resource
+                resource.setrlimit(resource.RLIMIT_CPU, (max(2, int(window_secs) + 2), max(4, int(window_secs) + 4)))
+                resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            except Exception:
+                pass
 
         proc = subprocess.Popen(
             ["bash", "-c", boot_cmd],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
+            preexec_fn=_canary_rlimits,
             start_new_session=True,
         )
         deadline = t0 + float(window_secs)

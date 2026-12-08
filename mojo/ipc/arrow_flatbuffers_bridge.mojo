@@ -102,6 +102,53 @@ def _read_f32_le_unaligned(buf: Pointer[UInt8, MutExternalOrigin], off: Int) -> 
 
 
 @always_inline
+def _is_finite_f32(val: Float32) -> Bool:
+    return (val - val) == 0.0
+
+
+@always_inline
+def _is_valid_utf8_slice(buf: Pointer[UInt8, MutExternalOrigin], start: Int, length: Int) -> Bool:
+    var i = 0
+    while i < length:
+        var b0 = Int(buf[unsafe_offset=start + i])
+        if b0 == 0:
+            return False
+        if b0 < 0x80:
+            i += 1
+        elif (b0 & 0xE0) == 0xC0:
+            if i + 1 >= length or b0 < 0xC2:
+                return False
+            var b1 = Int(buf[unsafe_offset=start + i + 1])
+            if (b1 & 0xC0) != 0x80:
+                return False
+            i += 2
+        elif (b0 & 0xF0) == 0xE0:
+            if i + 2 >= length:
+                return False
+            var b1 = Int(buf[unsafe_offset=start + i + 1])
+            var b2 = Int(buf[unsafe_offset=start + i + 2])
+            if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80:
+                return False
+            if (b0 == 0xE0 and b1 < 0xA0) or (b0 == 0xED and b1 >= 0xA0):
+                return False
+            i += 3
+        elif (b0 & 0xF8) == 0xF0:
+            if i + 3 >= length or b0 > 0xF4:
+                return False
+            var b1 = Int(buf[unsafe_offset=start + i + 1])
+            var b2 = Int(buf[unsafe_offset=start + i + 2])
+            var b3 = Int(buf[unsafe_offset=start + i + 3])
+            if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 or (b3 & 0xC0) != 0x80:
+                return False
+            if (b0 == 0xF0 and b1 < 0x90) or (b0 == 0xF4 and b1 > 0x8F):
+                return False
+            i += 4
+        else:
+            return False
+    return True
+
+
+@always_inline
 def _validity_bitmap_has_nulls(
     bitmap_addr: Int,
     offset: Int64,
@@ -165,6 +212,10 @@ def _resolve_f32_arrow_buffer(
         return _ResolvedF32Buffer(addr, 0)
 
     if arr.n_children == 1 and expected_dim > 0:
+        if arr.length > (Int64(2147483647) // expected_dim):
+            return _ResolvedF32Buffer(0, -4)
+        if arr.offset > (Int64(2147483647) // expected_dim):
+            return _ResolvedF32Buffer(0, -2)
         if arr.length * expected_dim < required_elems:
             return _ResolvedF32Buffer(0, -4)
         if Int(arr.children) == 0:
@@ -178,14 +229,15 @@ def _resolve_f32_arrow_buffer(
         var child_null_rc = _check_array_non_null(child)
         if child_null_rc != 0:
             return _ResolvedF32Buffer(0, child_null_rc)
-        if child.length < (arr.offset * expected_dim + required_elems):
+        var base_child_off = arr.offset * expected_dim + child.offset
+        if base_child_off < 0 or child.length < (base_child_off + required_elems):
             return _ResolvedF32Buffer(0, -4)
         if child.n_buffers < 2 or Int(child.buffers) == 0:
             return _ResolvedF32Buffer(0, -5)
         var data_raw = child.buffers[unsafe_offset=1]
         if required_elems > 0 and data_raw == 0:
             return _ResolvedF32Buffer(0, -6)
-        var elem_offset = Int(arr.offset) * Int(expected_dim) + Int(child.offset)
+        var elem_offset = Int(base_child_off)
         var addr = data_raw + elem_offset * 4
         if required_elems > 0 and (addr & 3) != 0:
             return _ResolvedF32Buffer(0, -7)
@@ -224,6 +276,8 @@ def _resolve_i8_arrow_buffer(
         if arr.length <= 0 or (required_elems > 0 and (required_elems % arr.length) != 0):
             return _ResolvedI8Buffer(0, 0, True, -4)
         var row_dim = required_elems // arr.length
+        if row_dim > 0 and arr.offset > (Int64(2147483647) // row_dim):
+            return _ResolvedI8Buffer(0, 0, True, -2)
         if Int(arr.children) == 0:
             return _ResolvedI8Buffer(0, 0, True, -5)
         var child_ptr = arr.children[unsafe_offset=0]
@@ -235,14 +289,15 @@ def _resolve_i8_arrow_buffer(
         var child_null_rc = _check_array_non_null(child)
         if child_null_rc != 0:
             return _ResolvedI8Buffer(0, 0, True, child_null_rc)
-        if child.length < (arr.offset * row_dim + required_elems):
+        var base_child_off = arr.offset * row_dim + child.offset
+        if base_child_off < 0 or child.length < (base_child_off + required_elems):
             return _ResolvedI8Buffer(0, 0, True, -4)
         if child.n_buffers < 2 or Int(child.buffers) == 0:
             return _ResolvedI8Buffer(0, 0, True, -5)
         var data_raw = child.buffers[unsafe_offset=1]
         if required_elems > 0 and data_raw == 0:
             return _ResolvedI8Buffer(0, 0, True, -6)
-        var elem_offset = Int(arr.offset) * Int(row_dim) + Int(child.offset)
+        var elem_offset = Int(base_child_off)
         var addr = data_raw + elem_offset
         return _ResolvedI8Buffer(addr, arr.length, True, 0)
 
@@ -277,6 +332,8 @@ def hgb_mojo_arrow_cosine_batch(
     Returns `num_rows` on success, or negative status code on validation failure.
     """
     if num_rows < 0 or dim <= 0:
+        return -1
+    if Int64(num_rows) * Int64(dim) > Int64(2147483647):
         return -1
     if num_rows > 0 and Int(out_scores) == 0:
         return -1
@@ -313,6 +370,8 @@ def hgb_mojo_arrow_cosine_batch(
         q_norm_sq += qs * qs
         i += 1
     var q_norm = sqrt(q_norm_sq)
+    if (q_norm - q_norm) != 0.0:
+        return -9
 
     for r in range(rows):
         var k_row = k_ptr.unsafe_offset(r * d)
@@ -336,7 +395,10 @@ def hgb_mojo_arrow_cosine_batch(
             k_norm_sq += ks * ks
             j += 1
 
-        var denom = q_norm * sqrt(k_norm_sq)
+        var k_norm = sqrt(k_norm_sq)
+        if (k_norm - k_norm) != 0.0 or (dot - dot) != 0.0:
+            return -9
+        var denom = q_norm * k_norm
         var score: Float32 = 0.0
         if denom > COSINE_EPSILON:
             score = dot / denom
@@ -499,8 +561,10 @@ def hgb_mojo_flatbuf_verify_and_sum_f32(
             var s0_end = s0_pos + 4 + s0_len + 1
             if s0_len < 0 or s0_end > n or buf[unsafe_offset=Int(s0_pos + 4 + s0_len)] != 0:
                 return -17
+            if not _is_valid_utf8_slice(buf, Int(s0_pos + 4), Int(s0_len)):
+                return -17
 
-    # In `AstVectorEnvelope` (8 fields => vtable_len >= 20), field 1 is `file_path` string
+    # In `AstVectorEnvelope` (8 fields => vtable_len == 20), field 1 is `file_path` string
     if vtable_len >= 20:
         var s1_off = Int64(_read_u16_le(buf, Int(vtable_pos) + 6))
         if s1_off != 0:
@@ -516,6 +580,8 @@ def hgb_mojo_flatbuf_verify_and_sum_f32(
             var s1_len = Int64(_read_u32_le(buf, Int(s1_pos)))
             var s1_end = s1_pos + 4 + s1_len + 1
             if s1_len < 0 or s1_end > n or buf[unsafe_offset=Int(s1_pos + 4 + s1_len)] != 0:
+                return -21
+            if not _is_valid_utf8_slice(buf, Int(s1_pos + 4), Int(s1_len)):
                 return -21
 
     # Field 4 (vtable byte offset 12) holds the [Float32] vector across AstVectorEnvelope /
@@ -541,9 +607,11 @@ def hgb_mojo_flatbuf_verify_and_sum_f32(
         return -12
 
     var vec_len = Int64(_read_u32_le(buf, Int(vec_pos)))
+    if vec_len < 0 or vec_len > 16777216:
+        return -13
     var data_pos = vec_pos + 4
     var byte_len = vec_len * 4
-    if vec_len < 0 or data_pos + byte_len > n:
+    if data_pos + byte_len > n:
         return -13
 
     var count = Int(vec_len)
@@ -572,5 +640,7 @@ def hgb_mojo_flatbuf_verify_and_sum_f32(
             total_sum += Float64(_read_f32_le_unaligned(buf, byte_off))
             byte_off += 4
 
+    if (total_sum - total_sum) != 0.0:
+        return -22
     out_sum[] = total_sum
     return Int32(count)

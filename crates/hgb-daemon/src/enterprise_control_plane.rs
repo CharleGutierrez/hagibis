@@ -130,6 +130,7 @@ pub struct EnterpriseControlPlane {
     pub pgo_bolt_pipeline: Arc<ContinuousPgoBoltFeedbackPipeline>,
     pub telemetry_hub: Arc<TelemetryWebSocketHub>,
     pub cognitive_substrate: Arc<crate::unified_cognitive_substrate::UnifiedCognitiveSubstrate>,
+    pub purple_security: Arc<crate::purple_team_security::PurpleTeamSecurityController>,
     pub latest_route_target: Arc<StdMutex<Option<String>>>,
     consumed_incident_nonces: StdMutex<HashSet<String>>,
 }
@@ -882,6 +883,15 @@ impl EnterpriseControlPlane {
         let (mpsc_telemetry_pipeline, wit_mediator, warm_pool) =
             init_hardening_subsystems(&ws, &rt, &firecracker_runner)?;
         let level_up = init_level_up_subsystems(&ws, &rt, &power_platform, &warm_pool, &pid_governor)?;
+        let purple_security = Arc::new(
+            crate::purple_team_security::PurpleTeamSecurityController::new(
+                &ws,
+                &rt,
+                Arc::clone(&pid_governor),
+                Arc::clone(&level_up.mojo_governor),
+                Arc::clone(&level_up.cognitive_substrate),
+            )?,
+        );
 
         Ok(Self {
             workspace_root: ws,
@@ -908,6 +918,7 @@ impl EnterpriseControlPlane {
             pgo_bolt_pipeline: level_up.pgo_bolt_pipeline,
             telemetry_hub: level_up.telemetry_hub,
             cognitive_substrate: level_up.cognitive_substrate,
+            purple_security,
             latest_route_target: level_up.latest_route_target,
             consumed_incident_nonces: StdMutex::new(HashSet::new()),
         })
@@ -946,6 +957,16 @@ impl EnterpriseControlPlane {
                 .expect("init hardening subsystems");
         let level_up = init_level_up_subsystems(&ws, &rt, &power_platform, &warm_pool, &pid_governor)
             .expect("init level-up subsystems");
+        let purple_security = Arc::new(
+            crate::purple_team_security::PurpleTeamSecurityController::new(
+                &ws,
+                &rt,
+                Arc::clone(&pid_governor),
+                Arc::clone(&level_up.mojo_governor),
+                Arc::clone(&level_up.cognitive_substrate),
+            )
+            .expect("init purple team security controller"),
+        );
 
         Self {
             workspace_root: ws,
@@ -972,6 +993,7 @@ impl EnterpriseControlPlane {
             pgo_bolt_pipeline: level_up.pgo_bolt_pipeline,
             telemetry_hub: level_up.telemetry_hub,
             cognitive_substrate: level_up.cognitive_substrate,
+            purple_security,
             latest_route_target: level_up.latest_route_target,
             consumed_incident_nonces: StdMutex::new(HashSet::new()),
         }
@@ -1699,6 +1721,11 @@ pub fn create_enterprise_control_plane_router(enterprise: Arc<EnterpriseControlP
         .route("/api/v1/pgo-bolt/trigger", post(handle_pgo_bolt_trigger))
         .route("/api/v1/cockpit/snapshot", get(handle_cockpit_snapshot))
         .route("/api/v1/cockpit/control", post(handle_cockpit_control_bridge))
+        .route("/api/v1/security/status", get(handle_security_status))
+        .route("/api/v1/security/evaluate-anomaly", post(handle_security_evaluate_anomaly))
+        .route("/api/v1/security/audit", post(handle_security_appsec_audit))
+        .route("/api/v1/security/operator-unlock", post(handle_security_operator_unlock))
+        .route("/api/v1/alerts", post(handle_security_external_alert))
         .with_state(enterprise)
         .merge(Arc::clone(&enterprise_for_routes.telemetry_hub).pwa_cockpit_wasm_base_routes())
         .merge(crate::cockpit_wasm_host::create_cockpit_wasm_router(
@@ -1724,6 +1751,68 @@ pub async fn spawn_enterprise_control_plane_server(
             let _ = axum::serve(listener, router).await;
         }
     })
+}
+
+// ------------------------------------------------------------------------------
+// Purple Team Security & Autonomous Containment Handlers
+// ------------------------------------------------------------------------------
+
+async fn handle_security_status(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+) -> (StatusCode, Json<Value>) {
+    let status = state.purple_security.status_snapshot().await;
+    (StatusCode::OK, Json(serde_json::to_value(status).unwrap_or_default()))
+}
+
+async fn handle_security_evaluate_anomaly(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<crate::purple_team_security::SecurityAnomalyEvaluationRequest>,
+) -> (StatusCode, Json<Value>) {
+    let receipt = state.purple_security.evaluate_security_anomaly(req).await;
+    (StatusCode::OK, Json(serde_json::to_value(receipt).unwrap_or_default()))
+}
+
+async fn handle_security_appsec_audit(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<crate::purple_team_security::AppSecAuditHttpRequest>,
+) -> (StatusCode, Json<Value>) {
+    let report = state
+        .purple_security
+        .audit_code(&req.file_path, &req.content)
+        .await;
+    let code = if report.is_safe_to_apply {
+        StatusCode::OK
+    } else {
+        StatusCode::FORBIDDEN
+    };
+    (code, Json(serde_json::to_value(report).unwrap_or_default()))
+}
+
+async fn handle_security_operator_unlock(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<hgb_core::adaptive_pid_circuit_breaker::McpUnlockRequest>,
+) -> (StatusCode, Json<Value>) {
+    match state.purple_security.operator_unlock(req) {
+        Ok(receipt) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(receipt).unwrap_or_default()),
+        ),
+        Err(e) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn handle_security_external_alert(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(req): Json<crate::purple_team_security::ExternalSecurityAlertRequest>,
+) -> (StatusCode, Json<Value>) {
+    let rec = state.purple_security.ingest_external_alert(req).await;
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "incident": rec })),
+    )
 }
 
 // ------------------------------------------------------------------------------

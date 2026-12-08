@@ -32,7 +32,22 @@ type PidStepDetailedFn = unsafe extern "C" fn(
     prev_error: f64,
     integral_out: *mut f64,
 ) -> f64;
-type PidResetFn = unsafe extern "C" fn() -> libc::c_int;
+type PidResetFn = unsafe extern "C" fn(kp: f64, ki: f64, kd: f64) -> libc::c_int;
+type PidGetStateFn = unsafe extern "C" fn() -> i32;
+type SpscRingDrainFn =
+    unsafe extern "C" fn(shm_path: *const libc::c_char, max_records: isize) -> i32;
+type SecurityAnomalyStepFn = unsafe extern "C" fn(
+    error_rate: f64,
+    mem_growth_mb_s: f64,
+    syscall_anomaly_score: f64,
+    loop_cycle_score: f64,
+    dt_s: f64,
+    upper_thresh: f64,
+    lower_thresh: f64,
+    current_state: i32,
+    out_threat_score: *mut f64,
+    out_pid_u: *mut f64,
+) -> i32;
 type GovVersionFn = unsafe extern "C" fn() -> *const libc::c_char;
 type NeuralPidPredict500msFn = unsafe extern "C" fn(
     window_features_ptr: *const f64,
@@ -173,7 +188,10 @@ struct MojoGovernorSymbols {
     _handle: DlHandle,
     pid_hysteresis_step_fn: Option<PidHysteresisStepFn>,
     pid_step_detailed_fn: Option<PidStepDetailedFn>,
-    _pid_reset_fn: Option<PidResetFn>,
+    pid_reset_fn: Option<PidResetFn>,
+    pid_get_state_fn: Option<PidGetStateFn>,
+    spsc_ring_drain_fn: Option<SpscRingDrainFn>,
+    security_anomaly_step_fn: Option<SecurityAnomalyStepFn>,
     version_fn: Option<GovVersionFn>,
     neural_predict_500ms_fn: Option<NeuralPidPredict500msFn>,
     neural_pid_step_fn: Option<NeuralPidStepFn>,
@@ -696,6 +714,10 @@ impl MojoGovernorBridge {
             candidates.push(PathBuf::from(env_path));
         }
 
+        if let Ok(home) = std::env::var("HOME") {
+            candidates.push(PathBuf::from(home).join(".local/lib/libhgb_mojo_governor.so"));
+        }
+        candidates.push(PathBuf::from("/var/tmp/hagibis-lexar-target/release/libhgb_mojo_governor.so"));
         candidates.push(PathBuf::from("/var/tmp/hagibis-target/release/libhgb_mojo_governor.so"));
         candidates.push(PathBuf::from("/home/toshiba/hagibis/target/release/libhgb_mojo_governor.so"));
         candidates.push(PathBuf::from("/var/tmp/hagibis-target/debug/libhgb_mojo_governor.so"));
@@ -805,8 +827,32 @@ impl MojoGovernorBridge {
 
         let reset_sym = b"hgb_mojo_pid_reset\0";
         let reset_ptr = libc::dlsym(handle, reset_sym.as_ptr() as *const libc::c_char);
-        let _pid_reset_fn: Option<PidResetFn> = if !reset_ptr.is_null() {
+        let pid_reset_fn: Option<PidResetFn> = if !reset_ptr.is_null() {
             Some(std::mem::transmute(reset_ptr))
+        } else {
+            None
+        };
+
+        let get_state_sym = b"hgb_mojo_pid_get_state\0";
+        let get_state_ptr = libc::dlsym(handle, get_state_sym.as_ptr() as *const libc::c_char);
+        let pid_get_state_fn: Option<PidGetStateFn> = if !get_state_ptr.is_null() {
+            Some(std::mem::transmute(get_state_ptr))
+        } else {
+            None
+        };
+
+        let drain_sym = b"hgb_mojo_spsc_ring_drain\0";
+        let drain_ptr = libc::dlsym(handle, drain_sym.as_ptr() as *const libc::c_char);
+        let spsc_ring_drain_fn: Option<SpscRingDrainFn> = if !drain_ptr.is_null() {
+            Some(std::mem::transmute(drain_ptr))
+        } else {
+            None
+        };
+
+        let sec_sym = b"hgb_mojo_security_anomaly_step\0";
+        let sec_ptr = libc::dlsym(handle, sec_sym.as_ptr() as *const libc::c_char);
+        let security_anomaly_step_fn: Option<SecurityAnomalyStepFn> = if !sec_ptr.is_null() {
+            Some(std::mem::transmute(sec_ptr))
         } else {
             None
         };
@@ -890,7 +936,10 @@ impl MojoGovernorBridge {
             _handle: dl_handle,
             pid_hysteresis_step_fn,
             pid_step_detailed_fn,
-            _pid_reset_fn,
+            pid_reset_fn,
+            pid_get_state_fn,
+            spsc_ring_drain_fn,
+            security_anomaly_step_fn,
             version_fn,
             neural_predict_500ms_fn,
             neural_pid_step_fn,
@@ -926,6 +975,119 @@ impl MojoGovernorBridge {
         let mut integral = 0.0;
         let mut prev_err = 0.0;
         Self::step_pid_fallback(current_err, 0.0, 2.0, 0.5, 1.0, dt_s, &mut integral, &mut prev_err)
+    }
+
+    pub fn pid_get_state(&self) -> i32 {
+        if let Some(ref sym) = self.symbols {
+            if let Some(get_fn) = sym.pid_get_state_fn {
+                return unsafe { get_fn() };
+            }
+        }
+        0
+    }
+
+    pub fn pid_reset(&self, kp: f64, ki: f64, kd: f64) -> i32 {
+        if let Some(ref sym) = self.symbols {
+            if let Some(rst_fn) = sym.pid_reset_fn {
+                return unsafe { rst_fn(kp, ki, kd) };
+            }
+        }
+        0
+    }
+
+    pub fn spsc_ring_drain(&self, shm_path: &str, max_records: usize) -> i32 {
+        if let Some(ref sym) = self.symbols {
+            if let Some(drain_fn) = sym.spsc_ring_drain_fn {
+                if let Ok(c_path) = CString::new(shm_path) {
+                    return unsafe { drain_fn(c_path.as_ptr(), max_records as isize) };
+                }
+            }
+        }
+        -1
+    }
+
+    #[inline(always)]
+    pub fn has_security_anomaly_step(&self) -> bool {
+        self.symbols
+            .as_ref()
+            .is_some_and(|s| s.security_anomaly_step_fn.is_some())
+    }
+
+    /// Purple-Team fused security anomaly / DoS / resource-exhaustion / loop detector step.
+    pub fn evaluate_security_anomaly(
+        &self,
+        error_rate: f64,
+        mem_growth_mb_s: f64,
+        syscall_anomaly_score: f64,
+        loop_cycle_score: f64,
+        dt_s: f64,
+        upper_thresh: f64,
+        lower_thresh: f64,
+        current_state: i32,
+    ) -> (i32, f64, f64, bool) {
+        if let Some(ref sym) = self.symbols {
+            if let Some(sec_fn) = sym.security_anomaly_step_fn {
+                let mut threat = 0.0;
+                let mut pid_u = 0.0;
+                let next_state = unsafe {
+                    sec_fn(
+                        error_rate,
+                        mem_growth_mb_s,
+                        syscall_anomaly_score,
+                        loop_cycle_score,
+                        dt_s,
+                        upper_thresh,
+                        lower_thresh,
+                        current_state,
+                        &mut threat,
+                        &mut pid_u,
+                    )
+                };
+                return (next_state, threat, pid_u, true);
+            }
+        }
+        if !error_rate.is_finite()
+            || !mem_growth_mb_s.is_finite()
+            || !syscall_anomaly_score.is_finite()
+            || !loop_cycle_score.is_finite()
+            || !dt_s.is_finite()
+        {
+            return (3, 1.0, 4.0, false);
+        }
+        let e_n = error_rate.clamp(0.0, 1.0);
+        let m_n = (mem_growth_mb_s / 32.0).clamp(0.0, 1.0);
+        let s_n = syscall_anomaly_score.clamp(0.0, 1.0);
+        let l_n = loop_cycle_score.clamp(0.0, 1.0);
+        let mut threat = (0.35 * e_n + 0.25 * m_n + 0.25 * s_n + 0.15 * l_n).clamp(0.0, 1.0);
+        let max_sig = e_n.max(m_n).max(s_n).max(l_n);
+        if max_sig >= 0.92 && threat < 0.85 {
+            threat = 0.85;
+        }
+        let pid_u = threat * 2.5;
+        let hi = if upper_thresh.is_finite() { upper_thresh.clamp(0.35, 0.95) } else { 0.65 };
+        let lo = if lower_thresh.is_finite() { lower_thresh.clamp(0.05, hi - 0.10) } else { 0.25 };
+        let next = if current_state == 3 {
+            3
+        } else if s_n >= 0.90 || threat >= 0.92 {
+            if current_state == 2 { 3 } else { 2 }
+        } else {
+            match current_state {
+                0 => {
+                    if threat >= hi || pid_u >= 2.5 { 2 }
+                    else if threat >= lo + 0.15 { 1 }
+                    else { 0 }
+                }
+                1 => {
+                    if threat >= hi || pid_u >= 2.2 { 2 }
+                    else if threat <= lo { 0 }
+                    else { 1 }
+                }
+                _ => {
+                    if threat <= lo && pid_u < 0.8 { 0 } else { 2 }
+                }
+            }
+        };
+        (next, threat, pid_u, false)
     }
 
     pub fn loaded_path(&self) -> Option<&Path> {

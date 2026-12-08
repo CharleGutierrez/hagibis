@@ -38,6 +38,7 @@ EVENT_AUTONOMOUS_HEALING = "autonomous_healing_event"
 EVENT_OFFICE365_SYNC = "office365_sync_event"
 EVENT_OSS_OFFICE = "oss_office_event"
 EVENT_ERP_INTEGRATION = "erp_integration_event"
+EVENT_SECURITY_INCIDENT = "security_incident_event"
 VALID_EVENT_TYPES = (
     EVENT_NODE_HEALTH,
     EVENT_CANARY_ROLLBACK,
@@ -45,6 +46,7 @@ VALID_EVENT_TYPES = (
     EVENT_OFFICE365_SYNC,
     EVENT_OSS_OFFICE,
     EVENT_ERP_INTEGRATION,
+    EVENT_SECURITY_INCIDENT,
 )
 
 
@@ -994,6 +996,67 @@ class OtelHardwareCollector:
                 f"ERP {operation} [{provider}/{protocol}] id={entity_id} "
                 f"dur={duration_ms:.2f}ms arrow_rows={arrow_rows} "
                 f"offline={queued_offline} circuit={circuit_state}"
+            ),
+            hardware_sample=hw,
+            attributes=attrs,
+        )
+
+    def build_security_incident_event(
+        self,
+        incident_kind: str,
+        component: str,
+        target: str,
+        blocked: bool = True,
+        action_taken: str = "quarantined",
+        severity: str = "CRITICAL",
+        threat_score: float = 1.0,
+        circuit_state: str = "OPEN",
+        evidence_hash: str = "",
+        traceparent: Optional[str] = None,
+        sample: Optional[HardwareTelemetrySample] = None,
+        extra_attributes: Optional[Dict[str, Any]] = None,
+    ) -> OtelSinkEvent:
+        """Builds a normalized OpenTelemetry security incident / purple-team defense event."""
+        hw = sample or self.collect_hardware_sample(include_hgbd=False)
+        iso, now_ms, now_ns = _utc_now_parts()
+        trace_id = _new_trace_id()
+        span_id = _new_span_id()
+        resolved_traceparent = traceparent or f"00-{trace_id}-{span_id}-01"
+        if traceparent and len(traceparent.split("-")) == 4:
+            parts = traceparent.split("-")
+            if len(parts[1]) == 32 and len(parts[2]) == 16:
+                trace_id = parts[1].lower()
+                span_id = parts[2].lower()
+
+        norm_sev = (severity or ("CRITICAL" if blocked else "WARN")).upper()
+        attrs: Dict[str, Any] = {
+            "security.incident_kind": incident_kind,
+            "security.component": component,
+            "security.target": target,
+            "security.blocked": bool(blocked),
+            "security.action_taken": action_taken,
+            "security.threat_score": round(float(threat_score), 4),
+            "security.circuit_state": circuit_state,
+            "security.evidence_hash": evidence_hash,
+        }
+        if extra_attributes:
+            attrs.update(extra_attributes)
+
+        return OtelSinkEvent(
+            event_id=str(uuid.uuid4()),
+            event_type=EVENT_SECURITY_INCIDENT,
+            tenant_id=self.config.tenant_id,
+            node_id=self.config.node_id,
+            severity=norm_sev,
+            timestamp_iso=iso,
+            timestamp_unix_ms=now_ms,
+            timestamp_unix_nano=now_ns,
+            trace_id=trace_id,
+            span_id=span_id,
+            traceparent=resolved_traceparent,
+            summary=(
+                f"Security {incident_kind} [{component}] target={target} "
+                f"blocked={blocked} action={action_taken} circuit={circuit_state}"
             ),
             hardware_sample=hw,
             attributes=attrs,

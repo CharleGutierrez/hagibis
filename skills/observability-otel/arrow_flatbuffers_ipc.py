@@ -614,9 +614,18 @@ class HgbFlatBufferTable:
     def __init__(self, buf: Union[bytes, bytearray, memoryview, mmap.mmap], table_pos: int) -> None:
         self.buf = buf
         self.table_pos = table_pos
+        n = len(buf)
+        if table_pos < 0 or table_pos + 4 > n:
+            raise FlatBufferVerificationError(f"FlatBuffers table_pos out of bounds: {table_pos}")
         soff = struct.unpack_from("<i", buf, table_pos)[0]
         self.vtable_pos = table_pos - soff
+        if self.vtable_pos < 0 or self.vtable_pos + 4 > n:
+            raise FlatBufferVerificationError(f"FlatBuffers vtable_pos out of bounds: {self.vtable_pos}")
         self.vtable_len, self.table_len = struct.unpack_from("<HH", buf, self.vtable_pos)
+        if self.vtable_len < 4 or (self.vtable_len & 1) != 0 or self.vtable_pos + self.vtable_len > n:
+            raise FlatBufferVerificationError(f"Invalid vtable_len {self.vtable_len}")
+        if self.table_len < 4 or table_pos + self.table_len > n:
+            raise FlatBufferVerificationError(f"Invalid table_len {self.table_len}")
 
     def field_offset(self, field_id: int) -> int:
         slot = 4 + 2 * field_id
@@ -1341,6 +1350,7 @@ def parse_arrow_ipc_stream_metadata(
                 parsed_fields: List[ArrowIpcFieldSpec] = []
                 for f_tbl in hdr_tbl.get_table_vector(1):
                     fvt, fvl, ftl = verifier.verify_table_header(f_tbl.table_pos, depth=2)
+                    verifier.verify_table_header(f_tbl.table_pos, depth=2)
                     verifier.verify_string(f_tbl.table_pos, fvt, fvl, ftl, 0)
                     f_name = f_tbl.get_string(0)
                     f_nullable = f_tbl.get_u8(1) != 0
@@ -1361,7 +1371,10 @@ def parse_arrow_ipc_stream_metadata(
                         tvt, tvl, ttl = verifier.verify_table_header(t_tbl.table_pos, depth=3)
                         verifier.verify_scalar(t_tbl.table_pos, tvt, tvl, ttl, 0, 4, 4)
                         list_sz = t_tbl.get_i32(0)
+                        verifier.verify_vector(f_tbl.table_pos, fvt, fvl, ftl, 5, 4, 4)
                         child_tbls = f_tbl.get_table_vector(5)
+                        if child_tbls:
+                            verifier.verify_table_header(child_tbls[0].table_pos, depth=3)
                         child_ttype = child_tbls[0].get_u8(2) if child_tbls else ARROW_TYPE_FLOATING_POINT
                         f_kind = (
                             "fixed_list_i8" if child_ttype == ARROW_TYPE_INT else "fixed_list_f32"
@@ -1626,6 +1639,8 @@ class MojoArrowIpcBridge:
         repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
         candidates.extend(
             [
+                os.path.expanduser("~/.local/lib/libhgb_mojo_arrow_ipc.so"),
+                "/var/tmp/hagibis-lexar-target/release/libhgb_mojo_arrow_ipc.so",
                 "/var/tmp/hagibis-target/release/libhgb_mojo_arrow_ipc.so",
                 "/home/toshiba/hagibis/target/release/libhgb_mojo_arrow_ipc.so",
                 os.path.join(repo_root, "target", "release", "libhgb_mojo_arrow_ipc.so"),
@@ -1670,8 +1685,15 @@ class MojoArrowIpcBridge:
         inputs: Sequence[float],
         length: int,
     ) -> float:
-        s_arr = (ctypes.c_float * len(scales))(*scales)
-        x_arr = (ctypes.c_float * len(inputs))(*inputs)
+        if length < 0:
+            raise ValueError(f"Negative length {length} rejected")
+        if len(inputs) < length:
+            raise ValueError(f"Input vector shorter than length ({len(inputs)} < {length})")
+        required_scales = length if weights_array.n_children == 0 else max(0, int(weights_array.length))
+        if len(scales) < required_scales:
+            raise ValueError(f"Scales shorter than required ({len(scales)} < {required_scales})")
+        s_arr = (ctypes.c_float * max(1, len(scales)))(*scales)
+        x_arr = (ctypes.c_float * max(1, len(inputs)))(*inputs)
         out_val = ctypes.c_double(0.0)
         rc = self.lib.hgb_mojo_arrow_int8_dequant_dot(
             ctypes.byref(weights_array),
@@ -1688,10 +1710,19 @@ class MojoArrowIpcBridge:
         self, buf: Union[mmap.mmap, bytearray, memoryview, bytes], offset: int = 0, length: Optional[int] = None
     ) -> Tuple[int, float]:
         """Calls Mojo directly on POSIX `mmap` memory without copying payload bytes."""
+        if offset < 0 or offset > len(buf):
+            raise FlatBufferVerificationError(f"Invalid mmap slice offset={offset}")
         n = (len(buf) - offset) if length is None else int(length)
+        if n < 0 or offset + n > len(buf):
+            raise FlatBufferVerificationError(
+                f"Invalid mmap slice bounds: offset={offset}, length={n}, total={len(buf)}"
+            )
         out_sum = ctypes.c_double(0.0)
         if isinstance(buf, bytes):
-            c_arr = (ctypes.c_uint8 * n).from_buffer_copy(buf[offset : offset + n])
+            if n == 0:
+                c_arr = (ctypes.c_uint8 * 1)(0)
+            else:
+                c_arr = (ctypes.c_uint8 * n).from_buffer_copy(buf[offset : offset + n])
             ptr = ctypes.cast(c_arr, ctypes.POINTER(ctypes.c_uint8))
             rc = self.lib.hgb_mojo_flatbuf_verify_and_sum_f32(
                 ptr, ctypes.c_int32(n), ctypes.byref(out_sum)
@@ -1709,3 +1740,149 @@ class MojoArrowIpcBridge:
                 f"Mojo FlatBuffer verification failed with code {rc}"
             )
         return int(rc), float(out_sum.value)
+
+
+class MojoAstWeightsBridge:
+    """Python ctypes FFI bridge for Mojo AST weight quantization & integrity verification."""
+
+    def __init__(self, lib_path: Optional[str] = None) -> None:
+        self.lib_path: Optional[str] = None
+        self.lib: Optional[ctypes.CDLL] = None
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        candidates: List[str] = []
+        if lib_path:
+            candidates.append(lib_path)
+        for name in ("libhgb_mojo_ast_weights.so", "libhgb_mojo_npu.so"):
+            candidates.extend(
+                [
+                    os.path.expanduser(f"~/.local/lib/{name}"),
+                    f"/var/tmp/hagibis-lexar-target/release/{name}",
+                    f"/var/tmp/hagibis-target/release/{name}",
+                    os.path.join(repo_root, "target", "release", name),
+                ]
+            )
+        for cand in candidates:
+            if os.path.isfile(cand):
+                try:
+                    lib = ctypes.CDLL(cand)
+                    if not hasattr(lib, "hgb_mojo_compile_ast_weights"):
+                        continue
+                    lib.hgb_mojo_compile_ast_weights.argtypes = [
+                        ctypes.POINTER(ctypes.c_float),
+                        ctypes.c_ssize_t,
+                        ctypes.c_ssize_t,
+                        ctypes.POINTER(ctypes.c_int8),
+                        ctypes.POINTER(ctypes.c_float),
+                        ctypes.POINTER(ctypes.c_uint64),
+                    ]
+                    lib.hgb_mojo_compile_ast_weights.restype = ctypes.c_int32
+
+                    lib.hgb_mojo_eval_weight_tensor_healing.argtypes = [
+                        ctypes.POINTER(ctypes.c_float),
+                        ctypes.POINTER(ctypes.c_int8),
+                        ctypes.POINTER(ctypes.c_float),
+                        ctypes.c_ssize_t,
+                        ctypes.c_ssize_t,
+                        ctypes.POINTER(ctypes.c_float),
+                        ctypes.POINTER(ctypes.c_int32),
+                        ctypes.POINTER(ctypes.c_float),
+                    ]
+                    lib.hgb_mojo_eval_weight_tensor_healing.restype = ctypes.c_int32
+
+                    if hasattr(lib, "hgb_mojo_ast_weights_verify_checksum"):
+                        lib.hgb_mojo_ast_weights_verify_checksum.argtypes = [
+                            ctypes.POINTER(ctypes.c_int8),
+                            ctypes.POINTER(ctypes.c_float),
+                            ctypes.c_ssize_t,
+                            ctypes.c_ssize_t,
+                            ctypes.c_uint64,
+                            ctypes.POINTER(ctypes.c_uint64),
+                        ]
+                        lib.hgb_mojo_ast_weights_verify_checksum.restype = ctypes.c_int32
+
+                    self.lib = lib
+                    self.lib_path = cand
+                    break
+                except OSError:
+                    continue
+
+    @property
+    def is_accelerated(self) -> bool:
+        return self.lib is not None
+
+    def compile_weights(
+        self, embeddings: Sequence[Sequence[float]]
+    ) -> Tuple[List[int], List[float], int]:
+        num_patterns = len(embeddings)
+        dim = len(embeddings[0]) if num_patterns > 0 else 0
+        if num_patterns == 0 or dim <= 0:
+            raise ValueError("AST embeddings matrix must be non-empty")
+        flat: List[float] = []
+        for row in embeddings:
+            if len(row) != dim:
+                raise ValueError("All AST embedding rows must have uniform dimension")
+            flat.extend(float(v) for v in row)
+
+        if self.lib is None:
+            raise RuntimeError("Mojo AST weight library not loaded")
+
+        emb_arr = (ctypes.c_float * (num_patterns * dim))(*flat)
+        out_q = (ctypes.c_int8 * (num_patterns * dim))()
+        out_s = (ctypes.c_float * num_patterns)()
+        out_chk = ctypes.c_uint64(0)
+        rc = self.lib.hgb_mojo_compile_ast_weights(
+            emb_arr, num_patterns, dim, out_q, out_s, ctypes.byref(out_chk)
+        )
+        if rc < 0:
+            raise RuntimeError(f"hgb_mojo_compile_ast_weights failed with code {rc}")
+        return [int(out_q[i]) for i in range(num_patterns * dim)], [float(out_s[r]) for r in range(num_patterns)], int(out_chk.value)
+
+    def verify_checksum(
+        self,
+        quantized_i8: Sequence[int],
+        scales: Sequence[float],
+        num_patterns: int,
+        dim: int,
+        expected_checksum: int,
+    ) -> Tuple[bool, int]:
+        if self.lib is None or not hasattr(self.lib, "hgb_mojo_ast_weights_verify_checksum"):
+            raise RuntimeError("hgb_mojo_ast_weights_verify_checksum unavailable")
+        q_arr = (ctypes.c_int8 * max(1, num_patterns * dim))(*quantized_i8)
+        s_arr = (ctypes.c_float * max(1, num_patterns))(*scales)
+        computed = ctypes.c_uint64(0)
+        rc = self.lib.hgb_mojo_ast_weights_verify_checksum(
+            q_arr, s_arr, num_patterns, dim, ctypes.c_uint64(expected_checksum), ctypes.byref(computed)
+        )
+        return rc == 0, int(computed.value)
+
+    def eval_healing(
+        self,
+        query: Sequence[float],
+        quantized_i8: Sequence[int],
+        scales: Sequence[float],
+        num_patterns: int,
+        dim: int,
+    ) -> Tuple[int, float, List[float]]:
+        if self.lib is None:
+            raise RuntimeError("Mojo AST weight library not loaded")
+        if len(query) != dim:
+            raise ValueError(f"Query dim {len(query)} != {dim}")
+        q_arr = (ctypes.c_float * dim)(*(float(v) for v in query))
+        w_arr = (ctypes.c_int8 * max(1, num_patterns * dim))(*quantized_i8)
+        s_arr = (ctypes.c_float * max(1, num_patterns))(*scales)
+        scores_arr = (ctypes.c_float * max(1, num_patterns))()
+        best_idx = ctypes.c_int32(-1)
+        best_score = ctypes.c_float(0.0)
+        rc = self.lib.hgb_mojo_eval_weight_tensor_healing(
+            q_arr,
+            w_arr,
+            s_arr,
+            num_patterns,
+            dim,
+            scores_arr,
+            ctypes.byref(best_idx),
+            ctypes.byref(best_score),
+        )
+        if rc < 0:
+            raise RuntimeError(f"hgb_mojo_eval_weight_tensor_healing failed with code {rc}")
+        return int(best_idx.value), float(best_score.value), [float(scores_arr[i]) for i in range(num_patterns)]

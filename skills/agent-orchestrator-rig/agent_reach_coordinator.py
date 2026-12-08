@@ -32,6 +32,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass, field
+import math
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from cryptography.exceptions import InvalidSignature
@@ -307,7 +308,9 @@ def compute_hmac_sha256_hex(payload_bytes: bytes, secret: str) -> str:
 
 
 def seal_hgar_frame(message: Dict[str, Any]) -> bytes:
-    payload = json.dumps(message, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    payload = json.dumps(
+        message, separators=(",", ":"), sort_keys=True, allow_nan=False
+    ).encode("utf-8")
     if len(payload) == 0 or len(payload) > MAX_AGENT_REACH_FRAME_BYTES:
         raise ValueError(f"Invalid HGAR payload size: {len(payload)}")
     checksum = blake3_bytes(payload)
@@ -357,7 +360,7 @@ def recv_hgar_frame(sock: socket.socket) -> Dict[str, Any]:
 
 
 def _canonical_json(obj: Dict[str, Any]) -> bytes:
-    return json.dumps(obj, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return json.dumps(obj, separators=(",", ":"), sort_keys=True, allow_nan=False).encode("utf-8")
 
 
 @dataclass
@@ -1064,7 +1067,10 @@ class AgentReachTcpWorker:
         )
         self._lock = threading.Lock()
         self._issued_bids: Dict[str, TaskBid] = {}
+        self._issued_rfp_meta: Dict[str, Tuple[str, str]] = {}
         self._consumed_leases: set[str] = set()
+        self._max_tracked_entries: int = 2048
+        self.rpc_timeout_s: float = 5.0
         self._server: Optional[_AgentReachTcpServer] = None
         self._thread: Optional[threading.Thread] = None
         self._bind_host = host
@@ -1077,6 +1083,7 @@ class AgentReachTcpWorker:
         class Handler(socketserver.BaseRequestHandler):
             def handle(self) -> None:
                 try:
+                    self.request.settimeout(worker.rpc_timeout_s)
                     msg = recv_hgar_frame(self.request)
                     reply = worker.handle_wire_message(msg)
                     self.request.sendall(seal_hgar_frame(reply))
@@ -1114,11 +1121,20 @@ class AgentReachTcpWorker:
     ) -> None:
         with self._lock:
             if thermal_c is not None:
-                self.thermal_c = float(thermal_c)
+                t_val = float(thermal_c)
+                if not math.isfinite(t_val) or t_val < -50.0 or t_val > 200.0:
+                    raise ValueError(f"Invalid non-finite or out-of-range thermal_c: {thermal_c}")
+                self.thermal_c = t_val
             if free_ram_mb is not None:
-                self.free_ram_mb = int(free_ram_mb)
+                r_val = int(free_ram_mb)
+                if r_val < 0:
+                    raise ValueError(f"Negative free_ram_mb rejected: {free_ram_mb}")
+                self.free_ram_mb = r_val
             if current_load is not None:
-                self.current_load = max(0.0, min(1.0, float(current_load)))
+                l_val = float(current_load)
+                if not math.isfinite(l_val):
+                    raise ValueError(f"Non-finite current_load rejected: {current_load}")
+                self.current_load = max(0.0, min(1.0, l_val))
 
     def capability_advert(self) -> NodeCapabilityAdvert:
         with self._lock:
@@ -1214,7 +1230,15 @@ class AgentReachTcpWorker:
 
         if accepted:
             with self._lock:
+                if len(self._issued_bids) >= self._max_tracked_entries:
+                    oldest_bid = next(iter(self._issued_bids))
+                    self._issued_bids.pop(oldest_bid, None)
+                    self._issued_rfp_meta.pop(oldest_bid, None)
                 self._issued_bids[bid.bid_id] = bid
+                self._issued_rfp_meta[bid.bid_id] = (
+                    rfp.blake3_hex(),
+                    rfp.coordinator_public_key_hex,
+                )
         return bid
 
     def execute_lease(self, lease: TaskAwardLease) -> RemoteTaskOutcome:
@@ -1229,8 +1253,20 @@ class AgentReachTcpWorker:
             bid = self._issued_bids.get(lease.bid_id)
             if bid is None or bid.blake3_hex() != lease.bid_blake3_hex:
                 raise ValueError("Lease bid reference mismatch or unknown bid_id")
+            rfp_meta = self._issued_rfp_meta.get(lease.bid_id)
+            if rfp_meta is not None:
+                expected_rfp_hash, expected_coord_pk = rfp_meta
+                if lease.rfp_blake3_hex != expected_rfp_hash:
+                    raise ValueError("Lease rfp_blake3_hex does not match solicited TaskRfp")
+                if (
+                    expected_coord_pk
+                    and lease.coordinator_public_key_hex != expected_coord_pk
+                ):
+                    raise ValueError("Lease coordinator public key mismatch (privilege escalation blocked)")
             if lease.lease_id in self._consumed_leases:
                 raise ValueError(f"Replay detected for lease_id '{lease.lease_id}'")
+            if len(self._consumed_leases) >= self._max_tracked_entries:
+                self._consumed_leases.clear()
             self._consumed_leases.add(lease.lease_id)
 
         t0 = time.perf_counter_ns()
@@ -1289,13 +1325,30 @@ def _tcp_hgar_rpc(endpoint: str, message: Dict[str, Any], timeout_s: float = 5.0
         return reply
 
 
+def _validate_http_endpoint_url(url: str) -> None:
+    parsed = urllib.parse.urlparse(url.strip())
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError(f"Disallowed AgentReach endpoint URL scheme: '{parsed.scheme}'")
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host in ("169.254.169.254", "metadata.google.internal", "metadata.goog"):
+        raise ValueError(f"SSRF metadata host rejected: '{host}'")
+    try:
+        from integrations.security_sandbox_guard import validate_outbound_url
+        validate_outbound_url(url, allow_private_loopback=True)
+    except ImportError:
+        pass
+    except ValueError as exc:
+        raise ValueError(str(exc)) from exc
+
+
 def _http_json_post(
     url: str,
     payload: Dict[str, Any],
     headers: Optional[Dict[str, str]] = None,
     timeout_s: float = 5.0,
 ) -> Tuple[int, Dict[str, Any]]:
-    body = json.dumps(payload).encode("utf-8")
+    _validate_http_endpoint_url(url)
+    body = json.dumps(payload, allow_nan=False).encode("utf-8")
     req_headers = {"Content-Type": "application/json", **(headers or {})}
     req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
     try:
@@ -1511,15 +1564,15 @@ class AgentReachCoordinator:
             if not bid.accepted:
                 ok = False
                 reason = bid.reject_reason or "bid_declined"
-            elif bid.thermal_c > rfp.max_thermal_c:
+            elif bid.thermal_c > rfp.max_thermal_c or not math.isfinite(bid.thermal_c):
                 ok = False
                 reason = f"thermal_exceeded:{bid.thermal_c:.1f}C>{rfp.max_thermal_c:.1f}C"
-            elif bid.free_ram_mb < rfp.min_free_ram_mb:
+            elif bid.free_ram_mb < rfp.min_free_ram_mb or bid.free_ram_mb < 0:
                 ok = False
                 reason = f"insufficient_ram:{bid.free_ram_mb}MB<{rfp.min_free_ram_mb}MB"
-            elif bid.utility_score <= 0.0:
+            elif not math.isfinite(bid.utility_score) or bid.utility_score <= 0.0:
                 ok = False
-                reason = "non_positive_utility"
+                reason = "non_positive_or_nan_utility"
 
             audit.append(
                 {
@@ -1560,20 +1613,23 @@ class AgentReachCoordinator:
 
         # Phase 1: Solicit bids concurrently across all (rfp, peer) pairs
         bids_by_rfp: List[List[TaskBid]] = [[] for _ in signed_rfps]
+        security_rejections: List[Dict[str, str]] = []
         with concurrent.futures.ThreadPoolExecutor(
             max_workers=min(self.max_workers, max(1, len(signed_rfps) * len(peers)))
         ) as pool:
             future_map = {
-                pool.submit(self._solicit_bid_from_peer, peer, rfp): idx
+                pool.submit(self._solicit_bid_from_peer, peer, rfp): (idx, peer.node_id)
                 for idx, rfp in enumerate(signed_rfps)
                 for peer in peers
             }
             for fut in concurrent.futures.as_completed(future_map):
-                rfp_idx = future_map[fut]
+                rfp_idx, peer_id = future_map[fut]
                 try:
                     bids_by_rfp[rfp_idx].append(fut.result())
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    security_rejections.append(
+                        {"peer_id": peer_id, "error": str(exc)}
+                    )
 
         # Phase 2: Load-aware winner selection
         assigned_counts: Dict[str, int] = {}
@@ -1615,6 +1671,116 @@ class AgentReachCoordinator:
             "dispatched_nodes": [o.worker_node_id for o in final_outcomes],
             "bid_audit": bid_audit,
             "skipped_nodes": sorted(skipped_nodes),
+            "security_rejections": security_rejections,
             "total_duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "all_verified": all(o.verify() for o in final_outcomes),
+        }
+
+
+# ==============================================================================
+# Isolated Adversarial & Purple-Team Attack-Path Simulator
+# ==============================================================================
+
+
+class AdversarialAttackSimulator:
+    """Executes safe, isolated attack-path simulations against Agent Reach boundaries."""
+
+    def run_all_simulations(self) -> Dict[str, Any]:
+        worker = AgentReachTcpWorker(
+            node_id="purple-worker-sim",
+            roles=[ROLE_COMPILER_HEALER, ROLE_CHAOS_TESTER],
+            thermal_c=55.0,
+            free_ram_mb=4096,
+            supported_crates=["*"],
+        )
+        worker.start()
+        results: Dict[str, bool] = {}
+        try:
+            legit_coord = Ed25519KeyPair()
+            attacker = Ed25519KeyPair()
+
+            rfp = TaskRfp.create(
+                coordinator_id="legit-coord",
+                task_kind=TASK_COMPILER_HEAL,
+                target_crate="hgb-core",
+                source_payload="fn clean() {}",
+            ).sign(legit_coord)
+            bid = worker.evaluate_rfp(rfp)
+
+            # 1. Forged coordinator privilege escalation on valid bid
+            forged_lease = TaskAwardLease.issue(attacker, "attacker-coord", rfp, bid)
+            forged_blocked = False
+            try:
+                worker.execute_lease(forged_lease)
+            except ValueError:
+                forged_blocked = True
+            results["forged_coordinator_lease_blocked"] = forged_blocked
+
+            # 2. Telemetry NaN/Inf/negative poisoning
+            telemetry_blocked = False
+            try:
+                worker.update_telemetry(thermal_c=float("nan"))
+            except ValueError:
+                telemetry_blocked = True
+            poisoned_bid = TaskBid(
+                bid_id="bid-poison",
+                rfp_id=rfp.rfp_id,
+                bidder_node_id="poison-node",
+                bidder_endpoint="127.0.0.1:9999",
+                accepted=True,
+                reject_reason=None,
+                utility_score=float("nan"),
+                estimated_duration_ms=10,
+                thermal_c=float("inf"),
+                free_ram_mb=-512,
+                current_load=0.1,
+            )
+            winner, _audit = AgentReachCoordinator._select_winner(rfp, [poisoned_bid], {})
+            results["malformed_telemetry_injection_blocked"] = telemetry_blocked and (winner is None)
+
+            # 3. SSRF endpoint + mutated HGAR framing fuzzing
+            ssrf_blocked = False
+            try:
+                _http_json_post("http://169.254.169.254/latest/meta-data/", {"ping": 1})
+            except ValueError:
+                ssrf_blocked = True
+            hgar_blocked = True
+            for bad_frame in (b"BAD!", b"HGAR\x00\x00\x00\x01" + b"\x00" * 33, b"HGAR\xff\x00\x00\x00" + b"\x00" * 40):
+                try:
+                    open_hgar_frame(bad_frame)
+                    hgar_blocked = False
+                except ValueError:
+                    pass
+            results["ssrf_and_hgar_mutation_blocked"] = ssrf_blocked and hgar_blocked
+
+            # 4. Lease replay + expiration attack
+            valid_lease = TaskAwardLease.issue(legit_coord, "legit-coord", rfp, bid)
+            outcome = worker.execute_lease(valid_lease)
+            replay_blocked = False
+            try:
+                worker.execute_lease(valid_lease)
+            except ValueError:
+                replay_blocked = True
+            expired_rfp = TaskRfp.create(
+                coordinator_id="legit-coord",
+                task_kind=TASK_COMPILER_HEAL,
+                target_crate="hgb-core",
+                source_payload="fn clean2() {}",
+            ).sign(legit_coord)
+            bid2 = worker.evaluate_rfp(expired_rfp)
+            exp_lease = TaskAwardLease.issue(legit_coord, "legit-coord", expired_rfp, bid2)
+            exp_lease.expires_at_ms = now_epoch_ms() - 1000
+            exp_lease.sign(legit_coord)
+            expired_blocked = False
+            try:
+                worker.execute_lease(exp_lease)
+            except ValueError:
+                expired_blocked = True
+            results["lease_replay_and_expiry_blocked"] = outcome.verify() and replay_blocked and expired_blocked
+        finally:
+            worker.shutdown()
+
+        return {
+            "all_blocked": all(results.values()),
+            "scenarios": results,
         }

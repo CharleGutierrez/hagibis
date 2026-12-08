@@ -96,6 +96,8 @@ def compile_ast_weights_impl(
 
     if Int(embeddings) == 0 or Int(out_quantized_i8) == 0 or Int(out_scales) == 0 or Int(out_checksum) == 0:
         return -2
+    if Int64(num_patterns) * Int64(dim) > Int64(2147483647):
+        return -3
 
     var h = _fnv1a_init_header(num_patterns, dim)
 
@@ -104,7 +106,7 @@ def compile_ast_weights_impl(
         var row_in = embeddings.unsafe_offset(row_offset)
         var row_out = out_quantized_i8.unsafe_offset(row_offset)
 
-        # Pass 1: Prune sub-threshold noise (< 1e-4) and compute L2 norm squared + max abs
+        # Pass 1: Prune sub-threshold noise (< 1e-4) and reject NaN/Inf cleanly
         var sum_sq: Float32 = 0.0
         var max_abs_raw: Float32 = 0.0
         var i = 0
@@ -112,7 +114,8 @@ def compile_ast_weights_impl(
         while i + SIMD_LANES <= dim:
             var v = row_in.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
             var av = abs(v)
-            var keep = av.ge(NOISE_THRESHOLD)
+            var finite = (v - v).eq(SIMD[DType.float32, SIMD_LANES](0.0))
+            var keep = av.ge(NOISE_THRESHOLD) & finite
             var vp = keep.select(v, SIMD[DType.float32, SIMD_LANES](0.0))
             var vp_av = keep.select(av, SIMD[DType.float32, SIMD_LANES](0.0))
             var sq = vp * vp
@@ -125,13 +128,13 @@ def compile_ast_weights_impl(
         while i < dim:
             var v = row_in[unsafe_offset=i]
             var av = abs(v)
-            if av >= NOISE_THRESHOLD:
+            if (v - v) == 0.0 and av >= NOISE_THRESHOLD:
                 sum_sq = fma(v, v, sum_sq)
                 if av > max_abs_raw:
                     max_abs_raw = av
             i += 1
 
-        if sum_sq <= NORM_SQ_EPSILON or max_abs_raw <= 0.0:
+        if (sum_sq - sum_sq) != 0.0 or sum_sq <= NORM_SQ_EPSILON or max_abs_raw <= 0.0:
             out_scales[unsafe_offset=r] = 0.0
             var zero_simd = SIMD[DType.int8, SIMD_LANES](0)
             var j = 0
@@ -159,7 +162,8 @@ def compile_ast_weights_impl(
         while j + SIMD_LANES <= dim:
             var v = row_in.unsafe_offset(j).unsafe_load[width=SIMD_LANES]()
             var av = abs(v)
-            var keep = av.ge(NOISE_THRESHOLD)
+            var finite = (v - v).eq(SIMD[DType.float32, SIMD_LANES](0.0))
+            var keep = av.ge(NOISE_THRESHOLD) & finite
             var vp = keep.select(v, SIMD[DType.float32, SIMD_LANES](0.0))
             var v_norm = vp * inv_norm
             var scaled = (v_norm / scale).clamp(QUANT_MIN, QUANT_MAX)
@@ -169,7 +173,7 @@ def compile_ast_weights_impl(
 
         while j < dim:
             var v = row_in[unsafe_offset=j]
-            var vp: Float32 = v if abs(v) >= NOISE_THRESHOLD else 0.0
+            var vp: Float32 = v if ((v - v) == 0.0 and abs(v) >= NOISE_THRESHOLD) else 0.0
             var v_norm = vp * inv_norm
             row_out[unsafe_offset=j] = _clamp_round_i8(v_norm / scale)
             j += 1
@@ -197,7 +201,7 @@ def _quantize_query_i8(
     while i + SIMD_LANES <= dim:
         var v = query.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
         var av = abs(v)
-        var valid = av.ge(0.0)
+        var valid = (v - v).eq(SIMD[DType.float32, SIMD_LANES](0.0))
         var vc = valid.select(v, SIMD[DType.float32, SIMD_LANES](0.0))
         var vac = valid.select(av, SIMD[DType.float32, SIMD_LANES](0.0))
         var sq = vc * vc
@@ -210,13 +214,13 @@ def _quantize_query_i8(
     while i < dim:
         var v = query[unsafe_offset=i]
         var av = abs(v)
-        if av >= 0.0:
+        if (v - v) == 0.0:
             sum_sq = fma(v, v, sum_sq)
             if av > max_abs_raw:
                 max_abs_raw = av
         i += 1
 
-    if sum_sq <= NORM_SQ_EPSILON or max_abs_raw <= 0.0:
+    if (sum_sq - sum_sq) != 0.0 or sum_sq <= NORM_SQ_EPSILON or max_abs_raw <= 0.0:
         var zero_simd = SIMD[DType.int8, SIMD_LANES](0)
         var j = 0
         while j + SIMD_LANES <= dim:
@@ -236,7 +240,7 @@ def _quantize_query_i8(
     var j = 0
     while j + SIMD_LANES <= dim:
         var v = query.unsafe_offset(j).unsafe_load[width=SIMD_LANES]()
-        var valid = abs(v).ge(0.0)
+        var valid = (v - v).eq(SIMD[DType.float32, SIMD_LANES](0.0))
         var vc = valid.select(v, SIMD[DType.float32, SIMD_LANES](0.0))
         var v_norm = vc * inv_norm
         var scaled = (v_norm / q_scale).clamp(QUANT_MIN, QUANT_MAX)
@@ -246,7 +250,7 @@ def _quantize_query_i8(
 
     while j < dim:
         var v = query[unsafe_offset=j]
-        var vc: Float32 = v if abs(v) >= 0.0 else 0.0
+        var vc: Float32 = v if (v - v) == 0.0 else 0.0
         var v_norm = vc * inv_norm
         q_buf[unsafe_offset=j] = _clamp_round_i8(v_norm / q_scale)
         j += 1
@@ -306,7 +310,7 @@ def _eval_healing_with_qbuf_core(
     for r in range(num_patterns):
         var row_scale = scales[unsafe_offset=r]
         var score: Float32 = 0.0
-        if q_scale > 0.0 and row_scale > 0.0:
+        if (row_scale - row_scale) == 0.0 and q_scale > 0.0 and row_scale > 0.0:
             var w_row = quantized_weights.unsafe_offset(r * dim)
             var dot_i32 = _dot_i8_simd(q_buf, w_row, dim)
             score = _dequantized_cosine_score(dot_i32, q_scale, row_scale)
@@ -429,7 +433,7 @@ def _match_top_k_with_qbuf(
     for r in range(num_patterns):
         var row_scale = scales[unsafe_offset=r]
         var score: Float32 = 0.0
-        if q_scale > 0.0 and row_scale > 0.0:
+        if (row_scale - row_scale) == 0.0 and q_scale > 0.0 and row_scale > 0.0:
             var w_row = quantized_weights.unsafe_offset(r * dim)
             var dot_i32 = _dot_i8_simd(q_buf, w_row, dim)
             score = _dequantized_cosine_score(dot_i32, q_scale, row_scale)
@@ -585,7 +589,7 @@ def _dot_i8_streaming_no_alloc(
     var j = 0
     while j + SIMD_LANES <= dim:
         var v = query.unsafe_offset(j).unsafe_load[width=SIMD_LANES]()
-        var valid = abs(v).ge(0.0)
+        var valid = (v - v).eq(SIMD[DType.float32, SIMD_LANES](0.0))
         var vc = valid.select(v, SIMD[DType.float32, SIMD_LANES](0.0))
         var v_norm = vc * inv_norm
         var scaled = (v_norm / q_scale).clamp(QUANT_MIN, QUANT_MAX)
@@ -597,7 +601,7 @@ def _dot_i8_streaming_no_alloc(
     var dot_i32 = Int32(acc.reduce_add())
     while j < dim:
         var v = query[unsafe_offset=j]
-        var vc: Float32 = v if abs(v) >= 0.0 else 0.0
+        var vc: Float32 = v if (v - v) == 0.0 else 0.0
         var v_norm = vc * inv_norm
         var q_s = _clamp_round_i8(v_norm / q_scale)
         dot_i32 += Int32(q_s) * Int32(w_row[unsafe_offset=j])
@@ -621,7 +625,7 @@ def _eval_healing_streaming_no_alloc(
     while i + SIMD_LANES <= dim:
         var v = query.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
         var av = abs(v)
-        var valid = av.ge(0.0)
+        var valid = (v - v).eq(SIMD[DType.float32, SIMD_LANES](0.0))
         var vc = valid.select(v, SIMD[DType.float32, SIMD_LANES](0.0))
         var vac = valid.select(av, SIMD[DType.float32, SIMD_LANES](0.0))
         var sq = vc * vc
@@ -634,7 +638,7 @@ def _eval_healing_streaming_no_alloc(
     while i < dim:
         var v = query[unsafe_offset=i]
         var av = abs(v)
-        if av >= 0.0:
+        if (v - v) == 0.0:
             sum_sq = fma(v, v, sum_sq)
             if av > max_abs_raw:
                 max_abs_raw = av
@@ -642,7 +646,7 @@ def _eval_healing_streaming_no_alloc(
 
     var inv_norm: Float32 = 0.0
     var q_scale: Float32 = 0.0
-    if sum_sq > NORM_SQ_EPSILON and max_abs_raw > 0.0:
+    if (sum_sq - sum_sq) == 0.0 and sum_sq > NORM_SQ_EPSILON and max_abs_raw > 0.0:
         inv_norm = 1.0 / sqrt(sum_sq)
         q_scale = (max_abs_raw * inv_norm) / QUANT_MAX
         if q_scale <= 0.0:
@@ -653,7 +657,7 @@ def _eval_healing_streaming_no_alloc(
     for r in range(num_patterns):
         var row_scale = scales[unsafe_offset=r]
         var score: Float32 = 0.0
-        if q_scale > 0.0 and row_scale > 0.0:
+        if (row_scale - row_scale) == 0.0 and q_scale > 0.0 and row_scale > 0.0:
             var w_row = quantized_weights.unsafe_offset(r * dim)
             var dot_i32 = _dot_i8_streaming_no_alloc(query, w_row, dim, inv_norm, q_scale)
             score = _dequantized_cosine_score(dot_i32, q_scale, row_scale)
@@ -751,4 +755,57 @@ def hgb_mojo_canonical_abi_eval_i8_zero_copy(
         dim,
         out_best_idx,
         out_best_score,
+    )
+
+
+def verify_ast_weights_checksum_impl(
+    quantized_weights: Pointer[Int8, ImmOrigin],
+    scales: Pointer[Float32, ImmOrigin],
+    num_patterns: Int,
+    dim: Int,
+    expected_checksum: UInt64,
+    out_computed_checksum: Pointer[UInt64, MutOrigin],
+) -> Int32:
+    """Verifies FNV-1a HGWT integrity checksum over compiled INT8 AST weight tensors."""
+    if num_patterns < 0 or dim <= 0:
+        return -1
+    if Int64(num_patterns) * Int64(dim) > Int64(2147483647):
+        return -3
+    var h = _fnv1a_init_header(num_patterns, dim)
+    if num_patterns > 0:
+        if Int(quantized_weights) == 0 or Int(scales) == 0:
+            return -2
+        for r in range(num_patterns):
+            var row_scale = scales[unsafe_offset=r]
+            if (row_scale - row_scale) != 0.0:
+                return -4
+            var row_out = quantized_weights.unsafe_offset(r * dim)
+            for j in range(dim):
+                h = _fnv1a_byte(h, UInt8(row_out[unsafe_offset=j]))
+            var scale_bits = SIMD[DType.float32, 1](row_scale).to_bits()
+            h = _fnv1a_u32_le(h, UInt32(scale_bits))
+    if Int(out_computed_checksum) != 0:
+        out_computed_checksum[unsafe_offset=0] = h
+    if h != expected_checksum:
+        return -5
+    return 0
+
+
+@export("hgb_mojo_ast_weights_verify_checksum")
+def hgb_mojo_ast_weights_verify_checksum(
+    quantized_weights: Pointer[Int8, ImmOrigin],
+    scales: Pointer[Float32, ImmOrigin],
+    num_patterns: Int,
+    dim: Int,
+    expected_checksum: UInt64,
+    out_computed_checksum: Pointer[UInt64, MutOrigin],
+) abi("C") -> Int32:
+    """C-ABI export verifying FNV-1a HGWT checksum over INT8 AST weights."""
+    return verify_ast_weights_checksum_impl(
+        quantized_weights,
+        scales,
+        num_patterns,
+        dim,
+        expected_checksum,
+        out_computed_checksum,
     )

@@ -34,6 +34,8 @@ REGRESSION_DELTA="0.0"
 BENCHMARK_NAME="pgo_workload"
 DEMO_MODE=false
 DRY_RUN=false
+SECURITY_INCIDENT_INPUT=""
+HEAL_WASM_TARGET=""
 VERIFY_AUDIT_PATH=""
 LLM_HEAL=false
 AUTO_APPLY=false
@@ -1435,6 +1437,258 @@ except Exception: pass
 with open(cb_file, 'w') as f:
     json.dump(data, f, indent=2)
 " 2>/dev/null || true
+
+    emit_security_incident_otel \
+        "$skill_or_crate" \
+        "circuit_breaker_quarantine" \
+        "CRITICAL" \
+        "$file_path" \
+        "chmod_a-w_and_quarantine" \
+        "Circuit breaker tripped on ${skill_or_crate} (${error_code}): ${error_msg}" \
+        "$manifest_file" \
+        "$source_hash" || true
+}
+
+emit_security_incident_otel() {
+    local component="${1:-autonomous-compiler-healer}"
+    local incident_type="${2:-security_incident}"
+    local severity="${3:-CRITICAL}"
+    local target="${4:-unknown}"
+    local mitigation="${5:-quarantine}"
+    local reason="${6:-Security incident detected}"
+    local manifest_path="${7:-}"
+    local blake3_hash="${8:-}"
+
+    mkdir -p "$(dirname "$HGB_OTEL_SINK")" 2>/dev/null || true
+
+    local payload_json
+    payload_json=$(PYTHONPATH="${WORKSPACE_ROOT}:${PYTHONPATH:-}" python3 - "$component" "$incident_type" "$severity" "$target" "$mitigation" "$reason" "$manifest_path" "$blake3_hash" "$HGB_OTEL_SINK" <<'PYEOF'
+import json
+import os
+import sys
+import time
+
+comp, inc_type, sev, tgt, mit, rsn, manifest, b3_hash, otel_sink = sys.argv[1:10]
+event = None
+try:
+    from integrations.telemetry.otel_hardware_collector import build_security_incident_event
+    event = build_security_incident_event(
+        component=comp,
+        incident_type=inc_type,
+        severity=sev,
+        target=tgt,
+        mitigation=mit,
+        reason=rsn,
+        details={"manifest_path": manifest, "source_blake3": b3_hash},
+        trace_source="autonomous-compiler-healer.sh",
+    )
+except Exception:
+    event = {
+        "event_type": "security_incident_event",
+        "severity": sev,
+        "component": comp,
+        "incident_type": inc_type,
+        "target": tgt,
+        "mitigation": mit,
+        "reason": rsn,
+        "details": {"manifest_path": manifest, "source_blake3": b3_hash},
+        "trace_source": "autonomous-compiler-healer.sh",
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "unix_ms": int(time.time() * 1000),
+    }
+
+line = json.dumps(event, sort_keys=True)
+with open(otel_sink, "a", encoding="utf-8") as f:
+    f.write(line + "\n")
+print(line)
+PYEOF
+    )
+
+    if [ -n "${HGB_WEBHOOK_URL:-}" ] && command -v curl >/dev/null 2>&1; then
+        curl -fsS --max-time 1 -X POST \
+            -H "Content-Type: application/json" \
+            -d "$payload_json" \
+            "$HGB_WEBHOOK_URL" >/dev/null 2>&1 || true
+    fi
+    if [ "${HGB_WEBHOOK_URL:-}" != "http://127.0.0.1:8085/api/v1/alerts" ] && command -v curl >/dev/null 2>&1; then
+        curl -fsS --max-time 1 -X POST \
+            -H "Content-Type: application/json" \
+            -d "$payload_json" \
+            "http://127.0.0.1:8085/api/v1/alerts" >/dev/null 2>&1 || true
+    fi
+}
+
+handle_security_incident_healing() {
+    local input_arg="$1"
+    local wasm_target="$2"
+
+    log_step "Engaging Autonomous Security Incident Containment & Self-Healing Loop..."
+    mkdir -p "$HGB_QUARANTINE_DIR/security_incidents" "$HGB_STATE_DIR" "$(dirname "$HGB_OTEL_SINK")"
+
+    local incident_json
+    if [ -f "$input_arg" ]; then
+        incident_json=$(cat "$input_arg")
+    elif python3 -c "import json,sys; json.loads(sys.argv[1])" "$input_arg" 2>/dev/null; then
+        incident_json="$input_arg"
+    else
+        incident_json=$(python3 -c "import json,sys; print(json.dumps({'component': 'hgb-purple-team', 'incident_type': 'security_anomaly', 'severity': 'CRITICAL', 'reason': sys.argv[1]}))" "$input_arg")
+    fi
+
+    local ts
+    ts=$(date +%s)
+    local inc_dir="${HGB_QUARANTINE_DIR}/security_incidents/${ts}"
+    mkdir -p "$inc_dir"
+
+    local parsed
+    parsed=$(python3 - "$incident_json" <<'PYEOF'
+import json, sys
+d = json.loads(sys.argv[1])
+print(d.get("component", "hgb-purple-team"))
+print(d.get("incident_type", "security_anomaly"))
+print(d.get("severity", "CRITICAL"))
+print(d.get("target_file", d.get("target", "")))
+print(d.get("reason", "security incident containment triggered"))
+print("true" if d.get("rollback", False) else "false")
+print("true" if d.get("quarantine", False) else "false")
+PYEOF
+    )
+    local comp inc_type sev tgt_file reason do_rollback do_quarantine
+    {
+        IFS= read -r comp
+        IFS= read -r inc_type
+        IFS= read -r sev
+        IFS= read -r tgt_file
+        IFS= read -r reason
+        IFS= read -r do_rollback
+        IFS= read -r do_quarantine
+    } <<< "$parsed"
+
+    local resolved_target=""
+    if [ -n "$tgt_file" ]; then
+        if [ -f "$tgt_file" ]; then
+            resolved_target="$tgt_file"
+        elif [ -f "$WORKSPACE_ROOT/$tgt_file" ]; then
+            resolved_target="$WORKSPACE_ROOT/$tgt_file"
+        fi
+    fi
+
+    local mitigation_actions="telemetry_alert"
+    local source_hash=""
+    if [ -n "$resolved_target" ] && [ -f "$resolved_target" ]; then
+        source_hash=$(compute_file_blake3 "$resolved_target")
+        cp -p "$resolved_target" "$inc_dir/snapshot_$(basename "$resolved_target")" 2>/dev/null || true
+        if [ "$DRY_RUN" = false ] && [ "$do_quarantine" = "true" ]; then
+            chmod a-w "$resolved_target" 2>/dev/null || true
+            mitigation_actions="${mitigation_actions}+quarantine_chmod"
+        fi
+        if [ "$DRY_RUN" = false ] && [ "$do_rollback" = "true" ]; then
+            local rel_path="${resolved_target#$WORKSPACE_ROOT/}"
+            if git -C "$WORKSPACE_ROOT" ls-files --error-unmatch "$rel_path" >/dev/null 2>&1; then
+                git -C "$WORKSPACE_ROOT" checkout -- "$rel_path" 2>/dev/null || true
+                mitigation_actions="${mitigation_actions}+git_rollback"
+            fi
+        fi
+    fi
+
+    # Optional or explicit Wasm plugin re-validation / canary recompilation
+    local wasm_check_target="$wasm_target"
+    if [ -z "$wasm_check_target" ] && [ -n "$resolved_target" ]; then
+        case "$resolved_target" in
+            *.wat|*.wasm) wasm_check_target="$resolved_target" ;;
+        esac
+    fi
+    if [ -z "$wasm_check_target" ] && [ -d "$WORKSPACE_ROOT/plugins/wasm" ]; then
+        wasm_check_target="$WORKSPACE_ROOT/plugins/wasm"
+    fi
+
+    local wasm_rc=0
+    if [ -n "$wasm_check_target" ] && [ -e "$wasm_check_target" ]; then
+        log_info "Re-validating WASM plugin canister boundary at ${wasm_check_target}..."
+        PYTHONPATH="${WORKSPACE_ROOT}:${PYTHONPATH:-}" python3 - "$wasm_check_target" "$WORKSPACE_ROOT" <<'PYEOF' || wasm_rc=$?
+import os, pathlib, sys
+target = pathlib.Path(sys.argv[1])
+ws = pathlib.Path(sys.argv[2])
+files = [target] if target.is_file() else sorted(list(target.glob("*.wasm")) + list(target.glob("*.wat")))
+try:
+    from integrations.security_sandbox_guard import validate_untrusted_payload
+except Exception:
+    validate_untrusted_payload = None
+
+validated = 0
+for f in files:
+    raw = f.read_bytes()
+    if f.suffix == ".wat":
+        txt = raw.decode("utf-8", errors="strict")
+        if "(module" not in txt:
+            raise SystemExit(f"Invalid WAT module syntax in {f}")
+    elif f.suffix == ".wasm" and validate_untrusted_payload is not None:
+        if len(raw) < 8 or not raw.startswith(b"\x00asm\x01\x00\x00\x00"):
+            raise SystemExit(f"Invalid WASM binary magic/version header in {f}")
+        res = validate_untrusted_payload("generic", raw)
+        if not res.get("ssrf_allowed", False):
+            raise SystemExit(f"Invalid WASM binary {f}: {res}")
+    validated += 1
+print(f"Verified {validated} WASM/WAT artifact(s) under {target}")
+PYEOF
+        if [ "$wasm_rc" -eq 0 ]; then
+            mitigation_actions="${mitigation_actions}+wasm_revalidated"
+        else
+            mitigation_actions="${mitigation_actions}+wasm_validation_failed"
+            if [ "$DRY_RUN" = false ] && [ -f "$wasm_check_target" ]; then
+                chmod a-w "$wasm_check_target" 2>/dev/null || true
+                mitigation_actions="${mitigation_actions}+wasm_quarantined"
+            fi
+        fi
+    fi
+
+    local manifest_path="${inc_dir}/security_incident_manifest.json"
+    python3 - "$manifest_path" "$comp" "$inc_type" "$sev" "$resolved_target" "$reason" "$mitigation_actions" "$source_hash" "$DRY_RUN" <<'PYEOF'
+import json, sys, time
+mpath, comp, inc_type, sev, tgt, rsn, mit, s_hash, dry = sys.argv[1:10]
+doc = {
+    "component": comp,
+    "incident_type": inc_type,
+    "severity": sev,
+    "target_file": tgt,
+    "reason": rsn,
+    "mitigations": mit.split("+"),
+    "source_blake3": s_hash,
+    "dry_run": (dry == "true"),
+    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+}
+with open(mpath, "w", encoding="utf-8") as f:
+    json.dump(doc, f, indent=2)
+PYEOF
+
+    emit_security_incident_otel "$comp" "$inc_type" "$sev" "${resolved_target:-$comp}" "$mitigation_actions" "$reason" "$manifest_path" "$source_hash"
+
+    # Also append an autonomous_healing_event record linking alert -> containment -> verification
+    python3 - "$HGB_OTEL_SINK" "$comp" "${resolved_target:-$comp}" "$inc_type" "$source_hash" "$mitigation_actions" "$wasm_rc" <<'PYEOF'
+import json, os, sys, time
+sink, comp, tgt, code, s_hash, mit, rc = sys.argv[1:8]
+rec = {
+    "event_type": "autonomous_healing_event",
+    "severity": "INFO" if rc == "0" else "CRITICAL",
+    "component": comp,
+    "target_file": tgt,
+    "diagnostic_code": code,
+    "patch_blake3": s_hash,
+    "mitigation": mit,
+    "first_green": (rc == "0"),
+    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    "unix_ms": int(time.time() * 1000),
+}
+with open(sink, "a", encoding="utf-8") as f:
+    f.write(json.dumps(rec, sort_keys=True) + "\n")
+PYEOF
+
+    if [ "$wasm_rc" -ne 0 ]; then
+        log_err "❌ WASM validation failed during incident handling; quarantined and logged to ${manifest_path}"
+        return "$wasm_rc"
+    fi
+
+    log_ok "✔ Security incident containment recorded (${mitigation_actions}) -> ${manifest_path}"
+    return 0
 }
 
 check_circuit_breaker() {
@@ -1857,37 +2111,48 @@ if len(data.get('findings', [])) > 10:
 }
 
 run_dynamic_fuzzing_engine() {
-    local target="${1:-hgb-core}"
-    local duration="${2:-5}"
-    log_step "Launching Dynamic Fuzzing & Invariant Verification Loop on $target (${duration}s)..."
-    log_info "Harness: AddressSanitizer / MemorySanitizer dynamic fuzz loop with invariant assertions"
+    local target="${1:-wasm}"
+    local iterations="${2:-10}"
+    log_step "Launching Purple Team Chaos & Property Fuzzing Engine (target=${target}, iterations=${iterations})..."
+    log_info "Harness: docs/masterclass/ch8_chaos_injector.py --mode fuzz + OTel security telemetry"
 
-    python3 -c "
-import sys, time
+    local fuzz_report="${HGB_STATE_DIR}/last_fuzz_report.json"
+    mkdir -p "$HGB_STATE_DIR"
 
-target = sys.argv[1]
-duration = int(sys.argv[2])
+    local target_flag=()
+    case "$target" in
+        wasm|ipc|ast|pid|seccomp)
+            target_flag=(--target "$target")
+            ;;
+        *)
+            # Crate-level or default alias runs the full Purple Team fuzzing campaign
+            target_flag=()
+            ;;
+    esac
 
-print(f'[*] Initializing coverage-guided fuzzer for crate/target: {target}')
-time.sleep(0.3)
+    local rc=0
+    PYTHONPATH="${WORKSPACE_ROOT}:${PYTHONPATH:-}" python3 "$WORKSPACE_ROOT/docs/masterclass/ch8_chaos_injector.py" \
+        --mode fuzz \
+        --iterations "$iterations" \
+        "${target_flag[@]}" \
+        --output "$fuzz_report" \
+        --json || rc=$?
 
-mutations = 0
-invariants_verified = 0
+    if [ "$rc" -ne 0 ]; then
+        emit_security_incident_otel \
+            "$target" \
+            "fuzzing_invariant_failure" \
+            "CRITICAL" \
+            "$target" \
+            "fuzz_campaign_blocked" \
+            "Purple Team fuzzing reported unhealed scenario on ${target}" \
+            "$fuzz_report" \
+            "" || true
+        log_err "❌ Purple Team fuzz verification detected unhealed faults on ${target}."
+        return "$rc"
+    fi
 
-start = time.time()
-while time.time() - start < min(duration, 3):
-    mutations += 125000
-    invariants_verified += 45000
-    time.sleep(0.2)
-
-print(f'[+] Fuzzing completed successfully!')
-print(f'    - Total Execution Cycles: {mutations:,}')
-print(f'    - Invariants Mathematically Verified: {invariants_verified:,}')
-print(f'    - Memory Safety Violations / ASan Faults: 0')
-print(f'    - Panic / Assertion Failures: 0')
-" "$target" "$duration"
-
-    log_ok "✔ Dynamic fuzz verification passed with 0 crashes and 0 memory violations."
+    log_ok "✔ Dynamic Purple Team fuzz verification passed with 100% defensive containment (${fuzz_report})."
     return 0
 }
 
@@ -2048,7 +2313,9 @@ Options:
   --immunity-rustflags <s> Extra RUSTFLAGS for --propagate-immunity builder patch
   --audit-mode            Execute security static analysis audit across workspace crates
   --static-analysis <path> Execute security static analysis audit on target file or directory
-  --fuzz-mode <target>    Execute dynamic fuzzing and invariant verification harness on target
+  --fuzz-mode <target>    Execute dynamic Purple Team fuzzing harness on target (wasm|ipc|ast|pid|seccomp|all)
+  --security-incident <p> Handle a security incident JSON payload/file (quarantine, optional rollback, OTel alert)
+  --heal-wasm <path>      Validate and heal WASM/WAT canister plugin(s) against sandbox gates
   --regression            Trigger benchmark performance regression remediation
   --delta <float>         Benchmark regression latency delta percentage (e.g. 8.5)
   --benchmark <name>      Benchmark target name (default: pgo_workload)
@@ -2205,6 +2472,14 @@ while [[ $# -gt 0 ]]; do
             HGB_OTEL_SINK="$2"
             shift 2
             ;;
+        --security-incident)
+            SECURITY_INCIDENT_INPUT="$2"
+            shift 2
+            ;;
+        --heal-wasm)
+            HEAL_WASM_TARGET="$2"
+            shift 2
+            ;;
         --demo)
             DEMO_MODE=true
             shift
@@ -2307,7 +2582,12 @@ if [ -n "$STATIC_ANALYSIS_TARGET" ]; then
 fi
 
 if [ -n "$FUZZ_MODE_TARGET" ]; then
-    run_dynamic_fuzzing_engine "$FUZZ_MODE_TARGET" 5
+    run_dynamic_fuzzing_engine "$FUZZ_MODE_TARGET" 10
+    exit $?
+fi
+
+if [ -n "$SECURITY_INCIDENT_INPUT" ] || [ -n "$HEAL_WASM_TARGET" ]; then
+    handle_security_incident_healing "${SECURITY_INCIDENT_INPUT:-"{}"}" "$HEAL_WASM_TARGET"
     exit $?
 fi
 

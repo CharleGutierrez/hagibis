@@ -42,6 +42,7 @@ pub enum OtelSinkEventKind {
     AutonomousHealingEvent,
     Office365SyncEvent,
     OssOfficeEvent,
+    SecurityIncident,
 }
 
 impl OtelSinkEventKind {
@@ -52,6 +53,7 @@ impl OtelSinkEventKind {
             Self::AutonomousHealingEvent => "autonomous_healing_event",
             Self::Office365SyncEvent => "office365_sync_event",
             Self::OssOfficeEvent => "oss_office_event",
+            Self::SecurityIncident => "security_incident_event",
         }
     }
 
@@ -62,6 +64,7 @@ impl OtelSinkEventKind {
             Self::AutonomousHealingEvent => "otel/healing-events",
             Self::Office365SyncEvent => "otel/office365-events",
             Self::OssOfficeEvent => "otel/oss-office-events",
+            Self::SecurityIncident => "otel/security-events",
         }
     }
 }
@@ -481,6 +484,55 @@ impl OtelSinkEvent {
                 "oss_office.circuit_state": cb_s,
                 "oss_office.throttled": throttled,
                 "oss_office.status_ok": status_ok,
+            }),
+        }
+    }
+
+    /// Builds a Purple Team security incident, circuit-breaker trip, or containment event.
+    #[allow(clippy::too_many_arguments)]
+    pub fn security_incident(
+        tenant_id: impl Into<String>,
+        node_id: impl Into<String>,
+        component: impl Into<String>,
+        incident_type: impl Into<String>,
+        severity: impl Into<String>,
+        target: impl Into<String>,
+        mitigation: impl Into<String>,
+        summary: impl Into<String>,
+        details: Value,
+        hardware_sample: Option<HardwareTelemetrySample>,
+    ) -> Self {
+        let (iso, now_ms, now_ns) = utc_now_parts();
+        let trace_id = Uuid::new_v4().simple().to_string();
+        let span_id = Uuid::new_v4().simple().to_string()[..16].to_string();
+        let comp = component.into();
+        let kind = incident_type.into();
+        let sev = severity.into();
+        let tgt = target.into();
+        let mit = mitigation.into();
+        let sum = summary.into();
+
+        Self {
+            event_id: Uuid::new_v4().to_string(),
+            event_kind: OtelSinkEventKind::SecurityIncident,
+            event_type: OtelSinkEventKind::SecurityIncident.as_str().to_string(),
+            tenant_id: tenant_id.into(),
+            node_id: node_id.into(),
+            severity: if sev.is_empty() { "CRITICAL".to_string() } else { sev },
+            timestamp_iso: iso,
+            timestamp_unix_ms: now_ms,
+            timestamp_unix_nano: now_ns,
+            traceparent: format!("00-{}-{}-01", trace_id, span_id),
+            trace_id,
+            span_id,
+            summary: sum,
+            hardware_sample,
+            attributes: json!({
+                "security.component": comp,
+                "security.incident_type": kind,
+                "security.target": tgt,
+                "security.mitigation": mit,
+                "security.details": details,
             }),
         }
     }
@@ -1665,6 +1717,7 @@ pub fn build_power_automate_envelope(event: &OtelSinkEvent, nonce: &str) -> Valu
                 OtelSinkEventKind::NodeHealth => "evaluate_dynatune_governor_and_psi",
                 OtelSinkEventKind::Office365SyncEvent => "inspect_office365_sync_and_replay_queue",
                 OtelSinkEventKind::OssOfficeEvent => "inspect_oss_office_sandbox_and_pid_governor",
+                OtelSinkEventKind::SecurityIncident => "trigger_purple_team_quarantine_and_healer",
             },
             "attributes": event.attributes,
         },

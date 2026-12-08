@@ -1856,6 +1856,21 @@ async fn handle_otel_sinks_emit(
             req.compiler_backend.unwrap_or_else(|| "zeroslop-syn".to_string()),
             Some(hw.clone()),
         ),
+        Some("security_incident") | Some("security_incident_event") => OtelSinkEvent::security_incident(
+            tenant,
+            node,
+            req.target_crate.unwrap_or_else(|| "hgb-purple-team".to_string()),
+            req.diagnostic_code.unwrap_or_else(|| "security_anomaly".to_string()),
+            "CRITICAL",
+            req.target_file.unwrap_or_else(|| "runtime".to_string()),
+            req.compiler_backend.unwrap_or_else(|| "quarantine_and_circuit_break".to_string()),
+            req.reason.clone().or(req.summary.clone()).unwrap_or_else(|| "Security incident triggered via OTel sink".to_string()),
+            json!({
+                "reason": req.reason,
+                "summary": req.summary,
+            }),
+            Some(hw.clone()),
+        ),
         _ => OtelSinkEvent::node_health(
             hw.clone(),
             json!({

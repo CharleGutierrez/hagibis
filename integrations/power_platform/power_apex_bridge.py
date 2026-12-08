@@ -46,6 +46,7 @@ from integrations.telemetry.otel_hardware_collector import (  # noqa: E402
     OtelHardwareCollector,
     OtelSinkEvent,
 )
+from integrations.security_sandbox_guard import validate_outbound_url  # noqa: E402
 
 
 @dataclass
@@ -180,6 +181,8 @@ class PowerApexFederationOrchestrator:
     """Resilient enterprise orchestrator linking MS Power Platform and Oracle APEX ORDS."""
 
     def __init__(self, config: PowerApexFederationConfig) -> None:
+        validate_outbound_url(config.ords_base_url, allow_private_loopback=True)
+        validate_outbound_url(config.power_webhook_url, allow_private_loopback=True)
         self.config = config
         config.state_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()

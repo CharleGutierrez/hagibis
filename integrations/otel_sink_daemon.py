@@ -30,6 +30,7 @@ from integrations.power_platform.power_automate_otel_sink import (  # noqa: E402
     PowerAutomateOtelSink,
 )
 from integrations.telemetry.otel_hardware_collector import (  # noqa: E402
+    EVENT_SECURITY_INCIDENT,
     HardwareCollectorConfig,
     OtelHardwareCollector,
     OtelSinkEvent,
@@ -277,6 +278,81 @@ class OtelSinkDaemon:
             extra_attributes=extra_attributes,
         )
         return self._forward_event(event, write_jsonl=True)
+
+    def emit_autonomous_healing_span(
+        self,
+        target_crate: str,
+        target_file: str,
+        diagnostic_code: str,
+        patch_blake3: str,
+        healing_duration_ms: float,
+        first_green: bool = True,
+        compiler_backend: str = "autonomous-compiler-healer",
+        extra_attributes: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Builds an autonomous compiler/canister healing event and forwards it."""
+        event = self.collector.build_autonomous_healing_event(
+            target_crate=target_crate,
+            target_file=target_file,
+            diagnostic_code=diagnostic_code,
+            patch_blake3=patch_blake3,
+            healing_duration_ms=healing_duration_ms,
+            first_green=first_green,
+            compiler_backend=compiler_backend,
+            extra_attributes=extra_attributes,
+        )
+        return self._forward_event(event, write_jsonl=True)
+
+    def emit_security_incident_span(
+        self,
+        incident_kind: str,
+        component: str,
+        target: str,
+        blocked: bool = True,
+        action_taken: str = "quarantined",
+        severity: str = "CRITICAL",
+        threat_score: float = 1.0,
+        circuit_state: str = "OPEN",
+        evidence_hash: str = "",
+        traceparent: Optional[str] = None,
+        extra_attributes: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Builds a normalized security incident OTel span and forwards it to sinks & JSONL."""
+        event = self.collector.build_security_incident_event(
+            incident_kind=incident_kind,
+            component=component,
+            target=target,
+            blocked=blocked,
+            action_taken=action_taken,
+            severity=severity,
+            threat_score=threat_score,
+            circuit_state=circuit_state,
+            evidence_hash=evidence_hash,
+            traceparent=traceparent,
+            extra_attributes=extra_attributes,
+        )
+        return self._forward_event(event, write_jsonl=True)
+
+    def read_recent_security_events(self, limit: int = 50) -> list[Dict[str, Any]]:
+        """Reads recent `security_incident_event` entries from the JSONL sink tail."""
+        if self.config.jsonl_sink is None or not self.config.jsonl_sink.is_file():
+            return []
+        out: list[Dict[str, Any]] = []
+        try:
+            with self.config.jsonl_sink.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh.readlines()[-max(limit * 4, 200) :]:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        obj = json.loads(s)
+                    except ValueError:
+                        continue
+                    if obj.get("event_type") == EVENT_SECURITY_INCIDENT:
+                        out.append(obj)
+        except OSError:
+            return []
+        return out[-limit:]
 
     def run_forever(self, max_cycles: Optional[int] = None) -> None:
         cycles = 0

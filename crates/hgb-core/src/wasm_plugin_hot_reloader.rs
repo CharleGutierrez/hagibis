@@ -257,11 +257,12 @@ impl WasmPluginHotReloader {
 
         let (manifest, capabilities) = Self::load_sidecar_manifest(path);
 
-        // Atomically hot swap module in WasmHotPool
-        self.hot_pool.hot_swap_module_with_manifest(
+        // Atomically hot swap module and enforce sidecar capabilities in WasmHotPool
+        self.hot_pool.hot_swap_module_with_manifest_and_caps(
             path,
             module,
             manifest.clone(),
+            capabilities.clone(),
             &hash,
             duration_us,
             size_bytes,

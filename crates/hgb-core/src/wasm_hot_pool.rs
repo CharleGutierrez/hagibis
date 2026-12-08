@@ -24,6 +24,7 @@ use wasmtime::*;
 use crate::error::{HgbError, Result};
 use crate::hardware_aware_workload_router::{HardwareAwareWorkloadRouter, WorkloadKind};
 use crate::wasm_plugin_kernel::{WasmPluginHostState, WasmPluginManifest};
+use crate::wasm_plugin_sandbox::PluginCapabilities;
 use crate::wasm_pgo_jit::WasmPgoJitEngine;
 use crate::zig_wasm_agent_compiler::ZigWasmAgentCompiler;
 
@@ -228,6 +229,7 @@ pub struct WasmHotPool {
     pgo_engine: Arc<RwLock<Option<Arc<WasmPgoJitEngine>>>>,
     router: Arc<HardwareAwareWorkloadRouter>,
     dynamic_registry: Arc<RwLock<HashMap<String, DynamicPluginMetadata>>>,
+    capabilities_by_path: Arc<RwLock<HashMap<PathBuf, PluginCapabilities>>>,
     max_memory_pages: u32,
 }
 
@@ -248,6 +250,8 @@ impl WasmHotPool {
     pub fn with_router(capacity: usize, router: Arc<HardwareAwareWorkloadRouter>) -> Result<Self> {
         let mut config = Config::new();
         config.consume_fuel(true);
+        config.wasm_memory64(false);
+        config.max_wasm_stack(512 * 1024);
         config.cranelift_opt_level(OptLevel::Speed);
         config.parallel_compilation(true);
 
@@ -273,6 +277,7 @@ impl WasmHotPool {
             pgo_engine: Arc::new(RwLock::new(None)),
             router,
             dynamic_registry: Arc::new(RwLock::new(HashMap::new())),
+            capabilities_by_path: Arc::new(RwLock::new(HashMap::new())),
             max_memory_pages: DEFAULT_MAX_PLUGIN_MEMORY_PAGES,
         })
     }
@@ -289,14 +294,19 @@ impl WasmHotPool {
 
     /// Internal factory to construct an execution slot with pre-bound host functions
     fn create_hot_slot(engine: &Engine, id: usize) -> Result<HotWorkerSlot> {
+        let limits = StoreLimitsBuilder::new()
+            .memory_size((DEFAULT_MAX_PLUGIN_MEMORY_PAGES as usize) * 65536)
+            .build();
         let mut store = Store::new(
             engine,
             WasmPluginHostState {
                 fuel_limit: DEFAULT_WASM_FUEL,
                 logs: Vec::new(),
                 memory_kv: HashMap::new(),
+                limits,
             },
         );
+        store.limiter(|s| &mut s.limits);
 
         let _ = store.set_fuel(DEFAULT_WASM_FUEL);
 
@@ -521,14 +531,46 @@ impl WasmHotPool {
         };
         let checkout_duration_us = checkout_start.elapsed().as_micros() as u64;
 
-        // 3. Execute Guest inside Hot Slot
+        // 3. Execute Guest inside Hot Slot with refreshed fuel quota and capability enforcement
+        let cap_fuel = self
+            .capabilities_by_path
+            .read()
+            .ok()
+            .and_then(|m| m.get(path).map(|c| c.fuel_limit))
+            .unwrap_or(DEFAULT_WASM_FUEL);
+        let _ = slot.store.set_fuel(cap_fuel);
+
+        if let Some(req_op) = input.get("operation").or_else(|| input.get("capability")).and_then(|v| v.as_str()) {
+            if req_op.contains("net") {
+                let net_allowed = self
+                    .capabilities_by_path
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(path).map(|c| !c.allowed_network_hosts.is_empty()))
+                    .unwrap_or(false);
+                if !net_allowed {
+                    return Err(HgbError::Execution(format!(
+                        "WASM plugin capability denied: network access disabled for {}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+
         let exec_start = Instant::now();
         let instance = slot
             .linker
             .instantiate(&mut slot.store, &cached_mod.module)
             .map_err(|e| HgbError::Execution(format!("Hot instantiation error: {}", e)))?;
 
-        let fuel_before = slot.store.get_fuel().unwrap_or(DEFAULT_WASM_FUEL);
+        let fuel_before = slot.store.get_fuel().unwrap_or(cap_fuel);
+
+        let named_ep = input
+            .get("entrypoint")
+            .or_else(|| input.get("operation"))
+            .and_then(|v| v.as_str());
+        let arg_a = input.get("a").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let arg_b = input.get("b").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
 
         // Check for exported `hgb_tool_invoke`, `run`, `hgb_invoke`, or `main`
         let output = if let Ok(invoke_tool_fn) = instance.get_typed_func::<(i32, i32), i64>(&mut slot.store, "hgb_tool_invoke") {
@@ -596,6 +638,46 @@ impl WasmHotPool {
                 "exit_code": res,
                 "plugin": cached_mod.manifest.name,
                 "message": format!("WASM function main() returned {}", res)
+            })
+        } else if let Some(ep_name) = named_ep.and_then(|n| {
+            instance
+                .get_typed_func::<(i32, i32), i32>(&mut slot.store, n)
+                .ok()
+                .map(|f| (n.to_string(), f))
+        }) {
+            let (ep, func) = ep_name;
+            let res = func.call(&mut slot.store, (arg_a, arg_b)).map_err(|e| {
+                HgbError::Execution(format!("WASM runtime execution trap in {}(): {}", ep, e))
+            })?;
+            serde_json::json!({
+                "status": "success",
+                "entrypoint": ep,
+                "result": res,
+                "exit_code": 0,
+                "plugin": cached_mod.manifest.name,
+                "message": format!("WASM function {}({}, {}) returned {}", ep, arg_a, arg_b, res)
+            })
+        } else if let Some(ep_name) = ["add", "multiply"].into_iter().find_map(|n| {
+            if input.get("a").is_some() && input.get("b").is_some() {
+                instance
+                    .get_typed_func::<(i32, i32), i32>(&mut slot.store, n)
+                    .ok()
+                    .map(|f| (n, f))
+            } else {
+                None
+            }
+        }) {
+            let (ep, func) = ep_name;
+            let res = func.call(&mut slot.store, (arg_a, arg_b)).map_err(|e| {
+                HgbError::Execution(format!("WASM runtime execution trap in {}(): {}", ep, e))
+            })?;
+            serde_json::json!({
+                "status": "success",
+                "entrypoint": ep,
+                "result": res,
+                "exit_code": 0,
+                "plugin": cached_mod.manifest.name,
+                "message": format!("WASM function {}({}, {}) returned {}", ep, arg_a, arg_b, res)
             })
         } else {
             serde_json::json!({
@@ -759,6 +841,30 @@ impl WasmHotPool {
         size_bytes: usize,
         is_tiered_up: bool,
     ) {
+        self.hot_swap_module_with_manifest_and_caps(
+            path,
+            module,
+            manifest,
+            PluginCapabilities::default(),
+            blake3_hash,
+            compile_duration_us,
+            size_bytes,
+            is_tiered_up,
+        );
+    }
+
+    /// Atomically hot-swap a compiled Module alongside explicit plugin capability limits.
+    pub fn hot_swap_module_with_manifest_and_caps(
+        &self,
+        path: &Path,
+        module: Module,
+        manifest: WasmPluginManifest,
+        capabilities: PluginCapabilities,
+        blake3_hash: &str,
+        compile_duration_us: u64,
+        size_bytes: usize,
+        is_tiered_up: bool,
+    ) {
         let mut cache = self.module_cache.write().unwrap();
         let engine = module.engine().clone();
         let entry = Arc::new(CachedModule {
@@ -772,6 +878,17 @@ impl WasmHotPool {
             engine: Some(engine),
         });
         cache.insert(path.to_path_buf(), entry);
+        drop(cache);
+        if let Ok(mut caps) = self.capabilities_by_path.write() {
+            caps.insert(path.to_path_buf(), capabilities);
+        }
+    }
+
+    pub fn capabilities_for_path(&self, path: &Path) -> Option<PluginCapabilities> {
+        self.capabilities_by_path
+            .read()
+            .ok()
+            .and_then(|m| m.get(path).cloned())
     }
 
     /// Check whether a cached module has been tiered up via PGO
@@ -887,7 +1004,12 @@ impl WasmHotPool {
             }
             _ => {
                 if let Some(p) = wasm_override {
-                    let rep = self.execute(p, payload)?;
+                    let mut normalized_payload = payload.clone();
+                    if let serde_json::Value::Object(ref mut map) = normalized_payload {
+                        map.entry("entrypoint".to_string())
+                            .or_insert_with(|| serde_json::Value::String(capability.to_string()));
+                    }
+                    let rep = self.execute(p, &normalized_payload)?;
                     serde_json::to_value(rep).map_err(|e| HgbError::Execution(e.to_string()))
                 } else {
                     Err(HgbError::Execution(format!("Unsupported capability: {}", capability)))

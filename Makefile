@@ -29,7 +29,7 @@ export LD_PRELOAD := $(CURDIR)/scripts/execve_shim.so:$(LD_PRELOAD)
 endif
 endif
 
-.PHONY: all check test check-posix mojo-build sync-backup release release-fast pgo bolt pgo-bolt ci-pgo-bolt pgo-bolt-auto-ci regression-bench-check pgo-bench pgo-bolt-dynatune pgo-bolt-verify pgo-build pgo-train pgo-merge pgo-release pgo-dynatune hygiene clean-tiered clean-cache prune-targets clean help untangle skill\:lint skill\:test skill\:build skill-lint skill-test skill-build test-masterclass self-heal-build self-heal-bench chaos-ci
+.PHONY: all check test check-posix execve-shim security-integrity sync-backup release release-fast pgo bolt pgo-bolt ci-pgo-bolt pgo-bolt-auto-ci regression-bench-check pgo-bench pgo-bolt-dynatune pgo-bolt-verify pgo-build pgo-train pgo-merge pgo-release pgo-dynatune hygiene clean-tiered clean-cache prune-targets clean help untangle skill\:lint skill\:test skill\:build skill-lint skill-test skill-build test-masterclass self-heal-build self-heal-bench chaos-ci
 
 all: check test
 
@@ -96,6 +96,24 @@ check-posix:
 	@echo " Target: Native Linux ext4/btrfs/xfs Filesystem Semantics"
 	@echo "======================================================================"
 	@bash scripts/check-posix-env.sh
+
+# Cyber-Resilience: Build seccomp-BPF execve interception shim and verify integrity
+execve-shim: scripts/execve_shim.so
+
+scripts/execve_shim.so: scripts/execve_shim.c
+	@echo "[Security] Compiling scripts/execve_shim.so..."
+	@if command -v zig >/dev/null 2>&1; then \
+		zig cc -target x86_64-linux-gnu -shared -fPIC -O2 -Wall -Wextra -Werror $< -o $@ -ldl -lpthread; \
+	else \
+		$(CC) -shared -fPIC -O2 -Wall -Wextra -Werror $< -o $@ -ldl -lpthread; \
+	fi
+	@chmod 755 $@
+
+security-integrity: execve-shim
+	@echo "======================================================================"
+	@echo " Hagibis Seccomp-BPF, execve_shim & LSM Integrity Check"
+	@echo "======================================================================"
+	@bash scripts/security-integrity-check.sh
 
 # Pillar 1: Workspace Mirroring & Cold USB Backup Sync
 sync-backup:

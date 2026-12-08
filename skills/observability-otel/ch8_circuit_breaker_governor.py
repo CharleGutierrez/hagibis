@@ -42,7 +42,9 @@ from __future__ import annotations
 import os
 import sys
 import time
+import ctypes
 import json
+import math
 import hmac
 import uuid
 import random
@@ -1203,6 +1205,171 @@ class AdaptivePidCircuitBreaker:
         self.flapping_detector = FlappingDetector()
         self.last_cooling_details: Dict[str, Any] = {}
         self.last_predictive_decision: Optional[PredictivePidDecision] = None
+        self._mojo_adapter = self._init_mojo_pid_adapter()
+
+    @staticmethod
+    def _init_mojo_pid_adapter() -> Optional[Dict[str, Any]]:
+        candidates = [
+            os.environ.get("HGB_MOJO_GOVERNOR_LIB_PATH", ""),
+            os.path.expanduser("~/.local/lib/libhgb_mojo_governor.so"),
+            "/var/tmp/hagibis-lexar-target/release/libhgb_mojo_governor.so",
+            "/var/tmp/hagibis-target/release/libhgb_mojo_governor.so",
+            str(Path(__file__).resolve().parents[2] / "target" / "release" / "libhgb_mojo_governor.so"),
+        ]
+        for cand in candidates:
+            if cand and os.path.isfile(cand):
+                try:
+                    lib = ctypes.CDLL(cand)
+                    if hasattr(lib, "hgb_mojo_pid_hysteresis_step"):
+                        lib.hgb_mojo_pid_hysteresis_step.argtypes = [ctypes.c_double, ctypes.c_double]
+                        lib.hgb_mojo_pid_hysteresis_step.restype = ctypes.c_double
+                    if hasattr(lib, "hgb_mojo_pid_get_state"):
+                        lib.hgb_mojo_pid_get_state.argtypes = []
+                        lib.hgb_mojo_pid_get_state.restype = ctypes.c_int32
+                    if hasattr(lib, "hgb_mojo_pid_reset"):
+                        lib.hgb_mojo_pid_reset.argtypes = [ctypes.c_double, ctypes.c_double, ctypes.c_double]
+                        lib.hgb_mojo_pid_reset.restype = ctypes.c_int32
+                    if hasattr(lib, "hgb_mojo_security_anomaly_step"):
+                        lib.hgb_mojo_security_anomaly_step.argtypes = [
+                            ctypes.c_double,
+                            ctypes.c_double,
+                            ctypes.c_double,
+                            ctypes.c_double,
+                            ctypes.c_double,
+                            ctypes.c_double,
+                            ctypes.c_double,
+                            ctypes.c_int32,
+                            ctypes.POINTER(ctypes.c_double),
+                            ctypes.POINTER(ctypes.c_double),
+                        ]
+                        lib.hgb_mojo_security_anomaly_step.restype = ctypes.c_int32
+                    return {"lib": lib, "path": cand}
+                except OSError:
+                    continue
+        return None
+
+    def evaluate_security_anomaly(
+        self,
+        error_rate: float,
+        mem_growth_mb_s: float = 0.0,
+        syscall_anomaly_score: float = 0.0,
+        loop_cycle_score: float = 0.0,
+        dt_s: float = 0.25,
+        upper_thresh: float = 0.65,
+        lower_thresh: float = 0.25,
+        emit_otel: bool = True,
+    ) -> Dict[str, Any]:
+        """Evaluates anomaly bursts / resource exhaustion / loop attacks via Mojo C-ABI hysteresis."""
+        state_to_code = {
+            CircuitState.CLOSED: 0,
+            CircuitState.HALF_OPEN: 1,
+            CircuitState.OPEN: 2,
+            CircuitState.LOCAL_OPEN: 2,
+            CircuitState.GLOBAL_OPEN: 2,
+            CircuitState.RECOVERY: 1,
+            CircuitState.PERM_TRIPPED: 3,
+            CircuitState.PERM_TRIPPED_CRYPTOLOCKED: 3,
+        }
+        code_to_state = {
+            0: CircuitState.CLOSED,
+            1: CircuitState.HALF_OPEN,
+            2: CircuitState.OPEN,
+            3: CircuitState.PERM_TRIPPED,
+        }
+        cur_code = state_to_code.get(self.state, 0)
+        mojo_used = False
+        threat_score = 0.0
+        pid_u = 0.0
+
+        adapter = getattr(self, "_mojo_adapter", None)
+        if adapter is not None and hasattr(adapter["lib"], "hgb_mojo_security_anomaly_step"):
+            out_t = ctypes.c_double(0.0)
+            out_u = ctypes.c_double(0.0)
+            next_code = int(
+                adapter["lib"].hgb_mojo_security_anomaly_step(
+                    float(error_rate),
+                    float(mem_growth_mb_s),
+                    float(syscall_anomaly_score),
+                    float(loop_cycle_score),
+                    float(dt_s),
+                    float(upper_thresh),
+                    float(lower_thresh),
+                    int(cur_code),
+                    ctypes.byref(out_t),
+                    ctypes.byref(out_u),
+                )
+            )
+            threat_score = float(out_t.value)
+            pid_u = float(out_u.value)
+            mojo_used = True
+        else:
+            vals = (error_rate, mem_growth_mb_s, syscall_anomaly_score, loop_cycle_score, dt_s)
+            if any(not math.isfinite(float(v)) for v in vals):
+                threat_score = 1.0
+                pid_u = 4.0
+                next_code = 3
+            else:
+                e_n = max(0.0, min(1.0, float(error_rate)))
+                m_n = max(0.0, min(1.0, float(mem_growth_mb_s) / 32.0))
+                s_n = max(0.0, min(1.0, float(syscall_anomaly_score)))
+                l_n = max(0.0, min(1.0, float(loop_cycle_score)))
+                threat_score = max(0.0, min(1.0, 0.35 * e_n + 0.25 * m_n + 0.25 * s_n + 0.15 * l_n))
+                if max(e_n, m_n, s_n, l_n) >= 0.92 and threat_score < 0.85:
+                    threat_score = 0.85
+                dec = self.pid.update_predictive(threat_score)
+                pid_u = dec.damped_output
+                if cur_code == 3:
+                    next_code = 3
+                elif s_n >= 0.90 or threat_score >= 0.92:
+                    next_code = 3 if cur_code == 2 else 2
+                elif cur_code == 0:
+                    next_code = 2 if (threat_score >= upper_thresh or pid_u >= 2.5) else (1 if threat_score >= lower_thresh + 0.15 else 0)
+                elif cur_code == 1:
+                    next_code = 2 if (threat_score >= upper_thresh or pid_u >= 2.2) else (0 if threat_score <= lower_thresh else 1)
+                else:
+                    next_code = 0 if (threat_score <= lower_thresh and pid_u < 0.8) else 2
+
+        new_state = code_to_state.get(next_code, CircuitState.OPEN)
+        if new_state != self.state:
+            self.state = new_state
+            self.last_state_change = time.time()
+            if new_state in (CircuitState.OPEN, CircuitState.PERM_TRIPPED):
+                self.open_until_timestamp = self.last_state_change + max(self.t_min, min(self.t_max, self.t0 * (1.0 + max(0.0, pid_u))))
+
+        if emit_otel and self.state in (CircuitState.OPEN, CircuitState.PERM_TRIPPED):
+            sink = os.environ.get("HGB_OTEL_SINK", "")
+            if sink:
+                now_ms = int(time.time() * 1000)
+                ev = {
+                    "event_id": f"cbgov-{now_ms}",
+                    "event_type": "security_incident_event",
+                    "tenant_id": os.environ.get("HGB_TENANT_ID", "default"),
+                    "node_id": os.environ.get("HGB_NODE_ID", "localhost"),
+                    "severity": "CRITICAL",
+                    "timestamp_unix_ms": now_ms,
+                    "summary": f"PID Governor tripped {self.state.value} on {self.skill_id} (threat={threat_score:.3f})",
+                    "attributes": {
+                        "skill_id": self.skill_id,
+                        "state": self.state.value,
+                        "threat_score": round(threat_score, 4),
+                        "pid_u": round(pid_u, 4),
+                        "mojo_accelerated": mojo_used,
+                    },
+                }
+                try:
+                    Path(sink).parent.mkdir(parents=True, exist_ok=True)
+                    with open(sink, "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(ev, sort_keys=True) + "\n")
+                except OSError:
+                    pass
+
+        return {
+            "skill_id": self.skill_id,
+            "state": self.state.value,
+            "threat_score": round(threat_score, 6),
+            "pid_u": round(pid_u, 6),
+            "mojo_accelerated": mojo_used,
+        }
 
     @staticmethod
     def _query_system_load() -> float:
@@ -3930,6 +4097,16 @@ def cli_main():
         else:
             print(f"CYCLE_OK:{res['state']}:{res['reason']}")
             sys.exit(0)
+
+    elif args.command == "validate-quorum":
+        proposed = CircuitState(args.proposed_state)
+        qres = gov.validate_mesh_quorum(
+            skill_id=args.skill_id,
+            proposed_state=proposed,
+            peer_endorsers=list(args.peers or []),
+        )
+        print(json.dumps(qres.to_dict() if hasattr(qres, "to_dict") else qres.__dict__, indent=2))
+        sys.exit(0 if getattr(qres, "quorum_met", False) else 1)
 
     elif args.command == "reset":
         try:

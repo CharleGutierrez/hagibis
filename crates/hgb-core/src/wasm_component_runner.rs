@@ -245,6 +245,7 @@ impl WasmComponentRunner {
         store.set_fuel(gas_budget).map_err(|e| {
             HgbError::Execution(format!("Failed to set skill fuel: {}", e))
         })?;
+        store.set_epoch_deadline(1);
 
         let mut linker = Linker::new(&self.engine);
         self.bind_standard_component_imports(&mut linker)?;
@@ -331,6 +332,7 @@ impl WasmComponentRunner {
         store.set_fuel(gas_budget).map_err(|e| {
             HgbError::Execution(format!("Failed to set sandbox fuel: {}", e))
         })?;
+        store.set_epoch_deadline(1);
 
         let mut linker = Linker::new(&self.engine);
         self.bind_standard_component_imports(&mut linker)?;
@@ -427,9 +429,34 @@ impl WasmComponentRunner {
             .func_wrap(
                 "env",
                 "hgb_fs_read",
-                |caller: Caller<'_, ComponentRunnerHostData>, path_ptr: i32, path_len: i32, out_ptr: i32, max_out: i32| -> i32 {
-                    _ = caller; _ = path_ptr; _ = path_len; _ = out_ptr; _ = max_out;
-                    0 // Virtual FS read mock: returns 0 bytes
+                |mut caller: Caller<'_, ComponentRunnerHostData>, path_ptr: i32, path_len: i32, _out_ptr: i32, _max_out: i32| -> i32 {
+                    if path_ptr < 0 || path_len <= 0 {
+                        return -1;
+                    }
+                    let req_path = match caller.get_export("memory").and_then(|e| e.into_memory()) {
+                        Some(mem) => {
+                            let s = path_ptr as usize;
+                            let e = s.saturating_add(path_len as usize);
+                            let data = mem.data(&caller);
+                            if e > data.len() {
+                                return -1;
+                            }
+                            match std::str::from_utf8(&data[s..e]) {
+                                Ok(p) => p.to_string(),
+                                Err(_) => return -1,
+                            }
+                        }
+                        None => return -1,
+                    };
+                    let allowed = caller.data().capability_policy.allowed_read_paths.iter().any(|root| {
+                        let req = Path::new(&req_path);
+                        !req_path.contains("..") && req.starts_with(root)
+                    });
+                    if !allowed {
+                        caller.data_mut().logs.push(format!("hgb_fs_read denied: {}", req_path));
+                        return -1;
+                    }
+                    0
                 },
             )
             .map_err(|e| HgbError::Execution(e.to_string()))?;
@@ -439,9 +466,34 @@ impl WasmComponentRunner {
             .func_wrap(
                 "env",
                 "hgb_fs_write",
-                |caller: Caller<'_, ComponentRunnerHostData>, path_ptr: i32, path_len: i32, data_ptr: i32, data_len: i32| -> i32 {
-                    _ = caller; _ = path_ptr; _ = path_len; _ = data_ptr; _ = data_len;
-                    0 // Virtual FS write mock: bounded success
+                |mut caller: Caller<'_, ComponentRunnerHostData>, path_ptr: i32, path_len: i32, _data_ptr: i32, data_len: i32| -> i32 {
+                    if path_ptr < 0 || path_len <= 0 || data_len < 0 {
+                        return -1;
+                    }
+                    let req_path = match caller.get_export("memory").and_then(|e| e.into_memory()) {
+                        Some(mem) => {
+                            let s = path_ptr as usize;
+                            let e = s.saturating_add(path_len as usize);
+                            let data = mem.data(&caller);
+                            if e > data.len() {
+                                return -1;
+                            }
+                            match std::str::from_utf8(&data[s..e]) {
+                                Ok(p) => p.to_string(),
+                                Err(_) => return -1,
+                            }
+                        }
+                        None => return -1,
+                    };
+                    let allowed = caller.data().capability_policy.allowed_write_paths.iter().any(|root| {
+                        let req = Path::new(&req_path);
+                        !req_path.contains("..") && req.starts_with(root)
+                    });
+                    if !allowed {
+                        caller.data_mut().logs.push(format!("hgb_fs_write denied: {}", req_path));
+                        return -1;
+                    }
+                    0
                 },
             )
             .map_err(|e| HgbError::Execution(e.to_string()))?;
@@ -534,7 +586,10 @@ impl WasmComponentRunner {
                     let gas_used = gas_budget.saturating_sub(remaining);
                     let err_str = trap.to_string();
                     let diag = if remaining == 0 || err_str.contains("fuel") {
-                        GAS_LIMIT_EXCEEDED_DIAGNOSTIC.to_string()
+                        format!(
+                            "{}: CPU instruction fuel budget exhausted ({})",
+                            GAS_LIMIT_EXCEEDED_DIAGNOSTIC, err_str
+                        )
                     } else {
                         err_str
                     };

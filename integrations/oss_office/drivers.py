@@ -13,10 +13,20 @@ import hashlib
 import json
 import re
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from integrations.security_sandbox_guard import (  # noqa: E402
+    run_confined_subprocess,
+    validate_untrusted_payload,
+)
 
 
 class DriverCategory(str, Enum):
@@ -149,6 +159,15 @@ class BaseOssDriver:
         self.spec = spec
         self.repo_root = Path(repo_root) if repo_root else Path(__file__).resolve().parents[2]
 
+    def _validate_untrusted_bytes(self, raw_bytes: bytes, max_bytes: int = 16 * 1024 * 1024) -> Dict[str, Any]:
+        return validate_untrusted_payload(
+            self.spec.software_id,
+            raw_bytes,
+            allowed_url="http://localhost:8085",
+            allow_private_loopback=True,
+            max_bytes=max_bytes,
+        )
+
     def load(
         self,
         document_id: str,
@@ -186,11 +205,10 @@ class HeadlessCliUnoDriver(BaseOssDriver):
 
     def run_microvm_status_probe(self) -> Dict[str, Any]:
         script = self.repo_root / "scripts" / "microvm-orchestrator.sh"
-        proc = subprocess.run(
+        proc = run_confined_subprocess(
             ["bash", str(script), "status"],
-            capture_output=True,
-            text=True,
-            timeout=10,
+            timeout=10.0,
+            enforce_seccomp=False,
         )
         return {
             "returncode": proc.returncode,
@@ -209,6 +227,8 @@ class HeadlessCliUnoDriver(BaseOssDriver):
     ) -> OssDocument:
         meta = dict(metadata or {})
         meta["driver_endpoint"] = self.spec.cli_or_endpoint
+        guard_rep = self._validate_untrusted_bytes(raw_bytes)
+        meta["sandbox_validation_tier"] = str(guard_rep.get("sandbox_tier", "python_wit_parity_sandbox"))
         sandbox_tier = "landlock_cow_jail"
         if sandbox_probe:
             probe = self.run_microvm_status_probe()
@@ -249,6 +269,8 @@ class WebWasmContainerDriver(BaseOssDriver):
     ) -> OssDocument:
         meta = dict(metadata or {})
         meta["container_protocol"] = self.spec.cli_or_endpoint
+        guard_rep = self._validate_untrusted_bytes(raw_bytes)
+        meta["sandbox_validation_tier"] = str(guard_rep.get("sandbox_tier", "wasmtime_component_sandbox"))
         text = raw_bytes.decode("utf-8", errors="replace")
         fmt = source_format or self.spec.default_format
 
@@ -302,6 +324,8 @@ class StructuredJsonMarkdownDriver(BaseOssDriver):
     ) -> OssDocument:
         meta = dict(metadata or {})
         meta["adapter_protocol"] = self.spec.cli_or_endpoint
+        guard_rep = self._validate_untrusted_bytes(raw_bytes)
+        meta["sandbox_validation_tier"] = str(guard_rep.get("sandbox_tier", "zero_copy_ast_inline"))
         text = raw_bytes.decode("utf-8", errors="replace")
 
         sections: List[str] = []

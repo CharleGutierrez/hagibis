@@ -274,8 +274,11 @@ pub fn fs_read(path: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = max_bytes;
-        std::fs::read(path).map_err(|e| e.to_string())
+        let mut data = std::fs::read(path).map_err(|e| e.to_string())?;
+        if data.len() > max_bytes {
+            data.truncate(max_bytes);
+        }
+        Ok(data)
     }
 }
 
@@ -3119,6 +3122,71 @@ pub fn hgb_neural_embed_chunk_guest(text: &str, dim: usize) -> Vec<f32> {
         *v /= norm;
     }
     vec
+}
+
+/// Validates raw Wasm/WAT bytes before runtime compilation to reject corrupt/oversized payloads early.
+pub fn validate_wasm_module_bytes(bytes: &[u8], max_bytes: usize) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("Empty WebAssembly payload rejected".to_string());
+    }
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "WebAssembly payload exceeds max limit ({} > {} bytes)",
+            bytes.len(),
+            max_bytes
+        ));
+    }
+    if bytes.starts_with(b"\0asm") {
+        if bytes.len() < 8 {
+            return Err("Truncated WebAssembly magic/version header".to_string());
+        }
+        let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        if version != 1 {
+            return Err(format!("Unsupported WebAssembly binary version {}", version));
+        }
+        let mut pos = 8usize;
+        while pos < bytes.len() {
+            let sec_id = bytes[pos];
+            pos += 1;
+            if sec_id > 12 {
+                return Err(format!("Invalid WebAssembly section id {}", sec_id));
+            }
+            let mut sec_len: usize = 0;
+            let mut shift = 0u32;
+            loop {
+                if pos >= bytes.len() {
+                    return Err("Truncated LEB128 section length".to_string());
+                }
+                let b = bytes[pos];
+                pos += 1;
+                sec_len |= ((b & 0x7F) as usize) << shift;
+                if (b & 0x80) == 0 {
+                    break;
+                }
+                shift += 7;
+                if shift > 35 {
+                    return Err("Malformed LEB128 section length".to_string());
+                }
+            }
+            let next_pos = pos
+                .checked_add(sec_len)
+                .ok_or_else(|| "Section length integer overflow".to_string())?;
+            if next_pos > bytes.len() {
+                return Err(format!(
+                    "Truncated WebAssembly section {}: needs {}, remaining {}",
+                    sec_id,
+                    sec_len,
+                    bytes.len() - pos
+                ));
+            }
+            pos = next_pos;
+        }
+        Ok(())
+    } else {
+        wat::parse_bytes(bytes)
+            .map(|_| ())
+            .map_err(|e| format!("Invalid WAT text module: {}", e))
+    }
 }
 
 /// Zero-overhead in-memory stacktrace classification for self-healing loops

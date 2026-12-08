@@ -1,0 +1,7 @@
+{
+  "allowed_read_paths": [],
+  "allowed_write_paths": [],
+  "allowed_network_hosts": [],
+  "fuel_limit": 1000000,
+  "max_memory_bytes": 4194304
+}

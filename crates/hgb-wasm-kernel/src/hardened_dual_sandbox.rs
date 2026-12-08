@@ -1108,6 +1108,7 @@ impl HardenedDualSandboxCoordinator {
     pub fn with_options(audit_secret: &[u8], jail_base_dir: PathBuf) -> anyhow::Result<Self> {
         let mut config = Config::new();
         config.consume_fuel(true);
+        config.epoch_interruption(true);
         config.wasm_memory64(false);
         config.max_wasm_stack(512 * 1024);
 
@@ -1248,6 +1249,7 @@ impl HardenedDualSandboxCoordinator {
 
         let mut store = Store::new(&self.wasm_engine, host_state);
         store.limiter(|state| &mut state.limits);
+        store.set_epoch_deadline(20);
 
         if let Err(e) = store.set_fuel(fuel_quota) {
             let latency_us = start_time.elapsed().as_micros() as u64;
@@ -1845,7 +1847,57 @@ impl HardenedDualSandboxCoordinator {
             cmd.env("TMPDIR", "/dev/shm");
             cmd.env("HGB_SANDBOX_JAIL", "1");
             for (k, v) in &target.env_vars {
+                let upper = k.to_ascii_uppercase();
+                if matches!(
+                    upper.as_str(),
+                    "BASH_ENV" | "ENV" | "PYTHONINSPECT" | "PERL5OPT" | "RUBYOPT" | "GCONV_PATH" | "HOSTALIASES"
+                ) {
+                    continue;
+                }
                 cmd.env(k, v);
+            }
+
+            if target.isolation_flags.drop_capabilities || target.isolation_flags.seccomp_profile.is_some() {
+                for shim_cand in [
+                    PathBuf::from("scripts/execve_shim.so"),
+                    PathBuf::from("/media/toshiba/Lexar/hagibis/scripts/execve_shim.so"),
+                ] {
+                    if shim_cand.is_file() {
+                        cmd.env("LD_PRELOAD", shim_cand);
+                        cmd.env("HGB_SHIM_MODE", "enforce");
+                        if target.isolation_flags.seccomp_profile.is_some() {
+                            cmd.env("HGB_SECCOMP_ENFORCE", "1");
+                        }
+                        if target.isolation_flags.unshare_net {
+                            cmd.env("HGB_SHIM_BLOCK_NET_TOOLS", "1");
+                        }
+                        break;
+                    }
+                }
+            }
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                let cpu_secs = ((target.timeout_ms / 1000) + 2).clamp(1, 120) as libc::rlim_t;
+                let mem_bytes = (target.max_memory_mb.max(16) as libc::rlim_t) * 1024 * 1024;
+                let drop_caps = target.isolation_flags.drop_capabilities;
+                unsafe {
+                    cmd.pre_exec(move || {
+                        if drop_caps {
+                            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+                        }
+                        let cpu_lim = libc::rlimit {
+                            rlim_cur: cpu_secs,
+                            rlim_max: cpu_secs,
+                        };
+                        let _ = libc::setrlimit(libc::RLIMIT_CPU, &cpu_lim);
+                        let core_lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+                        let _ = libc::setrlimit(libc::RLIMIT_CORE, &core_lim);
+                        let _ = mem_bytes;
+                        Ok(())
+                    });
+                }
             }
 
             cmd.stdin(Stdio::piped());
@@ -2256,22 +2308,21 @@ pub fn is_contained_within(path: &Path, root: &Path) -> bool {
     let norm_path = normalize_path(path);
     let norm_root = normalize_path(root);
 
-    if let (Ok(c_path), Ok(c_root)) = (path.canonicalize(), root.canonicalize()) {
-        if c_path.starts_with(&c_root) {
-            return true;
+    if let Ok(c_root) = root.canonicalize() {
+        if let Ok(c_path) = path.canonicalize() {
+            return c_path.starts_with(&c_root);
         }
-    }
-
-    let mut ancestor = path.parent();
-    while let Some(anc) = ancestor {
-        if let (Ok(c_anc), Ok(c_root)) = (anc.canonicalize(), root.canonicalize()) {
-            if c_anc.starts_with(&c_root) {
-                return true;
+        let mut ancestor = path.parent();
+        while let Some(anc) = ancestor {
+            if let Ok(c_anc) = anc.canonicalize() {
+                return c_anc.starts_with(&c_root);
             }
-            break;
+            ancestor = anc.parent();
         }
-        ancestor = anc.parent();
     }
 
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return false;
+    }
     norm_path.starts_with(&norm_root)
 }

@@ -87,6 +87,7 @@ BUILD_TMP="$(mktemp -d -t hgb_mojo_build_XXXXXX)"
 trap 'rm -rf "${BUILD_TMP}"' EXIT
 
 NPU_SRC="${MOJO_DIR}/kernels/npu_tensor_router.mojo"
+AST_WEIGHTS_SRC="${MOJO_DIR}/kernels/ast_weight_compiler.mojo"
 GOV_SRC="${MOJO_DIR}/governance/pid_adaptive_governor.mojo"
 ARROW_SRC="${MOJO_DIR}/ipc/arrow_flatbuffers_bridge.mojo"
 POWER_APEX_SRC="${MOJO_DIR}/kernels/power_apex_bridge_kernel.mojo"
@@ -155,6 +156,22 @@ if [ -f "${ARROW_SRC}" ]; then
     log_ok "Successfully compiled libhgb_mojo_arrow_ipc.so ($(stat -c%s "${TMP_ARROW_SO}") bytes)"
 fi
 
+TMP_AST_SO="${BUILD_TMP}/libhgb_mojo_ast_weights.so"
+if [ -f "${AST_WEIGHTS_SRC}" ]; then
+    log_section "Compiling libhgb_mojo_ast_weights.so"
+    "${MOJO_BIN}" build \
+        -I "${MOJO_DIR}" \
+        --optimization-level 3 \
+        --emit shared-lib \
+        -o "${TMP_AST_SO}" \
+        "${AST_WEIGHTS_SRC}"
+    if [ ! -f "${TMP_AST_SO}" ] || [ ! -s "${TMP_AST_SO}" ]; then
+        log_err "Failed to produce libhgb_mojo_ast_weights.so"
+        exit 1
+    fi
+    log_ok "Successfully compiled libhgb_mojo_ast_weights.so ($(stat -c%s "${TMP_AST_SO}") bytes)"
+fi
+
 TMP_POWER_APEX_SO="${BUILD_TMP}/libhgb_mojo_power_apex.so"
 if [ -f "${POWER_APEX_SRC}" ]; then
     log_section "Compiling libhgb_mojo_power_apex.so"
@@ -176,6 +193,9 @@ fi
 # ------------------------------------------------------------------------------
 DEST_DIRS=(
     "${TARGET_DIR}"
+    "/var/tmp/hagibis-lexar-target/release"
+    "${HOME}/.local/lib"
+    "${HOME}/.cargo/bin"
     "/var/tmp/hagibis-target/release"
     "/home/toshiba/hagibis/target/release"
     "${WORKSPACE_DIR}/target/release"
@@ -191,6 +211,10 @@ for dest in "${DEST_DIRS[@]}"; do
         if [ -f "${TMP_ARROW_SO}" ]; then
             cp -f "${TMP_ARROW_SO}" "${dest}/libhgb_mojo_arrow_ipc.so"
             chmod 755 "${dest}/libhgb_mojo_arrow_ipc.so"
+        fi
+        if [ -f "${TMP_AST_SO}" ]; then
+            cp -f "${TMP_AST_SO}" "${dest}/libhgb_mojo_ast_weights.so"
+            chmod 755 "${dest}/libhgb_mojo_ast_weights.so"
         fi
         if [ -f "${TMP_POWER_APEX_SO}" ]; then
             cp -f "${TMP_POWER_APEX_SO}" "${dest}/libhgb_mojo_power_apex.so"
@@ -229,12 +253,14 @@ for target in verification_targets:
         assert hasattr(npu, "hgb_mojo_compile_ast_weights"), "Missing hgb_mojo_compile_ast_weights"
         assert hasattr(npu, "hgb_mojo_eval_weight_tensor_healing"), "Missing hgb_mojo_eval_weight_tensor_healing"
         assert hasattr(npu, "hgb_mojo_quantized_match_top_k"), "Missing hgb_mojo_quantized_match_top_k"
+        assert hasattr(npu, "hgb_mojo_ast_weights_verify_checksum"), "Missing hgb_mojo_ast_weights_verify_checksum"
         
         gov = ctypes.CDLL(gov_so)
         assert hasattr(gov, "hgb_mojo_pid_hysteresis_step"), "Missing hgb_mojo_pid_hysteresis_step"
         assert hasattr(gov, "hgb_mojo_spsc_ring_drain"), "Missing hgb_mojo_spsc_ring_drain"
         assert hasattr(gov, "hgb_mojo_pid_get_state"), "Missing hgb_mojo_pid_get_state"
         assert hasattr(gov, "hgb_mojo_pid_reset"), "Missing hgb_mojo_pid_reset"
+        assert hasattr(gov, "hgb_mojo_security_anomaly_step"), "Missing hgb_mojo_security_anomaly_step"
         arrow_so = f"{target}/libhgb_mojo_arrow_ipc.so"
         arrow = ctypes.CDLL(arrow_so)
         assert hasattr(arrow, "hgb_mojo_arrow_cosine_batch"), "Missing hgb_mojo_arrow_cosine_batch"
