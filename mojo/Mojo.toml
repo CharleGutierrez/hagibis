@@ -6,8 +6,8 @@
 
 [project]
 name = "hagibis-mojo"
-version = "0.2.0"
-description = "Hagibis Production-Grade Mojo AI Acceleration Engine"
+version = "2.0.0"
+description = "Hagibis v2.0 Production-Grade Mojo 1.2+ AI Acceleration Engine"
 authors = ["Hagibis AI Systems Core Team <systems@hagibis.io>"]
 license = "Apache-2.0"
 readme = "README.md"
@@ -26,6 +26,7 @@ ast_vector_compact = { path = "kernels/ast_vector_compact.mojo", output = "libhg
 ast_weight_compiler = { path = "kernels/ast_weight_compiler.mojo", output = "libhgb_mojo_ast_weights.so" }
 pid_adaptive_governor = { path = "governance/pid_adaptive_governor.mojo", output = "libhgb_mojo_governor.so" }
 power_apex_bridge_kernel = { path = "kernels/power_apex_bridge_kernel.mojo", output = "libhgb_mojo_power_apex.so" }
+arrow_flatbuffers_bridge = { path = "ipc/arrow_flatbuffers_bridge.mojo", output = "libhgb_mojo_arrow_ipc.so" }
 
 [build]
 backend = "mojo"

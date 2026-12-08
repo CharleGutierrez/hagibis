@@ -527,6 +527,49 @@ with PosixMmapArrowIpcRegion({shm_path!r}, create=False) as child_reg:
         )
         self.assertLess(mojo_elapsed, json_elapsed)
 
+    def test_07_mojo_arrow_spsc_lockless_ring_ipc(self):
+        dim = 8
+        slots = 4
+        shm_path = os.path.join(self.tmpdir.name, "arrow_spsc_ring.shm")
+        query = [math.sin(i * 0.35 + 0.2) for i in range(dim)]
+        vectors = [
+            [math.cos((s * dim + i) * 0.19) for i in range(dim)]
+            for s in range(5)
+        ]
+
+        q_arr = make_arrow_f32_array_from_values(query)
+        vec_arrays = [make_arrow_f32_array_from_values(v) for v in vectors]
+        try:
+            with PosixMmapArrowIpcRegion(shm_path, size=4096, create=True) as region:
+                need_bytes = self.mojo.arrow_ring_init(
+                    region, capacity_slots=slots, element_dim=dim
+                )
+                self.assertGreater(need_bytes, 0)
+
+                for idx in range(slots):
+                    self.mojo.arrow_ring_push_f32(region, vec_arrays[idx], seq=101 + idx)
+
+                with self.assertRaises(BufferError):
+                    self.mojo.arrow_ring_push_f32(region, vec_arrays[4], seq=105)
+
+                seqs1, scores1 = self.mojo.arrow_ring_pop_cosine(region, q_arr, max_items=2)
+                self.assertEqual(seqs1, [101, 102])
+                for s_idx, got in enumerate(scores1):
+                    self.assertAlmostEqual(got, _py_cosine(query, vectors[s_idx]), places=5)
+
+                # Wrap-around push into freed slot
+                self.mojo.arrow_ring_push_f32(region, vec_arrays[4], seq=105)
+                seqs2, scores2 = self.mojo.arrow_ring_pop_cosine(region, q_arr, max_items=4)
+                self.assertEqual(seqs2, [103, 104, 105])
+                for offset_idx, got in enumerate(scores2):
+                    self.assertAlmostEqual(
+                        got, _py_cosine(query, vectors[2 + offset_idx]), places=5
+                    )
+        finally:
+            release_arrow_array(q_arr)
+            for va in vec_arrays:
+                release_arrow_array(va)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,4 @@
-package hagibis:wasm-kernel@0.1.0;
+package hagibis:wasm-kernel@0.2.0;
 
 /// Shared Memory and Zero-Copy Canonical ABI Definitions for Hagibis Sovereign Execution.
 /// Eliminates serde/JSON serialization latency across sandboxed WASM microkernel components
@@ -19,17 +19,17 @@ interface canonical-abi-types {
 
     /// Primitive data types supported in zero-copy shared memory and tensor views
     enum tensor-data-type {
-        f32,
+        %f32,
         f16,
         bf16,
-        i32,
+        %i32,
         i16,
         i8,
-        u32,
-        u16,
-        u8,
-        q8-0,
-        q4-0,
+        %u32,
+        %u16,
+        %u8,
+        q8-zero,
+        q4-zero,
     }
 
     /// Target hardware acceleration engine for pinned tensor routing
@@ -64,7 +64,7 @@ interface canonical-abi-types {
         element-stride: u32,
         element-count: u64,
         version-epoch: u64,
-        flags: u32,
+        %flags: u32,
     }
 
     /// Unforgeable memory capability token for fine-grained linear memory security
@@ -146,7 +146,7 @@ interface canonical-abi-types {
     record shm-ring-element-header {
         sequence-number: u64,
         payload-length: u32,
-        flags: u32,
+        %flags: u32,
         timestamp-ns: u64,
     }
 
@@ -167,7 +167,7 @@ interface canonical-abi-types {
     record spsc-ring-element-header {
         sequence-number: u64,
         payload-length: u32,
-        flags: u32,
+        %flags: u32,
         timestamp-ns: u64,
         checksum: u32,
     }
@@ -186,7 +186,7 @@ interface canonical-abi-types {
         element-size: u32,
         head-offset: u32,
         tail-offset: u32,
-        flags: u32,
+        %flags: u32,
     }
 
     /// Multi-Producer Single-Consumer (MPSC) zero-copy element header with checksum verification
@@ -194,7 +194,7 @@ interface canonical-abi-types {
         sequence-number: u64,
         producer-id: u64,
         payload-length: u32,
-        flags: u32,
+        %flags: u32,
         timestamp-ns: u64,
         checksum: u32,
     }
@@ -343,7 +343,7 @@ interface canonical-abi-types {
     record columnar-field-descriptor {
         field-name-hash: u64,
         field-type: columnar-field-type,
-        flags: u32,
+        %flags: u32,
         null-count: u32,
         element-count: u32,
         validity: option<validity-bitmap>,
@@ -356,7 +356,7 @@ interface canonical-abi-types {
     record columnar-record-batch-header {
         magic: u64,
         version: u32,
-        flags: u32,
+        %flags: u32,
         batch-id: u64,
         sequence-number: u64,
         timestamp-ns: u64,
@@ -603,7 +603,7 @@ interface io-uring-shm-bridge {
     /// Submission Queue Entry (SQE) descriptor for asynchronous zero-copy IO
     record io-uring-sqe-descriptor {
         opcode: u8,
-        flags: u8,
+        %flags: u8,
         ioprio: u16,
         fd: s32,
         off: u64,
@@ -616,7 +616,7 @@ interface io-uring-shm-bridge {
     record io-uring-cqe-descriptor {
         user-data: u64,
         res: s32,
-        flags: u32,
+        %flags: u32,
     }
 
     /// Zero-copy buffer registration descriptor for IORING_REGISTER_BUFFERS
@@ -632,7 +632,7 @@ interface io-uring-shm-bridge {
     /// Lock-free zero-copy io_uring IPC channel spanning host kernel and WASM guest linear memory
     resource io-uring-shm-channel {
         /// Construct a new io_uring shared memory channel with specified queue depth and flags
-        constructor(entries: u32, flags: u32);
+        constructor(entries: u32, %flags: u32);
 
         /// Submit batch of SQEs to the submission ring guarded by capability token
         submit: func(sqes: list<io-uring-sqe-descriptor>, token: memory-capability-token) -> result<u32, abi-error>;

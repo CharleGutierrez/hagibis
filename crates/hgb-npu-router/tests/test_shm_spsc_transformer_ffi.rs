@@ -18,7 +18,7 @@ use hgb_core::mojo_governor_bridge::{
 };
 use hgb_npu_router::shm_spsc_mojo_ffi::{
     OmnirouteCandidateInput, ShmMojoFfiBridge, ShmMojoSpscChannel,
-    METRIC_KIND_COSINE, METRIC_KIND_DOT, SHM_SPSC_SLOTS_OFFSET,
+    HGB_BACKEND_AVX2, METRIC_KIND_COSINE, METRIC_KIND_DOT, SHM_SPSC_SLOTS_OFFSET,
 };
 
 fn test_channel_pair(tag: &str, capacity: usize, dim: usize) -> (ShmMojoSpscChannel, ShmMojoSpscChannel) {
@@ -494,4 +494,23 @@ fn test_transformer_otel_circuit_breaker_and_shm_pipeline() {
     if gov_mojo.has_transformer_otel() {
         assert!(e2e_fc.is_mojo_accelerated);
     }
+}
+
+#[test]
+fn test_c_abi_cuda_rocm_npu_backend_probe_and_arrow_shm_dispatch() {
+    let bridge = ShmMojoFfiBridge::discover();
+    let inv = bridge.probe_c_accelerator_backends();
+    assert!(inv.online_cpus >= 1);
+    assert!(!inv.backend_name.is_empty());
+
+    let a: Vec<f32> = (0..128).map(|i| ((i as f32) * 0.13).sin()).collect();
+    let b: Vec<f32> = (0..128).map(|i| ((i as f32) * 0.13 + 0.25).cos()).collect();
+    let rcpt = bridge
+        .dispatch_arrow_shm_tensor(&a, &b, HGB_BACKEND_AVX2)
+        .expect("dispatch_arrow_shm_tensor");
+    if bridge.has_c_hw_dispatch() {
+        assert!(inv.executed_with_c_abi);
+        assert!(rcpt.executed_with_c_abi);
+    }
+    assert!(rcpt.similarity >= -1.0 && rcpt.similarity <= 1.0);
 }

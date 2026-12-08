@@ -264,11 +264,22 @@ pub struct FirecrackerMicrovmConfig {
 }
 
 impl FirecrackerMicrovmConfig {
-    /// Load configuration from `firecracker.toml` or fallback to sensible defaults
+    /// Load configuration from `HGB_FIRECRACKER_CONFIG`, `firecracker.toml`, or defaults.
     pub fn load_workspace_default() -> Self {
+        if let Ok(env_cfg) = std::env::var("HGB_FIRECRACKER_CONFIG") {
+            let env_path = PathBuf::from(env_cfg.trim());
+            if !env_cfg.trim().is_empty() && env_path.exists() {
+                if let Ok(cfg) = Self::from_file(&env_path) {
+                    return cfg;
+                }
+            }
+        }
+
         let candidates = [
             PathBuf::from("firecracker.toml"),
-            PathBuf::from("/home/toshiba/My AI Project/hagibis/firecracker.toml"),
+            PathBuf::from("crates/hgb-core/firecracker.toml"),
+            PathBuf::from("/media/toshiba/Lexar/hagibis/firecracker.toml"),
+            PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../firecracker.toml")),
             PathBuf::from("../../firecracker.toml"),
         ];
 

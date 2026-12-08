@@ -105,9 +105,13 @@ def test_phase4_edge_to_core_tunnel():
 
     worker_file = Path("worker/index.ts")
     assert worker_file.exists(), "worker/index.ts missing"
-    wcontent = worker_file.read_text()
-    assert "/api/v1/tunnel/handshake" in wcontent
-    assert "/api/v1/tunnel/offload" in wcontent
+    worker_sources = "\n".join(
+        p.read_text()
+        for p in (Path("worker/index.ts"), Path("worker/mcp_router.ts"), Path("worker/telemetry_proxy.ts"))
+        if p.exists()
+    )
+    assert "/api/v1/tunnel/handshake" in worker_sources, "missing /api/v1/tunnel/handshake route across worker modules"
+    assert "/api/v1/tunnel/offload" in worker_sources, "missing /api/v1/tunnel/offload route across worker modules"
     log_pass("Phase 4 Edge-to-Core Tunnel & Cloudflare Worker Bridge Verified")
 
 def test_phase5_masterclass_chapters():
@@ -120,6 +124,25 @@ def test_phase5_masterclass_chapters():
             assert ch_path.stat().st_size > 5000, f"Chapter {ch_num} ({ch_path.name}) is unexpectedly small"
             log_pass(f"Chapter {ch_num} ({ch_path.name}) validated")
 
+def test_phase6_rtx_sparks_parity_benchmarks():
+    log_info("Testing Phase 6: RTX Sparks Parity, Firecracker <5ms & C-ABI Hardware Dispatch...")
+    fc_cfg = Path("crates/hgb-core/firecracker.toml").read_text()
+    assert "instant_spinup_target_ms" in fc_cfg and "cold_start_budget_ms" in fc_cfg
+    bench_script = Path("scripts/bench-rtx-parity.py")
+    assert bench_script.exists(), "scripts/bench-rtx-parity.py missing"
+    proc = subprocess.run(
+        [sys.executable, str(bench_script)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    report = json.loads(proc.stdout)
+    assert report["ast_weights_hgwt2_startup"]["warm_startup_speedup_x"] > 50.0
+    assert report["security_isolation"]["bpf_elf_valid"] is True
+    assert report["heterogeneous_scheduler_vs_rtx220w"]["edge_burst_32x128"]["watts_efficiency_ratio_vs_220w_gpu"] > 10.0
+    log_pass("Phase 6 RTX Sparks Parity & Security Isolation Benchmarks Verified")
+
 def main():
     print("=" * 75)
     print(f"{BOLD}🪽 HAGIBIS MASTERCLASS LIVE SIMULATION & ROADMAP SUITE 🪽{RESET}")
@@ -131,9 +154,10 @@ def main():
         test_phase3_autonomous_vector_feedback()
         test_phase4_edge_to_core_tunnel()
         test_phase5_masterclass_chapters()
+        test_phase6_rtx_sparks_parity_benchmarks()
         elapsed = time.time() - start
         print("=" * 75)
-        print(f"{GREEN}{BOLD}✔ ALL 5 PHASES AND 8 MASTERCLASS CHAPTERS PASSED! ({elapsed:.2f}s){RESET}")
+        print(f"{GREEN}{BOLD}✔ ALL 6 PHASES AND 8 MASTERCLASS CHAPTERS PASSED! ({elapsed:.2f}s){RESET}")
         print("=" * 75)
         return 0
     except AssertionError as err:

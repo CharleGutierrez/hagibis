@@ -1,24 +1,181 @@
 /*
- * Hagibis Mojo High-Performance Dynamic Governor & PID Kernel C-ABI
- * libhgb_mojo_governor.so
+ * Hagibis Mojo High-Performance Dynamic Governor & PID Kernel C-ABI (v2.0.0)
+ * libhgb_mojo_governor.c
  */
 
+#include <fcntl.h>
+#include <math.h>
+#include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <math.h>
-#include <stdint.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
-#define HGB_EXPORT __attribute__((visibility("default")))
+#include "../include/hagibis_mojo_ffi.h"
+
+static _Atomic double g_kp = 2.0;
+static _Atomic double g_ki = 0.5;
+static _Atomic double g_kd = 1.0;
+static _Atomic double g_integral = 0.0;
+static _Atomic double g_prev_err = 0.0;
+static _Atomic int32_t g_hyst_state = 0;
 
 HGB_EXPORT const char* hgb_mojo_governor_version(void) {
-    return "1.0.0-mojo-governor";
+    return "2.0.0-mojo-governor-cffi";
 }
 
 HGB_EXPORT int hgb_mojo_governor_status(void) {
     return 1;
 }
 
-// Adaptive PID Step calculation with clamped anti-windup
+#if defined(__x86_64__) || defined(_M_X64)
+#include <cpuid.h>
+#endif
+
+static void hgb_detect_simd_flags(int32_t* out_avx2, int32_t* out_avx512f) {
+    *out_avx2 = 0;
+    *out_avx512f = 0;
+#if defined(__x86_64__) || defined(_M_X64)
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (__get_cpuid_max(0, NULL) >= 7 && __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
+        *out_avx2 = (ebx & bit_AVX2) ? 1 : 0;
+        *out_avx512f = (ebx & bit_AVX512F) ? 1 : 0;
+    }
+#endif
+}
+
+HGB_EXPORT int hgb_mojo_governor_hw_probe(HgbMojoHwCapabilities* out_caps) {
+    if (!out_caps) {
+        return -1;
+    }
+    memset(out_caps, 0, sizeof(*out_caps));
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    out_caps->online_cpus = (ncpu > 0) ? (int32_t)ncpu : 1;
+    hgb_detect_simd_flags(&out_caps->has_avx2, &out_caps->has_avx512f);
+    out_caps->has_intel_npu = (access("/dev/accel/accel0", F_OK) == 0) ? 1 : 0;
+    out_caps->has_drm_render = (access("/dev/dri/renderD128", F_OK) == 0) ? 1 : 0;
+
+    double max_temp = 0.0;
+    for (int z = 0; z < 16; ++z) {
+        char path[64];
+        snprintf(path, sizeof(path), "/sys/class/thermal/thermal_zone%d/temp", z);
+        FILE* fp = fopen(path, "r");
+        if (!fp) {
+            continue;
+        }
+        long milli_c = 0;
+        if (fscanf(fp, "%ld", &milli_c) == 1) {
+            double c = (double)milli_c / 1000.0;
+            if (c > max_temp && c < 150.0) {
+                max_temp = c;
+            }
+        }
+        fclose(fp);
+    }
+    out_caps->cpu_pkg_temp_c = max_temp;
+    return 0;
+}
+
+HGB_EXPORT double hgb_mojo_pid_hysteresis_step(double current_err, double dt_s) {
+    if (dt_s <= 0.0001) {
+        dt_s = 0.001;
+    }
+    double kp = atomic_load(&g_kp);
+    double ki = atomic_load(&g_ki);
+    double kd = atomic_load(&g_kd);
+    double integral = atomic_load(&g_integral);
+    double prev_err = atomic_load(&g_prev_err);
+    int32_t cur_state = atomic_load(&g_hyst_state);
+
+    integral += current_err * dt_s;
+    if (integral > 10.0) integral = 10.0;
+    if (integral < -10.0) integral = -10.0;
+
+    double deriv = (current_err - prev_err) / dt_s;
+    double output = kp * current_err + ki * integral + kd * deriv;
+
+    atomic_store(&g_integral, integral);
+    atomic_store(&g_prev_err, current_err);
+
+    double mag = fabs(output);
+    if (cur_state == 0) {
+        if (mag >= 2.5) cur_state = 2;
+        else if (mag >= 1.0) cur_state = 1;
+    } else if (cur_state == 1) {
+        if (mag >= 2.5) cur_state = 2;
+        else if (mag < 0.5) cur_state = 0;
+    } else if (cur_state == 2) {
+        if (mag < 1.5) cur_state = 3;
+    } else {
+        if (mag < 0.5) cur_state = 0;
+        else if (mag >= 2.5) cur_state = 2;
+    }
+    atomic_store(&g_hyst_state, cur_state);
+    return output;
+}
+
+HGB_EXPORT int32_t hgb_mojo_pid_get_state(void) {
+    return atomic_load(&g_hyst_state);
+}
+
+HGB_EXPORT int32_t hgb_mojo_pid_reset(double kp, double ki, double kd) {
+    atomic_store(&g_kp, kp > 0.0 ? kp : 2.0);
+    atomic_store(&g_ki, ki >= 0.0 ? ki : 0.5);
+    atomic_store(&g_kd, kd >= 0.0 ? kd : 1.0);
+    atomic_store(&g_integral, 0.0);
+    atomic_store(&g_prev_err, 0.0);
+    atomic_store(&g_hyst_state, 0);
+    return 0;
+}
+
+HGB_EXPORT int32_t hgb_mojo_spsc_ring_drain(const char* shm_path, intptr_t max_records) {
+    if (!shm_path || max_records <= 0) {
+        return max_records <= 0 ? 0 : -1;
+    }
+    int fd = open(shm_path, O_RDWR);
+    if (fd < 0) {
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 256) {
+        close(fd);
+        return -2;
+    }
+    size_t map_sz = (size_t)st.st_size;
+    void* addr = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (addr == MAP_FAILED) {
+        return -3;
+    }
+    uint64_t magic = *(const uint64_t*)((const uint8_t*)addr + 0);
+    if (magic != UINT64_C(0x5350534352494E47)) { /* "SPSCRING" */
+        munmap(addr, map_sz);
+        return -4;
+    }
+    uint32_t cap = *(const uint32_t*)((const uint8_t*)addr + 16);
+    if (cap == 0) {
+        munmap(addr, map_sz);
+        return -5;
+    }
+    _Atomic uint64_t* head_ptr = (_Atomic uint64_t*)((uint8_t*)addr + 64);
+    _Atomic uint64_t* tail_ptr = (_Atomic uint64_t*)((uint8_t*)addr + 128);
+    uint64_t head = atomic_load_explicit(head_ptr, memory_order_acquire);
+    uint64_t tail = atomic_load_explicit(tail_ptr, memory_order_relaxed);
+    if (head <= tail) {
+        munmap(addr, map_sz);
+        return 0;
+    }
+    uint64_t avail = head - tail;
+    uint64_t to_drain = (avail < (uint64_t)max_records) ? avail : (uint64_t)max_records;
+    atomic_store_explicit(tail_ptr, tail + to_drain, memory_order_release);
+    munmap(addr, map_sz);
+    return (int32_t)to_drain;
+}
+
+// Adaptive PID Step calculation with clamped anti-windup in [-10.0, 10.0]
 HGB_EXPORT double hgb_mojo_pid_step(
     double current_value,
     double setpoint,
@@ -37,10 +194,9 @@ HGB_EXPORT double hgb_mojo_pid_step(
     double error = current_value - setpoint;
     double p_term = kp * error;
 
-    // Clamped anti-windup integration in [-2.0, 2.0]
     double integral = integral_in + ki * error * dt;
-    if (integral > 2.0) integral = 2.0;
-    if (integral < -2.0) integral = -2.0;
+    if (integral > 10.0) integral = 10.0;
+    if (integral < -10.0) integral = -10.0;
 
     if (integral_out) {
         *integral_out = integral;

@@ -295,3 +295,45 @@ class Dynamics365Connector(BaseErpAdapter):
             _call,
             extra_errors=extra_errors,
         )
+
+    async def pull_inventory_records(
+        self,
+        warehouse: Optional[str] = None,
+        *,
+        limit: int = 500,
+    ) -> List[InventoryItem]:
+        async def _call(tp: str) -> Dict[str, Any]:
+            if self.mode == "otype":
+                path = f"/data/InventoryOnHandByWarehouse?$top={int(limit)}"
+                if warehouse:
+                    flt = f"InventoryWarehouseId eq '{warehouse}'"
+                    path += f"&$filter={quote(flt)}"
+            else:
+                path = f"/api/data/v9.2/msdyn_inventories?$top={int(limit)}"
+                if warehouse:
+                    flt = f"msdyn_warehouse eq '{warehouse}'"
+                    path += f"&$filter={quote(flt)}"
+            _, _, resp = await self.http.request_json(
+                "GET",
+                path,
+                provider=self.provider.value,
+                operation="pull_inventory_records",
+                traceparent=tp,
+                headers=self._odata_headers(),
+            )
+            return resp
+
+        return await self._execute_pull_inventory(
+            f"dynamics-inv-pull:{warehouse or 'ALL'}",
+            _call,
+            lambda r: InventoryItem(
+                sku=str(r.get("ItemNumber", r.get("msdyn_sku", r.get("sku", "")))),
+                warehouse=str(r.get("InventoryWarehouseId", r.get("msdyn_warehouse", r.get("warehouse", warehouse or "WH-DYN")))),
+                quantity_on_hand=float(r.get("OnHandQuantity", r.get("msdyn_quantityonhand", r.get("quantity_on_hand", 0.0)))),
+                unit_cost=float(r.get("UnitCost", r.get("msdyn_unitcost", r.get("unit_cost", 0.0)))),
+                currency=str(r.get("CurrencyCode", r.get("currency", "USD"))),
+                uom=str(r.get("UnitOfMeasureSymbol", r.get("uom", "EA"))),
+                updated_at=str(r.get("ModifiedOn", r.get("modifiedon", r.get("updated_at", "")))),
+                metadata={"odata_etag": r.get("@odata.etag", "")},
+            ),
+        )

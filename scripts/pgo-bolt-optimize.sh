@@ -549,7 +549,7 @@ optimize_binary() {
             else
                 echo "• [Phase 1/4] Compiling $BIN_NAME with LLVM PGO instrumentation..."
                 RUSTFLAGS="-Cprofile-generate=$PGO_PROFDATA_DIR -Ctarget-cpu=native" \
-                    cargo build --release -p "$PKG_NAME" --bin "$BIN_NAME" --target-dir "$TARGET_DIR"
+                    cargo build --offline --release -p "$PKG_NAME" --bin "$BIN_NAME" --target-dir "$TARGET_DIR"
                 
                 local INSTRUMENTED_BIN="$RELEASE_DIR/$BIN_NAME"
                 if [ ! -f "$INSTRUMENTED_BIN" ]; then
@@ -594,6 +594,9 @@ optimize_binary() {
                 elif [ "$BIN_NAME" = "hgbd" ]; then
                     "$INSTRUMENTED_BIN" --version >/dev/null 2>&1 || true
                     "$INSTRUMENTED_BIN" --help >/dev/null 2>&1 || true
+                elif [ "$BIN_NAME" = "hgb-otel" ]; then
+                    "$INSTRUMENTED_BIN" --once --json-status --spool-dir /tmp/hgb_pgo_otel_spool >/dev/null 2>&1 || true
+                    rm -rf /tmp/hgb_pgo_otel_spool || true
                 elif [ "$BIN_NAME" = "hgb-wasm-kernel" ] || [ "$BIN_NAME" = "wasm_kernel" ]; then
                     "$INSTRUMENTED_BIN" --version >/dev/null 2>&1 || true
                     "$INSTRUMENTED_BIN" --help >/dev/null 2>&1 || true
@@ -623,10 +626,10 @@ optimize_binary() {
         if [ -s "$MERGED_PROFDATA" ]; then
             echo "• Applying merged profile feedback: $MERGED_PROFDATA"
             RUSTFLAGS="-Cprofile-use=$MERGED_PROFDATA -Clto=fat -Ccodegen-units=1 -Ctarget-cpu=native $RELOC_FLAG" \
-                cargo build --release -p "$PKG_NAME" --bin "$BIN_NAME" --target-dir "$TARGET_DIR"
+                cargo build --offline --release -p "$PKG_NAME" --bin "$BIN_NAME" --target-dir "$TARGET_DIR"
         else
             RUSTFLAGS="-Clto=fat -Ccodegen-units=1 -Ctarget-cpu=native $RELOC_FLAG" \
-                cargo build --release -p "$PKG_NAME" --bin "$BIN_NAME" --target-dir "$TARGET_DIR"
+                cargo build --offline --release -p "$PKG_NAME" --bin "$BIN_NAME" --target-dir "$TARGET_DIR"
         fi
     fi
 
@@ -733,12 +736,16 @@ case "$TARGET_CHOICE" in
     hgbd|daemon)
         optimize_binary "hgbd" "hgb-daemon" "crates/hgb-daemon"
         ;;
+    hgb-otel|otel)
+        optimize_binary "hgb-otel" "hgb-daemon" "crates/hgb-daemon"
+        ;;
     wasm_kernel|hgb-wasm-kernel|wasm-kernel|wasm|kernel)
         optimize_binary "hgb-wasm-kernel" "hgb-wasm-kernel" "crates/hgb-wasm-kernel"
         ;;
     all|*)
         optimize_binary "hgb" "hgb-cli" "crates/hgb-cli"
         optimize_binary "hgbd" "hgb-daemon" "crates/hgb-daemon"
+        optimize_binary "hgb-otel" "hgb-daemon" "crates/hgb-daemon"
         optimize_binary "hgb-wasm-kernel" "hgb-wasm-kernel" "crates/hgb-wasm-kernel"
         ;;
 esac

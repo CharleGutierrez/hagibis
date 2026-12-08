@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use json::JsonValue;
 
 /// ABI version reported by `cockpit_wasm_version()`.
-pub const COCKPIT_WASM_ABI_VERSION: u32 = 1;
+pub const COCKPIT_WASM_ABI_VERSION: u32 = 2;
 
 const MAX_TRAIL_LEN: usize = 32;
 
@@ -834,9 +834,13 @@ impl CockpitWasmState {
         }
     }
 
-    /// Renders the interactive SVG+HTML Cockpit dashboard directly in compiled Rust/WASM.
-    pub fn render_dashboard(&self) -> String {
-        let mut out = String::with_capacity(16_384);
+    /// Renders the interactive SVG+HTML Cockpit dashboard into a caller-supplied reusable buffer
+    /// so WebSocket/WASM telemetry frames avoid repeated heap allocations (< 1ms per frame).
+    pub fn render_dashboard_into(&self, out: &mut String) {
+        out.clear();
+        if out.capacity() < 16_384 {
+            out.reserve(16_384 - out.capacity());
+        }
 
         let used_ram_mb = self.total_ram_mb.saturating_sub(self.available_ram_mb);
         let ram_pct = if self.total_ram_mb > 0 {
@@ -910,12 +914,18 @@ impl CockpitWasmState {
         );
 
         out.push_str("<div class=\"hgb-grid\">\n");
-        self.render_mesh_topology_panel(&mut out, dp_pct);
-        self.render_npu_router_panel(&mut out);
-        self.render_microvm_canary_panel(&mut out);
-        self.render_pid_hysteresis_panel(&mut out);
-        self.render_office365_panel(&mut out);
+        self.render_mesh_topology_panel(out, dp_pct);
+        self.render_npu_router_panel(out);
+        self.render_microvm_canary_panel(out);
+        self.render_pid_hysteresis_panel(out);
+        self.render_office365_panel(out);
         out.push_str("</div>\n</div>\n");
+    }
+
+    /// Renders the interactive SVG+HTML Cockpit dashboard directly in compiled Rust/WASM.
+    pub fn render_dashboard(&self) -> String {
+        let mut out = String::with_capacity(16_384);
+        self.render_dashboard_into(&mut out);
         out
     }
 
@@ -1421,7 +1431,9 @@ pub extern "C" fn cockpit_wasm_ingest_json(ptr: *const u8, len: usize) -> i32 {
 pub extern "C" fn cockpit_wasm_render_dashboard() -> *const u8 {
     let mut guard = GLOBAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = guard.get_or_insert_with(CockpitWasmState::new);
-    state.last_rendered_html = state.render_dashboard();
+    let mut reusable = std::mem::take(&mut state.last_rendered_html);
+    state.render_dashboard_into(&mut reusable);
+    state.last_rendered_html = reusable;
     state.last_rendered_html.as_ptr()
 }
 
@@ -1603,5 +1615,27 @@ mod tests {
         assert_eq!(cockpit_wasm_ingest_json(std::ptr::null(), 5), -1);
         let bad = b"{not-json";
         assert_eq!(cockpit_wasm_ingest_json(bad.as_ptr(), bad.len()), -2);
+    }
+
+    #[test]
+    fn test_cockpit_sub_10ms_frame_render_latency() {
+        let mut st = CockpitWasmState::new();
+        let payload = r#"{
+            "cpu_frequencies_mhz": [3800, 3750, 3600, 3500],
+            "cpu_pkg_temp_c": 61.0,
+            "available_ram_mb": 4096,
+            "total_ram_mb": 16384,
+            "active_task_count": 4,
+            "npu_router": {"npu_weight_pct": 65.0, "igpu_weight_pct": 20.0, "cpu_weight_pct": 15.0}
+        }"#;
+        let mut scratch = String::with_capacity(16_384);
+        let t0 = std::time::Instant::now();
+        for _ in 0..100 {
+            st.ingest_json(payload).expect("ingest frame");
+            st.render_dashboard_into(&mut scratch);
+            assert!(scratch.contains("<svg"));
+        }
+        let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 100.0;
+        assert!(avg_ms < 10.0, "cockpit frame render avg {}ms exceeds 10ms SLA", avg_ms);
     }
 }

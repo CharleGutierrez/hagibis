@@ -17,6 +17,7 @@ import sys
 import tempfile
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
@@ -125,6 +126,31 @@ class ErpCircuitOpenError(ErpIntegrationError):
     def __init__(self, message: str, **kwargs: Any) -> None:
         kwargs.setdefault("retryable", True)
         super().__init__(message, **kwargs)
+
+
+class ErpConflictPolicy(str, Enum):
+    """Conflict resolution strategy for bidirectional ERP inventory synchronization."""
+
+    LAST_WRITE_WINS = "last_write_wins"
+    LOCAL_WINS = "local_wins"
+    REMOTE_WINS = "remote_wins"
+    FAIL_ON_CONFLICT = "fail_on_conflict"
+    DELTA_MERGE = "delta_merge"
+
+
+class ErpConflictError(ErpValidationError):
+    """Raised when bidirectional ERP reconciliation detects unresolvable conflicts."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        conflicts: Optional[Sequence[Dict[str, Any]]] = None,
+        **kwargs: Any,
+    ) -> None:
+        kwargs.setdefault("status_code", 409)
+        super().__init__(message, **kwargs)
+        self.conflicts: List[Dict[str, Any]] = list(conflicts or [])
 
 
 # ---------------------------------------------------------------------------
@@ -288,6 +314,141 @@ class SyncResult:
     otel_event: Optional[Dict[str, Any]] = None
     raw_response: Dict[str, Any] = field(default_factory=dict)
     ledger_entries: List[LedgerEntry] = field(default_factory=list)
+
+
+@dataclass
+class ErpConflictResolution:
+    sku: str
+    warehouse: str
+    policy: str
+    winner: str  # "local" | "remote" | "merged" | "unresolved"
+    reason: str
+    local_item: Optional[InventoryItem]
+    remote_item: Optional[InventoryItem]
+    resolved_item: InventoryItem
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "sku": self.sku,
+            "warehouse": self.warehouse,
+            "policy": self.policy,
+            "winner": self.winner,
+            "reason": self.reason,
+            "resolved_item": self.resolved_item.to_dict(),
+        }
+
+
+@dataclass
+class BidirectionalSyncReport:
+    provider: str
+    policy: str
+    status: str
+    pushed_count: int
+    pulled_count: int
+    conflict_count: int
+    unresolved_conflicts: int
+    unchanged_count: int
+    queued_offline: bool = False
+    resolutions: List[ErpConflictResolution] = field(default_factory=list)
+    pulled_items: List[InventoryItem] = field(default_factory=list)
+    merged_items: List[InventoryItem] = field(default_factory=list)
+    outbound_result: Optional[SyncResult] = None
+    arrow_packet: Optional[ErpArrowBatchPacket] = None
+    error: Optional[str] = None
+
+
+def _parse_iso_timestamp_ms(ts: str) -> int:
+    raw = str(ts or "").strip()
+    if not raw:
+        return 0
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+            try:
+                dt = datetime.strptime(raw, fmt)
+                break
+            except ValueError:
+                continue
+        else:
+            return 0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp() * 1000.0)
+
+
+def _inventory_items_equal(a: InventoryItem, b: InventoryItem) -> bool:
+    return (
+        abs(float(a.quantity_on_hand) - float(b.quantity_on_hand)) <= 1e-6
+        and abs(float(a.unit_cost) - float(b.unit_cost)) <= 1e-6
+        and a.currency == b.currency
+        and a.uom == b.uom
+    )
+
+
+def resolve_erp_conflict(
+    local: InventoryItem,
+    remote: InventoryItem,
+    *,
+    policy: ErpConflictPolicy = ErpConflictPolicy.LAST_WRITE_WINS,
+    baseline: Optional[InventoryItem] = None,
+) -> Tuple[str, InventoryItem, str]:
+    """Deterministically resolves a local vs. remote `InventoryItem` divergence."""
+    if policy == ErpConflictPolicy.FAIL_ON_CONFLICT:
+        return "unresolved", remote, "policy=fail_on_conflict"
+    if policy == ErpConflictPolicy.LOCAL_WINS:
+        return "local", local, "policy=local_wins"
+    if policy == ErpConflictPolicy.REMOTE_WINS:
+        return "remote", remote, "policy=remote_wins"
+
+    local_ms = _parse_iso_timestamp_ms(local.updated_at)
+    remote_ms = _parse_iso_timestamp_ms(remote.updated_at)
+
+    if policy == ErpConflictPolicy.DELTA_MERGE:
+        base_qty: Optional[float] = None
+        if baseline is not None:
+            base_qty = float(baseline.quantity_on_hand)
+        elif "baseline_quantity" in local.metadata:
+            base_qty = float(local.metadata["baseline_quantity"])
+        elif "baseline_quantity" in remote.metadata:
+            base_qty = float(remote.metadata["baseline_quantity"])
+
+        if base_qty is not None:
+            delta_local = float(local.quantity_on_hand) - base_qty
+            delta_remote = float(remote.quantity_on_hand) - base_qty
+            merged_qty = max(0.0, round(base_qty + delta_local + delta_remote, 6))
+            newer = local if local_ms > remote_ms else remote
+            merged = InventoryItem(
+                sku=local.sku,
+                warehouse=local.warehouse,
+                quantity_on_hand=merged_qty,
+                unit_cost=newer.unit_cost,
+                currency=newer.currency,
+                uom=newer.uom,
+                updated_at=newer.updated_at or local.updated_at or remote.updated_at,
+                metadata={
+                    **remote.metadata,
+                    **local.metadata,
+                    "conflict_policy": "delta_merge",
+                    "baseline_quantity": base_qty,
+                },
+            )
+            return "merged", merged, f"delta_merge(base={base_qty},local_d={delta_local},remote_d={delta_remote})"
+
+    if local_ms != remote_ms:
+        if local_ms > remote_ms:
+            return "local", local, f"lww_timestamp({local.updated_at} > {remote.updated_at})"
+        return "remote", remote, f"lww_timestamp({remote.updated_at} >= {local.updated_at})"
+
+    local_ver = int(local.metadata.get("version", 0) or 0)
+    remote_ver = int(remote.metadata.get("version", 0) or 0)
+    if local_ver != remote_ver:
+        if local_ver > remote_ver:
+            return "local", local, f"lww_version({local_ver} > {remote_ver})"
+        return "remote", remote, f"lww_version({remote_ver} > {local_ver})"
+    return "remote", remote, "lww_tie_remote_authority"
 
 
 @dataclass
@@ -1059,6 +1220,182 @@ class BaseErpAdapter(ABC):
         """Drains pending offline mutations from `hgb-storage` WAL queue once ERP recovers."""
         return await self.resilience.replay_offline_queue(
             self._dispatch_queued_operation, max_batch=max_batch
+        )
+
+    @staticmethod
+    def _extract_inventory_rows(resp: Dict[str, Any]) -> List[Dict[str, Any]]:
+        if isinstance(resp.get("d"), dict) and isinstance(resp["d"].get("results"), list):
+            return [r for r in resp["d"]["results"] if isinstance(r, dict)]
+        for key in ("value", "items", "data", "result", "STOCK_ITEMS"):
+            val = resp.get(key)
+            if isinstance(val, list):
+                return [r for r in val if isinstance(r, dict)]
+        return []
+
+    async def _execute_pull_inventory(
+        self,
+        entity_id: str,
+        wire_call: Callable[[str], Awaitable[Dict[str, Any]]],
+        row_mapper: Callable[[Dict[str, Any]], InventoryItem],
+    ) -> List[InventoryItem]:
+        wire_bytes = json.dumps({"op": "pull_inventory_records", "entity": entity_id}, sort_keys=True).encode("utf-8")
+        wasm_audit = await asyncio.to_thread(self._run_wasm_protocol_guard, wire_bytes, None)
+        outcome = await self.resilience.execute(
+            operation="pull_inventory_records",
+            entity_id=entity_id,
+            canonical_payload={"entity": entity_id, "provider": self.config.provider.value},
+            coro_factory=wire_call,
+            idempotent_write=False,
+            queue_on_failure=False,
+            wasm_sandbox_tier=wasm_audit.get("sandbox_tier", "wasmtime_component_sandbox"),
+            arrow_rows=0,
+        )
+        if not outcome.ok:
+            msg = outcome.error or f"{self.config.provider.value} pull_inventory_records failed"
+            if "401" in msg or "403" in msg or "Auth" in msg:
+                raise ErpAuthError(msg, provider=self.config.provider.value, operation="pull_inventory_records")
+            raise ErpTransportError(msg, provider=self.config.provider.value, operation="pull_inventory_records")
+        raw = outcome.result if isinstance(outcome.result, dict) else {"result": outcome.result}
+        return [row_mapper(r) for r in self._extract_inventory_rows(raw)]
+
+    async def pull_inventory_records(
+        self,
+        warehouse: Optional[str] = None,
+        *,
+        limit: int = 500,
+    ) -> List[InventoryItem]:
+        """Fetches remote ERP inventory snapshots for bidirectional reconciliation."""
+        return []
+
+    async def sync_bidirectional_inventory(
+        self,
+        local_items: Sequence[InventoryItem],
+        *,
+        warehouse: Optional[str] = None,
+        conflict_policy: ErpConflictPolicy = ErpConflictPolicy.LAST_WRITE_WINS,
+        baseline_items: Optional[Sequence[InventoryItem]] = None,
+        raise_on_conflict: bool = False,
+        limit: int = 500,
+        mem_used_pct: Optional[float] = None,
+        cpu_load_pct: Optional[float] = None,
+    ) -> BidirectionalSyncReport:
+        """Performs two-way inventory sync with deterministic conflict resolution & offline fallback."""
+        local_list = list(local_items)
+        try:
+            remote_items = await self.pull_inventory_records(warehouse=warehouse, limit=limit)
+        except ErpIntegrationError as exc:
+            if not exc.retryable or not local_list:
+                raise
+            outbound = await self.sync_inventory(
+                local_list,
+                mem_used_pct=mem_used_pct,
+                cpu_load_pct=cpu_load_pct,
+            )
+            return BidirectionalSyncReport(
+                provider=self.config.provider.value,
+                policy=conflict_policy.value,
+                status="queued_offline" if outbound.queued_offline else outbound.status,
+                pushed_count=0,
+                pulled_count=0,
+                conflict_count=0,
+                unresolved_conflicts=0,
+                unchanged_count=0,
+                queued_offline=outbound.queued_offline,
+                outbound_result=outbound,
+                error=str(exc),
+            )
+
+        local_map = {(it.sku, it.warehouse): it for it in local_list}
+        remote_map = {(it.sku, it.warehouse): it for it in remote_items}
+        baseline_map = {(it.sku, it.warehouse): it for it in (baseline_items or [])}
+        all_keys = sorted(set(local_map.keys()) | set(remote_map.keys()))
+
+        to_push: List[InventoryItem] = []
+        pulled_items: List[InventoryItem] = []
+        merged_items: List[InventoryItem] = []
+        resolutions: List[ErpConflictResolution] = []
+        conflict_count = 0
+        unresolved_count = 0
+        unchanged_count = 0
+
+        for key in all_keys:
+            l_item = local_map.get(key)
+            r_item = remote_map.get(key)
+            if l_item is not None and r_item is None:
+                to_push.append(l_item)
+                merged_items.append(l_item)
+            elif r_item is not None and l_item is None:
+                pulled_items.append(r_item)
+                merged_items.append(r_item)
+            elif l_item is not None and r_item is not None:
+                if _inventory_items_equal(l_item, r_item):
+                    unchanged_count += 1
+                    merged_items.append(r_item)
+                    continue
+                conflict_count += 1
+                winner, resolved, reason = resolve_erp_conflict(
+                    l_item,
+                    r_item,
+                    policy=conflict_policy,
+                    baseline=baseline_map.get(key),
+                )
+                res = ErpConflictResolution(
+                    sku=key[0],
+                    warehouse=key[1],
+                    policy=conflict_policy.value,
+                    winner=winner,
+                    reason=reason,
+                    local_item=l_item,
+                    remote_item=r_item,
+                    resolved_item=resolved,
+                )
+                resolutions.append(res)
+                if winner == "unresolved":
+                    unresolved_count += 1
+                elif winner in ("local", "merged"):
+                    to_push.append(resolved)
+                    merged_items.append(resolved)
+                else:
+                    pulled_items.append(resolved)
+                    merged_items.append(resolved)
+
+        if unresolved_count > 0 and raise_on_conflict:
+            raise ErpConflictError(
+                f"{unresolved_count} unresolvable inventory conflict(s) for {self.config.provider.value}",
+                conflicts=[r.to_dict() for r in resolutions if r.winner == "unresolved"],
+                provider=self.config.provider.value,
+                operation="sync_bidirectional_inventory",
+            )
+
+        outbound_res: Optional[SyncResult] = None
+        if to_push:
+            outbound_res = await self.sync_inventory(
+                to_push,
+                mem_used_pct=mem_used_pct,
+                cpu_load_pct=cpu_load_pct,
+            )
+
+        arrow_pkt = self._encode_arrow_inventory(merged_items) if merged_items else None
+        status = (
+            "queued_offline"
+            if (outbound_res and outbound_res.queued_offline)
+            else ("conflict_pending" if unresolved_count > 0 else "ok")
+        )
+        return BidirectionalSyncReport(
+            provider=self.config.provider.value,
+            policy=conflict_policy.value,
+            status=status,
+            pushed_count=0 if (outbound_res and outbound_res.queued_offline) else len(to_push),
+            pulled_count=len(pulled_items),
+            conflict_count=conflict_count,
+            unresolved_conflicts=unresolved_count,
+            unchanged_count=unchanged_count,
+            queued_offline=bool(outbound_res and outbound_res.queued_offline),
+            resolutions=resolutions,
+            pulled_items=pulled_items,
+            merged_items=merged_items,
+            outbound_result=outbound_res,
+            arrow_packet=arrow_pkt,
         )
 
     async def aclose(self) -> None:

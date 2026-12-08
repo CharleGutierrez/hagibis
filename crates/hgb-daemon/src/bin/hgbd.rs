@@ -52,11 +52,12 @@ pub fn print_daemon_card(socket_path: &Path) {
     let divider = format!("├{}┤", "─".repeat(inner_width));
     let bottom_border = format!("╰{}╯", "─".repeat(inner_width));
 
+    let version_tag = format!("─ Resident Engine v{}", env!("CARGO_PKG_VERSION"));
     let header_colored = format!(
         "{} {} {}",
         "▲".cyan().bold(),
         "HAGIBIS MICROKERNEL DAEMON (hgbd)".white().bold(),
-        "─ Resident Engine v0.1.0".dimmed()
+        version_tag.dimmed()
     );
 
     let socket_str = socket_path.display().to_string();

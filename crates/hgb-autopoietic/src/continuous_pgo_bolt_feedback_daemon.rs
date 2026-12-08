@@ -727,6 +727,78 @@ impl ContinuousPgoBoltFeedbackDaemon {
             active_binary_hash: active_hash,
         }
     }
+
+    /// Invokes `scripts/continuous-pgo-heal-pipeline.sh` (`--check-only` or `--with-pgo-build`)
+    /// so `hgb-autopoietic` directly orchestrates the external PGO/BOLT + sanitization pipeline.
+    pub fn run_continuous_pipeline_gate(
+        &self,
+        workspace_root: &Path,
+        with_pgo_build: bool,
+    ) -> Result<(bool, String), PgoBoltError> {
+        let script = workspace_root.join("scripts/continuous-pgo-heal-pipeline.sh");
+        if !script.is_file() {
+            return Err(PgoBoltError::ToolchainFailure {
+                tool: "continuous-pgo-heal-pipeline.sh".to_string(),
+                details: format!("missing script at {}", script.display()),
+            });
+        }
+        let flag = if with_pgo_build { "--with-pgo-build" } else { "--check-only" };
+        let output = Command::new("bash")
+            .arg(&script)
+            .arg(flag)
+            .current_dir(workspace_root)
+            .output()?;
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok((output.status.success(), combined))
+    }
+
+    /// Analyzes registered hot-path bottlenecks, synthesizes mutated optimization strategy tags,
+    /// and optionally invokes the continuous PGO/BOLT + sanitization pipeline gate.
+    pub fn analyze_bottlenecks_and_mutate_hot_paths(
+        &self,
+        workspace_root: &Path,
+        trigger_pipeline: bool,
+    ) -> Result<AutopoieticBottleneckDecision, PgoBoltError> {
+        let top = self.get_top_hot_paths(8);
+        let max_hotness = top.first().map(|h| h.hotness_score).unwrap_or(0.0);
+        let total_mispredicts: u64 = top.iter().map(|h| h.branch_mispredictions).sum();
+        let mutated_strategy = if total_mispredicts > 200 || max_hotness > 10_000.0 {
+            "bolt_hfsort_split_cold_and_unroll"
+        } else if !top.is_empty() {
+            "pgo_feedback_inlining"
+        } else {
+            "steady_state_monitor"
+        };
+
+        let mut pipeline_ok = true;
+        if trigger_pipeline {
+            let (ok, _) = self.run_continuous_pipeline_gate(workspace_root, false)?;
+            pipeline_ok = ok;
+        }
+
+        Ok(AutopoieticBottleneckDecision {
+            hot_functions_analyzed: top.len(),
+            top_hot_function: top.first().map(|f| f.function_name.clone()),
+            max_hotness_score: max_hotness,
+            total_branch_mispredictions: total_mispredicts,
+            mutated_optimization_strategy: mutated_strategy.to_string(),
+            pipeline_gate_passed: pipeline_ok,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutopoieticBottleneckDecision {
+    pub hot_functions_analyzed: usize,
+    pub top_hot_function: Option<String>,
+    pub max_hotness_score: f64,
+    pub total_branch_mispredictions: u64,
+    pub mutated_optimization_strategy: String,
+    pub pipeline_gate_passed: bool,
 }
 
 // ==============================================================================
@@ -905,5 +977,14 @@ mod tests {
         let snapshot = daemon.status_snapshot();
         assert_eq!(snapshot.total_cycles_executed, 1);
         assert_eq!(snapshot.total_swaps_completed, 1);
+
+        let decision = daemon
+            .analyze_bottlenecks_and_mutate_hot_paths(temp.path(), false)
+            .expect("bottleneck analysis without external script");
+        assert!(decision.pipeline_gate_passed);
+
+        // Verify pipeline invocation gracefully handles missing workspace script path without panicking
+        let missing = daemon.run_continuous_pipeline_gate(temp.path(), false);
+        assert!(missing.is_err());
     }
 }

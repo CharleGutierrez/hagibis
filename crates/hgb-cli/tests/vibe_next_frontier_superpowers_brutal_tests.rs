@@ -252,6 +252,7 @@ async fn test_micro_sandbox_scrubs_secrets_and_enforces_jail() {
         memory_limit_mb: 256,
         timeout_ms: 10000,
         working_dir: None,
+        preferred_tier: None,
     };
 
     // Run safe command inside isolated sandbox

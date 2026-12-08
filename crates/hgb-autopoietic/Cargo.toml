@@ -6,8 +6,8 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
-hgb-core = { path = "../hgb-core" }
-hgb-wasm-kernel = { path = "../hgb-wasm-kernel" }
+hgb-core = { workspace = true }
+hgb-wasm-kernel = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
@@ -16,21 +16,21 @@ thiserror = { workspace = true }
 chrono = { workspace = true }
 tracing = { workspace = true }
 syn = { version = "2.0", features = ["full", "extra-traits", "visit"] }
-quote = "1.0"
-uuid = { version = "1.27.0", features = ["v4"] }
+quote = { workspace = true }
+uuid = { workspace = true }
 blake3 = { workspace = true }
 sha2 = { workspace = true }
 regex = { workspace = true }
-ed25519-dalek = "3.0.0"
-curve25519-dalek = "5.0.0"
-wasmtime = "18.0"
-wasmparser = "0.121.2"
-wat = { path = "../wat" }
-rand = "0.8.8"
-zeroize = "1.8"
-subtle = "2.6.1"
-hex = "0.4.3"
-libc = "0.2"
+ed25519-dalek = { workspace = true }
+curve25519-dalek = { workspace = true }
+wasmtime = { workspace = true }
+wasmparser = { workspace = true }
+wat = { workspace = true }
+rand = { workspace = true }
+zeroize = { workspace = true }
+subtle = { workspace = true }
+hex = { workspace = true }
+libc = { workspace = true }
 
 [dev-dependencies]
-tempfile = "3.10"
+tempfile = { workspace = true }

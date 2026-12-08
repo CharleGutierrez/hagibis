@@ -1,0 +1,159 @@
+// Hagibis WASI 0.2 (Preview 2) Component Model Specification for hgb-nextgen
+// Mirrors crates/hgb-nextgen/wit/nextgen-cockpit.wit at workspace root.
+package hagibis:nextgen@0.2.0;
+
+/// Live Telemetry HUD, Neural PID Governor, and MicroVM Control Plane
+interface cockpit-telemetry {
+    enum microvm-state {
+        booting,
+        running,
+        paused,
+        snapshotting,
+        terminated,
+    }
+
+    record microvm-telemetry {
+        vm-id: string,
+        vcpus: u32,
+        memory-mb: u64,
+        state: microvm-state,
+        uptime-secs: u64,
+        assigned-workload: option<string>,
+    }
+
+    record neural-governor-hud {
+        exhaustion-prob-horizon: f64,
+        predicted-mem-mb-horizon: f64,
+        predicted-p99-ms-horizon: f64,
+        token-velocity-tps: f64,
+        mem-alloc-trend-mb-s: f64,
+        circuit-state: string,
+        pid-output: f64,
+        is-mojo-accelerated: bool,
+    }
+
+    record node-telemetry {
+        node-id: string,
+        cpu-load-pct: f64,
+        memory-used-mb: u64,
+        memory-total-mb: u64,
+        thermal-c: f64,
+        active-microvms: u32,
+        npu-queue-depth: u32,
+        governor: neural-governor-hud,
+    }
+
+    record telemetry-frame {
+        sequence: u64,
+        timestamp-epoch-ms: u64,
+        node: node-telemetry,
+        microvms: list<microvm-telemetry>,
+    }
+
+    /// Capture latest multiplexed node + microVM telemetry snapshot
+    snapshot: func() -> result<telemetry-frame, string>;
+
+    /// Apply thermal/power governor profile (`performance`, `balance_performance`, `power`)
+    set-governor-profile: func(profile: string) -> result<bool, string>;
+}
+
+/// Standardized Model Context Protocol (MCP) Tool Discovery & Execution Bridge
+interface mcp-tool-bridge {
+    record mcp-parameter-field {
+        name: string,
+        field-type: string,
+        required: bool,
+        description: string,
+    }
+
+    record mcp-tool-definition {
+        name: string,
+        description: string,
+        parameters: list<mcp-parameter-field>,
+    }
+
+    record mcp-execute-request {
+        tool-name: string,
+        arguments-json: string,
+        traceparent: option<string>,
+    }
+
+    record mcp-execute-response {
+        tool-name: string,
+        success: bool,
+        output-json: string,
+        latency-ms: f64,
+        diagnostic: option<string>,
+    }
+
+    /// Query registered MCP tools exposed by hgb-nextgen cockpit
+    list-tools: func() -> list<mcp-tool-definition>;
+
+    /// Execute an MCP tool over standardized WASI 0.2 boundary
+    execute-tool: func(req: mcp-execute-request) -> result<mcp-execute-response, string>;
+}
+
+/// Hot-Swappable WASI 0.2 Component Deployment & Verification
+interface wasm-component-hotswap {
+    record wasm-deploy-request {
+        component-id: string,
+        wasm-bytes: list<u8>,
+        sha256-digest: string,
+        blake3-digest: string,
+        activate-immediately: bool,
+    }
+
+    record wasm-component-metadata {
+        component-id: string,
+        generation: u64,
+        sha256-digest: string,
+        blake3-digest: string,
+        wasi-abi-version: string,
+        active: bool,
+    }
+
+    /// Deploy and validate a WASI 0.2 component generation
+    deploy-component: func(req: wasm-deploy-request) -> result<wasm-component-metadata, string>;
+
+    /// Roll back an active component slot to previous generation
+    rollback-component: func(component-id: string) -> result<wasm-component-metadata, string>;
+
+    /// Enumerate registered WASI 0.2 components
+    list-components: func() -> list<wasm-component-metadata>;
+}
+
+/// Autonomous Compiler & Chaos Self-Healing Dispatch Interface
+interface self-healing-dispatch {
+    enum healing-target {
+        compiler-diagnostics,
+        ambient-chaos,
+        wasm-sandbox,
+        telemetry-sink,
+    }
+
+    record self-healing-request {
+        target: healing-target,
+        crate-name: option<string>,
+        dry-run: bool,
+    }
+
+    record self-healing-receipt {
+        receipt-id: string,
+        target: healing-target,
+        remediated: bool,
+        blake3-signature: string,
+        duration-ms: f64,
+        summary: string,
+    }
+
+    /// Dispatch bounded self-healing sweep and return BLAKE3-signed receipt
+    trigger-healing: func(req: self-healing-request) -> result<self-healing-receipt, string>;
+}
+
+/// World exported by Hagibis NextGen WASI 0.2 Control Plane & Cockpit Component
+world nextgen-cockpit-runtime {
+    export cockpit-telemetry;
+    export mcp-tool-bridge;
+    export wasm-component-hotswap;
+    export self-healing-dispatch;
+}

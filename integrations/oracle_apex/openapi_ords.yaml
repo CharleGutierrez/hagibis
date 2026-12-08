@@ -1,0 +1,205 @@
+openapi: 3.1.0
+info:
+  title: Hagibis Oracle APEX & ORDS Enterprise Control Plane API
+  version: 2.0.0
+  description: >
+    OpenAPI 3.1 specification for Oracle Autonomous Database 23ai + Oracle APEX ORDS
+    REST modules (`hagibis.v1`, `hagibis.otel.v1`, and `hagibis.powerplatform.v1`)
+    supporting OTel batch ingestion, 23ai VECTOR cosine patch retrieval,
+    immutable patch signoff, MicroVM canary/scaling callbacks, and bidirectional
+    Power Platform / ERP federation synchronization.
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0.html
+servers:
+  - url: http://127.0.0.1:8080/ords/hagibis/v1
+    description: Local / On-Premise ORDS Gateway
+  - url: https://{adbHost}/ords/{schema}/v1
+    description: Oracle Autonomous Database 23ai ORDS Endpoint
+    variables:
+      adbHost:
+        default: adb.us-ashburn-1.oraclecloud.com
+      schema:
+        default: hagibis
+security:
+  - bearerAuth: []
+    hmacSignature: []
+paths:
+  /telemetry/:
+    get:
+      operationId: listTelemetryEvents
+      summary: Query recent hardware and daemon OTel telemetry events
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 50
+      responses:
+        "200":
+          description: Telemetry rows from HGB_TELEMETRY_EVENTS
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrdsCollection"
+    post:
+      operationId: ingestTelemetryEvent
+      summary: Ingest single node telemetry or MicroVM latency sample
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TelemetryEvent"
+      responses:
+        "201":
+          description: Telemetry persisted
+  /otel/metrics:
+    post:
+      operationId: ingestOtelMetricsBatch
+      summary: Ingest batched hardware/governor OTel resource metrics
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OtelBatchPayload"
+      responses:
+        "202":
+          description: Batch ingested into HGB_TELEMETRY_EVENTS
+  /otel/canary-events:
+    post:
+      operationId: ingestCanaryRollbackEvent
+      summary: Record MicroVM immutable canary rollback audit event
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OtelBatchPayload"
+      responses:
+        "202":
+          description: Canary event persisted
+  /otel/healing-events:
+    post:
+      operationId: ingestAutonomousHealingEvent
+      summary: Record autonomous compiler healing & SMT proof audit receipt
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OtelBatchPayload"
+      responses:
+        "202":
+          description: Healing event persisted
+  /ast-vectors/search:
+    post:
+      operationId: searchSimilarAstVectors
+      summary: Execute Oracle 23ai COSINE similarity vector lookup over HGB_AST_VECTORS
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [query_text]
+              properties:
+                query_text:
+                  type: string
+                top_k:
+                  type: integer
+                  default: 5
+      responses:
+        "200":
+          description: Ranked matching healing patches
+  /audit-ledger/{patch_id}/signoff:
+    post:
+      operationId: signOffAuditPatch
+      summary: Record HITL operator approval in HGB_PATCH_AUDIT_LEDGER
+      parameters:
+        - name: patch_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [operator_id, decision]
+              properties:
+                operator_id:
+                  type: string
+                decision:
+                  type: string
+                  enum: [APPROVED, REJECTED]
+                nonce:
+                  type: string
+      responses:
+        "200":
+          description: Signoff recorded
+  /power-platform/events:
+    post:
+      operationId: publishPowerPlatformBridgeEvent
+      summary: Bidirectional Power Automate <-> Oracle APEX ORDS event endpoint
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BridgeEvent"
+      responses:
+        "202":
+          description: Event synchronized cleanly
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+    hmacSignature:
+      type: apiKey
+      in: header
+      name: X-Hagibis-Signature-256
+  schemas:
+    TelemetryEvent:
+      type: object
+      required: [node_id, timestamp_iso, cpu_pkg_temp_c, mem_used_pct]
+      properties:
+        node_id: { type: string }
+        tenant_id: { type: string }
+        timestamp_iso: { type: string, format: date-time }
+        cpu_pkg_temp_c: { type: number }
+        mem_used_pct: { type: number }
+        load_1m: { type: number }
+        traceparent: { type: string }
+    OtelBatchPayload:
+      type: object
+      required: [events]
+      properties:
+        events:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+    BridgeEvent:
+      type: object
+      required: [correlation_id, idempotency_key, event_type, traceparent, payload]
+      properties:
+        correlation_id: { type: string }
+        idempotency_key: { type: string }
+        tenant_id: { type: string }
+        flow_name: { type: string }
+        event_type: { type: string }
+        traceparent: { type: string }
+        payload: { type: object, additionalProperties: true }
+    OrdsCollection:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            additionalProperties: true

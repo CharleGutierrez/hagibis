@@ -537,7 +537,7 @@ def hgb_mojo_mpsc_simd_pid_govern(
 
 comptime NEURAL_FEATURE_DIM: Int = 6
 comptime NEURAL_HIDDEN_DIM: Int = 8
-comptime GOV_VERSION_LITERAL = "1.2.0-mojo-neural-pid\0"
+comptime GOV_VERSION_LITERAL = "1.2.0-mojo-neural-pid-v2\0"
 
 
 @always_inline
@@ -553,18 +553,17 @@ def _sigmoid_f64(v: Float64) -> Float64:
 
 @always_inline
 def _sigmoid_simd8(v: SIMD[DType.float64, 8]) -> SIMD[DType.float64, 8]:
-    var out = SIMD[DType.float64, 8](0.0)
-    for lane in range(8):
-        out[lane] = _sigmoid_f64(v[lane])
-    return out
+    var lo = SIMD[DType.float64, 8](-40.0)
+    var hi = SIMD[DType.float64, 8](40.0)
+    var c = min(max(v, lo), hi)
+    return 1.0 / (1.0 + exp(-c))
 
 
 @always_inline
 def _tanh_simd8(v: SIMD[DType.float64, 8]) -> SIMD[DType.float64, 8]:
-    var out = SIMD[DType.float64, 8](0.0)
-    for lane in range(8):
-        out[lane] = tanh(_clamp_f64(v[lane], -20.0, 20.0))
-    return out
+    var lo = SIMD[DType.float64, 8](-20.0)
+    var hi = SIMD[DType.float64, 8](20.0)
+    return tanh(min(max(v, lo), hi))
 
 
 @always_inline
@@ -808,8 +807,7 @@ def hgb_mojo_neural_pid_predict_500ms(
     out_proactive_gain[unsafe_offset=0] = core.proactive_gain
 
     if Int(out_hidden_state) != 0:
-        for lane in range(8):
-            out_hidden_state[unsafe_offset=lane] = core.hidden_state[lane]
+        out_hidden_state.unsafe_store[width=8](core.hidden_state)
 
     return core.action_code
 
@@ -1095,11 +1093,14 @@ def _ln_f64(x_in: Float64) -> Float64:
 
 @always_inline
 def _gelu_simd8(v: SIMD[DType.float64, 8]) -> SIMD[DType.float64, 8]:
-    var out = SIMD[DType.float64, 8](0.0)
-    for lane in range(8):
-        var c = _clamp_f64(v[lane], -12.0, 12.0)
-        out[lane] = 0.5 * c * (1.0 + tanh(0.7978845608028654 * (c + 0.044715 * c * c * c)))
-    return out
+    var lo = SIMD[DType.float64, 8](-12.0)
+    var hi = SIMD[DType.float64, 8](12.0)
+    var c = min(max(v, lo), hi)
+    var c3 = c * c * c
+    var inner = SIMD[DType.float64, 8](0.7978845608028654) * fma(
+        SIMD[DType.float64, 8](0.044715), c3, c
+    )
+    return 0.5 * c * (1.0 + tanh(inner))
 
 
 @always_inline
@@ -3875,3 +3876,85 @@ def hgb_mojo_lookahead_temporal_infer_from_shm(
         out_action_code,
     )
     return Int32(valid_count)
+
+
+@export("hgb_mojo_balance_heterogeneous_tensor")
+def hgb_mojo_balance_heterogeneous_tensor(
+    batch_tokens: Int32,
+    vector_dim: Int32,
+    cpu_temp_c: Float64,
+    cpu_util_pct: Float64,
+    npu_queue_depth: Int32,
+    npu_available: Int32,
+    gpu_vram_free_mb: Float64,
+    gpu_temp_c: Float64,
+    cpu_power_w: Float64,
+    npu_power_w: Float64,
+    gpu_power_w: Float64,
+    out_cpu_share: Pointer[Float64, MutOrigin],
+    out_npu_share: Pointer[Float64, MutOrigin],
+    out_gpu_share: Pointer[Float64, MutOrigin],
+    out_est_mw_per_inf: Pointer[Float64, MutOrigin],
+) abi("C") -> Int32:
+    """Balances tensor execution shares across CPU/NPU/GPU to minimize Watts-per-inference.
+
+    Returns primary routing mode:
+      1 = CPU_AVX2, 2 = NPU_IVPU, 3 = GPU, 4 = HYBRID_CPU_NPU, 5 = HYBRID_NPU_GPU_CPU
+    """
+    var tokens = Float64(batch_tokens) if batch_tokens > 0 else 1.0
+    var dim = Float64(vector_dim) if vector_dim > 0 else 128.0
+    var ops = tokens * dim
+
+    var c_pw = cpu_power_w if cpu_power_w > 0.5 else 15.0
+    var n_pw = npu_power_w if npu_power_w > 0.2 else 4.5
+    var g_pw = gpu_power_w if gpu_power_w > 5.0 else 180.0
+
+    var cpu_therm = _clamp_f64((85.0 - cpu_temp_c) / 40.0, 0.05, 1.0)
+    var cpu_headroom = _clamp_f64((100.0 - cpu_util_pct) / 100.0, 0.1, 1.0)
+    var gpu_therm = _clamp_f64((85.0 - gpu_temp_c) / 40.0, 0.05, 1.0)
+    var npu_q_penalty = _clamp_f64(1.0 / (1.0 + Float64(max(npu_queue_depth, Int32(0))) * 0.04), 0.15, 1.0)
+
+    # Efficiency per watt weighting (low-watt NPU dominates edge/medium inference)
+    var cpu_score = (cpu_therm * cpu_headroom) / c_pw
+    var npu_score = ((2.8 * npu_q_penalty) / n_pw) if npu_available != 0 else 0.0
+    var gpu_has_mem = gpu_vram_free_mb >= 512.0
+    var gpu_ops_gain = _clamp_f64(ops / 131072.0, 0.02, 4.0) if gpu_has_mem else 0.0
+    var gpu_score = ((gpu_therm * gpu_ops_gain * 18.0) / g_pw) if gpu_has_mem else 0.0
+
+    # Heavy discrete GPU penalty for small/medium edge batches where idle/boost power wastes watts
+    if ops <= 65536.0:
+        gpu_score *= 0.05
+        if npu_available != 0:
+            npu_score *= 1.5
+
+    var total = cpu_score + npu_score + gpu_score
+    if total <= 1e-12:
+        total = 1.0
+        cpu_score = 1.0
+
+    var s_cpu = cpu_score / total
+    var s_npu = npu_score / total
+    var s_gpu = gpu_score / total
+
+    var blended_watts = s_cpu * c_pw + s_npu * n_pw + s_gpu * g_pw
+    # Estimated milliwatts per normalized inference vector
+    var mw_per_inf = (blended_watts * 1000.0) / max(tokens, 1.0)
+
+    if Int(out_cpu_share) != 0:
+        out_cpu_share[unsafe_offset=0] = s_cpu
+    if Int(out_npu_share) != 0:
+        out_npu_share[unsafe_offset=0] = s_npu
+    if Int(out_gpu_share) != 0:
+        out_gpu_share[unsafe_offset=0] = s_gpu
+    if Int(out_est_mw_per_inf) != 0:
+        out_est_mw_per_inf[unsafe_offset=0] = mw_per_inf
+
+    if s_npu >= 0.65 and s_gpu < 0.10:
+        return 2
+    if s_gpu >= 0.60:
+        return 3
+    if s_npu > 0.15 and s_gpu > 0.15:
+        return 5
+    if s_npu > 0.15:
+        return 4
+    return 1

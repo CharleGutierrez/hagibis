@@ -66,6 +66,11 @@ pub mod cloud_settings;
 pub mod agent_loop;
 pub mod tui_syntax;
 pub mod bare_metal_bridge;
+pub mod wit_contract;
+
+pub use wit_contract::{
+    validate_nextgen_wit_contract, NextgenWitValidationReport, NEXTGEN_COCKPIT_WIT_SOURCE,
+};
 
 
 pub use visual_ide::VisualIdeServer;

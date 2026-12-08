@@ -1582,10 +1582,14 @@ PYEOF
             mitigation_actions="${mitigation_actions}+quarantine_chmod"
         fi
         if [ "$DRY_RUN" = false ] && [ "$do_rollback" = "true" ]; then
-            local rel_path="${resolved_target#$WORKSPACE_ROOT/}"
-            if git -C "$WORKSPACE_ROOT" ls-files --error-unmatch "$rel_path" >/dev/null 2>&1; then
-                git -C "$WORKSPACE_ROOT" checkout -- "$rel_path" 2>/dev/null || true
-                mitigation_actions="${mitigation_actions}+git_rollback"
+            if execute_atomic_rollback "$resolved_target" "security_incident:${inc_type}" >/dev/null 2>&1; then
+                mitigation_actions="${mitigation_actions}+atomic_rollback"
+            else
+                local rel_path="${resolved_target#$WORKSPACE_ROOT/}"
+                if git -C "$WORKSPACE_ROOT" ls-files --error-unmatch "$rel_path" >/dev/null 2>&1; then
+                    git -C "$WORKSPACE_ROOT" checkout -- "$rel_path" 2>/dev/null || true
+                    mitigation_actions="${mitigation_actions}+git_rollback"
+                fi
             fi
         fi
     fi
@@ -1741,11 +1745,52 @@ with open(cb_file, 'w') as f:
 "
 }
 
+create_atomic_backup() {
+    local target_path="$1"
+    local label="${2:-healer_pre_mutation}"
+    local cb_script="${SCRIPT_DIR}/circuit-breaker-governor.sh"
+    if [ -f "$cb_script" ] && [ -f "$target_path" ]; then
+        HGB_STATE_DIR="$HGB_STATE_DIR" HGB_QUARANTINE_DIR="$HGB_QUARANTINE_DIR" \
+            bash "$cb_script" atomic-backup "$target_path" "$label"
+        return $?
+    fi
+    return 1
+}
+
+execute_atomic_rollback() {
+    local manifest_or_target="$1"
+    local reason="${2:-healer_rollback}"
+    local cb_script="${SCRIPT_DIR}/circuit-breaker-governor.sh"
+    if [ -f "$cb_script" ] && [ -n "$manifest_or_target" ]; then
+        HGB_STATE_DIR="$HGB_STATE_DIR" HGB_QUARANTINE_DIR="$HGB_QUARANTINE_DIR" \
+            bash "$cb_script" atomic-rollback "$manifest_or_target" "$reason"
+        return $?
+    fi
+    return 1
+}
+
 execute_git_rollback() {
-    log_err "Executing automated Git rollback circuit breaker..."
-    git reset --hard HEAD || true
-    git clean -fd || true
-    log_ok "Automated Git rollback completed. Working tree restored to clean HEAD commit."
+    local target_path="${1:-}"
+    if [ -n "$target_path" ] && execute_atomic_rollback "$target_path" "circuit_breaker_fallback"; then
+        log_ok "Immutable atomic snapshot rollback completed for $target_path."
+        return 0
+    fi
+    if [ -n "$target_path" ]; then
+        local rel_path="${target_path#$WORKSPACE_ROOT/}"
+        if git -C "$WORKSPACE_ROOT" ls-files --error-unmatch "$rel_path" >/dev/null 2>&1; then
+            log_warn "Executing scoped Git rollback on $rel_path..."
+            git -C "$WORKSPACE_ROOT" checkout -- "$rel_path" || true
+            return 0
+        fi
+    fi
+    if [ "${HGB_ALLOW_DESTRUCTIVE_GIT_RESET:-0}" = "1" ]; then
+        log_err "Executing automated Git rollback circuit breaker (HGB_ALLOW_DESTRUCTIVE_GIT_RESET=1)..."
+        git reset --hard HEAD || true
+        git clean -fd || true
+        log_ok "Automated Git rollback completed. Working tree restored to clean HEAD commit."
+    else
+        log_warn "Skipped destructive repo-wide git reset; set HGB_ALLOW_DESTRUCTIVE_GIT_RESET=1 to override."
+    fi
 }
 
 # ------------------------------------------------------------------------------
@@ -2734,9 +2779,14 @@ if [ "$REGRESSION_MODE" = true ]; then
         bash "$WORKSPACE_ROOT/scripts/cpu-governor.sh" performance 2>/dev/null || true
     fi
 
-    if [ -f "$WORKSPACE_ROOT/scripts/pgo-bolt-optimize.sh" ]; then
+    if [ -f "$WORKSPACE_ROOT/scripts/continuous-pgo-heal-pipeline.sh" ]; then
+        log_info "Triggering continuous sanitize-heal-PGO verification pipeline..."
+        HGB_LOCK_CARGO_BUILD_JOBS=true CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
+            bash "$WORKSPACE_ROOT/scripts/continuous-pgo-heal-pipeline.sh" --check-only 2>/dev/null || true
+    elif [ -f "$WORKSPACE_ROOT/scripts/pgo-bolt-optimize.sh" ]; then
         log_info "Triggering automated LLVM PGO + BOLT layout re-optimization..."
-        bash "$WORKSPACE_ROOT/scripts/pgo-bolt-optimize.sh" all 2>/dev/null || true
+        HGB_LOCK_CARGO_BUILD_JOBS=true CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
+            bash "$WORKSPACE_ROOT/scripts/pgo-bolt-optimize.sh" all --ci --pgo-only 2>/dev/null || true
     fi
 
     log_ok "Benchmark regression remediation pass applied. Performance restored to SLA baseline."
@@ -2884,6 +2934,7 @@ for i in "${!DIAGNOSTIC_FILES[@]}"; do
 
     BACKUP_FILE="${FULL_PATH}.hgb_heal.bak"
     cp -f "$FULL_PATH" "$BACKUP_FILE"
+    ATOMIC_MANIFEST=$(create_atomic_backup "$FULL_PATH" "pre_heal_${CODE}" 2>/dev/null || true)
 
     ISSUE_RESOLVED=false
     FAILED_ATTEMPTS=0
@@ -2947,6 +2998,23 @@ for i in "${!DIAGNOSTIC_FILES[@]}"; do
             fi
         fi
 
+        # Pre-verification Zero-Slop Sanitization Gate (`scripts/unslop_sanitize.py`)
+        if [ "$HEALED" = true ] && [ -f "${SCRIPT_DIR}/unslop_sanitize.py" ]; then
+            local unslop_tmp="${FULL_PATH}.unslop.tmp"
+            local unslop_rep=""
+            if unslop_rep=$(python3 "${SCRIPT_DIR}/unslop_sanitize.py" --mode auto -i "$FULL_PATH" -o "$unslop_tmp" --cache-db "${WORKSPACE_ROOT}/.hgb/zeroslop_cache.db" --json 2>/dev/null); then
+                local ast_ok
+                ast_ok=$(python3 -c "import json,sys; print(json.loads(sys.argv[1]).get('ast_syntax_valid', False))" "$unslop_rep" 2>/dev/null || echo "False")
+                if [ "$ast_ok" = "True" ] && [ -s "$unslop_tmp" ]; then
+                    mv -f "$unslop_tmp" "$FULL_PATH"
+                else
+                    rm -f "$unslop_tmp"
+                fi
+            else
+                rm -f "$unslop_tmp"
+            fi
+        fi
+
         # Speculative verification
         log_info "Running speculative verification on healed source (attempt #${ATTEMPT})..."
         set +e
@@ -2964,7 +3032,11 @@ for i in "${!DIAGNOSTIC_FILES[@]}"; do
             # Formal Verification Gate: Block unproven patches from ever being committed or booted
             if ! run_formal_verification_engine "$FULL_PATH" "$FILE" false; then
                 log_err "Formal verification refuted patch on $FILE! Reverting speculative changes."
-                cp -f "$BACKUP_FILE" "$FULL_PATH"
+                if [ -n "${ATOMIC_MANIFEST:-}" ]; then
+                    execute_atomic_rollback "$ATOMIC_MANIFEST" "formal_verification_refuted" >/dev/null 2>&1 || cp -f "$BACKUP_FILE" "$FULL_PATH"
+                else
+                    cp -f "$BACKUP_FILE" "$FULL_PATH"
+                fi
                 continue
             fi
 
@@ -3026,11 +3098,18 @@ for i in "${!DIAGNOSTIC_FILES[@]}"; do
             fi
 
             FAILED_ATTEMPTS=$((FAILED_ATTEMPTS + 1))
-            cp -f "$BACKUP_FILE" "$FULL_PATH"
+            if [ -n "${ATOMIC_MANIFEST:-}" ]; then
+                execute_atomic_rollback "$ATOMIC_MANIFEST" "speculative_verify_failed_${ATTEMPT}" >/dev/null 2>&1 || cp -f "$BACKUP_FILE" "$FULL_PATH"
+            else
+                cp -f "$BACKUP_FILE" "$FULL_PATH"
+            fi
 
             # Check if identical error persists -> increment consecutive counter
             CONSECUTIVE_COUNT=$(track_ast_fingerprint_occurrence "$FINGERPRINT" "$CODE" "$FULL_PATH" "$LINE" "$SPAN" "$MSG")
             if [ "$CONSECUTIVE_COUNT" -ge 3 ]; then
+                if [ -n "${ATOMIC_MANIFEST:-}" ]; then
+                    execute_atomic_rollback "$ATOMIC_MANIFEST" "ast_consecutive_trip" >/dev/null 2>&1 || true
+                fi
                 trip_consecutive_ast_circuit_breaker "$FINGERPRINT" "$CONSECUTIVE_COUNT" "$FULL_PATH" "$LINE" "$SPAN" "$CODE" "$MSG" "" "$PRE_BLAKE3"
                 rm -f "$BACKUP_FILE"
                 exit 1
@@ -3039,7 +3118,11 @@ for i in "${!DIAGNOSTIC_FILES[@]}"; do
     done
 
     if [ "$ISSUE_RESOLVED" = false ]; then
-        cp -f "$BACKUP_FILE" "$FULL_PATH"
+        if [ -n "${ATOMIC_MANIFEST:-}" ]; then
+            execute_atomic_rollback "$ATOMIC_MANIFEST" "max_retries_circuit_breaker_trip" >/dev/null 2>&1 || cp -f "$BACKUP_FILE" "$FULL_PATH"
+        else
+            cp -f "$BACKUP_FILE" "$FULL_PATH"
+        fi
         rm -f "$BACKUP_FILE"
 
         trip_circuit_breaker_and_quarantine "$FULL_PATH" "$LINE" "$CODE" "$MSG" "$FAILED_ATTEMPTS"

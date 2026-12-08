@@ -42,10 +42,10 @@ interface types {
     }
 
     enum tensor-data-type {
-        f32,
+        %f32,
         f16,
         bf16,
-        q8-0,
+        q8-zero,
     }
 
     record tensor-header {
@@ -63,7 +63,7 @@ interface types {
         capacity-bytes: u32,
         head-offset: u32,
         tail-offset: u32,
-        flags: u32,
+        %flags: u32,
     }
 
     enum graph-encoding {
@@ -110,7 +110,7 @@ interface zero-copy-ipc {
     hgb-shm-write-token-stream: func(tokens: list<u32>) -> result<u32, string>;
 
     /// Allocate shared linear memory buffer in guest space
-    shm-alloc: func(capacity: u32, flags: u32) -> result<shm-buffer-descriptor, string>;
+    shm-alloc: func(capacity: u32, %flags: u32) -> result<shm-buffer-descriptor, string>;
 
     /// Read buffer descriptor for linear memory buffer at given guest offset
     shm-get-descriptor: func(offset: u32) -> result<shm-buffer-descriptor, string>;
@@ -240,7 +240,7 @@ interface untrusted-sandbox-runner {
     }
 
     record metered-execution-result {
-        exit-code: i32,
+        exit-code: s32,
         fuel-consumed: u64,
         duration-us: u64,
         output: list<u8>,
@@ -255,17 +255,17 @@ interface untrusted-sandbox-runner {
 interface hardware-accelerated-tensor {
     record tensor-capability-policy {
         allow-gpu-offload: bool,
-        allow-simd-128: bool,
+        allow-simd128: bool,
         max-vram-mb: u32,
         max-tensor-dims: u32,
         backend-preference: string,
     }
 
-    matmul-f32: func(matrix-a: list<float32>, matrix-b: list<float32>, m: u32, k: u32, n: u32, policy: tensor-capability-policy) -> result<list<float32>, string>;
+    matmul-f32: func(matrix-a: list<f32>, matrix-b: list<f32>, m: u32, k: u32, n: u32, policy: tensor-capability-policy) -> result<list<f32>, string>;
 
-    vector-dot-product-simd: func(vec-a: list<float32>, vec-b: list<float32>) -> result<float32, string>;
+    vector-dot-product-simd: func(vec-a: list<f32>, vec-b: list<f32>) -> result<f32, string>;
 
-    relu-activation-simd: func(tensor: list<float32>) -> result<list<float32>, string>;
+    relu-activation-simd: func(tensor: list<f32>) -> result<list<f32>, string>;
 }
 
 /// Agent Component Model Interface (Pillar 1: Supercharge the WebAssembly Sandbox)

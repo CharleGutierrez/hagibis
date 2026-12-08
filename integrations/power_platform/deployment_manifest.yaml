@@ -1,0 +1,50 @@
+apiVersion: hagibis.io/v2
+kind: PowerPlatformDeploymentManifest
+metadata:
+  name: hagibis-power-platform-suite
+  version: 2.0.0
+  description: Automated Power Platform PAC CLI deployment manifest for Hagibis custom connectors, Copilot Studio plugin, Power Automate remediation flows, and Adaptive Card v1.5 templates.
+spec:
+  solutionName: HagibisEnterpriseControlPlane
+  solutionVersion: 2.0.0.0
+  customConnectors:
+    - name: hagibis-control-plane
+      openapi: integrations/power_platform/connectors/hagibis_openapi.yaml
+      swagger: integrations/power_platform/connectors/hagibis_connector.swagger.json
+      powerSwagger: integrations/power_platform/connectors/hagibis_power_connector.swagger.json
+      auth:
+        type: HmacSha256AndBearer
+        hmacHeader: X-Hagibis-Signature-256
+    - name: hagibis-oracle-apex-ords
+      openapi: integrations/power_platform/connectors/oracle_apex_ords_openapi.yaml
+      swagger: integrations/power_platform/connectors/oracle_apex_ords_connector.swagger.json
+      auth:
+        type: OAuth2OrBearerWithHmac
+        hmacHeader: X-Hagibis-Signature-256
+  powerAutomateFlows:
+    - integrations/power_platform/power_automate/circuit_breaker_remediation_flow.json
+    - integrations/power_platform/power_automate/incident_remediation_flow.json
+    - integrations/power_platform/power_automate/nl_mcp_dispatch_flow.json
+    - integrations/power_platform/power_automate/pr_incident_compile_flow.json
+  adaptiveCards:
+    - integrations/power_platform/adaptive_cards/circuit_breaker_approval_card.json
+    - integrations/power_platform/adaptive_cards/hagibis_incident_card.json
+    - integrations/power_platform/adaptive_cards/hagibis_status_card.json
+    - integrations/power_platform/adaptive_cards/power_apex_sync_card.json
+  copilotStudio:
+    pluginManifest: integrations/power_platform/copilot_studio/hagibis_copilot_plugin.yaml
+    botManifest: integrations/power_platform/copilot_studio/hagibis_sre_bot_manifest.yaml
+    actionsOpenapi: integrations/power_platform/copilot_studio/openapi_sre_actions.yaml
+  powerAppsComponents:
+    - integrations/power_platform/power_apps/war_room_cockpit_fx.yaml
+    - integrations/power_platform/power_apps/d3_telemetry_component.html
+  deployCommands:
+    - "pac auth create --environment ${POWER_ENV_URL}"
+    - "pac connector create --api-definition-file integrations/power_platform/connectors/hagibis_openapi.yaml"
+    - "pac connector create --api-definition-file integrations/power_platform/connectors/oracle_apex_ords_openapi.yaml"
+    - "pac solution import --path ${HGB_POWER_SOLUTION_ZIP:-dist/HagibisEnterpriseControlPlane.zip} --activate-plugins"
+  requiredSecrets:
+    - HGB_POWER_AUTOMATE_WEBHOOK_URL
+    - HGB_POWER_AUTOMATE_SECRET
+    - HGB_ORACLE_ORDS_URL
+    - HGB_ORACLE_ORDS_TOKEN

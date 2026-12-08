@@ -55,6 +55,88 @@ type OmnirouteParetoScoreFn = unsafe extern "C" fn(
     out_scores_ptr: *mut f64,
 ) -> i32;
 
+pub const HGB_CANONICAL_ABI_MAGIC: u64 = 0x4847_4241_4249_3031;
+pub const HGB_BACKEND_SCALAR: i32 = 0;
+pub const HGB_BACKEND_AVX2: i32 = 1;
+pub const HGB_BACKEND_AVX512: i32 = 2;
+pub const HGB_BACKEND_INTEL_NPU: i32 = 3;
+pub const HGB_BACKEND_DRM_IGPU: i32 = 4;
+pub const HGB_BACKEND_ROCM_HIP: i32 = 5;
+pub const HGB_BACKEND_CUDA: i32 = 6;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct HgbMojoAcceleratorInventoryRaw {
+    pub online_cpus: i32,
+    pub has_avx2: i32,
+    pub has_avx512f: i32,
+    pub has_intel_npu: i32,
+    pub has_drm_render: i32,
+    pub has_cuda: i32,
+    pub has_rocm: i32,
+    pub cuda_device_count: i32,
+    pub rocm_device_count: i32,
+    pub preferred_backend: i32,
+    pub backend_name: [u8; 32],
+}
+
+impl Default for HgbMojoAcceleratorInventoryRaw {
+    fn default() -> Self {
+        Self {
+            online_cpus: 1,
+            has_avx2: 0,
+            has_avx512f: 0,
+            has_intel_npu: 0,
+            has_drm_render: 0,
+            has_cuda: 0,
+            has_rocm: 0,
+            cuda_device_count: 0,
+            rocm_device_count: 0,
+            preferred_backend: HGB_BACKEND_SCALAR,
+            backend_name: [0u8; 32],
+        }
+    }
+}
+
+type ProbeAcceleratorBackendsFn = unsafe extern "C" fn(
+    out_inventory: *mut HgbMojoAcceleratorInventoryRaw,
+) -> i32;
+
+type DispatchTensorArrowShmFn = unsafe extern "C" fn(
+    magic: u64,
+    shm_a_ptr: *const f32,
+    shm_b_ptr: *const f32,
+    dim: usize,
+    requested_backend: i32,
+    out_similarity: *mut f32,
+    out_backend_used: *mut i32,
+    out_latency_ns: *mut u64,
+) -> i32;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CAcceleratorInventory {
+    pub online_cpus: i32,
+    pub has_avx2: bool,
+    pub has_avx512f: bool,
+    pub has_intel_npu: bool,
+    pub has_drm_render: bool,
+    pub has_cuda: bool,
+    pub has_rocm: bool,
+    pub cuda_device_count: i32,
+    pub rocm_device_count: i32,
+    pub preferred_backend: i32,
+    pub backend_name: String,
+    pub executed_with_c_abi: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArrowShmTensorDispatchReceipt {
+    pub similarity: f32,
+    pub backend_used: i32,
+    pub latency_ns: u64,
+    pub executed_with_c_abi: bool,
+}
+
 #[inline(always)]
 pub const fn align_up_64(n: usize) -> usize {
     (n + 63) & !63
@@ -98,8 +180,11 @@ impl Drop for DlHandle {
 
 struct ShmMojoNpuSymbols {
     _handle: DlHandle,
+    _c_handle: Option<DlHandle>,
     shm_spsc_consume_and_route_fn: Option<ShmSpscConsumeAndRouteFn>,
     omniroute_pareto_score_fn: Option<OmnirouteParetoScoreFn>,
+    probe_backends_fn: Option<ProbeAcceleratorBackendsFn>,
+    dispatch_arrow_shm_fn: Option<DispatchTensorArrowShmFn>,
 }
 
 /// Dynamic `libc::dlopen`/`dlsym` bridge to `libhgb_mojo_npu.so` SHM SPSC & Omniroute kernels.
@@ -121,6 +206,10 @@ impl ShmMojoFfiBridge {
         if let Ok(env_path) = std::env::var("HGB_MOJO_NPU_LIB_PATH") {
             candidates.push(PathBuf::from(env_path));
         }
+        if let Ok(home) = std::env::var("HOME") {
+            candidates.push(PathBuf::from(home).join(".local/lib/libhgb_mojo_npu.so"));
+        }
+        candidates.push(PathBuf::from("/var/tmp/hagibis-lexar-target/release/libhgb_mojo_npu.so"));
         candidates.push(PathBuf::from("/var/tmp/hagibis-target/release/libhgb_mojo_npu.so"));
         candidates.push(PathBuf::from("/home/toshiba/hagibis/target/release/libhgb_mojo_npu.so"));
         candidates.push(PathBuf::from("/var/tmp/hagibis-target/debug/libhgb_mojo_npu.so"));
@@ -227,10 +316,67 @@ impl ShmMojoFfiBridge {
             None
         };
 
+        let mut c_handle: Option<DlHandle> = None;
+        let mut c_search: Vec<PathBuf> = Vec::new();
+        if let Ok(env_c) = std::env::var("HGB_MOJO_NPU_C_LIB_PATH") {
+            c_search.push(PathBuf::from(env_c));
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            c_search.push(PathBuf::from(home).join(".local/lib/libhgb_mojo_npu_c.so"));
+        }
+        c_search.push(PathBuf::from("/var/tmp/hagibis-lexar-target/release/libhgb_mojo_npu_c.so"));
+        c_search.push(PathBuf::from("/var/tmp/hagibis-target/release/libhgb_mojo_npu_c.so"));
+        c_search.push(PathBuf::from("/home/toshiba/hagibis/target/release/libhgb_mojo_npu_c.so"));
+        c_search.push(PathBuf::from("target/release/libhgb_mojo_npu_c.so"));
+        for c_cand in c_search {
+            if c_cand.exists() {
+                if let Ok(cs) = CString::new(c_cand.to_string_lossy().as_ref()) {
+                    let ch = libc::dlopen(cs.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+                    if !ch.is_null() {
+                        c_handle = Some(DlHandle { handle: ch });
+                        break;
+                    }
+                }
+            }
+        }
+        if c_handle.is_none() {
+            let ch = libc::dlopen(
+                b"libhgb_mojo_npu_c.so\0".as_ptr() as *const libc::c_char,
+                libc::RTLD_NOW | libc::RTLD_LOCAL,
+            );
+            if !ch.is_null() {
+                c_handle = Some(DlHandle { handle: ch });
+            }
+        }
+
+        let probe_source = c_handle.as_ref().map(|h| h.handle).unwrap_or(handle);
+        let probe_ptr = libc::dlsym(
+            probe_source,
+            b"hgb_mojo_probe_accelerator_backends\0".as_ptr() as *const libc::c_char,
+        );
+        let probe_backends_fn: Option<ProbeAcceleratorBackendsFn> = if !probe_ptr.is_null() {
+            Some(std::mem::transmute(probe_ptr))
+        } else {
+            None
+        };
+
+        let dispatch_ptr = libc::dlsym(
+            probe_source,
+            b"hgb_mojo_dispatch_tensor_arrow_shm\0".as_ptr() as *const libc::c_char,
+        );
+        let dispatch_arrow_shm_fn: Option<DispatchTensorArrowShmFn> = if !dispatch_ptr.is_null() {
+            Some(std::mem::transmute(dispatch_ptr))
+        } else {
+            None
+        };
+
         ShmMojoNpuSymbols {
             _handle: dl_handle,
+            _c_handle: c_handle,
             shm_spsc_consume_and_route_fn,
             omniroute_pareto_score_fn,
+            probe_backends_fn,
+            dispatch_arrow_shm_fn,
         }
     }
 
@@ -250,6 +396,146 @@ impl ShmMojoFfiBridge {
 
     pub fn loaded_path(&self) -> Option<&Path> {
         self.loaded_path.as_deref()
+    }
+
+    pub fn has_c_hw_dispatch(&self) -> bool {
+        self.symbols
+            .as_ref()
+            .is_some_and(|s| s.probe_backends_fn.is_some() && s.dispatch_arrow_shm_fn.is_some())
+    }
+
+    /// Probes CPU AVX2/AVX512, Intel NPU, DRM iGPU, CUDA, and ROCm/HIP hardware backends.
+    pub fn probe_c_accelerator_backends(&self) -> CAcceleratorInventory {
+        if let Some(ref sym) = self.symbols {
+            if let Some(probe_fn) = sym.probe_backends_fn {
+                let mut raw = HgbMojoAcceleratorInventoryRaw::default();
+                let rc = unsafe { probe_fn(&mut raw as *mut HgbMojoAcceleratorInventoryRaw) };
+                if rc == 0 {
+                    let end = raw
+                        .backend_name
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(raw.backend_name.len());
+                    let backend_name =
+                        String::from_utf8_lossy(&raw.backend_name[..end]).to_string();
+                    return CAcceleratorInventory {
+                        online_cpus: raw.online_cpus,
+                        has_avx2: raw.has_avx2 != 0,
+                        has_avx512f: raw.has_avx512f != 0,
+                        has_intel_npu: raw.has_intel_npu != 0,
+                        has_drm_render: raw.has_drm_render != 0,
+                        has_cuda: raw.has_cuda != 0,
+                        has_rocm: raw.has_rocm != 0,
+                        cuda_device_count: raw.cuda_device_count,
+                        rocm_device_count: raw.rocm_device_count,
+                        preferred_backend: raw.preferred_backend,
+                        backend_name,
+                        executed_with_c_abi: true,
+                    };
+                }
+            }
+        }
+        CAcceleratorInventory {
+            online_cpus: std::thread::available_parallelism()
+                .map(|n| n.get() as i32)
+                .unwrap_or(1),
+            has_avx2: cfg!(target_feature = "avx2"),
+            has_avx512f: cfg!(target_feature = "avx512f"),
+            has_intel_npu: Path::new("/dev/accel/accel0").exists(),
+            has_drm_render: Path::new("/dev/dri/renderD128").exists(),
+            has_cuda: Path::new("/dev/nvidia0").exists(),
+            has_rocm: Path::new("/dev/kfd").exists(),
+            cuda_device_count: if Path::new("/dev/nvidia0").exists() { 1 } else { 0 },
+            rocm_device_count: if Path::new("/dev/kfd").exists() { 1 } else { 0 },
+            preferred_backend: HGB_BACKEND_SCALAR,
+            backend_name: "rust-fallback".to_string(),
+            executed_with_c_abi: false,
+        }
+    }
+
+    /// Executes 64-byte aligned zero-copy Arrow SHM tensor dispatch with CUDA/ROCm/NPU/AVX2 fallback.
+    pub fn dispatch_arrow_shm_tensor(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        requested_backend: i32,
+    ) -> Result<ArrowShmTensorDispatchReceipt> {
+        if a.is_empty() || a.len() != b.len() {
+            return Err(NpuRouterError::InvalidPayload(
+                "dispatch_arrow_shm_tensor requires non-empty equal-length vectors".to_string(),
+            ));
+        }
+
+        // Fast path: directly use caller pointers if already 64-byte aligned, otherwise copy into 64-byte aligned staging slabs
+        let a_aligned = (a.as_ptr() as usize) & 63 == 0;
+        let b_aligned = (b.as_ptr() as usize) & 63 == 0;
+
+        #[repr(align(64))]
+        #[allow(dead_code)]
+        struct AlignedBlock([f32; 16]);
+        let mut a_stage: Vec<AlignedBlock> = Vec::new();
+        let mut b_stage: Vec<AlignedBlock> = Vec::new();
+
+        let ptr_a = if a_aligned {
+            a.as_ptr()
+        } else {
+            let blocks = (a.len() + 15) / 16;
+            a_stage.resize_with(blocks.max(1), || AlignedBlock([0.0f32; 16]));
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(a_stage.as_mut_ptr() as *mut f32, a.len())
+            };
+            dst.copy_from_slice(a);
+            a_stage.as_ptr() as *const f32
+        };
+
+        let ptr_b = if b_aligned {
+            b.as_ptr()
+        } else {
+            let blocks = (b.len() + 15) / 16;
+            b_stage.resize_with(blocks.max(1), || AlignedBlock([0.0f32; 16]));
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(b_stage.as_mut_ptr() as *mut f32, b.len())
+            };
+            dst.copy_from_slice(b);
+            b_stage.as_ptr() as *const f32
+        };
+
+        if let Some(ref sym) = self.symbols {
+            if let Some(dispatch_fn) = sym.dispatch_arrow_shm_fn {
+                let mut sim: f32 = 0.0;
+                let mut used_be: i32 = 0;
+                let mut lat_ns: u64 = 0;
+                let rc = unsafe {
+                    dispatch_fn(
+                        HGB_CANONICAL_ABI_MAGIC,
+                        ptr_a,
+                        ptr_b,
+                        a.len(),
+                        requested_backend,
+                        &mut sim,
+                        &mut used_be,
+                        &mut lat_ns,
+                    )
+                };
+                if rc == 0 {
+                    return Ok(ArrowShmTensorDispatchReceipt {
+                        similarity: sim,
+                        backend_used: used_be,
+                        latency_ns: lat_ns,
+                        executed_with_c_abi: true,
+                    });
+                }
+            }
+        }
+
+        let t0 = Instant::now();
+        let sim = cosine_f32_scalar(a, b);
+        Ok(ArrowShmTensorDispatchReceipt {
+            similarity: sim,
+            backend_used: HGB_BACKEND_SCALAR,
+            latency_ns: t0.elapsed().as_nanos() as u64,
+            executed_with_c_abi: false,
+        })
     }
 
     /// Scores Omniroute model candidates via `hgb_mojo_npu_omniroute_pareto_score`

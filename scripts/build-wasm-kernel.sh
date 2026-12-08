@@ -14,6 +14,16 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd || pwd)"
 KERNEL_DIR="$WORKSPACE_ROOT/crates/hgb-wasm-kernel"
+COCKPIT_DIR="$WORKSPACE_ROOT/crates/hgb-cockpit-wasm"
+BUILD_COCKPIT=false
+
+for arg in "$@"; do
+    case "$arg" in
+        --cockpit|--all)
+            BUILD_COCKPIT=true
+            ;;
+    esac
+done
 
 # Fast POSIX cache directory (/dev/shm tmpfs or ext4 cache)
 if [ -d "/dev/shm" ] && [ -w "/dev/shm" ]; then
@@ -58,6 +68,22 @@ TARGET_OUT_DIR="${CARGO_TARGET_DIR:-$WORKSPACE_ROOT/target}/wasm32-wasi/release"
 mkdir -p "$TARGET_OUT_DIR"
 mkdir -p "$WORKSPACE_ROOT/target/wasm32-wasi/release"
 
+build_cockpit_wasm() {
+    if [ "$BUILD_COCKPIT" = true ] && [ -f "$COCKPIT_DIR/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
+        echo " [COCKPIT-WASM] Building hgb-cockpit-wasm (wasm32-unknown-unknown --release)..."
+        COCKPIT_TARGET_DIR="${COCKPIT_CARGO_TARGET_DIR:-/var/tmp/hagibis-cockpit-target}"
+        CARGO_TARGET_DIR="$COCKPIT_TARGET_DIR" cargo build \
+            --manifest-path "$COCKPIT_DIR/Cargo.toml" \
+            --release --offline --target wasm32-unknown-unknown
+        COCKPIT_OUT="$COCKPIT_TARGET_DIR/wasm32-unknown-unknown/release/hgb_cockpit_wasm.wasm"
+        if [ -f "$COCKPIT_OUT" ]; then
+            mkdir -p "$WORKSPACE_ROOT/assets"
+            cp -f "$COCKPIT_OUT" "$WORKSPACE_ROOT/assets/hgb_cockpit_wasm.wasm"
+            echo "  ✔ Updated assets/hgb_cockpit_wasm.wasm ($(stat -c%s "$COCKPIT_OUT") bytes)"
+        fi
+    fi
+}
+
 # Hot-Path Verification: Check if cache hit exists
 if [ -f "$CACHED_WASM" ] && [ -f "$CACHED_WASM_O" ] && [ -f "$CACHED_META" ]; then
     echo "======================================================================"
@@ -71,6 +97,7 @@ if [ -f "$CACHED_WASM" ] && [ -f "$CACHED_WASM_O" ] && [ -f "$CACHED_META" ]; th
         cp -f "$CACHED_WASM_O" "$WORKSPACE_ROOT/target/wasm32-wasi/release/hgb_kernel.wasm.o" 2>/dev/null || true
     fi
     echo "  ✔ Pre-compiled artifacts copied from cache to target output."
+    build_cockpit_wasm
     exit 0
 fi
 
@@ -126,6 +153,8 @@ cat <<EOF > "$CACHED_META"
   "zig_target": "wasm32-wasi"
 }
 EOF
+
+build_cockpit_wasm
 
 echo "======================================================================"
 echo " [WASM-KERNEL-CACHE] Successfully cached artifacts to ${CACHE_DIR}"

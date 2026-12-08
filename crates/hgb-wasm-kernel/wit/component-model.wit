@@ -44,7 +44,7 @@ interface typed-memory-views {
         pointer: u32,
         length: u32,
         capacity: u32,
-        flags: u32,
+        %flags: u32,
     }
 
     /// Typed memory view descriptor for host-guest sharing
@@ -57,7 +57,7 @@ interface typed-memory-views {
     }
 
     /// Lend linear memory slice from host to sandboxed component with zero-copy
-    lend-linear-memory: func(offset: u32, length: u32, flags: u32) -> result<typed-view-descriptor, string>;
+    lend-linear-memory: func(offset: u32, length: u32, %flags: u32) -> result<typed-view-descriptor, string>;
 
     /// Reclaim lent memory slice and invalidate guest handles
     reclaim-linear-memory: func(view-id: u32) -> result<bool, string>;
@@ -70,12 +70,12 @@ interface typed-memory-views {
 interface zero-copy-tensor-buffers {
     /// Data type encoding for tensor elements
     enum tensor-data-type {
-        f32,
+        %f32,
         f16,
         bf16,
         i32,
         i8,
-        q8-0,
+        q8-zero,
     }
 
     /// Pinned tensor buffer descriptor mapped directly to linear memory
@@ -111,9 +111,217 @@ interface zero-copy-tensor-buffers {
     compute-vector-cosine-similarity: func(tensor-a-id: u32, tensor-b-id: u32) -> result<float32, string>;
 }
 
+/// Zero-downtime component lifecycle, state handoff, and live hot-swap interface
+interface hot-swap-lifecycle {
+    /// Typed runtime role for registered hot-swappable WebAssembly components
+    enum adapter-role {
+        plugin,
+        storage-adapter,
+        router-logic,
+        kernel,
+    }
+
+    /// Runtime lifecycle state of an active or draining component generation
+    enum lifecycle-phase {
+        active,
+        staging,
+        quiescing,
+        drained,
+        rolled-back,
+        retired,
+    }
+
+    /// Descriptor capturing serialized guest/host state handed off across generations
+    record state-handoff-descriptor {
+        adapter-id: string,
+        role: adapter-role,
+        from-generation: u64,
+        to-generation: u64,
+        state-format: string,
+        state-blake3: string,
+        payload-bytes: u32,
+        state-payload: list<u8>,
+        captured-at-epoch-ms: u64,
+    }
+
+    /// Generation metadata exported by a hot-swappable component slot
+    record generation-metadata {
+        adapter-id: string,
+        role: adapter-role,
+        generation: u64,
+        blake3-hash: string,
+        phase: lifecycle-phase,
+        active-in-flight: u64,
+        total-invocations: u64,
+        loaded-at-epoch-ms: u64,
+    }
+
+    /// Health probe response emitted during staged verification before atomic swap
+    record health-check-result {
+        healthy: bool,
+        status-code: s32,
+        diagnostic: string,
+        latency-us: u64,
+    }
+
+    /// Quiesce drain report emitted after waiting for in-flight calls on a retired generation
+    record quiesce-report {
+        generation: u64,
+        drained-cleanly: bool,
+        remaining-in-flight: u64,
+        drain-duration-us: u64,
+    }
+
+    /// Signal an outgoing generation to quiesce and drain active in-flight invocations
+    quiesce: func(grace-timeout-ms: u64) -> result<quiesce-report, string>;
+
+    /// Export serialized state from the live generation prior to swap completion
+    export-state: func() -> result<state-handoff-descriptor, string>;
+
+    /// Import serialized state into a verified staged generation before activation
+    import-state: func(handoff: state-handoff-descriptor) -> result<bool, string>;
+
+    /// Probe readiness and trap-freedom of a staged generation in isolation
+    health-check: func() -> result<health-check-result, string>;
+
+    /// Inspect current generation, role, and active invocation metadata
+    generation-info: func() -> generation-metadata;
+}
+
+/// Canonical ABI zero-copy linear memory arena, realloc/post lifecycle, borrowed tensor slices, and OTel frame views
+interface canonical-abi-interchange {
+    /// Canonical ABI `(ptr, len)` flat tuple representation for `list<T>` and `string` in linear memory
+    record cabi-slice {
+        ptr: u32,
+        len: u32,
+    }
+
+    /// Element encoding for zero-copy borrowed tensor slices
+    enum tensor-element-kind {
+        elem-f32,
+        elem-i8,
+        elem-u8,
+        elem-f16,
+    }
+
+    /// Neural routing similarity metric kind
+    enum routing-metric-kind {
+        cosine,
+        dot-product,
+    }
+
+    /// Superblock header at linear memory offset 0 governing shared arena state
+    record cabi-arena-header {
+        magic: u64,
+        abi-version: u32,
+        arena-bytes: u32,
+        bump-cursor: u32,
+        free-list-head: u32,
+        alloc-count: u64,
+        free-count: u64,
+        generation-epoch: u64,
+        arena-flags: u32,
+        active-leases: u32,
+        reserved-checksum: u64,
+    }
+
+    /// Zero-copy OpenTelemetry span frame embedded directly inside Canonical ABI linear memory
+    record otel-span-frame-view {
+        trace-id-hi: u64,
+        trace-id-lo: u64,
+        span-id: u64,
+        parent-span-id: u64,
+        start-unix-ns: u64,
+        duration-ns: u64,
+        name-ptr: u32,
+        name-len: u32,
+        attrs-ptr: u32,
+        attrs-len: u32,
+        status-code: u32,
+        frame-flags: u32,
+    }
+
+    /// Borrowed zero-copy tensor slice handle bound to linear memory offset, length, and generation epoch
+    resource borrowed-tensor-slice {
+        constructor(ptr: u32, len: u32, elem-kind: tensor-element-kind, generation: u64);
+        ptr: func() -> u32;
+        len: func() -> u32;
+        byte-len: func() -> u32;
+        generation: func() -> u64;
+        is-valid: func() -> bool;
+    }
+
+    /// Canonical ABI `cabi_realloc` entrypoint for bump + free-list aligned linear memory allocation
+    cabi-realloc: func(old-ptr: u32, old-size: u32, align: u32, new-size: u32) -> u32;
+
+    /// Canonical ABI post-return deallocator reclaiming guest-returned linear memory slices
+    cabi-post: func(ptr: u32, byte-size: u32, align: u32);
+
+    /// Read live arena superblock header without heap copying
+    arena-stats: func() -> cabi-arena-header;
+
+    /// Submit a zero-copy OTel span frame view already lowered into shared linear memory
+    submit-otel-frame: func(frame: otel-span-frame-view) -> result<u64, string>;
+
+    /// Inspect raw `(ptr, len)` byte slice backing a borrowed tensor resource handle
+    read-borrowed-bytes: func(slice: borrow<borrowed-tensor-slice>) -> cabi-slice;
+}
+
+/// Zero-copy neural tensor routing ABI operating directly over WASI 0.2 Canonical ABI linear memory
+interface neural-routing-abi {
+    use canonical-abi-interchange.{cabi-slice, routing-metric-kind, borrowed-tensor-slice};
+
+    /// Flat 48-byte Canonical ABI descriptor for zero-copy neural routing in linear memory
+    record neural-route-descriptor {
+        magic: u32,
+        metric-kind: u32,
+        query-ptr: u32,
+        query-len: u32,
+        candidates-ptr: u32,
+        candidates-len: u32,
+        num-candidates: u32,
+        dim: u32,
+        out-scores-ptr: u32,
+        out-scores-len: u32,
+        out-best-idx: s32,
+        out-best-score: f32,
+    }
+
+    /// Result summary produced in-place by neural routing dispatch
+    record neural-route-result {
+        best-index: s32,
+        best-score: f32,
+        scores-slice: cabi-slice,
+        evaluated-candidates: u32,
+        status-code: s32,
+    }
+
+    /// Route query against candidate embeddings directly inside linear memory via descriptor
+    route-linear-tensors: func(desc: neural-route-descriptor) -> result<neural-route-result, string>;
+
+    /// Route using borrowed zero-copy tensor slice handles without serialization or byte copies
+    route-borrowed-tensors: func(
+        query: borrow<borrowed-tensor-slice>,
+        candidates: borrow<borrowed-tensor-slice>,
+        num-candidates: u32,
+        dim: u32,
+        metric: routing-metric-kind,
+        out-scores: borrow<borrowed-tensor-slice>,
+    ) -> result<neural-route-result, string>;
+
+    /// Compute Canonical ABI vector dot product over lowered `list<f32>` buffers
+    vector-dot-f32: func(a: list<f32>, b: list<f32>) -> result<f32, string>;
+
+    /// Compute cosine similarity routing over Canonical ABI lowered `list<f32>` buffers
+    cosine-route-f32: func(query: list<f32>, candidates: list<f32>, num-candidates: u32, dim: u32) -> result<neural-route-result, string>;
+}
+
 /// World definition for WASI 0.2 Hagibis Component Runtime
 world hagibis-component-runtime {
     export micro-kernel-execution;
     export typed-memory-views;
     export zero-copy-tensor-buffers;
+    export hot-swap-lifecycle;
+    export canonical-abi-interchange;
+    export neural-routing-abi;
 }

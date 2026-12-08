@@ -11,15 +11,19 @@
 #   - hgb_mojo_arrow_abi_sizes
 # ==============================================================================
 
+from std.atomic import fence, Ordering
 from std.memory import Pointer, bitcast
 from std.ffi import c_char
-from std.math import sqrt
+from std.math import fma, sqrt
 
 # Mojo 1.2.0 external C-FFI pointer origin alias (non-deprecated Pointer API)
 comptime MutExternalOrigin = MutUntrackedOrigin
 
 comptime SIMD_LANES: Int = 8
 comptime COSINE_EPSILON: Float32 = 1e-12
+comptime ARROW_RING_MAGIC: UInt64 = 0x4847424152494E47 # "HGBARING"
+comptime ARROW_RING_HEADER_BYTES: Int = 128
+comptime ARROW_RING_SLOT_HEADER_BYTES: Int = 64
 
 # FlatBuffers `"HGBF"` file identifier bytes
 comptime HGBF_B0: UInt8 = 0x48  # 'H'
@@ -644,3 +648,250 @@ def hgb_mojo_flatbuf_verify_and_sum_f32(
         return -22
     out_sum[] = total_sum
     return Int32(count)
+
+
+@always_inline
+def _ring_read_u64(base: Pointer[UInt8, MutExternalOrigin], off: Int) -> UInt64:
+    return Pointer[UInt64, MutExternalOrigin](unsafe_from_address=Int(base) + off)[]
+
+
+@always_inline
+def _ring_write_u64(base: Pointer[UInt8, MutExternalOrigin], off: Int, val: UInt64) -> None:
+    Pointer[UInt64, MutExternalOrigin](unsafe_from_address=Int(base) + off)[] = val
+
+
+@always_inline
+def _ring_write_u32(base: Pointer[UInt8, MutExternalOrigin], off: Int, val: UInt32) -> None:
+    Pointer[UInt32, MutExternalOrigin](unsafe_from_address=Int(base) + off)[] = val
+
+
+@always_inline
+def _ring_fnv1a_f32_checksum(ptr: Pointer[Float32, MutExternalOrigin], dim: Int) -> UInt32:
+    var h: UInt32 = 0x811C9DC5
+    for i in range(dim):
+        var bits = UInt32(SIMD[DType.float32, 1](ptr[unsafe_offset=i]).to_bits())
+        h = (h ^ bits) * UInt32(0x01000193)
+    return h
+
+
+@export("hgb_mojo_arrow_ring_init")
+def hgb_mojo_arrow_ring_init(
+    ring_base: Pointer[UInt8, MutExternalOrigin],
+    total_bytes: Int64,
+    capacity_slots: Int32,
+    element_dim: Int32,
+) abi("C") -> Int32:
+    """Initializes a zero-copy, cache-line padded Apache Arrow IPC SPSC ring buffer."""
+    if Int(ring_base) == 0 or (Int(ring_base) & 63) != 0:
+        return -1
+    if capacity_slots < 2 or (capacity_slots & (capacity_slots - 1)) != 0:
+        return -2
+    if element_dim <= 0 or element_dim > 65536:
+        return -3
+
+    var raw_slot = ARROW_RING_SLOT_HEADER_BYTES + Int(element_dim) * 4
+    var slot_bytes = (raw_slot + 63) & (~63)
+    var need_bytes = Int64(ARROW_RING_HEADER_BYTES) + Int64(capacity_slots) * Int64(slot_bytes)
+    if total_bytes < need_bytes:
+        return -4
+
+    for i in range(ARROW_RING_HEADER_BYTES):
+        ring_base[unsafe_offset=i] = 0
+
+    _ring_write_u64(ring_base, 0, ARROW_RING_MAGIC)
+    _ring_write_u32(ring_base, 8, UInt32(2))
+    _ring_write_u32(ring_base, 12, UInt32(capacity_slots))
+    _ring_write_u32(ring_base, 16, UInt32(slot_bytes))
+    _ring_write_u32(ring_base, 20, UInt32(element_dim))
+    fence[Ordering.RELEASE]()
+    return Int32(need_bytes)
+
+
+@export("hgb_mojo_arrow_ring_push_f32")
+def hgb_mojo_arrow_ring_push_f32(
+    ring_base: Pointer[UInt8, MutExternalOrigin],
+    src_array: Pointer[ArrowArray, MutExternalOrigin],
+    seq: UInt64,
+) abi("C") -> Int32:
+    """Locklessly pushes a Float32 Apache Arrow `ArrowArray` vector into the SPSC ring."""
+    if Int(ring_base) == 0 or (Int(ring_base) & 63) != 0:
+        return -1
+    if _ring_read_u64(ring_base, 0) != ARROW_RING_MAGIC:
+        return -2
+
+    var cap = Int(_read_u32_le(ring_base, 12))
+    var slot_bytes = Int(_read_u32_le(ring_base, 16))
+    var elem_dim = Int(_read_u32_le(ring_base, 20))
+    if cap < 2 or (cap & (cap - 1)) != 0 or elem_dim <= 0:
+        return -3
+
+    var s_res = _resolve_f32_arrow_buffer(src_array, Int64(elem_dim), Int64(elem_dim))
+    if s_res.err != 0:
+        return s_res.err
+    if s_res.addr == 0:
+        return -6
+
+    var head = _ring_read_u64(ring_base, 64)
+    fence[Ordering.ACQUIRE]()
+    var tail = _ring_read_u64(ring_base, 96)
+    if head - tail >= UInt64(cap):
+        var dropped = _ring_read_u64(ring_base, 72) + 1
+        _ring_write_u64(ring_base, 72, dropped)
+        return -8
+
+    var slot_idx = Int(head & UInt64(cap - 1))
+    var slot_addr = Int(ring_base) + ARROW_RING_HEADER_BYTES + slot_idx * slot_bytes
+    var slot_u8 = Pointer[UInt8, MutExternalOrigin](unsafe_from_address=slot_addr)
+    var src_f32 = Pointer[Float32, MutExternalOrigin](unsafe_from_address=s_res.addr)
+    var dst_f32 = Pointer[Float32, MutExternalOrigin](
+        unsafe_from_address=slot_addr + ARROW_RING_SLOT_HEADER_BYTES
+    )
+
+    var step2 = SIMD_LANES * 2
+    var i = 0
+    while i + step2 <= elem_dim:
+        var chunk0 = src_f32.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
+        var chunk1 = src_f32.unsafe_offset(i + SIMD_LANES).unsafe_load[width=SIMD_LANES]()
+        dst_f32.unsafe_offset(i).unsafe_store[width=SIMD_LANES](chunk0)
+        dst_f32.unsafe_offset(i + SIMD_LANES).unsafe_store[width=SIMD_LANES](chunk1)
+        i += step2
+    while i + SIMD_LANES <= elem_dim:
+        var chunk = src_f32.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
+        dst_f32.unsafe_offset(i).unsafe_store[width=SIMD_LANES](chunk)
+        i += SIMD_LANES
+    while i < elem_dim:
+        dst_f32[unsafe_offset=i] = src_f32[unsafe_offset=i]
+        i += 1
+
+    var ck = _ring_fnv1a_f32_checksum(dst_f32, elem_dim)
+    _ring_write_u32(slot_u8, 0, UInt32(elem_dim))
+    _ring_write_u32(slot_u8, 4, UInt32(elem_dim * 4))
+    _ring_write_u32(slot_u8, 8, ck)
+    _ring_write_u32(slot_u8, 12, UInt32(1))
+    _ring_write_u64(slot_u8, 16, seq)
+
+    fence[Ordering.RELEASE]()
+    _ring_write_u64(ring_base, 64, head + 1)
+    return 0
+
+
+@export("hgb_mojo_arrow_ring_pop_cosine")
+def hgb_mojo_arrow_ring_pop_cosine(
+    ring_base: Pointer[UInt8, MutExternalOrigin],
+    query_array: Pointer[ArrowArray, MutExternalOrigin],
+    out_scores: Pointer[Float32, MutExternalOrigin],
+    out_seqs: Pointer[UInt64, MutExternalOrigin],
+    max_items: Int32,
+) abi("C") -> Int32:
+    """Locklessly consumes Arrow vectors from the SPSC ring and computes SIMD cosine scores."""
+    if Int(ring_base) == 0 or (Int(ring_base) & 63) != 0 or Int(out_scores) == 0 or max_items <= 0:
+        return -1
+    if _ring_read_u64(ring_base, 0) != ARROW_RING_MAGIC:
+        return -2
+
+    var cap = Int(_read_u32_le(ring_base, 12))
+    var slot_bytes = Int(_read_u32_le(ring_base, 16))
+    var elem_dim = Int(_read_u32_le(ring_base, 20))
+    if cap < 2 or (cap & (cap - 1)) != 0 or elem_dim <= 0:
+        return -3
+
+    var q_res = _resolve_f32_arrow_buffer(query_array, Int64(elem_dim), Int64(elem_dim))
+    if q_res.err != 0:
+        return q_res.err
+    if q_res.addr == 0:
+        return -6
+
+    var q_ptr = Pointer[Float32, MutExternalOrigin](unsafe_from_address=q_res.addr)
+    var q_norm_acc = SIMD[DType.float32, SIMD_LANES](0.0)
+    var i = 0
+    while i + SIMD_LANES <= elem_dim:
+        var qv = q_ptr.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
+        q_norm_acc += qv * qv
+        i += SIMD_LANES
+    var q_norm_sq: Float32 = q_norm_acc.reduce_add()
+    while i < elem_dim:
+        var qs = q_ptr[unsafe_offset=i]
+        q_norm_sq += qs * qs
+        i += 1
+    var q_norm = sqrt(q_norm_sq)
+    if (q_norm - q_norm) != 0.0:
+        return -9
+
+    fence[Ordering.ACQUIRE]()
+    var head = _ring_read_u64(ring_base, 64)
+    var tail = _ring_read_u64(ring_base, 96)
+    if head <= tail:
+        return 0
+
+    var avail = Int(head - tail)
+    var to_pop = avail if avail < Int(max_items) else Int(max_items)
+    var popped = 0
+
+    for k in range(to_pop):
+        var slot_idx = Int((tail + UInt64(k)) & UInt64(cap - 1))
+        var slot_addr = Int(ring_base) + ARROW_RING_HEADER_BYTES + slot_idx * slot_bytes
+        var slot_u8 = Pointer[UInt8, MutExternalOrigin](unsafe_from_address=slot_addr)
+        var slot_dim = Int(_read_u32_le(slot_u8, 0))
+        var stored_ck = _read_u32_le(slot_u8, 8)
+        var seq = _ring_read_u64(slot_u8, 16)
+        if slot_dim != elem_dim:
+            return -10
+
+        var v_ptr = Pointer[Float32, MutExternalOrigin](
+            unsafe_from_address=slot_addr + ARROW_RING_SLOT_HEADER_BYTES
+        )
+        if _ring_fnv1a_f32_checksum(v_ptr, elem_dim) != stored_ck:
+            return -11
+
+        var dot_v0 = SIMD[DType.float32, SIMD_LANES](0.0)
+        var dot_v1 = SIMD[DType.float32, SIMD_LANES](0.0)
+        var v_norm0 = SIMD[DType.float32, SIMD_LANES](0.0)
+        var v_norm1 = SIMD[DType.float32, SIMD_LANES](0.0)
+        var step2 = SIMD_LANES * 2
+        var j = 0
+        while j + step2 <= elem_dim:
+            var qv0 = q_ptr.unsafe_offset(j).unsafe_load[width=SIMD_LANES]()
+            var vv0 = v_ptr.unsafe_offset(j).unsafe_load[width=SIMD_LANES]()
+            var qv1 = q_ptr.unsafe_offset(j + SIMD_LANES).unsafe_load[width=SIMD_LANES]()
+            var vv1 = v_ptr.unsafe_offset(j + SIMD_LANES).unsafe_load[width=SIMD_LANES]()
+            dot_v0 = fma(qv0, vv0, dot_v0)
+            dot_v1 = fma(qv1, vv1, dot_v1)
+            v_norm0 = fma(vv0, vv0, v_norm0)
+            v_norm1 = fma(vv1, vv1, v_norm1)
+            j += step2
+        while j + SIMD_LANES <= elem_dim:
+            var qv = q_ptr.unsafe_offset(j).unsafe_load[width=SIMD_LANES]()
+            var vv = v_ptr.unsafe_offset(j).unsafe_load[width=SIMD_LANES]()
+            dot_v0 = fma(qv, vv, dot_v0)
+            v_norm0 = fma(vv, vv, v_norm0)
+            j += SIMD_LANES
+        var dot: Float32 = (dot_v0 + dot_v1).reduce_add()
+        var v_norm_sq: Float32 = (v_norm0 + v_norm1).reduce_add()
+        while j < elem_dim:
+            var qs = q_ptr[unsafe_offset=j]
+            var vs = v_ptr[unsafe_offset=j]
+            dot += qs * vs
+            v_norm_sq += vs * vs
+            j += 1
+
+        var v_norm = sqrt(v_norm_sq)
+        if (v_norm - v_norm) != 0.0 or (dot - dot) != 0.0:
+            return -9
+        var denom = q_norm * v_norm
+        var score: Float32 = 0.0
+        if denom > COSINE_EPSILON:
+            score = dot / denom
+            if score > 1.0:
+                score = 1.0
+            elif score < -1.0:
+                score = -1.0
+        out_scores[unsafe_offset=k] = score
+        if Int(out_seqs) != 0:
+            out_seqs[unsafe_offset=k] = seq
+        popped += 1
+
+    fence[Ordering.RELEASE]()
+    var total_consumed = _ring_read_u64(ring_base, 104) + UInt64(popped)
+    _ring_write_u64(ring_base, 104, total_consumed)
+    _ring_write_u64(ring_base, 96, tail + UInt64(popped))
+    return Int32(popped)

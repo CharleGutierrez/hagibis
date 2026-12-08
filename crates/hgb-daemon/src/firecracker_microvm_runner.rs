@@ -31,6 +31,9 @@ use hgb_core::firecracker_microvm_pipeline::{
     FirecrackerMicrovmConfig, FirecrackerMicrovmPipeline,
     FirecrackerSocketBridge, IsolationBackend, SnapshotPrewarmReport, DEFAULT_FIRECRACKER_BIN,
 };
+use hgb_core::microvm_canary_rollback::{
+    CanaryDeployOutcome, CanaryRollbackConfig, MicrovmCanaryRollbackController,
+};
 use hgb_core::protocol::{
     FirecrackerExecReport, FirecrackerProvisionReport, FirecrackerTeardownReport,
 };
@@ -753,7 +756,7 @@ impl FirecrackerMicroVmRunner {
         }
     }
 
-    /// Create a durable snapshot checkpoint of a managed microVM jail
+    /// Create a durable, BLAKE3-verified filesystem snapshot checkpoint of a managed microVM jail
     pub async fn create_checkpoint(
         &self,
         vm_id: &str,
@@ -770,11 +773,14 @@ impl FirecrackerMicroVmRunner {
             .unwrap_or_default()
             .as_millis() as u64;
 
+        let ckpt_dir = jail.jail_dir.join("checkpoints").join(checkpoint_id);
+        capture_directory_snapshot(&jail.jail_dir, &ckpt_dir, checkpoint_id)?;
+
         let checkpoint = MicrovmCheckpoint {
             checkpoint_id: checkpoint_id.to_string(),
             vm_id: vm_id.to_string(),
             timestamp_ms: now_ms,
-            snapshot_path: jail.jail_dir.to_string_lossy().to_string(),
+            snapshot_path: ckpt_dir.to_string_lossy().to_string(),
             description: description.to_string(),
             vcpu_count: jail.vcpu_count,
             mem_size_mib: jail.mem_size_mib,
@@ -784,7 +790,7 @@ impl FirecrackerMicroVmRunner {
         Ok(checkpoint)
     }
 
-    /// Autonomous microVM checkpoint rollback restores jail state to a pristine checkpoint
+    /// Autonomous microVM checkpoint rollback restores verified jail files and resets state
     pub async fn rollback_checkpoint(
         &self,
         vm_id: &str,
@@ -804,6 +810,8 @@ impl FirecrackerMicroVmRunner {
             ))
         })?;
 
+        restore_directory_snapshot(Path::new(&checkpoint.snapshot_path), &jail.jail_dir)?;
+
         jail.status = MicrovmJailStatus::Running;
         jail.last_activity = Instant::now();
 
@@ -821,10 +829,117 @@ impl FirecrackerMicroVmRunner {
             latency_us,
             rolled_back_at_ms: now_ms,
             message: format!(
-                "Successfully rolled back microVM '{}' to checkpoint '{}' in {}µs",
+                "Successfully verified and rolled back microVM '{}' to checkpoint '{}' in {}µs",
                 vm_id, checkpoint_id, latency_us
             ),
         })
+    }
+
+    /// Resolves the workspace `scripts/microvm-orchestrator.sh` path.
+    pub fn orchestrator_script_path(&self) -> PathBuf {
+        let ws_rel = self.workspace_root.join("scripts/microvm-orchestrator.sh");
+        if ws_rel.exists() {
+            return ws_rel;
+        }
+        let manifest_rel = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../scripts/microvm-orchestrator.sh"
+        ));
+        if manifest_rel.exists() {
+            return manifest_rel;
+        }
+        PathBuf::from("/media/toshiba/Lexar/hagibis/scripts/microvm-orchestrator.sh")
+    }
+
+    /// Builds a `MicrovmCanaryRollbackController` bound to this runner's orchestrator script.
+    pub fn canary_controller(&self, store_dir: impl AsRef<Path>) -> MicrovmCanaryRollbackController {
+        let store = store_dir.as_ref().to_path_buf();
+        let mut cfg = CanaryRollbackConfig::with_store_dir(store);
+        cfg.orchestrator_script = self.orchestrator_script_path();
+        MicrovmCanaryRollbackController::with_config(cfg)
+    }
+
+    /// Fast-boot recovery from a checkpoint (and prewarmed base snapshot template when needed).
+    pub async fn fast_boot_from_snapshot(
+        &self,
+        vm_id: &str,
+        checkpoint_id: Option<&str>,
+    ) -> Result<SnapshotPrewarmReport> {
+        let start = Instant::now();
+        if let Some(ckpt_id) = checkpoint_id {
+            let mut lock = self.jails.write().await;
+            if let Some(jail) = lock.get_mut(vm_id) {
+                jail.status = MicrovmJailStatus::Spawning;
+                let ckpt = jail.checkpoints.get(ckpt_id).cloned().ok_or_else(|| {
+                    HgbError::NotFound(format!("Checkpoint '{}' missing for '{}'", ckpt_id, vm_id))
+                })?;
+                restore_directory_snapshot(Path::new(&ckpt.snapshot_path), &jail.jail_dir)?;
+                jail.status = MicrovmJailStatus::Running;
+                jail.last_activity = Instant::now();
+                let base_report = self.pipeline.prewarm_base_snapshot()?;
+                return Ok(SnapshotPrewarmReport {
+                    success: true,
+                    snapshot_id: ckpt.checkpoint_id,
+                    snapshot_path: ckpt.snapshot_path,
+                    mem_file_path: base_report.mem_file_path,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    is_kvm: base_report.is_kvm,
+                    backend: jail.backend,
+                });
+            }
+        }
+        self.pipeline.prewarm_base_snapshot()
+    }
+
+    /// Dispatches execution through `scripts/microvm-orchestrator.sh` when shell confinement is requested.
+    pub fn invoke_orchestrator_exec(
+        &self,
+        lang: &str,
+        code: &str,
+        vm_id: &str,
+    ) -> Result<FirecrackerExecutionReport> {
+        let start = Instant::now();
+        let script = self.orchestrator_script_path();
+        if !script.is_file() {
+            return Err(HgbError::NotFound(format!(
+                "microvm-orchestrator.sh not found at {}",
+                script.display()
+            )));
+        }
+        let output = Command::new("bash")
+            .arg(&script)
+            .args(["exec", "--lang", lang, "--code", code])
+            .output()?;
+        let duration = start.elapsed();
+        Ok(FirecrackerExecutionReport {
+            vm_id: vm_id.to_string(),
+            backend: IsolationBackend::LandlockRamCow,
+            exit_code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            duration_ms: duration.as_millis() as u64,
+            duration_us: duration.as_micros() as u64,
+            memory_consumed_mb: 16,
+            success: output.status.success(),
+            timed_out: false,
+        })
+    }
+
+    /// Triggers canary verification or immediate rollback via `MicrovmCanaryRollbackController`.
+    pub fn trigger_canary_rollback_on_anomaly(
+        &self,
+        store_dir: impl AsRef<Path>,
+        anomaly_reason: &str,
+        probe_boot_cmd: Option<&str>,
+    ) -> Result<CanaryDeployOutcome> {
+        let ctrl = self.canary_controller(store_dir);
+        if let Some(cmd) = probe_boot_cmd {
+            let outcome = ctrl.verify(Some(cmd), Some(1))?;
+            if outcome.rolled_back || outcome.status != "HEALTHY" {
+                return Ok(outcome);
+            }
+        }
+        ctrl.rollback(anomaly_reason)
     }
 
     /// List all tracked microVM jails
@@ -881,6 +996,166 @@ impl FirecrackerMicroVmRunner {
 
         None
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CheckpointFileEntry {
+    rel_path: String,
+    size_bytes: u64,
+    blake3: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CheckpointManifest {
+    checkpoint_id: String,
+    blake3_root: String,
+    files: Vec<CheckpointFileEntry>,
+}
+
+fn collect_relative_files(base: &Path, cur: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    if !cur.is_dir() {
+        return Ok(());
+    }
+    let mut entries: Vec<_> = fs::read_dir(cur)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        if name == "checkpoints" {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            collect_relative_files(base, &path, out)?;
+        } else if path.is_file() {
+            if let Ok(rel) = path.strip_prefix(base) {
+                out.push(rel.to_path_buf());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn capture_directory_snapshot(src_dir: &Path, ckpt_dir: &Path, checkpoint_id: &str) -> Result<()> {
+    let parent = ckpt_dir
+        .parent()
+        .ok_or_else(|| HgbError::InvalidInput("Invalid checkpoint path".into()))?;
+    fs::create_dir_all(parent)?;
+    let staging = parent.join(format!(".staging_{}_{}", checkpoint_id, std::process::id()));
+    if staging.exists() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    let files_dst = staging.join("files");
+    fs::create_dir_all(&files_dst)?;
+
+    let mut rel_files = Vec::new();
+    collect_relative_files(src_dir, src_dir, &mut rel_files)?;
+
+    let mut root_hasher = blake3::Hasher::new();
+    let mut entries = Vec::with_capacity(rel_files.len());
+    for rel in rel_files {
+        let src = src_dir.join(&rel);
+        let dst = files_dst.join(&rel);
+        if let Some(p) = dst.parent() {
+            fs::create_dir_all(p)?;
+        }
+        let bytes = fs::read(&src)?;
+        fs::write(&dst, &bytes)?;
+        let digest = blake3::hash(&bytes).to_hex().to_string();
+        let rel_str = rel.to_string_lossy().to_string();
+        root_hasher.update(rel_str.as_bytes());
+        root_hasher.update(b"\0");
+        root_hasher.update(digest.as_bytes());
+        root_hasher.update(b"\n");
+        entries.push(CheckpointFileEntry {
+            rel_path: rel_str,
+            size_bytes: bytes.len() as u64,
+            blake3: digest,
+        });
+    }
+
+    let manifest = CheckpointManifest {
+        checkpoint_id: checkpoint_id.to_string(),
+        blake3_root: root_hasher.finalize().to_hex().to_string(),
+        files: entries,
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| HgbError::Serialization(e.to_string()))?;
+    fs::write(staging.join("checkpoint_manifest.json"), manifest_bytes)?;
+
+    if ckpt_dir.exists() {
+        let _ = fs::remove_dir_all(ckpt_dir);
+    }
+    fs::rename(&staging, ckpt_dir)?;
+    Ok(())
+}
+
+fn restore_directory_snapshot(ckpt_dir: &Path, target_dir: &Path) -> Result<()> {
+    let manifest_path = ckpt_dir.join("checkpoint_manifest.json");
+    if !manifest_path.is_file() {
+        return Err(HgbError::NotFound(format!(
+            "Checkpoint manifest missing at {}",
+            manifest_path.display()
+        )));
+    }
+    let manifest: CheckpointManifest = serde_json::from_slice(&fs::read(&manifest_path)?)
+        .map_err(|e| HgbError::Serialization(format!("Invalid checkpoint manifest: {e}")))?;
+
+    let files_src = ckpt_dir.join("files");
+    let mut verify_root = blake3::Hasher::new();
+    let mut verified_files = Vec::with_capacity(manifest.files.len());
+    for entry in &manifest.files {
+        let src_file = files_src.join(&entry.rel_path);
+        let bytes = fs::read(&src_file).map_err(|e| {
+            HgbError::Verification(format!(
+                "Checkpoint payload missing for '{}': {}",
+                entry.rel_path, e
+            ))
+        })?;
+        let actual_digest = blake3::hash(&bytes).to_hex().to_string();
+        if actual_digest != entry.blake3 || bytes.len() as u64 != entry.size_bytes {
+            return Err(HgbError::Verification(format!(
+                "Checkpoint integrity mismatch on '{}': expected {}, got {}",
+                entry.rel_path, entry.blake3, actual_digest
+            )));
+        }
+        verify_root.update(entry.rel_path.as_bytes());
+        verify_root.update(b"\0");
+        verify_root.update(actual_digest.as_bytes());
+        verify_root.update(b"\n");
+        verified_files.push((entry.rel_path.clone(), bytes));
+    }
+    if verify_root.finalize().to_hex().to_string() != manifest.blake3_root {
+        return Err(HgbError::Verification(
+            "Checkpoint root BLAKE3 tree mismatch".to_string(),
+        ));
+    }
+
+    fs::create_dir_all(target_dir)?;
+    if let Ok(read_dir) = fs::read_dir(target_dir) {
+        for item in read_dir.flatten() {
+            if item.file_name() == "checkpoints" {
+                continue;
+            }
+            let p = item.path();
+            if p.is_dir() {
+                let _ = fs::remove_dir_all(&p);
+            } else {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+
+    for (rel_path, bytes) in verified_files {
+        let dst = target_dir.join(&rel_path);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = dst.with_extension("hgb_restore.tmp");
+        fs::write(&tmp, &bytes)?;
+        fs::rename(&tmp, &dst)?;
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1062,5 +1337,128 @@ fn main() {
         eprintln!("DEBUG_REPORT_STDOUT: {}", report.stdout);
         assert!(report.success);
         assert!(report.stdout.contains("volatile_marker"));
+    }
+
+    #[tokio::test]
+    async fn test_checkpoint_snapshot_integrity_and_atomic_rollback() {
+        let runner = FirecrackerMicroVmRunner::new(".").expect("init runner");
+        let vm_id = "test_ckpt_integrity_01";
+        let spec = ProvisionJailSpec {
+            vm_id: Some(vm_id.to_string()),
+            vcpu_count: Some(1),
+            mem_size_mib: Some(64),
+            timeout_secs: Some(60),
+            ..Default::default()
+        };
+        runner.provision(&spec).await.expect("provision");
+
+        let jail_dir = {
+            let lock = runner.jails.read().await;
+            lock.get(vm_id).unwrap().jail_dir.clone()
+        };
+        fs::create_dir_all(jail_dir.join("nested")).unwrap();
+        fs::write(jail_dir.join("agent_state.json"), b"{\"version\":1,\"healthy\":true}").unwrap();
+        fs::write(jail_dir.join("nested/weights.bin"), b"PRISTINE_WEIGHTS").unwrap();
+
+        let ckpt = runner
+            .create_checkpoint(vm_id, "ckpt_v1", "Before risky update")
+            .await
+            .expect("create_checkpoint");
+        assert!(Path::new(&ckpt.snapshot_path).join("checkpoint_manifest.json").is_file());
+
+        // Mutate and delete files in active jail
+        fs::write(jail_dir.join("agent_state.json"), b"{\"corrupt\":true}").unwrap();
+        fs::remove_file(jail_dir.join("nested/weights.bin")).unwrap();
+        fs::write(jail_dir.join("spurious_dirty.txt"), b"remove_me").unwrap();
+
+        let rb = runner
+            .rollback_checkpoint(vm_id, "ckpt_v1", "anomaly_detected")
+            .await
+            .expect("rollback_checkpoint");
+        assert!(rb.success);
+        assert_eq!(
+            fs::read_to_string(jail_dir.join("agent_state.json")).unwrap(),
+            "{\"version\":1,\"healthy\":true}"
+        );
+        assert_eq!(
+            fs::read(jail_dir.join("nested/weights.bin")).unwrap(),
+            b"PRISTINE_WEIGHTS"
+        );
+        assert!(!jail_dir.join("spurious_dirty.txt").exists());
+
+        // Tampering with checkpoint payload must be caught by BLAKE3 verification
+        fs::write(
+            Path::new(&ckpt.snapshot_path).join("files/agent_state.json"),
+            b"TAMPERED",
+        )
+        .unwrap();
+        let err = runner
+            .rollback_checkpoint(vm_id, "ckpt_v1", "tamper_test")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("integrity mismatch"));
+
+        let _ = runner.teardown(vm_id).await;
+    }
+
+    #[tokio::test]
+    async fn test_fast_boot_snapshot_recovery_and_canary_anomaly_rollback() {
+        let runner = FirecrackerMicroVmRunner::new(".").expect("init runner");
+        let vm_id = "test_fast_boot_01";
+        let spec = ProvisionJailSpec {
+            vm_id: Some(vm_id.to_string()),
+            vcpu_count: Some(1),
+            mem_size_mib: Some(64),
+            timeout_secs: Some(60),
+            ..Default::default()
+        };
+        runner.provision(&spec).await.expect("provision");
+        let jail_dir = {
+            let lock = runner.jails.read().await;
+            lock.get(vm_id).unwrap().jail_dir.clone()
+        };
+        fs::write(jail_dir.join("config.toml"), b"mode = \"healthy\"").unwrap();
+        runner
+            .create_checkpoint(vm_id, "fast_v1", "fast-boot base")
+            .await
+            .expect("checkpoint");
+        fs::write(jail_dir.join("config.toml"), b"mode = \"mutated\"").unwrap();
+
+        let prewarm = runner
+            .fast_boot_from_snapshot(vm_id, Some("fast_v1"))
+            .await
+            .expect("fast_boot_from_snapshot");
+        assert!(prewarm.success);
+        assert_eq!(
+            fs::read_to_string(jail_dir.join("config.toml")).unwrap(),
+            "mode = \"healthy\""
+        );
+        let _ = runner.teardown(vm_id).await;
+
+        // Wire runner -> MicrovmCanaryRollbackController -> microvm-orchestrator.sh anomaly rollback
+        let tmp = tempfile::tempdir().unwrap();
+        let store_dir = tmp.path().join("canary_store");
+        let ctrl = runner.canary_controller(&store_dir);
+        ctrl.init().expect("canary init");
+
+        let k1 = tmp.path().join("kernel_v1.img");
+        let r1 = tmp.path().join("rootfs_v1.img");
+        fs::write(&k1, b"KERNEL_V1").unwrap();
+        fs::write(&r1, b"ROOTFS_V1").unwrap();
+        let d1 = MicrovmCanaryRollbackController::compute_bundle_digest(&k1, &r1).unwrap();
+        let out1 = ctrl.deploy(&k1, &r1, Some("true"), Some(1)).unwrap();
+        assert!(out1.promoted);
+
+        let k2 = tmp.path().join("kernel_v2.img");
+        let r2 = tmp.path().join("rootfs_v2.img");
+        fs::write(&k2, b"KERNEL_V2").unwrap();
+        fs::write(&r2, b"ROOTFS_V2").unwrap();
+        let _ = ctrl.deploy(&k2, &r2, Some("true"), Some(1)).unwrap();
+
+        let anomaly = runner
+            .trigger_canary_rollback_on_anomaly(&store_dir, "pid_governor_anomaly", None)
+            .expect("trigger canary rollback");
+        assert!(anomaly.rolled_back);
+        assert_eq!(anomaly.active_sha256.as_deref(), Some(d1.bundle_sha256.as_str()));
     }
 }

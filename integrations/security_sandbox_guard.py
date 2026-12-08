@@ -18,7 +18,7 @@ import os
 import socket
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 from urllib.parse import urlparse
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -379,3 +379,86 @@ def enforce_agent_capability(
         raise SandboxSecurityError(
             f"Agent capability violation: required '{req}' not in granted {sorted(caps)}"
         )
+
+
+def _find_ebpf_sandbox_object() -> Optional[Path]:
+    env_p = os.environ.get("HGB_EBPF_SANDBOX_OBJECT", "").strip()
+    candidates = [Path(env_p)] if env_p else []
+    repo_root = Path(__file__).resolve().parents[1]
+    candidates.extend(
+        [
+            repo_root / "deploy" / "ebpf" / "hgb_syscall_sandbox.bpf.o",
+            Path("/media/toshiba/Lexar/hagibis/deploy/ebpf/hgb_syscall_sandbox.bpf.o"),
+        ]
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def get_kernel_ebpf_sandbox_status() -> Dict[str, Any]:
+    """Inspects compiled kernel eBPF ELF object + Linux LSM/BPF/seccomp readiness."""
+    import hashlib
+    import struct
+
+    bpf_path = _find_ebpf_sandbox_object()
+    elf_valid = False
+    elf_sha256 = ""
+    e_machine = None
+    if bpf_path is not None:
+        raw = bpf_path.read_bytes()
+        elf_sha256 = hashlib.sha256(raw).hexdigest()
+        if len(raw) >= 64 and raw[:4] == b"\x7fELF" and raw[4] == 2:
+            e_machine = struct.unpack_from("<H", raw, 18)[0]
+            elf_valid = e_machine == 247
+
+    lsms: List[str] = []
+    lsm_path = Path("/sys/kernel/security/lsm")
+    if lsm_path.is_file():
+        lsms = [s.strip() for s in lsm_path.read_text(encoding="utf-8", errors="ignore").split(",") if s.strip()]
+
+    seccomp_line = ""
+    status_path = Path("/proc/self/status")
+    if status_path.is_file():
+        for line in status_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("Seccomp:"):
+                seccomp_line = line.split(":", 1)[1].strip()
+                break
+
+    shim_so = _REPO_ROOT / "scripts" / "execve_shim.so"
+    return {
+        "bpf_object_path": str(bpf_path) if bpf_path else None,
+        "bpf_elf_valid": elf_valid,
+        "bpf_e_machine": e_machine,
+        "bpf_sha256": elf_sha256,
+        "bpf_lsm_active": "bpf" in lsms,
+        "landlock_lsm_active": "landlock" in lsms,
+        "active_lsms": lsms,
+        "seccomp_status": seccomp_line,
+        "execve_shim_so": str(shim_so) if shim_so.is_file() else None,
+    }
+
+
+def build_sandbox_guard_env(
+    existing_env: Optional[Mapping[str, str]] = None,
+    *,
+    enforce_mode: str = "enforce_eperm",
+    deny_imds_ssrf: bool = True,
+    block_net_tools: bool = True,
+    extra_denylist: Sequence[str] = (),
+) -> Dict[str, str]:
+    """Builds unified env vars synchronizing `execve_shim.so` and kernel eBPF/seccomp rules."""
+    env = dict(existing_env or os.environ)
+    env["HGB_EBPF_SANDBOX_MODE"] = enforce_mode
+    env["HGB_EBPF_DENY_IMDS_SSRF"] = "1" if deny_imds_ssrf else "0"
+    env["HGB_SHIM_BLOCK_NET_TOOLS"] = "1" if block_net_tools else "0"
+    env.setdefault("HGB_EBPF_DENIED_SYSCALLS", "101,165,166,175,176,246,272,308,313,320")
+    bpf_obj = _find_ebpf_sandbox_object()
+    if bpf_obj is not None:
+        env["HGB_EBPF_SANDBOX_OBJECT"] = str(bpf_obj)
+    if extra_denylist:
+        cur = [t for t in env.get("HGB_EXEC_DENYLIST", "").split(",") if t.strip()]
+        merged = sorted({*cur, *(str(t).strip() for t in extra_denylist if str(t).strip())})
+        env["HGB_EXEC_DENYLIST"] = ",".join(merged)
+    return env

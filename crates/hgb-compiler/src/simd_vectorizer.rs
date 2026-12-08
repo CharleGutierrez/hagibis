@@ -191,9 +191,16 @@ impl SimdVectorizer {
 // Native SIMD Computational Kernels & Benchmark Routines
 // =========================================================================
 
-/// SIMD-vectorized 32-bit floating point dot product.
+/// SIMD-vectorized 32-bit floating point dot product (AVX2+FMA fast path on x86_64).
 /// Unrolled with 8 independent accumulators to saturate FMA/vector execution units.
 pub fn vector_dot_product_f32(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: CPU feature detection above guarantees AVX2 + FMA instructions are valid.
+            return unsafe { dot_f32_avx2_fma(a, b) };
+        }
+    }
     let len = a.len().min(b.len());
     let mut sum0 = 0.0f32;
     let mut sum1 = 0.0f32;
@@ -220,6 +227,40 @@ pub fn vector_dot_product_f32(a: &[f32], b: &[f32]) -> f32 {
     let mut total = (sum0 + sum1) + (sum2 + sum3) + (sum4 + sum5) + (sum6 + sum7);
     for i in (chunks * 8)..len {
         total += a[i] * b[i];
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_f32_avx2_fma(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let len = a.len().min(b.len());
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= len {
+        let va0 = _mm256_loadu_ps(a.as_ptr().add(i));
+        let vb0 = _mm256_loadu_ps(b.as_ptr().add(i));
+        let va1 = _mm256_loadu_ps(a.as_ptr().add(i + 8));
+        let vb1 = _mm256_loadu_ps(b.as_ptr().add(i + 8));
+        acc0 = _mm256_fmadd_ps(va0, vb0, acc0);
+        acc1 = _mm256_fmadd_ps(va1, vb1, acc1);
+        i += 16;
+    }
+    while i + 8 <= len {
+        let va = _mm256_loadu_ps(a.as_ptr().add(i));
+        let vb = _mm256_loadu_ps(b.as_ptr().add(i));
+        acc0 = _mm256_fmadd_ps(va, vb, acc0);
+        i += 8;
+    }
+    let sum = _mm256_add_ps(acc0, acc1);
+    let mut lanes = [0.0f32; 8];
+    _mm256_storeu_ps(lanes.as_mut_ptr(), sum);
+    let mut total = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]) + (lanes[4] + lanes[5]) + (lanes[6] + lanes[7]);
+    while i < len {
+        total += *a.get_unchecked(i) * *b.get_unchecked(i);
+        i += 1;
     }
     total
 }
@@ -417,13 +458,19 @@ pub fn scalar_matrix_multiply_f32(
     }
 }
 
-/// SIMD-vectorized AST Token Scanner.
+/// SIMD-vectorized AST Token Scanner (32-byte AVX2 `_mm256_cmpeq_epi8` + bitmask extraction).
 /// Scans source text finding offsets of matching delimiter bytes (e.g., whitespace, parentheses).
 pub fn vector_ast_token_scan(source: &[u8], delimiter: u8) -> Vec<usize> {
-    let mut matches = Vec::new();
+    #[cfg(target_arch = "x86_64")]
+    {
+        if source.len() >= 32 && is_x86_feature_detected!("avx2") {
+            // SAFETY: CPU feature detection above guarantees AVX2 support.
+            return unsafe { ast_token_scan_avx2(source, delimiter) };
+        }
+    }
+    let mut matches = Vec::with_capacity(source.len() / 16);
     let len = source.len();
 
-    // 16-byte chunk scanning pattern
     let chunks = len / 16;
     for i in 0..chunks {
         let base = i * 16;
@@ -441,6 +488,34 @@ pub fn vector_ast_token_scan(source: &[u8], delimiter: u8) -> Vec<usize> {
         }
     }
 
+    matches
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn ast_token_scan_avx2(source: &[u8], delimiter: u8) -> Vec<usize> {
+    use std::arch::x86_64::*;
+    let len = source.len();
+    let mut matches = Vec::with_capacity(len / 8);
+    let needle = _mm256_set1_epi8(delimiter as i8);
+    let mut i = 0usize;
+    while i + 32 <= len {
+        let chunk = _mm256_loadu_si256(source.as_ptr().add(i) as *const __m256i);
+        let cmp = _mm256_cmpeq_epi8(chunk, needle);
+        let mut mask = _mm256_movemask_epi8(cmp) as u32;
+        while mask != 0 {
+            let tz = mask.trailing_zeros() as usize;
+            matches.push(i + tz);
+            mask &= mask - 1;
+        }
+        i += 32;
+    }
+    while i < len {
+        if *source.get_unchecked(i) == delimiter {
+            matches.push(i);
+        }
+        i += 1;
+    }
     matches
 }
 
@@ -543,5 +618,20 @@ mod tests {
         let s_matches = scalar_ast_token_scan(text, delimiter);
 
         assert_eq!(v_matches, s_matches);
+    }
+
+    #[test]
+    fn test_large_avx2_ast_token_scan_and_dot_parity() {
+        let large_src = "fn compute_tile(x: f32, y: f32) -> f32 { x * y + 1.0 }\n".repeat(32);
+        let v_matches = vector_ast_token_scan(large_src.as_bytes(), b' ');
+        let s_matches = scalar_ast_token_scan(large_src.as_bytes(), b' ');
+        assert_eq!(v_matches, s_matches);
+        assert!(v_matches.len() > 200);
+
+        let a: Vec<f32> = (0..257).map(|i| ((i as f32) * 0.03).sin()).collect();
+        let b: Vec<f32> = (0..257).map(|i| ((i as f32) * 0.05).cos()).collect();
+        let dv = vector_dot_product_f32(&a, &b);
+        let ds = scalar_dot_product_f32(&a, &b);
+        assert!((dv - ds).abs() < 1e-4, "dot mismatch: {} vs {}", dv, ds);
     }
 }

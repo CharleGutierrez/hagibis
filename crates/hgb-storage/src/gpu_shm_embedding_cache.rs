@@ -8,12 +8,14 @@
 //! - Slashes vector similarity search latency by an order of magnitude for RAG queries and vibe coding.
 
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use memmap2::MmapMut;
 use serde::{Deserialize, Serialize};
 
 use hgb_core::error::{HgbError, Result};
@@ -185,27 +187,85 @@ pub struct GpuShmCacheStats {
     pub shm_backing_path: String,
 }
 
-/// Slot entry holding vector embedding metadata and continuous FP32 buffer
+/// Slot entry holding vector embedding metadata and mmap slot index
 #[derive(Debug, Clone)]
 struct ShmVectorEntry {
+    #[allow(dead_code)]
     fingerprint: [u8; 32],
+    #[allow(dead_code)]
     model_tag: String,
+    slot_index: usize,
     vector: Vec<f32>,
     last_accessed_epoch_ms: u64,
+    #[allow(dead_code)]
     hit_count: u64,
 }
 
-/// High-throughput POSIX shared-memory embedding cache
+type MojoStreamStorageShmCosineFn = unsafe extern "C" fn(
+    shm_base: *const u8,
+    query: *const f32,
+    out_best_slot: *mut i32,
+    out_best_score: *mut f32,
+    out_scores: *mut f32,
+) -> i32;
+
+fn global_mojo_storage_streamer() -> Option<MojoStreamStorageShmCosineFn> {
+    static STREAM_FN: OnceLock<Option<MojoStreamStorageShmCosineFn>> = OnceLock::new();
+    *STREAM_FN.get_or_init(|| {
+        let mut candidates = Vec::new();
+        if let Ok(env_path) = std::env::var("HGB_MOJO_NPU_LIB_PATH") {
+            candidates.push(PathBuf::from(env_path));
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            candidates.push(PathBuf::from(home).join(".local/lib/libhgb_mojo_npu.so"));
+        }
+        candidates.push(PathBuf::from("/var/tmp/hagibis-lexar-target/release/libhgb_mojo_npu.so"));
+        candidates.push(PathBuf::from("/var/tmp/hagibis-target/release/libhgb_mojo_npu.so"));
+        candidates.push(PathBuf::from("/home/toshiba/hagibis/target/release/libhgb_mojo_npu.so"));
+        candidates.push(PathBuf::from("target/release/libhgb_mojo_npu.so"));
+        candidates.push(PathBuf::from("libhgb_mojo_npu.so"));
+
+        for cand in candidates {
+            if let Ok(c_path) = CString::new(cand.to_string_lossy().as_ref()) {
+                unsafe {
+                    let handle = libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+                    if !handle.is_null() {
+                        let sym = libc::dlsym(
+                            handle,
+                            b"hgb_mojo_stream_storage_shm_cosine\0".as_ptr() as *const libc::c_char,
+                        );
+                        if !sym.is_null() {
+                            return Some(std::mem::transmute::<*mut libc::c_void, MojoStreamStorageShmCosineFn>(sym));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    })
+}
+
+/// High-throughput POSIX shared-memory embedding cache backed by real `MmapMut`
 pub struct GpuShmEmbeddingCache {
     shm_path: PathBuf,
     device_info: AcceleratorDeviceInfo,
     vector_dim: usize,
     capacity: usize,
+    slot_stride: usize,
     active_count: AtomicU32,
     total_queries: AtomicU64,
     total_hits: AtomicU64,
     entries: RwLock<HashMap<[u8; 32], ShmVectorEntry>>,
+    free_slots: Mutex<Vec<usize>>,
+    next_slot: Mutex<usize>,
+    shm_mmap: Mutex<MmapMut>,
+    shm_base_ptr_addr: usize,
     shm_file: Mutex<Option<File>>,
+}
+
+#[inline]
+const fn align_up_64(v: usize) -> usize {
+    (v + 63) & !63
 }
 
 impl GpuShmEmbeddingCache {
@@ -243,20 +303,37 @@ impl GpuShmEmbeddingCache {
             }
         }
 
-        // Calculate required allocation size: header (128 bytes) + slots * (64 + vector_dim * 4)
-        let slot_size = CACHELINE_ALIGNMENT_BYTES + vector_dim * std::mem::size_of::<f32>();
-        let total_file_size = 128 + capacity * slot_size;
+        // Calculate required allocation size: header (128 bytes) + slots * align_up_64(64 + vector_dim * 4)
+        let slot_stride = align_up_64(CACHELINE_ALIGNMENT_BYTES + vector_dim * std::mem::size_of::<f32>());
+        let total_file_size = 128 + capacity * slot_stride;
         let _ = file.set_len(total_file_size as u64);
+
+        let mut mmap = unsafe {
+            MmapMut::map_mut(&file)
+                .map_err(|e| HgbError::Storage(format!("Failed to mmap SHM cache {:?}: {}", shm_path, e)))?
+        };
+        mmap[0..8].copy_from_slice(&GPU_EMBD_SHM_MAGIC.to_le_bytes());
+        mmap[8..12].copy_from_slice(&GPU_EMBD_SHM_VERSION.to_le_bytes());
+        mmap[12..16].copy_from_slice(&(vector_dim as u32).to_le_bytes());
+        mmap[16..20].copy_from_slice(&(capacity as u32).to_le_bytes());
+        mmap[20..24].copy_from_slice(&(slot_stride as u32).to_le_bytes());
+        mmap[24..28].copy_from_slice(&0u32.to_le_bytes());
+        let shm_base_ptr_addr = mmap.as_ptr() as usize;
 
         Ok(Self {
             shm_path,
             device_info,
             vector_dim,
             capacity,
+            slot_stride,
             active_count: AtomicU32::new(0),
             total_queries: AtomicU64::new(0),
             total_hits: AtomicU64::new(0),
             entries: RwLock::new(HashMap::with_capacity(capacity)),
+            free_slots: Mutex::new(Vec::new()),
+            next_slot: Mutex::new(0),
+            shm_mmap: Mutex::new(mmap),
+            shm_base_ptr_addr,
             shm_file: Mutex::new(Some(file)),
         })
     }
@@ -312,12 +389,56 @@ impl GpuShmEmbeddingCache {
 
         let mut map = self.entries.write().unwrap();
 
+        let reused_slot = if let Some(existing) = map.get(&fp) {
+            Some(existing.slot_index)
+        } else {
+            None
+        };
+
         // Evict oldest if capacity is reached
+        let mut evicted_slot: Option<usize> = None;
         if map.len() >= self.capacity && !map.contains_key(&fp) {
-            if let Some((&oldest_fp, _)) = map.iter().min_by_key(|(_, v)| v.last_accessed_epoch_ms) {
+            if let Some((&oldest_fp, oldest_entry)) =
+                map.iter().min_by_key(|(_, v)| v.last_accessed_epoch_ms)
+            {
+                evicted_slot = Some(oldest_entry.slot_index);
                 map.remove(&oldest_fp);
                 self.active_count.fetch_sub(1, Ordering::Relaxed);
             }
+        }
+
+        let slot_index = if let Some(s) = reused_slot.or(evicted_slot) {
+            s
+        } else if let Some(s) = self.free_slots.lock().unwrap().pop() {
+            s
+        } else {
+            let mut next = self.next_slot.lock().unwrap();
+            let idx = *next;
+            *next += 1;
+            idx.min(self.capacity.saturating_sub(1))
+        };
+
+        // Zero-copy direct write into 64-byte cache-aligned mmap slot
+        {
+            let mut mmap = self.shm_mmap.lock().unwrap();
+            let slot_off = 128 + slot_index * self.slot_stride;
+            if slot_off + self.slot_stride <= mmap.len() {
+                mmap[slot_off..slot_off + 32].copy_from_slice(&fp);
+                mmap[slot_off + 32..slot_off + 36].copy_from_slice(&1u32.to_le_bytes());
+                mmap[slot_off + 36..slot_off + 40]
+                    .copy_from_slice(&(self.vector_dim as u32).to_le_bytes());
+                mmap[slot_off + 40..slot_off + 48].copy_from_slice(&now_ms.to_le_bytes());
+                let data_off = slot_off + CACHELINE_ALIGNMENT_BYTES;
+                let vec_bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        vector.as_ptr() as *const u8,
+                        vector.len() * std::mem::size_of::<f32>(),
+                    )
+                };
+                mmap[data_off..data_off + vec_bytes.len()].copy_from_slice(vec_bytes);
+            }
+            let active_next = if reused_slot.is_some() { map.len() } else { map.len() + 1 };
+            mmap[24..28].copy_from_slice(&(active_next as u32).to_le_bytes());
         }
 
         map.insert(
@@ -325,6 +446,7 @@ impl GpuShmEmbeddingCache {
             ShmVectorEntry {
                 fingerprint: fp,
                 model_tag: model_tag.to_string(),
+                slot_index,
                 vector: vector.to_vec(),
                 last_accessed_epoch_ms: now_ms,
                 hit_count: 1,
@@ -379,6 +501,101 @@ impl GpuShmEmbeddingCache {
         scores.truncate(top_k);
 
         Ok(scores)
+    }
+
+    /// Returns `(mmap_base_ptr_addr, capacity, slot_stride_bytes, vector_dim)` for direct FFI consumers.
+    pub fn shm_mmap_descriptor(&self) -> (usize, usize, usize, usize) {
+        (
+            self.shm_base_ptr_addr,
+            self.capacity,
+            self.slot_stride,
+            self.vector_dim,
+        )
+    }
+
+    /// Returns the 64-byte aligned SHM slot index for a cached `(text, model_tag)` entry without cloning.
+    pub fn get_slot_index(&self, text: &str, model_tag: &str) -> Option<usize> {
+        let fp = Self::compute_fingerprint(text, model_tag);
+        let map = self.entries.read().unwrap();
+        map.get(&fp).map(|e| e.slot_index)
+    }
+
+    /// Zero-copy streaming from `hgb-storage` `/dev/shm` mmap directly to Mojo SIMD execution units
+    /// (`hgb_mojo_stream_storage_shm_cosine`), returning `(top_slots_with_scores, executed_with_mojo)`.
+    pub fn stream_to_execution_zero_copy(
+        &self,
+        query: &[f32],
+        top_k: usize,
+    ) -> Result<(Vec<(usize, f32)>, bool)> {
+        if query.len() != self.vector_dim {
+            return Err(HgbError::Storage(format!(
+                "Query vector dimension mismatch: expected {}, got {}",
+                self.vector_dim,
+                query.len()
+            )));
+        }
+        if self.capacity == 0 || top_k == 0 {
+            return Ok((Vec::new(), false));
+        }
+
+        let mmap = self.shm_mmap.lock().unwrap();
+        let mut all_scores = vec![-2.0f32; self.capacity];
+        let mut best_slot: i32 = -1;
+        let mut best_score: f32 = 0.0;
+        let mut executed_with_mojo = false;
+
+        if let Some(stream_fn) = global_mojo_storage_streamer() {
+            let rc = unsafe {
+                stream_fn(
+                    mmap.as_ptr(),
+                    query.as_ptr(),
+                    &mut best_slot,
+                    &mut best_score,
+                    all_scores.as_mut_ptr(),
+                )
+            };
+            if rc >= 0 {
+                executed_with_mojo = true;
+            }
+        }
+
+        if !executed_with_mojo {
+            let q_norm = query.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if q_norm > 1e-12 {
+                for s in 0..self.capacity {
+                    let slot_off = 128 + s * self.slot_stride;
+                    if slot_off + self.slot_stride > mmap.len() {
+                        break;
+                    }
+                    let valid = u32::from_le_bytes(mmap[slot_off + 32..slot_off + 36].try_into().unwrap());
+                    if valid == 1 {
+                        let data_off = slot_off + CACHELINE_ALIGNMENT_BYTES;
+                        let vec_slice = unsafe {
+                            std::slice::from_raw_parts(
+                                mmap.as_ptr().add(data_off) as *const f32,
+                                self.vector_dim,
+                            )
+                        };
+                        let dot = simd_dot_product_unrolled(query, vec_slice);
+                        let v_norm = vec_slice.iter().map(|x| x * x).sum::<f32>().sqrt();
+                        all_scores[s] = if v_norm > 1e-12 {
+                            (dot / (q_norm * v_norm)).clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+            }
+        }
+
+        let mut ranked: Vec<(usize, f32)> = all_scores
+            .into_iter()
+            .enumerate()
+            .filter(|(_, sc)| *sc > -1.5)
+            .collect();
+        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        ranked.truncate(top_k);
+        Ok((ranked, executed_with_mojo))
     }
 
     /// Execute or retrieve embedding with seamless fallback closure
@@ -548,6 +765,34 @@ mod tests {
         };
 
         assert!(!shm_path.exists(), "SHM file must be unlinked upon GpuShmEmbeddingCache drop");
+    }
+
+    #[test]
+    fn test_zero_copy_mmap_storage_to_execution_stream() {
+        let session_id = format!("zc_stream_{}", uuid::Uuid::new_v4().simple());
+        let cache = GpuShmEmbeddingCache::new(&session_id, 64, 16).unwrap();
+
+        let (base_addr, cap, stride, dim) = cache.shm_mmap_descriptor();
+        assert_ne!(base_addr, 0);
+        assert_eq!(cap, 16);
+        assert_eq!(dim, 64);
+        assert_eq!(stride % 64, 0);
+
+        let v0: Vec<f32> = (0..64).map(|i| if i % 2 == 0 { 1.0 } else { 0.0 }).collect();
+        let v1: Vec<f32> = (0..64).map(|i| if i % 2 == 1 { 1.0 } else { 0.0 }).collect();
+        cache.insert("even-pattern", "mojo-v2", &v0).unwrap();
+        cache.insert("odd-pattern", "mojo-v2", &v1).unwrap();
+
+        let even_slot = cache.get_slot_index("even-pattern", "mojo-v2").unwrap();
+        let odd_slot = cache.get_slot_index("odd-pattern", "mojo-v2").unwrap();
+        assert_ne!(even_slot, odd_slot);
+
+        let (ranked, _used_mojo) = cache.stream_to_execution_zero_copy(&v1, 2).unwrap();
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].0, odd_slot);
+        assert!((ranked[0].1 - 1.0).abs() < 1e-4);
+        assert_eq!(ranked[1].0, even_slot);
+        assert!(ranked[1].1.abs() < 1e-4);
     }
 }
 

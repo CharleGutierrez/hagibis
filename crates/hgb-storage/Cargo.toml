@@ -6,9 +6,9 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
-hgb-core = { path = "../hgb-core" }
-hgb-wasm-kernel = { path = "../hgb-wasm-kernel" }
-wasmtime = "18.0"
+hgb-core = { workspace = true }
+hgb-wasm-kernel = { workspace = true }
+wasmtime = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -19,14 +19,14 @@ memmap2 = { workspace = true }
 chrono = { workspace = true }
 regex = { workspace = true }
 sha2 = { workspace = true }
-hmac = "0.12"
-hex = "0.4.3"
-uuid = { version = "1.0", features = ["v4", "serde"] }
-libc = "0.2"
+hmac = { workspace = true }
+hex = { workspace = true }
+uuid = { workspace = true, features = ["serde"] }
+libc = { workspace = true }
 zstd = "0.11"
-flate2 = "1.0"
+flate2 = { workspace = true }
 crc32fast = "1.3"
 
 [dev-dependencies]
-wat = { path = "../wat" }
-tempfile = "3.10"
+wat = { workspace = true }
+tempfile = { workspace = true }

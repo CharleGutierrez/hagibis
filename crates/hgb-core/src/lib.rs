@@ -2090,6 +2090,13 @@ pub use ebpf_kernel_probe_loader::{
     EbpfProgramSpec, KernelAnomalyKind,
 };
 
+pub mod ebpf_syscall_sandbox;
+pub use ebpf_syscall_sandbox::{
+    install_process_seccomp_bpf, probe_kernel_ebpf_capabilities, verify_bpf_elf_object,
+    BpfElfVerificationReport, EbpfEnforcementMode, EbpfSyscallPolicy, EbpfSyscallSandbox,
+    KernelEbpfCapabilityProbe, ELF_EM_BPF,
+};
+
 // Power Upgrade 2: Zig-WASM Kernel Live Hot-Patcher
 pub mod wasm_live_hotpatcher;
 pub use wasm_live_hotpatcher::{

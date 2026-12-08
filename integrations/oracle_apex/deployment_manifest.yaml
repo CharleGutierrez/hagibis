@@ -1,0 +1,59 @@
+apiVersion: hagibis.io/v2
+kind: OracleApexDeploymentManifest
+metadata:
+  name: hagibis-oracle-apex-23ai-ords
+  version: 2.0.0
+  description: Automated idempotent deployment pipeline for Oracle ADB 23ai schema, PL/SQL governance packages, APEX Cockpit app f100, and ORDS REST modules.
+spec:
+  targetDatabase: Oracle Autonomous Database 23ai / Oracle 23ai Free
+  schema: HAGIBIS
+  ordsBasePath: /ords/hagibis/v1
+  openapiSpec: integrations/oracle_apex/openapi_ords.yaml
+  connectorOpenapiSpec: integrations/power_platform/connectors/oracle_apex_ords_openapi.yaml
+  deploymentStages:
+    - stage: 1-ddl-schema
+      order: 1
+      tool: sqlcl
+      scripts:
+        - integrations/oracle_apex/sql/hagibis_schema.sql
+        - integrations/oracle_apex/sql/01_hagibis_23ai_vector_schema.sql
+    - stage: 2-plsql-packages
+      order: 2
+      tool: sqlcl
+      scripts:
+        - integrations/oracle_apex/plsql/hagibis_bridge_pkg.sql
+        - integrations/oracle_apex/plsql/pkg_hagibis_bridge.sql
+        - integrations/oracle_apex/plsql/hgb_autonomous_apex_pkg.sql
+        - integrations/oracle_apex/plsql/hgb_power_platform_pkg.sql
+    - stage: 3-ords-modules
+      order: 3
+      tool: sqlcl
+      scripts:
+        - integrations/oracle_apex/ords/hagibis_ords_mapping.sql
+        - integrations/oracle_apex/ords/hagibis_ords_rest_module.sql
+        - integrations/oracle_apex/ords/hagibis_ords_otel_sink.sql
+        - integrations/oracle_apex/ords/hagibis_ords_power_platform_bridge.sql
+    - stage: 4-apex-application
+      order: 4
+      tool: apex_install
+      scripts:
+        - integrations/oracle_apex/apex_app/f100_hagibis_command_center.sql
+        - integrations/oracle_apex/apex_app/f100_hagibis_enterprise_control_plane.sql
+        - integrations/oracle_apex/apex_app/hagibis_cockpit_page.sql
+    - stage: 5-daemon-otel-sink
+      order: 5
+      runtime: hgb-otel
+      command: "hgb-otel --apex-url ${HGB_ORACLE_ORDS_URL} --spool-dir /home/toshiba/.hgb/otel_sinks --interval-ms 5000"
+  requiredSecrets:
+    - HGB_ORACLE_ORDS_URL
+    - HGB_ORACLE_ORDS_TOKEN
+    - HGB_ORACLE_HMAC_SECRET
+  healthChecks:
+    - name: ords_telemetry_probe
+      method: GET
+      path: /telemetry/?limit=1
+      expectedStatus: 200
+    - name: otel_batch_ingest_probe
+      method: POST
+      path: /otel/metrics
+      expectedStatus: 202

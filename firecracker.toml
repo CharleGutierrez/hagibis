@@ -17,10 +17,13 @@ snapshot_path = "/dev/shm/hgb_microvm_snapshots/base_template.snap"
 mem_file_path = "/dev/shm/hgb_microvm_snapshots/base_template.mem"
 resume_engine = "snapshot_resume"
 enable_diff = true
-instant_spinup_target_ms = 10
+cow_snapshot_enabled = true
+instant_spinup_target_ms = 4
+cold_start_budget_ms = 5
 
 [landlock_fallback]
 enabled = true
 ram_cow_base = "/dev/shm"
 isolation_level = "strict"
+ebpf_cgroup_enforced = true
 

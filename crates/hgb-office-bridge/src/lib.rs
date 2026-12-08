@@ -25,7 +25,7 @@ use protocol_handler::DesktopLauncher;
 use resilience_queue::OfficeResilienceQueue;
 use storage_sync::OfficeStorageHook;
 use telemetry_governor::OfficeTelemetryGovernor;
-use wit_parser::{Resolve, UnresolvedPackage, WorldItem};
+use wit_parser::{Resolve, SizeAlign, UnresolvedPackage, WorldItem};
 
 pub use graph_client::{resolve_document_conflict, OfficeGraphClient, OfficeGraphConfig};
 pub use oss_drivers::*;
@@ -48,6 +48,8 @@ pub fn validate_office_wit_source(wit_source: &str) -> OfficeResult<OfficeWitVal
     let pkg_id = resolve
         .push(unresolved)
         .map_err(|e| OfficeBridgeError::WitValidation(format!("resolve error: {:?}", e)))?;
+    let mut sizes = SizeAlign::default();
+    sizes.fill(&resolve);
 
     let pkg = &resolve.packages[pkg_id];
     let package_name = format!("{}", pkg.name);

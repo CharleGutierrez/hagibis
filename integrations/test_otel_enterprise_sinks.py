@@ -480,6 +480,81 @@ class TestOtelEnterpriseSinks(unittest.TestCase):
             hgbd_srv.shutdown()
             hgbd_srv.server_close()
 
+    def test_v2_async_export_queue_and_nonblocking_collector(self) -> None:
+        ords_state = RecorderState(SHARED_SECRET, expected_bearer=APEX_BEARER_TOKEN)
+        ords_srv, _, ords_port = make_receiver_server(ords_state)
+        collector = OtelHardwareCollector(HardwareCollectorConfig(sample_cache_ttl_ms=500.0))
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                jsonl_path = tmp / "async_otel.jsonl"
+                s1 = collector.collect_hardware_sample_nonblocking(include_hgbd=False)
+                s2 = collector.collect_hardware_sample_nonblocking(include_hgbd=False)
+                self.assertEqual(s1.timestamp_unix_nano, s2.timestamp_unix_nano)
+
+                daemon = OtelSinkDaemon(
+                    OtelSinkDaemonConfig(
+                        apex_url=f"http://127.0.0.1:{ords_port}",
+                        apex_token=APEX_BEARER_TOKEN,
+                        hmac_secret=SHARED_SECRET,
+                        spool_dir=tmp / "async_spool",
+                        jsonl_sink=jsonl_path,
+                        async_export=True,
+                        hardware_cache_ttl_ms=500.0,
+                    )
+                )
+                try:
+                    t0 = time.monotonic()
+                    res = daemon.emit_oss_office_span(
+                        software="libreoffice",
+                        category="headless_cli_uno",
+                        operation="async_probe",
+                        document_id="doc-async-v2",
+                        duration_ms=1.2,
+                    )
+                    ev = daemon.collector.build_node_health_event(sample=s1)
+                    self.assertTrue(daemon.enqueue_event(ev, write_jsonl=True))
+                    elapsed_ms = (time.monotonic() - t0) * 1000.0
+                    self.assertLess(elapsed_ms, 500.0)
+                    self.assertTrue(res["queued_async"])
+                    remaining = daemon.flush_async(timeout_secs=3.0)
+                    self.assertEqual(remaining, 0)
+                    stats = daemon.async_stats()
+                    self.assertEqual(stats["enqueued"], 2)
+                    self.assertEqual(stats["exported"], 2)
+                    self.assertEqual(stats["dropped"], 0)
+                    self.assertEqual(len(ords_state.by_path("/ords/hagibis/v1/otel/oss-office-events")), 1)
+                    self.assertEqual(len(ords_state.by_path("/ords/hagibis/v1/otel/metrics")), 1)
+                    self.assertEqual(len(jsonl_path.read_text(encoding="utf-8").splitlines()), 1)
+                finally:
+                    daemon.close()
+        finally:
+            ords_srv.shutdown()
+            ords_srv.server_close()
+
+    def test_v2_inference_percentiles_and_token_throughput_telemetry(self) -> None:
+        collector = OtelHardwareCollector(HardwareCollectorConfig(sample_cache_ttl_ms=0.0))
+        for lat_ms, toks in ((1.2, 32), (2.4, 64), (3.1, 48), (4.8, 96), (9.5, 128)):
+            collector.record_inference_latency(lat_ms, tokens_generated=toks)
+        sample = collector.collect_hardware_sample(include_hgbd=False, max_cache_age_ms=0.0)
+        self.assertEqual(sample.inference_sample_count, 5)
+        self.assertEqual(sample.inference_total_tokens, 368)
+        self.assertGreater(sample.inference_p50_ms, 0.0)
+        self.assertGreaterEqual(sample.inference_p95_ms, sample.inference_p50_ms)
+        self.assertGreaterEqual(sample.inference_p99_ms, sample.inference_p95_ms)
+        self.assertGreater(sample.inference_tokens_per_sec, 100.0)
+
+        otlp = sample.to_otlp_resource_metrics()
+        metric_names = {m["name"] for m in otlp["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]}
+        self.assertIn("hagibis.inference.latency.p99_ms", metric_names)
+        self.assertIn("hagibis.inference.tokens_per_sec", metric_names)
+        self.assertIn("hagibis.inference.tokens_total", metric_names)
+
+        fb = collector.evaluate_cognitive_governor_feedback(sample)
+        self.assertIn("action", fb)
+        self.assertAlmostEqual(fb["npu_weight"] + fb["igpu_weight"] + fb["cpu_weight"], 1.0, places=5)
+        self.assertEqual(fb["observed"]["inference_p99_ms"], sample.inference_p99_ms)
+
 
 if __name__ == "__main__":
     unittest.main()

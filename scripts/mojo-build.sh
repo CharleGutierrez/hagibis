@@ -91,6 +91,7 @@ AST_WEIGHTS_SRC="${MOJO_DIR}/kernels/ast_weight_compiler.mojo"
 GOV_SRC="${MOJO_DIR}/governance/pid_adaptive_governor.mojo"
 ARROW_SRC="${MOJO_DIR}/ipc/arrow_flatbuffers_bridge.mojo"
 POWER_APEX_SRC="${MOJO_DIR}/kernels/power_apex_bridge_kernel.mojo"
+NPU_C_SRC="${MOJO_DIR}/npu/libhgb_mojo_npu.c"
 
 if [ ! -f "${NPU_SRC}" ]; then
     log_err "NPU tensor router source missing at: ${NPU_SRC}"
@@ -188,6 +189,19 @@ if [ -f "${POWER_APEX_SRC}" ]; then
     log_ok "Successfully compiled libhgb_mojo_power_apex.so ($(stat -c%s "${TMP_POWER_APEX_SO}") bytes)"
 fi
 
+TMP_NPU_C_SO="${BUILD_TMP}/libhgb_mojo_npu_c.so"
+if [ -f "${NPU_C_SRC}" ]; then
+    log_section "Compiling libhgb_mojo_npu_c.so (CUDA/ROCm/NPU/AVX2 C-FFI)"
+    CC_BIN="$(command -v gcc 2>/dev/null || command -v clang 2>/dev/null || command -v cc 2>/dev/null || true)"
+    if [ -n "${CC_BIN}" ]; then
+        "${CC_BIN}" -O3 -mavx2 -mfma -fPIC -shared -Wall -Wextra -Werror \
+            -I "${MOJO_DIR}/include" "${NPU_C_SRC}" -o "${TMP_NPU_C_SO}" -ldl -lm
+        log_ok "Successfully compiled libhgb_mojo_npu_c.so ($(stat -c%s "${TMP_NPU_C_SO}") bytes)"
+    else
+        log_warn "No C compiler found; skipping libhgb_mojo_npu_c.so"
+    fi
+fi
+
 # ------------------------------------------------------------------------------
 # 3. Distribute to target directories
 # ------------------------------------------------------------------------------
@@ -220,6 +234,10 @@ for dest in "${DEST_DIRS[@]}"; do
             cp -f "${TMP_POWER_APEX_SO}" "${dest}/libhgb_mojo_power_apex.so"
             chmod 755 "${dest}/libhgb_mojo_power_apex.so"
         fi
+        if [ -f "${TMP_NPU_C_SO}" ]; then
+            cp -f "${TMP_NPU_C_SO}" "${dest}/libhgb_mojo_npu_c.so"
+            chmod 755 "${dest}/libhgb_mojo_npu_c.so"
+        fi
         log_ok "Installed into: ${dest}"
     else
         log_warn "Target directory unwritable or inaccessible: ${dest}"
@@ -230,14 +248,21 @@ done
 # 4. Verify C-ABI symbols
 # ------------------------------------------------------------------------------
 log_section "Validating Exported C-ABI Symbols via Python FFI"
-python3 - <<EOF
+HGB_MOJO_VERIFY_DIR="${TARGET_DIR}" python3 - <<'EOF'
 import ctypes
+import os
 import sys
 
-verification_targets = [
+verification_targets = []
+for cand in (
+    os.environ.get("HGB_MOJO_VERIFY_DIR", ""),
+    os.path.expanduser("~/.local/lib"),
+    "/var/tmp/hagibis-lexar-target/release",
     "/var/tmp/hagibis-target/release",
-    "/home/toshiba/hagibis/target/release"
-]
+    "/home/toshiba/hagibis/target/release",
+):
+    if cand and os.path.isdir(cand) and cand not in verification_targets:
+        verification_targets.append(cand)
 
 all_ok = True
 for target in verification_targets:
@@ -250,6 +275,8 @@ for target in verification_targets:
         assert hasattr(npu, "hgb_mojo_compact_ast_vectors"), "Missing hgb_mojo_compact_ast_vectors"
         assert hasattr(npu, "hgb_mojo_thermal_batch_threshold"), "Missing hgb_mojo_thermal_batch_threshold"
         assert hasattr(npu, "hgb_mojo_route_tensor_batch"), "Missing hgb_mojo_route_tensor_batch"
+        assert hasattr(npu, "hgb_mojo_route_tensor_watts_optimal"), "Missing hgb_mojo_route_tensor_watts_optimal"
+        assert hasattr(npu, "hgb_mojo_stream_storage_shm_cosine"), "Missing hgb_mojo_stream_storage_shm_cosine"
         assert hasattr(npu, "hgb_mojo_compile_ast_weights"), "Missing hgb_mojo_compile_ast_weights"
         assert hasattr(npu, "hgb_mojo_eval_weight_tensor_healing"), "Missing hgb_mojo_eval_weight_tensor_healing"
         assert hasattr(npu, "hgb_mojo_quantized_match_top_k"), "Missing hgb_mojo_quantized_match_top_k"
@@ -257,20 +284,36 @@ for target in verification_targets:
         
         gov = ctypes.CDLL(gov_so)
         assert hasattr(gov, "hgb_mojo_pid_hysteresis_step"), "Missing hgb_mojo_pid_hysteresis_step"
+        assert hasattr(gov, "hgb_mojo_balance_heterogeneous_tensor"), "Missing hgb_mojo_balance_heterogeneous_tensor"
         assert hasattr(gov, "hgb_mojo_spsc_ring_drain"), "Missing hgb_mojo_spsc_ring_drain"
         assert hasattr(gov, "hgb_mojo_pid_get_state"), "Missing hgb_mojo_pid_get_state"
         assert hasattr(gov, "hgb_mojo_pid_reset"), "Missing hgb_mojo_pid_reset"
         assert hasattr(gov, "hgb_mojo_security_anomaly_step"), "Missing hgb_mojo_security_anomaly_step"
+        ast_so = f"{target}/libhgb_mojo_ast_weights.so"
+        ast_lib = ctypes.CDLL(ast_so)
+        assert hasattr(ast_lib, "hgb_mojo_ast_weights_compile_mmap_v2"), "Missing hgb_mojo_ast_weights_compile_mmap_v2"
+        assert hasattr(ast_lib, "hgb_mojo_ast_weights_attach_mmap_v2"), "Missing hgb_mojo_ast_weights_attach_mmap_v2"
+        assert hasattr(ast_lib, "hgb_mojo_ast_weights_compile_int4_packed"), "Missing hgb_mojo_ast_weights_compile_int4_packed"
+        assert hasattr(ast_lib, "hgb_mojo_eval_int4_packed_cosine"), "Missing hgb_mojo_eval_int4_packed_cosine"
         arrow_so = f"{target}/libhgb_mojo_arrow_ipc.so"
         arrow = ctypes.CDLL(arrow_so)
         assert hasattr(arrow, "hgb_mojo_arrow_cosine_batch"), "Missing hgb_mojo_arrow_cosine_batch"
         assert hasattr(arrow, "hgb_mojo_arrow_int8_dequant_dot"), "Missing hgb_mojo_arrow_int8_dequant_dot"
         assert hasattr(arrow, "hgb_mojo_flatbuf_verify_and_sum_f32"), "Missing hgb_mojo_flatbuf_verify_and_sum_f32"
+        assert hasattr(arrow, "hgb_mojo_arrow_ring_init"), "Missing hgb_mojo_arrow_ring_init"
+        assert hasattr(arrow, "hgb_mojo_arrow_ring_push_f32"), "Missing hgb_mojo_arrow_ring_push_f32"
+        assert hasattr(arrow, "hgb_mojo_arrow_ring_pop_cosine"), "Missing hgb_mojo_arrow_ring_pop_cosine"
         power_apex_so = f"{target}/libhgb_mojo_power_apex.so"
         pa = ctypes.CDLL(power_apex_so)
         assert hasattr(pa, "hgb_mojo_apex_fibonacci_backoff_ms"), "Missing hgb_mojo_apex_fibonacci_backoff_ms"
         assert hasattr(pa, "hgb_mojo_apex_batch_latency_stats"), "Missing hgb_mojo_apex_batch_latency_stats"
         assert hasattr(pa, "hgb_mojo_apex_partition_health_score"), "Missing hgb_mojo_apex_partition_health_score"
+        npu_c_so = f"{target}/libhgb_mojo_npu_c.so"
+        if os.path.isfile(npu_c_so):
+            npu_c = ctypes.CDLL(npu_c_so)
+            assert hasattr(npu_c, "hgb_mojo_probe_accelerator_backends"), "Missing hgb_mojo_probe_accelerator_backends"
+            assert hasattr(npu_c, "hgb_mojo_dispatch_tensor_arrow_shm"), "Missing hgb_mojo_dispatch_tensor_arrow_shm"
+            assert hasattr(npu_c, "hgb_mojo_canonical_abi_cosine_zero_copy"), "Missing hgb_mojo_canonical_abi_cosine_zero_copy"
         print(f"✔ [C-ABI OK] All symbols verified in {target}")
     except Exception as err:
         print(f"✖ [C-ABI FAIL] Verification failure in {target}: {err}", file=sys.stderr)

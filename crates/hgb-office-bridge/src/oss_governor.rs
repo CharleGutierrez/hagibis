@@ -10,7 +10,7 @@ use hgb_wasm_kernel::dynamic_capability_manager::DynamicCapabilityManager;
 use hgb_wasm_kernel::multitenant_component_sandbox::{
     MultiTenantComponentSandbox, TenantSandboxPolicy,
 };
-use wit_parser::{Resolve, UnresolvedPackage, WorldItem};
+use wit_parser::{Resolve, SizeAlign, UnresolvedPackage, WorldItem};
 
 use crate::oss_traits::{
     DriverCategory, OssOfficeSoftware, OssResourceBudgetDecision, OssWitValidationReport,
@@ -73,6 +73,8 @@ pub fn validate_oss_office_wit_contract() -> OfficeResult<OssWitValidationReport
     let pkg_id = resolve.push(unresolved).map_err(|e| {
         OfficeBridgeError::WitValidation(format!("OSS WIT resolve error: {:?}", e))
     })?;
+    let mut sizes = SizeAlign::default();
+    sizes.fill(&resolve);
 
     let pkg = &resolve.packages[pkg_id];
     let package_name = format!("{}", pkg.name);

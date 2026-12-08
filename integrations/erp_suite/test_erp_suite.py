@@ -37,9 +37,12 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from integrations.erp_suite import (  # noqa: E402
+    BidirectionalSyncReport,
     CB_PERM_CRYPTOLOCKED,
     Dynamics365Connector,
     ErpCircuitGovernor,
+    ErpConflictError,
+    ErpConflictPolicy,
     ErpConnectorConfig,
     ErpNextConnector,
     ErpProvider,
@@ -53,6 +56,7 @@ from integrations.erp_suite import (  # noqa: E402
     WasmErpConnectorRuntime,
     BaseErpAdapter,
     compute_idempotency_key,
+    resolve_erp_conflict,
 )
 from integrations.otel_sink_daemon import OtelSinkDaemon, OtelSinkDaemonConfig  # noqa: E402
 from integrations.resilience import CB_CLOSED, CB_OPEN, RetryPolicy  # noqa: E402
@@ -219,7 +223,86 @@ class _MultiErpMockHarness:
                     )
                     return
 
-                # Dynamics 365 Ledger OData
+                # Dynamics 365 Ledger OData & Inventory
+                if self.path.startswith("/api/data/v9.2/msdyn_inventories") or self.path.startswith(
+                    "/data/InventoryOnHandByWarehouse"
+                ):
+                    self._send_json(
+                        200,
+                        {
+                            "value": [
+                                {
+                                    "ItemNumber": "SKU-DYN-1",
+                                    "InventoryWarehouseId": "WH-DYN",
+                                    "OnHandQuantity": 20.0,
+                                    "UnitCost": 4.25,
+                                    "CurrencyCode": "USD",
+                                    "UnitOfMeasureSymbol": "EA",
+                                    "ModifiedOn": "2026-12-08T09:00:00Z",
+                                }
+                            ]
+                        },
+                    )
+                    return
+
+                if "/API_MATERIAL_STOCK_SRV/A_MatlStkInAcctMod" in self.path:
+                    self._send_json(
+                        200,
+                        {
+                            "d": {
+                                "results": [
+                                    {
+                                        "Material": "SKU-SHARED",
+                                        "StorageLocation": "WH-01",
+                                        "Plant": "1000",
+                                        "MatlWrhsStkQtyInMatlBaseUnit": 42.0,
+                                        "StandardPrice": 12.5,
+                                        "Currency": "USD",
+                                        "MaterialBaseUnit": "EA",
+                                        "LastChangeDateTime": "2026-12-08T08:00:00Z",
+                                    },
+                                    {
+                                        "Material": "SKU-REMOTE-ONLY",
+                                        "StorageLocation": "WH-01",
+                                        "Plant": "1000",
+                                        "MatlWrhsStkQtyInMatlBaseUnit": 15.0,
+                                        "StandardPrice": 7.0,
+                                        "Currency": "USD",
+                                        "MaterialBaseUnit": "EA",
+                                        "LastChangeDateTime": "2026-12-08T09:00:00Z",
+                                    },
+                                ]
+                            }
+                        },
+                    )
+                    return
+
+                if self.path.startswith("/api/resource/Bin"):
+                    self._send_json(
+                        200,
+                        {
+                            "data": [
+                                {
+                                    "item_code": "SKU-SHARED",
+                                    "warehouse": "WH-01",
+                                    "actual_qty": 13.0,
+                                    "valuation_rate": 5.0,
+                                    "stock_uom": "EA",
+                                    "modified": "2026-12-08 08:30:00",
+                                },
+                                {
+                                    "item_code": "SKU-ERP-ONLY",
+                                    "warehouse": "WH-01",
+                                    "actual_qty": 9.0,
+                                    "valuation_rate": 3.0,
+                                    "stock_uom": "EA",
+                                    "modified": "2026-12-08 08:00:00",
+                                },
+                            ]
+                        },
+                    )
+                    return
+
                 if self.path.startswith("/api/data/v9.2/msdyn_generalledgerentries") or self.path.startswith(
                     "/data/GeneralJournalAccountEntryBiEntities"
                 ):
@@ -283,6 +366,9 @@ class _MultiErpMockHarness:
                     if model == "account.move.line":
                         rows = [{"id": 101, "account_id": [7, "4000"], "debit": 0.0, "credit": 300.0, "currency_id": [1, "USD"], "date": "2026-12-04", "name": "INV/001"}]
                         xml_resp = xmlrpc.client.dumps((rows,), methodresponse=True).encode("utf-8")
+                    elif model == "stock.quant":
+                        rows = [{"id": 501, "product_id": [1, "SKU-ODOO-1"], "location_id": [8, "WH/Stock"], "quantity": 18.0, "value": 90.0, "write_date": "2026-12-08 07:00:00"}]
+                        xml_resp = xmlrpc.client.dumps((rows,), methodresponse=True).encode("utf-8")
                     else:
                         xml_resp = xmlrpc.client.dumps(({"status": "ok", "xmlrpc": True},), methodresponse=True).encode("utf-8")
                     self._send(200, xml_resp, "text/xml")
@@ -302,6 +388,8 @@ class _MultiErpMockHarness:
                             {"id": 11, "account_id": [1, "1100"], "debit": 200.0, "credit": 0.0, "currency_id": [1, "USD"], "date": "2026-12-04", "name": "JE-1"},
                             {"id": 12, "account_id": [2, "4000"], "debit": 0.0, "credit": 200.0, "currency_id": [1, "USD"], "date": "2026-12-04", "name": "JE-1"},
                         ]
+                    elif model == "stock.quant":
+                        result = [{"id": 501, "product_id": [1, "SKU-ODOO-1"], "location_id": [8, "WH/Stock"], "quantity": 18.0, "value": 90.0, "write_date": "2026-12-08 07:00:00"}]
                     else:
                         result = {"id": 9001, "model": model, "state": "posted"}
                     self._send_json(200, {"jsonrpc": "2.0", "id": rpc.get("id"), "result": result})
@@ -323,6 +411,24 @@ class _MultiErpMockHarness:
                     return
 
                 if self.path.startswith("/sap/bc/soap/rfc/"):
+                    if self.path.endswith("BAPI_MATERIAL_STOCK_REQ_LIST"):
+                        self._send_json(
+                            200,
+                            {
+                                "STOCK_ITEMS": [
+                                    {
+                                        "Material": "SKU-RFC-1",
+                                        "StorageLocation": "WH-RFC",
+                                        "MatlWrhsStkQtyInMatlBaseUnit": 50.0,
+                                        "StandardPrice": 2.0,
+                                        "Currency": "EUR",
+                                        "MaterialBaseUnit": "EA",
+                                        "LastChangeDateTime": "2026-12-08T06:00:00Z",
+                                    }
+                                ]
+                            },
+                        )
+                        return
                     if self.path.endswith("BAPI_GL_ACC_GETPERIODBALANCES"):
                         self._send_json(
                             200,
@@ -339,6 +445,23 @@ class _MultiErpMockHarness:
 
                 # NetSuite SuiteTalk / SuiteQL / RESTlet
                 if self.path.startswith("/services/rest/query/v1/suiteql"):
+                    sql_q = json.loads(raw_body.decode("utf-8")).get("q", "")
+                    if "itemLocation" in sql_q:
+                        self._send_json(
+                            200,
+                            {
+                                "items": [
+                                    {
+                                        "itemid": "SKU-NS-1",
+                                        "location": "WH-NS",
+                                        "quantityavailable": 30.0,
+                                        "averagecost": 11.0,
+                                        "lastmodifieddate": "2026-12-08T07:30:00Z",
+                                    }
+                                ]
+                            },
+                        )
+                        return
                     self._send_json(
                         200,
                         {
@@ -355,6 +478,22 @@ class _MultiErpMockHarness:
                         self._send_json(401, {"error": "Missing OAuth 1.0 TBA header"})
                         return
                     parsed_body = json.loads(raw_body.decode("utf-8"))
+                    if parsed_body.get("action") == "pull_inventory":
+                        self._send_json(
+                            200,
+                            {
+                                "items": [
+                                    {
+                                        "itemid": "SKU-NS-RL-1",
+                                        "location": "WH-NS",
+                                        "quantityavailable": 25.0,
+                                        "averagecost": 9.0,
+                                        "lastmodifieddate": "2026-12-08T07:35:00Z",
+                                    }
+                                ]
+                            },
+                        )
+                        return
                     if parsed_body.get("action") == "fetch_ledger":
                         self._send_json(
                             200,
@@ -808,6 +947,147 @@ class TestUnifiedErpIntegrationSuite(unittest.IsolatedAsyncioTestCase):
                 await bad_auth_conn.aclose()
         finally:
             await conn.aclose()
+
+    async def test_bidirectional_sync_and_conflict_resolution_across_all_erps(self) -> None:
+        # 1. Pure conflict-resolution matrix verification (LWW, DELTA_MERGE, FAIL_ON_CONFLICT, LOCAL/REMOTE)
+        baseline = InventoryItem("SKU-01", "WH-01", quantity_on_hand=10.0, unit_cost=5.0, updated_at="2026-12-08T07:00:00Z")
+        local_newer = InventoryItem("SKU-01", "WH-01", quantity_on_hand=15.0, unit_cost=5.2, updated_at="2026-12-08T09:00:00Z")
+        remote_older = InventoryItem("SKU-01", "WH-01", quantity_on_hand=13.0, unit_cost=5.1, updated_at="2026-12-08T08:00:00Z")
+
+        w1, it1, _ = resolve_erp_conflict(local_newer, remote_older, policy=ErpConflictPolicy.LAST_WRITE_WINS)
+        self.assertEqual(w1, "local")
+        self.assertAlmostEqual(it1.quantity_on_hand, 15.0)
+
+        w2, it2, _ = resolve_erp_conflict(
+            local_newer,
+            remote_older,
+            policy=ErpConflictPolicy.DELTA_MERGE,
+            baseline=baseline,
+        )
+        self.assertEqual(w2, "merged")
+        self.assertAlmostEqual(it2.quantity_on_hand, 18.0)  # 10 + (15-10) + (13-10)
+
+        # 2. Live pull across all 5 ERP connectors + bidirectional reconciliation + outage offline fallback
+        sap = SapNetWeaverConnector(
+            ErpConnectorConfig(
+                provider=ErpProvider.SAP_S4HANA,
+                base_url=self.harness.base_url,
+                protocol_mode="odata",
+                credentials={"username": "u", "password": "p"},
+                state_dir=self.base_dir / "bidir_sap",
+            ),
+            otel_daemon=self.otel,
+        )
+        odoo = OdooConnector(
+            ErpConnectorConfig(
+                provider=ErpProvider.ODOO,
+                base_url=self.harness.base_url,
+                protocol_mode="jsonrpc",
+                credentials={"db": "hgb", "username": "u", "password": "p"},
+                state_dir=self.base_dir / "bidir_odoo",
+            ),
+            otel_daemon=self.otel,
+        )
+        ns = NetSuiteConnector(
+            ErpConnectorConfig(
+                provider=ErpProvider.ORACLE_NETSUITE,
+                base_url=self.harness.base_url,
+                protocol_mode="suitetalk",
+                credentials={
+                    "account_id": "ACCT1",
+                    "consumer_key": "ck",
+                    "consumer_secret": "cs",
+                    "token_id": "tk",
+                    "token_secret": "ts",
+                },
+                state_dir=self.base_dir / "bidir_ns",
+            ),
+            otel_daemon=self.otel,
+        )
+        dyn = Dynamics365Connector(
+            ErpConnectorConfig(
+                provider=ErpProvider.MS_DYNAMICS365,
+                base_url=self.harness.base_url,
+                protocol_mode="dataverse",
+                credentials={"bearer_token": "tok"},
+                state_dir=self.base_dir / "bidir_dyn",
+            ),
+            otel_daemon=self.otel,
+        )
+        erpnext = ErpNextConnector(
+            ErpConnectorConfig(
+                provider=ErpProvider.ERPNEXT,
+                base_url=self.harness.base_url,
+                credentials={"api_key": "k", "api_secret": "s"},
+                state_dir=self.base_dir / "bidir_erpnext",
+            ),
+            otel_daemon=self.otel,
+        )
+
+        try:
+            self.assertEqual((await odoo.pull_inventory_records())[0].sku, "SKU-ODOO-1")
+            self.assertEqual((await ns.pull_inventory_records())[0].sku, "SKU-NS-1")
+            self.assertEqual((await dyn.pull_inventory_records())[0].sku, "SKU-DYN-1")
+
+            # SAP bidirectional LWW (local SKU-SHARED newer than remote 08:00Z + local-only SKU-LOCAL-NEW + remote SKU-REMOTE-ONLY)
+            sap_local = [
+                InventoryItem("SKU-SHARED", "WH-01", 99.0, 12.5, updated_at="2026-12-08T10:00:00Z"),
+                InventoryItem("SKU-LOCAL-NEW", "WH-01", 5.0, 8.0, updated_at="2026-12-08T10:05:00Z"),
+            ]
+            rep_sap: BidirectionalSyncReport = await sap.sync_bidirectional_inventory(
+                sap_local,
+                warehouse="WH-01",
+                conflict_policy=ErpConflictPolicy.LAST_WRITE_WINS,
+            )
+            self.assertEqual(rep_sap.status, "ok")
+            self.assertEqual(rep_sap.conflict_count, 1)
+            self.assertEqual(rep_sap.resolutions[0].winner, "local")
+            self.assertEqual(rep_sap.pushed_count, 2)  # SKU-SHARED (winner) + SKU-LOCAL-NEW
+            self.assertEqual(rep_sap.pulled_count, 1)  # SKU-REMOTE-ONLY
+            self.assertIsNotNone(rep_sap.arrow_packet)
+
+            # ERPNext bidirectional DELTA_MERGE + FAIL_ON_CONFLICT error check + outage queueing
+            en_local = [
+                InventoryItem("SKU-SHARED", "WH-01", 16.0, 5.0, updated_at="2026-12-08 09:00:00"),
+                InventoryItem("SKU-LOCAL-2", "WH-01", 4.0, 2.0, updated_at="2026-12-08 09:00:00"),
+            ]
+            en_base = [
+                InventoryItem("SKU-SHARED", "WH-01", 10.0, 5.0, updated_at="2026-12-08 07:00:00"),
+            ]
+            rep_merge = await erpnext.sync_bidirectional_inventory(
+                en_local,
+                conflict_policy=ErpConflictPolicy.DELTA_MERGE,
+                baseline_items=en_base,
+            )
+            self.assertEqual(rep_merge.conflict_count, 1)
+            self.assertEqual(rep_merge.resolutions[0].winner, "merged")
+            # baseline=10, local=16 (+6), remote=13 (+3) -> 19.0
+            self.assertAlmostEqual(rep_merge.resolutions[0].resolved_item.quantity_on_hand, 19.0)
+
+            with self.assertRaises(ErpConflictError):
+                await erpnext.sync_bidirectional_inventory(
+                    en_local,
+                    conflict_policy=ErpConflictPolicy.FAIL_ON_CONFLICT,
+                    raise_on_conflict=True,
+                )
+
+            # Outage during bidirectional sync -> safely queues local mutations into offline WAL
+            erpnext.resilience.retry_policy = RetryPolicy(max_attempts=1, sleep_enabled=False)
+            with self.harness.lock:
+                self.harness.outage_providers.add("erpnext")
+            rep_offline = await erpnext.sync_bidirectional_inventory(en_local)
+            self.assertEqual(rep_offline.status, "queued_offline")
+            self.assertTrue(rep_offline.queued_offline)
+            with self.harness.lock:
+                self.harness.outage_providers.discard("erpnext")
+        finally:
+            await asyncio.gather(
+                sap.aclose(),
+                odoo.aclose(),
+                ns.aclose(),
+                dyn.aclose(),
+                erpnext.aclose(),
+            )
 
 
 if __name__ == "__main__":

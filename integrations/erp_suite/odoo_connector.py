@@ -355,3 +355,48 @@ class OdooConnector(BaseErpAdapter):
             account_keys=("account_code",),
             date_key="date",
         )
+
+    async def pull_inventory_records(
+        self,
+        warehouse: Optional[str] = None,
+        *,
+        limit: int = 500,
+    ) -> List[InventoryItem]:
+        async def _call(tp: str) -> Dict[str, Any]:
+            domain: List[Any] = [["location_id", "ilike", warehouse]] if warehouse else [["quantity", ">=", 0]]
+            return await self.execute_kw(
+                "stock.quant",
+                "search_read",
+                [domain],
+                {
+                    "fields": ["product_id", "location_id", "quantity", "value", "write_date"],
+                    "limit": int(limit),
+                },
+                operation="pull_inventory_records",
+                traceparent=tp,
+            )
+
+        def _map_row(r: Dict[str, Any]) -> InventoryItem:
+            prod = r.get("product_id", r.get("sku", ""))
+            sku = str(prod[1] if isinstance(prod, (list, tuple)) and len(prod) > 1 else prod)
+            loc = r.get("location_id", r.get("warehouse", warehouse or "WH/Stock"))
+            wh = str(loc[1] if isinstance(loc, (list, tuple)) and len(loc) > 1 else loc)
+            qty = float(r.get("quantity", r.get("quantity_on_hand", 0.0)))
+            val = float(r.get("value", 0.0))
+            unit_cost = float(r.get("unit_cost", (val / qty) if qty > 0 else 0.0))
+            return InventoryItem(
+                sku=sku,
+                warehouse=wh,
+                quantity_on_hand=qty,
+                unit_cost=unit_cost,
+                currency=str(r.get("currency", "USD")),
+                uom=str(r.get("uom", "EA")),
+                updated_at=str(r.get("write_date", r.get("updated_at", ""))),
+                metadata={"odoo_quant_id": r.get("id")},
+            )
+
+        return await self._execute_pull_inventory(
+            f"odoo-inv-pull:{warehouse or 'ALL'}",
+            _call,
+            _map_row,
+        )

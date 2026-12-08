@@ -1628,6 +1628,33 @@ class MojoArrowIpcBridge:
         ]
         self.lib.hgb_mojo_flatbuf_verify_and_sum_f32.restype = ctypes.c_int32
 
+        if hasattr(self.lib, "hgb_mojo_arrow_ring_init"):
+            self.lib.hgb_mojo_arrow_ring_init.argtypes = [
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.c_int64,
+                ctypes.c_int32,
+                ctypes.c_int32,
+            ]
+            self.lib.hgb_mojo_arrow_ring_init.restype = ctypes.c_int32
+
+        if hasattr(self.lib, "hgb_mojo_arrow_ring_push_f32"):
+            self.lib.hgb_mojo_arrow_ring_push_f32.argtypes = [
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.POINTER(ArrowArray),
+                ctypes.c_uint64,
+            ]
+            self.lib.hgb_mojo_arrow_ring_push_f32.restype = ctypes.c_int32
+
+        if hasattr(self.lib, "hgb_mojo_arrow_ring_pop_cosine"):
+            self.lib.hgb_mojo_arrow_ring_pop_cosine.argtypes = [
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.POINTER(ArrowArray),
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.c_int32,
+            ]
+            self.lib.hgb_mojo_arrow_ring_pop_cosine.restype = ctypes.c_int32
+
     @staticmethod
     def _discover_library(explicit: Optional[str]) -> str:
         candidates: List[str] = []
@@ -1740,6 +1767,73 @@ class MojoArrowIpcBridge:
                 f"Mojo FlatBuffer verification failed with code {rc}"
             )
         return int(rc), float(out_sum.value)
+
+    def arrow_ring_init(
+        self,
+        region: PosixMmapArrowIpcRegion,
+        capacity_slots: int,
+        element_dim: int,
+    ) -> int:
+        if not hasattr(self.lib, "hgb_mojo_arrow_ring_init"):
+            raise RuntimeError("hgb_mojo_arrow_ring_init missing from libhgb_mojo_arrow_ipc.so")
+        addr = region.base_address(0)
+        ptr = ctypes.cast(ctypes.c_void_p(addr), ctypes.POINTER(ctypes.c_uint8))
+        rc = self.lib.hgb_mojo_arrow_ring_init(
+            ptr,
+            ctypes.c_int64(region.size),
+            ctypes.c_int32(capacity_slots),
+            ctypes.c_int32(element_dim),
+        )
+        del ptr
+        if rc < 0:
+            raise RuntimeError(f"hgb_mojo_arrow_ring_init failed with code {rc}")
+        return int(rc)
+
+    def arrow_ring_push_f32(
+        self,
+        region: PosixMmapArrowIpcRegion,
+        src_array: ArrowArray,
+        seq: int,
+    ) -> None:
+        if not hasattr(self.lib, "hgb_mojo_arrow_ring_push_f32"):
+            raise RuntimeError("hgb_mojo_arrow_ring_push_f32 missing from libhgb_mojo_arrow_ipc.so")
+        addr = region.base_address(0)
+        ptr = ctypes.cast(ctypes.c_void_p(addr), ctypes.POINTER(ctypes.c_uint8))
+        rc = self.lib.hgb_mojo_arrow_ring_push_f32(
+            ptr,
+            ctypes.byref(src_array),
+            ctypes.c_uint64(seq),
+        )
+        del ptr
+        if rc == -8:
+            raise BufferError("Apache Arrow SPSC ring buffer is full")
+        if rc < 0:
+            raise RuntimeError(f"hgb_mojo_arrow_ring_push_f32 failed with code {rc}")
+
+    def arrow_ring_pop_cosine(
+        self,
+        region: PosixMmapArrowIpcRegion,
+        query_array: ArrowArray,
+        max_items: int = 32,
+    ) -> Tuple[List[int], List[float]]:
+        if not hasattr(self.lib, "hgb_mojo_arrow_ring_pop_cosine"):
+            raise RuntimeError("hgb_mojo_arrow_ring_pop_cosine missing from libhgb_mojo_arrow_ipc.so")
+        n_max = max(1, int(max_items))
+        out_scores = (ctypes.c_float * n_max)()
+        out_seqs = (ctypes.c_uint64 * n_max)()
+        addr = region.base_address(0)
+        ptr = ctypes.cast(ctypes.c_void_p(addr), ctypes.POINTER(ctypes.c_uint8))
+        popped = self.lib.hgb_mojo_arrow_ring_pop_cosine(
+            ptr,
+            ctypes.byref(query_array),
+            out_scores,
+            out_seqs,
+            ctypes.c_int32(n_max),
+        )
+        del ptr
+        if popped < 0:
+            raise RuntimeError(f"hgb_mojo_arrow_ring_pop_cosine failed with code {popped}")
+        return [int(out_seqs[i]) for i in range(popped)], [float(out_scores[i]) for i in range(popped)]
 
 
 class MojoAstWeightsBridge:

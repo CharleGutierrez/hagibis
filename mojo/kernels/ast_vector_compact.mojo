@@ -10,7 +10,7 @@
 # ==============================================================================
 
 from std.memory import Pointer
-from std.math import sqrt, abs
+from std.math import sqrt, abs, fma
 
 comptime MutOrigin = MutUntrackedOrigin
 comptime ImmOrigin = ImmUntrackedOrigin
@@ -38,18 +38,17 @@ def compact_ast_vectors_impl(
         var v_offset = v_idx * width
         
         # ----------------------------------------------------------------------
-        # Pass 1: Nonlinear compression filter (dead-band thresholding + scaling)
+        # Pass 1: Nonlinear compression filter (branchless SIMD deadband + scale)
         # ----------------------------------------------------------------------
         var i = 0
+        var zero_vec = SIMD[DType.float32, SIMD_LANES](0.0)
+        var deadband_vec = SIMD[DType.float32, SIMD_LANES](deadband_threshold)
+        var factor_vec = SIMD[DType.float32, SIMD_LANES](factor)
         while i + SIMD_LANES <= width:
             var idx = v_offset + i
             var simd_v = ptr.unsafe_offset(idx).unsafe_load[width=SIMD_LANES]()
-            for lane in range(SIMD_LANES):
-                var val = simd_v[lane]
-                if abs(val) < deadband_threshold:
-                    simd_v[lane] = 0.0
-                else:
-                    simd_v[lane] = val * factor
+            var keep = abs(simd_v).ge(deadband_vec)
+            simd_v = keep.select(simd_v * factor_vec, zero_vec)
             ptr.unsafe_offset(idx).unsafe_store[width=SIMD_LANES](simd_v)
             i += SIMD_LANES
             
@@ -63,15 +62,17 @@ def compact_ast_vectors_impl(
             i += 1
             
         # ----------------------------------------------------------------------
-        # Pass 2: In-place L2 normalization
+        # Pass 2: In-place L2 normalization (single reduction after FMA loop)
         # ----------------------------------------------------------------------
-        var sum_sq: Float32 = 0.0
+        var sum_sq_vec = SIMD[DType.float32, SIMD_LANES](0.0)
         i = 0
         while i + SIMD_LANES <= width:
             var idx = v_offset + i
             var simd_v = ptr.unsafe_offset(idx).unsafe_load[width=SIMD_LANES]()
-            sum_sq += (simd_v * simd_v).reduce_add()
+            sum_sq_vec = fma(simd_v, simd_v, sum_sq_vec)
             i += SIMD_LANES
+
+        var sum_sq = sum_sq_vec.reduce_add()
             
         while i < width:
             var idx = v_offset + i

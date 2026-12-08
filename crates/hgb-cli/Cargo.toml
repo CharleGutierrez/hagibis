@@ -14,10 +14,10 @@ name = "hgb"
 path = "src/main.rs"
 
 [dependencies]
-hgb-core = { path = "../hgb-core" }
-hgb-daemon = { path = "../hgb-daemon" }
-hgb-nextgen = { path = "../hgb-nextgen" }
-hgb-storage = { path = "../hgb-storage" }
+hgb-core = { workspace = true }
+hgb-daemon = { workspace = true }
+hgb-nextgen = { workspace = true }
+hgb-storage = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -30,19 +30,19 @@ crossterm = { workspace = true }
 unicode-width = { workspace = true }
 ratatui = { workspace = true }
 chrono = { workspace = true }
-uuid = { version = "1.27.0", features = ["v4"] }
+uuid = { workspace = true }
 base64 = { workspace = true }
-notify = "6.1"
+notify = { workspace = true }
 regex = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
-tempfile = "3.10"
+tempfile = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true }
 rusqlite = { workspace = true }
 chrono = { workspace = true }
-hmac = "0.12.0"
-sha2.workspace = true
-hex = "0.4.3"
+hmac = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }

@@ -627,6 +627,82 @@ impl QuantizedAstEmbedding {
                 "ast_digest_blake3": self.ast_digest_blake3,
             }))
     }
+
+    /// Zero-copy binary peer frame encoder (`"HGBQ8IPC"`, bypasses `serde_json` overhead).
+    /// Layout: magic(8) | dim(u32) | sparse_k(u32) | scale(f32) | q8_len(u32) | blake3(32) | q8_bytes | sparse(u16,i8)
+    pub fn write_zero_copy_peer_frame(&self, dst: &mut Vec<u8>) -> usize {
+        const MAGIC: u64 = 0x4847_4251_3849_5043; // "HGBQ8IPC"
+        let needed = 56 + self.q8_values.len() + self.sparse_top_k.len() * 3;
+        dst.clear();
+        dst.reserve(needed);
+        dst.extend_from_slice(&MAGIC.to_le_bytes());
+        dst.extend_from_slice(&(self.dimension as u32).to_le_bytes());
+        dst.extend_from_slice(&(self.sparse_top_k.len() as u32).to_le_bytes());
+        dst.extend_from_slice(&self.scale.to_le_bytes());
+        dst.extend_from_slice(&(self.q8_values.len() as u32).to_le_bytes());
+        let mut digest_bytes = [0u8; 32];
+        let hex_bytes = self.ast_digest_blake3.as_bytes();
+        let copy_len = hex_bytes.len().min(32);
+        digest_bytes[..copy_len].copy_from_slice(&hex_bytes[..copy_len]);
+        dst.extend_from_slice(&digest_bytes);
+        let q8_u8 = unsafe {
+            std::slice::from_raw_parts(self.q8_values.as_ptr() as *const u8, self.q8_values.len())
+        };
+        dst.extend_from_slice(q8_u8);
+        for entry in &self.sparse_top_k {
+            dst.extend_from_slice(&entry.index.to_le_bytes());
+            dst.push(entry.value as u8);
+        }
+        dst.len()
+    }
+
+    /// Decodes a binary peer embedding frame produced by `write_zero_copy_peer_frame`.
+    pub fn from_zero_copy_peer_frame(src: &[u8]) -> Result<Self> {
+        const MAGIC: u64 = 0x4847_4251_3849_5043;
+        if src.len() < 56 {
+            return Err(VectorFabricError::FormatCorruption {
+                reason: "HGBQ8IPC frame smaller than 56-byte header".to_string(),
+            });
+        }
+        let magic = u64::from_le_bytes(src[0..8].try_into().unwrap());
+        if magic != MAGIC {
+            return Err(VectorFabricError::FormatCorruption {
+                reason: format!("Invalid HGBQ8IPC magic: {magic:#x}"),
+            });
+        }
+        let dimension = u32::from_le_bytes(src[8..12].try_into().unwrap()) as usize;
+        let sparse_k = u32::from_le_bytes(src[12..16].try_into().unwrap()) as usize;
+        let scale = f32::from_le_bytes(src[16..20].try_into().unwrap());
+        let q8_len = u32::from_le_bytes(src[20..24].try_into().unwrap()) as usize;
+        let expected_len = 56usize
+            .saturating_add(q8_len)
+            .saturating_add(sparse_k.saturating_mul(3));
+        if src.len() < expected_len {
+            return Err(VectorFabricError::FormatCorruption {
+                reason: format!("Truncated HGBQ8IPC frame: {} < {}", src.len(), expected_len),
+            });
+        }
+
+        let q8_bytes = &src[56..56 + q8_len];
+        let q8_values: Vec<i8> = q8_bytes.iter().map(|&b| b as i8).collect();
+        let mut sparse_top_k = Vec::with_capacity(sparse_k);
+        let mut cursor = 56 + q8_len;
+        for _ in 0..sparse_k {
+            let index = u16::from_le_bytes(src[cursor..cursor + 2].try_into().unwrap());
+            let value = src[cursor + 2] as i8;
+            sparse_top_k.push(SparseSketchEntry { index, value });
+            cursor += 3;
+        }
+        let mut out = Self {
+            dimension,
+            scale,
+            q8_values,
+            sparse_top_k,
+            ast_digest_blake3: String::new(),
+        };
+        out.ast_digest_blake3 = out.compute_embedding_blake3();
+        Ok(out)
+    }
 }
 
 /// Vector record stored in Lance columnar format
@@ -2140,5 +2216,20 @@ mod tests {
         let applied = shard_b.apply_rebalance_delta(&deltas[0]).unwrap();
         assert_eq!(applied, deltas[0].records.len());
         assert_eq!(shard_b.count(), deltas[0].records.len());
+    }
+
+    #[test]
+    fn test_zero_copy_q8_peer_frame_roundtrip_and_mesh_sync() {
+        let vec_f32: Vec<f32> = (0..128).map(|i| ((i as f32) * 0.07).sin()).collect();
+        let q = QuantizedAstEmbedding::quantize(&vec_f32, 16);
+        let mut frame = Vec::new();
+        let bytes_written = q.write_zero_copy_peer_frame(&mut frame);
+        assert_eq!(bytes_written, 56 + 128 + 16 * 3);
+
+        let decoded = QuantizedAstEmbedding::from_zero_copy_peer_frame(&frame).expect("decode HGBQ8IPC frame");
+        assert_eq!(decoded.dimension, q.dimension);
+        assert_eq!(decoded.q8_values, q.q8_values);
+        assert_eq!(decoded.sparse_top_k.len(), 16);
+        assert!(decoded.cosine_similarity_q8(&q) > 0.9999);
     }
 }

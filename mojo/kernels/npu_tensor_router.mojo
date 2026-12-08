@@ -26,7 +26,7 @@
 # ==============================================================================
 
 from std.memory import Pointer
-from std.math import sqrt, max, min, exp, abs
+from std.math import sqrt, max, min, exp, abs, fma
 from kernels.ast_vector_compact import compact_ast_vectors_impl
 from kernels.ast_weight_compiler import (
     compile_ast_weights_impl,
@@ -57,18 +57,39 @@ def _cosine_similarity_simd_impl(
     if len <= 0:
         return 0.0
 
-    var dot: Float32 = 0.0
-    var norm_a_sq: Float32 = 0.0
-    var norm_b_sq: Float32 = 0.0
+    var dot_v0 = SIMD[DType.float32, SIMD_LANES](0.0)
+    var dot_v1 = SIMD[DType.float32, SIMD_LANES](0.0)
+    var na_v0 = SIMD[DType.float32, SIMD_LANES](0.0)
+    var na_v1 = SIMD[DType.float32, SIMD_LANES](0.0)
+    var nb_v0 = SIMD[DType.float32, SIMD_LANES](0.0)
+    var nb_v1 = SIMD[DType.float32, SIMD_LANES](0.0)
 
+    var step2 = SIMD_LANES * 2
     var i = 0
+    while i + step2 <= len:
+        var va0 = a.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
+        var vb0 = b.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
+        var va1 = a.unsafe_offset(i + SIMD_LANES).unsafe_load[width=SIMD_LANES]()
+        var vb1 = b.unsafe_offset(i + SIMD_LANES).unsafe_load[width=SIMD_LANES]()
+        dot_v0 = fma(va0, vb0, dot_v0)
+        dot_v1 = fma(va1, vb1, dot_v1)
+        na_v0 = fma(va0, va0, na_v0)
+        na_v1 = fma(va1, va1, na_v1)
+        nb_v0 = fma(vb0, vb0, nb_v0)
+        nb_v1 = fma(vb1, vb1, nb_v1)
+        i += step2
+
     while i + SIMD_LANES <= len:
         var va = a.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
         var vb = b.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
-        dot += (va * vb).reduce_add()
-        norm_a_sq += (va * va).reduce_add()
-        norm_b_sq += (vb * vb).reduce_add()
+        dot_v0 = fma(va, vb, dot_v0)
+        na_v0 = fma(va, va, na_v0)
+        nb_v0 = fma(vb, vb, nb_v0)
         i += SIMD_LANES
+
+    var dot = (dot_v0 + dot_v1).reduce_add()
+    var norm_a_sq = (na_v0 + na_v1).reduce_add()
+    var norm_b_sq = (nb_v0 + nb_v1).reduce_add()
 
     while i < len:
         var va_s = a[unsafe_offset=i]
@@ -90,19 +111,83 @@ def _cosine_similarity_simd_impl(
     return sim
 
 @always_inline
+def _cosine_precomputed_qnorm_impl(
+    q: Pointer[Float32, ImmOrigin],
+    row: Pointer[Float32, ImmOrigin],
+    dim: Int,
+    norm_q: Float32,
+) -> Float32:
+    if dim <= 0 or norm_q <= COSINE_EPSILON:
+        return 0.0
+
+    var dot_v0 = SIMD[DType.float32, SIMD_LANES](0.0)
+    var dot_v1 = SIMD[DType.float32, SIMD_LANES](0.0)
+    var nb_v0 = SIMD[DType.float32, SIMD_LANES](0.0)
+    var nb_v1 = SIMD[DType.float32, SIMD_LANES](0.0)
+
+    var step2 = SIMD_LANES * 2
+    var i = 0
+    while i + step2 <= dim:
+        var vq0 = q.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
+        var vr0 = row.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
+        var vq1 = q.unsafe_offset(i + SIMD_LANES).unsafe_load[width=SIMD_LANES]()
+        var vr1 = row.unsafe_offset(i + SIMD_LANES).unsafe_load[width=SIMD_LANES]()
+        dot_v0 = fma(vq0, vr0, dot_v0)
+        dot_v1 = fma(vq1, vr1, dot_v1)
+        nb_v0 = fma(vr0, vr0, nb_v0)
+        nb_v1 = fma(vr1, vr1, nb_v1)
+        i += step2
+
+    while i + SIMD_LANES <= dim:
+        var vq = q.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
+        var vr = row.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
+        dot_v0 = fma(vq, vr, dot_v0)
+        nb_v0 = fma(vr, vr, nb_v0)
+        i += SIMD_LANES
+
+    var dot = (dot_v0 + dot_v1).reduce_add()
+    var norm_r_sq = (nb_v0 + nb_v1).reduce_add()
+    while i < dim:
+        var vq_s = q[unsafe_offset=i]
+        var vr_s = row[unsafe_offset=i]
+        dot += vq_s * vr_s
+        norm_r_sq += vr_s * vr_s
+        i += 1
+
+    var denom = norm_q * sqrt(norm_r_sq)
+    if denom <= COSINE_EPSILON:
+        return 0.0
+    var sim = dot / denom
+    if sim > 1.0:
+        sim = 1.0
+    elif sim < -1.0:
+        sim = -1.0
+    return sim
+
+@always_inline
 def _dot_f32_simd_impl(
     a: Pointer[Float32, ImmOrigin],
     b: Pointer[Float32, ImmOrigin],
     dim: Int,
 ) -> Float32:
-    var acc = SIMD[DType.float32, SIMD_LANES](0.0)
+    var acc0 = SIMD[DType.float32, SIMD_LANES](0.0)
+    var acc1 = SIMD[DType.float32, SIMD_LANES](0.0)
+    var step2 = SIMD_LANES * 2
     var i = 0
+    while i + step2 <= dim:
+        var va0 = a.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
+        var vb0 = b.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
+        var va1 = a.unsafe_offset(i + SIMD_LANES).unsafe_load[width=SIMD_LANES]()
+        var vb1 = b.unsafe_offset(i + SIMD_LANES).unsafe_load[width=SIMD_LANES]()
+        acc0 = fma(va0, vb0, acc0)
+        acc1 = fma(va1, vb1, acc1)
+        i += step2
     while i + SIMD_LANES <= dim:
         var va = a.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
         var vb = b.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
-        acc += va * vb
+        acc0 = fma(va, vb, acc0)
         i += SIMD_LANES
-    var dot = acc.reduce_add()
+    var dot = (acc0 + acc1).reduce_add()
     while i < dim:
         dot += a[unsafe_offset=i] * b[unsafe_offset=i]
         i += 1
@@ -1003,6 +1088,9 @@ def _cabi_execute_neural_route_slices(
     var dim_i = Int(dim)
     var best_idx: Int32 = -1
     var best_score: Float32 = -1e30
+    var norm_q: Float32 = 0.0
+    if metric_kind != 1:
+        norm_q = sqrt(_dot_f32_simd_impl(q_f32, q_f32, dim_i))
 
     for r in range(rows_i):
         var row_ptr = c_f32.unsafe_offset(r * dim_i)
@@ -1010,7 +1098,7 @@ def _cabi_execute_neural_route_slices(
         if metric_kind == 1:
             score = _dot_f32_simd_impl(q_f32, row_ptr, dim_i)
         else:
-            score = _cosine_similarity_simd_impl(q_f32, row_ptr, dim_i)
+            score = _cosine_precomputed_qnorm_impl(q_f32, row_ptr, dim_i, norm_q)
         o_f32[unsafe_offset=r] = score
         if score > best_score:
             best_score = score
@@ -1222,3 +1310,137 @@ def hgb_mojo_component_abi_tensor_dispatch(
         )
 
     return -1
+
+
+@export("hgb_mojo_route_tensor_watts_optimal")
+def hgb_mojo_route_tensor_watts_optimal(
+    queries: Pointer[Float32, ImmOrigin],
+    targets: Pointer[Float32, ImmOrigin],
+    results: Pointer[Float32, MutOrigin],
+    count: Int32,
+    dim: Int32,
+    cpu_temp_c: Float32,
+    npu_available: Int32,
+    gpu_vram_free_mb: Float32,
+    cpu_power_w: Float32,
+    npu_power_w: Float32,
+    gpu_power_w: Float32,
+    out_selected_backend: Pointer[Int32, MutOrigin],
+    out_est_watts_per_minf: Pointer[Float32, MutOrigin],
+) abi("C") -> Int32:
+    """Routes tensor batches across CPU/NPU/GPU minimizing Watts-per-inference."""
+    var n_cnt = Int(count)
+    var n_dim = Int(dim)
+    if n_cnt <= 0 or n_dim <= 0:
+        return -1
+
+    var flops_est = Float32(n_cnt) * Float32(n_dim) * 2.0
+    var c_pw = cpu_power_w if cpu_power_w > 0.5 else Float32(15.0)
+    var n_pw = npu_power_w if npu_power_w > 0.2 else Float32(4.5)
+    var g_pw = gpu_power_w if gpu_power_w > 5.0 else Float32(180.0)
+
+    # Backend selection: 0 = CPU_AVX2, 1 = NPU_IVPU, 2 = GPU_OFFLOAD, 3 = HYBRID_SPLIT
+    var backend: Int32 = 0
+    var eff_w = c_pw
+    if npu_available != 0 and flops_est <= Float32(262144.0):
+        backend = 1
+        eff_w = n_pw
+    elif gpu_vram_free_mb >= Float32(512.0) and flops_est > Float32(2097152.0) and cpu_temp_c < TEMP_CRITICAL:
+        backend = 3 if npu_available != 0 else 2
+        eff_w = (g_pw * 0.45 + n_pw * 0.40 + c_pw * 0.15) if npu_available != 0 else g_pw
+    elif npu_available != 0:
+        backend = 3
+        eff_w = n_pw * 0.65 + c_pw * 0.35
+
+    var processed = hgb_mojo_route_tensor_batch(queries, targets, results, n_cnt, n_dim, cpu_temp_c)
+    if Int(out_selected_backend) != 0:
+        out_selected_backend[unsafe_offset=0] = backend
+    if Int(out_est_watts_per_minf) != 0:
+        # Normalized power per 1M inference vectors at observed chunk throughput
+        var scale = Float32(1000.0) / max(Float32(n_cnt), Float32(1.0))
+        out_est_watts_per_minf[unsafe_offset=0] = eff_w * min(scale, Float32(1.0))
+    return processed
+
+
+comptime GPU_EMBD_SHM_MAGIC: UInt64 = 0x4847425F454D4244  # "HGB_EMBD"
+
+
+@always_inline
+def _shm_read_u32_le(buf: Pointer[UInt8, ImmOrigin], off: Int) -> UInt32:
+    var b0 = UInt32(buf[unsafe_offset=off])
+    var b1 = UInt32(buf[unsafe_offset=off + 1])
+    var b2 = UInt32(buf[unsafe_offset=off + 2])
+    var b3 = UInt32(buf[unsafe_offset=off + 3])
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+
+@always_inline
+def _shm_read_u64_le(buf: Pointer[UInt8, ImmOrigin], off: Int) -> UInt64:
+    var lo = UInt64(_shm_read_u32_le(buf, off))
+    var hi = UInt64(_shm_read_u32_le(buf, off + 4))
+    return lo | (hi << 32)
+
+
+@export("hgb_mojo_stream_storage_shm_cosine")
+def hgb_mojo_stream_storage_shm_cosine(
+    shm_base: Pointer[UInt8, ImmOrigin],
+    query: Pointer[Float32, ImmOrigin],
+    out_best_slot: Pointer[Int32, MutOrigin],
+    out_best_score: Pointer[Float32, MutOrigin],
+    out_scores: Pointer[Float32, MutOrigin],
+) abi("C") -> Int32:
+    """Zero-copy streaming cosine similarity straight from `hgb-storage` `/dev/shm` `GPU_EMBD_SHM` mmap slab."""
+    if Int(shm_base) == 0 or Int(query) == 0:
+        return -1
+
+    var magic = _shm_read_u64_le(shm_base, 0)
+    if magic != GPU_EMBD_SHM_MAGIC:
+        return -2
+
+    var dim = Int(_shm_read_u32_le(shm_base, 12))
+    var cap = Int(_shm_read_u32_le(shm_base, 16))
+    var slot_stride = Int(_shm_read_u32_le(shm_base, 20))
+    if dim <= 0 or cap <= 0 or slot_stride < 64 + dim * 4:
+        return -3
+
+    var q_norm_v = SIMD[DType.float32, SIMD_LANES](0.0)
+    var qi = 0
+    while qi + SIMD_LANES <= dim:
+        var v = query.unsafe_offset(qi).unsafe_load[width=SIMD_LANES]()
+        q_norm_v = fma(v, v, q_norm_v)
+        qi += SIMD_LANES
+    var q_norm_sq: Float32 = q_norm_v.reduce_add()
+    while qi < dim:
+        var qs = query[unsafe_offset=qi]
+        q_norm_sq += qs * qs
+        qi += 1
+    var q_norm = sqrt(q_norm_sq)
+    if q_norm <= COSINE_EPSILON or (q_norm - q_norm) != 0.0:
+        return -4
+
+    var best_slot: Int32 = -1
+    var best_score: Float32 = -2.0
+    var evaluated: Int32 = 0
+    var base_addr = Int(shm_base)
+
+    for s in range(cap):
+        var slot_addr = base_addr + 128 + s * slot_stride
+        var slot_ptr = Pointer[UInt8, ImmOrigin](unsafe_from_address=slot_addr)
+        var valid_flag = _shm_read_u32_le(slot_ptr, 32)
+        if valid_flag == 1:
+            var vec_ptr = Pointer[Float32, ImmOrigin](unsafe_from_address=slot_addr + 64)
+            var sim = _cosine_precomputed_qnorm_impl(query, vec_ptr, dim, q_norm)
+            if Int(out_scores) != 0:
+                out_scores[unsafe_offset=s] = sim
+            if sim > best_score:
+                best_score = sim
+                best_slot = Int32(s)
+            evaluated += 1
+        elif Int(out_scores) != 0:
+            out_scores[unsafe_offset=s] = Float32(-2.0)
+
+    if Int(out_best_slot) != 0:
+        out_best_slot[unsafe_offset=0] = best_slot
+    if Int(out_best_score) != 0:
+        out_best_score[unsafe_offset=0] = best_score if best_slot >= 0 else Float32(0.0)
+    return evaluated

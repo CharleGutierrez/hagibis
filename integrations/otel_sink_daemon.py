@@ -12,10 +12,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import queue
 import signal
 import socket
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -52,6 +54,9 @@ class OtelSinkDaemonConfig:
     node_id: str = socket.gethostname()
     tenant_id: str = "default"
     jsonl_sink: Optional[Path] = None
+    async_export: bool = False
+    max_queue_size: int = 2048
+    hardware_cache_ttl_ms: float = 0.0
 
 
 class OtelSinkDaemon:
@@ -61,6 +66,15 @@ class OtelSinkDaemon:
         self.config = config
         self._stop_event = threading.Event()
         self._last_canary_rollback_count: Optional[int] = None
+        self._jsonl_lock = threading.Lock()
+        self._worker_lock = threading.Lock()
+        self._export_queue: "queue.Queue[Optional[Tuple[OtelSinkEvent, bool]]]" = queue.Queue(
+            maxsize=max(16, int(config.max_queue_size))
+        )
+        self._worker_thread: Optional[threading.Thread] = None
+        self._enqueued_count = 0
+        self._exported_count = 0
+        self._dropped_count = 0
 
         self.collector = OtelHardwareCollector(
             HardwareCollectorConfig(
@@ -69,6 +83,7 @@ class OtelSinkDaemon:
                 hgbd_base_url=config.hgbd_url,
                 thermal_spike_c=config.temp_threshold_c,
                 psi_mem_spike_avg10=config.psi_threshold,
+                sample_cache_ttl_ms=config.hardware_cache_ttl_ms,
             )
         )
         self.apex_streamer: Optional[ApexOtelStreamer] = None
@@ -147,12 +162,8 @@ class OtelSinkDaemon:
         if self.apex_streamer is not None and not self.config.fixed_interval:
             next_interval_ms = self.apex_streamer.cadence.interval_ms
 
-        if self.config.jsonl_sink is not None:
-            self.config.jsonl_sink.parent.mkdir(parents=True, exist_ok=True)
-            events_to_write = [health_event] + ([canary_event] if canary_event is not None else [])
-            with self.config.jsonl_sink.open("a", encoding="utf-8") as fh:
-                for ev in events_to_write:
-                    fh.write(json.dumps(ev.to_dict(), sort_keys=True) + "\n")
+        events_to_write = [health_event] + ([canary_event] if canary_event is not None else [])
+        self._write_jsonl_events(events_to_write)
 
         return {
             "node_id": sample.node_id,
@@ -169,19 +180,94 @@ class OtelSinkDaemon:
             "power_replay": power_replay,
         }
 
-    def _forward_event(self, event: OtelSinkEvent, write_jsonl: bool = False) -> Dict[str, Any]:
-        """Forwards a normalized OTel event to APEX ORDS, Power Automate, and optional JSONL sink."""
-        apex_result = self.apex_streamer.send_batch([event]) if self.apex_streamer is not None else None
-        power_result = self.power_sink.dispatch_event(event) if self.power_sink is not None else None
-        if write_jsonl and self.config.jsonl_sink is not None:
+    def _write_jsonl_events(self, events: list[OtelSinkEvent]) -> None:
+        if self.config.jsonl_sink is None or not events:
+            return
+        with self._jsonl_lock:
             self.config.jsonl_sink.parent.mkdir(parents=True, exist_ok=True)
             with self.config.jsonl_sink.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(event.to_dict(), sort_keys=True) + "\n")
+                for ev in events:
+                    fh.write(json.dumps(ev.to_dict(), sort_keys=True) + "\n")
+
+    def start_async_worker(self) -> None:
+        """Starts the non-blocking background OTel exporter worker thread idempotently."""
+        with self._worker_lock:
+            if self._worker_thread is not None and self._worker_thread.is_alive():
+                return
+
+            def _worker() -> None:
+                while True:
+                    item = self._export_queue.get()
+                    try:
+                        if item is None:
+                            return
+                        ev, write_jsonl = item
+                        try:
+                            self._deliver_event_sync(ev, write_jsonl=write_jsonl)
+                            with self._worker_lock:
+                                self._exported_count += 1
+                        except Exception:
+                            pass
+                    finally:
+                        self._export_queue.task_done()
+
+            self._worker_thread = threading.Thread(
+                target=_worker, name="hgb-otel-async-exporter", daemon=True
+            )
+            self._worker_thread.start()
+
+    def enqueue_event(self, event: OtelSinkEvent, write_jsonl: bool = True) -> bool:
+        """Queues an OTel event for non-blocking background export without stalling callers."""
+        self.start_async_worker()
+        try:
+            self._export_queue.put_nowait((event, write_jsonl))
+            with self._worker_lock:
+                self._enqueued_count += 1
+            return True
+        except queue.Full:
+            with self._worker_lock:
+                self._dropped_count += 1
+            return False
+
+    def flush_async(self, timeout_secs: float = 5.0) -> int:
+        """Waits up to `timeout_secs` for all queued background OTel events to export."""
+        deadline = time.monotonic() + max(0.05, float(timeout_secs))
+        while self._export_queue.unfinished_tasks > 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        with self._worker_lock:
+            return self._export_queue.unfinished_tasks
+
+    def async_stats(self) -> Dict[str, int]:
+        with self._worker_lock:
+            return {
+                "enqueued": self._enqueued_count,
+                "exported": self._exported_count,
+                "dropped": self._dropped_count,
+                "queue_depth": self._export_queue.qsize(),
+            }
+
+    def _deliver_event_sync(self, event: OtelSinkEvent, write_jsonl: bool = False) -> Dict[str, Any]:
+        apex_result = self.apex_streamer.send_batch([event]) if self.apex_streamer is not None else None
+        power_result = self.power_sink.dispatch_event(event) if self.power_sink is not None else None
+        if write_jsonl:
+            self._write_jsonl_events([event])
         return {
             "event": event.to_dict(),
             "apex_result": apex_result,
             "power_result": power_result,
         }
+
+    def _forward_event(self, event: OtelSinkEvent, write_jsonl: bool = False) -> Dict[str, Any]:
+        """Forwards a normalized OTel event to APEX ORDS, Power Automate, and optional JSONL sink."""
+        if self.config.async_export:
+            queued = self.enqueue_event(event, write_jsonl=write_jsonl)
+            return {
+                "event": event.to_dict(),
+                "queued_async": queued,
+                "apex_result": None,
+                "power_result": None,
+            }
+        return self._deliver_event_sync(event, write_jsonl=write_jsonl)
 
     def emit_office365_span(
         self,
@@ -355,6 +441,8 @@ class OtelSinkDaemon:
         return out[-limit:]
 
     def run_forever(self, max_cycles: Optional[int] = None) -> None:
+        if self.config.async_export:
+            self.start_async_worker()
         cycles = 0
         while not self._stop_event.is_set():
             report = self.run_once(flush_batch=False, replay_spool=True)
@@ -364,6 +452,8 @@ class OtelSinkDaemon:
             sleep_secs = max(0.05, float(report["next_interval_ms"]) / 1000.0)
             self._stop_event.wait(timeout=sleep_secs)
 
+        if self.config.async_export:
+            self.flush_async(timeout_secs=3.0)
         if self.apex_streamer is not None:
             self.apex_streamer.flush()
 
@@ -372,6 +462,13 @@ class OtelSinkDaemon:
 
     def close(self) -> None:
         self.stop()
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self.flush_async(timeout_secs=3.0)
+            try:
+                self._export_queue.put_nowait(None)
+            except queue.Full:
+                pass
+            self._worker_thread.join(timeout=2.0)
         if self.apex_streamer is not None:
             self.apex_streamer.close()
         if self.power_sink is not None:
@@ -405,6 +502,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--psi-threshold", type=float, default=10.0)
     parser.add_argument("--node-id", default=os.environ.get("HGB_NODE_ID") or socket.gethostname())
     parser.add_argument("--tenant-id", default=os.environ.get("HGB_TENANT_ID") or "default")
+    parser.add_argument("--async-export", action="store_true", help="Enable non-blocking async OTel sink queue")
+    parser.add_argument("--cache-ttl-ms", type=float, default=0.0, help="Hardware sample cache TTL in ms")
     parser.add_argument("--json-status", action="store_true", help="Emit JSON report to stdout")
     return parser.parse_args(argv)
 
@@ -426,6 +525,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             node_id=args.node_id,
             tenant_id=args.tenant_id,
             jsonl_sink=Path(args.jsonl_sink) if args.jsonl_sink else None,
+            async_export=args.async_export,
+            hardware_cache_ttl_ms=args.cache_ttl_ms,
         )
     )
 

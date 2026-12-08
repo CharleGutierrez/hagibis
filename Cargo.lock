@@ -1926,7 +1926,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hgb-autopoietic"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -1958,7 +1958,7 @@ dependencies = [
 
 [[package]]
 name = "hgb-cli"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1993,7 +1993,7 @@ dependencies = [
 
 [[package]]
 name = "hgb-compiler"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2020,7 +2020,7 @@ dependencies = [
 
 [[package]]
 name = "hgb-core"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2070,7 +2070,7 @@ dependencies = [
 
 [[package]]
 name = "hgb-daemon"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2091,6 +2091,7 @@ dependencies = [
  "hgb-office-bridge",
  "hgb-storage",
  "hgb-wasm-kernel",
+ "hmac 0.12.1",
  "libc",
  "memmap2",
  "regex",
@@ -2098,6 +2099,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -2114,7 +2116,7 @@ dependencies = [
 
 [[package]]
 name = "hgb-mesh"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2145,7 +2147,7 @@ dependencies = [
 
 [[package]]
 name = "hgb-nextgen"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "arboard",
  "async-trait",
@@ -2161,6 +2163,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hgb-core",
+ "hgb-daemon",
  "hgb-storage",
  "notify",
  "portable-pty",
@@ -2180,11 +2183,12 @@ dependencies = [
  "tracing",
  "unicode-width 0.2.0",
  "uuid",
+ "wit-parser",
 ]
 
 [[package]]
 name = "hgb-npu-router"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2210,7 +2214,7 @@ dependencies = [
 
 [[package]]
 name = "hgb-office-bridge"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "axum",
  "blake3",
@@ -2234,7 +2238,7 @@ dependencies = [
 
 [[package]]
 name = "hgb-storage"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -2262,7 +2266,7 @@ dependencies = [
 
 [[package]]
 name = "hgb-wasm-kernel"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "blake3",

@@ -121,26 +121,42 @@ impl<'ast> Visit<'ast> for DepthVisitor {
 // 2. Feature Extractor & Vector Embedder
 // ==============================================================================
 
+#[inline]
+fn ascii_contains_ignore_case(haystack: &[u8], needle_lower_ascii: &[u8]) -> bool {
+    let n = needle_lower_ascii.len();
+    if n == 0 {
+        return true;
+    }
+    if haystack.len() < n {
+        return false;
+    }
+    haystack.windows(n).any(|win| {
+        win.iter()
+            .zip(needle_lower_ascii.iter())
+            .all(|(&h, &k)| h.to_ascii_lowercase() == k)
+    })
+}
+
 pub struct AstFeatureExtractor;
 
 impl AstFeatureExtractor {
-    /// Computes Shannon entropy over whitespace/punctuation-delimited tokens
+    /// Computes Shannon entropy over whitespace/punctuation-delimited tokens without temporary Vec allocation.
     pub fn compute_token_entropy(tokens: &str) -> f64 {
-        let words: Vec<&str> = tokens
+        let mut counts: HashMap<&str, usize> = HashMap::with_capacity(32);
+        let mut total_words: usize = 0;
+        for w in tokens
             .split(|c: char| c.is_whitespace() || ",;:{}()[]<>+-*/%&|^!=.".contains(c))
             .filter(|w| !w.is_empty())
-            .collect();
+        {
+            *counts.entry(w).or_insert(0usize) += 1;
+            total_words += 1;
+        }
 
-        if words.is_empty() {
+        if total_words == 0 {
             return 0.0;
         }
 
-        let total = words.len() as f64;
-        let mut counts = HashMap::new();
-        for w in words {
-            *counts.entry(w).or_insert(0usize) += 1;
-        }
-
+        let total = total_words as f64;
         let mut entropy = 0.0;
         for &count in counts.values() {
             let p = count as f64 / total;
@@ -253,9 +269,9 @@ impl AstFeatureExtractor {
             ("proof", 15, 0.8),
         ];
 
-        let lower_tokens = raw_tokens.to_lowercase();
+        let raw_bytes_haystack = raw_tokens.as_bytes();
         for (kw, idx, weight) in concepts {
-            if lower_tokens.contains(kw) {
+            if ascii_contains_ignore_case(raw_bytes_haystack, kw.as_bytes()) {
                 vec[idx] += weight;
             }
         }
@@ -759,6 +775,10 @@ impl MojoHealingFfi {
         if let Ok(env_path) = std::env::var("HGB_MOJO_NPU_LIB_PATH") {
             candidates.push(PathBuf::from(env_path));
         }
+        if let Ok(home) = std::env::var("HOME") {
+            candidates.push(PathBuf::from(home).join(".local/lib/libhgb_mojo_npu.so"));
+        }
+        candidates.push(PathBuf::from("/var/tmp/hagibis-lexar-target/release/libhgb_mojo_npu.so"));
         candidates.push(PathBuf::from("/var/tmp/hagibis-target/release/libhgb_mojo_npu.so"));
         candidates.push(PathBuf::from("/var/tmp/hagibis-target/debug/libhgb_mojo_npu.so"));
         candidates.push(PathBuf::from("target/release/libhgb_mojo_npu.so"));

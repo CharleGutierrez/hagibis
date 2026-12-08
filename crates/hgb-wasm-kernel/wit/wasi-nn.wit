@@ -1,4 +1,4 @@
-package wasi:nn@0.2.0-rc-2023-11-20;
+package wasi:nn@0.2.0;
 
 interface tensor {
     enum error-code {
@@ -31,9 +31,9 @@ interface tensor {
 
     enum tensor-type {
         f16,
-        f32,
-        u8,
-        i32,
+        %f32,
+        %u8,
+        %i32,
     }
 
     type graph = u32;

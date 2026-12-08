@@ -6,11 +6,14 @@ for Hagibis Top 10 Open Source Office Productivity Integration.
 from __future__ import annotations
 
 import hashlib
+import math
 import mmap
 import os
 import struct
 import sys
 import tempfile
+import threading
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
@@ -57,6 +60,16 @@ class ArrowInterchangePacket:
     mojo_accelerated: bool
     mojo_cosine_scores: List[float]
     mojo_flatbuf_sum_f32: float
+
+    def verify_integrity(self) -> bool:
+        """Validates Arrow IPC header, HGBF FlatBuffer identifier, and finite Mojo outputs."""
+        if not self.arrow_ipc_bytes or len(self.flatbuf_hgbf_bytes) < 8:
+            return False
+        if self.flatbuf_hgbf_bytes[4:8] != b"HGBF":
+            return False
+        if not math.isfinite(self.mojo_flatbuf_sum_f32):
+            return False
+        return all(math.isfinite(score) for score in self.mojo_cosine_scores)
 
 
 class OssArrowMojoConnector:
@@ -129,7 +142,9 @@ class OssArrowMojoConnector:
             q_vec = deterministic_row_embedding(query_text or rows_text[0], EMBED_DIM)
             base_dir = Path(shm_dir) if shm_dir else Path(tempfile.gettempdir())
             base_dir.mkdir(parents=True, exist_ok=True)
-            shm_file = base_dir / f"hgb_oss_arrow_{os.getpid()}.mmap"
+            shm_file = base_dir / (
+                f"hgb_oss_arrow_{os.getpid()}_{threading.get_ident()}_{uuid.uuid4().hex[:8]}.mmap"
+            )
             need_bytes = max(
                 65_536,
                 afb.align_up(len(arrow_ipc_bytes) + len(flatbuf_hgbf_bytes) + 4096, 4096),
@@ -140,6 +155,8 @@ class OssArrowMojoConnector:
                     q_off = 0
                     keys_off = afb.align_up(len(q_vec) * 4, 64)
                     fb_off = afb.align_up(keys_off + len(flat_embeds) * 4, 64)
+                    if (region.base_address(q_off) & 63) != 0 or (region.base_address(keys_off) & 63) != 0:
+                        raise RuntimeError("Zero-copy mmap vector buffers are not 64-byte aligned")
 
                     import array as py_array
 
@@ -166,9 +183,13 @@ class OssArrowMojoConnector:
                     cosine_scores = self.mojo_bridge.arrow_cosine_batch(
                         q_arrow, k_arrow, num_rows, EMBED_DIM
                     )
+                    if len(cosine_scores) != num_rows or not all(math.isfinite(s) for s in cosine_scores):
+                        raise RuntimeError("Mojo Arrow cosine batch returned invalid or non-finite scores")
                     _, flatbuf_sum = self.mojo_bridge.flatbuf_verify_and_sum_f32_mmap(
                         region.mm, offset=fb_off, length=len(flatbuf_hgbf_bytes)
                     )
+                    if not math.isfinite(flatbuf_sum):
+                        raise RuntimeError("Mojo FlatBuffer verification returned non-finite vector sum")
                     mojo_used = True
             finally:
                 try:
@@ -176,7 +197,7 @@ class OssArrowMojoConnector:
                 except OSError:
                     pass
 
-        return ArrowInterchangePacket(
+        pkt = ArrowInterchangePacket(
             document_id=doc.document_id,
             software=doc.software,
             num_rows=num_rows,
@@ -187,3 +208,6 @@ class OssArrowMojoConnector:
             mojo_cosine_scores=cosine_scores,
             mojo_flatbuf_sum_f32=flatbuf_sum,
         )
+        if not pkt.verify_integrity():
+            raise RuntimeError("ArrowInterchangePacket zero-copy integrity verification failed")
+        return pkt

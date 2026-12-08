@@ -1,9 +1,9 @@
 [package]
 name = "hgb-wasm-kernel"
-version = "1.0.0"
-edition = "2021"
-authors = ["Charle Gutierrez"]
-license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
 description = "Hagibis WebAssembly Guest Kernel SDK and runtime bindings"
 
 [lib]
@@ -22,9 +22,9 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 blake3 = { workspace = true }
-ed25519-dalek = "3.0.0"
-wasmtime = "18.0"
-wat = { path = "../wat" }
+ed25519-dalek = { workspace = true }
+wasmtime = { workspace = true }
+wat = { workspace = true }
 wit-parser = { workspace = true }
-anyhow = "1.0"
-libc = "0.2"
+anyhow = { workspace = true }
+libc = { workspace = true }

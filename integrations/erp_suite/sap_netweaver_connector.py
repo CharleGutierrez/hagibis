@@ -366,3 +366,46 @@ class SapNetWeaverConnector(BaseErpAdapter):
             account_keys=("GLAccount", "account_code"),
             extra_errors=extra_errors,
         )
+
+    async def pull_inventory_records(
+        self,
+        warehouse: Optional[str] = None,
+        *,
+        limit: int = 500,
+    ) -> List[InventoryItem]:
+        async def _call(tp: str) -> Dict[str, Any]:
+            if self.mode == "rfc":
+                return await self._call_rfc(
+                    "BAPI_MATERIAL_STOCK_REQ_LIST",
+                    {"PLANT": warehouse or "", "MAX_ROWS": int(limit)},
+                    "pull_inventory_records",
+                    tp,
+                )
+            path = f"/sap/opu/odata/sap/API_MATERIAL_STOCK_SRV/A_MatlStkInAcctMod?$top={int(limit)}&$format=json"
+            if warehouse:
+                flt = f"StorageLocation eq '{warehouse}'"
+                path += f"&$filter={quote(flt)}"
+            _, _, resp = await self.http.request_json(
+                "GET",
+                path,
+                provider=self.provider.value,
+                operation="pull_inventory_records",
+                traceparent=tp,
+                headers=self._base_headers(),
+            )
+            return resp
+
+        return await self._execute_pull_inventory(
+            f"sap-inv-pull:{warehouse or 'ALL'}",
+            _call,
+            lambda r: InventoryItem(
+                sku=str(r.get("Material", r.get("sku", ""))),
+                warehouse=str(r.get("StorageLocation", r.get("Plant", r.get("warehouse", warehouse or "WH-01")))),
+                quantity_on_hand=float(r.get("MatlWrhsStkQtyInMatlBaseUnit", r.get("quantity_on_hand", 0.0))),
+                unit_cost=float(r.get("StandardPrice", r.get("unit_cost", 0.0))),
+                currency=str(r.get("Currency", r.get("currency", "USD"))),
+                uom=str(r.get("MaterialBaseUnit", r.get("uom", "EA"))),
+                updated_at=str(r.get("LastChangeDateTime", r.get("updated_at", ""))),
+                metadata={"sap_plant": r.get("Plant", "")},
+            ),
+        )

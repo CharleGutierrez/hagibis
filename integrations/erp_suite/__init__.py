@@ -3,10 +3,14 @@
 from integrations.erp_suite.base_adapter import (
     AsyncErpHttpClient,
     BaseErpAdapter,
+    BidirectionalSyncReport,
     ErpArrowBatchEncoder,
     ErpArrowBatchPacket,
     ErpAuthError,
     ErpCircuitOpenError,
+    ErpConflictError,
+    ErpConflictPolicy,
+    ErpConflictResolution,
     ErpConnectorConfig,
     ErpIntegrationError,
     ErpProtocol,
@@ -21,6 +25,7 @@ from integrations.erp_suite.base_adapter import (
     SyncResult,
     TransactionValidationResult,
     WasmErpConnectorRuntime,
+    resolve_erp_conflict,
 )
 from integrations.erp_suite.dynamics_connector import Dynamics365Connector
 from integrations.erp_suite.erpnext_connector import ErpNextConnector
@@ -44,6 +49,7 @@ from integrations.erp_suite.sap_netweaver_connector import SapNetWeaverConnector
 __all__ = [
     "AsyncErpHttpClient",
     "BaseErpAdapter",
+    "BidirectionalSyncReport",
     "CB_PERM_CRYPTOLOCKED",
     "CB_RECOVERY",
     "Dynamics365Connector",
@@ -52,6 +58,9 @@ __all__ = [
     "ErpAuthError",
     "ErpCircuitGovernor",
     "ErpCircuitOpenError",
+    "ErpConflictError",
+    "ErpConflictPolicy",
+    "ErpConflictResolution",
     "ErpConnectorConfig",
     "ErpIntegrationError",
     "ErpNextConnector",
@@ -78,4 +87,5 @@ __all__ = [
     "TransactionValidationResult",
     "WasmErpConnectorRuntime",
     "compute_idempotency_key",
+    "resolve_erp_conflict",
 ]

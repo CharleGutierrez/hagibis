@@ -478,13 +478,22 @@ hgb_cb_record_failure() {
         if [ "$tag" = "PERM_CRYPTOLOCKED" ]; then
             log_cryptolock "⚡ [PERM_TRIPPED_CRYPTOLOCKED] Flapping detected for [${skill_id}]!"
             log_err "Lockout ID: ${detail} | Error Fingerprint: ${extra}"
+            if [ -n "$skill_path" ] && [ "${HGB_AUTO_ROLLBACK_ON_TRIP:-1}" = "1" ]; then
+                hgb_atomic_rollback_trigger "$skill_path" "PERM_CRYPTOLOCKED:${detail}" >/dev/null 2>&1 || true
+            fi
             log_err "Failing patch quarantined. Signed MCP operator unlock required to restore."
             return 3
         elif [ "$tag" = "PERM_TRIP" ]; then
             log_trip "⚡ [PERM_TRIPPED] 3 consecutive identical AST errors detected for [${skill_id}]! Fingerprint: ${extra}"
+            if [ -n "$skill_path" ] && [ "${HGB_AUTO_ROLLBACK_ON_TRIP:-1}" = "1" ]; then
+                hgb_atomic_rollback_trigger "$skill_path" "PERM_TRIP:${extra}" >/dev/null 2>&1 || true
+            fi
             return 3
         elif [ "$tag" = "TRIP" ]; then
             log_trip "Circuit breaker TRIPPED to OPEN for [${skill_id}] (Failures: ${detail}, Backoff: ${extra}s)!"
+            if [ -n "$skill_path" ] && [ "${HGB_AUTO_ROLLBACK_ON_TRIP:-1}" = "1" ]; then
+                hgb_atomic_rollback_trigger "$skill_path" "TRIP:${error_trace}" >/dev/null 2>&1 || true
+            fi
             return 2
         else
             log_warn "Recorded failure for [${skill_id}] (Failures: ${detail}). State: ${state}."
@@ -697,6 +706,165 @@ hgb_cb_check_recursion() {
 }
 
 # ------------------------------------------------------------------------------
+# 9b. Atomic Backup & Immutable Rollback Triggers
+# ------------------------------------------------------------------------------
+hgb_atomic_backup_create() {
+    local target_path="$1"
+    local label="${2:-manual}"
+
+    init_governor_environment
+    local backup_root="${HGB_ATOMIC_BACKUP_DIR:-${HGB_QUARANTINE_DIR}/atomic_backups}"
+    mkdir -p "$backup_root"
+
+    if [ ! -f "$target_path" ]; then
+        log_err "Cannot create atomic backup: target missing ($target_path)"
+        return 1
+    fi
+
+    python3 - "$target_path" "$backup_root" "$label" <<'PYEOF'
+import hashlib, json, os, shutil, sys, time
+from pathlib import Path
+
+target = Path(sys.argv[1]).resolve()
+backup_root = Path(sys.argv[2]).resolve()
+label = sys.argv[3]
+
+raw = target.read_bytes()
+sha256 = hashlib.sha256(raw).hexdigest()
+ts_ns = time.time_ns()
+snap_dir = backup_root / f"{ts_ns}_{os.getpid()}_{sha256[:12]}"
+snap_dir.mkdir(parents=True, exist_ok=True)
+
+snap_tmp = snap_dir / ".snapshot.bak.tmp"
+snap_final = snap_dir / "snapshot.bak"
+with open(snap_tmp, "wb") as fh:
+    fh.write(raw)
+    fh.flush()
+    os.fsync(fh.fileno())
+os.replace(snap_tmp, snap_final)
+try:
+    os.chmod(snap_final, 0o444)
+except OSError:
+    pass
+
+manifest = {
+    "schema": "hagibis.atomic_backup.v2",
+    "target_path": str(target),
+    "snapshot_file": str(snap_final),
+    "sha256": sha256,
+    "size_bytes": len(raw),
+    "label": label,
+    "immutable": True,
+    "created_unix_ns": ts_ns,
+}
+man_tmp = snap_dir / ".manifest.json.tmp"
+man_final = snap_dir / "manifest.json"
+with open(man_tmp, "w", encoding="utf-8") as fh:
+    json.dump(manifest, fh, indent=2, sort_keys=True)
+    fh.write("\n")
+    fh.flush()
+    os.fsync(fh.fileno())
+os.replace(man_tmp, man_final)
+try:
+    os.chmod(man_final, 0o444)
+except OSError:
+    pass
+
+print(str(man_final))
+PYEOF
+}
+
+hgb_atomic_rollback_trigger() {
+    local manifest_or_target="$1"
+    local trigger_reason="${2:-circuit_breaker_trip}"
+
+    init_governor_environment
+    local backup_root="${HGB_ATOMIC_BACKUP_DIR:-${HGB_QUARANTINE_DIR}/atomic_backups}"
+    local audit_log="${HGB_STATE_DIR}/atomic_rollback_audit.jsonl"
+    mkdir -p "$backup_root" "$HGB_STATE_DIR"
+
+    python3 - "$manifest_or_target" "$backup_root" "$trigger_reason" "$audit_log" <<'PYEOF'
+import hashlib, json, os, sys, time
+from pathlib import Path
+
+arg = Path(sys.argv[1]).resolve()
+backup_root = Path(sys.argv[2]).resolve()
+reason = sys.argv[3]
+audit_log = Path(sys.argv[4])
+
+manifest_path = None
+if arg.is_file() and arg.name == "manifest.json":
+    manifest_path = arg
+elif arg.is_dir() and (arg / "manifest.json").is_file():
+    manifest_path = arg / "manifest.json"
+else:
+    matches = []
+    if backup_root.is_dir():
+        for mf in backup_root.glob("*/manifest.json"):
+            try:
+                data = json.loads(mf.read_text(encoding="utf-8"))
+                if Path(data.get("target_path", "")).resolve() == arg:
+                    matches.append((int(data.get("created_unix_ns", 0)), mf))
+            except Exception:
+                continue
+    if matches:
+        matches.sort(key=lambda x: x[0], reverse=True)
+        manifest_path = matches[0][1]
+
+if manifest_path is None or not manifest_path.is_file():
+    sys.stderr.write(f"ROLLBACK_NO_MANIFEST:{arg}\n")
+    sys.exit(1)
+
+meta = json.loads(manifest_path.read_text(encoding="utf-8"))
+snap_file = Path(meta["snapshot_file"])
+target = Path(meta["target_path"])
+expected_sha = meta["sha256"]
+expected_len = int(meta["size_bytes"])
+
+if not snap_file.is_file():
+    sys.stderr.write(f"ROLLBACK_MISSING_SNAPSHOT:{snap_file}\n")
+    sys.exit(2)
+
+snap_bytes = snap_file.read_bytes()
+actual_sha = hashlib.sha256(snap_bytes).hexdigest()
+if actual_sha != expected_sha or len(snap_bytes) != expected_len:
+    sys.stderr.write(f"ROLLBACK_INTEGRITY_MISMATCH:expected={expected_sha},actual={actual_sha}\n")
+    sys.exit(2)
+
+if target.exists():
+    try:
+        os.chmod(target, 0o644)
+    except OSError:
+        pass
+target.parent.mkdir(parents=True, exist_ok=True)
+tmp_restore = target.parent / f".{target.name}.hgb_atomic_restore.{os.getpid()}.tmp"
+with open(tmp_restore, "wb") as fh:
+    fh.write(snap_bytes)
+    fh.flush()
+    os.fsync(fh.fileno())
+os.replace(tmp_restore, target)
+
+verified_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+if verified_sha != expected_sha:
+    sys.stderr.write("ROLLBACK_POST_VERIFY_FAILED\n")
+    sys.exit(3)
+
+receipt = {
+    "event": "atomic_rollback_executed",
+    "target_path": str(target),
+    "manifest_path": str(manifest_path),
+    "sha256": expected_sha,
+    "size_bytes": expected_len,
+    "reason": reason,
+    "ts_unix_ms": time.time_ns() // 1_000_000,
+}
+with open(audit_log, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(receipt, sort_keys=True) + "\n")
+print(f"ROLLBACK_OK:{target}:{expected_sha}")
+PYEOF
+}
+
+# ------------------------------------------------------------------------------
 # 10. Self-Test Verification Mode
 # ------------------------------------------------------------------------------
 run_self_tests() {
@@ -880,6 +1048,28 @@ assert d['computed_cooling_seconds'] >= 5.0
 "
     log_ok "CLI JSON output with PID terms (P, I, D, load_factor, flapping_factor, computed_cooling_seconds) verified."
 
+    echo "8. Testing Immutable Atomic Backup Creation & Verified Rollback Triggers..."
+    local rb_file="$test_dir/atomic_target.rs"
+    printf 'fn stable_v2() -> i32 { 42 }\n' > "$rb_file"
+    local orig_sha
+    orig_sha=$(sha256sum "$rb_file" | awk '{print $1}')
+    local rb_manifest
+    rb_manifest=$(hgb_atomic_backup_create "$rb_file" "self_test")
+    if [ ! -f "$rb_manifest" ]; then
+        log_err "Atomic backup manifest missing: $rb_manifest"
+        exit 1
+    fi
+    # Simulate corrupting target before tripping circuit breaker
+    printf 'CORRUPTED_BROKEN_CODE {{{\n' > "$rb_file"
+    hgb_atomic_rollback_trigger "$rb_manifest" "unit_test_corruption" >/dev/null
+    local restored_sha
+    restored_sha=$(sha256sum "$rb_file" | awk '{print $1}')
+    if [ "$restored_sha" != "$orig_sha" ]; then
+        log_err "Atomic rollback checksum mismatch: expected $orig_sha, got $restored_sha"
+        exit 1
+    fi
+    log_ok "Immutable atomic backup & verified SHA-256 rollback trigger verified."
+
     echo "========================================================================"
     log_ok "All circuit-breaker governor hysteresis tests passed with 100% success!"
     echo "========================================================================"
@@ -932,6 +1122,12 @@ main() {
             ;;
         check-recursion)
             hgb_cb_check_recursion "${2:-unknown}" "${3:-1}" "${4:-}" "${5:-0}" "${6:-}" "${7:-}"
+            ;;
+        atomic-backup)
+            hgb_atomic_backup_create "${2:-}" "${3:-cli}"
+            ;;
+        atomic-rollback)
+            hgb_atomic_rollback_trigger "${2:-}" "${3:-cli_trigger}"
             ;;
         --test|test)
             run_self_tests

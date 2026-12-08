@@ -330,3 +330,54 @@ class NetSuiteConnector(BaseErpAdapter):
             _call,
             date_key="tranDate",
         )
+
+    async def pull_inventory_records(
+        self,
+        warehouse: Optional[str] = None,
+        *,
+        limit: int = 500,
+    ) -> List[InventoryItem]:
+        async def _call(tp: str) -> Dict[str, Any]:
+            if self.mode == "restlet":
+                path = self._restlet_path()
+                _, _, resp = await self.http.request_json(
+                    "POST",
+                    path,
+                    provider=self.provider.value,
+                    operation="pull_inventory_records",
+                    traceparent=tp,
+                    headers=self._headers("POST", path),
+                    json_body={"action": "pull_inventory", "warehouse": warehouse, "limit": int(limit)},
+                )
+                return resp
+            where = f"WHERE location = '{warehouse}'" if warehouse else ""
+            sql = (
+                "SELECT itemid, location, quantityavailable, averagecost, lastmodifieddate "
+                f"FROM itemLocation {where} FETCH FIRST {int(limit)} ROWS ONLY"
+            )
+            path = "/services/rest/query/v1/suiteql"
+            _, _, resp = await self.http.request_json(
+                "POST",
+                path,
+                provider=self.provider.value,
+                operation="pull_inventory_records",
+                traceparent=tp,
+                headers=self._headers("POST", path, {"Prefer": "transient"}),
+                json_body={"q": sql},
+            )
+            return resp
+
+        return await self._execute_pull_inventory(
+            f"netsuite-inv-pull:{warehouse or 'ALL'}",
+            _call,
+            lambda r: InventoryItem(
+                sku=str(r.get("itemid", r.get("sku", ""))),
+                warehouse=str(r.get("location", r.get("warehouse", warehouse or "WH-NS"))),
+                quantity_on_hand=float(r.get("quantityavailable", r.get("quantity_on_hand", 0.0))),
+                unit_cost=float(r.get("averagecost", r.get("unit_cost", 0.0))),
+                currency=str(r.get("currency", "USD")),
+                uom=str(r.get("uom", "EA")),
+                updated_at=str(r.get("lastmodifieddate", r.get("updated_at", ""))),
+                metadata={"netsuite_account": self.account_id},
+            ),
+        )

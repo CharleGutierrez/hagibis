@@ -6,7 +6,7 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
-hgb-core = { path = "../hgb-core" }
+hgb-core = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -23,19 +23,23 @@ reqwest = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 rusqlite = { workspace = true }
-hgb-storage = { path = "../hgb-storage" }
+hgb-storage = { workspace = true }
+wit-parser = { workspace = true }
 syn = { version = "2.0", features = ["full", "extra-traits", "visit"] }
-quote = "1.0"
+quote = { workspace = true }
 cpal = "0.15"
 arboard = "3.4"
-tempfile = "3.10"
-uuid = { version = "1.27.0", features = ["v4"] }
-axum = { version = "0.7", features = ["ws"] }
+tempfile = { workspace = true }
+uuid = { workspace = true }
+axum = { workspace = true, features = ["ws"] }
 portable-pty = "0.9"
-notify = "6.1"
-futures-util = "0.3"
-tokio-tungstenite = "0.21"
-flate2 = "1.0"
+notify = { workspace = true }
+futures-util = { workspace = true }
+tokio-tungstenite = { workspace = true }
+flate2 = { workspace = true }
 sha2 = { workspace = true }
-hex = "0.4"
+hex = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+hgb-daemon = { workspace = true }

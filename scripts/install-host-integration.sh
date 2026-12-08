@@ -13,6 +13,9 @@ DEPLOY_HOST="$REPO_ROOT/deploy/host"
 echo "=== 1. Installing User Systemd Service & Lexar Mount-Safety Drop-ins ==="
 mkdir -p "$USER_SYSTEMD"
 install -m 644 "$DEPLOY_SYSTEMD/hagibis.service" "$USER_SYSTEMD/hagibis.service"
+if [ -f "$DEPLOY_SYSTEMD/hgb-otel-sink.service" ]; then
+    install -m 644 "$DEPLOY_SYSTEMD/hgb-otel-sink.service" "$USER_SYSTEMD/hgb-otel-sink.service"
+fi
 
 for svc in hgbd.service hgb-otel-sink.service hgb-governor-loop.service hgb-build-hygiene.service; do
     mkdir -p "$USER_SYSTEMD/${svc}.d"

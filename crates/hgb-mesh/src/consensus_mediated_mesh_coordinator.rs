@@ -684,6 +684,73 @@ impl ConsensusMediatedMeshCoordinator {
         self.engine.install_snapshot(snapshot).await
     }
 
+    /// Creates a compacted Raft snapshot and persists it atomically with BLAKE3 integrity digest.
+    pub async fn save_snapshot_to_dir(&self, dir: &std::path::Path) -> Result<(std::path::PathBuf, String)> {
+        let snapshot = self.create_snapshot_and_compact().await?;
+        let json_bytes = serde_json::to_vec_pretty(&snapshot)
+            .map_err(|e| MeshError::Serialization(format!("Serialize snapshot: {e}")))?;
+        let digest = blake3::hash(&json_bytes).to_hex().to_string();
+
+        std::fs::create_dir_all(dir)?;
+        let snap_path = dir.join("mesh_snapshot.json");
+        let tmp_snap = dir.join(format!(".mesh_snapshot.{}.tmp", std::process::id()));
+        std::fs::write(&tmp_snap, &json_bytes)?;
+        std::fs::rename(&tmp_snap, &snap_path)?;
+
+        let hash_path = dir.join("mesh_snapshot.blake3");
+        let tmp_hash = dir.join(format!(".mesh_snapshot_b3.{}.tmp", std::process::id()));
+        std::fs::write(&tmp_hash, format!("{digest}\n"))?;
+        std::fs::rename(&tmp_hash, &hash_path)?;
+
+        Ok((snap_path, digest))
+    }
+
+    /// Loads, cryptographically verifies (BLAKE3 + state SHA-256), and installs a persisted snapshot.
+    pub async fn load_and_install_snapshot_from_dir(&self, dir: &std::path::Path) -> Result<StateSnapshot> {
+        let snap_path = dir.join("mesh_snapshot.json");
+        let hash_path = dir.join("mesh_snapshot.blake3");
+        let json_bytes = std::fs::read(&snap_path)?;
+        let expected_b3 = std::fs::read_to_string(&hash_path)?;
+        let actual_b3 = blake3::hash(&json_bytes).to_hex().to_string();
+        if actual_b3 != expected_b3.trim() {
+            return Err(MeshError::CheckpointHashMismatch {
+                expected: expected_b3.trim().to_string(),
+                actual: actual_b3,
+            });
+        }
+        let snapshot: StateSnapshot = serde_json::from_slice(&json_bytes)
+            .map_err(|e| MeshError::Serialization(format!("Deserialize snapshot: {e}")))?;
+        if !snapshot.verify_checksum() {
+            return Err(MeshError::CheckpointHashMismatch {
+                expected: snapshot.snapshot_checksum.clone(),
+                actual: snapshot.state.compute_checksum(),
+            });
+        }
+        self.install_snapshot(snapshot.clone()).await?;
+        Ok(snapshot)
+    }
+
+    /// Synchronizes a peer coordinator via snapshot transfer when its commit index or state diverges.
+    pub async fn sync_peer_via_snapshot_or_append(
+        &self,
+        peer: &ConsensusMediatedMeshCoordinator,
+    ) -> Result<bool> {
+        let my_checksum = self.get_replicated_state().await.compute_checksum();
+        let peer_checksum = peer.get_replicated_state().await.compute_checksum();
+        if my_checksum == peer_checksum && self.commit_index().await == peer.commit_index().await {
+            return Ok(false);
+        }
+        let snapshot = self.engine.create_snapshot().await?;
+        if !snapshot.verify_checksum() {
+            return Err(MeshError::CheckpointHashMismatch {
+                expected: snapshot.snapshot_checksum.clone(),
+                actual: snapshot.state.compute_checksum(),
+            });
+        }
+        peer.install_snapshot(snapshot).await?;
+        Ok(true)
+    }
+
     /// Synchronizes committed memory graph updates into a `DistributedEdgeMemoryFabric` instance
     pub async fn sync_committed_to_edge_fabric(
         &self,
@@ -1350,5 +1417,80 @@ mod tests {
             assert_eq!(replicated.builder_patch.codegen_units_override, Some(1));
             assert!(node.get_autopoietic_patch(&immunity_id).await.is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn test_consensus_coordinator_atomic_snapshot_persistence_and_peer_catchup() {
+        let (node_a, _node_b, _node_c) = setup_three_node_cluster().await;
+        assert!(node_a.trigger_election().await.unwrap());
+
+        let idx = node_a
+            .propose_memory_update(AgentMemoryUpdate {
+                agent_id: "agent-sync-01".to_string(),
+                key: "phase".to_string(),
+                value: "v2_synchronized".to_string(),
+                timestamp: 1_765_000_000_001,
+                node_id: "node-alpha".to_string(),
+            })
+            .await
+            .unwrap();
+        node_a
+            .replicate_and_await_quorum(idx, Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let (snap_path, digest) = node_a.save_snapshot_to_dir(tmp_dir.path()).await.unwrap();
+        assert!(snap_path.is_file());
+        assert_eq!(digest.len(), 64);
+
+        let cold_recovered = ConsensusMediatedMeshCoordinator::new(ConsensusCoordinatorConfig {
+            node_id: "node-cold-recover".to_string(),
+            cluster_peers: vec!["node-alpha".to_string(), "node-beta".to_string()],
+            ..Default::default()
+        });
+        let installed = cold_recovered
+            .load_and_install_snapshot_from_dir(tmp_dir.path())
+            .await
+            .unwrap();
+        assert_eq!(
+            installed.state.compute_checksum(),
+            node_a.get_replicated_state().await.compute_checksum()
+        );
+
+        // Tamper detection check: corrupting JSON must fail BLAKE3 validation
+        let mut bad_bytes = std::fs::read(&snap_path).unwrap();
+        bad_bytes.extend_from_slice(b" ");
+        std::fs::write(&snap_path, bad_bytes).unwrap();
+        assert!(cold_recovered
+            .load_and_install_snapshot_from_dir(tmp_dir.path())
+            .await
+            .is_err());
+
+        // Direct peer catch-up sync after further leader state progression
+        let idx2 = node_a
+            .propose_memory_update(AgentMemoryUpdate {
+                agent_id: "agent-sync-01".to_string(),
+                key: "epoch".to_string(),
+                value: "epoch_2".to_string(),
+                timestamp: 1_765_000_000_002,
+                node_id: "node-alpha".to_string(),
+            })
+            .await
+            .unwrap();
+        node_a
+            .replicate_and_await_quorum(idx2, Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        let did_sync = node_a
+            .sync_peer_via_snapshot_or_append(&cold_recovered)
+            .await
+            .unwrap();
+        assert!(did_sync);
+        assert_eq!(
+            cold_recovered.get_replicated_state().await.compute_checksum(),
+            node_a.get_replicated_state().await.compute_checksum()
+        );
     }
 }

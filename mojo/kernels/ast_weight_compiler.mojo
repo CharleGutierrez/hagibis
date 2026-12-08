@@ -17,7 +17,7 @@ from std.math import sqrt, abs, round, min, fma
 comptime ImmOrigin = ImmUntrackedOrigin
 comptime MutOrigin = MutUntrackedOrigin
 comptime SIMD_LANES: Int = 8
-comptime STACK_QBUF_MAX_DIM: Int = 2048
+comptime STACK_QBUF_MAX_DIM: Int = 4096
 
 comptime NOISE_THRESHOLD: Float32 = 1e-4
 comptime NORM_SQ_EPSILON: Float32 = 1e-24
@@ -28,8 +28,10 @@ comptime QUANT_MIN: Float32 = -127.0
 comptime FNV1A_OFFSET_BASIS: UInt64 = 0xcbf29ce484222325
 comptime FNV1A_PRIME: UInt64 = 0x100000001b3
 
-# Canonical ABI Header Magic ("HGBABI01")
+# Canonical ABI Header Magic ("HGBABI01") & Zero-Copy Mmap Weight Slab v2 ("HGBWT002")
 comptime CANONICAL_ABI_HEADER_MAGIC: UInt64 = 0x4847424142493031
+comptime HGWT_V2_MAGIC: UInt64 = 0x3230305457424748
+comptime HGWT_V2_HEADER_BYTES: Int = 64
 
 
 @always_inline
@@ -398,19 +400,18 @@ def eval_weight_tensor_healing_impl(
             out_best_score,
         )
     else:
-        var heap_buf = List[Int8](length=dim, fill=Int8(0))
-        var heap_ptr = Pointer[Int8, MutOrigin](unsafe_from_address=Int(heap_buf.unsafe_ptr()))
-        return _eval_healing_with_qbuf(
+        _ = _eval_healing_streaming_no_alloc(
             query,
             quantized_weights,
             scales,
             num_patterns,
             dim,
-            heap_ptr,
+            True,
             out_scores,
             out_best_idx,
             out_best_score,
         )
+        return Int32(num_patterns)
 
 
 def _match_top_k_with_qbuf(
@@ -493,16 +494,13 @@ def quantized_match_top_k_impl(
             out_scores,
         )
     else:
-        var heap_buf = List[Int8](length=dim, fill=Int8(0))
-        var heap_ptr = Pointer[Int8, MutOrigin](unsafe_from_address=Int(heap_buf.unsafe_ptr()))
-        return _match_top_k_with_qbuf(
+        return _match_top_k_streaming_no_alloc(
             query,
             quantized_weights,
             scales,
             num_patterns,
             dim,
             k,
-            heap_ptr,
             out_indices,
             out_scores,
         )
@@ -609,16 +607,10 @@ def _dot_i8_streaming_no_alloc(
     return dot_i32
 
 
-def _eval_healing_streaming_no_alloc(
+def _compute_query_norm_and_scale(
     query: Pointer[Float32, ImmOrigin],
-    quantized_weights: Pointer[Int8, ImmOrigin],
-    scales: Pointer[Float32, ImmOrigin],
-    num_patterns: Int,
     dim: Int,
-    out_best_idx: Pointer[Int32, MutOrigin],
-    out_best_score: Pointer[Float32, MutOrigin],
-) -> Int32:
-    """Evaluates large-dim queries strictly in-place with zero heap/stack dynamic buffer allocations."""
+) -> Tuple[Float32, Float32]:
     var sum_sq: Float32 = 0.0
     var max_abs_raw: Float32 = 0.0
     var i = 0
@@ -644,13 +636,31 @@ def _eval_healing_streaming_no_alloc(
                 max_abs_raw = av
         i += 1
 
-    var inv_norm: Float32 = 0.0
-    var q_scale: Float32 = 0.0
-    if (sum_sq - sum_sq) == 0.0 and sum_sq > NORM_SQ_EPSILON and max_abs_raw > 0.0:
-        inv_norm = 1.0 / sqrt(sum_sq)
-        q_scale = (max_abs_raw * inv_norm) / QUANT_MAX
-        if q_scale <= 0.0:
-            q_scale = 1e-12
+    if (sum_sq - sum_sq) != 0.0 or sum_sq <= NORM_SQ_EPSILON or max_abs_raw <= 0.0:
+        return (Float32(0.0), Float32(0.0))
+
+    var inv_norm: Float32 = 1.0 / sqrt(sum_sq)
+    var q_scale: Float32 = (max_abs_raw * inv_norm) / QUANT_MAX
+    if q_scale <= 0.0:
+        q_scale = 1e-12
+    return (inv_norm, q_scale)
+
+
+def _eval_healing_streaming_no_alloc(
+    query: Pointer[Float32, ImmOrigin],
+    quantized_weights: Pointer[Int8, ImmOrigin],
+    scales: Pointer[Float32, ImmOrigin],
+    num_patterns: Int,
+    dim: Int,
+    write_scores: Bool,
+    out_scores: Pointer[Float32, MutOrigin],
+    out_best_idx: Pointer[Int32, MutOrigin],
+    out_best_score: Pointer[Float32, MutOrigin],
+) -> Int32:
+    """Evaluates large-dim queries strictly in-place with zero heap/stack dynamic buffer allocations."""
+    var params = _compute_query_norm_and_scale(query, dim)
+    var inv_norm = params[0]
+    var q_scale = params[1]
 
     var best_idx: Int32 = -1
     var best_score: Float32 = -2.0
@@ -661,13 +671,54 @@ def _eval_healing_streaming_no_alloc(
             var w_row = quantized_weights.unsafe_offset(r * dim)
             var dot_i32 = _dot_i8_streaming_no_alloc(query, w_row, dim, inv_norm, q_scale)
             score = _dequantized_cosine_score(dot_i32, q_scale, row_scale)
+        if write_scores and Int(out_scores) != 0:
+            out_scores[unsafe_offset=r] = score
         if score > best_score:
             best_score = score
             best_idx = Int32(r)
 
-    out_best_idx[unsafe_offset=0] = best_idx
-    out_best_score[unsafe_offset=0] = best_score if best_idx >= 0 else 0.0
+    if Int(out_best_idx) != 0:
+        out_best_idx[unsafe_offset=0] = best_idx
+    if Int(out_best_score) != 0:
+        out_best_score[unsafe_offset=0] = best_score if best_idx >= 0 else 0.0
     return 0
+
+
+def _match_top_k_streaming_no_alloc(
+    query: Pointer[Float32, ImmOrigin],
+    quantized_weights: Pointer[Int8, ImmOrigin],
+    scales: Pointer[Float32, ImmOrigin],
+    num_patterns: Int,
+    dim: Int,
+    k: Int,
+    out_indices: Pointer[Int32, MutOrigin],
+    out_scores: Pointer[Float32, MutOrigin],
+) -> Int32:
+    """Top-K quantized matching for arbitrary dim with zero heap allocations."""
+    var params = _compute_query_norm_and_scale(query, dim)
+    var inv_norm = params[0]
+    var q_scale = params[1]
+
+    for slot in range(k):
+        out_indices[unsafe_offset=slot] = -1
+        out_scores[unsafe_offset=slot] = -2.0
+
+    for r in range(num_patterns):
+        var row_scale = scales[unsafe_offset=r]
+        var score: Float32 = 0.0
+        if (row_scale - row_scale) == 0.0 and q_scale > 0.0 and row_scale > 0.0:
+            var w_row = quantized_weights.unsafe_offset(r * dim)
+            var dot_i32 = _dot_i8_streaming_no_alloc(query, w_row, dim, inv_norm, q_scale)
+            score = _dequantized_cosine_score(dot_i32, q_scale, row_scale)
+        if score > out_scores[unsafe_offset=k - 1]:
+            var pos = k - 1
+            while pos > 0 and score > out_scores[unsafe_offset=pos - 1]:
+                out_scores[unsafe_offset=pos] = out_scores[unsafe_offset=pos - 1]
+                out_indices[unsafe_offset=pos] = out_indices[unsafe_offset=pos - 1]
+                pos -= 1
+            out_scores[unsafe_offset=pos] = score
+            out_indices[unsafe_offset=pos] = Int32(r)
+    return Int32(k)
 
 
 def canonical_abi_eval_i8_zero_copy_impl(
@@ -729,6 +780,8 @@ def canonical_abi_eval_i8_zero_copy_impl(
             scales_ptr,
             num_patterns,
             dim,
+            False,
+            out_best_score,
             out_best_idx,
             out_best_score,
         )
@@ -809,3 +862,291 @@ def hgb_mojo_ast_weights_verify_checksum(
         expected_checksum,
         out_computed_checksum,
     )
+
+
+@always_inline
+def _align64(v: Int) -> Int:
+    return (v + 63) & (~63)
+
+
+@always_inline
+def _slab_write_u32(base: Pointer[UInt8, MutOrigin], off: Int, val: UInt32):
+    Pointer[UInt32, MutOrigin](unsafe_from_address=Int(base) + off)[] = val
+
+
+@always_inline
+def _slab_write_u64(base: Pointer[UInt8, MutOrigin], off: Int, val: UInt64):
+    Pointer[UInt64, MutOrigin](unsafe_from_address=Int(base) + off)[] = val
+
+
+@always_inline
+def _slab_read_u32(base: Pointer[UInt8, ImmOrigin], off: Int) -> UInt32:
+    return Pointer[UInt32, ImmOrigin](unsafe_from_address=Int(base) + off)[]
+
+
+@always_inline
+def _slab_read_u64(base: Pointer[UInt8, ImmOrigin], off: Int) -> UInt64:
+    return Pointer[UInt64, ImmOrigin](unsafe_from_address=Int(base) + off)[]
+
+
+@export("hgb_mojo_ast_weights_compile_mmap_v2")
+def hgb_mojo_ast_weights_compile_mmap_v2(
+    embeddings: Pointer[Float32, ImmOrigin],
+    num_patterns: Int32,
+    dim: Int32,
+    slab_ptr: Pointer[UInt8, MutOrigin],
+    slab_cap_bytes: Int64,
+    out_checksum: Pointer[UInt64, MutOrigin],
+) abi("C") -> Int64:
+    """Compiles float32 embeddings directly into a 64B-aligned HGBWT002 mmap slab."""
+    var n_p = Int(num_patterns)
+    var d = Int(dim)
+    if n_p < 0 or d <= 0:
+        return -1
+    var scales_off = HGWT_V2_HEADER_BYTES
+    var scales_bytes = _align64(max(1, n_p) * 4)
+    var weights_off = scales_off + scales_bytes
+    var weights_bytes = _align64(max(1, n_p * d))
+    var total_bytes = weights_off + weights_bytes
+
+    if Int64(slab_cap_bytes) < Int64(total_bytes):
+        return -8
+    if Int(slab_ptr) == 0 or (Int(slab_ptr) & 63) != 0:
+        return -2
+    if n_p > 0 and Int(embeddings) == 0:
+        return -2
+
+    for i in range(HGWT_V2_HEADER_BYTES):
+        slab_ptr[unsafe_offset=i] = 0
+
+    var scales_ptr = Pointer[Float32, MutOrigin](unsafe_from_address=Int(slab_ptr) + scales_off)
+    var weights_ptr = Pointer[Int8, MutOrigin](unsafe_from_address=Int(slab_ptr) + weights_off)
+    var checksum: UInt64 = 0
+    var ck_ptr = Pointer[UInt64, MutOrigin](unsafe_from_address=Int(Pointer(to=checksum)))
+    var rc = compile_ast_weights_impl(embeddings, n_p, d, weights_ptr, scales_ptr, ck_ptr)
+    if rc < 0:
+        return Int64(rc)
+
+    _slab_write_u64(slab_ptr, 0, HGWT_V2_MAGIC)
+    _slab_write_u32(slab_ptr, 8, UInt32(2))
+    _slab_write_u32(slab_ptr, 12, UInt32(1))
+    _slab_write_u32(slab_ptr, 16, UInt32(n_p))
+    _slab_write_u32(slab_ptr, 20, UInt32(d))
+    _slab_write_u64(slab_ptr, 24, UInt64(scales_off))
+    _slab_write_u64(slab_ptr, 32, UInt64(weights_off))
+    _slab_write_u64(slab_ptr, 40, checksum)
+    _slab_write_u64(slab_ptr, 48, UInt64(total_bytes))
+
+    if Int(out_checksum) != 0:
+        out_checksum[unsafe_offset=0] = checksum
+    return Int64(total_bytes)
+
+
+@export("hgb_mojo_ast_weights_attach_mmap_v2")
+def hgb_mojo_ast_weights_attach_mmap_v2(
+    slab_ptr: Pointer[UInt8, ImmOrigin],
+    slab_bytes: Int64,
+    verify_checksum: Int32,
+    out_num_patterns: Pointer[Int32, MutOrigin],
+    out_dim: Pointer[Int32, MutOrigin],
+    out_weights_off: Pointer[UInt64, MutOrigin],
+    out_scales_off: Pointer[UInt64, MutOrigin],
+    out_checksum: Pointer[UInt64, MutOrigin],
+) abi("C") -> Int32:
+    """Near-zero startup O(1) attach for pre-compiled HGBWT002 mmap weight slabs."""
+    if Int(slab_ptr) == 0 or (Int(slab_ptr) & 63) != 0 or slab_bytes < Int64(HGWT_V2_HEADER_BYTES):
+        return -1
+    if _slab_read_u64(slab_ptr, 0) != HGWT_V2_MAGIC:
+        return -2
+    if _slab_read_u32(slab_ptr, 8) != UInt32(2):
+        return -3
+
+    var n_p = Int(_slab_read_u32(slab_ptr, 16))
+    var d = Int(_slab_read_u32(slab_ptr, 20))
+    var scales_off = _slab_read_u64(slab_ptr, 24)
+    var weights_off = _slab_read_u64(slab_ptr, 32)
+    var expected_ck = _slab_read_u64(slab_ptr, 40)
+    var total_bytes = _slab_read_u64(slab_ptr, 48)
+    if d <= 0 or total_bytes > UInt64(slab_bytes) or scales_off < UInt64(HGWT_V2_HEADER_BYTES):
+        return -4
+    if weights_off < scales_off or Int64(weights_off) + Int64(n_p) * Int64(d) > slab_bytes:
+        return -5
+
+    if verify_checksum != 0:
+        var scales_p = Pointer[Float32, ImmOrigin](unsafe_from_address=Int(slab_ptr) + Int(scales_off))
+        var weights_p = Pointer[Int8, ImmOrigin](unsafe_from_address=Int(slab_ptr) + Int(weights_off))
+        var actual_ck: UInt64 = 0
+        var ck_out = Pointer[UInt64, MutOrigin](unsafe_from_address=Int(Pointer(to=actual_ck)))
+        var vrc = verify_ast_weights_checksum_impl(weights_p, scales_p, n_p, d, expected_ck, ck_out)
+        if vrc != 0:
+            return vrc
+
+    if Int(out_num_patterns) != 0:
+        out_num_patterns[unsafe_offset=0] = Int32(n_p)
+    if Int(out_dim) != 0:
+        out_dim[unsafe_offset=0] = Int32(d)
+    if Int(out_weights_off) != 0:
+        out_weights_off[unsafe_offset=0] = weights_off
+    if Int(out_scales_off) != 0:
+        out_scales_off[unsafe_offset=0] = scales_off
+    if Int(out_checksum) != 0:
+        out_checksum[unsafe_offset=0] = expected_ck
+    return 0
+
+
+comptime INT4_MAX_Q: Int32 = 7
+comptime INT4_BIAS: Int32 = 8
+
+
+@export("hgb_mojo_ast_weights_compile_int4_packed")
+def hgb_mojo_ast_weights_compile_int4_packed(
+    embeddings: Pointer[Float32, ImmOrigin],
+    num_patterns: Int32,
+    dim: Int32,
+    out_packed_u8: Pointer[UInt8, MutOrigin],
+    out_scales: Pointer[Float32, MutOrigin],
+    out_checksum: Pointer[UInt64, MutOrigin],
+) abi("C") -> Int64:
+    """Compiles float32 embeddings into symmetric 4-bit sub-byte packed weights (2 weights/byte = 8x compression)."""
+    var n_p = Int(num_patterns)
+    var d = Int(dim)
+    if n_p < 0 or d <= 0 or (d & 1) != 0:
+        return -1
+    if n_p == 0:
+        if Int(out_checksum) != 0:
+            out_checksum[unsafe_offset=0] = FNV1A_OFFSET_BASIS
+        return 0
+    if Int(embeddings) == 0 or Int(out_packed_u8) == 0 or Int(out_scales) == 0:
+        return -2
+
+    var half_d = d >> 1
+    var h = FNV1A_OFFSET_BASIS
+    h = _fnv1a_u32_le(h, UInt32(0x494E5434)) # "INT4"
+    h = _fnv1a_u32_le(h, UInt32(n_p))
+    h = _fnv1a_u32_le(h, UInt32(d))
+
+    for r in range(n_p):
+        var row_in = embeddings.unsafe_offset(r * d)
+        var row_out = out_packed_u8.unsafe_offset(r * half_d)
+
+        var sum_sq: Float32 = 0.0
+        var max_abs_raw: Float32 = 0.0
+        var i = 0
+        while i + SIMD_LANES <= d:
+            var v = row_in.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
+            var valid = (v - v).eq(SIMD[DType.float32, SIMD_LANES](0.0))
+            var vc = valid.select(v, SIMD[DType.float32, SIMD_LANES](0.0))
+            var av = abs(vc)
+            sum_sq += (vc * vc).reduce_add()
+            var cmax = av.reduce_max()
+            if cmax > max_abs_raw:
+                max_abs_raw = cmax
+            i += SIMD_LANES
+        while i < d:
+            var v = row_in[unsafe_offset=i]
+            if (v - v) == 0.0:
+                sum_sq = fma(v, v, sum_sq)
+                var av = abs(v)
+                if av > max_abs_raw:
+                    max_abs_raw = av
+            i += 1
+
+        var inv_norm: Float32 = 0.0
+        var scale: Float32 = 0.0
+        if (sum_sq - sum_sq) == 0.0 and sum_sq > NORM_SQ_EPSILON and max_abs_raw > 0.0:
+            inv_norm = 1.0 / sqrt(sum_sq)
+            scale = (max_abs_raw * inv_norm) / Float32(INT4_MAX_Q)
+            if scale <= 0.0:
+                scale = 1e-12
+        out_scales[unsafe_offset=r] = scale
+
+        for p in range(half_d):
+            var e0 = row_in[unsafe_offset=p * 2]
+            var e1 = row_in[unsafe_offset=p * 2 + 1]
+            var q0: Int32 = 0
+            var q1: Int32 = 0
+            if scale > 0.0:
+                if (e0 - e0) == 0.0:
+                    var s0 = round((e0 * inv_norm) / scale).clamp(Float32(-INT4_MAX_Q), Float32(INT4_MAX_Q))
+                    q0 = Int32(s0)
+                if (e1 - e1) == 0.0:
+                    var s1 = round((e1 * inv_norm) / scale).clamp(Float32(-INT4_MAX_Q), Float32(INT4_MAX_Q))
+                    q1 = Int32(s1)
+            var packed = UInt8((q0 + INT4_BIAS) & 0x0F) | (UInt8((q1 + INT4_BIAS) & 0x0F) << 4)
+            row_out[unsafe_offset=p] = packed
+            h = _fnv1a_byte(h, packed)
+
+        var scale_bits = SIMD[DType.float32, 1](scale).to_bits()
+        h = _fnv1a_u32_le(h, UInt32(scale_bits))
+
+    if Int(out_checksum) != 0:
+        out_checksum[unsafe_offset=0] = h
+    return Int64(n_p * half_d)
+
+
+@export("hgb_mojo_eval_int4_packed_cosine")
+def hgb_mojo_eval_int4_packed_cosine(
+    query: Pointer[Float32, ImmOrigin],
+    packed_u8: Pointer[UInt8, ImmOrigin],
+    scales: Pointer[Float32, ImmOrigin],
+    num_patterns: Int32,
+    dim: Int32,
+    out_best_idx: Pointer[Int32, MutOrigin],
+    out_best_score: Pointer[Float32, MutOrigin],
+) abi("C") -> Int32:
+    """Evaluates packed 4-bit weights directly in-place with zero heap allocations."""
+    var n_p = Int(num_patterns)
+    var d = Int(dim)
+    if n_p <= 0 or d <= 0 or (d & 1) != 0:
+        return -1
+    if Int(query) == 0 or Int(packed_u8) == 0 or Int(scales) == 0:
+        return -2
+
+    var params = _compute_query_norm_and_scale(query, d)
+    var inv_norm = params[0]
+    var half_d = d >> 1
+    var best_idx: Int32 = -1
+    var best_score: Float32 = -2.0
+
+    for r in range(n_p):
+        var r_scale = scales[unsafe_offset=r]
+        var score: Float32 = 0.0
+        if inv_norm > 0.0 and r_scale > 0.0 and (r_scale - r_scale) == 0.0:
+            var row_p = packed_u8.unsafe_offset(r * half_d)
+            var dot0: Float32 = 0.0
+            var dot1: Float32 = 0.0
+            var p = 0
+            while p + 4 <= half_d:
+                var b0 = Int32(row_p[unsafe_offset=p])
+                var b1 = Int32(row_p[unsafe_offset=p + 1])
+                var b2 = Int32(row_p[unsafe_offset=p + 2])
+                var b3 = Int32(row_p[unsafe_offset=p + 3])
+                var q_off = p * 2
+                dot0 = fma(query[unsafe_offset=q_off], Float32((b0 & 0x0F) - INT4_BIAS), dot0)
+                dot1 = fma(query[unsafe_offset=q_off + 1], Float32(((b0 >> 4) & 0x0F) - INT4_BIAS), dot1)
+                dot0 = fma(query[unsafe_offset=q_off + 2], Float32((b1 & 0x0F) - INT4_BIAS), dot0)
+                dot1 = fma(query[unsafe_offset=q_off + 3], Float32(((b1 >> 4) & 0x0F) - INT4_BIAS), dot1)
+                dot0 = fma(query[unsafe_offset=q_off + 4], Float32((b2 & 0x0F) - INT4_BIAS), dot0)
+                dot1 = fma(query[unsafe_offset=q_off + 5], Float32(((b2 >> 4) & 0x0F) - INT4_BIAS), dot1)
+                dot0 = fma(query[unsafe_offset=q_off + 6], Float32((b3 & 0x0F) - INT4_BIAS), dot0)
+                dot1 = fma(query[unsafe_offset=q_off + 7], Float32(((b3 >> 4) & 0x0F) - INT4_BIAS), dot1)
+                p += 4
+            while p < half_d:
+                var byte_val = Int32(row_p[unsafe_offset=p])
+                dot0 = fma(query[unsafe_offset=p * 2], Float32((byte_val & 0x0F) - INT4_BIAS), dot0)
+                dot1 = fma(query[unsafe_offset=p * 2 + 1], Float32(((byte_val >> 4) & 0x0F) - INT4_BIAS), dot1)
+                p += 1
+            score = (dot0 + dot1) * (inv_norm * r_scale)
+            if score > 1.0:
+                score = 1.0
+            elif score < -1.0:
+                score = -1.0
+        if score > best_score:
+            best_score = score
+            best_idx = Int32(r)
+
+    if Int(out_best_idx) != 0:
+        out_best_idx[unsafe_offset=0] = best_idx
+    if Int(out_best_score) != 0:
+        out_best_score[unsafe_offset=0] = best_score if best_idx >= 0 else Float32(0.0)
+    return 0

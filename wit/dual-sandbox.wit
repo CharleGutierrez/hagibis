@@ -1,6 +1,6 @@
 // Hagibis Unified WebAssembly & Firecracker Dual-Sandbox Specification (WIT)
 // Standardizes plugin execution, capability gating, and untrusted agent tool-calls.
-package hagibis:dual-sandbox@0.1.0;
+package hagibis:dual-sandbox@0.2.0;
 
 /// Standard types for dual-sandbox tiering (Wasm and Firecracker MicroVM)
 interface types {

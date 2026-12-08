@@ -24,8 +24,10 @@ import json
 import os
 import re
 import socket
+import threading
 import time
 import uuid
+from collections import deque
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -95,6 +97,7 @@ class HardwareCollectorConfig:
     psi_mem_spike_avg10: float = 10.0
     psi_cpu_spike_avg10: float = 25.0
     mem_used_spike_pct: float = 85.0
+    sample_cache_ttl_ms: float = 0.0
 
 
 @dataclass
@@ -168,6 +171,12 @@ class HardwareTelemetrySample:
     is_memory_pressured: bool
     is_cpu_pressured: bool
     hgbd_snapshot: Optional[HgbdRuntimeSnapshot] = None
+    inference_p50_ms: float = 0.0
+    inference_p95_ms: float = 0.0
+    inference_p99_ms: float = 0.0
+    inference_tokens_per_sec: float = 0.0
+    inference_total_tokens: int = 0
+    inference_sample_count: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -189,6 +198,11 @@ class HardwareTelemetrySample:
             self._gauge("system.psi.memory.some.avg10", "%", self.psi_memory.some_avg10, ts_ns),
             self._gauge("system.psi.memory.full.avg10", "%", self.psi_memory.full_avg10, ts_ns),
             self._gauge("system.psi.cpu.some.avg10", "%", self.psi_cpu.some_avg10, ts_ns),
+            self._gauge("hagibis.inference.latency.p50_ms", "ms", self.inference_p50_ms, ts_ns),
+            self._gauge("hagibis.inference.latency.p95_ms", "ms", self.inference_p95_ms, ts_ns),
+            self._gauge("hagibis.inference.latency.p99_ms", "ms", self.inference_p99_ms, ts_ns),
+            self._gauge("hagibis.inference.tokens_per_sec", "{token}/s", self.inference_tokens_per_sec, ts_ns),
+            self._gauge("hagibis.inference.tokens_total", "{token}", float(self.inference_total_tokens), ts_ns),
         ]
         if self.hgbd_snapshot and self.hgbd_snapshot.available:
             metrics.extend(
@@ -355,6 +369,102 @@ class OtelHardwareCollector:
 
     def __init__(self, config: Optional[HardwareCollectorConfig] = None) -> None:
         self.config = config or HardwareCollectorConfig()
+        self._cache_lock = threading.RLock()
+        self._cached_sample: Optional[HardwareTelemetrySample] = None
+        self._cached_at_monotonic: float = 0.0
+        self._refresh_inflight: bool = False
+        self._inference_lock = threading.Lock()
+        self._inference_latencies_ms: deque[float] = deque(maxlen=1024)
+        self._inference_token_window: deque[Tuple[float, int, float]] = deque(maxlen=1024)
+        self._inference_total_tokens: int = 0
+
+    def record_inference_latency(self, latency_ms: float, tokens_generated: int = 0) -> None:
+        """Records an inference latency observation and generated token count for rolling P50/P95/P99 & throughput."""
+        clean_lat = max(0.0, float(latency_ms))
+        clean_toks = max(0, int(tokens_generated))
+        now = time.monotonic()
+        with self._inference_lock:
+            self._inference_latencies_ms.append(clean_lat)
+            self._inference_token_window.append((now, clean_toks, clean_lat))
+            self._inference_total_tokens += clean_toks
+
+    def get_inference_throughput_stats(self) -> Dict[str, Any]:
+        with self._inference_lock:
+            lats = sorted(self._inference_latencies_ms)
+            window = list(self._inference_token_window)
+            total_toks = self._inference_total_tokens
+        if not lats:
+            return {
+                "sample_count": 0,
+                "p50_ms": 0.0,
+                "p95_ms": 0.0,
+                "p99_ms": 0.0,
+                "tokens_per_sec": 0.0,
+                "total_tokens": total_toks,
+            }
+        n = len(lats)
+        p50 = lats[(50 * (n - 1)) // 100]
+        p95 = lats[(95 * (n - 1)) // 100]
+        p99 = lats[(99 * (n - 1)) // 100]
+        win_toks = sum(item[1] for item in window)
+        win_lat_s = sum(item[2] for item in window) / 1000.0
+        if len(window) >= 2 and (window[-1][0] - window[0][0]) > 1e-3:
+            wall_s = window[-1][0] - window[0][0]
+            tps = win_toks / max(wall_s, win_lat_s, 1e-6)
+        else:
+            tps = (win_toks / win_lat_s) if win_lat_s > 1e-6 else 0.0
+        return {
+            "sample_count": n,
+            "p50_ms": round(p50, 4),
+            "p95_ms": round(p95, 4),
+            "p99_ms": round(p99, 4),
+            "tokens_per_sec": round(tps, 2),
+            "total_tokens": total_toks,
+        }
+
+    def evaluate_cognitive_governor_feedback(
+        self, sample: Optional[HardwareTelemetrySample] = None
+    ) -> Dict[str, Any]:
+        """Produces autonomous cognitive-loop directives from live hardware, thermal, and P99 metrics."""
+        hw = sample or self.collect_hardware_sample_nonblocking(include_hgbd=False)
+        thermal_high = hw.thermal_available and hw.max_temp_c >= self.config.thermal_spike_c
+        mem_pressured = hw.is_memory_pressured
+        p99_breach = hw.inference_p99_ms >= 25.0 and hw.inference_sample_count > 0
+
+        if thermal_high or hw.max_temp_c >= self.config.thermal_critical_c:
+            action = "THERMAL_NPU_OFFLOAD_AND_THROTTLE"
+            npu_w, igpu_w, cpu_w = 0.72, 0.18, 0.10
+            throttle_batch = True
+            trigger_pgo = False
+            reason = f"thermal_spike={hw.max_temp_c:.1f}C"
+        elif p99_breach or mem_pressured:
+            action = "AUTOPOIETIC_PGO_REOPTIMIZE"
+            npu_w, igpu_w, cpu_w = 0.52, 0.30, 0.18
+            throttle_batch = bool(mem_pressured)
+            trigger_pgo = bool(p99_breach)
+            reason = f"p99_ms={hw.inference_p99_ms:.2f},mem_pct={hw.mem_used_pct:.1f}"
+        else:
+            action = "NOMINAL_PEAK_THROUGHPUT"
+            npu_w, igpu_w, cpu_w = 0.45, 0.35, 0.20
+            throttle_batch = False
+            trigger_pgo = False
+            reason = f"nominal_tps={hw.inference_tokens_per_sec:.1f}"
+
+        return {
+            "action": action,
+            "npu_weight": npu_w,
+            "igpu_weight": igpu_w,
+            "cpu_weight": cpu_w,
+            "throttle_batch": throttle_batch,
+            "trigger_pgo_reoptimize": trigger_pgo,
+            "reason": reason,
+            "observed": {
+                "max_temp_c": hw.max_temp_c,
+                "mem_used_pct": hw.mem_used_pct,
+                "inference_p99_ms": hw.inference_p99_ms,
+                "inference_tokens_per_sec": hw.inference_tokens_per_sec,
+            },
+        }
 
     def read_thermal_zones(self) -> Tuple[bool, List[ThermalZoneSample], float, float]:
         zones: List[ThermalZoneSample] = []
@@ -599,7 +709,25 @@ class OtelHardwareCollector:
                 return decoded, will_close
         return None, will_close
 
-    def collect_hardware_sample(self, include_hgbd: bool = True) -> HardwareTelemetrySample:
+    def collect_hardware_sample(
+        self,
+        include_hgbd: bool = True,
+        max_cache_age_ms: Optional[float] = None,
+    ) -> HardwareTelemetrySample:
+        ttl_ms = (
+            float(self.config.sample_cache_ttl_ms)
+            if max_cache_age_ms is None
+            else float(max_cache_age_ms)
+        )
+        if ttl_ms > 0.0:
+            now_mono = time.monotonic()
+            with self._cache_lock:
+                if self._cached_sample is not None:
+                    age_ms = (now_mono - self._cached_at_monotonic) * 1000.0
+                    has_hgbd = self._cached_sample.hgbd_snapshot is not None
+                    if age_ms <= ttl_ms and (not include_hgbd or has_hgbd):
+                        return self._cached_sample
+
         iso, now_ms, now_ns = _utc_now_parts()
         cpu_count = os.cpu_count() or 1
         freqs, avg_freq, governor = self.read_cpu_frequencies_and_governor()
@@ -619,8 +747,9 @@ class OtelHardwareCollector:
         is_cpu_pressured = (
             psi_cpu.available and psi_cpu.some_avg10 >= self.config.psi_cpu_spike_avg10
         ) or load_1m >= (cpu_count * 0.90)
+        inf_stats = self.get_inference_throughput_stats()
 
-        return HardwareTelemetrySample(
+        sample = HardwareTelemetrySample(
             node_id=self.config.node_id,
             tenant_id=self.config.tenant_id,
             timestamp_iso=iso,
@@ -649,7 +778,54 @@ class OtelHardwareCollector:
             is_memory_pressured=is_memory_pressured,
             is_cpu_pressured=is_cpu_pressured,
             hgbd_snapshot=hgbd_snap,
+            inference_p50_ms=inf_stats["p50_ms"],
+            inference_p95_ms=inf_stats["p95_ms"],
+            inference_p99_ms=inf_stats["p99_ms"],
+            inference_tokens_per_sec=inf_stats["tokens_per_sec"],
+            inference_total_tokens=inf_stats["total_tokens"],
+            inference_sample_count=inf_stats["sample_count"],
         )
+        with self._cache_lock:
+            self._cached_sample = sample
+            self._cached_at_monotonic = time.monotonic()
+        return sample
+
+    def _trigger_background_refresh(self, include_hgbd: bool = True) -> None:
+        with self._cache_lock:
+            if self._refresh_inflight:
+                return
+            self._refresh_inflight = True
+
+        def _worker() -> None:
+            try:
+                self.collect_hardware_sample(include_hgbd=include_hgbd, max_cache_age_ms=0.0)
+            except Exception:
+                pass
+            finally:
+                with self._cache_lock:
+                    self._refresh_inflight = False
+
+        threading.Thread(target=_worker, name="hgb-hw-telemetry-refresh", daemon=True).start()
+
+    def collect_hardware_sample_nonblocking(
+        self,
+        include_hgbd: bool = True,
+        max_stale_ms: float = 2000.0,
+    ) -> HardwareTelemetrySample:
+        """Returns cached sample in O(1) while asynchronously refreshing stale hardware snapshots."""
+        now_mono = time.monotonic()
+        with self._cache_lock:
+            if self._cached_sample is not None:
+                age_ms = (now_mono - self._cached_at_monotonic) * 1000.0
+                if age_ms <= max_stale_ms:
+                    if age_ms >= max(50.0, max_stale_ms * 0.5):
+                        self._trigger_background_refresh(include_hgbd=include_hgbd)
+                    return self._cached_sample
+        # Cold start: collect procfs/sysfs without blocking on HTTP hgbd socket, then trigger async hgbd refresh
+        sample = self.collect_hardware_sample(include_hgbd=False, max_cache_age_ms=0.0)
+        if include_hgbd and self.config.hgbd_base_url:
+            self._trigger_background_refresh(include_hgbd=True)
+        return sample
 
     def build_node_health_event(
         self,
@@ -677,6 +853,11 @@ class OtelHardwareCollector:
             "psi_mem_some_avg10": hw.psi_memory.some_avg10,
             "psi_cpu_some_avg10": hw.psi_cpu.some_avg10,
             "active_governor": hw.active_governor,
+            "inference_p50_ms": hw.inference_p50_ms,
+            "inference_p95_ms": hw.inference_p95_ms,
+            "inference_p99_ms": hw.inference_p99_ms,
+            "inference_tokens_per_sec": hw.inference_tokens_per_sec,
+            "inference_total_tokens": hw.inference_total_tokens,
         }
         if hw.hgbd_snapshot and hw.hgbd_snapshot.available:
             attrs["ring_mpmc_depth"] = hw.hgbd_snapshot.mpmc_depth

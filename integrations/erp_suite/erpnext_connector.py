@@ -229,3 +229,42 @@ class ErpNextConnector(BaseErpAdapter):
             _call,
             account_keys=("account", "account_code"),
         )
+
+    async def pull_inventory_records(
+        self,
+        warehouse: Optional[str] = None,
+        *,
+        limit: int = 500,
+    ) -> List[InventoryItem]:
+        async def _call(tp: str) -> Dict[str, Any]:
+            fields_param = quote(
+                json.dumps(["item_code", "warehouse", "actual_qty", "valuation_rate", "stock_uom", "modified"])
+            )
+            path = f"/api/resource/Bin?fields={fields_param}&limit_page_length={int(limit)}"
+            if warehouse:
+                filters_param = quote(json.dumps([["Bin", "warehouse", "=", warehouse]]))
+                path += f"&filters={filters_param}"
+            _, _, resp = await self.http.request_json(
+                "GET",
+                path,
+                provider=self.provider.value,
+                operation="pull_inventory_records",
+                traceparent=tp,
+                headers=self._auth_headers(),
+            )
+            return resp
+
+        return await self._execute_pull_inventory(
+            f"erpnext-inv-pull:{warehouse or 'ALL'}",
+            _call,
+            lambda r: InventoryItem(
+                sku=str(r.get("item_code", r.get("sku", ""))),
+                warehouse=str(r.get("warehouse", warehouse or "Stores - HGB")),
+                quantity_on_hand=float(r.get("actual_qty", r.get("quantity_on_hand", 0.0))),
+                unit_cost=float(r.get("valuation_rate", r.get("unit_cost", 0.0))),
+                currency=str(r.get("currency", "USD")),
+                uom=str(r.get("stock_uom", r.get("uom", "EA"))),
+                updated_at=str(r.get("modified", r.get("updated_at", ""))),
+                metadata={"frappe_doctype": "Bin"},
+            ),
+        )

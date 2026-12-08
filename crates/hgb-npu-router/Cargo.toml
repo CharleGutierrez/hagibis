@@ -6,10 +6,10 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
-hgb-core = { path = "../hgb-core" }
-hgb-mesh = { path = "../hgb-mesh" }
-hgb-storage = { path = "../hgb-storage" }
-hgb-wasm-kernel = { path = "../hgb-wasm-kernel" }
+hgb-core = { workspace = true }
+hgb-mesh = { workspace = true }
+hgb-storage = { workspace = true }
+hgb-wasm-kernel = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
@@ -18,13 +18,13 @@ thiserror = { workspace = true }
 chrono = { workspace = true }
 tracing = { workspace = true }
 rusqlite = { workspace = true }
-uuid = { version = "1.0", features = ["v4", "serde"] }
+uuid = { workspace = true, features = ["serde"] }
 sha2 = { workspace = true }
-hex = "0.4.3"
+hex = { workspace = true }
 rayon = "1.12"
 blake3 = { workspace = true }
 memmap2 = { workspace = true }
-libc = "0.2"
+libc = { workspace = true }
 
 [dev-dependencies]
-tempfile = "3.10"
+tempfile = { workspace = true }
