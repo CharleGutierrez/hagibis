@@ -39,6 +39,7 @@ EVENT_OFFICE365_SYNC = "office365_sync_event"
 EVENT_OSS_OFFICE = "oss_office_event"
 EVENT_ERP_INTEGRATION = "erp_integration_event"
 EVENT_SECURITY_INCIDENT = "security_incident_event"
+EVENT_AGENT_LIFECYCLE = "agent_lifecycle_event"
 VALID_EVENT_TYPES = (
     EVENT_NODE_HEALTH,
     EVENT_CANARY_ROLLBACK,
@@ -47,6 +48,7 @@ VALID_EVENT_TYPES = (
     EVENT_OSS_OFFICE,
     EVENT_ERP_INTEGRATION,
     EVENT_SECURITY_INCIDENT,
+    EVENT_AGENT_LIFECYCLE,
 )
 
 
@@ -1061,3 +1063,124 @@ class OtelHardwareCollector:
             hardware_sample=hw,
             attributes=attrs,
         )
+
+    def build_agent_lifecycle_event(
+        self,
+        agent_id: str,
+        from_state: str,
+        to_state: str,
+        *,
+        objective: str = "",
+        sandbox_tier: str = "microvm_seccomp_execve",
+        resource_profile: Optional[Dict[str, Any]] = None,
+        reason: str = "",
+        traceparent: Optional[str] = None,
+        sample: Optional[HardwareTelemetrySample] = None,
+        extra_attributes: Optional[Dict[str, Any]] = None,
+    ) -> OtelSinkEvent:
+        """Builds an OpenTelemetry agent lifecycle transition span event."""
+        hw = sample or self.collect_hardware_sample(include_hgbd=False)
+        iso, now_ms, now_ns = _utc_now_parts()
+        trace_id = _new_trace_id()
+        span_id = _new_span_id()
+        resolved_traceparent = traceparent or f"00-{trace_id}-{span_id}-01"
+        if traceparent and len(traceparent.split("-")) == 4:
+            parts = traceparent.split("-")
+            if len(parts[1]) == 32 and len(parts[2]) == 16:
+                trace_id = parts[1].lower()
+                span_id = parts[2].lower()
+
+        transition = f"{from_state} -> {to_state}" if from_state else to_state
+        sev = "WARN" if to_state in ("Suspended", "Terminated") and reason else "INFO"
+        attrs: Dict[str, Any] = {
+            "agent.id": str(agent_id),
+            "agent.from_state": str(from_state),
+            "agent.to_state": str(to_state),
+            "agent.transition": transition,
+            "agent.objective": str(objective),
+            "agent.sandbox_tier": str(sandbox_tier),
+            "agent.reason": str(reason),
+            "agent.resource_profile": dict(resource_profile or {}),
+        }
+        if extra_attributes:
+            attrs.update(extra_attributes)
+
+        return OtelSinkEvent(
+            event_id=str(uuid.uuid4()),
+            event_type=EVENT_AGENT_LIFECYCLE,
+            tenant_id=self.config.tenant_id,
+            node_id=self.config.node_id,
+            severity=sev,
+            timestamp_iso=iso,
+            timestamp_unix_ms=now_ms,
+            timestamp_unix_nano=now_ns,
+            trace_id=trace_id,
+            span_id=span_id,
+            traceparent=resolved_traceparent,
+            summary=(
+                f"Agent [{agent_id}] lifecycle {transition}"
+                + (f" ({reason})" if reason else "")
+            ),
+            hardware_sample=hw,
+            attributes=attrs,
+        )
+
+
+_DEFAULT_COLLECTOR: Optional[OtelHardwareCollector] = None
+
+
+def _get_default_collector() -> OtelHardwareCollector:
+    global _DEFAULT_COLLECTOR
+    if _DEFAULT_COLLECTOR is None:
+        _DEFAULT_COLLECTOR = OtelHardwareCollector(HardwareCollectorConfig())
+    return _DEFAULT_COLLECTOR
+
+
+def build_agent_lifecycle_event(
+    agent_id: str,
+    from_state: str,
+    to_state: str,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """Convenience module helper returning a serialized `agent_lifecycle_event` dict."""
+    ev = _get_default_collector().build_agent_lifecycle_event(
+        agent_id=agent_id,
+        from_state=from_state,
+        to_state=to_state,
+        **kwargs,
+    )
+    return ev.to_dict()
+
+
+def build_security_incident_event(
+    *,
+    component: str = "hagibis",
+    incident_type: str = "security_incident",
+    severity: str = "CRITICAL",
+    target: str = "",
+    mitigation: str = "quarantine",
+    reason: str = "",
+    details: Optional[Dict[str, Any]] = None,
+    trace_source: str = "",
+) -> Dict[str, Any]:
+    """Convenience module helper returning a serialized `security_incident_event` dict."""
+    ev = _get_default_collector().build_security_incident_event(
+        incident_kind=incident_type,
+        component=component,
+        target=target or component,
+        blocked=True,
+        action_taken=mitigation,
+        severity=severity,
+        extra_attributes={"reason": reason, "trace_source": trace_source, "details": details or {}},
+    )
+    doc = ev.to_dict()
+    doc["component"] = component
+    doc["incident_type"] = incident_type
+    doc["target"] = target
+    doc["mitigation"] = mitigation
+    doc["reason"] = reason
+    doc["details"] = details or {}
+    doc["trace_source"] = trace_source
+    doc["timestamp"] = doc["timestamp_iso"]
+    doc["unix_ms"] = doc["timestamp_unix_ms"]
+    return doc

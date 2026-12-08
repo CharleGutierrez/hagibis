@@ -315,3 +315,67 @@ def run_confined_subprocess(
         text=True,
         timeout=timeout,
     )
+
+
+_FORBIDDEN_AGENT_COMMAND_PATTERNS = (
+    "sudo ",
+    "su ",
+    "pkexec",
+    "insmod",
+    "rmmod",
+    "modprobe",
+    "mount ",
+    "umount ",
+    "chroot ",
+    "nsenter",
+    "/proc/self/mem",
+    "ptrace(",
+    "rm -rf /",
+    ":(){",
+    "mkfs.",
+    "dd if=",
+    "/dev/mem",
+    "/dev/kmem",
+)
+
+
+def validate_agent_command(
+    command: str,
+    *,
+    allow_shell_metachars: bool = True,
+) -> str:
+    """Rejects empty, NUL-injected, or raw privilege/host-escape sub-agent commands."""
+    if not isinstance(command, str) or not command.strip():
+        raise SandboxSecurityError("Agent command must be a non-empty string")
+    if "\x00" in command:
+        raise SandboxSecurityError("Agent command contains NUL byte")
+    low = command.lower()
+    for pat in _FORBIDDEN_AGENT_COMMAND_PATTERNS:
+        if pat in low:
+            raise SandboxSecurityError(
+                f"Blocked unsafe host-escape/privilege pattern in agent command: {pat.strip()!r}"
+            )
+    if not allow_shell_metachars and any(ch in command for ch in (";", "|", "&", "`", "$(", "\n")):
+        raise SandboxSecurityError(
+            "Blocked disallowed shell metacharacters in strict agent command mode"
+        )
+    return command
+
+
+def enforce_agent_capability(
+    granted: Iterable[str],
+    required: str,
+    *,
+    sandbox_tier: str = "microvm",
+) -> None:
+    """Enforces capability allowlist and mandatory sandbox isolation tier before task execution."""
+    if not sandbox_tier or sandbox_tier.strip().lower() in ("none", "raw", "unsandboxed", "host"):
+        raise SandboxSecurityError(
+            f"Raw unsandboxed execution forbidden for sub-agent (tier={sandbox_tier!r})"
+        )
+    caps = {str(c).strip().lower() for c in (granted or []) if str(c).strip()}
+    req = (required or "").strip().lower()
+    if req and req not in caps and "*" not in caps and "all" not in caps:
+        raise SandboxSecurityError(
+            f"Agent capability violation: required '{req}' not in granted {sorted(caps)}"
+        )

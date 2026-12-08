@@ -46,6 +46,8 @@ if [ -z "${RAM_JAIL_BASE:-}" ]; then
 fi
 CANARY_STORE_DIR="${CANARY_STORE_DIR:-${RAM_JAIL_BASE}/canary_snapshots}"
 CANARY_BOOT_WINDOW_SECS="${CANARY_BOOT_WINDOW_SECS:-3}"
+AGENT_STORE_DIR="${AGENT_STORE_DIR:-${RAM_JAIL_BASE}/agents}"
+HGB_OTEL_SINK="${HGB_OTEL_SINK:-/tmp/hgb_otel_events.jsonl}"
 CGROUP_BASE="/sys/fs/cgroup"
 TIMEOUT_SECS=30
 MEMORY_MB=256
@@ -1474,6 +1476,668 @@ cmd_canary_status() {
 }
 
 # ------------------------------------------------------------------------------
+# Agent Orchestration Lifecycle Engine (Spawn -> Active -> Suspended -> Terminated)
+# ------------------------------------------------------------------------------
+agent_lifecycle_engine() {
+    HGB_EXECVE_SHIM_SO="${SCRIPT_DIR}/execve_shim.so" \
+    HGB_WORKSPACE_ROOT="${WORKSPACE_ROOT}" \
+    AGENT_STORE_DIR="${AGENT_STORE_DIR}" \
+    HGB_OTEL_SINK="${HGB_OTEL_SINK}" \
+    python3 - "$@" <<'PY'
+import json
+import os
+import re
+import resource
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+STORE_DIR = os.environ["AGENT_STORE_DIR"]
+OTEL_SINK = os.environ.get("HGB_OTEL_SINK", "/tmp/hgb_otel_events.jsonl")
+SHIM_SO = os.environ.get("HGB_EXECVE_SHIM_SO", "")
+WORKSPACE_ROOT = os.environ.get("HGB_WORKSPACE_ROOT", os.getcwd())
+MAX_ALLOWED_MEM_MB = int(os.environ.get("HGB_AGENT_MAX_MEM_MB", "2048"))
+MAX_ALLOWED_TEMP_C = float(os.environ.get("HGB_AGENT_MAX_TEMP_C", "85.0"))
+
+if WORKSPACE_ROOT not in sys.path:
+    sys.path.insert(0, WORKSPACE_ROOT)
+
+
+def now_iso():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def sanitize_agent_id(raw: str) -> str:
+    if not raw or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", raw):
+        raise ValueError(f"Invalid agent_id {raw!r}; must match [A-Za-z0-9_.-]{{1,64}}")
+    return raw
+
+
+def read_max_thermal_c() -> float:
+    base = "/sys/class/thermal"
+    peak = 0.0
+    if not os.path.isdir(base):
+        return peak
+    for entry in os.listdir(base):
+        if not entry.startswith("thermal_zone"):
+            continue
+        tfile = os.path.join(base, entry, "temp")
+        try:
+            with open(tfile, "r", encoding="utf-8") as f:
+                val = int(f.read().strip())
+            c = val / 1000.0 if val > 200 else float(val)
+            if c > peak:
+                peak = c
+        except Exception:
+            pass
+    return peak
+
+
+def validate_command_text(cmd: str) -> str:
+    from integrations.security_sandbox_guard import validate_agent_command
+    return validate_agent_command(cmd)
+
+
+def confined_env_for_agent(work_dir: str, extra_env=None) -> dict:
+    env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": work_dir,
+        "TMPDIR": work_dir,
+        "LC_ALL": "C.UTF-8",
+        "HGB_SANDBOX_AGENT": "1",
+    }
+    if os.path.isfile(SHIM_SO):
+        env["LD_PRELOAD"] = SHIM_SO
+        env["HGB_SHIM_MODE"] = os.environ.get("HGB_SHIM_MODE", "enforce")
+        env["HGB_SECCOMP_ENFORCE"] = os.environ.get("HGB_SECCOMP_ENFORCE", "1")
+        env["HGB_SHIM_BLOCK_INLINE_SHELL"] = os.environ.get("HGB_SHIM_BLOCK_INLINE_SHELL", "1")
+    if isinstance(extra_env, dict):
+        for k, v in extra_env.items():
+            if k not in ("LD_PRELOAD", "BASH_ENV", "ENV", "PYTHONINSPECT", "PERL5OPT", "RUBYOPT"):
+                env[str(k)] = str(v)
+    return env
+
+
+def make_rlimit_preexec(mem_mb: int, cpu_secs: int):
+    mem_bytes = max(32, int(mem_mb)) * 1024 * 1024
+    cpu_cap = max(5, int(cpu_secs))
+
+    def _apply():
+        try:
+            resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
+        except Exception:
+            pass
+        try:
+            resource.setrlimit(resource.RLIMIT_CPU, (cpu_cap, cpu_cap))
+        except Exception:
+            pass
+        try:
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        except Exception:
+            pass
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
+        except Exception:
+            pass
+
+    return _apply
+
+
+def unshare_supported() -> bool:
+    if shutil.which("unshare") is None:
+        return False
+    try:
+        rc = subprocess.run(
+            ["unshare", "-r", "-n", "/bin/true"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        ).returncode
+        return rc == 0
+    except Exception:
+        return False
+
+
+def pid_alive(pid) -> bool:
+    if not pid or int(pid) <= 0:
+        return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def pid_rss_mb(pid) -> float:
+    try:
+        with open(f"/proc/{int(pid)}/statm", "r", encoding="utf-8") as f:
+            pages = int(f.read().split()[1])
+        return round((pages * os.sysconf("SC_PAGE_SIZE")) / (1024.0 * 1024.0), 3)
+    except Exception:
+        return 0.0
+
+
+def emit_otel_transition(agent_id, from_state, to_state, objective="", resource_profile=None, reason="", details=None):
+    parent = os.path.dirname(OTEL_SINK)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    record = None
+    try:
+        from integrations.telemetry.otel_hardware_collector import build_agent_lifecycle_event
+        record = build_agent_lifecycle_event(
+            agent_id=agent_id,
+            from_state=from_state,
+            to_state=to_state,
+            objective=objective,
+            sandbox_tier="microvm_seccomp_execve",
+            resource_profile=resource_profile or {},
+            reason=reason,
+            extra_attributes=details or {},
+        )
+    except Exception:
+        now_ms = int(time.time() * 1000)
+        transition = f"{from_state} -> {to_state}" if from_state else to_state
+        record = {
+            "event_id": str(uuid.uuid4()),
+            "event_type": "agent_lifecycle_event",
+            "severity": "WARN" if to_state in ("Suspended", "Terminated") and reason else "INFO",
+            "timestamp_iso": now_iso(),
+            "timestamp_unix_ms": now_ms,
+            "summary": f"Agent [{agent_id}] lifecycle {transition}",
+            "attributes": {
+                "agent.id": agent_id,
+                "agent.from_state": from_state,
+                "agent.to_state": to_state,
+                "agent.transition": transition,
+                "agent.objective": objective,
+                "agent.resource_profile": resource_profile or {},
+                "agent.reason": reason,
+                **(details or {}),
+            },
+        }
+    with open(OTEL_SINK, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, sort_keys=True) + "\n")
+    return record
+
+
+def load_agent_state(agent_id: str) -> dict:
+    path = os.path.join(STORE_DIR, agent_id, "state.json")
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Agent '{agent_id}' is not registered in {STORE_DIR}")
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_agent_state(agent_id: str, state: dict) -> None:
+    agent_dir = os.path.join(STORE_DIR, agent_id)
+    os.makedirs(agent_dir, exist_ok=True)
+    tmp = os.path.join(agent_dir, f".state.{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
+    os.replace(tmp, os.path.join(agent_dir, "state.json"))
+
+
+def cmd_spawn(args: list):
+    agent_id = ""
+    config_path = ""
+    objective = ""
+    caps = []
+    cpu_shares = 512
+    memory_mb = 256
+    npu_quota = 25
+    ttl_secs = 600
+    entrypoint_cmd = ""
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--agent-id", "--id") and i + 1 < len(args):
+            agent_id = args[i + 1]
+            i += 2
+        elif a == "--config" and i + 1 < len(args):
+            config_path = args[i + 1]
+            i += 2
+        elif a == "--objective" and i + 1 < len(args):
+            objective = args[i + 1]
+            i += 2
+        elif a in ("--capability", "--cap") and i + 1 < len(args):
+            caps.append(args[i + 1])
+            i += 2
+        elif a == "--cpu-shares" and i + 1 < len(args):
+            cpu_shares = int(args[i + 1])
+            i += 2
+        elif a == "--memory-mb" and i + 1 < len(args):
+            memory_mb = int(args[i + 1])
+            i += 2
+        elif a == "--npu-quota" and i + 1 < len(args):
+            npu_quota = int(args[i + 1])
+            i += 2
+        elif a == "--ttl-secs" and i + 1 < len(args):
+            ttl_secs = int(args[i + 1])
+            i += 2
+        elif a in ("--cmd", "--entrypoint") and i + 1 < len(args):
+            entrypoint_cmd = args[i + 1]
+            i += 2
+        elif a == "--json":
+            i += 1
+        else:
+            i += 1
+
+    cfg = {}
+    if config_path:
+        with open(config_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        if not agent_id:
+            agent_id = cfg.get("agent_id", "")
+        if not objective:
+            objective = cfg.get("objective", "")
+        if not caps:
+            caps = list(cfg.get("capabilities", []))
+        rp = cfg.get("resource_profile", {})
+        if rp:
+            cpu_shares = int(rp.get("cpu_shares", cpu_shares))
+            memory_mb = int(rp.get("memory_mb", memory_mb))
+            npu_quota = int(rp.get("npu_quota", npu_quota))
+        if not entrypoint_cmd:
+            entrypoint_cmd = cfg.get("entrypoint", "")
+        ttl_secs = int(cfg.get("ttl_secs", ttl_secs))
+
+    agent_id = sanitize_agent_id(agent_id)
+    if memory_mb <= 0 or memory_mb > MAX_ALLOWED_MEM_MB:
+        raise ValueError(f"Agent memory_mb={memory_mb} exceeds limit {MAX_ALLOWED_MEM_MB}")
+    if npu_quota < 0 or npu_quota > 100:
+        raise ValueError(f"Agent npu_quota={npu_quota} out of range [0, 100]")
+    temp_c = read_max_thermal_c()
+    if temp_c >= MAX_ALLOWED_TEMP_C:
+        raise RuntimeError(f"Host thermal ceiling exceeded ({temp_c:.1f}C >= {MAX_ALLOWED_TEMP_C:.1f}C)")
+
+    agent_dir = os.path.join(STORE_DIR, agent_id)
+    if os.path.exists(os.path.join(agent_dir, "state.json")):
+        existing = load_agent_state(agent_id)
+        if existing.get("state") in ("Spawn", "Active", "Suspended") and pid_alive(existing.get("pid")):
+            raise ValueError(f"Agent '{agent_id}' is already active (pid={existing.get('pid')})")
+
+    work_dir = os.path.join(agent_dir, "work")
+    os.makedirs(work_dir, mode=0o700, exist_ok=True)
+    os.chmod(agent_dir, 0o700)
+    os.chmod(work_dir, 0o700)
+
+    if entrypoint_cmd:
+        validate_command_text(entrypoint_cmd)
+        payload_sh = os.path.join(work_dir, "agent_entry.sh")
+        with open(payload_sh, "w", encoding="utf-8") as f:
+            f.write(entrypoint_cmd + "\n")
+        os.chmod(payload_sh, 0o700)
+        child_argv = ["/bin/bash", payload_sh]
+    else:
+        # Confined resident standby worker bounded by ttl_secs inside the isolated jail
+        child_argv = ["/bin/sleep", str(max(5, min(ttl_secs, 3600)))]
+
+    if unshare_supported():
+        child_argv = ["unshare", "-r", "-n", "--", *child_argv]
+
+    resource_profile = {
+        "cpu_shares": cpu_shares,
+        "memory_mb": memory_mb,
+        "npu_quota": npu_quota,
+        "ttl_secs": ttl_secs,
+    }
+    env = confined_env_for_agent(work_dir, cfg.get("env"))
+    stdout_f = open(os.path.join(agent_dir, "stdout.log"), "ab")
+    stderr_f = open(os.path.join(agent_dir, "stderr.log"), "ab")
+    try:
+        proc = subprocess.Popen(
+            child_argv,
+            cwd=work_dir,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=stdout_f,
+            stderr=stderr_f,
+            start_new_session=True,
+            preexec_fn=make_rlimit_preexec(memory_mb, min(ttl_secs, 600)),
+        )
+    finally:
+        stdout_f.close()
+        stderr_f.close()
+
+    if not caps:
+        caps = ["microvm_exec", "telemetry_read"]
+
+    cfg_resolved = {
+        "agent_id": agent_id,
+        "objective": objective or "distributed-task",
+        "capabilities": caps,
+        "resource_profile": resource_profile,
+        "sandbox_tier": "microvm_seccomp_execve",
+        "shim_armed": os.path.isfile(SHIM_SO),
+        "net_namespace_isolated": child_argv[0] == "unshare",
+    }
+    with open(os.path.join(agent_dir, "config.json"), "w", encoding="utf-8") as f:
+        json.dump(cfg_resolved, f, indent=2)
+
+    transitions = [
+        {"from": None, "to": "Spawn", "at": now_iso(), "reason": "microvm_jail_provisioned"},
+        {"from": "Spawn", "to": "Active", "at": now_iso(), "reason": "confined_worker_started"},
+    ]
+    emit_otel_transition(agent_id, "", "Spawn", objective=cfg_resolved["objective"], resource_profile=resource_profile, reason="microvm_jail_provisioned", details={"pid": proc.pid})
+    emit_otel_transition(agent_id, "Spawn", "Active", objective=cfg_resolved["objective"], resource_profile=resource_profile, reason="confined_worker_started", details={"pid": proc.pid})
+
+    state = {
+        "agent_id": agent_id,
+        "state": "Active",
+        "pid": proc.pid,
+        "pgid": proc.pid,
+        "jail_dir": agent_dir,
+        "work_dir": work_dir,
+        "config": cfg_resolved,
+        "created_at": now_iso(),
+        "updated_at": now_iso(),
+        "transitions": transitions,
+        "commands_executed": 0,
+    }
+    save_agent_state(agent_id, state)
+    print(json.dumps({"ok": True, **state}, indent=2))
+
+
+def cmd_agent_command(args: list):
+    agent_id = ""
+    code = ""
+    lang = "bash"
+    timeout_s = 15
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--agent-id", "--id") and i + 1 < len(args):
+            agent_id = args[i + 1]
+            i += 2
+        elif a in ("--code", "--cmd") and i + 1 < len(args):
+            code = args[i + 1]
+            i += 2
+        elif a == "--lang" and i + 1 < len(args):
+            lang = args[i + 1]
+            i += 2
+        elif a == "--timeout" and i + 1 < len(args):
+            timeout_s = int(args[i + 1])
+            i += 2
+        elif a == "--json":
+            i += 1
+        else:
+            i += 1
+
+    agent_id = sanitize_agent_id(agent_id)
+    state = load_agent_state(agent_id)
+    if state.get("state") != "Active":
+        raise RuntimeError(f"Agent '{agent_id}' cannot execute command in state '{state.get('state')}'")
+    validate_command_text(code)
+
+    work_dir = state["work_dir"]
+    rp = state["config"]["resource_profile"]
+    script_ext = "py" if lang in ("python", "py") else "sh"
+    script_path = os.path.join(work_dir, f"cmd_{int(time.time() * 1000)}.{script_ext}")
+    with open(script_path, "w", encoding="utf-8") as f:
+        f.write(code + "\n")
+    os.chmod(script_path, 0o700)
+
+    cmd_argv = ["/usr/bin/python3", script_path] if script_ext == "py" else ["/bin/bash", script_path]
+    if state["config"].get("net_namespace_isolated") and unshare_supported():
+        cmd_argv = ["unshare", "-r", "-n", "--", *cmd_argv]
+
+    t0 = time.perf_counter()
+    proc = subprocess.run(
+        cmd_argv,
+        cwd=work_dir,
+        env=confined_env_for_agent(work_dir),
+        capture_output=True,
+        text=True,
+        timeout=max(1, min(timeout_s, 60)),
+        preexec_fn=make_rlimit_preexec(rp["memory_mb"], min(timeout_s, 60)),
+    )
+    dur_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    try:
+        os.remove(script_path)
+    except OSError:
+        pass
+
+    state["commands_executed"] = int(state.get("commands_executed", 0)) + 1
+    state["updated_at"] = now_iso()
+    save_agent_state(agent_id, state)
+
+    res = {
+        "ok": proc.returncode == 0,
+        "agent_id": agent_id,
+        "state": state["state"],
+        "exit_code": proc.returncode,
+        "duration_ms": dur_ms,
+        "stdout": proc.stdout,
+        "stderr": proc.stderr,
+        "sandbox_tier": state["config"]["sandbox_tier"],
+    }
+    print(json.dumps(res, indent=2))
+    if proc.returncode != 0:
+        sys.exit(proc.returncode)
+
+
+def cmd_suspend(args: list):
+    agent_id = ""
+    reason = "governor_or_operator_suspend"
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--agent-id", "--id") and i + 1 < len(args):
+            agent_id = args[i + 1]
+            i += 2
+        elif a == "--reason" and i + 1 < len(args):
+            reason = args[i + 1]
+            i += 2
+        elif a == "--json":
+            i += 1
+        else:
+            i += 1
+
+    agent_id = sanitize_agent_id(agent_id)
+    state = load_agent_state(agent_id)
+    prev = state.get("state", "Active")
+    pid = state.get("pid")
+    if pid and pid_alive(pid):
+        try:
+            os.kill(int(pid), signal.SIGSTOP)
+        except Exception:
+            pass
+    state["state"] = "Suspended"
+    state["updated_at"] = now_iso()
+    state.setdefault("transitions", []).append({"from": prev, "to": "Suspended", "at": now_iso(), "reason": reason})
+    save_agent_state(agent_id, state)
+    emit_otel_transition(
+        agent_id,
+        prev,
+        "Suspended",
+        objective=state["config"].get("objective", ""),
+        resource_profile=state["config"].get("resource_profile", {}),
+        reason=reason,
+        details={"pid": pid},
+    )
+    print(json.dumps({"ok": True, "agent_id": agent_id, "previous_state": prev, "state": "Suspended", "reason": reason}, indent=2))
+
+
+def cmd_resume_agent(args: list):
+    agent_id = ""
+    reason = "operator_resume"
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--agent-id", "--id") and i + 1 < len(args):
+            agent_id = args[i + 1]
+            i += 2
+        elif a == "--reason" and i + 1 < len(args):
+            reason = args[i + 1]
+            i += 2
+        elif a == "--json":
+            i += 1
+        else:
+            i += 1
+
+    agent_id = sanitize_agent_id(agent_id)
+    state = load_agent_state(agent_id)
+    prev = state.get("state", "Suspended")
+    pid = state.get("pid")
+    if pid and pid_alive(pid):
+        try:
+            os.kill(int(pid), signal.SIGCONT)
+        except Exception:
+            pass
+    state["state"] = "Active"
+    state["updated_at"] = now_iso()
+    state.setdefault("transitions", []).append({"from": prev, "to": "Active", "at": now_iso(), "reason": reason})
+    save_agent_state(agent_id, state)
+    emit_otel_transition(
+        agent_id,
+        prev,
+        "Active",
+        objective=state["config"].get("objective", ""),
+        resource_profile=state["config"].get("resource_profile", {}),
+        reason=reason,
+        details={"pid": pid},
+    )
+    print(json.dumps({"ok": True, "agent_id": agent_id, "previous_state": prev, "state": "Active", "reason": reason}, indent=2))
+
+
+def cmd_agent_status(args: list):
+    agent_id = ""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--agent-id", "--id") and i + 1 < len(args):
+            agent_id = args[i + 1]
+            i += 2
+        elif a == "--json":
+            i += 1
+        else:
+            i += 1
+
+    if agent_id:
+        st = load_agent_state(sanitize_agent_id(agent_id))
+        st["pid_alive"] = pid_alive(st.get("pid"))
+        st["rss_mb"] = pid_rss_mb(st.get("pid")) if st["pid_alive"] else 0.0
+        st["max_thermal_c"] = read_max_thermal_c()
+        print(json.dumps(st, indent=2))
+        return
+
+    agents = []
+    if os.path.isdir(STORE_DIR):
+        for entry in sorted(os.listdir(STORE_DIR)):
+            sfile = os.path.join(STORE_DIR, entry, "state.json")
+            if os.path.isfile(sfile):
+                st = load_agent_state(entry)
+                st["pid_alive"] = pid_alive(st.get("pid"))
+                st["rss_mb"] = pid_rss_mb(st.get("pid")) if st["pid_alive"] else 0.0
+                agents.append(st)
+    print(json.dumps({"agent_count": len(agents), "max_thermal_c": read_max_thermal_c(), "agents": agents}, indent=2))
+
+
+def cmd_delete(args: list):
+    agent_id = ""
+    reason = "task_completed_or_teardown"
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--agent-id", "--id") and i + 1 < len(args):
+            agent_id = args[i + 1]
+            i += 2
+        elif a == "--reason" and i + 1 < len(args):
+            reason = args[i + 1]
+            i += 2
+        elif a == "--json":
+            i += 1
+        else:
+            i += 1
+
+    agent_id = sanitize_agent_id(agent_id)
+    state = load_agent_state(agent_id)
+    prev = state.get("state", "Active")
+    pid = state.get("pid")
+    if pid and pid_alive(pid):
+        try:
+            os.kill(int(pid), signal.SIGCONT)
+        except Exception:
+            pass
+        try:
+            os.killpg(int(pid), signal.SIGTERM)
+        except Exception:
+            try:
+                os.kill(int(pid), signal.SIGTERM)
+            except Exception:
+                pass
+        deadline = time.time() + 1.0
+        while time.time() < deadline and pid_alive(pid):
+            time.sleep(0.05)
+        if pid_alive(pid):
+            try:
+                os.killpg(int(pid), signal.SIGKILL)
+            except Exception:
+                try:
+                    os.kill(int(pid), signal.SIGKILL)
+                except Exception:
+                    pass
+
+    transitions = list(state.get("transitions", []))
+    transitions.append({"from": prev, "to": "Terminated", "at": now_iso(), "reason": reason})
+    emit_otel_transition(
+        agent_id,
+        prev,
+        "Terminated",
+        objective=state["config"].get("objective", ""),
+        resource_profile=state["config"].get("resource_profile", {}),
+        reason=reason,
+        details={"pid": pid, "commands_executed": state.get("commands_executed", 0), "purged_ephemeral_jail": True},
+    )
+
+    jail_dir = state.get("jail_dir") or os.path.join(STORE_DIR, agent_id)
+    if os.path.isdir(jail_dir):
+        shutil.rmtree(jail_dir, ignore_errors=True)
+
+    print(json.dumps({
+        "ok": True,
+        "agent_id": agent_id,
+        "previous_state": prev,
+        "state": "Terminated",
+        "purged_jail_dir": jail_dir,
+        "otel_sink": OTEL_SINK,
+        "transitions": transitions,
+    }, indent=2))
+
+
+def main():
+    if len(sys.argv) < 2:
+        raise SystemExit("Usage: agent_lifecycle_engine <spawn|command|suspend|resume-agent|agent-status|delete>")
+    sub = sys.argv[1]
+    rest = sys.argv[2:]
+    if sub == "spawn":
+        cmd_spawn(rest)
+    elif sub in ("command", "agent-command"):
+        cmd_agent_command(rest)
+    elif sub == "suspend":
+        cmd_suspend(rest)
+    elif sub in ("resume-agent", "resume"):
+        cmd_resume_agent(rest)
+    elif sub in ("agent-status", "agents"):
+        cmd_agent_status(rest)
+    elif sub in ("delete", "terminate"):
+        cmd_delete(rest)
+    else:
+        raise SystemExit(f"Unknown agent lifecycle command: {sub}")
+
+
+if __name__ == "__main__":
+    main()
+PY
+}
+
+# ------------------------------------------------------------------------------
 # CLI Router
 # ------------------------------------------------------------------------------
 case "${1:-status}" in
@@ -1524,8 +2188,32 @@ case "${1:-status}" in
         shift
         cmd_canary_status "$@"
         ;;
+    spawn)
+        shift
+        agent_lifecycle_engine spawn "$@"
+        ;;
+    command|agent-command)
+        shift
+        agent_lifecycle_engine command "$@"
+        ;;
+    suspend)
+        shift
+        agent_lifecycle_engine suspend "$@"
+        ;;
+    resume-agent)
+        shift
+        agent_lifecycle_engine resume-agent "$@"
+        ;;
+    agent-status)
+        shift
+        agent_lifecycle_engine agent-status "$@"
+        ;;
+    delete|terminate)
+        shift
+        agent_lifecycle_engine delete "$@"
+        ;;
     *)
-        echo "Usage: $0 {status|exec|multi-agent|fuzz|snapshot-prewarm|snapshot-resume|bench-resume|canary-init|canary-deploy|canary-verify|canary-rollback|canary-status} [options]"
+        echo "Usage: $0 {status|exec|multi-agent|fuzz|snapshot-prewarm|snapshot-resume|bench-resume|canary-init|canary-deploy|canary-verify|canary-rollback|canary-status|spawn|command|suspend|resume-agent|agent-status|delete} [options]"
         exit 1
         ;;
 esac

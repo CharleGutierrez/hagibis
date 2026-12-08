@@ -11,8 +11,10 @@ if str(_DIR) not in sys.path:
 
 from agent_reach_coordinator import (
     AdversarialAttackSimulator,
+    AgentOrchestrationController,
     AgentReachCoordinator,
     AgentReachTcpWorker,
+    AgentResourceProfile,
     Ed25519KeyPair,
     NodeCapabilityAdvert,
     TaskRfp,
@@ -120,6 +122,111 @@ class TestAgentReachCoordinator(unittest.TestCase):
         self.assertTrue(report["all_blocked"], f"Adversarial scenario bypassed shield: {report}")
         for name, ok in report["scenarios"].items():
             self.assertTrue(ok, f"Attack path failed defense check: {name}")
+
+    def test_orchestration_controller_full_lifecycle_npu_governor_and_audit(self) -> None:
+        import json
+        import shutil
+        import subprocess
+        import tempfile
+
+        from integrations.security_sandbox_guard import SandboxSecurityError
+
+        tmp = Path(tempfile.mkdtemp(prefix="hgb_orch_unit_"))
+        try:
+            ctrl = AgentOrchestrationController(
+                otel_sink_path=tmp / "otel.jsonl",
+                agent_store_dir=tmp / "agents",
+                state_dir=tmp / "governor",
+                canary_store_dir=tmp / "canary",
+            )
+
+            # Initialize and seal healthy v1 + candidate v2 snapshots so regression rollback is exercised end-to-end
+            env = ctrl._subprocess_env()
+            k1, r1 = tmp / "kernel_v1.img", tmp / "rootfs_v1.img"
+            k2, r2 = tmp / "kernel_v2.img", tmp / "rootfs_v2.img"
+            k1.write_bytes(b"HGB_KERNEL_V1")
+            r1.write_bytes(b"HGB_ROOTFS_V1")
+            k2.write_bytes(b"HGB_KERNEL_V2")
+            r2.write_bytes(b"HGB_ROOTFS_V2")
+            for sub in (
+                ["canary-init", "--json"],
+                ["canary-deploy", "--kernel", str(k1), "--rootfs", str(r1), "--boot-cmd", "true", "--window-secs", "1", "--json"],
+                ["canary-deploy", "--kernel", str(k2), "--rootfs", str(r2), "--boot-cmd", "true", "--window-secs", "1", "--json"],
+            ):
+                subprocess.run(
+                    ["bash", str(ctrl._microvm_script), *sub],
+                    cwd=str(ctrl.workspace_root),
+                    env=env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+
+            # 1. CREATE: Spawn sandboxed agent and verify peer registration
+            rec = ctrl.spawn_agent(
+                "orch-agent-alpha",
+                "verify-purple-orchestration",
+                capabilities=["microvm_exec", "npu_tensor_route"],
+                resource_profile=AgentResourceProfile(memory_mb=256, npu_quota=30, ttl_secs=30),
+            )
+            self.assertEqual(rec.state, "Active")
+            self.assertIn("orch-agent-alpha", [p.node_id for p in ctrl.coordinator.list_peers()])
+            self.assertTrue(Path(rec.jail_dir).is_dir())
+
+            # 2. COMMAND & CONTROL: NPU tensor batch routing + confined execution + capability & escape blocking
+            cmd_out = ctrl.command_agent(
+                "orch-agent-alpha",
+                command='python3 -c "print(6 * 7)"',
+                lang="bash",
+                required_capability="microvm_exec",
+                tensor_query=[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
+                tensor_targets=[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
+            )
+            self.assertTrue(cmd_out["execution"]["ok"])
+            self.assertEqual(cmd_out["execution"]["stdout"].strip(), "42")
+            self.assertEqual(cmd_out["npu_routing"]["processed"], 2)
+            self.assertAlmostEqual(cmd_out["npu_routing"]["scores"][0], 1.0, places=4)
+
+            with self.assertRaises(SandboxSecurityError):
+                ctrl.command_agent("orch-agent-alpha", command="sudo id")
+            with self.assertRaises(SandboxSecurityError):
+                ctrl.command_agent(
+                    "orch-agent-alpha",
+                    command="echo ok",
+                    required_capability="forbidden_host_admin",
+                )
+
+            # 3. MANAGE: Simulate DoS/regression anomaly -> PID governor trips, suspends agent, triggers rollback
+            mgr = ctrl.manage_agent_health(
+                "orch-agent-alpha",
+                error_rate=0.92,
+                mem_growth_mb_s=48.0,
+                latency_ms=2200.0,
+                syscall_anomaly_score=0.95,
+                task_regression=True,
+                trigger_rollback=True,
+            )
+            self.assertTrue(mgr["intervened"])
+            self.assertEqual(mgr["state"], "Suspended")
+            self.assertTrue(mgr["canary_rollback_performed"])
+
+            with self.assertRaises(RuntimeError):
+                ctrl.command_agent("orch-agent-alpha", command="echo blocked_while_suspended")
+
+            # 4. DELETE: Teardown agent, purge ephemeral jail, preserve full OTel Spawn->Active->Suspended->Terminated audit
+            deleted = ctrl.delete_agent("orch-agent-alpha", reason="circuit_breaker_tripped_teardown")
+            self.assertEqual(deleted["state"], "Terminated")
+            self.assertFalse(Path(rec.jail_dir).exists())
+            self.assertEqual(ctrl.coordinator.list_peers(), [])
+
+            audit = ctrl.read_audit_trail("orch-agent-alpha")
+            transitions = [ev["attributes"]["agent.transition"] for ev in audit]
+            self.assertEqual(
+                transitions,
+                ["Spawn", "Spawn -> Active", "Active -> Suspended", "Suspended -> Terminated"],
+            )
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

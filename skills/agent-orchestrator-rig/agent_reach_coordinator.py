@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ast
 import concurrent.futures
+import ctypes
 import hashlib
 import hmac
 import json
@@ -25,14 +26,17 @@ import re
 import socket
 import socketserver
 import struct
+import subprocess
+import sys
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 import math
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from cryptography.exceptions import InvalidSignature
@@ -1784,3 +1788,554 @@ class AdversarialAttackSimulator:
             "all_blocked": all(results.values()),
             "scenarios": results,
         }
+
+
+# ==============================================================================
+# Authoritative Hagibis Agent Orchestration Controller (Create / Command / Manage / Delete)
+# ==============================================================================
+
+
+class _MojoNpuTensorBridge:
+    """Thin ctypes bridge over `mojo/kernels/npu_tensor_router.mojo` (`libhgb_mojo_npu.so`)."""
+
+    def __init__(self, explicit_path: Optional[Path] = None) -> None:
+        self._lib = None
+        candidates: List[Path] = []
+        if explicit_path is not None:
+            candidates.append(Path(explicit_path))
+        repo_root = Path(__file__).resolve().parents[2]
+        home = Path.home()
+        candidates.extend(
+            [
+                home / ".local" / "lib" / "libhgb_mojo_npu.so",
+                home / "lib" / "libhgb_mojo_npu.so",
+                Path("/var/tmp/hagibis-lexar-target/release/libhgb_mojo_npu.so"),
+                repo_root / "target" / "release" / "libhgb_mojo_npu.so",
+            ]
+        )
+        for p in candidates:
+            if p.is_file():
+                try:
+                    lib = ctypes.CDLL(str(p))
+                    lib.hgb_mojo_route_tensor_batch.argtypes = [
+                        ctypes.POINTER(ctypes.c_float),
+                        ctypes.POINTER(ctypes.c_float),
+                        ctypes.POINTER(ctypes.c_float),
+                        ctypes.c_ssize_t,
+                        ctypes.c_ssize_t,
+                        ctypes.c_float,
+                    ]
+                    lib.hgb_mojo_route_tensor_batch.restype = ctypes.c_int32
+                    lib.hgb_mojo_thermal_batch_threshold.argtypes = [ctypes.c_float, ctypes.c_ssize_t]
+                    lib.hgb_mojo_thermal_batch_threshold.restype = ctypes.c_int32
+                    self._lib = lib
+                    break
+                except (OSError, AttributeError):
+                    continue
+
+    @property
+    def is_accelerated(self) -> bool:
+        return self._lib is not None
+
+    def route_tensor_batch(
+        self,
+        queries: Sequence[Sequence[float]],
+        targets: Sequence[Sequence[float]],
+        temp_c: float,
+    ) -> Dict[str, Any]:
+        if len(queries) != len(targets) or not queries:
+            raise ValueError("queries and targets must be non-empty equal-length sequences")
+        dim = len(queries[0])
+        if dim == 0 or any(len(q) != dim for q in queries) or any(len(t) != dim for t in targets):
+            raise ValueError("All query and target vectors must share positive equal dimension")
+
+        count = len(queries)
+        for seq in (queries, targets):
+            for vec in seq:
+                for val in vec:
+                    if not math.isfinite(float(val)):
+                        raise ValueError("Non-finite float rejected before NPU tensor routing")
+
+        if self._lib is not None:
+            flat_q = (ctypes.c_float * (count * dim))(*(float(x) for q in queries for x in q))
+            flat_t = (ctypes.c_float * (count * dim))(*(float(x) for t in targets for x in t))
+            out_r = (ctypes.c_float * count)()
+            batch_cap = int(self._lib.hgb_mojo_thermal_batch_threshold(ctypes.c_float(temp_c), 128))
+            processed = int(
+                self._lib.hgb_mojo_route_tensor_batch(
+                    flat_q,
+                    flat_t,
+                    out_r,
+                    count,
+                    dim,
+                    ctypes.c_float(temp_c),
+                )
+            )
+            scores = [round(float(out_r[i]), 6) for i in range(processed)]
+            return {
+                "mojo_accelerated": True,
+                "processed": processed,
+                "thermal_batch_cap": batch_cap,
+                "temp_c": round(float(temp_c), 2),
+                "scores": scores,
+            }
+
+        # Pure-Python cosine fallback if shared library is unavailable
+        scores: List[float] = []
+        for q, t in zip(queries, targets):
+            nq = math.sqrt(sum(float(x) * float(x) for x in q))
+            nt = math.sqrt(sum(float(x) * float(x) for x in t))
+            dot = sum(float(a) * float(b) for a, b in zip(q, t))
+            scores.append(round(dot / (nq * nt), 6) if nq > 0.0 and nt > 0.0 else 0.0)
+        return {
+            "mojo_accelerated": False,
+            "processed": len(scores),
+            "thermal_batch_cap": 128 if temp_c < 75.0 else 32,
+            "temp_c": round(float(temp_c), 2),
+            "scores": scores,
+        }
+
+
+@dataclass
+class AgentResourceProfile:
+    cpu_shares: int = 512
+    memory_mb: int = 256
+    npu_quota: int = 25
+    max_thermal_c: float = 82.0
+    ttl_secs: int = 600
+
+
+@dataclass
+class ManagedSubAgentRecord:
+    agent_id: str
+    objective: str
+    capabilities: List[str]
+    resource_profile: AgentResourceProfile
+    state: str
+    sandbox_tier: str
+    jail_dir: str
+    pid: int
+    registered_peer_id: Optional[str] = None
+    transitions: List[Dict[str, Any]] = field(default_factory=list)
+    commands_executed: int = 0
+    error_count: int = 0
+    last_latency_ms: float = 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        doc = asdict(self)
+        return doc
+
+
+class AgentOrchestrationController:
+    """Lifecycle orchestrator (CREATE, COMMAND & CONTROL, MANAGE, DELETE) for sandboxed Hagibis sub-agents."""
+
+    def __init__(
+        self,
+        *,
+        workspace_root: Optional[Path] = None,
+        coordinator: Optional[AgentReachCoordinator] = None,
+        otel_sink_path: Optional[Path] = None,
+        agent_store_dir: Optional[Path] = None,
+        state_dir: Optional[Path] = None,
+        canary_store_dir: Optional[Path] = None,
+    ) -> None:
+        self.workspace_root = Path(workspace_root) if workspace_root else Path(__file__).resolve().parents[2]
+        if str(self.workspace_root) not in sys.path:
+            sys.path.insert(0, str(self.workspace_root))
+
+        self.coordinator = coordinator or AgentReachCoordinator(coordinator_id="hgb-orchestrator")
+        self.otel_sink_path = Path(
+            otel_sink_path or os.environ.get("HGB_OTEL_SINK") or "/tmp/hgb_otel_events.jsonl"
+        )
+        ram_base = Path("/dev/shm/hgb_fc_jails") if os.path.isdir("/dev/shm") else Path("/tmp/hgb_fc_jails")
+        self.agent_store_dir = Path(agent_store_dir or (ram_base / "agents"))
+        self.state_dir = Path(state_dir or (ram_base / "governor_state"))
+        self.canary_store_dir = Path(canary_store_dir or (ram_base / "canary_snapshots"))
+
+        from integrations.resilience import CircuitBreaker
+        from integrations.telemetry.otel_hardware_collector import (
+            HardwareCollectorConfig,
+            OtelHardwareCollector,
+        )
+
+        self._collector = OtelHardwareCollector(HardwareCollectorConfig())
+        self._npu_bridge = _MojoNpuTensorBridge()
+        self._breakers: Dict[str, CircuitBreaker] = {}
+        self._agents: Dict[str, ManagedSubAgentRecord] = {}
+        self._lock = threading.Lock()
+        self._microvm_script = self.workspace_root / "scripts" / "microvm-orchestrator.sh"
+        self._cb_script = self.workspace_root / "scripts" / "circuit-breaker-governor.sh"
+
+        self._pid_governor = None
+        try:
+            from skills.observability_otel.ch8_circuit_breaker_governor import AdaptivePidCircuitBreaker
+
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            self._pid_governor = AdaptivePidCircuitBreaker(state_dir=self.state_dir)
+        except Exception:
+            self._pid_governor = None
+
+    def _subprocess_env(self) -> Dict[str, str]:
+        env = dict(os.environ)
+        env["HGB_OTEL_SINK"] = str(self.otel_sink_path)
+        env["AGENT_STORE_DIR"] = str(self.agent_store_dir)
+        env["CANARY_STORE_DIR"] = str(self.canary_store_dir)
+        env["HGB_STATE_DIR"] = str(self.state_dir)
+        env["HGB_CB_REGISTRY"] = str(self.state_dir / "circuit_breaker_registry.json")
+        env["HGB_QUARANTINE_DIR"] = str(self.state_dir / "quarantine")
+        env["WORKSPACE_ROOT"] = str(self.workspace_root)
+        return env
+
+    def _run_microvm(self, args: Sequence[str], *, timeout_s: float = 30.0) -> Dict[str, Any]:
+        proc = subprocess.run(
+            ["bash", str(self._microvm_script), *args],
+            cwd=str(self.workspace_root),
+            env=self._subprocess_env(),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"microvm-orchestrator {' '.join(args)} failed (rc={proc.returncode}): "
+                f"{proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        raw = proc.stdout.strip()
+        if not raw:
+            return {"ok": True}
+        return json.loads(raw)
+
+    def _emit_lifecycle_span(
+        self,
+        agent_id: str,
+        from_state: str,
+        to_state: str,
+        *,
+        objective: str = "",
+        resource_profile: Optional[AgentResourceProfile] = None,
+        reason: str = "",
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        ev = self._collector.build_agent_lifecycle_event(
+            agent_id=agent_id,
+            from_state=from_state,
+            to_state=to_state,
+            objective=objective,
+            resource_profile=asdict(resource_profile) if resource_profile else {},
+            reason=reason,
+            extra_attributes=extra or {},
+        )
+        doc = ev.to_dict()
+        self.otel_sink_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.otel_sink_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(doc, sort_keys=True) + "\n")
+        return doc
+
+    def spawn_agent(
+        self,
+        agent_id: str,
+        objective: str,
+        *,
+        capabilities: Optional[Sequence[str]] = None,
+        resource_profile: Optional[AgentResourceProfile] = None,
+        config_path: Optional[Path] = None,
+        entrypoint: Optional[str] = None,
+    ) -> ManagedSubAgentRecord:
+        """CREATE protocol: validate HW budget, spawn MicroVM jail, register peer, emit OTel."""
+        from integrations.resilience import CircuitBreaker
+        from integrations.security_sandbox_guard import validate_agent_command
+
+        profile = resource_profile or AgentResourceProfile()
+        caps = list(capabilities or ["microvm_exec", "npu_tensor_route", "telemetry_read"])
+        hw = self._collector.collect_hardware_sample(include_hgbd=False)
+        if hw.max_temp_c >= profile.max_thermal_c:
+            raise RuntimeError(
+                f"Refusing agent spawn under thermal pressure ({hw.max_temp_c:.1f}C >= {profile.max_thermal_c:.1f}C)"
+            )
+        if profile.memory_mb > max(512, hw.mem_available_mb):
+            raise RuntimeError(
+                f"Insufficient host RAM for agent '{agent_id}' ({profile.memory_mb}MB > {hw.mem_available_mb}MB avail)"
+            )
+        if entrypoint is not None:
+            validate_agent_command(entrypoint)
+
+        self.agent_store_dir.mkdir(parents=True, exist_ok=True)
+        cfg_file = Path(config_path) if config_path else (self.agent_store_dir / f".cfg_{agent_id}_{uuid.uuid4().hex[:8]}.json")
+        created_tmp_cfg = config_path is None
+        if created_tmp_cfg:
+            cfg_doc: Dict[str, Any] = {
+                "agent_id": agent_id,
+                "objective": objective,
+                "capabilities": caps,
+                "resource_profile": {
+                    "cpu_shares": profile.cpu_shares,
+                    "memory_mb": profile.memory_mb,
+                    "npu_quota": profile.npu_quota,
+                    "ttl_secs": profile.ttl_secs,
+                },
+            }
+            if entrypoint:
+                cfg_doc["entrypoint"] = entrypoint
+            cfg_file.write_text(json.dumps(cfg_doc, indent=2), encoding="utf-8")
+
+        try:
+            spawn_res = self._run_microvm(
+                ["spawn", "--agent-id", agent_id, "--config", str(cfg_file), "--json"]
+            )
+        finally:
+            if created_tmp_cfg and cfg_file.exists():
+                cfg_file.unlink(missing_ok=True)
+
+        # Register spawned sub-agent capability advertisement with AgentReachCoordinator
+        peer_kp = Ed25519KeyPair()
+        advert = NodeCapabilityAdvert(
+            node_id=agent_id,
+            endpoint="tcp://127.0.0.1:0",
+            roles=[ROLE_COMPILER_HEALER, ROLE_CHAOS_TESTER],
+            cpu_cores=max(1, profile.cpu_shares // 256),
+            free_ram_mb=int(profile.memory_mb),
+            thermal_c=float(hw.cpu_pkg_temp_c),
+            current_load=0.0,
+            supported_crates=["*"],
+            public_key_hex=peer_kp.public_key_hex,
+        ).sign(peer_kp)
+        self.coordinator.register_peer(advert)
+
+        rec = ManagedSubAgentRecord(
+            agent_id=agent_id,
+            objective=objective,
+            capabilities=caps,
+            resource_profile=profile,
+            state=spawn_res.get("state", "Active"),
+            sandbox_tier=spawn_res["config"]["sandbox_tier"],
+            jail_dir=spawn_res["jail_dir"],
+            pid=int(spawn_res["pid"]),
+            registered_peer_id=agent_id,
+            transitions=list(spawn_res.get("transitions", [])),
+        )
+        with self._lock:
+            self._agents[agent_id] = rec
+            self._breakers[agent_id] = CircuitBreaker(failure_threshold=2, recovery_timeout_secs=5.0)
+        return rec
+
+    def route_tensors_npu(
+        self,
+        queries: Sequence[Sequence[float]],
+        targets: Sequence[Sequence[float]],
+    ) -> Dict[str, Any]:
+        hw = self._collector.collect_hardware_sample(include_hgbd=False)
+        return self._npu_bridge.route_tensor_batch(queries, targets, temp_c=hw.cpu_pkg_temp_c)
+
+    def command_agent(
+        self,
+        agent_id: str,
+        *,
+        command: Optional[str] = None,
+        lang: str = "bash",
+        required_capability: str = "microvm_exec",
+        tensor_query: Optional[Sequence[Sequence[float]]] = None,
+        tensor_targets: Optional[Sequence[Sequence[float]]] = None,
+    ) -> Dict[str, Any]:
+        """COMMAND & CONTROL protocol: enforce capability, route optional NPU batch, exec confined."""
+        from integrations.security_sandbox_guard import (
+            enforce_agent_capability,
+            validate_agent_command,
+        )
+
+        with self._lock:
+            rec = self._agents.get(agent_id)
+            breaker = self._breakers.get(agent_id)
+        if rec is None:
+            raise KeyError(f"Unknown sub-agent '{agent_id}'")
+        if rec.state != "Active":
+            raise RuntimeError(f"Cannot command sub-agent '{agent_id}' in state '{rec.state}'")
+        if breaker is not None:
+            allowed, cb_state = breaker.allow_request()
+            if not allowed:
+                raise RuntimeError(f"Circuit breaker {cb_state} blocked command for '{agent_id}'")
+
+        enforce_agent_capability(rec.capabilities, required_capability, sandbox_tier=rec.sandbox_tier)
+
+        npu_result = None
+        if tensor_query is not None and tensor_targets is not None:
+            enforce_agent_capability(rec.capabilities, "npu_tensor_route", sandbox_tier=rec.sandbox_tier)
+            npu_result = self.route_tensors_npu(tensor_query, tensor_targets)
+
+        exec_result = None
+        if command is not None:
+            validate_agent_command(command)
+            try:
+                exec_result = self._run_microvm(
+                    ["command", "--agent-id", agent_id, "--lang", lang, "--code", command, "--json"]
+                )
+                rec.commands_executed += 1
+                rec.last_latency_ms = float(exec_result.get("duration_ms", 0.0))
+                if breaker is not None:
+                    breaker.record_success()
+            except Exception as exc:
+                rec.error_count += 1
+                if breaker is not None:
+                    breaker.record_failure(str(exc))
+                raise
+
+        return {
+            "agent_id": agent_id,
+            "state": rec.state,
+            "npu_routing": npu_result,
+            "execution": exec_result,
+        }
+
+    def manage_agent_health(
+        self,
+        agent_id: str,
+        *,
+        error_rate: float = 0.0,
+        mem_growth_mb_s: float = 0.0,
+        latency_ms: float = 5.0,
+        syscall_anomaly_score: float = 0.0,
+        task_regression: bool = False,
+        trigger_rollback: bool = True,
+    ) -> Dict[str, Any]:
+        """MANAGE protocol: inspect PID/Mojo anomaly governor, trip circuit breaker, suspend & rollback."""
+        with self._lock:
+            rec = self._agents.get(agent_id)
+            breaker = self._breakers.get(agent_id)
+        if rec is None:
+            raise KeyError(f"Unknown sub-agent '{agent_id}'")
+
+        status = self._run_microvm(["agent-status", "--agent-id", agent_id, "--json"])
+        hw = self._collector.collect_hardware_sample(include_hgbd=False)
+
+        mojo_tripped = False
+        mojo_code = 0
+        anomaly_score = 0.0
+        if self._pid_governor is not None and hasattr(self._pid_governor, "evaluate_security_anomaly"):
+            sec_res = self._pid_governor.evaluate_security_anomaly(
+                skill_id=agent_id,
+                error_rate=error_rate,
+                mem_growth_mb_s=mem_growth_mb_s,
+                syscall_anomaly_score=syscall_anomaly_score,
+                loop_cycle_score=1.0 if task_regression else 0.0,
+            )
+            mojo_code = int(sec_res.get("next_state_code", 0))
+            anomaly_score = float(sec_res.get("anomaly_score", 0.0))
+            mojo_tripped = (mojo_code == 2) or bool(sec_res.get("tripped", False))
+
+        thermal_breach = hw.max_temp_c >= rec.resource_profile.max_thermal_c
+        latency_breach = latency_ms >= 1500.0
+        non_finite = any(
+            not math.isfinite(float(x))
+            for x in (error_rate, mem_growth_mb_s, latency_ms, syscall_anomaly_score)
+        )
+        should_intervene = (
+            non_finite
+            or mojo_tripped
+            or error_rate >= 0.45
+            or syscall_anomaly_score >= 0.8
+            or thermal_breach
+            or latency_breach
+            or task_regression
+        )
+
+        cb_script_rc = 0
+        rollback_performed = False
+        if should_intervene:
+            if breaker is not None:
+                breaker.record_failure(f"anomaly_score={anomaly_score:.3f},regression={task_regression}")
+            reason = (
+                f"governor_trip(mojo_code={mojo_code}, err={error_rate}, "
+                f"thermal={hw.max_temp_c:.1f}C, regression={task_regression})"
+            )
+            if self._cb_script.is_file():
+                cb_proc = subprocess.run(
+                    ["bash", str(self._cb_script), "record-failure", agent_id, reason],
+                    cwd=str(self.workspace_root),
+                    env=self._subprocess_env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                cb_script_rc = cb_proc.returncode
+
+            susp = self._run_microvm(["suspend", "--agent-id", agent_id, "--reason", reason, "--json"])
+            rec.state = susp.get("state", "Suspended")
+            rec.transitions.append({"from": "Active", "to": "Suspended", "reason": reason})
+
+            if (task_regression or trigger_rollback) and (self.canary_store_dir / "canary_state.json").is_file():
+                try:
+                    self._run_microvm(["canary-rollback", "--reason", reason, "--json"])
+                    rollback_performed = True
+                except Exception:
+                    rollback_performed = False
+
+        return {
+            "agent_id": agent_id,
+            "state": rec.state,
+            "intervened": should_intervene,
+            "mojo_state_code": mojo_code,
+            "anomaly_score": anomaly_score,
+            "thermal_c": hw.max_temp_c,
+            "rss_mb": status.get("rss_mb", 0.0),
+            "cb_script_rc": cb_script_rc,
+            "canary_rollback_performed": rollback_performed,
+        }
+
+    def delete_agent(self, agent_id: str, *, reason: str = "task_completed") -> Dict[str, Any]:
+        """DELETE protocol: terminate process, teardown jail, remove peer, keep OTel trail."""
+        res = self._run_microvm(["delete", "--agent-id", agent_id, "--reason", reason, "--json"])
+        with self._lock:
+            rec = self._agents.pop(agent_id, None)
+            self._breakers.pop(agent_id, None)
+        with self.coordinator._lock:
+            self.coordinator._peers.pop(agent_id, None)
+            self.coordinator._pinned_keys.pop(agent_id, None)
+        if rec is not None:
+            rec.state = "Terminated"
+        return res
+
+    def read_audit_trail(self, agent_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        if not self.otel_sink_path.is_file():
+            return []
+        out: List[Dict[str, Any]] = []
+        with open(self.otel_sink_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                ev = json.loads(line)
+                if ev.get("event_type") != "agent_lifecycle_event":
+                    continue
+                if agent_id and ev.get("attributes", {}).get("agent.id") != agent_id:
+                    continue
+                out.append(ev)
+        return out
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Hagibis Agent Orchestration Controller")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_spawn = sub.add_parser("spawn")
+    p_spawn.add_argument("--agent-id", required=True)
+    p_spawn.add_argument("--objective", default="distributed-task")
+    p_spawn.add_argument("--config", default=None)
+
+    p_cmd = sub.add_parser("command")
+    p_cmd.add_argument("--agent-id", required=True)
+    p_cmd.add_argument("--code", required=True)
+    p_cmd.add_argument("--lang", default="bash")
+
+    p_del = sub.add_parser("delete")
+    p_del.add_argument("--agent-id", required=True)
+    p_del.add_argument("--reason", default="cli_teardown")
+
+    ns = parser.parse_args()
+    ctrl = AgentOrchestrationController()
+    if ns.cmd == "spawn":
+        print(json.dumps(ctrl.spawn_agent(ns.agent_id, ns.objective, config_path=Path(ns.config) if ns.config else None).to_dict(), indent=2))
+    elif ns.cmd == "command":
+        print(json.dumps(ctrl.command_agent(ns.agent_id, command=ns.code, lang=ns.lang), indent=2))
+    elif ns.cmd == "delete":
+        print(json.dumps(ctrl.delete_agent(ns.agent_id, reason=ns.reason), indent=2))
