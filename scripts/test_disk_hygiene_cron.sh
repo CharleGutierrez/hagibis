@@ -71,13 +71,25 @@ echo -e "${CYAN}${BOLD} Hagibis Autonomous Disk Hygiene & Cron Integration Test 
 echo -e "${CYAN}${BOLD}==============================================================================${RESET}"
 echo "  Sandbox: $SANDBOX_ROOT"
 
-if [ ! -x "$BUILD_HYGIENE" ]; then
-    fail "build-hygiene.sh is missing or not executable (0755): $BUILD_HYGIENE"
-fi
-if [ ! -x "$OFFLOAD_SCRIPT" ]; then
-    fail "offload-non-transient-artifacts.sh is missing or not executable: $OFFLOAD_SCRIPT"
-fi
-pass "Scripts present and executable ($BUILD_HYGIENE, $OFFLOAD_SCRIPT)"
+SCRIPT_FS_TYPE="$(stat -f -c %T "$SCRIPT_DIR" 2>/dev/null || echo unknown)"
+check_script_runnable() {
+    local p="$1"
+    local label="$2"
+    if [ ! -f "$p" ] || [ ! -r "$p" ]; then
+        fail "$label is missing or unreadable: $p"
+    fi
+    case "$SCRIPT_FS_TYPE" in
+        msdos|vfat|exfat|fuse*) ;; # External FAT/exFAT volumes mount without per-file +x bits
+        *)
+            if [ ! -x "$p" ]; then
+                fail "$label is not executable (0755) on $SCRIPT_FS_TYPE: $p"
+            fi
+            ;;
+    esac
+}
+check_script_runnable "$BUILD_HYGIENE" "build-hygiene.sh"
+check_script_runnable "$OFFLOAD_SCRIPT" "offload-non-transient-artifacts.sh"
+pass "Scripts present and runnable on ${SCRIPT_FS_TYPE} ($BUILD_HYGIENE, $OFFLOAD_SCRIPT)"
 
 # ==============================================================================
 # TEST 1: Live '/' check + build-hygiene.sh --auto-prune --dry-run --json

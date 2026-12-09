@@ -907,6 +907,19 @@ PYEOF
 
     # Unlink source only after verified archive + atomic ledger commit
     rm -rf "$orig_path"
+
+    # Keep Cargo target directory consistent: if OUT_DIR was archived & unlinked,
+    # drop the matching .fingerprint/<pkg-hash> entry so Cargo regenerates OUT_DIR cleanly.
+    if [ "$category" = "cargo_debug_build_out" ] || [ "$category" = "cargo_release_build_out" ]; then
+        local pkg_build_dir profile_dir fp_dir
+        pkg_build_dir="$(dirname "$orig_path")"
+        profile_dir="$(dirname "$(dirname "$pkg_build_dir")")"
+        fp_dir="${profile_dir}/.fingerprint/$(basename "$pkg_build_dir")"
+        if [ -d "$fp_dir" ]; then
+            rm -rf "$fp_dir"
+        fi
+    fi
+
     log_info "Archived [${category}] '${orig_path}' (${total_bytes}B -> ${comp_bytes}B ${codec}, sha256=${manifest_sha256:0:12}...) -> '${final_archive}'"
     return 0
 }

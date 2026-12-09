@@ -1,8 +1,12 @@
 [Unit]
 Description=Hagibis Unified Rust OpenTelemetry Hardware & Sink Daemon (hgb-otel)
 Documentation=https://github.com/CharleGutierrez/hagibis
-After=hgbd.service network.target
+After=media-toshiba-Lexar.mount hgbd.service network.target
 Wants=hgbd.service
+BindsTo=media-toshiba-Lexar.mount
+RequiresMountsFor=/media/toshiba/Lexar
+ConditionPathIsMountPoint=/media/toshiba/Lexar
+ConditionPathExists=/media/toshiba/Lexar/hagibis
 
 [Service]
 Type=simple
@@ -17,6 +21,10 @@ MemoryHigh=64M
 MemoryMax=128M
 CPUWeight=80
 TasksMax=64
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
 StandardOutput=journal
 StandardError=journal
 

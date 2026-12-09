@@ -141,6 +141,15 @@ struct {
     __uint(max_entries, 1 << 18); /* 256 KiB kernel-userspace ring */
 } hgb_sandbox_events SEC(".maps");
 
+/* Portable constant host-to-network conversion for little/big-endian eBPF targets */
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define __hgb_htonl(x) __builtin_bswap32((__u32)(x))
+#define __hgb_htons(x) __builtin_bswap16((__u16)(x))
+#else
+#define __hgb_htonl(x) ((__u32)(x))
+#define __hgb_htons(x) ((__u16)(x))
+#endif
+
 static __always_inline void bump_counter(__u32 idx) {
     __u64 *cnt = hgb_bpf_map_lookup_elem(&hgb_sandbox_counters, &idx);
     if (cnt) {
@@ -151,11 +160,48 @@ static __always_inline void bump_counter(__u32 idx) {
     }
 }
 
-static __always_inline int is_pid_or_tenant_scoped(__u32 pid) {
+/*
+ * Resolves effective policy for `(cgroup_id, pid)`, honoring per-tenant cgroup rules
+ * even when global `enforce_mode` is 0 or less restrictive, without duplicating
+ * scoping checks across tracepoint and cgroup socket hooks.
+ */
+static __always_inline int resolve_effective_policy(
+    struct hgb_sandbox_policy *out,
+    __u32 pid
+) {
+    __u32 zero = 0;
+    struct hgb_sandbox_policy *global_pol = hgb_bpf_map_lookup_elem(&hgb_policy_map, &zero);
+    if (global_pol) {
+        *out = *global_pol;
+    } else {
+        out->enforce_mode = 0;
+        out->deny_imds_ssrf = 0;
+        out->deny_ptrace = 0;
+        out->deny_priv_mounts = 0;
+        out->deny_kernel_mod = 0;
+        out->audit_all_exec = 0;
+    }
+
     __u64 cg_id = hgb_bpf_get_current_cgroup_id();
-    if (hgb_bpf_map_lookup_elem(&hgb_sandboxed_cgroups, &cg_id) != (void *)0) {
+    struct hgb_tenant_cgroup_rule *cg_rule = hgb_bpf_map_lookup_elem(&hgb_sandboxed_cgroups, &cg_id);
+    if (cg_rule != (void *)0) {
+        if (cg_rule->enforce_mode > 0) {
+            out->enforce_mode = cg_rule->enforce_mode;
+            /* Enforce baseline protections if global policy was left disabled for non-tenants */
+            if (!global_pol || global_pol->enforce_mode == 0) {
+                out->deny_ptrace = 1;
+                out->deny_priv_mounts = 1;
+                out->deny_kernel_mod = 1;
+            }
+        }
+        out->deny_imds_ssrf = cg_rule->deny_imds ? 1 : 0;
         return 1; /* Inherited tenant cgroup confinement across fork/clone */
     }
+
+    if (out->enforce_mode == 0 && !out->deny_imds_ssrf && !out->audit_all_exec) {
+        return 0;
+    }
+
     __u32 scope_flag_key = 0;
     __u32 *scoped_only = hgb_bpf_map_lookup_elem(&hgb_sandboxed_pids, &scope_flag_key);
     if (!scoped_only || *scoped_only == 0) {
@@ -179,14 +225,9 @@ static __always_inline void emit_event(__u32 pid, __u32 uid, __u32 nr, __u32 act
 
 SEC("tracepoint/raw_syscalls/sys_enter")
 int hgb_tp_sys_enter_sandbox(struct hgb_tp_sys_enter *ctx) {
-    __u32 zero = 0;
-    struct hgb_sandbox_policy *pol = hgb_bpf_map_lookup_elem(&hgb_policy_map, &zero);
-    if (!pol || pol->enforce_mode == 0) {
-        return 0;
-    }
-
     __u32 pid = (__u32)(hgb_bpf_get_current_pid_tgid() >> 32);
-    if (!is_pid_or_tenant_scoped(pid)) {
+    struct hgb_sandbox_policy pol = {};
+    if (!resolve_effective_policy(&pol, pid) || pol.enforce_mode == 0) {
         return 0;
     }
 
@@ -198,20 +239,20 @@ int hgb_tp_sys_enter_sandbox(struct hgb_tp_sys_enter *ctx) {
     __u32 *explicit_act = hgb_bpf_map_lookup_elem(&hgb_denied_syscalls, &nr);
     if (explicit_act && *explicit_act > 0) {
         matched_action = *explicit_act;
-    } else if (pol->deny_ptrace &&
+    } else if (pol.deny_ptrace &&
                (nr == HGB_NR_PTRACE || nr == HGB_NR_PROCESS_VM_READV ||
                 nr == HGB_NR_PROCESS_VM_WRITEV || nr == HGB_NR_USERFAULTFD ||
                 nr == HGB_NR_KEYCTL)) {
-        matched_action = pol->enforce_mode;
-    } else if (pol->deny_priv_mounts &&
+        matched_action = pol.enforce_mode;
+    } else if (pol.deny_priv_mounts &&
                (nr == HGB_NR_MOUNT || nr == HGB_NR_UMOUNT2 || nr == HGB_NR_UNSHARE ||
                 nr == HGB_NR_SETNS || nr == HGB_NR_OPEN_BY_HANDLE_AT)) {
-        matched_action = pol->enforce_mode;
-    } else if (pol->deny_kernel_mod &&
+        matched_action = pol.enforce_mode;
+    } else if (pol.deny_kernel_mod &&
                (nr == HGB_NR_INIT_MODULE || nr == HGB_NR_FINIT_MODULE || nr == HGB_NR_DELETE_MODULE ||
                 nr == HGB_NR_KEXEC_LOAD || nr == HGB_NR_KEXEC_FILE_LOAD ||
                 nr == HGB_NR_BPF || nr == HGB_NR_PERF_EVENT_OPEN || nr == HGB_NR_IO_URING_SETUP)) {
-        matched_action = pol->enforce_mode;
+        matched_action = pol.enforce_mode;
     }
 
     if (matched_action == 0) {
@@ -220,7 +261,7 @@ int hgb_tp_sys_enter_sandbox(struct hgb_tp_sys_enter *ctx) {
 
     bump_counter(1);
     emit_event(pid, uid, nr, matched_action, 0, 0);
-    if (matched_action >= HGB_POLICY_ENFORCE_KILL && pol->enforce_mode >= HGB_POLICY_ENFORCE_KILL) {
+    if (matched_action >= HGB_POLICY_ENFORCE_KILL && pol.enforce_mode >= HGB_POLICY_ENFORCE_KILL) {
         bump_counter(2);
         hgb_bpf_send_signal(SIGKILL_NUM);
     }
@@ -229,20 +270,15 @@ int hgb_tp_sys_enter_sandbox(struct hgb_tp_sys_enter *ctx) {
 
 SEC("cgroup/connect4")
 int hgb_cg_connect4_imds_guard(struct bpf_sock_addr *ctx) {
-    __u32 zero = 0;
-    struct hgb_sandbox_policy *pol = hgb_bpf_map_lookup_elem(&hgb_policy_map, &zero);
-    if (!pol || !pol->deny_imds_ssrf) {
+    __u32 pid = (__u32)(hgb_bpf_get_current_pid_tgid() >> 32);
+    struct hgb_sandbox_policy pol = {};
+    if (!resolve_effective_policy(&pol, pid) || !pol.deny_imds_ssrf) {
         return 1; /* Allow */
     }
 
-    __u32 pid = (__u32)(hgb_bpf_get_current_pid_tgid() >> 32);
-    if (!is_pid_or_tenant_scoped(pid)) {
-        return 1;
-    }
-
-    /* Block link-local 169.254.0.0/16 cloud metadata endpoints in network byte order (LE host check) */
+    /* Block link-local 169.254.0.0/16 cloud metadata endpoints */
     __u32 dst_ip = ctx->user_ip4;
-    if ((dst_ip & 0x0000FFFFU) == 0x0000FEA9U) {
+    if ((dst_ip & __hgb_htonl(0xFFFF0000U)) == __hgb_htonl(0xA9FE0000U)) {
         __u32 uid = (__u32)hgb_bpf_get_current_uid_gid();
         bump_counter(3);
         emit_event(pid, uid, 42 /* connect */, 3, dst_ip, (__u16)ctx->user_port);
@@ -253,21 +289,23 @@ int hgb_cg_connect4_imds_guard(struct bpf_sock_addr *ctx) {
 
 SEC("cgroup/connect6")
 int hgb_cg_connect6_imds_guard(struct bpf_sock_addr *ctx) {
-    __u32 zero = 0;
-    struct hgb_sandbox_policy *pol = hgb_bpf_map_lookup_elem(&hgb_policy_map, &zero);
-    if (!pol || !pol->deny_imds_ssrf) {
-        return 1;
-    }
-
     __u32 pid = (__u32)(hgb_bpf_get_current_pid_tgid() >> 32);
-    if (!is_pid_or_tenant_scoped(pid)) {
+    struct hgb_sandbox_policy pol = {};
+    if (!resolve_effective_policy(&pol, pid) || !pol.deny_imds_ssrf) {
         return 1;
     }
 
-    /* Block IPv4-mapped IPv6 ::ffff:169.254.0.0/112 cloud metadata SSRF bypass attempts */
-    if (ctx->user_ip6[0] == 0 && ctx->user_ip6[1] == 0 &&
-        ctx->user_ip6[2] == 0xFFFF0000U &&
-        (ctx->user_ip6[3] & 0x0000FFFFU) == 0x0000FEA9U) {
+    /*
+     * Block cloud metadata endpoints over IPv6:
+     * 1. IPv4-mapped IPv6 `::ffff:169.254.0.0/112`
+     * 2. AWS/cloud IPv6 IMDS `fd00:ec2::/32` (specifically `fd00:ec2::254`)
+     */
+    int is_v4_mapped_imds = (ctx->user_ip6[0] == 0 && ctx->user_ip6[1] == 0 &&
+        ctx->user_ip6[2] == __hgb_htonl(0x0000FFFFU) &&
+        (ctx->user_ip6[3] & __hgb_htonl(0xFFFF0000U)) == __hgb_htonl(0xA9FE0000U));
+    int is_aws_v6_imds = (ctx->user_ip6[0] == __hgb_htonl(0xFD000EC2U));
+
+    if (is_v4_mapped_imds || is_aws_v6_imds) {
         __u32 uid = (__u32)hgb_bpf_get_current_uid_gid();
         bump_counter(3);
         emit_event(pid, uid, 42 /* connect6 */, 3, ctx->user_ip6[3], (__u16)ctx->user_port);
@@ -278,14 +316,9 @@ int hgb_cg_connect6_imds_guard(struct bpf_sock_addr *ctx) {
 
 SEC("tracepoint/sched/sched_process_exec")
 int hgb_tp_sched_exec_audit(struct hgb_tp_sched_exec *ctx) {
-    __u32 zero = 0;
-    struct hgb_sandbox_policy *pol = hgb_bpf_map_lookup_elem(&hgb_policy_map, &zero);
-    if (!pol || !pol->audit_all_exec) {
-        return 0;
-    }
-
-    __u32 pid = (__u32)(hgb_bpf_get_current_pid_tgid() >> 32);
-    if (!is_pid_or_tenant_scoped(pid)) {
+    __u32 pid = (ctx && ctx->pid > 0) ? (__u32)ctx->pid : (__u32)(hgb_bpf_get_current_pid_tgid() >> 32);
+    struct hgb_sandbox_policy pol = {};
+    if (!resolve_effective_policy(&pol, pid) || !pol.audit_all_exec) {
         return 0;
     }
 

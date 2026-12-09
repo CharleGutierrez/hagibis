@@ -172,6 +172,12 @@ class DesktopProtocolLauncher:
         normalized_app, cmd_mode, _ = parse_office_protocol_uri(uri)
 
         if via_daemon and self.hgbd_base_url:
+            from integrations.resilience import validate_external_target_url_or_path
+
+            daemon_url = f"{self.hgbd_base_url.rstrip('/')}/api/v1/office365/desktop-launch"
+            ok, reason = validate_external_target_url_or_path(daemon_url, strict=True)
+            if not ok or not (daemon_url.lower().startswith("http://") or daemon_url.lower().startswith("https://")):
+                raise ValueError(f"Blocked unsafe hgbd URL ({reason}): {daemon_url}")
             mode_enum = {
                 "ofe": "edit_ofe",
                 "ofv": "view_ofv",
@@ -187,7 +193,7 @@ class DesktopProtocolLauncher:
                 }
             ).encode("utf-8")
             req = urllib.request.Request(
-                f"{self.hgbd_base_url}/api/v1/office365/desktop-launch",
+                daemon_url,
                 data=body,
                 headers={"Content-Type": "application/json"},
                 method="POST",

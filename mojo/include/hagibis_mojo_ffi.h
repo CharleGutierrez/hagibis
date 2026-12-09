@@ -236,9 +236,9 @@ HGB_EXPORT int32_t hgb_mojo_arrow_abi_sizes(int32_t* out_schema_bytes, int32_t* 
 HGB_EXPORT int32_t hgb_mojo_arrow_cosine_batch(
     HgbArrowArray* query_array,
     HgbArrowArray* keys_array,
+    float* out_scores,
     int32_t num_rows,
-    int32_t dim,
-    float* out_scores
+    int32_t dim
 );
 HGB_EXPORT int32_t hgb_mojo_arrow_int8_dequant_dot(
     HgbArrowArray* weights_array,
@@ -351,6 +351,383 @@ HGB_EXPORT int32_t hgb_mojo_hdv_associative_lookup(
     int32_t* out_best_idx,
     float* out_best_sim,
     float* out_sims
+);
+
+/* ------------ Extended Governor, Predictive PID & Lookahead Exports -------- */
+HGB_EXPORT int32_t hgb_mojo_mpsc_simd_batch_reduce(
+    const double* metrics_ptr,
+    const uint64_t* timestamps_ns_ptr,
+    const uint64_t* seqs_ptr,
+    intptr_t count,
+    double* out_sum,
+    double* out_max,
+    uint64_t* out_min_seq,
+    uint64_t* out_max_seq,
+    uint64_t* out_xor_checksum
+);
+HGB_EXPORT int32_t hgb_mojo_mpsc_simd_pid_govern(
+    const double* metrics_ptr,
+    const uint64_t* timestamps_ns_ptr,
+    const uint64_t* seqs_ptr,
+    intptr_t count,
+    double alpha,
+    double beta,
+    uint64_t stall_timeout_ns,
+    uint64_t prev_consumer_ts_ns,
+    double* out_ewma_level,
+    double* out_trend,
+    double* out_pid_output,
+    int32_t* out_circuit_state,
+    int32_t* out_stall_detected
+);
+HGB_EXPORT int32_t hgb_mojo_neural_pid_predict_500ms(
+    const double* window_features_ptr,
+    intptr_t timesteps,
+    double current_mem_mb,
+    double mem_limit_mb,
+    double* out_exhaustion_prob_500ms,
+    double* out_pred_mem_mb_500ms,
+    double* out_pred_p99_ms_500ms,
+    double* out_proactive_gain,
+    double* out_hidden_state
+);
+HGB_EXPORT int32_t hgb_mojo_neural_pid_step(
+    const double* window_features_ptr,
+    intptr_t timesteps,
+    double current_mem_mb,
+    double mem_limit_mb,
+    double current_value,
+    double setpoint,
+    double kp,
+    double ki,
+    double kd,
+    double dt_s,
+    double* in_out_integral,
+    double* in_out_prev_err,
+    double* out_fused_control,
+    double* out_exhaustion_prob_500ms,
+    double* out_pred_mem_mb_500ms,
+    double* out_pred_p99_ms_500ms,
+    double* out_proactive_gain,
+    int32_t* out_action_code
+);
+HGB_EXPORT int32_t hgb_mojo_predictive_hysteresis_step(
+    double measured_risk,
+    double setpoint,
+    double pred_fail_prob,
+    double pred_spike_prob,
+    double hyst_upper,
+    double hyst_lower,
+    double damping_gain,
+    double dt_secs,
+    double kp,
+    double ki,
+    double kd,
+    int32_t current_state,
+    double dwell_elapsed_secs,
+    double min_dwell_secs,
+    double* integral,
+    double* prev_error,
+    double* filtered_deriv,
+    double* out_pid_u
+);
+HGB_EXPORT int32_t hgb_mojo_security_anomaly_step(
+    double error_rate,
+    double mem_growth_mb_s,
+    double syscall_anomaly_score,
+    double loop_cycle_score,
+    double dt_s,
+    double upper_thresh,
+    double lower_thresh,
+    int32_t current_state,
+    double* out_threat_score,
+    double* out_pid_u
+);
+HGB_EXPORT int32_t hgb_mojo_governor_transformer_otel_step(
+    const double* frames_ptr,
+    int32_t seq_len,
+    double setpoint,
+    double dt_secs,
+    double kp,
+    double ki,
+    double kd,
+    int32_t current_state,
+    double dwell_elapsed_secs,
+    double min_dwell_secs,
+    double* in_out_pid_state_ptr,
+    double* out_metrics_ptr
+);
+HGB_EXPORT int32_t hgb_mojo_governor_ar_hysteresis_step(
+    const double* thermal_history_ptr,
+    const double* mem_pressure_history_ptr,
+    int32_t history_len,
+    double thermal_limit_c,
+    double mem_limit_pct,
+    double dt_secs,
+    double kp,
+    double ki,
+    double kd,
+    int32_t current_state,
+    double dwell_elapsed_secs,
+    double min_dwell_secs,
+    double* in_out_ar_state_ptr,
+    double* out_metrics_ptr
+);
+HGB_EXPORT int32_t hgb_mojo_neural_pid_rl_init_weights(
+    double* weights_ptr,
+    int32_t weights_len
+);
+HGB_EXPORT int32_t hgb_mojo_neural_pid_rl_step(
+    double thermal_c,
+    double dthermal_dt,
+    double mem_psi_pct,
+    double dmem_dt,
+    double cpu_load_pct,
+    double npu_freq_scale,
+    double token_pressure_ratio,
+    double error_rate,
+    double* weights_ptr,
+    int32_t weights_len,
+    double kp,
+    double ki,
+    double kd,
+    double setpoint,
+    double dt_secs,
+    double* in_out_rl_state_ptr,
+    double* out_metrics_ptr
+);
+HGB_EXPORT int32_t hgb_mojo_neural_pid_rl_train_step(
+    const double* state_ptr,
+    const double* action_ptr,
+    double reward,
+    const double* next_state_ptr,
+    int32_t done,
+    double gamma,
+    double actor_lr,
+    double critic_lr,
+    double l2_decay,
+    double grad_clip,
+    double* weights_ptr,
+    int32_t weights_len,
+    double* out_train_metrics_ptr
+);
+HGB_EXPORT int32_t hgb_mojo_lookahead_temporal_init_weights(
+    int8_t* q_weights_ptr,
+    int32_t q_weights_len,
+    double* scales_ptr,
+    int32_t scales_len,
+    double* train_state_ptr,
+    int32_t train_state_len,
+    uint64_t seed
+);
+HGB_EXPORT int32_t hgb_mojo_lookahead_temporal_train_step(
+    const double* window_features_ptr,
+    int32_t timesteps,
+    double target_spike_500ms,
+    double target_mem_mb_500ms,
+    double target_p99_ms_500ms,
+    double mem_limit_mb,
+    double learning_rate,
+    int8_t* q_weights_ptr,
+    int32_t q_weights_len,
+    double* scales_ptr,
+    int32_t scales_len,
+    double* train_state_ptr,
+    int32_t train_state_len,
+    double* out_metrics_ptr
+);
+HGB_EXPORT int32_t hgb_mojo_lookahead_temporal_train_from_shm(
+    const char* shm_path,
+    int32_t window_len,
+    int32_t lookahead_steps,
+    double mem_limit_mb,
+    double learning_rate,
+    int32_t epochs,
+    int32_t advance_tail,
+    int8_t* q_weights_ptr,
+    int32_t q_weights_len,
+    double* scales_ptr,
+    int32_t scales_len,
+    double* train_state_ptr,
+    int32_t train_state_len,
+    double* out_metrics_ptr
+);
+HGB_EXPORT int32_t hgb_mojo_lookahead_temporal_infer_500ms(
+    const double* window_features_ptr,
+    int32_t timesteps,
+    double current_mem_mb,
+    double mem_limit_mb,
+    double current_thermal_c,
+    const int8_t* q_weights_ptr,
+    int32_t q_weights_len,
+    const double* scales_ptr,
+    int32_t scales_len,
+    double* out_spike_prob_500ms,
+    double* out_pred_mem_mb_500ms,
+    double* out_pred_p99_ms_500ms,
+    double* out_npu_clock_gate_pct,
+    uint64_t* out_shed_task_mask,
+    int32_t* out_action_code
+);
+HGB_EXPORT int32_t hgb_mojo_lookahead_temporal_infer_from_shm(
+    const char* shm_path,
+    int32_t window_len,
+    double mem_limit_mb,
+    const int8_t* q_weights_ptr,
+    int32_t q_weights_len,
+    const double* scales_ptr,
+    int32_t scales_len,
+    double* out_spike_prob_500ms,
+    double* out_pred_mem_mb_500ms,
+    double* out_pred_p99_ms_500ms,
+    double* out_npu_clock_gate_pct,
+    uint64_t* out_shed_task_mask,
+    int32_t* out_action_code
+);
+
+/* ------------- Extended NPU, AST Weight, PGO & Component ABI Exports ------- */
+HGB_EXPORT int32_t hgb_mojo_compact_ast_vectors(
+    float* ptr,
+    intptr_t size,
+    intptr_t width,
+    float factor
+);
+HGB_EXPORT int32_t hgb_mojo_compile_ast_weights(
+    const float* embeddings,
+    intptr_t num_patterns,
+    intptr_t dim,
+    int8_t* out_quantized_i8,
+    float* out_scales,
+    uint64_t* out_checksum
+);
+HGB_EXPORT int32_t hgb_mojo_eval_weight_tensor_healing(
+    const float* query,
+    const int8_t* quantized_weights,
+    const float* scales,
+    intptr_t num_patterns,
+    intptr_t dim,
+    float* out_scores,
+    int32_t* out_best_idx,
+    float* out_best_score
+);
+HGB_EXPORT int32_t hgb_mojo_quantized_match_top_k(
+    const float* query,
+    const int8_t* quantized_weights,
+    const float* scales,
+    intptr_t num_patterns,
+    intptr_t dim,
+    intptr_t top_k,
+    int32_t* out_indices,
+    float* out_scores
+);
+HGB_EXPORT int32_t hgb_mojo_canonical_abi_eval_i8_zero_copy(
+    uint64_t magic,
+    const float* query_ptr,
+    const int8_t* weights_i8_ptr,
+    const float* scales_ptr,
+    intptr_t num_patterns,
+    intptr_t dim,
+    int32_t* out_best_idx,
+    float* out_best_score
+);
+HGB_EXPORT int32_t hgb_mojo_ast_weights_verify_checksum(
+    const int8_t* quantized_weights,
+    const float* scales,
+    intptr_t num_patterns,
+    intptr_t dim,
+    uint64_t expected_checksum,
+    uint64_t* out_computed_checksum
+);
+HGB_EXPORT int32_t hgb_mojo_route_tensor_batch(
+    const float* queries,
+    const float* targets,
+    float* results,
+    intptr_t count,
+    intptr_t dim,
+    float temp_c
+);
+HGB_EXPORT int32_t hgb_mojo_canonical_abi_batch_dot_zero_copy(
+    uint64_t magic,
+    uint32_t flags,
+    const float* query_ptr,
+    const float* matrix_ptr,
+    intptr_t rows,
+    intptr_t dim,
+    float* out_dots_ptr
+);
+HGB_EXPORT int32_t hgb_mojo_eval_pmu_pgo_policy(
+    const float* pmu_metrics_ptr,
+    intptr_t metric_count,
+    int32_t has_merged_profdata,
+    int32_t has_bolt_tool,
+    int32_t* out_action,
+    float* out_urgency_score,
+    int32_t* out_unroll_factor,
+    int32_t* out_tile_size
+);
+HGB_EXPORT int32_t hgb_mojo_npu_online_predict_and_learn(
+    const double* features_ptr,
+    double actual_fail_flag,
+    double actual_spike_severity,
+    double learning_rate,
+    double l2_decay,
+    double* weights_ptr,
+    double* out_ptr
+);
+HGB_EXPORT int32_t hgb_mojo_npu_shm_spsc_consume_and_route(
+    uint8_t* ring_base_ptr,
+    uint64_t capacity_slots,
+    uint64_t slot_stride,
+    const float* proto_matrix_ptr,
+    int32_t num_protos,
+    int32_t dim,
+    uint64_t* out_processed,
+    int32_t* out_best_proto,
+    float* out_best_score,
+    uint64_t* out_checksum
+);
+HGB_EXPORT int32_t hgb_mojo_npu_omniroute_pareto_score(
+    const double* candidates_ptr,
+    int32_t num_candidates,
+    const double* workload_weights_ptr,
+    int32_t has_secrets,
+    double thermal_c,
+    double* out_scores_ptr
+);
+HGB_EXPORT int32_t hgb_mojo_component_abi_neural_route(
+    uint8_t* mem_base,
+    uint64_t mem_cap,
+    uint32_t desc_offset
+);
+HGB_EXPORT int32_t hgb_mojo_component_abi_tensor_dispatch(
+    uint8_t* mem_base,
+    uint64_t mem_cap,
+    uint32_t op_code,
+    uint32_t slices_ptr,
+    uint32_t slices_len,
+    uint32_t param_rows,
+    uint32_t param_dim
+);
+
+/* ---------- Power Automate & Oracle APEX Bridge (`libhgb_mojo_power_apex.so`) */
+HGB_EXPORT double hgb_mojo_apex_fibonacci_backoff_ms(
+    int32_t attempt,
+    double base_ms,
+    double max_ms,
+    double jitter_unit
+);
+HGB_EXPORT int32_t hgb_mojo_apex_batch_latency_stats(
+    double* latencies_ptr,
+    int32_t count,
+    double* out_mean,
+    double* out_p95,
+    double* out_max
+);
+HGB_EXPORT int32_t hgb_mojo_apex_partition_health_score(
+    double apex_fail_rate,
+    double cloud_fail_rate,
+    double temp_c,
+    double mem_pct
 );
 
 #ifdef __cplusplus

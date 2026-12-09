@@ -45,37 +45,53 @@ static AST_WEIGHTS_FFI: OnceLock<MojoAstWeightsFfiTable> = OnceLock::new();
 
 fn ast_weights_ffi() -> &'static MojoAstWeightsFfiTable {
     AST_WEIGHTS_FFI.get_or_init(|| {
-        let candidates = [
-            "/home/toshiba/.local/lib/libhgb_mojo_ast_weights.so",
-            "/var/tmp/hagibis-lexar-target/release/libhgb_mojo_ast_weights.so",
-            "/var/tmp/hagibis-target/release/libhgb_mojo_ast_weights.so",
-            "target/release/libhgb_mojo_ast_weights.so",
-            "libhgb_mojo_ast_weights.so",
+        let search_dirs = [
+            "/home/toshiba/.local/lib",
+            "/var/tmp/hagibis-lexar-target/release",
+            "/var/tmp/hagibis-target/release",
+            "target/release",
+            ".",
         ];
         let mut table = MojoAstWeightsFfiTable {
             compact_ast: None,
             compile_mmap_v2: None,
         };
-        for path in candidates {
-            let Ok(c_path) = CString::new(path) else {
-                continue;
-            };
-            // SAFETY: Dynamic lookup of optional precompiled Mojo AST weights shared library.
-            let handle =
-                unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
-            if handle.is_null() {
-                continue;
-            }
-            unsafe {
-                let s1 = CString::new("hgb_mojo_compact_ast_vectors_simd").unwrap();
-                let s2 = CString::new("hgb_mojo_ast_weights_compile_mmap_v2").unwrap();
-                let p1 = libc::dlsym(handle, s1.as_ptr());
-                let p2 = libc::dlsym(handle, s2.as_ptr());
-                if !p1.is_null() && !p2.is_null() {
-                    table.compact_ast = Some(std::mem::transmute(p1));
-                    table.compile_mmap_v2 = Some(std::mem::transmute(p2));
-                    break;
+
+        for dir in search_dirs {
+            let p_weights = format!("{dir}/libhgb_mojo_ast_weights.so");
+            if table.compile_mmap_v2.is_none() {
+                if let Ok(c_path) = CString::new(p_weights) {
+                    // SAFETY: Dynamic lookup of optional precompiled Mojo AST weights shared library.
+                    let handle =
+                        unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+                    if !handle.is_null() {
+                        let s2 = CString::new("hgb_mojo_ast_weights_compile_mmap_v2").unwrap();
+                        let p2 = unsafe { libc::dlsym(handle, s2.as_ptr()) };
+                        if !p2.is_null() {
+                            table.compile_mmap_v2 = unsafe { Some(std::mem::transmute(p2)) };
+                        }
+                    }
                 }
+            }
+
+            let p_npu_c = format!("{dir}/libhgb_mojo_npu_c.so");
+            if table.compact_ast.is_none() {
+                if let Ok(c_path) = CString::new(p_npu_c) {
+                    // SAFETY: Dynamic lookup of SIMD vector compaction C-FFI library (`hgb_mojo_compact_ast_vectors_simd`).
+                    let handle =
+                        unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+                    if !handle.is_null() {
+                        let s1 = CString::new("hgb_mojo_compact_ast_vectors_simd").unwrap();
+                        let p1 = unsafe { libc::dlsym(handle, s1.as_ptr()) };
+                        if !p1.is_null() {
+                            table.compact_ast = unsafe { Some(std::mem::transmute(p1)) };
+                        }
+                    }
+                }
+            }
+
+            if table.compile_mmap_v2.is_some() && table.compact_ast.is_some() {
+                break;
             }
         }
         table
@@ -309,14 +325,20 @@ impl RecursiveAstSelfRewriter {
             }
         }
         if let Some(compile_fn) = ffi.compile_mmap_v2 {
-            let cap = 256 + num_patterns * (DIM + 16);
-            let mut slab = vec![0u8; cap];
+            // `hgb_mojo_ast_weights_compile_mmap_v2` requires a 64B-aligned `HGBWT002` slab.
+            let scales_aligned = (num_patterns.max(1) * 4 + 63) & !63;
+            let weights_aligned = ((num_patterns * DIM).max(1) + 63) & !63;
+            let cap = 128 + scales_aligned + weights_aligned;
+            let mut slab_backing = vec![0u8; cap + 64];
+            let raw_ptr = slab_backing.as_mut_ptr() as usize;
+            let offset = (64 - (raw_ptr & 63)) & 63;
+            let aligned_ptr = unsafe { slab_backing.as_mut_ptr().add(offset) };
             let written = unsafe {
                 compile_fn(
                     flat_vecs.as_ptr(),
                     num_patterns as i32,
                     DIM as i32,
-                    slab.as_mut_ptr(),
+                    aligned_ptr,
                     cap as i64,
                     &mut weight_checksum,
                 )

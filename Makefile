@@ -29,7 +29,7 @@ export LD_PRELOAD := $(CURDIR)/scripts/execve_shim.so:$(LD_PRELOAD)
 endif
 endif
 
-.PHONY: all check test check-posix execve-shim security-integrity sync-backup release release-fast pgo bolt pgo-bolt ci-pgo-bolt pgo-bolt-auto-ci regression-bench-check pgo-bench pgo-bolt-dynatune pgo-bolt-verify pgo-build pgo-train pgo-merge pgo-release pgo-dynatune hygiene clean-tiered clean-cache prune-targets clean help untangle skill\:lint skill\:test skill\:build skill-lint skill-test skill-build test-masterclass self-heal-build self-heal-bench chaos-ci
+.PHONY: all check test check-posix check-ffi ebpf verify-ebpf verify-asi execve-shim security-integrity sync-backup release release-fast pgo bolt pgo-bolt ci-pgo-bolt pgo-bolt-auto-ci regression-bench-check pgo-bench pgo-bolt-dynatune pgo-bolt-verify pgo-build pgo-train pgo-merge pgo-release pgo-dynatune hygiene clean-tiered clean-cache prune-targets clean help untangle skill\:lint skill\:test skill\:build skill-lint skill-test skill-build test-masterclass self-heal-build self-heal-bench chaos-ci
 
 all: check test
 
@@ -330,7 +330,7 @@ pgo-bolt-dynatune:
 	@echo "[PGO-BOLT-Dynatune] 1. Pre-training hook: Setting performance governor..."
 	@if [ -x "/home/toshiba/My AI Project/kernel-optimizer/dynabook-kernel-ctl" ]; then \
 		"/home/toshiba/My AI Project/kernel-optimizer/dynabook-kernel-ctl" profile performance 2>/dev/null || true; \
-	elif [ -x "scripts/cpu-governor.sh" ]; then \
+	elif [ -f "scripts/cpu-governor.sh" ]; then \
 		bash scripts/cpu-governor.sh performance 2>/dev/null || true; \
 	fi
 	@echo "[PGO-BOLT-Dynatune] 2. Checking thermal headroom..."
@@ -343,7 +343,7 @@ pgo-bolt-dynatune:
 	@echo "[PGO-BOLT-Dynatune] 4. Post-compilation hook: Restoring energy-efficient governor..."
 	@if [ -x "/home/toshiba/My AI Project/kernel-optimizer/dynabook-kernel-ctl" ]; then \
 		"/home/toshiba/My AI Project/kernel-optimizer/dynabook-kernel-ctl" profile balanced 2>/dev/null || true; \
-	elif [ -x "scripts/cpu-governor.sh" ]; then \
+	elif [ -f "scripts/cpu-governor.sh" ]; then \
 		bash scripts/cpu-governor.sh powersave 2>/dev/null || true; \
 	fi
 	@echo "[PGO-BOLT-Dynatune] 5. Verifying ELF layout and binary integrity..."
@@ -367,7 +367,7 @@ pgo-dynatune:
 	@echo "[PGO-Dynatune] 1. Pre-training hook: Querying hardware & setting performance profile..."
 	@if [ -x "/home/toshiba/My AI Project/kernel-optimizer/dynabook-kernel-ctl" ]; then \
 		"/home/toshiba/My AI Project/kernel-optimizer/dynabook-kernel-ctl" profile performance 2>/dev/null || true; \
-	elif [ -x "scripts/cpu-governor.sh" ]; then \
+	elif [ -f "scripts/cpu-governor.sh" ]; then \
 		bash scripts/cpu-governor.sh performance 2>/dev/null || true; \
 	fi
 	@echo "[PGO-Dynatune] 2. Checking thermal headroom..."
@@ -384,7 +384,7 @@ pgo-dynatune:
 	@echo "[PGO-Dynatune] 5. Post-compilation hook: Restoring energy-efficient governor profile..."
 	@if [ -x "/home/toshiba/My AI Project/kernel-optimizer/dynabook-kernel-ctl" ]; then \
 		"/home/toshiba/My AI Project/kernel-optimizer/dynabook-kernel-ctl" profile balanced 2>/dev/null || true; \
-	elif [ -x "scripts/cpu-governor.sh" ]; then \
+	elif [ -f "scripts/cpu-governor.sh" ]; then \
 		bash scripts/cpu-governor.sh powersave 2>/dev/null || true; \
 	fi
 	@echo "======================================================================"
@@ -594,4 +594,57 @@ pgo-bolt-masterclass-verify:
 			readelf -S "$$target_bin" 2>/dev/null | grep -E '\.text|\.text\.cold|\.rodata' | head -n 4 || true; \
 		fi; \
 	done
+
+# ==============================================================================
+# Polyglot FFI, eBPF Sandbox Verification & Unified ASI Audit Targets
+# ==============================================================================
+
+check-ffi:
+	@echo "[FFI Audit] Validating mojo/include/hagibis_mojo_ffi.h C-ABI compilation and Mojo export coverage..."
+	@TMP_C="/tmp/hgb_ffi_check_$$$$.c"; \
+	TMP_O="/tmp/hgb_ffi_check_$$$$.o"; \
+	trap 'rm -f "$$TMP_C" "$$TMP_O"' EXIT; \
+	printf '#include "hagibis_mojo_ffi.h"\nint hgb_ffi_abi_probe(void) { return 0; }\n' > "$$TMP_C"; \
+	if command -v zig >/dev/null 2>&1; then \
+		zig cc -c -Wall -Wextra -Werror -I"$(CURDIR)/mojo/include" "$$TMP_C" -o "$$TMP_O"; \
+	elif command -v "$(CC)" >/dev/null 2>&1; then \
+		"$(CC)" -c -Wall -Wextra -Werror -I"$(CURDIR)/mojo/include" "$$TMP_C" -o "$$TMP_O"; \
+	fi
+	@MISSING_FFI="$$(comm -23 <(grep -rhoE 'export\("hgb_mojo_[a-zA-Z0-9_]*"' mojo/ | sed 's/export("//;s/"//' | sort -u) <(grep -o "hgb_mojo_[a-zA-Z0-9_]*" mojo/include/hagibis_mojo_ffi.h | sort -u))"; \
+	if [ -n "$$MISSING_FFI" ]; then \
+		echo "ERROR: Missing C-ABI declarations in mojo/include/hagibis_mojo_ffi.h:" >&2; \
+		printf '%s\n' "$$MISSING_FFI" >&2; \
+		exit 1; \
+	fi
+	@echo "✔ [FFI Audit] C-ABI header compiles cleanly with 0 warnings and 100% Mojo symbol coverage."
+
+ebpf: deploy/ebpf/hgb_syscall_sandbox.bpf.o
+
+deploy/ebpf/hgb_syscall_sandbox.bpf.o: deploy/ebpf/hgb_syscall_sandbox.bpf.c
+	@echo "[eBPF] Compiling $< -> $@ (-Wall -Wextra -Werror)..."
+	@if command -v zig >/dev/null 2>&1; then \
+		zig cc -target bpfel-freestanding-none -O2 -Wall -Wextra -Werror -c -I/usr/include -I/usr/include/x86_64-linux-gnu "$<" -o "$@"; \
+	else \
+		clang -target bpf -O2 -Wall -Wextra -Werror -c "$<" -o "$@"; \
+	fi
+
+verify-ebpf: ebpf
+	@echo "[eBPF] Running Rust ELF verifier and seccomp-BPF unit tests..."
+	@cargo test --offline -p hgb-core --lib ebpf_syscall_sandbox
+
+verify-asi: check-ffi verify-ebpf
+	@echo "[ASI Verify] Building Mojo shared libs, Wasm kernels, and Cockpit Wasm tests..."
+	@bash scripts/mojo-build.sh --target-dir "$(CARGO_TARGET_DIR)/release"
+	@bash scripts/build-wasm-kernel.sh --all
+	@cargo test --offline --manifest-path crates/hgb-cockpit-wasm/Cargo.toml --lib
+	@echo "[ASI Verify] Running core Rust ASI verification tests..."
+	@cargo test --offline -p hgb-storage --test test_dynamic_model_registry --test test_hdv_associative_memory
+	@cargo test --offline -p hgb-npu-router --test test_model_hotswap_governor
+	@cargo test --offline -p hgb-core --test arrow_flatbuffers_ipc_test --test test_deadlock_replay_and_lifecycle
+	@cargo test --offline -p hgb-compiler --test test_agent_graph_compiler
+	@cargo test --offline -p hgb-mesh --test test_holographic_spiffe_mesh
+	@cargo test --offline -p hgb-autopoietic --test test_secure_agentic_wasm_runner --test test_recursive_self_rewriter
+	@cargo test --offline -p hgb-daemon --bin hgb-otel
+	@echo "[ASI Verify] Running Python enterprise, resilience, ontology & Arrow tests..."
+	@python3 -m unittest integrations/test_otel_enterprise_sinks.py integrations/test_resilience_bridge.py integrations/test_planetary_ontology_graph.py integrations/erp_suite/test_erp_suite.py integrations/office365/test_office365_bridge.py skills/observability-otel/test_arrow_flatbuffers_ipc.py -v
 

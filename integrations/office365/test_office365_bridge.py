@@ -352,6 +352,22 @@ class TestOffice365Integration(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_office_graph_rejects_ssrf_and_non_http_urls(self) -> None:
+        from integrations.office365.office_graph_client import (
+            OfficeDocumentRef,
+            OfficeGraphClient,
+            OfficeGraphConfig,
+        )
+
+        for bad_url in (
+            "http://169.254.169.254/latest/meta-data",
+            "http://[fd00:ec2::254]/latest/meta-data",
+            "file:///etc/passwd",
+        ):
+            client = OfficeGraphClient(OfficeGraphConfig(graph_base_url=bad_url))
+            with self.assertRaises(ValueError):
+                client.open_document(OfficeDocumentRef(document_id="ssrf-doc", title="SSRF"))
+
 
 if __name__ == "__main__":
     unittest.main()

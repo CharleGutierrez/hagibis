@@ -2774,7 +2774,7 @@ if [ "$REGRESSION_MODE" = true ]; then
     log_step "Diagnosing Benchmark Latency Regression (+${REGRESSION_DELTA}% on ${BENCHMARK_NAME})..."
     log_info "Regression threshold: >5.0% latency increase"
 
-    if [ -x "$WORKSPACE_ROOT/scripts/cpu-governor.sh" ]; then
+    if [ -x "$WORKSPACE_ROOT/scripts/cpu-governor.sh" ] || [ -f "$WORKSPACE_ROOT/scripts/cpu-governor.sh" ]; then
         log_info "Enforcing high-throughput performance CPU governor..."
         bash "$WORKSPACE_ROOT/scripts/cpu-governor.sh" performance 2>/dev/null || true
     fi

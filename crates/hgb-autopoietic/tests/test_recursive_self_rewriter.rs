@@ -126,6 +126,9 @@ fn verify_rewritten_kernel() {
         receipt.bottleneck_kind,
         BottleneckOptimizationKind::IcacheHotInlineAndBatchTune
     );
+    assert!(receipt.mojo_eval.mojo_ffi_accelerated);
+    assert!(receipt.mojo_eval.compacted_ok);
+    assert!(receipt.mojo_eval.compiled_slab_bytes > 0);
     assert!(receipt.ast_inline_applied);
     assert_eq!(receipt.tuned_constant_new_value, Some(16));
     assert!(receipt.sandbox_rustc_passed);

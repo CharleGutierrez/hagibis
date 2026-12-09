@@ -154,6 +154,17 @@ class OfficeGraphClient:
     def set_force_offline(self, offline: bool) -> None:
         self.config.force_offline = bool(offline)
 
+    def _validated_http_url(self, url: str) -> str:
+        from integrations.resilience import validate_external_target_url_or_path
+
+        ok, reason = validate_external_target_url_or_path(url, strict=True)
+        if not ok:
+            raise ValueError(f"Blocked unsafe Office Graph target URL ({reason}): {url}")
+        lower = url.strip().lower()
+        if not (lower.startswith("https://") or lower.startswith("http://")):
+            raise ValueError(f"Unsupported Office Graph URL scheme: {url}")
+        return url
+
     def _drive_prefix(self, drive_id: str) -> str:
         base = self.config.graph_base_url.rstrip("/")
         d = (drive_id or self.config.drive_id or "me").strip()
@@ -182,7 +193,7 @@ class OfficeGraphClient:
                 return doc
 
         item_id = doc.item_id or doc.document_id
-        url = f"{self._drive_prefix(doc.drive_id)}/items/{item_id}"
+        url = self._validated_http_url(f"{self._drive_prefix(doc.drive_id)}/items/{item_id}")
         req = urllib.request.Request(url, headers=self._auth_headers(), method="GET")
         try:
             with urllib.request.urlopen(req, timeout=self.config.timeout_s) as resp:
@@ -230,6 +241,7 @@ class OfficeGraphClient:
     def _put_content(
         self, url: str, cmd: OfficeJsCommand, content: str, if_match: str
     ) -> Dict[str, Any]:
+        url = self._validated_http_url(url)
         mime = _MIME_MAP.get(cmd.app, _MIME_MAP[OfficeApp.WORD.value])
         headers = self._auth_headers({"Content-Type": mime})
         if if_match:
@@ -266,7 +278,7 @@ class OfficeGraphClient:
         }
 
     def _get_remote_content(self, drive_id: str, item_id: str) -> str:
-        url = f"{self._drive_prefix(drive_id)}/items/{item_id}/content"
+        url = self._validated_http_url(f"{self._drive_prefix(drive_id)}/items/{item_id}/content")
         req = urllib.request.Request(url, headers=self._auth_headers(), method="GET")
         try:
             with urllib.request.urlopen(req, timeout=self.config.timeout_s) as resp:
