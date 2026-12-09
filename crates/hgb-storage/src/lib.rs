@@ -768,6 +768,19 @@ pub use elephant_goldfish_memory::{
     ELEPHANT_LANCE_PARTITION, QUANTIZED_VEC_MAGIC, QUANTIZED_VEC_VERSION,
 };
 
+pub mod model_registry;
+pub use model_registry::{
+    build_synthetic_gguf_artifact, build_synthetic_mojo_ast_weights_v2,
+    build_synthetic_onnx_artifact, validate_model_artifact, DynamicModelRegistry,
+    ModelArtifactEntry, ModelFormat, ModelScanReport, ModelValidationReport,
+    QuantizationScheme,
+};
+
+pub mod hdv_memory;
+pub use hdv_memory::{
+    HdvAssociativeMemory, HdvMatchResult, HyperVector, DEFAULT_HDV_WORDS,
+};
+
 
 
 

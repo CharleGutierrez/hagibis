@@ -45,6 +45,7 @@ from arrow_flatbuffers_ipc import (  # noqa: E402
     make_arrow_f32_array_from_values,
     make_arrow_fixed_size_list_f32,
     make_arrow_i8_array_from_values,
+    make_arrow_u8_array_from_bytes,
     make_arrow_schema,
     parse_arrow_ipc_stream_metadata,
     release_arrow_array,
@@ -569,6 +570,61 @@ with PosixMmapArrowIpcRegion({shm_path!r}, create=False) as child_reg:
             release_arrow_array(q_arr)
             for va in vec_arrays:
                 release_arrow_array(va)
+
+    def test_08_mojo_multimodal_video_audio_zero_copy_npu_routing(self):
+        out_dim = 16
+        slots = 4
+        shm_path = os.path.join(self.tmpdir.name, "arrow_multimodal_ring.shm")
+
+        # 8x8 RGB video frame (192 bytes) + 128-sample Float32 mono audio buffer
+        width, height, channels = 8, 8, 3
+        rgb_bytes = bytearray()
+        for y in range(height):
+            for x in range(width):
+                rgb_bytes.extend([(x * 32) % 256, (y * 32) % 256, 40])
+        pcm_samples = [0.25 * math.sin(i * 0.2) for i in range(128)]
+
+        # 2 NPU routing prototypes: [uniform positive-luma video bias] and [oscillating audio envelope]
+        proto_0 = [1.0 / math.sqrt(out_dim) for _ in range(out_dim)]
+        proto_1 = [((-1.0 if i % 2 else 1.0) * 0.1) for i in range(out_dim)]
+
+        video_arr = make_arrow_u8_array_from_bytes(rgb_bytes)
+        audio_arr = make_arrow_f32_array_from_values(pcm_samples)
+        proto_arr = make_arrow_fixed_size_list_f32(proto_0 + proto_1, num_rows=2, dim=out_dim)
+        try:
+            with PosixMmapArrowIpcRegion(shm_path, size=4096, create=True) as region:
+                need_bytes = self.mojo.multimodal_ring_init(
+                    region, capacity_slots=slots, output_dim=out_dim
+                )
+                self.assertGreater(need_bytes, 0)
+
+                self.mojo.multimodal_push_video_u8(
+                    region, video_arr, width=width, height=height, channels=channels, seq=501
+                )
+                self.mojo.multimodal_push_audio_f32(
+                    region, audio_arr, num_samples=len(pcm_samples), channels=1, seq=502
+                )
+
+                routed = self.mojo.multimodal_pop_npu_batch(
+                    region, proto_arr, proto_count=2, max_items=8
+                )
+                self.assertEqual(len(routed), 2)
+                seq_v, mod_v, score_v, proto_v = routed[0]
+                seq_a, mod_a, score_a, _proto_a = routed[1]
+
+                self.assertEqual(seq_v, 501)
+                self.assertEqual(mod_v, 1)  # MODALITY_VIDEO_RGB_U8
+                self.assertEqual(proto_v, 0)  # Positive video intensity aligns with proto_0
+                self.assertGreater(score_v, 0.5)
+
+                self.assertEqual(seq_a, 502)
+                self.assertEqual(mod_a, 3)  # MODALITY_AUDIO_PCM_F32
+                self.assertGreaterEqual(score_a, -1.0)
+                self.assertLessEqual(score_a, 1.0)
+        finally:
+            release_arrow_array(video_arr)
+            release_arrow_array(audio_arr)
+            release_arrow_array(proto_arr)
 
 
 if __name__ == "__main__":

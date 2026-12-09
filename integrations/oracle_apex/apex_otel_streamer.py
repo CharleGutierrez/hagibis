@@ -45,6 +45,7 @@ from integrations.resilience import (  # noqa: E402
     compute_hmac_sha256_signature,
 )
 from integrations.telemetry.otel_hardware_collector import (  # noqa: E402
+    EVENT_AI_INFERENCE,
     EVENT_AUTONOMOUS_HEALING,
     EVENT_CANARY_ROLLBACK,
     EVENT_NODE_HEALTH,
@@ -60,6 +61,7 @@ ENDPOINT_SUBPATHS = {
     EVENT_AUTONOMOUS_HEALING: "otel/healing-events",
     EVENT_OFFICE365_SYNC: "otel/office365-events",
     EVENT_OSS_OFFICE: "otel/oss-office-events",
+    EVENT_AI_INFERENCE: "otel/ai-inference-events",
 }
 
 

@@ -555,6 +555,92 @@ class TestOtelEnterpriseSinks(unittest.TestCase):
         self.assertAlmostEqual(fb["npu_weight"] + fb["igpu_weight"] + fb["cpu_weight"], 1.0, places=5)
         self.assertEqual(fb["observed"]["inference_p99_ms"], sample.inference_p99_ms)
 
+    def test_v2_ai_ttft_power_draw_and_model_cache_otel_exporter(self) -> None:
+        ords_state = RecorderState(SHARED_SECRET, expected_bearer=APEX_BEARER_TOKEN)
+        ords_srv, _, ords_port = make_receiver_server(ords_state)
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                hwmon_dir = tmp / "hwmon" / "hwmon0"
+                drm_dir = tmp / "drm" / "card0" / "device" / "hwmon" / "hwmon1"
+                accel_dir = tmp / "accel" / "accel0"
+                hwmon_dir.mkdir(parents=True)
+                drm_dir.mkdir(parents=True)
+                accel_dir.mkdir(parents=True)
+                (hwmon_dir / "name").write_text("coretemp\n", encoding="utf-8")
+                (hwmon_dir / "power1_input").write_text("14500000\n", encoding="utf-8")  # 14.5W CPU
+                (drm_dir / "name").write_text("i915\n", encoding="utf-8")
+                (drm_dir / "power1_average").write_text("8250000\n", encoding="utf-8")  # 8.25W GPU
+                (accel_dir / "name").write_text("intel_vpu\n", encoding="utf-8")
+                (accel_dir / "power1_input").write_text("4100000\n", encoding="utf-8")  # 4.1W NPU
+
+                jsonl_path = tmp / "ai_otel.jsonl"
+                daemon = OtelSinkDaemon(
+                    OtelSinkDaemonConfig(
+                        apex_url=f"http://127.0.0.1:{ords_port}",
+                        apex_token=APEX_BEARER_TOKEN,
+                        hmac_secret=SHARED_SECRET,
+                        spool_dir=tmp / "spool",
+                        jsonl_sink=jsonl_path,
+                    )
+                )
+                try:
+                    daemon.collector.config.hwmon_sysfs_base = tmp / "hwmon"
+                    daemon.collector.config.drm_sysfs_base = tmp / "drm"
+                    daemon.collector.config.accel_sysfs_base = tmp / "accel"
+
+                    res1 = daemon.emit_ai_inference_span(
+                        model_id="qwen2.5-coder-q4_k_m",
+                        backend="npu_ivpu",
+                        ttft_ms=6.5,
+                        total_latency_ms=42.0,
+                        tokens_generated=64,
+                        cache_hit=False,
+                        swap_occurred=True,
+                        active_models=1,
+                        resident_mb=1024.0,
+                    )
+                    res2 = daemon.emit_ai_inference_span(
+                        model_id="qwen2.5-coder-q4_k_m",
+                        backend="npu_ivpu",
+                        ttft_ms=3.2,
+                        total_latency_ms=28.0,
+                        tokens_generated=96,
+                        cache_hit=True,
+                        swap_occurred=False,
+                        active_models=1,
+                        resident_mb=1024.0,
+                    )
+                    self.assertTrue(res1["apex_result"]["delivered"] == 1)
+                    self.assertTrue(res2["apex_result"]["delivered"] == 1)
+                    reqs = ords_state.by_path("/ords/hagibis/v1/otel/ai-inference-events")
+                    self.assertEqual(len(reqs), 2)
+
+                    latest_hw = res2["event"]["hardware_sample"]
+                    self.assertAlmostEqual(latest_hw["ai_cpu_power_w"], 14.5, places=2)
+                    self.assertAlmostEqual(latest_hw["ai_gpu_power_w"], 8.25, places=2)
+                    self.assertAlmostEqual(latest_hw["ai_npu_power_w"], 4.1, places=2)
+                    self.assertAlmostEqual(latest_hw["ai_total_power_w"], 26.85, places=2)
+                    self.assertAlmostEqual(latest_hw["model_cache_hit_ratio"], 0.5, places=2)
+                    self.assertEqual(latest_hw["model_cache_hits"], 1)
+                    self.assertEqual(latest_hw["model_cache_misses"], 1)
+                    self.assertEqual(latest_hw["model_cache_swaps"], 1)
+
+                    otlp_metrics = reqs[-1]["json_body"]["items"][0]["otlp_resource_metrics"]
+                    names = {
+                        m["name"]: m["gauge"]["dataPoints"][0]["asDouble"]
+                        for m in otlp_metrics["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
+                    }
+                    self.assertIn("hagibis.ai.ttft.p99_ms", names)
+                    self.assertIn("hagibis.ai.tokens_per_sec", names)
+                    self.assertAlmostEqual(names["hagibis.ai.power.npu_w"], 4.1, places=2)
+                    self.assertAlmostEqual(names["hagibis.ai.model_cache.hit_ratio"], 0.5, places=2)
+                finally:
+                    daemon.close()
+        finally:
+            ords_srv.shutdown()
+            ords_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -91,6 +91,7 @@ AST_WEIGHTS_SRC="${MOJO_DIR}/kernels/ast_weight_compiler.mojo"
 GOV_SRC="${MOJO_DIR}/governance/pid_adaptive_governor.mojo"
 ARROW_SRC="${MOJO_DIR}/ipc/arrow_flatbuffers_bridge.mojo"
 POWER_APEX_SRC="${MOJO_DIR}/kernels/power_apex_bridge_kernel.mojo"
+HDV_SRC="${MOJO_DIR}/kernels/hdv_associative_memory.mojo"
 NPU_C_SRC="${MOJO_DIR}/npu/libhgb_mojo_npu.c"
 
 if [ ! -f "${NPU_SRC}" ]; then
@@ -202,6 +203,22 @@ if [ -f "${NPU_C_SRC}" ]; then
     fi
 fi
 
+TMP_HDV_SO="${BUILD_TMP}/libhgb_mojo_hdv.so"
+if [ -f "${HDV_SRC}" ]; then
+    log_section "Compiling libhgb_mojo_hdv.so (SIMD Hyper-Dimensional Memory)"
+    "${MOJO_BIN}" build \
+        -I "${MOJO_DIR}" \
+        --optimization-level 3 \
+        --emit shared-lib \
+        -o "${TMP_HDV_SO}" \
+        "${HDV_SRC}"
+    if [ ! -f "${TMP_HDV_SO}" ] || [ ! -s "${TMP_HDV_SO}" ]; then
+        log_err "Failed to produce libhgb_mojo_hdv.so"
+        exit 1
+    fi
+    log_ok "Successfully compiled libhgb_mojo_hdv.so ($(stat -c%s "${TMP_HDV_SO}") bytes)"
+fi
+
 # ------------------------------------------------------------------------------
 # 3. Distribute to target directories
 # ------------------------------------------------------------------------------
@@ -237,6 +254,10 @@ for dest in "${DEST_DIRS[@]}"; do
         if [ -f "${TMP_NPU_C_SO}" ]; then
             cp -f "${TMP_NPU_C_SO}" "${dest}/libhgb_mojo_npu_c.so"
             chmod 755 "${dest}/libhgb_mojo_npu_c.so"
+        fi
+        if [ -f "${TMP_HDV_SO}" ]; then
+            cp -f "${TMP_HDV_SO}" "${dest}/libhgb_mojo_hdv.so"
+            chmod 755 "${dest}/libhgb_mojo_hdv.so"
         fi
         log_ok "Installed into: ${dest}"
     else
@@ -289,6 +310,8 @@ for target in verification_targets:
         assert hasattr(gov, "hgb_mojo_pid_get_state"), "Missing hgb_mojo_pid_get_state"
         assert hasattr(gov, "hgb_mojo_pid_reset"), "Missing hgb_mojo_pid_reset"
         assert hasattr(gov, "hgb_mojo_security_anomaly_step"), "Missing hgb_mojo_security_anomaly_step"
+        assert hasattr(gov, "hgb_mojo_model_hotswap_governor_step"), "Missing hgb_mojo_model_hotswap_governor_step"
+        assert hasattr(gov, "hgb_mojo_deadlock_watchdog_step"), "Missing hgb_mojo_deadlock_watchdog_step"
         ast_so = f"{target}/libhgb_mojo_ast_weights.so"
         ast_lib = ctypes.CDLL(ast_so)
         assert hasattr(ast_lib, "hgb_mojo_ast_weights_compile_mmap_v2"), "Missing hgb_mojo_ast_weights_compile_mmap_v2"
@@ -303,6 +326,10 @@ for target in verification_targets:
         assert hasattr(arrow, "hgb_mojo_arrow_ring_init"), "Missing hgb_mojo_arrow_ring_init"
         assert hasattr(arrow, "hgb_mojo_arrow_ring_push_f32"), "Missing hgb_mojo_arrow_ring_push_f32"
         assert hasattr(arrow, "hgb_mojo_arrow_ring_pop_cosine"), "Missing hgb_mojo_arrow_ring_pop_cosine"
+        assert hasattr(arrow, "hgb_mojo_arrow_multimodal_ring_init"), "Missing hgb_mojo_arrow_multimodal_ring_init"
+        assert hasattr(arrow, "hgb_mojo_arrow_multimodal_push_video_u8"), "Missing hgb_mojo_arrow_multimodal_push_video_u8"
+        assert hasattr(arrow, "hgb_mojo_arrow_multimodal_push_audio_f32"), "Missing hgb_mojo_arrow_multimodal_push_audio_f32"
+        assert hasattr(arrow, "hgb_mojo_arrow_multimodal_pop_npu_batch"), "Missing hgb_mojo_arrow_multimodal_pop_npu_batch"
         power_apex_so = f"{target}/libhgb_mojo_power_apex.so"
         pa = ctypes.CDLL(power_apex_so)
         assert hasattr(pa, "hgb_mojo_apex_fibonacci_backoff_ms"), "Missing hgb_mojo_apex_fibonacci_backoff_ms"
@@ -314,6 +341,13 @@ for target in verification_targets:
             assert hasattr(npu_c, "hgb_mojo_probe_accelerator_backends"), "Missing hgb_mojo_probe_accelerator_backends"
             assert hasattr(npu_c, "hgb_mojo_dispatch_tensor_arrow_shm"), "Missing hgb_mojo_dispatch_tensor_arrow_shm"
             assert hasattr(npu_c, "hgb_mojo_canonical_abi_cosine_zero_copy"), "Missing hgb_mojo_canonical_abi_cosine_zero_copy"
+        hdv_so = f"{target}/libhgb_mojo_hdv.so"
+        if os.path.isfile(hdv_so):
+            hdv = ctypes.CDLL(hdv_so)
+            assert hasattr(hdv, "hgb_mojo_hdv_xor_bind"), "Missing hgb_mojo_hdv_xor_bind"
+            assert hasattr(hdv, "hgb_mojo_hdv_permute_shift"), "Missing hgb_mojo_hdv_permute_shift"
+            assert hasattr(hdv, "hgb_mojo_hdv_bundle_majority"), "Missing hgb_mojo_hdv_bundle_majority"
+            assert hasattr(hdv, "hgb_mojo_hdv_associative_lookup"), "Missing hgb_mojo_hdv_associative_lookup"
         print(f"✔ [C-ABI OK] All symbols verified in {target}")
     except Exception as err:
         print(f"✖ [C-ABI FAIL] Verification failure in {target}: {err}", file=sys.stderr)

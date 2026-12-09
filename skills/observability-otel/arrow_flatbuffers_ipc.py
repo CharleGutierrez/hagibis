@@ -298,6 +298,20 @@ def make_arrow_i8_array_from_values(values: Sequence[int], *, offset: int = 0) -
     )
 
 
+def make_arrow_u8_array_from_bytes(
+    raw_bytes: Union[bytes, bytearray, Sequence[int]], *, offset: int = 0
+) -> ArrowArray:
+    arr_u8 = array.array("B", raw_bytes)
+    addr, _count = arr_u8.buffer_info()
+    return make_arrow_array_from_buffer_addrs(
+        length=len(arr_u8) - offset,
+        buffer_addrs=[0, addr],
+        null_count=0,
+        offset=offset,
+        keep_alive=arr_u8,
+    )
+
+
 def make_arrow_fixed_size_list_f32(
     values: Sequence[float],
     num_rows: int,
@@ -1655,6 +1669,49 @@ class MojoArrowIpcBridge:
             ]
             self.lib.hgb_mojo_arrow_ring_pop_cosine.restype = ctypes.c_int32
 
+        if hasattr(self.lib, "hgb_mojo_arrow_multimodal_ring_init"):
+            self.lib.hgb_mojo_arrow_multimodal_ring_init.argtypes = [
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.c_int64,
+                ctypes.c_int32,
+                ctypes.c_int32,
+            ]
+            self.lib.hgb_mojo_arrow_multimodal_ring_init.restype = ctypes.c_int32
+
+        if hasattr(self.lib, "hgb_mojo_arrow_multimodal_push_video_u8"):
+            self.lib.hgb_mojo_arrow_multimodal_push_video_u8.argtypes = [
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.POINTER(ArrowArray),
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_uint64,
+            ]
+            self.lib.hgb_mojo_arrow_multimodal_push_video_u8.restype = ctypes.c_int32
+
+        if hasattr(self.lib, "hgb_mojo_arrow_multimodal_push_audio_f32"):
+            self.lib.hgb_mojo_arrow_multimodal_push_audio_f32.argtypes = [
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.POINTER(ArrowArray),
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_uint64,
+            ]
+            self.lib.hgb_mojo_arrow_multimodal_push_audio_f32.restype = ctypes.c_int32
+
+        if hasattr(self.lib, "hgb_mojo_arrow_multimodal_pop_npu_batch"):
+            self.lib.hgb_mojo_arrow_multimodal_pop_npu_batch.argtypes = [
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.POINTER(ArrowArray),
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_int32),
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.c_int32,
+            ]
+            self.lib.hgb_mojo_arrow_multimodal_pop_npu_batch.restype = ctypes.c_int32
+
     @staticmethod
     def _discover_library(explicit: Optional[str]) -> str:
         candidates: List[str] = []
@@ -1834,6 +1891,119 @@ class MojoArrowIpcBridge:
         if popped < 0:
             raise RuntimeError(f"hgb_mojo_arrow_ring_pop_cosine failed with code {popped}")
         return [int(out_seqs[i]) for i in range(popped)], [float(out_scores[i]) for i in range(popped)]
+
+    def multimodal_ring_init(
+        self,
+        region: PosixMmapArrowIpcRegion,
+        capacity_slots: int,
+        output_dim: int,
+    ) -> int:
+        if not hasattr(self.lib, "hgb_mojo_arrow_multimodal_ring_init"):
+            raise RuntimeError("hgb_mojo_arrow_multimodal_ring_init missing from libhgb_mojo_arrow_ipc.so")
+        addr = region.base_address(0)
+        ptr = ctypes.cast(ctypes.c_void_p(addr), ctypes.POINTER(ctypes.c_uint8))
+        rc = self.lib.hgb_mojo_arrow_multimodal_ring_init(
+            ptr,
+            ctypes.c_int64(region.size),
+            ctypes.c_int32(capacity_slots),
+            ctypes.c_int32(output_dim),
+        )
+        del ptr
+        if rc < 0:
+            raise RuntimeError(f"hgb_mojo_arrow_multimodal_ring_init failed with code {rc}")
+        return int(rc)
+
+    def multimodal_push_video_u8(
+        self,
+        region: PosixMmapArrowIpcRegion,
+        pixel_array: ArrowArray,
+        width: int,
+        height: int,
+        channels: int = 3,
+        seq: int = 1,
+    ) -> None:
+        if not hasattr(self.lib, "hgb_mojo_arrow_multimodal_push_video_u8"):
+            raise RuntimeError("hgb_mojo_arrow_multimodal_push_video_u8 missing from libhgb_mojo_arrow_ipc.so")
+        addr = region.base_address(0)
+        ptr = ctypes.cast(ctypes.c_void_p(addr), ctypes.POINTER(ctypes.c_uint8))
+        rc = self.lib.hgb_mojo_arrow_multimodal_push_video_u8(
+            ptr,
+            ctypes.byref(pixel_array),
+            ctypes.c_int32(width),
+            ctypes.c_int32(height),
+            ctypes.c_int32(channels),
+            ctypes.c_uint64(seq),
+        )
+        del ptr
+        if rc == -8:
+            raise BufferError("Multi-modal Arrow SPSC ring buffer is full")
+        if rc < 0:
+            raise RuntimeError(f"hgb_mojo_arrow_multimodal_push_video_u8 failed with code {rc}")
+
+    def multimodal_push_audio_f32(
+        self,
+        region: PosixMmapArrowIpcRegion,
+        pcm_array: ArrowArray,
+        num_samples: int,
+        channels: int = 1,
+        seq: int = 1,
+    ) -> None:
+        if not hasattr(self.lib, "hgb_mojo_arrow_multimodal_push_audio_f32"):
+            raise RuntimeError("hgb_mojo_arrow_multimodal_push_audio_f32 missing from libhgb_mojo_arrow_ipc.so")
+        addr = region.base_address(0)
+        ptr = ctypes.cast(ctypes.c_void_p(addr), ctypes.POINTER(ctypes.c_uint8))
+        rc = self.lib.hgb_mojo_arrow_multimodal_push_audio_f32(
+            ptr,
+            ctypes.byref(pcm_array),
+            ctypes.c_int32(num_samples),
+            ctypes.c_int32(channels),
+            ctypes.c_uint64(seq),
+        )
+        del ptr
+        if rc == -8:
+            raise BufferError("Multi-modal Arrow SPSC ring buffer is full")
+        if rc < 0:
+            raise RuntimeError(f"hgb_mojo_arrow_multimodal_push_audio_f32 failed with code {rc}")
+
+    def multimodal_pop_npu_batch(
+        self,
+        region: PosixMmapArrowIpcRegion,
+        proto_array: ArrowArray,
+        proto_count: int,
+        max_items: int = 32,
+    ) -> List[Tuple[int, int, float, int]]:
+        """Pops multi-modal frames and returns `(seq, modality, best_score, best_proto_idx)` routes."""
+        if not hasattr(self.lib, "hgb_mojo_arrow_multimodal_pop_npu_batch"):
+            raise RuntimeError("hgb_mojo_arrow_multimodal_pop_npu_batch missing from libhgb_mojo_arrow_ipc.so")
+        n_max = max(1, int(max_items))
+        out_protos = (ctypes.c_int32 * n_max)()
+        out_scores = (ctypes.c_float * n_max)()
+        out_modalities = (ctypes.c_uint32 * n_max)()
+        out_seqs = (ctypes.c_uint64 * n_max)()
+        addr = region.base_address(0)
+        ptr = ctypes.cast(ctypes.c_void_p(addr), ctypes.POINTER(ctypes.c_uint8))
+        popped = self.lib.hgb_mojo_arrow_multimodal_pop_npu_batch(
+            ptr,
+            ctypes.byref(proto_array),
+            ctypes.c_int32(proto_count),
+            out_protos,
+            out_scores,
+            out_modalities,
+            out_seqs,
+            ctypes.c_int32(n_max),
+        )
+        del ptr
+        if popped < 0:
+            raise RuntimeError(f"hgb_mojo_arrow_multimodal_pop_npu_batch failed with code {popped}")
+        return [
+            (
+                int(out_seqs[i]),
+                int(out_modalities[i]),
+                float(out_scores[i]),
+                int(out_protos[i]),
+            )
+            for i in range(popped)
+        ]
 
 
 class MojoAstWeightsBridge:

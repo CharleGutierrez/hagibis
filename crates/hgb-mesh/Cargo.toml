@@ -21,6 +21,8 @@ libp2p = { workspace = true }
 sha2 = { workspace = true }
 blake3 = { workspace = true }
 base64 = { workspace = true }
+ed25519-dalek = { workspace = true }
+hex = { workspace = true }
 rusqlite = { workspace = true }
 libc = { workspace = true }
 proc-macro2 = "1.0"

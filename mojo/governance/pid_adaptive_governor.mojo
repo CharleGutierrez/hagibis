@@ -3958,3 +3958,190 @@ def hgb_mojo_balance_heterogeneous_tensor(
     if s_npu > 0.15:
         return 4
     return 1
+
+
+comptime MODEL_SWAP_MAGIC: Float64 = 1297040460.0 # 'MODL'
+
+
+def _get_or_init_model_swap_shm() -> Pointer[Float64, MutOrigin]:
+    """Retrieves or initializes the persistent PID state for model hot-swapping."""
+    var path = String("/dev/shm/hgb_mojo_model_hotswap.state")
+    var span = path.as_c_string_span()
+    var fd = external_call["open", Int32](span.ptr(), 66, 438)
+    if fd < 0:
+        var fb_path = String("/tmp/hgb_mojo_model_hotswap.state")
+        var fb_span = fb_path.as_c_string_span()
+        fd = external_call["open", Int32](fb_span.ptr(), 66, 438)
+
+    _ = external_call["ftruncate", Int32](fd, 32)
+    var addr = external_call["mmap", Int](0, 32, 3, 1, fd, 0)
+    _ = external_call["close", Int32](fd)
+
+    var ptr = Pointer[Float64, MutOrigin](unsafe_from_address=addr)
+    if ptr[unsafe_offset=0] != MODEL_SWAP_MAGIC:
+        ptr[unsafe_offset=0] = MODEL_SWAP_MAGIC
+        ptr[unsafe_offset=1] = 0.0 # integral accumulator
+        ptr[unsafe_offset=2] = 0.0 # previous pressure error
+        ptr[unsafe_offset=3] = 0.0 # thermal lockout hysteresis flag (0=NORMAL, 1=LOCKED)
+    return ptr
+
+
+@export("hgb_mojo_model_hotswap_governor_step")
+def hgb_mojo_model_hotswap_governor_step(
+    mem_used_pct: Float64,
+    mem_available_mb: Float64,
+    candidate_size_mb: Float64,
+    headroom_margin_mb: Float64,
+    thermal_c: Float64,
+    thermal_limit_c: Float64,
+    active_model_count: Int32,
+    max_active_models: Int32,
+    out_decision: Pointer[Int32, MutOrigin],
+    out_pid_pressure: Pointer[Float64, MutOrigin],
+    out_recommended_evict_mb: Pointer[Float64, MutOrigin],
+) abi("C") -> Int32:
+    """Evaluates safe async model load/evict/swap under PID memory & thermal governance.
+
+    Decision codes:
+      0 = ALLOW_LOAD
+      1 = EVICT_LRU_THEN_LOAD
+      2 = SWAP_ACTIVE
+      3 = DENY_THERMAL_PRESSURE
+      4 = DENY_OOM
+    """
+    if (
+        (mem_used_pct - mem_used_pct) != 0.0
+        or (mem_available_mb - mem_available_mb) != 0.0
+        or (candidate_size_mb - candidate_size_mb) != 0.0
+        or (headroom_margin_mb - headroom_margin_mb) != 0.0
+        or (thermal_c - thermal_c) != 0.0
+        or (thermal_limit_c - thermal_limit_c) != 0.0
+        or candidate_size_mb < 0.0
+        or mem_available_mb < 0.0
+    ):
+        if Int(out_decision) != 0:
+            out_decision[unsafe_offset=0] = 3
+        if Int(out_pid_pressure) != 0:
+            out_pid_pressure[unsafe_offset=0] = 10.0
+        if Int(out_recommended_evict_mb) != 0:
+            out_recommended_evict_mb[unsafe_offset=0] = 0.0
+        return -1
+
+    var state_ptr = _get_or_init_model_swap_shm()
+    var integral = state_ptr[unsafe_offset=1]
+    var prev_err = state_ptr[unsafe_offset=2]
+    var thermal_locked = state_ptr[unsafe_offset=3]
+
+    var safe_therm_lim = thermal_limit_c if thermal_limit_c > 20.0 else 82.0
+    var hysteresis_reset_c = safe_therm_lim - 3.0
+    if thermal_c >= safe_therm_lim:
+        thermal_locked = 1.0
+    elif thermal_c <= hysteresis_reset_c:
+        thermal_locked = 0.0
+
+    var safe_headroom = headroom_margin_mb if headroom_margin_mb >= 0.0 else 256.0
+    var required_mb = candidate_size_mb + safe_headroom
+    var deficit_mb = max(0.0, required_mb - mem_available_mb)
+
+    var thermal_ratio = _clamp_f64((thermal_c - (safe_therm_lim - 15.0)) / 15.0, 0.0, 2.0)
+    var mem_ratio = _clamp_f64(mem_used_pct / 100.0, 0.0, 1.5)
+    var deficit_ratio = _clamp_f64(deficit_mb / max(safe_headroom, 64.0), 0.0, 2.0)
+    var err = max(0.0, 0.50 * thermal_ratio + 0.35 * mem_ratio + 0.65 * deficit_ratio - 0.35)
+
+    var dt = 0.1
+    integral = _clamp_f64(integral + err * dt, -4.0, 4.0)
+    var deriv = (err - prev_err) / dt
+    var pid_u = _clamp_f64(1.8 * err + 0.4 * integral + 0.25 * deriv, 0.0, 10.0)
+
+    state_ptr[unsafe_offset=1] = integral
+    state_ptr[unsafe_offset=2] = err
+    state_ptr[unsafe_offset=3] = thermal_locked
+
+    var decision: Int32
+    var evict_mb: Float64
+    var max_slots = max_active_models if max_active_models > 0 else Int32(1)
+
+    if thermal_locked >= 0.5:
+        decision = 3
+        evict_mb = candidate_size_mb if active_model_count > 0 else 0.0
+    elif deficit_mb > 0.0:
+        if active_model_count > 0:
+            evict_mb = deficit_mb
+            decision = 2 if active_model_count == 1 else 1
+        else:
+            decision = 4
+            evict_mb = deficit_mb
+    elif active_model_count >= max_slots:
+        decision = 2 if max_slots == 1 else 1
+        evict_mb = candidate_size_mb
+    else:
+        decision = 0
+        evict_mb = 0.0
+
+    if Int(out_decision) != 0:
+        out_decision[unsafe_offset=0] = decision
+    if Int(out_pid_pressure) != 0:
+        out_pid_pressure[unsafe_offset=0] = pid_u
+    if Int(out_recommended_evict_mb) != 0:
+        out_recommended_evict_mb[unsafe_offset=0] = evict_mb
+
+    return decision
+
+
+@export("hgb_mojo_deadlock_watchdog_step")
+def hgb_mojo_deadlock_watchdog_step(
+    progress_delta: Int64,
+    repeated_state_runs: Int32,
+    fuel_burned: Int64,
+    fuel_budget: Int64,
+    stall_duration_ms: Float64,
+    max_stall_ms: Float64,
+    thermal_c: Float64,
+    out_anomaly_score: Pointer[Float64, MutOrigin],
+    out_freeze_recommend: Pointer[Int32, MutOrigin],
+) abi("C") -> Int32:
+    """Evaluates hardware-assisted deadlock/infinite-loop progress telemetry.
+
+    Returns status code:
+      0 = HEALTHY
+      1 = STALL_WARNING
+      2 = DEADLOCK_FREEZE_AND_ROLLBACK
+    """
+    if (stall_duration_ms - stall_duration_ms) != 0.0 or (max_stall_ms - max_stall_ms) != 0.0 or (thermal_c - thermal_c) != 0.0:
+        if Int(out_anomaly_score) != 0:
+            out_anomaly_score[unsafe_offset=0] = 10.0
+        if Int(out_freeze_recommend) != 0:
+            out_freeze_recommend[unsafe_offset=0] = 1
+        return 2
+
+    var safe_max_stall = max_stall_ms if max_stall_ms > 5.0 else 500.0
+    var stall_ratio = _clamp_f64(stall_duration_ms / safe_max_stall, 0.0, 4.0)
+    var fuel_ratio = _clamp_f64(
+        Float64(max(fuel_burned, Int64(0))) / Float64(max(fuel_budget, Int64(1))),
+        0.0,
+        2.0,
+    )
+    var loop_ratio = _clamp_f64(Float64(max(repeated_state_runs, Int32(0))) / 3.0, 0.0, 4.0)
+    var progress_penalty: Float64 = 1.0 if progress_delta <= 0 else 0.0
+    var thermal_factor = _clamp_f64((thermal_c - 65.0) / 25.0, 0.0, 1.5)
+
+    var score = _clamp_f64(
+        1.8 * loop_ratio + 1.5 * stall_ratio + 0.9 * progress_penalty * fuel_ratio + 0.6 * thermal_factor,
+        0.0,
+        10.0,
+    )
+
+    var status: Int32 = 0
+    var freeze: Int32 = 0
+    if repeated_state_runs >= 3 or (progress_delta <= 0 and stall_duration_ms >= safe_max_stall) or score >= 3.2:
+        status = 2
+        freeze = 1
+    elif repeated_state_runs >= 2 or stall_ratio >= 0.65 or score >= 1.5:
+        status = 1
+        freeze = 0
+
+    if Int(out_anomaly_score) != 0:
+        out_anomaly_score[unsafe_offset=0] = score
+    if Int(out_freeze_recommend) != 0:
+        out_freeze_recommend[unsafe_offset=0] = freeze
+    return status

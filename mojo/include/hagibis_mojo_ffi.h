@@ -13,6 +13,7 @@ extern "C" {
 #endif
 
 #define HGB_ARROW_RING_MAGIC UINT64_C(0x4847424152494E47) /* "HGBARING" */
+#define HGB_ARROW_MM_RING_MAGIC UINT64_C(0x4847424D4D524E47) /* "HGBMMRNG" */
 #define HGB_ARROW_RING_HEADER_BYTES 128U
 #define HGB_CANONICAL_ABI_MAGIC UINT64_C(0x4847424142493031) /* "HGBABI01" */
 
@@ -139,6 +140,30 @@ HGB_EXPORT int32_t hgb_mojo_balance_heterogeneous_tensor(
     double* out_gpu_share,
     double* out_est_mw_per_inf
 );
+HGB_EXPORT int32_t hgb_mojo_model_hotswap_governor_step(
+    double mem_used_pct,
+    double mem_available_mb,
+    double candidate_size_mb,
+    double headroom_margin_mb,
+    double thermal_c,
+    double thermal_limit_c,
+    int32_t active_model_count,
+    int32_t max_active_models,
+    int32_t* out_decision,
+    double* out_pid_pressure,
+    double* out_recommended_evict_mb
+);
+HGB_EXPORT int32_t hgb_mojo_deadlock_watchdog_step(
+    int64_t progress_delta,
+    int32_t repeated_state_runs,
+    int64_t fuel_burned,
+    int64_t fuel_budget,
+    double stall_duration_ms,
+    double max_stall_ms,
+    double thermal_c,
+    double* out_anomaly_score,
+    int32_t* out_freeze_recommend
+);
 
 /* ------------------- NPU Exports (`libhgb_mojo_npu.so`) -------------------- */
 HGB_EXPORT const char* hgb_mojo_npu_version(void);
@@ -245,6 +270,37 @@ HGB_EXPORT int32_t hgb_mojo_arrow_ring_pop_cosine(
     uint64_t* out_seqs,
     int32_t max_items
 );
+HGB_EXPORT int32_t hgb_mojo_arrow_multimodal_ring_init(
+    uint8_t* ring_base,
+    int64_t total_bytes,
+    int32_t capacity_slots,
+    int32_t output_dim
+);
+HGB_EXPORT int32_t hgb_mojo_arrow_multimodal_push_video_u8(
+    uint8_t* ring_base,
+    HgbArrowArray* pixel_array,
+    int32_t width,
+    int32_t height,
+    int32_t channels,
+    uint64_t seq
+);
+HGB_EXPORT int32_t hgb_mojo_arrow_multimodal_push_audio_f32(
+    uint8_t* ring_base,
+    HgbArrowArray* pcm_array,
+    int32_t num_samples,
+    int32_t channels,
+    uint64_t seq
+);
+HGB_EXPORT int32_t hgb_mojo_arrow_multimodal_pop_npu_batch(
+    uint8_t* ring_base,
+    HgbArrowArray* proto_array,
+    int32_t proto_count,
+    int32_t* out_best_protos,
+    float* out_best_scores,
+    uint32_t* out_modalities,
+    uint64_t* out_seqs,
+    int32_t max_items
+);
 
 /* ------------ C-ABI Hardware Backend Probe & Arrow SHM Dispatch ---------- */
 HGB_EXPORT int32_t hgb_mojo_probe_accelerator_backends(
@@ -266,6 +322,35 @@ HGB_EXPORT int32_t hgb_mojo_stream_storage_shm_cosine(
     int32_t* out_best_slot,
     float* out_best_score,
     float* out_scores
+);
+
+/* ------------ Hyper-Dimensional Vector (HDV) Exports (`libhgb_mojo_hdv.so`) -- */
+HGB_EXPORT int32_t hgb_mojo_hdv_xor_bind(
+    const uint64_t* a_words,
+    const uint64_t* b_words,
+    uint64_t* out_words,
+    int32_t n_words
+);
+HGB_EXPORT int32_t hgb_mojo_hdv_permute_shift(
+    const uint64_t* in_words,
+    uint64_t* out_words,
+    int32_t n_words,
+    int32_t shift_bits
+);
+HGB_EXPORT int32_t hgb_mojo_hdv_bundle_majority(
+    const uint64_t* vectors_flat,
+    int32_t n_vecs,
+    int32_t n_words,
+    uint64_t* out_words
+);
+HGB_EXPORT int32_t hgb_mojo_hdv_associative_lookup(
+    const uint64_t* query_words,
+    const uint64_t* codebook_words,
+    int32_t n_entries,
+    int32_t n_words,
+    int32_t* out_best_idx,
+    float* out_best_sim,
+    float* out_sims
 );
 
 #ifdef __cplusplus

@@ -8,6 +8,7 @@
 //!   RFC 2104 HMAC-SHA256 signed Power Automate webhooks, and append-only JSONL sinks
 //! - Durable SQLite WAL dead-letter spool (`hgb_otel_spool.db`) with automatic recovery replay
 
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -108,6 +109,9 @@ pub struct OtelCli {
 pub struct HardwarePaths {
     pub thermal_dir: PathBuf,
     pub cpufreq_dir: PathBuf,
+    pub hwmon_dir: PathBuf,
+    pub drm_dir: PathBuf,
+    pub accel_dir: PathBuf,
     pub meminfo_path: PathBuf,
     pub loadavg_path: PathBuf,
     pub psi_mem_path: PathBuf,
@@ -120,6 +124,9 @@ impl Default for HardwarePaths {
         Self {
             thermal_dir: PathBuf::from("/sys/class/thermal"),
             cpufreq_dir: PathBuf::from("/sys/devices/system/cpu/cpufreq"),
+            hwmon_dir: PathBuf::from("/sys/class/hwmon"),
+            drm_dir: PathBuf::from("/sys/class/drm"),
+            accel_dir: PathBuf::from("/sys/class/accel"),
             meminfo_path: PathBuf::from("/proc/meminfo"),
             loadavg_path: PathBuf::from("/proc/loadavg"),
             psi_mem_path: PathBuf::from("/proc/pressure/memory"),
@@ -163,6 +170,10 @@ pub struct HardwareSample {
     pub load_15m: f64,
     pub psi_memory: PsiStats,
     pub psi_cpu: PsiStats,
+    pub cpu_power_w: f64,
+    pub gpu_power_w: f64,
+    pub npu_power_w: f64,
+    pub total_power_w: f64,
     pub thresholds_breached: Vec<String>,
 }
 
@@ -381,6 +392,78 @@ fn parse_psi(path: &Path) -> PsiStats {
     stats
 }
 
+fn read_power_uw_in_dir_bounded(
+    dir: &Path,
+    remaining_depth: u8,
+    visited: &mut HashSet<PathBuf>,
+    budget: &mut usize,
+) -> f64 {
+    if *budget == 0 {
+        return 0.0;
+    }
+    if let Ok(canon) = fs::canonicalize(dir) {
+        if !visited.insert(canon) {
+            return 0.0;
+        }
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0.0;
+    };
+    let mut watts = 0.0f64;
+    for entry in entries.flatten() {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if matches!(
+            name.as_str(),
+            "subsystem" | "driver" | "of_node" | "holders" | "slaves" | "peers" | "firmware_node" | "power"
+        ) {
+            continue;
+        }
+        let p = entry.path();
+        if p.is_dir() {
+            if remaining_depth > 0 {
+                watts += read_power_uw_in_dir_bounded(&p, remaining_depth - 1, visited, budget);
+            }
+            continue;
+        }
+        if name.starts_with("power") && (name.ends_with("_input") || name.ends_with("_average")) {
+            if let Ok(raw) = fs::read_to_string(&p) {
+                if let Ok(val) = raw.trim().parse::<f64>() {
+                    watts += if val > 1000.0 { val / 1_000_000.0 } else { val };
+                }
+            }
+        }
+    }
+    watts
+}
+
+fn read_power_uw_in_dir(dir: &Path) -> f64 {
+    let mut visited = HashSet::new();
+    let mut budget = 512usize;
+    read_power_uw_in_dir_bounded(dir, 3, &mut visited, &mut budget)
+}
+
+fn parse_power_draw_watts(paths: &HardwarePaths, cpu_avg_freq_mhz: f64, load_1m: f64, cpu_count: usize) -> (f64, f64, f64, f64) {
+    let mut cpu_w = read_power_uw_in_dir(&paths.hwmon_dir);
+    let gpu_w = read_power_uw_in_dir(&paths.drm_dir);
+    let npu_w = read_power_uw_in_dir(&paths.accel_dir);
+    if cpu_w <= 0.0 {
+        let freq_scale = if cpu_avg_freq_mhz > 0.0 { cpu_avg_freq_mhz / 2400.0 } else { 0.75 };
+        let util_scale = (load_1m / (cpu_count.max(1) as f64)).clamp(0.15, 1.0);
+        cpu_w = 5.0 + 18.0 * freq_scale * util_scale;
+    }
+    let total_w = cpu_w + gpu_w + npu_w;
+    (
+        (cpu_w * 1000.0).round() / 1000.0,
+        (gpu_w * 1000.0).round() / 1000.0,
+        (npu_w * 1000.0).round() / 1000.0,
+        (total_w * 1000.0).round() / 1000.0,
+    )
+}
+
 pub fn collect_hardware_sample(
     paths: &HardwarePaths,
     node_id: &str,
@@ -403,6 +486,8 @@ pub fn collect_hardware_sample(
     let (load_1m, load_5m, load_15m) = parse_loadavg(&paths.loadavg_path);
     let psi_memory = parse_psi(&paths.psi_mem_path);
     let psi_cpu = parse_psi(&paths.psi_cpu_path);
+    let (cpu_power_w, gpu_power_w, npu_power_w, total_power_w) =
+        parse_power_draw_watts(paths, cpu_avg_freq_mhz, load_1m, cpu_count);
 
     let mut breaches = Vec::new();
     if thermal_available && max_temp_c >= temp_threshold_c {
@@ -437,6 +522,10 @@ pub fn collect_hardware_sample(
         load_15m,
         psi_memory,
         psi_cpu,
+        cpu_power_w,
+        gpu_power_w,
+        npu_power_w,
+        total_power_w,
         thresholds_breached: breaches,
     }
 }
@@ -511,6 +600,10 @@ pub fn build_otlp_metrics_payload(sample: &HardwareSample) -> Value {
                     otlp_gauge("system.thermal.max_temp_c", "Cel", sample.max_temp_c, ts),
                     otlp_gauge("system.psi.memory.some_avg10", "%", sample.psi_memory.some_avg10, ts),
                     otlp_gauge("hagibis.otel.sample_latency_us", "us", sample.sample_latency_us as f64, ts),
+                    otlp_gauge("hagibis.ai.power.cpu_w", "W", sample.cpu_power_w, ts),
+                    otlp_gauge("hagibis.ai.power.gpu_w", "W", sample.gpu_power_w, ts),
+                    otlp_gauge("hagibis.ai.power.npu_w", "W", sample.npu_power_w, ts),
+                    otlp_gauge("hagibis.ai.power.total_w", "W", sample.total_power_w, ts),
                 ]
             }]
         }]
@@ -1063,9 +1156,22 @@ mod tests {
         let psi_cpu = tmp.path().join("psi_cpu");
         fs::write(&psi_cpu, "some avg10=2.50 avg60=1.10 avg300=0.60 total=999\n").unwrap();
 
+        let hwmon_dir = tmp.path().join("hwmon");
+        let drm_dir = tmp.path().join("drm");
+        let accel_dir = tmp.path().join("accel");
+        fs::create_dir_all(&hwmon_dir).unwrap();
+        fs::create_dir_all(&drm_dir).unwrap();
+        fs::create_dir_all(&accel_dir).unwrap();
+        fs::write(hwmon_dir.join("power1_input"), "18500000\n").unwrap();
+        fs::write(drm_dir.join("power1_average"), "7250000\n").unwrap();
+        fs::write(accel_dir.join("power1_input"), "4250000\n").unwrap();
+
         let paths = HardwarePaths {
             thermal_dir: tmp.path().join("thermal"),
             cpufreq_dir: tmp.path().join("cpufreq"),
+            hwmon_dir,
+            drm_dir,
+            accel_dir,
             meminfo_path: meminfo,
             loadavg_path: loadavg,
             psi_mem_path: psi_mem,
@@ -1079,13 +1185,17 @@ mod tests {
         assert!((sample.load_1m - 1.42).abs() < 0.01);
         assert!((sample.psi_memory.some_avg10 - 1.25).abs() < 0.01);
         assert_eq!(sample.active_governor, "performance");
+        assert!((sample.cpu_power_w - 18.5).abs() < 0.01);
+        assert!((sample.gpu_power_w - 7.25).abs() < 0.01);
+        assert!((sample.npu_power_w - 4.25).abs() < 0.01);
+        assert!((sample.total_power_w - 30.0).abs() < 0.01);
         assert!(sample.sample_latency_us < 10_000);
 
         let metrics = build_otlp_metrics_payload(&sample);
         let metric_arr = metrics["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
             .as_array()
             .unwrap();
-        assert!(metric_arr.len() >= 8);
+        assert!(metric_arr.len() >= 12);
     }
 
     #[test]
@@ -1174,7 +1284,11 @@ mod tests {
         };
 
         let paths = HardwarePaths::default();
-        let client = Client::builder().timeout(Duration::from_secs(2)).build().unwrap();
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
         let spool = Arc::new(
             SqliteDeadLetterSpool::open(&cli.spool_dir.join("hgb_otel_spool.db")).unwrap(),
         );

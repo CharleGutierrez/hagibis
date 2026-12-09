@@ -67,6 +67,14 @@ def build_adaptive_card_v1_5(event: OtelSinkEvent, nonce: str) -> Dict[str, Any]
                 {"title": "CPU Temp / Max", "value": f"{hw.cpu_pkg_temp_c:.1f}C / {hw.max_temp_c:.1f}C"},
                 {"title": "Memory Used", "value": f"{hw.mem_used_pct:.1f}% ({hw.mem_available_mb} MB free)"},
                 {"title": "Load 1m / PSI Mem10", "value": f"{hw.load_1m:.2f} / {hw.psi_memory.some_avg10:.2f}%"},
+                {
+                    "title": "AI TTFT P99 / TPS",
+                    "value": f"{hw.ai_ttft_p99_ms:.2f}ms / {hw.inference_tokens_per_sec:.1f} tok/s",
+                },
+                {
+                    "title": "Power Draw (Total) / Cache Hit",
+                    "value": f"{hw.ai_total_power_w:.2f}W / {hw.model_cache_hit_ratio * 100.0:.1f}%",
+                },
             ]
         )
 

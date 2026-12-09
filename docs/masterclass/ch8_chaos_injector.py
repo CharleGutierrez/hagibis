@@ -1687,6 +1687,126 @@ def test_autonomous_chaos_recovery(
     return report
 
 
+class ShadowResilienceDaemon:
+    """Continuous shadow microVM chaos simulator & autonomous `integrations.resilience` patcher."""
+
+    def __init__(
+        self,
+        workspace_root: Optional[Path] = None,
+        policy_path: Optional[Path] = None,
+    ) -> None:
+        self.workspace_root = workspace_root or Path(__file__).resolve().parents[2]
+        self.policy_path = policy_path or (self.workspace_root / ".hgb" / "resilience_adaptive_policy.json")
+        self.orchestrator_script = self.workspace_root / "scripts" / "microvm-orchestrator.sh"
+        self.cycle_count = 0
+
+    def probe_shadow_microvm_orchestrator(self) -> Dict[str, Any]:
+        if not self.orchestrator_script.is_file():
+            return {"available": False, "mode": "in_process_shadow_jail"}
+        try:
+            proc = subprocess.run(
+                ["bash", str(self.orchestrator_script), "status"],
+                cwd=str(self.workspace_root),
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            return {
+                "available": True,
+                "mode": "microvm_orchestrator",
+                "exit_code": proc.returncode,
+                "healthy": proc.returncode == 0 or "jail" in (proc.stdout + proc.stderr).lower() or "firecracker" in (proc.stdout + proc.stderr).lower(),
+            }
+        except Exception as exc:
+            return {"available": True, "mode": "shadow_fallback", "error": str(exc)}
+
+    def run_shadow_cycle(self) -> Dict[str, Any]:
+        t0 = time.monotonic()
+        self.cycle_count += 1
+        if str(self.workspace_root) not in sys.path:
+            sys.path.insert(0, str(self.workspace_root))
+        from integrations.resilience import (
+            CB_OPEN,
+            CircuitBreaker,
+            MojoPowerApexKernelBridge,
+            PARTITION_ISOLATED,
+            ResilienceAdaptiveProfile,
+            RetryPolicy,
+            validate_external_target_url_or_path,
+        )
+
+        microvm_probe = self.probe_shadow_microvm_orchestrator()
+        profile = ResilienceAdaptiveProfile.from_json_file(self.policy_path)
+        kernel = MojoPowerApexKernelBridge()
+
+        # 1. Network drop chaos -> force trip and verify circuit breaker protection
+        fake_now = [1000.0]
+        cb = CircuitBreaker.from_adaptive_profile(profile, clock=lambda: fake_now[0])
+        for i in range(profile.failure_threshold):
+            cb.record_failure(f"shadow_net_drop_{i}")
+        network_tripped = cb.state == CB_OPEN
+
+        # 2. Resource throttling chaos -> evaluate Mojo partition health under thermal spike
+        part_mode = kernel.partition_mode(0.6, 0.2, temp_c=84.5, mem_pct=90.0)
+        throttled_isolated = part_mode == PARTITION_ISOLATED
+
+        # 3. Injection & IMDS SSRF attack simulation
+        blocked_vectors = 0
+        attack_payloads = [
+            "http://169.254.169.254/latest/meta-data/iam/security-credentials",
+            "../../../etc/shadow",
+            "https://erp.internal/api; rm -rf /",
+        ]
+        for payload in attack_payloads:
+            allowed, _reason = validate_external_target_url_or_path(payload, strict=profile.injection_guard_strict)
+            if not allowed:
+                blocked_vectors += 1
+
+        # Autonomous self-patching: tighten retry envelope and bump verified patch generation
+        tuned = False
+        if throttled_isolated or network_tripped:
+            profile.failure_threshold = max(2, min(4, profile.failure_threshold))
+            profile.retry_base_delay_ms = max(profile.retry_base_delay_ms, 75.0)
+            profile.retry_max_attempts = max(profile.retry_max_attempts, 4)
+            profile.injection_guard_strict = True
+            profile.patch_generation += 1
+            profile.atomic_save(self.policy_path)
+            reloaded = ResilienceAdaptiveProfile.from_json_file(self.policy_path)
+            retry_check = RetryPolicy.from_adaptive_profile(reloaded, sleep_enabled=False)
+            tuned = (
+                reloaded.patch_generation == profile.patch_generation
+                and retry_check.max_attempts == profile.retry_max_attempts
+            )
+
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        return {
+            "cycle": self.cycle_count,
+            "duration_ms": round(elapsed_ms, 2),
+            "microvm_probe": microvm_probe,
+            "network_breaker_tripped": network_tripped,
+            "resource_throttling_isolated": throttled_isolated,
+            "injection_vectors_blocked": blocked_vectors,
+            "injection_vectors_total": len(attack_payloads),
+            "resilience_policy_self_patched": tuned,
+            "patch_generation": profile.patch_generation,
+            "policy_path": str(self.policy_path),
+            "healthy": (
+                network_tripped
+                and throttled_isolated
+                and blocked_vectors == len(attack_payloads)
+                and tuned
+            ),
+        }
+
+    def run_daemon(self, max_cycles: int = 1, interval_secs: float = 0.05) -> List[Dict[str, Any]]:
+        results: List[Dict[str, Any]] = []
+        for idx in range(max(1, int(max_cycles))):
+            results.append(self.run_shadow_cycle())
+            if idx + 1 < max_cycles and interval_secs > 0:
+                time.sleep(interval_secs)
+        return results
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description="Hagibis Pillar 3 + Purple Team Chaos & Fuzzing Runner"
@@ -1702,7 +1822,19 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=1337, help="Deterministic PRNG fuzz seed")
     parser.add_argument("--iterations", type=int, default=24, help="Fuzz iterations per target")
     parser.add_argument("--target", default=None, help="Optional single fuzz target: wasm|ipc|ast|pid|seccomp")
+    parser.add_argument("--shadow-daemon", action="store_true", help="Run continuous shadow resilience simulation")
+    parser.add_argument("--cycles", type=int, default=1, help="Number of shadow daemon cycles to execute")
     parsed = parser.parse_args()
+
+    if parsed.shadow_daemon:
+        daemon = ShadowResilienceDaemon()
+        cycle_reports = daemon.run_daemon(max_cycles=parsed.cycles)
+        all_ok = all(bool(r.get("healthy")) for r in cycle_reports)
+        if parsed.json:
+            print(json.dumps({"cycles": cycle_reports, "healthy": all_ok}, indent=2))
+        else:
+            print(f"ShadowResilienceDaemon cycles={len(cycle_reports)} healthy={all_ok}")
+        sys.exit(0 if all_ok else 1)
 
     report = test_autonomous_chaos_recovery(
         mode=parsed.mode,

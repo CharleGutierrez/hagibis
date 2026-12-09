@@ -2481,3 +2481,23 @@ pub use arrow_flatbuffers_ipc::{
     TelemetryFrame, TensorWeightFrame, ARROW_IPC_ALIGNMENT, ARROW_IPC_CONTINUATION_TOKEN,
     ARROW_IPC_EOS_MARKER, HGB_FLATBUF_FILE_IDENTIFIER,
 };
+
+pub mod agentic_wasm_runner;
+pub use agentic_wasm_runner::{
+    borrow_arrow_f32_slice, validate_plugin_capabilities, AgenticWasmExecutionReport,
+    AgenticWasmPlugin, AgenticWasmPluginRunner, AgenticWasmRunnerConfig, ArrowZeroCopyBindings,
+    PluginCapabilityManifest, WasmScalarVal, DEFAULT_PLUGIN_FUEL_LIMIT,
+    DEFAULT_PLUGIN_MAX_MEMORY_BYTES,
+};
+
+pub mod agent_lifecycle_manager;
+pub use agent_lifecycle_manager::{
+    AgentLifecycleManager, AgentLifecycleState, AgentSpawnSpec, ManagedAgentInstance,
+    PluginHotSwapReceipt, ZeroLeakageTeardownReceipt,
+};
+
+pub mod deadlock_replay_guard;
+pub use deadlock_replay_guard::{
+    evaluate_deadlock_watchdog, AutonomousDeadlockReplayController, DeadlockEvaluationVerdict,
+    DeadlockStatus, DeadlockTelemetrySample, RecordedWasmFrame, WasmForensicReplayReport,
+};

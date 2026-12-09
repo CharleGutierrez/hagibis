@@ -421,6 +421,37 @@ impl ArrowArray {
         }
     }
 
+    pub fn from_u8_vec(values: Vec<u8>, offset: i64) -> Self {
+        let len = (values.len() as i64 - offset).max(0);
+        let data_ptr = if values.is_empty() {
+            ptr::null()
+        } else {
+            values.as_ptr() as *const c_void
+        };
+        let mut buf_ptrs = vec![ptr::null(), data_ptr];
+        let bufs_raw = buf_ptrs.as_mut_ptr();
+        let pdata = Box::new(ArrayPrivateData {
+            _buffers_f32: None,
+            _buffers_i8: None,
+            _buffers_u8: Some(values),
+            _buffer_ptrs: buf_ptrs,
+            _child_ptrs: Vec::new(),
+            _mmap_pin: None,
+        });
+        Self {
+            length: len,
+            null_count: 0,
+            offset,
+            n_buffers: 2,
+            n_children: 0,
+            buffers: bufs_raw,
+            children: ptr::null_mut(),
+            dictionary: ptr::null_mut(),
+            release: Some(release_rust_arrow_array),
+            private_data: Box::into_raw(pdata) as *mut c_void,
+        }
+    }
+
     pub fn from_fixed_size_list_child(num_rows: i64, child: ArrowArray, parent_offset: i64) -> Self {
         let child_box = Box::into_raw(Box::new(child));
         let mut buf_ptrs = vec![ptr::null()];
@@ -1950,6 +1981,21 @@ type MojoCosineBatchFn =
 type MojoInt8DequantDotFn =
     unsafe extern "C" fn(*const ArrowArray, *const f32, *const f32, *mut f64, i32) -> i32;
 type MojoFlatBufVerifySumFn = unsafe extern "C" fn(*const u8, i32, *mut f64) -> i32;
+type MojoMultimodalRingInitFn = unsafe extern "C" fn(*mut u8, i64, i32, i32) -> i32;
+type MojoMultimodalPushVideoFn =
+    unsafe extern "C" fn(*mut u8, *const ArrowArray, i32, i32, i32, u64) -> i32;
+type MojoMultimodalPushAudioFn =
+    unsafe extern "C" fn(*mut u8, *const ArrowArray, i32, i32, u64) -> i32;
+type MojoMultimodalPopNpuFn = unsafe extern "C" fn(
+    *mut u8,
+    *const ArrowArray,
+    i32,
+    *mut i32,
+    *mut f32,
+    *mut u32,
+    *mut u64,
+    i32,
+) -> i32;
 
 pub struct MojoArrowIpcFfi {
     _dl_handle: *mut c_void,
@@ -1958,6 +2004,10 @@ pub struct MojoArrowIpcFfi {
     cosine_batch_fn: MojoCosineBatchFn,
     int8_dequant_dot_fn: MojoInt8DequantDotFn,
     flatbuf_verify_sum_fn: MojoFlatBufVerifySumFn,
+    mm_ring_init_fn: Option<MojoMultimodalRingInitFn>,
+    mm_push_video_fn: Option<MojoMultimodalPushVideoFn>,
+    mm_push_audio_fn: Option<MojoMultimodalPushAudioFn>,
+    mm_pop_npu_fn: Option<MojoMultimodalPopNpuFn>,
 }
 
 unsafe impl Send for MojoArrowIpcFfi {}
@@ -1980,6 +2030,8 @@ impl MojoArrowIpcFfi {
                 candidates.push(PathBuf::from(env_p.trim()));
             }
         }
+        candidates.push(PathBuf::from("/home/toshiba/.local/lib/libhgb_mojo_arrow_ipc.so"));
+        candidates.push(PathBuf::from("/var/tmp/hagibis-lexar-target/release/libhgb_mojo_arrow_ipc.so"));
         candidates.push(PathBuf::from("/var/tmp/hagibis-target/release/libhgb_mojo_arrow_ipc.so"));
         candidates.push(PathBuf::from("/home/toshiba/hagibis/target/release/libhgb_mojo_arrow_ipc.so"));
         candidates.push(PathBuf::from("/home/toshiba/.cargo/bin/libhgb_mojo_arrow_ipc.so"));
@@ -2032,6 +2084,10 @@ impl MojoArrowIpcFfi {
             let cosine_batch_fn = load_sym(handle, "hgb_mojo_arrow_cosine_batch")?;
             let int8_dequant_dot_fn = load_sym(handle, "hgb_mojo_arrow_int8_dequant_dot")?;
             let flatbuf_verify_sum_fn = load_sym(handle, "hgb_mojo_flatbuf_verify_and_sum_f32")?;
+            let mm_ring_init_fn = load_sym(handle, "hgb_mojo_arrow_multimodal_ring_init").ok();
+            let mm_push_video_fn = load_sym(handle, "hgb_mojo_arrow_multimodal_push_video_u8").ok();
+            let mm_push_audio_fn = load_sym(handle, "hgb_mojo_arrow_multimodal_push_audio_f32").ok();
+            let mm_pop_npu_fn = load_sym(handle, "hgb_mojo_arrow_multimodal_pop_npu_batch").ok();
             Ok(Self {
                 _dl_handle: handle,
                 lib_path: p,
@@ -2039,6 +2095,10 @@ impl MojoArrowIpcFfi {
                 cosine_batch_fn,
                 int8_dequant_dot_fn,
                 flatbuf_verify_sum_fn,
+                mm_ring_init_fn,
+                mm_push_video_fn,
+                mm_push_audio_fn,
+                mm_pop_npu_fn,
             })
         }
     }
@@ -2120,6 +2180,124 @@ impl MojoArrowIpcFfi {
             )));
         }
         Ok((rc as usize, out))
+    }
+
+    pub fn multimodal_ring_init(
+        &self,
+        region: &mut PosixMmapArrowIpcRegion,
+        capacity_slots: i32,
+        output_dim: i32,
+    ) -> Result<i32> {
+        let f = self.mm_ring_init_fn.ok_or_else(|| {
+            HgbError::NotFound("Missing hgb_mojo_arrow_multimodal_ring_init in Mojo lib".into())
+        })?;
+        let base_ptr = region.base_address(0)? as *mut u8;
+        let rc = unsafe { f(base_ptr, region.len() as i64, capacity_slots, output_dim) };
+        if rc < 0 {
+            return Err(HgbError::Execution(format!(
+                "hgb_mojo_arrow_multimodal_ring_init failed rc={rc}"
+            )));
+        }
+        Ok(rc)
+    }
+
+    pub fn multimodal_push_video_u8(
+        &self,
+        region: &mut PosixMmapArrowIpcRegion,
+        pixel_array: &ArrowArray,
+        width: i32,
+        height: i32,
+        channels: i32,
+        seq: u64,
+    ) -> Result<()> {
+        let f = self.mm_push_video_fn.ok_or_else(|| {
+            HgbError::NotFound("Missing hgb_mojo_arrow_multimodal_push_video_u8 in Mojo lib".into())
+        })?;
+        let base_ptr = region.base_address(0)? as *mut u8;
+        let rc = unsafe {
+            f(
+                base_ptr,
+                pixel_array as *const ArrowArray,
+                width,
+                height,
+                channels,
+                seq,
+            )
+        };
+        if rc < 0 {
+            return Err(HgbError::Execution(format!(
+                "hgb_mojo_arrow_multimodal_push_video_u8 failed rc={rc}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn multimodal_push_audio_f32(
+        &self,
+        region: &mut PosixMmapArrowIpcRegion,
+        pcm_array: &ArrowArray,
+        num_samples: i32,
+        channels: i32,
+        seq: u64,
+    ) -> Result<()> {
+        let f = self.mm_push_audio_fn.ok_or_else(|| {
+            HgbError::NotFound("Missing hgb_mojo_arrow_multimodal_push_audio_f32 in Mojo lib".into())
+        })?;
+        let base_ptr = region.base_address(0)? as *mut u8;
+        let rc = unsafe {
+            f(
+                base_ptr,
+                pcm_array as *const ArrowArray,
+                num_samples,
+                channels,
+                seq,
+            )
+        };
+        if rc < 0 {
+            return Err(HgbError::Execution(format!(
+                "hgb_mojo_arrow_multimodal_push_audio_f32 failed rc={rc}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn multimodal_pop_npu_batch(
+        &self,
+        region: &mut PosixMmapArrowIpcRegion,
+        proto_array: &ArrowArray,
+        proto_count: i32,
+        max_items: usize,
+    ) -> Result<Vec<(u64, u32, f32, i32)>> {
+        let f = self.mm_pop_npu_fn.ok_or_else(|| {
+            HgbError::NotFound("Missing hgb_mojo_arrow_multimodal_pop_npu_batch in Mojo lib".into())
+        })?;
+        let base_ptr = region.base_address(0)? as *mut u8;
+        let cap = max_items.max(1);
+        let mut protos = vec![0i32; cap];
+        let mut scores = vec![0.0f32; cap];
+        let mut modalities = vec![0u32; cap];
+        let mut seqs = vec![0u64; cap];
+        let popped = unsafe {
+            f(
+                base_ptr,
+                proto_array as *const ArrowArray,
+                proto_count,
+                protos.as_mut_ptr(),
+                scores.as_mut_ptr(),
+                modalities.as_mut_ptr(),
+                seqs.as_mut_ptr(),
+                cap as i32,
+            )
+        };
+        if popped < 0 {
+            return Err(HgbError::Execution(format!(
+                "hgb_mojo_arrow_multimodal_pop_npu_batch failed rc={popped}"
+            )));
+        }
+        let n = popped as usize;
+        Ok((0..n)
+            .map(|i| (seqs[i], modalities[i], scores[i], protos[i]))
+            .collect())
     }
 }
 

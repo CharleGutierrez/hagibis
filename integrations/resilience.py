@@ -15,6 +15,8 @@ import ctypes
 import hashlib
 import hmac
 import http.client
+import json
+import os
 import random
 import re
 import threading
@@ -203,11 +205,79 @@ class MojoPowerApexKernelBridge:
 
 
 @dataclass
+class ResilienceAdaptiveProfile:
+    """Dynamically tunable resilience thresholds managed by shadow chaos self-patching."""
+
+    failure_threshold: int = 3
+    recovery_timeout_secs: float = 5.0
+    retry_max_attempts: int = 3
+    retry_base_delay_ms: float = 50.0
+    retry_max_delay_ms: float = 2000.0
+    injection_guard_strict: bool = True
+    patch_generation: int = 1
+
+    @classmethod
+    def from_json_file(cls, path: Path) -> "ResilienceAdaptiveProfile":
+        if not path.is_file():
+            return cls()
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return cls(
+            failure_threshold=max(1, int(raw.get("failure_threshold", 3))),
+            recovery_timeout_secs=max(0.05, float(raw.get("recovery_timeout_secs", 5.0))),
+            retry_max_attempts=max(1, int(raw.get("retry_max_attempts", 3))),
+            retry_base_delay_ms=max(10.0, float(raw.get("retry_base_delay_ms", 50.0))),
+            retry_max_delay_ms=max(50.0, float(raw.get("retry_max_delay_ms", 2000.0))),
+            injection_guard_strict=bool(raw.get("injection_guard_strict", True)),
+            patch_generation=max(1, int(raw.get("patch_generation", 1))),
+        )
+
+    def atomic_save(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "failure_threshold": self.failure_threshold,
+            "recovery_timeout_secs": self.recovery_timeout_secs,
+            "retry_max_attempts": self.retry_max_attempts,
+            "retry_base_delay_ms": self.retry_base_delay_ms,
+            "retry_max_delay_ms": self.retry_max_delay_ms,
+            "injection_guard_strict": self.injection_guard_strict,
+            "patch_generation": self.patch_generation,
+        }
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, path)
+
+
+_DANGEROUS_INJECTION_RE = re.compile(
+    r"(169\.254\.169\.254|fd00:ec2::254|metadata\.google\.internal|\.\./|;\s*rm\b|\|\s*sh\b|`|\$\()",
+    re.IGNORECASE,
+)
+
+
+def validate_external_target_url_or_path(target: str, strict: bool = True) -> Tuple[bool, Optional[str]]:
+    """Guards connector inputs against cloud IMDS SSRF, path traversal, and shell injection."""
+    clean = (target or "").strip()
+    if not clean:
+        return False, "empty_target"
+    if strict and _DANGEROUS_INJECTION_RE.search(clean):
+        return False, "blocked_injection_or_ssrf_pattern"
+    return True, None
+
+
+@dataclass
 class RetryPolicy:
     max_attempts: int = 3
     base_delay_ms: float = 50.0
     max_delay_ms: float = 2000.0
     sleep_enabled: bool = True
+
+    @classmethod
+    def from_adaptive_profile(cls, profile: ResilienceAdaptiveProfile, sleep_enabled: bool = True) -> "RetryPolicy":
+        return cls(
+            max_attempts=profile.retry_max_attempts,
+            base_delay_ms=profile.retry_base_delay_ms,
+            max_delay_ms=profile.retry_max_delay_ms,
+            sleep_enabled=sleep_enabled,
+        )
 
     def delay_secs_for_attempt(
         self, attempt: int, kernel: Optional[MojoPowerApexKernelBridge] = None
@@ -243,6 +313,16 @@ class CircuitBreaker:
         self.total_trips = 0
         self.total_successes = 0
         self.total_failures = 0
+
+    @classmethod
+    def from_adaptive_profile(
+        cls, profile: ResilienceAdaptiveProfile, clock: Callable[[], float] = time.monotonic
+    ) -> "CircuitBreaker":
+        return cls(
+            failure_threshold=profile.failure_threshold,
+            recovery_timeout_secs=profile.recovery_timeout_secs,
+            clock=clock,
+        )
 
     def allow_request(self) -> Tuple[bool, str]:
         with self._lock:

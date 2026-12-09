@@ -22,8 +22,13 @@ comptime MutExternalOrigin = MutUntrackedOrigin
 comptime SIMD_LANES: Int = 8
 comptime COSINE_EPSILON: Float32 = 1e-12
 comptime ARROW_RING_MAGIC: UInt64 = 0x4847424152494E47 # "HGBARING"
+comptime ARROW_MM_RING_MAGIC: UInt64 = 0x4847424D4D524E47 # "HGBMMRNG"
 comptime ARROW_RING_HEADER_BYTES: Int = 128
 comptime ARROW_RING_SLOT_HEADER_BYTES: Int = 64
+
+comptime MODALITY_VIDEO_RGB_U8: UInt32 = 1
+comptime MODALITY_VIDEO_RGBA_U8: UInt32 = 2
+comptime MODALITY_AUDIO_PCM_F32: UInt32 = 3
 
 # FlatBuffers `"HGBF"` file identifier bytes
 comptime HGBF_B0: UInt8 = 0x48  # 'H'
@@ -886,6 +891,391 @@ def hgb_mojo_arrow_ring_pop_cosine(
             elif score < -1.0:
                 score = -1.0
         out_scores[unsafe_offset=k] = score
+        if Int(out_seqs) != 0:
+            out_seqs[unsafe_offset=k] = seq
+        popped += 1
+
+    fence[Ordering.RELEASE]()
+    var total_consumed = _ring_read_u64(ring_base, 104) + UInt64(popped)
+    _ring_write_u64(ring_base, 104, total_consumed)
+    _ring_write_u64(ring_base, 96, tail + UInt64(popped))
+    return Int32(popped)
+
+
+@always_inline
+def _mm_l2_normalize_and_commit(
+    ring_base: Pointer[UInt8, MutExternalOrigin],
+    head: UInt64,
+    slot_u8: Pointer[UInt8, MutExternalOrigin],
+    dst_f32: Pointer[Float32, MutExternalOrigin],
+    out_dim: Int,
+    modality: UInt32,
+    width_or_samples: Int32,
+    height_or_channels: Int32,
+    energy_val: Float32,
+    seq: UInt64,
+) -> Int32:
+    """L2-normalizes the projected feature vector in-place using SIMD and commits slot metadata."""
+    var acc_sq = SIMD[DType.float32, SIMD_LANES](0.0)
+    var i = 0
+    while i + SIMD_LANES <= out_dim:
+        var v = dst_f32.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
+        acc_sq = fma(v, v, acc_sq)
+        i += SIMD_LANES
+    var norm_sq: Float32 = acc_sq.reduce_add()
+    while i < out_dim:
+        var s = dst_f32[unsafe_offset=i]
+        norm_sq += s * s
+        i += 1
+
+    if norm_sq > COSINE_EPSILON:
+        var inv_norm = Float32(1.0) / sqrt(norm_sq)
+        var inv_vec = SIMD[DType.float32, SIMD_LANES](inv_norm)
+        i = 0
+        while i + SIMD_LANES <= out_dim:
+            var v = dst_f32.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
+            dst_f32.unsafe_offset(i).unsafe_store[width=SIMD_LANES](v * inv_vec)
+            i += SIMD_LANES
+        while i < out_dim:
+            dst_f32[unsafe_offset=i] = dst_f32[unsafe_offset=i] * inv_norm
+            i += 1
+
+    var ck = _ring_fnv1a_f32_checksum(dst_f32, out_dim)
+    var energy_bits = UInt32(SIMD[DType.float32, 1](energy_val).to_bits())
+    _ring_write_u32(slot_u8, 0, modality)
+    _ring_write_u32(slot_u8, 4, UInt32(out_dim))
+    _ring_write_u32(slot_u8, 8, ck)
+    _ring_write_u32(slot_u8, 12, UInt32(width_or_samples))
+    _ring_write_u64(slot_u8, 16, seq)
+    _ring_write_u32(slot_u8, 24, UInt32(height_or_channels))
+    _ring_write_u32(slot_u8, 28, energy_bits)
+
+    fence[Ordering.RELEASE]()
+    _ring_write_u64(ring_base, 64, head + 1)
+    return 0
+
+
+@export("hgb_mojo_arrow_multimodal_ring_init")
+def hgb_mojo_arrow_multimodal_ring_init(
+    ring_base: Pointer[UInt8, MutExternalOrigin],
+    total_bytes: Int64,
+    capacity_slots: Int32,
+    output_dim: Int32,
+) abi("C") -> Int32:
+    """Initializes a zero-copy cacheline-aligned multi-modal Arrow IPC SPSC ring buffer."""
+    if Int(ring_base) == 0 or (Int(ring_base) & 63) != 0:
+        return -1
+    if capacity_slots < 2 or (capacity_slots & (capacity_slots - 1)) != 0:
+        return -2
+    if output_dim < 8 or output_dim > 4096:
+        return -3
+
+    var raw_slot = ARROW_RING_SLOT_HEADER_BYTES + Int(output_dim) * 4
+    var slot_bytes = (raw_slot + 63) & (~63)
+    var need_bytes = Int64(ARROW_RING_HEADER_BYTES) + Int64(capacity_slots) * Int64(slot_bytes)
+    if total_bytes < need_bytes:
+        return -4
+
+    for i in range(ARROW_RING_HEADER_BYTES):
+        ring_base[unsafe_offset=i] = 0
+
+    _ring_write_u64(ring_base, 0, ARROW_MM_RING_MAGIC)
+    _ring_write_u32(ring_base, 8, UInt32(1))
+    _ring_write_u32(ring_base, 12, UInt32(capacity_slots))
+    _ring_write_u32(ring_base, 16, UInt32(slot_bytes))
+    _ring_write_u32(ring_base, 20, UInt32(output_dim))
+    fence[Ordering.RELEASE]()
+    return Int32(need_bytes)
+
+
+@export("hgb_mojo_arrow_multimodal_push_video_u8")
+def hgb_mojo_arrow_multimodal_push_video_u8(
+    ring_base: Pointer[UInt8, MutExternalOrigin],
+    pixel_array: Pointer[ArrowArray, MutExternalOrigin],
+    width: Int32,
+    height: Int32,
+    channels: Int32,
+    seq: UInt64,
+) abi("C") -> Int32:
+    """Zero-copy projects host RGB/RGBA video Arrow pixel buffers into normalized NPU ring vectors."""
+    if Int(ring_base) == 0 or (Int(ring_base) & 63) != 0:
+        return -1
+    if _ring_read_u64(ring_base, 0) != ARROW_MM_RING_MAGIC:
+        return -2
+    if width <= 0 or height <= 0 or (channels != 3 and channels != 4):
+        return -3
+
+    var cap = Int(_read_u32_le(ring_base, 12))
+    var slot_bytes = Int(_read_u32_le(ring_base, 16))
+    var out_dim = Int(_read_u32_le(ring_base, 20))
+    if cap < 2 or (cap & (cap - 1)) != 0 or out_dim < 8:
+        return -3
+
+    var pixel_count = Int64(width) * Int64(height)
+    var byte_len = pixel_count * Int64(channels)
+    var buf_res = _resolve_i8_arrow_buffer(pixel_array, byte_len)
+    if buf_res.err != 0:
+        return buf_res.err
+    if buf_res.addr == 0:
+        return -6
+
+    var head = _ring_read_u64(ring_base, 64)
+    fence[Ordering.ACQUIRE]()
+    var tail = _ring_read_u64(ring_base, 96)
+    if head - tail >= UInt64(cap):
+        _ring_write_u64(ring_base, 72, _ring_read_u64(ring_base, 72) + 1)
+        return -8
+
+    var slot_idx = Int(head & UInt64(cap - 1))
+    var slot_addr = Int(ring_base) + ARROW_RING_HEADER_BYTES + slot_idx * slot_bytes
+    var slot_u8 = Pointer[UInt8, MutExternalOrigin](unsafe_from_address=slot_addr)
+    var dst_f32 = Pointer[Float32, MutExternalOrigin](
+        unsafe_from_address=slot_addr + ARROW_RING_SLOT_HEADER_BYTES
+    )
+    var px_u8 = Pointer[UInt8, MutExternalOrigin](unsafe_from_address=buf_res.addr)
+
+    var d = 0
+    while d + SIMD_LANES <= out_dim:
+        dst_f32.unsafe_offset(d).unsafe_store[width=SIMD_LANES](SIMD[DType.float32, SIMD_LANES](0.0))
+        d += SIMD_LANES
+    while d < out_dim:
+        dst_f32[unsafe_offset=d] = 0.0
+        d += 1
+
+    var n_px = Int(pixel_count)
+    var ch = Int(channels)
+    var total_luma: Float32 = 0.0
+    var scale = Float32(1.0 / 255.0)
+    # Deterministic spatial binning directly in-place without heap allocation
+    for p_idx in range(n_px):
+        var off = p_idx * ch
+        var r = Float32(px_u8[unsafe_offset=off]) * scale
+        var g = Float32(px_u8[unsafe_offset=off + 1]) * scale
+        var b = Float32(px_u8[unsafe_offset=off + 2]) * scale
+        var luma: Float32 = 0.299 * r + 0.587 * g + 0.114 * b
+        total_luma += luma
+        var bin_base = (p_idx * out_dim) // n_px
+        var r_bin = bin_base % out_dim
+        var g_bin = (bin_base + 1) % out_dim
+        var b_bin = (bin_base + 2) % out_dim
+        dst_f32[unsafe_offset=r_bin] = dst_f32[unsafe_offset=r_bin] + r
+        dst_f32[unsafe_offset=g_bin] = dst_f32[unsafe_offset=g_bin] + g
+        dst_f32[unsafe_offset=b_bin] = dst_f32[unsafe_offset=b_bin] + b
+
+    var avg_luma = total_luma / Float32(n_px)
+    var modality = MODALITY_VIDEO_RGB_U8 if ch == 3 else MODALITY_VIDEO_RGBA_U8
+    return _mm_l2_normalize_and_commit(
+        ring_base,
+        head,
+        slot_u8,
+        dst_f32,
+        out_dim,
+        modality,
+        width,
+        height,
+        avg_luma,
+        seq,
+    )
+
+
+@export("hgb_mojo_arrow_multimodal_push_audio_f32")
+def hgb_mojo_arrow_multimodal_push_audio_f32(
+    ring_base: Pointer[UInt8, MutExternalOrigin],
+    pcm_array: Pointer[ArrowArray, MutExternalOrigin],
+    num_samples: Int32,
+    channels: Int32,
+    seq: UInt64,
+) abi("C") -> Int32:
+    """Zero-copy projects host Float32 PCM Arrow buffers into normalized NPU spectral-envelope vectors."""
+    if Int(ring_base) == 0 or (Int(ring_base) & 63) != 0:
+        return -1
+    if _ring_read_u64(ring_base, 0) != ARROW_MM_RING_MAGIC:
+        return -2
+    if num_samples <= 0 or channels <= 0:
+        return -3
+
+    var cap = Int(_read_u32_le(ring_base, 12))
+    var slot_bytes = Int(_read_u32_le(ring_base, 16))
+    var out_dim = Int(_read_u32_le(ring_base, 20))
+    if cap < 2 or (cap & (cap - 1)) != 0 or out_dim < 8:
+        return -3
+
+    var total_floats = Int64(num_samples) * Int64(channels)
+    var s_res = _resolve_f32_arrow_buffer(pcm_array, total_floats, total_floats)
+    if s_res.err != 0:
+        return s_res.err
+    if s_res.addr == 0:
+        return -6
+
+    var head = _ring_read_u64(ring_base, 64)
+    fence[Ordering.ACQUIRE]()
+    var tail = _ring_read_u64(ring_base, 96)
+    if head - tail >= UInt64(cap):
+        _ring_write_u64(ring_base, 72, _ring_read_u64(ring_base, 72) + 1)
+        return -8
+
+    var slot_idx = Int(head & UInt64(cap - 1))
+    var slot_addr = Int(ring_base) + ARROW_RING_HEADER_BYTES + slot_idx * slot_bytes
+    var slot_u8 = Pointer[UInt8, MutExternalOrigin](unsafe_from_address=slot_addr)
+    var dst_f32 = Pointer[Float32, MutExternalOrigin](
+        unsafe_from_address=slot_addr + ARROW_RING_SLOT_HEADER_BYTES
+    )
+    var pcm_f32 = Pointer[Float32, MutExternalOrigin](unsafe_from_address=s_res.addr)
+
+    var d = 0
+    while d + SIMD_LANES <= out_dim:
+        dst_f32.unsafe_offset(d).unsafe_store[width=SIMD_LANES](SIMD[DType.float32, SIMD_LANES](0.0))
+        d += SIMD_LANES
+    while d < out_dim:
+        dst_f32[unsafe_offset=d] = 0.0
+        d += 1
+
+    var n_total = Int(total_floats)
+    var acc_sq = SIMD[DType.float32, SIMD_LANES](0.0)
+    var i = 0
+    while i + SIMD_LANES <= n_total:
+        var v = pcm_f32.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
+        acc_sq = fma(v, v, acc_sq)
+        for lane in range(SIMD_LANES):
+            var idx = i + lane
+            var b_idx = (idx * out_dim) // n_total
+            var sample = pcm_f32[unsafe_offset=idx]
+            dst_f32[unsafe_offset=b_idx] = dst_f32[unsafe_offset=b_idx] + sample
+        i += SIMD_LANES
+    var rms_sq: Float32 = acc_sq.reduce_add()
+    while i < n_total:
+        var sample = pcm_f32[unsafe_offset=i]
+        rms_sq += sample * sample
+        var b_idx = (i * out_dim) // n_total
+        dst_f32[unsafe_offset=b_idx] = dst_f32[unsafe_offset=b_idx] + sample
+        i += 1
+
+    var rms = sqrt(rms_sq / Float32(n_total))
+    return _mm_l2_normalize_and_commit(
+        ring_base,
+        head,
+        slot_u8,
+        dst_f32,
+        out_dim,
+        MODALITY_AUDIO_PCM_F32,
+        num_samples,
+        channels,
+        rms,
+        seq,
+    )
+
+
+@export("hgb_mojo_arrow_multimodal_pop_npu_batch")
+def hgb_mojo_arrow_multimodal_pop_npu_batch(
+    ring_base: Pointer[UInt8, MutExternalOrigin],
+    proto_array: Pointer[ArrowArray, MutExternalOrigin],
+    proto_count: Int32,
+    out_best_protos: Pointer[Int32, MutExternalOrigin],
+    out_best_scores: Pointer[Float32, MutExternalOrigin],
+    out_modalities: Pointer[UInt32, MutExternalOrigin],
+    out_seqs: Pointer[UInt64, MutExternalOrigin],
+    max_items: Int32,
+) abi("C") -> Int32:
+    """Consumes multi-modal Arrow slots and routes each vector against NPU prototypes zero-copy."""
+    if Int(ring_base) == 0 or (Int(ring_base) & 63) != 0 or proto_count <= 0 or max_items <= 0:
+        return -1
+    if Int(out_best_protos) == 0 or Int(out_best_scores) == 0:
+        return -1
+    if _ring_read_u64(ring_base, 0) != ARROW_MM_RING_MAGIC:
+        return -2
+
+    var cap = Int(_read_u32_le(ring_base, 12))
+    var slot_bytes = Int(_read_u32_le(ring_base, 16))
+    var out_dim = Int(_read_u32_le(ring_base, 20))
+    if cap < 2 or (cap & (cap - 1)) != 0 or out_dim < 8:
+        return -3
+
+    var total_proto_elems = Int64(proto_count) * Int64(out_dim)
+    var p_res = _resolve_f32_arrow_buffer(proto_array, total_proto_elems, Int64(out_dim))
+    if p_res.err != 0:
+        return p_res.err
+    if p_res.addr == 0:
+        return -6
+
+    var protos_f32 = Pointer[Float32, MutExternalOrigin](unsafe_from_address=p_res.addr)
+    fence[Ordering.ACQUIRE]()
+    var head = _ring_read_u64(ring_base, 64)
+    var tail = _ring_read_u64(ring_base, 96)
+    if head <= tail:
+        return 0
+
+    var avail = Int(head - tail)
+    var to_pop = avail if avail < Int(max_items) else Int(max_items)
+    var n_protos = Int(proto_count)
+    var popped = 0
+
+    for k in range(to_pop):
+        var slot_idx = Int((tail + UInt64(k)) & UInt64(cap - 1))
+        var slot_addr = Int(ring_base) + ARROW_RING_HEADER_BYTES + slot_idx * slot_bytes
+        var slot_u8 = Pointer[UInt8, MutExternalOrigin](unsafe_from_address=slot_addr)
+        var modality = _read_u32_le(slot_u8, 0)
+        var slot_dim = Int(_read_u32_le(slot_u8, 4))
+        var stored_ck = _read_u32_le(slot_u8, 8)
+        var seq = _ring_read_u64(slot_u8, 16)
+        if slot_dim != out_dim:
+            return -10
+
+        var v_ptr = Pointer[Float32, MutExternalOrigin](
+            unsafe_from_address=slot_addr + ARROW_RING_SLOT_HEADER_BYTES
+        )
+        if _ring_fnv1a_f32_checksum(v_ptr, out_dim) != stored_ck:
+            return -11
+
+        var v_norm_acc = SIMD[DType.float32, SIMD_LANES](0.0)
+        var j = 0
+        while j + SIMD_LANES <= out_dim:
+            var vv = v_ptr.unsafe_offset(j).unsafe_load[width=SIMD_LANES]()
+            v_norm_acc = fma(vv, vv, v_norm_acc)
+            j += SIMD_LANES
+        var v_norm_sq: Float32 = v_norm_acc.reduce_add()
+        while j < out_dim:
+            var vs = v_ptr[unsafe_offset=j]
+            v_norm_sq += vs * vs
+            j += 1
+        var v_norm = sqrt(v_norm_sq)
+
+        var best_idx: Int32 = 0
+        var best_score: Float32 = -2.0
+        for p in range(n_protos):
+            var p_ptr = protos_f32.unsafe_offset(p * out_dim)
+            var dot_acc = SIMD[DType.float32, SIMD_LANES](0.0)
+            var p_acc = SIMD[DType.float32, SIMD_LANES](0.0)
+            var d = 0
+            while d + SIMD_LANES <= out_dim:
+                var vv = v_ptr.unsafe_offset(d).unsafe_load[width=SIMD_LANES]()
+                var pv = p_ptr.unsafe_offset(d).unsafe_load[width=SIMD_LANES]()
+                dot_acc = fma(vv, pv, dot_acc)
+                p_acc = fma(pv, pv, p_acc)
+                d += SIMD_LANES
+            var dot: Float32 = dot_acc.reduce_add()
+            var p_norm_sq: Float32 = p_acc.reduce_add()
+            while d < out_dim:
+                var vs = v_ptr[unsafe_offset=d]
+                var ps = p_ptr[unsafe_offset=d]
+                dot += vs * ps
+                p_norm_sq += ps * ps
+                d += 1
+            var denom = v_norm * sqrt(p_norm_sq)
+            var score: Float32 = 0.0
+            if denom > COSINE_EPSILON:
+                score = dot / denom
+                if score > 1.0:
+                    score = 1.0
+                elif score < -1.0:
+                    score = -1.0
+            if p == 0 or score > best_score:
+                best_score = score
+                best_idx = Int32(p)
+
+        out_best_protos[unsafe_offset=k] = best_idx
+        out_best_scores[unsafe_offset=k] = best_score
+        if Int(out_modalities) != 0:
+            out_modalities[unsafe_offset=k] = modality
         if Int(out_seqs) != 0:
             out_seqs[unsafe_offset=k] = seq
         popped += 1

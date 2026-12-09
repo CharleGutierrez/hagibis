@@ -42,6 +42,7 @@ EVENT_OSS_OFFICE = "oss_office_event"
 EVENT_ERP_INTEGRATION = "erp_integration_event"
 EVENT_SECURITY_INCIDENT = "security_incident_event"
 EVENT_AGENT_LIFECYCLE = "agent_lifecycle_event"
+EVENT_AI_INFERENCE = "ai_inference_event"
 VALID_EVENT_TYPES = (
     EVENT_NODE_HEALTH,
     EVENT_CANARY_ROLLBACK,
@@ -51,6 +52,7 @@ VALID_EVENT_TYPES = (
     EVENT_ERP_INTEGRATION,
     EVENT_SECURITY_INCIDENT,
     EVENT_AGENT_LIFECYCLE,
+    EVENT_AI_INFERENCE,
 )
 
 
@@ -85,6 +87,10 @@ class HardwareCollectorConfig:
     tenant_id: str = "default"
     thermal_sysfs_base: Path = Path("/sys/class/thermal")
     cpufreq_sysfs_base: Path = Path("/sys/devices/system/cpu")
+    powercap_sysfs_base: Path = Path("/sys/class/powercap")
+    hwmon_sysfs_base: Path = Path("/sys/class/hwmon")
+    drm_sysfs_base: Path = Path("/sys/class/drm")
+    accel_sysfs_base: Path = Path("/sys/class/accel")
     meminfo_path: Path = Path("/proc/meminfo")
     loadavg_path: Path = Path("/proc/loadavg")
     psi_memory_path: Path = Path("/proc/pressure/memory")
@@ -118,6 +124,15 @@ class PsiPressureSample:
     full_avg60: float = 0.0
     full_avg300: float = 0.0
     full_total_us: int = 0
+
+
+@dataclass
+class AiPowerDrawSample:
+    cpu_power_w: float = 0.0
+    gpu_power_w: float = 0.0
+    npu_power_w: float = 0.0
+    total_power_w: float = 0.0
+    source: str = "unknown"
 
 
 @dataclass
@@ -177,6 +192,21 @@ class HardwareTelemetrySample:
     inference_tokens_per_sec: float = 0.0
     inference_total_tokens: int = 0
     inference_sample_count: int = 0
+    ai_ttft_last_ms: float = 0.0
+    ai_ttft_p50_ms: float = 0.0
+    ai_ttft_p95_ms: float = 0.0
+    ai_ttft_p99_ms: float = 0.0
+    ai_cpu_power_w: float = 0.0
+    ai_gpu_power_w: float = 0.0
+    ai_npu_power_w: float = 0.0
+    ai_total_power_w: float = 0.0
+    ai_power_source: str = "unknown"
+    model_cache_hits: int = 0
+    model_cache_misses: int = 0
+    model_cache_hit_ratio: float = 0.0
+    model_cache_swaps: int = 0
+    model_active_models: int = 0
+    model_resident_mb: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -203,6 +233,21 @@ class HardwareTelemetrySample:
             self._gauge("hagibis.inference.latency.p99_ms", "ms", self.inference_p99_ms, ts_ns),
             self._gauge("hagibis.inference.tokens_per_sec", "{token}/s", self.inference_tokens_per_sec, ts_ns),
             self._gauge("hagibis.inference.tokens_total", "{token}", float(self.inference_total_tokens), ts_ns),
+            self._gauge("hagibis.ai.ttft.last_ms", "ms", self.ai_ttft_last_ms, ts_ns),
+            self._gauge("hagibis.ai.ttft.p50_ms", "ms", self.ai_ttft_p50_ms, ts_ns),
+            self._gauge("hagibis.ai.ttft.p95_ms", "ms", self.ai_ttft_p95_ms, ts_ns),
+            self._gauge("hagibis.ai.ttft.p99_ms", "ms", self.ai_ttft_p99_ms, ts_ns),
+            self._gauge("hagibis.ai.tokens_per_sec", "{token}/s", self.inference_tokens_per_sec, ts_ns),
+            self._gauge("hagibis.ai.power.cpu_w", "W", self.ai_cpu_power_w, ts_ns),
+            self._gauge("hagibis.ai.power.gpu_w", "W", self.ai_gpu_power_w, ts_ns),
+            self._gauge("hagibis.ai.power.npu_w", "W", self.ai_npu_power_w, ts_ns),
+            self._gauge("hagibis.ai.power.total_w", "W", self.ai_total_power_w, ts_ns),
+            self._gauge("hagibis.ai.model_cache.hit_ratio", "1", self.model_cache_hit_ratio, ts_ns),
+            self._gauge("hagibis.ai.model_cache.hits", "{hit}", float(self.model_cache_hits), ts_ns),
+            self._gauge("hagibis.ai.model_cache.misses", "{miss}", float(self.model_cache_misses), ts_ns),
+            self._gauge("hagibis.ai.model_cache.swaps", "{swap}", float(self.model_cache_swaps), ts_ns),
+            self._gauge("hagibis.ai.model_cache.active_models", "{model}", float(self.model_active_models), ts_ns),
+            self._gauge("hagibis.ai.model_cache.resident_mb", "MiBy", self.model_resident_mb, ts_ns),
         ]
         if self.hgbd_snapshot and self.hgbd_snapshot.available:
             metrics.extend(
@@ -375,8 +420,24 @@ class OtelHardwareCollector:
         self._refresh_inflight: bool = False
         self._inference_lock = threading.Lock()
         self._inference_latencies_ms: deque[float] = deque(maxlen=1024)
+        self._inference_ttft_ms: deque[float] = deque(maxlen=1024)
+        self._inference_last_ttft_ms: float = 0.0
         self._inference_token_window: deque[Tuple[float, int, float]] = deque(maxlen=1024)
         self._inference_total_tokens: int = 0
+        self._model_cache_hits: int = 0
+        self._model_cache_misses: int = 0
+        self._model_cache_swaps: int = 0
+        self._model_active_models: int = 0
+        self._model_resident_mb: float = 0.0
+        self._power_override_w: Optional[Tuple[float, float, float]] = None
+        self._rapl_prev_uj: Dict[str, Tuple[int, float]] = {}
+
+    @staticmethod
+    def _percentile_sorted(sorted_vals: List[float], pct: int) -> float:
+        if not sorted_vals:
+            return 0.0
+        idx = (pct * (len(sorted_vals) - 1)) // 100
+        return round(float(sorted_vals[idx]), 4)
 
     def record_inference_latency(self, latency_ms: float, tokens_generated: int = 0) -> None:
         """Records an inference latency observation and generated token count for rolling P50/P95/P99 & throughput."""
@@ -388,24 +449,85 @@ class OtelHardwareCollector:
             self._inference_token_window.append((now, clean_toks, clean_lat))
             self._inference_total_tokens += clean_toks
 
+    def record_ai_inference_telemetry(
+        self,
+        *,
+        ttft_ms: float,
+        total_latency_ms: float,
+        tokens_generated: int = 0,
+        cache_hit: Optional[bool] = None,
+        swap_occurred: bool = False,
+        active_models: Optional[int] = None,
+        resident_mb: Optional[float] = None,
+        cpu_power_w: Optional[float] = None,
+        gpu_power_w: Optional[float] = None,
+        npu_power_w: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Records real-time AI inference telemetry (TTFT, throughput, model cache efficiency, and power draw)."""
+        clean_ttft = max(0.0, float(ttft_ms))
+        clean_lat = max(clean_ttft, float(total_latency_ms))
+        clean_toks = max(0, int(tokens_generated))
+        now = time.monotonic()
+        with self._inference_lock:
+            self._inference_latencies_ms.append(clean_lat)
+            self._inference_ttft_ms.append(clean_ttft)
+            self._inference_last_ttft_ms = clean_ttft
+            self._inference_token_window.append((now, clean_toks, clean_lat))
+            self._inference_total_tokens += clean_toks
+            if cache_hit is True:
+                self._model_cache_hits += 1
+            elif cache_hit is False:
+                self._model_cache_misses += 1
+            if swap_occurred:
+                self._model_cache_swaps += 1
+            if active_models is not None:
+                self._model_active_models = max(0, int(active_models))
+            if resident_mb is not None:
+                self._model_resident_mb = max(0.0, float(resident_mb))
+            if cpu_power_w is not None or gpu_power_w is not None or npu_power_w is not None:
+                prev_c, prev_g, prev_n = self._power_override_w or (0.0, 0.0, 0.0)
+                self._power_override_w = (
+                    float(prev_c if cpu_power_w is None else cpu_power_w),
+                    float(prev_g if gpu_power_w is None else gpu_power_w),
+                    float(prev_n if npu_power_w is None else npu_power_w),
+                )
+        return self.get_inference_throughput_stats()
+
     def get_inference_throughput_stats(self) -> Dict[str, Any]:
         with self._inference_lock:
             lats = sorted(self._inference_latencies_ms)
+            ttfts = sorted(self._inference_ttft_ms)
+            last_ttft = self._inference_last_ttft_ms
             window = list(self._inference_token_window)
             total_toks = self._inference_total_tokens
+            cache_hits = self._model_cache_hits
+            cache_misses = self._model_cache_misses
+            cache_swaps = self._model_cache_swaps
+            active_models = self._model_active_models
+            resident_mb = self._model_resident_mb
+
+        total_lookups = cache_hits + cache_misses
+        hit_ratio = round(cache_hits / total_lookups, 4) if total_lookups > 0 else 0.0
         if not lats:
             return {
                 "sample_count": 0,
                 "p50_ms": 0.0,
                 "p95_ms": 0.0,
                 "p99_ms": 0.0,
+                "ttft_last_ms": 0.0,
+                "ttft_p50_ms": 0.0,
+                "ttft_p95_ms": 0.0,
+                "ttft_p99_ms": 0.0,
                 "tokens_per_sec": 0.0,
                 "total_tokens": total_toks,
+                "model_cache_hits": cache_hits,
+                "model_cache_misses": cache_misses,
+                "model_cache_hit_ratio": hit_ratio,
+                "model_cache_swaps": cache_swaps,
+                "model_active_models": active_models,
+                "model_resident_mb": round(resident_mb, 2),
             }
-        n = len(lats)
-        p50 = lats[(50 * (n - 1)) // 100]
-        p95 = lats[(95 * (n - 1)) // 100]
-        p99 = lats[(99 * (n - 1)) // 100]
+
         win_toks = sum(item[1] for item in window)
         win_lat_s = sum(item[2] for item in window) / 1000.0
         if len(window) >= 2 and (window[-1][0] - window[0][0]) > 1e-3:
@@ -414,13 +536,117 @@ class OtelHardwareCollector:
         else:
             tps = (win_toks / win_lat_s) if win_lat_s > 1e-6 else 0.0
         return {
-            "sample_count": n,
-            "p50_ms": round(p50, 4),
-            "p95_ms": round(p95, 4),
-            "p99_ms": round(p99, 4),
+            "sample_count": len(lats),
+            "p50_ms": self._percentile_sorted(lats, 50),
+            "p95_ms": self._percentile_sorted(lats, 95),
+            "p99_ms": self._percentile_sorted(lats, 99),
+            "ttft_last_ms": round(last_ttft, 4),
+            "ttft_p50_ms": self._percentile_sorted(ttfts, 50),
+            "ttft_p95_ms": self._percentile_sorted(ttfts, 95),
+            "ttft_p99_ms": self._percentile_sorted(ttfts, 99),
             "tokens_per_sec": round(tps, 2),
             "total_tokens": total_toks,
+            "model_cache_hits": cache_hits,
+            "model_cache_misses": cache_misses,
+            "model_cache_hit_ratio": hit_ratio,
+            "model_cache_swaps": cache_swaps,
+            "model_active_models": active_models,
+            "model_resident_mb": round(resident_mb, 2),
         }
+
+    def read_power_draw_watts(
+        self,
+        *,
+        cpu_avg_freq_mhz: float = 0.0,
+        load_1m: float = 0.0,
+        cpu_count: int = 1,
+    ) -> AiPowerDrawSample:
+        """Reads CPU/GPU/NPU power draw (W) from Linux RAPL, hwmon, or hardware overrides."""
+        with self._inference_lock:
+            override = self._power_override_w
+        if override is not None:
+            c_w, g_w, n_w = override
+            return AiPowerDrawSample(
+                cpu_power_w=round(c_w, 3),
+                gpu_power_w=round(g_w, 3),
+                npu_power_w=round(n_w, 3),
+                total_power_w=round(c_w + g_w + n_w, 3),
+                source="recorded_override",
+            )
+
+        cpu_w = 0.0
+        gpu_w = 0.0
+        npu_w = 0.0
+        source = "estimated_tdp"
+
+        # 1. Check hwmon / power*_input|power*_average sensors (microwatts -> watts)
+        for sensor_root, kind in (
+            (self.config.hwmon_sysfs_base, "hwmon"),
+            (self.config.drm_sysfs_base, "gpu"),
+            (self.config.accel_sysfs_base, "npu"),
+        ):
+            if not sensor_root.is_dir():
+                continue
+            for p_file in sorted(sensor_root.glob("**/power*_input")) + sorted(
+                sensor_root.glob("**/power*_average")
+            ):
+                try:
+                    uw = float(p_file.read_text(encoding="utf-8").strip())
+                    watts = uw / 1_000_000.0 if uw > 1000.0 else uw
+                    name_hint = ""
+                    name_path = p_file.parent / "name"
+                    if name_path.is_file():
+                        name_hint = name_path.read_text(encoding="utf-8").strip().lower()
+                    if kind == "gpu" or any(k in name_hint for k in ("amdgpu", "nvidia", "i915", "xe", "gpu")):
+                        gpu_w += watts
+                    elif kind == "npu" or any(k in name_hint for k in ("npu", "ivpu", "intel_vpu")):
+                        npu_w += watts
+                    elif cpu_w == 0.0:
+                        cpu_w += watts
+                    source = "hwmon_sysfs"
+                except (OSError, ValueError):
+                    continue
+
+        # 2. Check Intel RAPL energy_uj deltas (/sys/class/powercap/intel-rapl*)
+        if cpu_w == 0.0 and self.config.powercap_sysfs_base.is_dir():
+            now_mono = time.monotonic()
+            for zone in sorted(self.config.powercap_sysfs_base.glob("intel-rapl*")):
+                energy_file = zone / "energy_uj"
+                name_file = zone / "name"
+                if not energy_file.is_file():
+                    continue
+                try:
+                    cur_uj = int(energy_file.read_text(encoding="utf-8").strip())
+                    zone_name = name_file.read_text(encoding="utf-8").strip().lower() if name_file.is_file() else zone.name
+                except (OSError, ValueError):
+                    continue
+                key = str(zone)
+                prev = self._rapl_prev_uj.get(key)
+                self._rapl_prev_uj[key] = (cur_uj, now_mono)
+                if prev is not None and now_mono > prev[1] and cur_uj >= prev[0]:
+                    watts = (cur_uj - prev[0]) / 1_000_000.0 / (now_mono - prev[1])
+                    if "uncore" in zone_name or "gpu" in zone_name:
+                        gpu_w = max(gpu_w, watts)
+                    else:
+                        cpu_w += watts
+                    source = "rapl_sysfs"
+
+        # 3. Bounded CPU frequency/load fallback when RAPL is root-restricted
+        if cpu_w == 0.0:
+            freq_scale = (cpu_avg_freq_mhz / 2400.0) if cpu_avg_freq_mhz > 0 else 0.75
+            util_scale = min(1.0, max(0.15, load_1m / max(1, cpu_count)))
+            cpu_w = 5.0 + 18.0 * freq_scale * util_scale
+            if source == "estimated_tdp":
+                npu_w = npu_w or 0.0
+
+        total_w = cpu_w + gpu_w + npu_w
+        return AiPowerDrawSample(
+            cpu_power_w=round(cpu_w, 3),
+            gpu_power_w=round(gpu_w, 3),
+            npu_power_w=round(npu_w, 3),
+            total_power_w=round(total_w, 3),
+            source=source,
+        )
 
     def evaluate_cognitive_governor_feedback(
         self, sample: Optional[HardwareTelemetrySample] = None
@@ -748,6 +974,11 @@ class OtelHardwareCollector:
             psi_cpu.available and psi_cpu.some_avg10 >= self.config.psi_cpu_spike_avg10
         ) or load_1m >= (cpu_count * 0.90)
         inf_stats = self.get_inference_throughput_stats()
+        pwr = self.read_power_draw_watts(
+            cpu_avg_freq_mhz=avg_freq,
+            load_1m=load_1m,
+            cpu_count=cpu_count,
+        )
 
         sample = HardwareTelemetrySample(
             node_id=self.config.node_id,
@@ -784,6 +1015,21 @@ class OtelHardwareCollector:
             inference_tokens_per_sec=inf_stats["tokens_per_sec"],
             inference_total_tokens=inf_stats["total_tokens"],
             inference_sample_count=inf_stats["sample_count"],
+            ai_ttft_last_ms=inf_stats["ttft_last_ms"],
+            ai_ttft_p50_ms=inf_stats["ttft_p50_ms"],
+            ai_ttft_p95_ms=inf_stats["ttft_p95_ms"],
+            ai_ttft_p99_ms=inf_stats["ttft_p99_ms"],
+            ai_cpu_power_w=pwr.cpu_power_w,
+            ai_gpu_power_w=pwr.gpu_power_w,
+            ai_npu_power_w=pwr.npu_power_w,
+            ai_total_power_w=pwr.total_power_w,
+            ai_power_source=pwr.source,
+            model_cache_hits=inf_stats["model_cache_hits"],
+            model_cache_misses=inf_stats["model_cache_misses"],
+            model_cache_hit_ratio=inf_stats["model_cache_hit_ratio"],
+            model_cache_swaps=inf_stats["model_cache_swaps"],
+            model_active_models=inf_stats["model_active_models"],
+            model_resident_mb=inf_stats["model_resident_mb"],
         )
         with self._cache_lock:
             self._cached_sample = sample
@@ -858,6 +1104,10 @@ class OtelHardwareCollector:
             "inference_p99_ms": hw.inference_p99_ms,
             "inference_tokens_per_sec": hw.inference_tokens_per_sec,
             "inference_total_tokens": hw.inference_total_tokens,
+            "ai_ttft_p50_ms": hw.ai_ttft_p50_ms,
+            "ai_ttft_p99_ms": hw.ai_ttft_p99_ms,
+            "ai_total_power_w": hw.ai_total_power_w,
+            "model_cache_hit_ratio": hw.model_cache_hit_ratio,
         }
         if hw.hgbd_snapshot and hw.hgbd_snapshot.available:
             attrs["ring_mpmc_depth"] = hw.hgbd_snapshot.mpmc_depth
@@ -1301,6 +1551,91 @@ class OtelHardwareCollector:
             summary=(
                 f"Agent [{agent_id}] lifecycle {transition}"
                 + (f" ({reason})" if reason else "")
+            ),
+            hardware_sample=hw,
+            attributes=attrs,
+        )
+
+    def build_ai_inference_event(
+        self,
+        *,
+        model_id: str,
+        backend: str,
+        ttft_ms: float,
+        total_latency_ms: float,
+        tokens_generated: int,
+        cache_hit: bool = True,
+        swap_occurred: bool = False,
+        active_models: int = 1,
+        resident_mb: float = 0.0,
+        cpu_power_w: Optional[float] = None,
+        gpu_power_w: Optional[float] = None,
+        npu_power_w: Optional[float] = None,
+        traceparent: Optional[str] = None,
+        extra_attributes: Optional[Dict[str, Any]] = None,
+    ) -> OtelSinkEvent:
+        """Records live AI token/power/cache metrics and emits an OTel-compliant `ai_inference_event`."""
+        stats = self.record_ai_inference_telemetry(
+            ttft_ms=ttft_ms,
+            total_latency_ms=total_latency_ms,
+            tokens_generated=tokens_generated,
+            cache_hit=cache_hit,
+            swap_occurred=swap_occurred,
+            active_models=active_models,
+            resident_mb=resident_mb,
+            cpu_power_w=cpu_power_w,
+            gpu_power_w=gpu_power_w,
+            npu_power_w=npu_power_w,
+        )
+        hw = self.collect_hardware_sample(include_hgbd=False)
+        iso, now_ms, now_ns = _utc_now_parts()
+        trace_id = _new_trace_id()
+        span_id = _new_span_id()
+        resolved_traceparent = traceparent or f"00-{trace_id}-{span_id}-01"
+
+        tps_single = (
+            round((tokens_generated / max(total_latency_ms / 1000.0, 1e-6)), 2)
+            if tokens_generated > 0
+            else 0.0
+        )
+        attrs: Dict[str, Any] = {
+            "ai.model_id": str(model_id),
+            "ai.backend": str(backend),
+            "ai.ttft_ms": round(float(ttft_ms), 4),
+            "ai.total_latency_ms": round(float(total_latency_ms), 4),
+            "ai.tokens_generated": int(tokens_generated),
+            "ai.tokens_per_sec": tps_single,
+            "ai.rolling_tokens_per_sec": stats["tokens_per_sec"],
+            "ai.ttft_p99_ms": stats["ttft_p99_ms"],
+            "ai.cache_hit": bool(cache_hit),
+            "ai.cache_hit_ratio": stats["model_cache_hit_ratio"],
+            "ai.swap_occurred": bool(swap_occurred),
+            "ai.active_models": hw.model_active_models,
+            "ai.resident_mb": hw.model_resident_mb,
+            "ai.power_cpu_w": hw.ai_cpu_power_w,
+            "ai.power_gpu_w": hw.ai_gpu_power_w,
+            "ai.power_npu_w": hw.ai_npu_power_w,
+            "ai.power_total_w": hw.ai_total_power_w,
+        }
+        if extra_attributes:
+            attrs.update(extra_attributes)
+
+        severity = "WARN" if ttft_ms >= 250.0 or hw.is_thermal_throttled else "INFO"
+        return OtelSinkEvent(
+            event_id=str(uuid.uuid4()),
+            event_type=EVENT_AI_INFERENCE,
+            tenant_id=self.config.tenant_id,
+            node_id=self.config.node_id,
+            severity=severity,
+            timestamp_iso=iso,
+            timestamp_unix_ms=now_ms,
+            timestamp_unix_nano=now_ns,
+            trace_id=trace_id,
+            span_id=span_id,
+            traceparent=resolved_traceparent,
+            summary=(
+                f"AI inference [{model_id}@{backend}] ttft={ttft_ms:.2f}ms "
+                f"tps={tps_single:.1f} cache_hit={cache_hit} power={hw.ai_total_power_w:.2f}W"
             ),
             hardware_sample=hw,
             attributes=attrs,

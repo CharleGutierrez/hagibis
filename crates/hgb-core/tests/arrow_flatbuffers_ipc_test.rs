@@ -248,3 +248,51 @@ with PosixMmapArrowIpcRegion({path:?}, create=False) as reg:
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("PY_PARITY_OK:1.0000,0.8000,12,3.4000"), "{}", stdout);
 }
+
+#[test]
+fn test_mojo_multimodal_video_audio_zero_copy_rust_ffi() {
+    let dir = tempfile::tempdir().unwrap();
+    let shm_path = dir.path().join("rust_mm_arrow.shm");
+    let mut region = PosixMmapArrowIpcRegion::create(&shm_path, 4096, true).unwrap();
+    let mojo = MojoArrowIpcFfi::discover().expect("discover libhgb_mojo_arrow_ipc.so");
+
+    let out_dim = 16usize;
+    let init_bytes = mojo
+        .multimodal_ring_init(&mut region, 4, out_dim as i32)
+        .expect("init multimodal SHM ring");
+    assert!(init_bytes > 128);
+
+    // 4x4 RGB video frame (48 bytes) + 64-sample Float32 audio buffer
+    let rgb_pixels: Vec<u8> = (0..(4 * 4 * 3)).map(|i| ((i * 7 + 40) % 255) as u8).collect();
+    let pcm_audio: Vec<f32> = (0..64).map(|i| 0.35 * ((i as f32) * 0.25).sin()).collect();
+    let video_arr = ArrowArray::from_u8_vec(rgb_pixels, 0);
+    let audio_arr = ArrowArray::from_f32_vec(pcm_audio, 0);
+
+    let proto0 = vec![1.0f32 / (out_dim as f32).sqrt(); out_dim];
+    let proto1: Vec<f32> = (0..out_dim)
+        .map(|i| if i % 2 == 0 { 0.1 } else { -0.1 })
+        .collect();
+    let mut flat_protos = Vec::with_capacity(out_dim * 2);
+    flat_protos.extend(proto0);
+    flat_protos.extend(proto1);
+    let child_protos = ArrowArray::from_f32_vec(flat_protos, 0);
+    let proto_arr = ArrowArray::from_fixed_size_list_child(2, child_protos, 0);
+
+    mojo.multimodal_push_video_u8(&mut region, &video_arr, 4, 4, 3, 701)
+        .expect("push video frame zero-copy");
+    mojo.multimodal_push_audio_f32(&mut region, &audio_arr, 64, 1, 702)
+        .expect("push audio buffer zero-copy");
+
+    let routed = mojo
+        .multimodal_pop_npu_batch(&mut region, &proto_arr, 2, 8)
+        .expect("pop and NPU route multimodal batch");
+    assert_eq!(routed.len(), 2);
+    assert_eq!(routed[0].0, 701);
+    assert_eq!(routed[0].1, 1); // VIDEO RGB U8
+    assert_eq!(routed[0].3, 0); // aligns cleanly with proto0
+    assert!(routed[0].2 > 0.5);
+
+    assert_eq!(routed[1].0, 702);
+    assert_eq!(routed[1].1, 3); // AUDIO PCM F32
+    assert!((-1.0..=1.0).contains(&routed[1].2));
+}

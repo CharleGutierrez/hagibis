@@ -114,6 +114,21 @@ class TestResilienceBridge(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_shadow_chaos_resilience_self_patching(self) -> None:
+        import tempfile
+        from docs.masterclass.ch8_chaos_injector import ShadowResilienceDaemon
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            policy_file = Path(tmpdir) / "resilience_policy.json"
+            daemon = ShadowResilienceDaemon(workspace_root=_REPO_ROOT, policy_path=policy_file)
+            reports = daemon.run_daemon(max_cycles=2, interval_secs=0.01)
+            self.assertEqual(len(reports), 2)
+            self.assertTrue(reports[-1]["healthy"])
+            self.assertTrue(reports[-1]["resilience_policy_self_patched"])
+            self.assertEqual(reports[-1]["patch_generation"], 3)
+            self.assertEqual(reports[-1]["injection_vectors_blocked"], 3)
+            self.assertTrue(policy_file.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

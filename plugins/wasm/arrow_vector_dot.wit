@@ -1,0 +1,14 @@
+package hagibis:arrow-vector-dot@0.1.0;
+
+/// Zero-copy Apache Arrow SIMD tensor plugin for agentic execution
+interface tensor-ops {
+    /// Compute dot product between Apache Arrow columns 0 and 1 without copying vectors into Wasm heap
+    arrow-dot: func(dim: s32) -> f32;
+
+    /// Scale column 0 by alpha and write result zero-copy into output column 2; returns sum of scaled elements
+    arrow-scale-into: func(dim: s32, alpha: f32) -> f32;
+}
+
+world arrow-vector-dot {
+    export tensor-ops;
+}

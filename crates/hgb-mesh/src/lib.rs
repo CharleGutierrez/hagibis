@@ -189,6 +189,14 @@ pub use federated_privacy::{
     HGB_PRIVACY_BINARY_MAGIC, HGB_PRIVACY_BINARY_VERSION, MAX_RDP_ORDER, MERSENNE_P, MIN_RDP_ORDER,
 };
 
+pub mod holographic_spiffe_mesh;
+pub use holographic_spiffe_mesh::{
+    ConsensusProposalOutcome, HolographicMeshCluster, HolographicSyncIngestReceipt,
+    HolographicVectorSyncPacket, IdleNodeOffloadPlan, MeshAgentMember, MtlsHandshakeReceipt,
+    OffloadComputeRequest, PeerLivenessState, PeerRuntimeKind, SpiffeTrustAuthority, WorkloadSvid,
+    DEFAULT_SPIFFE_TRUST_DOMAIN,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

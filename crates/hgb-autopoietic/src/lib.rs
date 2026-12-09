@@ -20,6 +20,7 @@ pub mod enterprise_compliance_governor;
 pub mod pq_dilithium;
 pub mod zk_semantic_equivalence;
 pub mod state_transition_provenance;
+pub mod agentic_tool_loop;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -98,6 +99,10 @@ pub use state_transition_provenance::{
     StateProvenanceError, StateTransitionProof, TelemetryCircuitEvaluation,
     TelemetryHealthObservation, TelemetryTripCriteria, VerifiedRollbackReport,
     DEFAULT_AUTOPOIETIC_PROVENANCE_DIR, GENESIS_TRANSITION_HASH,
+};
+pub use agentic_tool_loop::{
+    enforce_unslop_guard, AgentToolStepReceipt, AgentToolStepSpec, AgenticToolLoopTrace,
+    SecureAgenticToolRunner, UnslopSecurityVerdict,
 };
 
 /// Zero-Downtime Binary Hot-Swapper using atomic symlinks & connection draining
@@ -503,3 +508,9 @@ mod tests {
         assert_eq!(swapper.connection_count(), 0);
     }
 }
+
+pub mod recursive_self_rewriter;
+pub use recursive_self_rewriter::{
+    ingest_otel_telemetry_jsonl, BottleneckOptimizationKind, MojoAstWeightEvalReceipt,
+    OtelHardwareTelemetrySample, RecursiveAstSelfRewriter, SelfRewriteCycleReceipt,
+};

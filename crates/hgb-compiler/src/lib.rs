@@ -16,6 +16,7 @@ pub mod formal_verification;
 pub mod neural_symbolic_verifier;
 pub mod ast_neural_rewriter;
 pub mod intent_to_wit_compiler;
+pub mod agent_graph_compiler;
 pub mod unslop_sanitizer;
 pub mod zeroslop_mutation_cache;
 
@@ -34,6 +35,10 @@ pub use intent_to_wit_compiler::{
     IntentParamSpec, IntentRecordField, IntentRecordSpec, IntentToWitCompiler,
     IntentToWitConfig, IntentWasmVal, MojoBuildStatus, ParsedIntentSpec,
     WitVerificationSummary, WitVerifiedFunctionSummary, WitValueType,
+};
+pub use agent_graph_compiler::{
+    AgentCapabilityClass, AgentDagEdge, AgentDagNodeSpec, AgentGraphCompileRequest,
+    AgentGraphCompiler, CompiledAgentGraph, CompiledAgentNodeArtifact,
 };
 pub use neural_symbolic_verifier::*;
 pub use ast_neural_rewriter::{

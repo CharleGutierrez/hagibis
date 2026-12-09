@@ -627,6 +627,51 @@ impl McpToolSynthesizer {
         self.synthesize_from_gap(&gap)
     }
 
+    /// Zero-shot tool synthesis -> `.capabilities.json` emission -> optional `scripts/build-wasm-kernel.sh`
+    /// build hook -> hot-load directly into [`hgb_core::agentic_wasm_runner::AgenticWasmPluginRunner`].
+    pub fn synthesize_and_load_into_sandbox(
+        &self,
+        gap: &ToolGap,
+        capabilities: hgb_core::agentic_wasm_runner::PluginCapabilityManifest,
+        sandbox_runner: Option<&hgb_core::agentic_wasm_runner::AgenticWasmPluginRunner>,
+        run_build_script_workspace: Option<&Path>,
+    ) -> Result<(SynthesizedToolReceipt, PathBuf, Option<bool>)> {
+        let receipt = self.synthesize_from_gap(gap)?;
+        let cap_path = self
+            .plugins_dir
+            .join(format!("{}.capabilities.json", receipt.wit_interface));
+        let cap_json = serde_json::to_string_pretty(&capabilities)
+            .map_err(|e| HgbError::Serialization(e.to_string()))?;
+        fs::write(&cap_path, cap_json)?;
+
+        let mut build_ok = None;
+        if let Some(ws) = run_build_script_workspace {
+            let script = ws.join("scripts").join("build-wasm-kernel.sh");
+            if script.exists() {
+                let out = std::process::Command::new("bash")
+                    .arg(&script)
+                    .arg("--all")
+                    .current_dir(ws)
+                    .output()?;
+                build_ok = Some(out.status.success());
+            }
+        }
+
+        if let Some(runner) = sandbox_runner {
+            let wasm_bytes = fs::read(&receipt.artifacts.wasm_path)?;
+            let wit_source = fs::read_to_string(&receipt.artifacts.wit_path).ok();
+            let _ = runner.register_plugin_bytes(
+                &receipt.tool_name,
+                receipt.artifacts.wasm_path.clone(),
+                &wasm_bytes,
+                capabilities,
+                wit_source,
+            )?;
+        }
+
+        Ok((receipt, cap_path, build_ok))
+    }
+
     /// List all currently synthesized tools in the registry
     pub fn list_synthesized_tools(&self) -> Vec<DynamicSkillTool> {
         self.registry

@@ -26,6 +26,7 @@ pub mod mojo_accelerator_bridge;
 pub mod shm_spsc_mojo_ffi;
 pub mod omniroute_router;
 pub mod predictive_pgo_router;
+pub mod model_hotswap;
 
 pub use error::{NpuRouterError, Result};
 pub use mojo_accelerator_bridge::*;
@@ -112,6 +113,11 @@ pub use predictive_pgo_router::{
     PgoBoltPolicyDecision, PgoBoltSchedulingAction, PredictiveNpuWeights,
     PredictivePgoAdvisorAdvice, PredictivePgoRouter, PredictivePgoWorkloadModel,
     PredictiveTelemetrySample,
+};
+pub use model_hotswap::{
+    evaluate_governor_hotswap_step, HotSwapConfig, HotSwapDecision, HotSwapReceipt,
+    HotSwapTelemetryInput, LoadedModelSlot, ModelHotSwapManager, ModelHotSwapMetrics,
+    PinnedModelLease,
 };
 
 #[cfg(test)]

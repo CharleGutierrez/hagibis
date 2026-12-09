@@ -153,7 +153,31 @@ pub struct CockpitWasmState {
     pub office_wit_validated: bool,
     pub office_last_latency_ms: f64,
 
+    // Panel 6: Agent Swarm, NPU Resource Allocation & Token/Cost Budget Guardrails
+    pub agent_swarm: Vec<AgentSwarmEntry>,
+    pub swarm_total_tokens_used: u64,
+    pub swarm_total_token_budget: u64,
+    pub swarm_total_cost_usd: f64,
+    pub swarm_total_cost_budget_usd: f64,
+    pub swarm_budget_guardrail_state: String,
+    pub swarm_npu_allocated_pct: f64,
+    pub swarm_npu_reserved_pct: f64,
+
     pub last_rendered_html: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentSwarmEntry {
+    pub agent_id: String,
+    pub spiffe_id: String,
+    pub status: String,
+    pub npu_alloc_pct: f64,
+    pub tokens_used: u64,
+    pub token_budget: u64,
+    pub cost_usd: f64,
+    pub cost_budget_usd: f64,
+    pub hot_swapped_plugins: u64,
+    pub deadlock_score: f64,
 }
 
 impl Default for CockpitWasmState {
@@ -322,6 +346,40 @@ impl CockpitWasmState {
             office_last_protocol_uri: "ms-word:ofe|u|ready".to_string(),
             office_wit_validated: true,
             office_last_latency_ms: 0.0,
+
+            agent_swarm: vec![
+                AgentSwarmEntry {
+                    agent_id: "planner-root-0".to_string(),
+                    spiffe_id: "spiffe://hagibis.mesh/ns/prod/sa/planner-root-0".to_string(),
+                    status: "RUNNING".to_string(),
+                    npu_alloc_pct: 42.0,
+                    tokens_used: 18_400,
+                    token_budget: 150_000,
+                    cost_usd: 0.92,
+                    cost_budget_usd: 15.0,
+                    hot_swapped_plugins: 1,
+                    deadlock_score: 0.02,
+                },
+                AgentSwarmEntry {
+                    agent_id: "wasm-tool-worker-1".to_string(),
+                    spiffe_id: "spiffe://hagibis.mesh/ns/prod/sa/wasm-tool-worker-1".to_string(),
+                    status: "RUNNING".to_string(),
+                    npu_alloc_pct: 20.0,
+                    tokens_used: 9_600,
+                    token_budget: 100_000,
+                    cost_usd: 0.48,
+                    cost_budget_usd: 10.0,
+                    hot_swapped_plugins: 2,
+                    deadlock_score: 0.04,
+                },
+            ],
+            swarm_total_tokens_used: 28_000,
+            swarm_total_token_budget: 250_000,
+            swarm_total_cost_usd: 1.40,
+            swarm_total_cost_budget_usd: 25.0,
+            swarm_budget_guardrail_state: "NOMINAL".to_string(),
+            swarm_npu_allocated_pct: 62.0,
+            swarm_npu_reserved_pct: 10.0,
 
             last_rendered_html: String::new(),
         }
@@ -758,6 +816,9 @@ impl CockpitWasmState {
                 self.office_last_latency_ms = lat;
             }
         }
+
+        // Agent swarm, NPU allocation & token/cost budget guardrails
+        self.ingest_agent_swarm_and_budgets(val);
     }
 
     fn ingest_lookahead_forecast(&mut self, fc: &JsonValue) {
@@ -804,6 +865,109 @@ impl CockpitWasmState {
         let x_err = self.lookahead_spike_prob_500ms.clamp(0.0, 1.0);
         let y_ctrl = ((self.npu_clock_gate_pct / 100.0) * 0.8 + self.pid_output * 0.2).clamp(-1.0, 1.0);
         push_pair_capped(&mut self.hysteresis_trail, (x_err, y_ctrl), MAX_TRAIL_LEN);
+    }
+
+    fn ingest_agent_swarm_and_budgets(&mut self, val: &JsonValue) {
+        let swarm_arr = val
+            .get("agent_swarm")
+            .and_then(JsonValue::as_array)
+            .or_else(|| {
+                val.get("swarm")
+                    .and_then(|s| s.get("agents"))
+                    .and_then(JsonValue::as_array)
+            });
+        if let Some(entries) = swarm_arr {
+            self.agent_swarm.clear();
+            let mut sum_tokens: u64 = 0;
+            let mut sum_token_budget: u64 = 0;
+            let mut sum_cost = 0.0;
+            let mut sum_cost_budget = 0.0;
+            let mut sum_npu = 0.0;
+            for item in entries {
+                let agent_id = item
+                    .get_str("agent_id")
+                    .unwrap_or("agent-anon")
+                    .to_string();
+                let spiffe_id = item
+                    .get_str("spiffe_id")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("spiffe://hagibis.mesh/ns/default/sa/{}", agent_id));
+                let status = item.get_str("status").unwrap_or("RUNNING").to_string();
+                let npu_alloc_pct = item.get_f64("npu_alloc_pct").unwrap_or(0.0).clamp(0.0, 100.0);
+                let tokens_used = item.get_u64("tokens_used").unwrap_or(0);
+                let token_budget = item.get_u64("token_budget").unwrap_or(50_000).max(1);
+                let cost_usd = item.get_f64("cost_usd").unwrap_or(0.0).max(0.0);
+                let cost_budget_usd = item.get_f64("cost_budget_usd").unwrap_or(5.0).max(0.01);
+                let hot_swapped_plugins = item.get_u64("hot_swapped_plugins").unwrap_or(0);
+                let deadlock_score = item.get_f64("deadlock_score").unwrap_or(0.0).clamp(0.0, 1.0);
+                sum_tokens = sum_tokens.saturating_add(tokens_used);
+                sum_token_budget = sum_token_budget.saturating_add(token_budget);
+                sum_cost += cost_usd;
+                sum_cost_budget += cost_budget_usd;
+                sum_npu += npu_alloc_pct;
+                self.agent_swarm.push(AgentSwarmEntry {
+                    agent_id,
+                    spiffe_id,
+                    status,
+                    npu_alloc_pct,
+                    tokens_used,
+                    token_budget,
+                    cost_usd,
+                    cost_budget_usd,
+                    hot_swapped_plugins,
+                    deadlock_score,
+                });
+            }
+            self.swarm_total_tokens_used = sum_tokens;
+            self.swarm_total_token_budget = sum_token_budget.max(1);
+            self.swarm_total_cost_usd = sum_cost;
+            self.swarm_total_cost_budget_usd = sum_cost_budget.max(0.01);
+            self.swarm_npu_allocated_pct = sum_npu.clamp(0.0, 100.0);
+        }
+
+        let guard = val
+            .get("swarm_guardrails")
+            .or_else(|| val.get("budget_guardrails"))
+            .or_else(|| val.get("token_budget"));
+        if let Some(g) = guard {
+            if let Some(t) = g.get_u64("tokens_used").or_else(|| g.get_u64("total_tokens_used")) {
+                self.swarm_total_tokens_used = t;
+            }
+            if let Some(tb) = g.get_u64("token_budget").or_else(|| g.get_u64("total_token_budget")) {
+                self.swarm_total_token_budget = tb.max(1);
+            }
+            if let Some(c) = g.get_f64("cost_usd").or_else(|| g.get_f64("total_cost_usd")) {
+                self.swarm_total_cost_usd = c.max(0.0);
+            }
+            if let Some(cb) = g.get_f64("cost_budget_usd").or_else(|| g.get_f64("total_cost_budget_usd")) {
+                self.swarm_total_cost_budget_usd = cb.max(0.01);
+            }
+            if let Some(na) = g.get_f64("npu_allocated_pct") {
+                self.swarm_npu_allocated_pct = na.clamp(0.0, 100.0);
+            }
+            if let Some(nr) = g.get_f64("npu_reserved_pct") {
+                self.swarm_npu_reserved_pct = nr.clamp(0.0, 100.0);
+            }
+            if let Some(st) = g.get_str("guardrail_state").or_else(|| g.get_str("state")) {
+                self.swarm_budget_guardrail_state = st.to_string();
+                return;
+            }
+        }
+
+        if swarm_arr.is_some() || guard.is_some() {
+            let tok_ratio = self.swarm_total_tokens_used as f64
+                / self.swarm_total_token_budget.max(1) as f64;
+            let cost_ratio =
+                self.swarm_total_cost_usd / self.swarm_total_cost_budget_usd.max(0.01);
+            let max_ratio = tok_ratio.max(cost_ratio);
+            self.swarm_budget_guardrail_state = if max_ratio >= 0.95 {
+                "HARD_STOP_GUARDED".to_string()
+            } else if max_ratio >= 0.80 {
+                "THROTTLING".to_string()
+            } else {
+                "NOMINAL".to_string()
+            };
+        }
     }
 
     fn rebuild_mesh_edges_from_nodes(&mut self) {
@@ -919,6 +1083,7 @@ impl CockpitWasmState {
         self.render_microvm_canary_panel(out);
         self.render_pid_hysteresis_panel(out);
         self.render_office365_panel(out);
+        self.render_agent_swarm_panel(out);
         out.push_str("</div>\n</div>\n");
     }
 
@@ -1286,6 +1451,168 @@ impl CockpitWasmState {
             uri = escape_html(&self.office_last_protocol_uri),
         );
         out.push_str("</section>\n");
+    }
+
+    fn render_agent_swarm_panel(&self, out: &mut String) {
+        let state_badge = match self.swarm_budget_guardrail_state.as_str() {
+            "HARD_STOP_GUARDED" | "TRIPPED" => "badge-crit",
+            "THROTTLING" | "WARN" => "badge-warn",
+            _ => "badge-ok",
+        };
+        let tok_pct = ((self.swarm_total_tokens_used as f64
+            / self.swarm_total_token_budget.max(1) as f64)
+            * 100.0)
+            .clamp(0.0, 100.0);
+        let cost_pct = ((self.swarm_total_cost_usd
+            / self.swarm_total_cost_budget_usd.max(0.01))
+            * 100.0)
+            .clamp(0.0, 100.0);
+        let alloc_pct = self.swarm_npu_allocated_pct.clamp(0.0, 100.0);
+        let reserved_pct = self
+            .swarm_npu_reserved_pct
+            .clamp(0.0, (100.0 - alloc_pct).max(0.0));
+        let headroom_pct = (100.0 - alloc_pct - reserved_pct).clamp(0.0, 100.0);
+
+        let bar_w = 240.0;
+        let alloc_w = (alloc_pct / 100.0) * bar_w;
+        let reserved_w = (reserved_pct / 100.0) * bar_w;
+        let tok_w = (tok_pct / 100.0) * bar_w;
+        let cost_w = (cost_pct / 100.0) * bar_w;
+        let warn_x = 95.0 + 0.80 * bar_w;
+        let hard_x = 95.0 + 0.95 * bar_w;
+
+        let _ = write!(
+            out,
+            "<section class=\"panel\" id=\"panel-agent-swarm\">\n\
+            <div class=\"panel-hd\">\
+            <span class=\"panel-title\">6. AGENT SWARM · NPU ALLOC · TOKEN/COST GUARDRAILS</span>\
+            <span class=\"badge {sb}\">{st}</span>\
+            </div>\n\
+            <svg class=\"chart\" viewBox=\"0 0 360 116\">\n\
+            <rect x=\"4\" y=\"4\" width=\"352\" height=\"108\" rx=\"4\" fill=\"#070c16\" stroke=\"#1a2538\"/>\n\
+            <text x=\"12\" y=\"28\" class=\"svg-lbl\" fill=\"#94a3b8\">NPU ALLOC {npu:.0}%</text>\n\
+            <rect x=\"95\" y=\"16\" width=\"{bw:.1}\" height=\"16\" rx=\"3\" fill=\"#111c2d\"/>\n\
+            <rect x=\"95\" y=\"16\" width=\"{aw:.1}\" height=\"16\" rx=\"3\" fill=\"#22d3ee\"/>\n\
+            <rect x=\"{rx:.1}\" y=\"16\" width=\"{rw:.1}\" height=\"16\" fill=\"#a78bfa\"/>\n\
+            <text x=\"12\" y=\"58\" class=\"svg-lbl\" fill=\"#94a3b8\">TOKENS {tp:.1}%</text>\n\
+            <rect x=\"95\" y=\"46\" width=\"{bw:.1}\" height=\"16\" rx=\"3\" fill=\"#111c2d\"/>\n\
+            <rect x=\"95\" y=\"46\" width=\"{tw:.1}\" height=\"16\" rx=\"3\" fill=\"#34d399\"/>\n\
+            <text x=\"12\" y=\"88\" class=\"svg-lbl\" fill=\"#94a3b8\">COST ${cu:.2}</text>\n\
+            <rect x=\"95\" y=\"76\" width=\"{bw:.1}\" height=\"16\" rx=\"3\" fill=\"#111c2d\"/>\n\
+            <rect x=\"95\" y=\"76\" width=\"{cw:.1}\" height=\"16\" rx=\"3\" fill=\"#fbbf24\"/>\n\
+            <line x1=\"{wx:.1}\" y1=\"42\" x2=\"{wx:.1}\" y2=\"96\" stroke=\"#f59e0b\" stroke-width=\"1.2\" stroke-dasharray=\"3,2\"/>\n\
+            <line x1=\"{hx:.1}\" y1=\"42\" x2=\"{hx:.1}\" y2=\"96\" stroke=\"#fb7185\" stroke-width=\"1.5\"/>\n\
+            <text x=\"344\" y=\"107\" text-anchor=\"end\" class=\"svg-lbl\" fill=\"#94a3b8\">headroom {hr:.0}% · 80%/95% guardrails</text>\n\
+            </svg>\n\
+            <div class=\"kv-row\">\
+            <div class=\"kv\"><span>Agents</span><b>{n}</b></div>\
+            <div class=\"kv\"><span>Tokens</span><b>{tu}/{tb}</b></div>\
+            <div class=\"kv\"><span>Budget</span><b>${cu:.2}/${cb:.2}</b></div>\
+            </div>\n<div class=\"chips\">\n",
+            sb = state_badge,
+            st = escape_html(&self.swarm_budget_guardrail_state),
+            npu = alloc_pct,
+            bw = bar_w,
+            aw = alloc_w,
+            rx = 95.0 + alloc_w,
+            rw = reserved_w,
+            tp = tok_pct,
+            tw = tok_w,
+            cu = self.swarm_total_cost_usd,
+            cw = cost_w,
+            wx = warn_x,
+            hx = hard_x,
+            hr = headroom_pct,
+            n = self.agent_swarm.len(),
+            tu = self.swarm_total_tokens_used,
+            tb = self.swarm_total_token_budget,
+            cb = self.swarm_total_cost_budget_usd,
+        );
+
+        for agent in self.agent_swarm.iter().take(6) {
+            let short_spiffe = agent
+                .spiffe_id
+                .rsplit('/')
+                .next()
+                .unwrap_or(&agent.agent_id);
+            let _ = write!(
+                out,
+                "<span class=\"chip\">{id} ({sp}) · {st} · NPU {npu:.0}% · tok {tu}/{tb} · ${cu:.2} · dl {dl:.2}</span>",
+                id = escape_html(&agent.agent_id),
+                sp = escape_html(short_spiffe),
+                st = escape_html(&agent.status),
+                npu = agent.npu_alloc_pct,
+                tu = agent.tokens_used,
+                tb = agent.token_budget,
+                cu = agent.cost_usd,
+                dl = agent.deadlock_score,
+            );
+        }
+        out.push_str("</div>\n</section>\n");
+    }
+}
+
+#[cfg(test)]
+mod agent_swarm_panel_tests {
+    use super::*;
+
+    #[test]
+    fn test_agent_swarm_npu_and_budget_guardrail_panel_under_10ms() {
+        let mut st = CockpitWasmState::new();
+        let payload = r#"{
+            "agent_swarm": [
+                {
+                    "agent_id": "orchestrator-alpha",
+                    "spiffe_id": "spiffe://hagibis.mesh/ns/edge/sa/orchestrator-alpha",
+                    "status": "RUNNING",
+                    "npu_alloc_pct": 48.0,
+                    "tokens_used": 95000,
+                    "token_budget": 100000,
+                    "cost_usd": 4.90,
+                    "cost_budget_usd": 5.00,
+                    "hot_swapped_plugins": 3,
+                    "deadlock_score": 0.05
+                },
+                {
+                    "agent_id": "tool-synthesizer-beta",
+                    "spiffe_id": "spiffe://hagibis.mesh/ns/edge/sa/tool-synthesizer-beta",
+                    "status": "THROTTLED",
+                    "npu_alloc_pct": 24.0,
+                    "tokens_used": 45000,
+                    "token_budget": 50000,
+                    "cost_usd": 2.10,
+                    "cost_budget_usd": 2.50,
+                    "hot_swapped_plugins": 2,
+                    "deadlock_score": 0.12
+                }
+            ],
+            "swarm_guardrails": {
+                "npu_reserved_pct": 12.0
+            }
+        }"#;
+        st.ingest_json(payload).expect("ingest swarm");
+        assert_eq!(st.agent_swarm.len(), 2);
+        assert_eq!(st.swarm_total_tokens_used, 140_000);
+        assert_eq!(st.swarm_total_token_budget, 150_000);
+        assert!((st.swarm_npu_allocated_pct - 72.0).abs() < 1e-6);
+        assert_eq!(st.swarm_budget_guardrail_state, "THROTTLING");
+
+        // Escalate to >=95% guardrail breach
+        st.ingest_json(r#"{"budget_guardrails":{"cost_usd":7.40,"cost_budget_usd":7.50}}"#)
+            .expect("ingest guardrail breach");
+        assert_eq!(st.swarm_budget_guardrail_state, "HARD_STOP_GUARDED");
+
+        let mut buf = String::with_capacity(32_768);
+        let t0 = std::time::Instant::now();
+        for _ in 0..100 {
+            st.render_dashboard_into(&mut buf);
+        }
+        let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 100.0;
+        assert!(avg_ms < 10.0, "cockpit render exceeded 10ms SLA: {:.3}ms", avg_ms);
+        assert!(buf.contains("id=\"panel-agent-swarm\""));
+        assert!(buf.contains("HARD_STOP_GUARDED"));
+        assert!(buf.contains("orchestrator-alpha"));
+        assert!(buf.contains("NPU 48%"));
     }
 }
 

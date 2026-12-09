@@ -1,0 +1,9 @@
+{
+  "allowed_read_paths": [],
+  "allowed_write_paths": [],
+  "allowed_network_hosts": [],
+  "fuel_limit": 2000000,
+  "max_memory_bytes": 4194304,
+  "allow_arrow_zero_copy": true,
+  "allow_arrow_write": true
+}
