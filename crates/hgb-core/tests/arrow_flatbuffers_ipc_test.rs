@@ -296,3 +296,92 @@ fn test_mojo_multimodal_video_audio_zero_copy_rust_ffi() {
     assert_eq!(routed[1].1, 3); // AUDIO PCM F32
     assert!((-1.0..=1.0).contains(&routed[1].2));
 }
+
+#[test]
+fn test_mojo_arrow_flatbuffers_boundary_and_alignment_safety() {
+    use std::ffi::CString;
+    let mojo = MojoArrowIpcFfi::discover().expect("discover libhgb_mojo_arrow_ipc.so");
+    let lib_cstr = CString::new(mojo.lib_path().to_string_lossy().as_ref()).unwrap();
+    let handle = unsafe { libc::dlopen(lib_cstr.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    assert!(!handle.is_null());
+
+    type FlatbufSumFn = unsafe extern "C" fn(*const u8, i32, *mut f64) -> i32;
+    type DequantDotFn =
+        unsafe extern "C" fn(*const ArrowArray, *const f32, *const f32, *mut f64, i32) -> i32;
+    type RingPushFn = unsafe extern "C" fn(*mut u8, *const ArrowArray, u64) -> i32;
+
+    let sym_fb: FlatbufSumFn = unsafe {
+        let p = libc::dlsym(handle, c"hgb_mojo_flatbuf_verify_and_sum_f32".as_ptr());
+        assert!(!p.is_null());
+        std::mem::transmute_copy(&p)
+    };
+    let sym_dot: DequantDotFn = unsafe {
+        let p = libc::dlsym(handle, c"hgb_mojo_arrow_int8_dequant_dot".as_ptr());
+        assert!(!p.is_null());
+        std::mem::transmute_copy(&p)
+    };
+    let sym_push: RingPushFn = unsafe {
+        let p = libc::dlsym(handle, c"hgb_mojo_arrow_ring_push_f32".as_ptr());
+        assert!(!p.is_null());
+        std::mem::transmute_copy(&p)
+    };
+
+    let env = AstVectorEnvelope {
+        symbol_name: "align_test".to_string(),
+        file_path: "ffi.rs".to_string(),
+        dim: 4,
+        num_vectors: 1,
+        vectors: vec![1.0, 2.0, 3.0, 4.0],
+        flags: 1,
+        timestamp_ns: 99,
+        frame_kind: HGB_FRAME_KIND_AST_VECTOR,
+    };
+    let fb = build_ast_vector_envelope(&env).unwrap();
+
+    // Unaligned out_sum pointer (+1 byte offset) must return -14 safely
+    let mut raw_f64_buf = [0u8; 32];
+    let aligned_addr = (raw_f64_buf.as_mut_ptr() as usize + 7) & !7;
+    let misaligned_out = (aligned_addr + 1) as *mut f64;
+    let rc_fb = unsafe { sym_fb(fb.as_ptr(), fb.len() as i32, misaligned_out) };
+    assert_eq!(rc_fb, -14, "misaligned out_sum must be rejected with -14");
+
+    // Misaligned scales pointer (+1 byte offset) must return -14 safely
+    let weights = ArrowArray::from_i8_vec(vec![1, 2, 3, 4], 0);
+    let mut raw_scales = [0u8; 64];
+    let scales_aligned = (raw_scales.as_mut_ptr() as usize + 15) & !15;
+    let scales_misaligned = (scales_aligned + 1) as *const f32;
+    let inputs = [1.0f32; 4];
+    let mut out_dot = 0.0f64;
+    let rc_dot = unsafe { sym_dot(&weights, scales_misaligned, inputs.as_ptr(), &mut out_dot, 4) };
+    assert_eq!(rc_dot, -14, "misaligned scales pointer must be rejected with -14");
+
+    // NaN audio buffer in multimodal push must reject without mutating ring head
+    let dir = tempfile::tempdir().unwrap();
+    let shm_path = dir.path().join("rust_mm_nan.shm");
+    let mut region = PosixMmapArrowIpcRegion::create(&shm_path, 4096, true).unwrap();
+    mojo.multimodal_ring_init(&mut region, 4, 8).unwrap();
+    let bad_pcm = ArrowArray::from_f32_vec(vec![0.1, f32::NAN, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7], 0);
+    assert!(mojo.multimodal_push_audio_f32(&mut region, &bad_pcm, 8, 1, 1).is_err());
+
+    // Corrupted ring cursor (head < tail) must return -12 on push_f32
+    let mut aligned_ring = vec![0u8; 4096 + 64];
+    let ring_off = (64 - (aligned_ring.as_ptr() as usize & 63)) & 63;
+    let ring_ptr = unsafe { aligned_ring.as_mut_ptr().add(ring_off) };
+    // Initialize standard ring using Mojo symbol
+    type RingInitFn = unsafe extern "C" fn(*mut u8, i64, i32, i32) -> i32;
+    let sym_init: RingInitFn = unsafe {
+        let p = libc::dlsym(handle, c"hgb_mojo_arrow_ring_init".as_ptr());
+        assert!(!p.is_null());
+        std::mem::transmute_copy(&p)
+    };
+    assert!(unsafe { sym_init(ring_ptr, 4096, 4, 4) } > 0);
+    // Corrupt tail = 5 while head = 0
+    unsafe {
+        std::ptr::write_unaligned(ring_ptr.add(96) as *mut u64, 5);
+    }
+    let src_arr = ArrowArray::from_f32_vec(vec![1.0, 2.0, 3.0, 4.0], 0);
+    let rc_push = unsafe { sym_push(ring_ptr, &src_arr, 1) };
+    assert_eq!(rc_push, -12, "corrupted head < tail cursor must return -12");
+
+    unsafe { libc::dlclose(handle) };
+}

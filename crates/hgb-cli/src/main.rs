@@ -355,6 +355,181 @@ pub enum EdgeSubcommand {
     },
 }
 
+#[derive(Subcommand, Debug, Clone)]
+pub enum AgentSubcommand {
+    /// Run an autonomous agent from a declarative manifest (.json, .toml, .yaml) or prompt
+    Run {
+        /// Path to declarative agent manifest (.json, .toml, or .yaml)
+        #[arg(short = 'f', long)]
+        manifest: Option<PathBuf>,
+        /// Optional prompt override (required if --manifest is omitted)
+        #[arg(short, long)]
+        prompt: Option<String>,
+        /// Positional prompt fallback when running `hgb agent run "<prompt>"`
+        #[arg(value_name = "PROMPT")]
+        positional_prompt: Option<String>,
+        /// Maximum execution turns
+        #[arg(short, long)]
+        turns: Option<usize>,
+        /// Optional model override
+        #[arg(short, long)]
+        model: Option<String>,
+        /// Execute preflight pipeline locally without contacting daemon
+        #[arg(long, default_value_t = false)]
+        local: bool,
+        /// Dispatch persistently in daemon background and return a job ID immediately
+        #[arg(long, alias = "background", default_value_t = false)]
+        detach: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum SandboxSubcommand {
+    /// Execute code inside verified eBPF + Firecracker/Landlock MicroVM sandbox
+    Exec {
+        /// Inline code or shell command to execute
+        #[arg(short, long)]
+        code: Option<String>,
+        /// Positional code/command fallback for `hgb sandbox exec "<cmd>"`
+        #[arg(value_name = "CMD")]
+        positional: Option<String>,
+        /// Execution language (bash, python, rust)
+        #[arg(short, long, default_value = "bash")]
+        lang: String,
+        /// Optional .patch file to apply inside ephemeral sandbox
+        #[arg(long)]
+        patch: Option<PathBuf>,
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum AgySubcommand {
+    /// Inspect Antigravity CLI -> Hagibis bridge capabilities and library availability
+    Map {
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Route query or float vector via Mojo NPU tensor router & Arrow/FlatBuffers envelope
+    #[command(name = "route-npu")]
+    RouteNpu {
+        #[arg(short, long)]
+        query: String,
+        #[arg(short, long)]
+        vector: Option<String>,
+        #[arg(short, long, default_value_t = 128)]
+        dim: usize,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Scan or invoke Wasm plugins (plugins/wasm/) with zero-copy Arrow & eBPF verification
+    Wasm {
+        #[arg(long, default_value_t = false)]
+        list: bool,
+        #[arg(short, long, default_value = "arrow_vector_dot")]
+        plugin: String,
+        #[arg(short, long)]
+        function: Option<String>,
+        #[arg(short, long)]
+        args: Option<String>,
+        #[arg(short, long)]
+        vector: Option<String>,
+        #[arg(long, default_value_t = false)]
+        no_ebpf: bool,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Sanitize LLM output or patch via scripts/unslop_sanitize.py
+    Sanitize {
+        #[arg(short, long)]
+        input: Option<PathBuf>,
+        #[arg(short, long)]
+        code: Option<String>,
+        #[arg(short, long, default_value = "auto")]
+        mode: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Inspect or compact AST/vector indices via scripts/vector-ast-compaction.sh & Mojo SIMD
+    Compact {
+        #[arg(long, default_value_t = false)]
+        check: bool,
+        #[arg(long, default_value_t = false)]
+        compact: bool,
+        #[arg(long, default_value_t = false)]
+        verify_provenance: bool,
+        #[arg(long)]
+        dataset: Option<PathBuf>,
+        #[arg(long)]
+        sqlite: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Execute payload inside verified eBPF + Firecracker/Landlock MicroVM orchestrator
+    #[command(name = "sandbox-exec")]
+    SandboxExec {
+        #[arg(short, long)]
+        code: String,
+        #[arg(short, long, default_value = "bash")]
+        lang: String,
+        #[arg(long)]
+        patch: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Execute a declarative Antigravity workflow manifest (.json, .toml, .yaml)
+    #[command(name = "run-manifest")]
+    RunManifest {
+        #[arg(short, long)]
+        manifest: PathBuf,
+        #[arg(long, default_value_t = false)]
+        local: bool,
+        #[arg(long, alias = "background", default_value_t = false)]
+        detach: bool,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Inspect persistent background Antigravity daemon workflow jobs
+    Jobs {
+        #[arg(short, long)]
+        id: Option<String>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Guard command execution with circuit-breaker, unslop & compiler-healer middleware
+    #[command(name = "heal-middleware")]
+    HealMiddleware {
+        #[arg(short, long)]
+        command: String,
+        #[arg(short, long, default_value = "hgb-build")]
+        skill: String,
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Collect live hardware/token OTel snapshot or emit an OTel sink + SPSC ring event
+    Otel {
+        #[arg(long, default_value_t = false)]
+        collect_hardware: bool,
+        #[arg(long)]
+        emit: Option<String>,
+        #[arg(long, default_value = "agent_lifecycle_event")]
+        event_type: String,
+        #[arg(long, default_value = "INFO")]
+        severity: String,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Native Editor Integration & LSP Predictions
@@ -1166,17 +1341,25 @@ enum Commands {
         timeout: u64,
     },
 
-    /// Run autonomous ReAct multi-turn agent loop
-    #[command(alias = "act")]
+    /// Run autonomous ReAct multi-turn agent loop or declarative Antigravity manifest
+    #[command(alias = "act", args_conflicts_with_subcommands = false)]
     Agent {
+        #[command(subcommand)]
+        action: Option<AgentSubcommand>,
         /// Task or prompt for the autonomous agent
-        prompt: String,
+        prompt: Option<String>,
+        /// Path to declarative agent manifest (.json, .toml, or .yaml)
+        #[arg(short = 'f', long)]
+        manifest: Option<PathBuf>,
         /// Maximum execution turns (default: 10)
         #[arg(short, long, default_value_t = 10)]
         turns: usize,
         /// Optional model override
         #[arg(short, long)]
         model: Option<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 
     /// Compiler & test-driven self-healing loop (Masterclass Ch 8 / Pillar 4)
@@ -2116,9 +2299,11 @@ enum Commands {
         doc: Option<String>,
     },
 
-    /// Replit Agent & WebContainers Zero-Config Ephemeral Stack Sandbox
-    #[command(alias = "stack-sandbox")]
+    /// Replit Agent & WebContainers Zero-Config Ephemeral Stack Sandbox or Antigravity `sandbox exec`
+    #[command(alias = "stack-sandbox", args_conflicts_with_subcommands = false)]
     Sandbox {
+        #[command(subcommand)]
+        action: Option<SandboxSubcommand>,
         /// Stack template name (e.g. axum-sqlite, react-fastapi)
         #[arg(short, long, default_value = "fullstack-sqlite")]
         stack: String,
@@ -3799,6 +3984,13 @@ enum Commands {
         #[arg(short, long, default_value_t = 3)]
         max_retries: usize,
     },
+
+    /// Google Antigravity CLI Integration Engine (Mojo NPU routing, Wasm Arrow tools, eBPF+MicroVM, Healer & OTel)
+    #[command(alias = "antigravity")]
+    Agy {
+        #[command(subcommand)]
+        action: AgySubcommand,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -4000,7 +4192,14 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    match command {
+    let otel_cmd_name = raw_args
+        .get(1)
+        .filter(|s| !s.starts_with('-'))
+        .cloned()
+        .unwrap_or_else(|| "chat".to_string());
+    let otel_t0 = std::time::Instant::now();
+
+    let dispatch_res: Result<(), Box<dyn std::error::Error>> = match command {
         Commands::Classic | Commands::Chat => unreachable!(),
         Commands::Cockpit { .. } => unreachable!(),
         Commands::Doctor { json } => {
@@ -6321,29 +6520,86 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             repl_helper.render_response(resp);
             Ok(())
         }
-        Commands::Agent { prompt, turns, model } => {
-            let repl_helper = HagibisRepl::new(client);
-            let resp = repl_helper.dispatch(HgbRequest::AgentRun {
-                prompt,
-                model,
-                max_turns: Some(turns),
-                workspace_root: None,
-            }).await;
-            repl_helper.render_response(resp);
-            Ok(())
+        Commands::Agent { action, prompt, manifest, turns, model, json } => {
+            match action {
+                Some(AgentSubcommand::Run {
+                    manifest: sub_manifest,
+                    prompt: sub_prompt,
+                    positional_prompt,
+                    turns: sub_turns,
+                    model: sub_model,
+                    local,
+                    detach,
+                    json: sub_json,
+                }) => {
+                    execute_agy_agent_workflow(
+                        &client,
+                        sub_manifest.or(manifest),
+                        sub_prompt.or(positional_prompt).or(prompt),
+                        sub_turns.unwrap_or(turns),
+                        sub_model.or(model),
+                        local,
+                        detach,
+                        sub_json || json,
+                    )
+                    .await
+                }
+                None => {
+                    if manifest.is_some() {
+                        execute_agy_agent_workflow(
+                            &client,
+                            manifest,
+                            prompt,
+                            turns,
+                            model,
+                            false,
+                            false,
+                            json,
+                        )
+                        .await
+                    } else if let Some(prompt_text) = prompt {
+                        let repl_helper = HagibisRepl::new(client);
+                        let resp = repl_helper.dispatch(HgbRequest::AgentRun {
+                            prompt: prompt_text,
+                            model,
+                            max_turns: Some(turns),
+                            workspace_root: None,
+                        }).await;
+                        repl_helper.render_response(resp);
+                        Ok(())
+                    } else {
+                        Err("Provide a prompt (`hgb agent \"...\"`) or `--manifest <path>` (`hgb agent run --manifest ...`)".into())
+                    }
+                }
+            }
         }
         Commands::Heal { cmd, dir, check, test, bench, auto_apply, max_retries } => {
             if check || test || bench || auto_apply || cmd.is_none() {
-                execute_native_self_healing_cli(&client, dir, check, test, bench, auto_apply, max_retries, None).await?;
-                return Ok(());
+                if let Err(e) = execute_native_self_healing_cli(&client, dir.clone(), check, test, bench, auto_apply, max_retries, None).await {
+                    let ws = dir.map(PathBuf::from).unwrap_or_else(|| hgb_core::resolve_workspace_root(None));
+                    let _ = hgb_core::run_with_heal_middleware(&ws, "hgb-heal", "cargo check --message-format=short", !auto_apply, None);
+                    return Err(e);
+                }
+                Ok(())
+            } else {
+                let check_cmd = cmd.clone();
+                let dir_clone = dir.clone();
+                let repl_helper = HagibisRepl::new(client);
+                let resp = repl_helper.dispatch(HgbRequest::Heal {
+                    check_command: cmd,
+                    workspace_root: dir,
+                }).await;
+                if matches!(resp, HgbResponse::Error(_)) {
+                    if let Some(cmd_str) = check_cmd {
+                        let ws = dir_clone.map(PathBuf::from).unwrap_or_else(|| hgb_core::resolve_workspace_root(None));
+                        let mw = hgb_core::run_with_heal_middleware(&ws, "hgb-heal", &cmd_str, !auto_apply, None)?;
+                        println!("{}", serde_json::to_string_pretty(&mw)?);
+                        return Ok(());
+                    }
+                }
+                repl_helper.render_response(resp);
+                Ok(())
             }
-            let repl_helper = HagibisRepl::new(client);
-            let resp = repl_helper.dispatch(HgbRequest::Heal {
-                check_command: cmd,
-                workspace_root: dir,
-            }).await;
-            repl_helper.render_response(resp);
-            Ok(())
         }
         Commands::Undo { checkpoint } => {
             let ws = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
@@ -7569,14 +7825,53 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             repl_helper.render_response(resp);
             Ok(())
         }
-        Commands::Sandbox { stack, seed } => {
-            let repl_helper = HagibisRepl::new(client);
-            let resp = repl_helper.dispatch(HgbRequest::EphemeralSandboxSpinUp {
-                stack_name: stack,
-                tables_to_seed: seed,
-            }).await;
-            repl_helper.render_response(resp);
-            Ok(())
+        Commands::Sandbox { action, stack, seed } => {
+            match action {
+                Some(SandboxSubcommand::Exec {
+                    code,
+                    positional,
+                    lang,
+                    patch,
+                    json,
+                }) => {
+                    let payload = code
+                        .or(positional)
+                        .ok_or("Provide --code <CMD> or positional command to `hgb sandbox exec`")?;
+                    let ws = hgb_core::resolve_workspace_root(None);
+                    let rep = hgb_core::run_sandboxed_dynamic_exec(
+                        &ws,
+                        &payload,
+                        &lang,
+                        patch.as_deref(),
+                    )?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&rep)?);
+                    } else {
+                        println!("{} eBPF+MicroVM Sandbox Exec ({}) exited {}", if rep.exit_code == 0 { "✔".green() } else { "✖".red() }, rep.backend.cyan(), rep.exit_code);
+                        println!("  • eBPF ELF BLAKE3: {}", rep.verified_ebpf.blake3_hex.green());
+                        println!("  • Duration:        {} ms", rep.duration_ms);
+                        if !rep.stdout.is_empty() {
+                            println!("\n[Stdout]:\n{}", rep.stdout);
+                        }
+                        if !rep.stderr.is_empty() {
+                            eprintln!("\n[Stderr]:\n{}", rep.stderr);
+                        }
+                    }
+                    if rep.exit_code != 0 {
+                        std::process::exit(rep.exit_code);
+                    }
+                    Ok(())
+                }
+                None => {
+                    let repl_helper = HagibisRepl::new(client);
+                    let resp = repl_helper.dispatch(HgbRequest::EphemeralSandboxSpinUp {
+                        stack_name: stack,
+                        tables_to_seed: seed,
+                    }).await;
+                    repl_helper.render_response(resp);
+                    Ok(())
+                }
+            }
         }
         Commands::AntiPlacebo { file, test } => {
             let repl_helper = HagibisRepl::new(client);
@@ -9031,16 +9326,36 @@ async fn test_calc() { assert!(calculate(5)); }".to_string()
             println!("🧹 {}", msg);
             Ok(())
         }
-        Commands::FirecrackerShield { action: _ } => {
+        Commands::FirecrackerShield { action } => {
             use hgb_core::firecracker_shield::{MicroVMSandbox, AgenticShield};
-            let msg = AgenticShield.start_sandbox();
-            println!("🛡️ {}", msg);
+            let ws = hgb_core::resolve_workspace_root(None);
+            let sandbox = hgb_core::EbpfSyscallSandbox::new(hgb_core::EbpfSyscallPolicy::strict());
+            let ebpf_status = sandbox.verify_object();
+            if action == "test" {
+                let rep = hgb_core::run_sandboxed_dynamic_exec(&ws, "echo firecracker_ebpf_verified", "bash", None)?;
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                let msg = AgenticShield.start_sandbox();
+                println!("🛡️ {}", msg);
+                match ebpf_status {
+                    Ok(v) => println!("  • eBPF Syscall Sandbox: VERIFIED (BLAKE3={}, sections={})", v.blake3_hex.green(), v.sections.len()),
+                    Err(e) => println!("  • eBPF Syscall Sandbox: Fallback ({})", e.to_string().yellow()),
+                }
+            }
             Ok(())
         }
         Commands::NpuNative { action } => {
             use hgb_core::npu_native::{NpuOffloader, HyperLocalNpu};
-            let msg = HyperLocalNpu.offload_task(&action);
-            println!("⚡ {}", msg);
+            let ws = hgb_core::resolve_workspace_root(None);
+            let report = hgb_core::route_query_and_vectors(Some(&ws), &action, None, 128);
+            let legacy_msg = HyperLocalNpu.offload_task(&action);
+            println!("⚡ {} | Mojo NPU Backend: {} ({:.2} W/MInf, batch={}, mojo_ffi={})",
+                legacy_msg,
+                report.backend.green().bold(),
+                report.est_watts_per_minf,
+                report.recommended_batch,
+                report.mojo_ffi_used
+            );
             Ok(())
         }
         Commands::VisionSync { action: _ } => {
@@ -9228,6 +9543,42 @@ async fn test_calc() { assert!(calculate(5)); }".to_string()
                     std::process::exit(1);
                 }
             };
+            let ws = hgb_core::resolve_workspace_root(None);
+            let path_obj = std::path::Path::new(&wasm_path);
+            let is_wat_or_registered = path_obj.extension().and_then(|e| e.to_str()) == Some("wat")
+                || !path_obj.exists();
+            if is_wat_or_registered {
+                let plugin_name = path_obj
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&wasm_path)
+                    .to_string();
+                let function = parsed_input.get("function").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let scalar_args = parsed_input
+                    .get("args")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_f64()).collect())
+                    .unwrap_or_default();
+                let arrow_read_vector = parsed_input
+                    .get("vector")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect())
+                    .unwrap_or_default();
+                if let Ok(summary) = hgb_core::list_or_execute_wasm_plugin(
+                    &ws,
+                    &hgb_core::WasmInvocationRequest {
+                        plugin: plugin_name,
+                        function,
+                        scalar_args,
+                        arrow_read_vector,
+                        arrow_write_len: parsed_input.get("write_len").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                        require_ebpf: true,
+                    },
+                ) {
+                    println!("{}", serde_json::to_string_pretty(&summary)?);
+                    return Ok(());
+                }
+            }
             let instance = hgb_core::WasmPluginInstance::load(&wasm_path)?;
             let manifest = instance.manifest.clone();
             println!("  Loaded Plugin:  {} v{} ({})", manifest.name.bold(), manifest.version, manifest.author.as_deref().unwrap_or("Hagibis"));
@@ -11477,8 +11828,31 @@ async fn test_calc() { assert!(calculate(5)); }".to_string()
             }
             Ok(())
         }
+        Commands::Agy { action } => {
+            execute_agy_subcommand(&client, action).await
+        }
         Commands::Ide { .. } => unreachable!(),
+    };
+
+    if std::env::var("HGB_OTEL_CLI_TRACE").as_deref() != Ok("0") {
+        let dur_us = otel_t0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        let (sev, summary) = match &dispatch_res {
+            Ok(()) => ("INFO", format!("hgb {otel_cmd_name} completed in {dur_us}us")),
+            Err(e) => ("WARN", format!("hgb {otel_cmd_name} error ({dur_us}us): {e}")),
+        };
+        let _ = hgb_core::emit_cli_otel_event(
+            "agent_lifecycle_event",
+            sev,
+            &summary,
+            serde_json::json!({
+                "cli.subcommand": otel_cmd_name,
+                "latency_us": dur_us,
+                "success": dispatch_res.is_ok(),
+            }),
+        );
     }
+
+    dispatch_res
 }
 
 async fn run_mcp_stdio_server(_client: HgbClient) -> Result<(), Box<dyn std::error::Error>> {
@@ -11816,6 +12190,409 @@ fn render_native_heal_json_output(json_str: &str, auto_apply: bool) {
         println!("{}\n", "───────────────────────────────────────────────────────────────".cyan());
     } else {
         println!("{}", json_str);
+    }
+}
+
+fn parse_csv_f32(raw: Option<&str>) -> Vec<f32> {
+    raw.unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .collect()
+}
+
+fn parse_csv_f64(raw: Option<&str>) -> Vec<f64> {
+    raw.unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .collect()
+}
+
+async fn execute_agy_agent_workflow(
+    client: &HgbClient,
+    manifest_path: Option<PathBuf>,
+    prompt_override: Option<String>,
+    turns: usize,
+    model_override: Option<String>,
+    local_only: bool,
+    detach: bool,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let ws = hgb_core::resolve_workspace_root(None);
+    let mut spec = if let Some(ref p) = manifest_path {
+        hgb_core::parse_agent_manifest(p)?
+    } else {
+        hgb_core::AgentManifestSpec {
+            prompt: prompt_override
+                .clone()
+                .ok_or("Provide either --manifest <path> or --prompt <text>")?,
+            max_turns: turns,
+            model: model_override.clone(),
+            ..Default::default()
+        }
+    };
+
+    if let Some(p) = prompt_override {
+        spec.prompt = p;
+    }
+    if turns != 10 || manifest_path.is_none() {
+        spec.max_turns = turns.clamp(1, 100);
+    }
+    if let Some(m) = model_override {
+        spec.model = Some(m);
+    }
+
+    if !local_only {
+        if let Ok(resp) = client
+            .send(HgbRequest::AgyExecuteManifest {
+                manifest: spec.clone(),
+                workspace_root: Some(ws.display().to_string()),
+                detach,
+            })
+            .await
+        {
+            match resp {
+                HgbResponse::AgyJobAccepted { job_id, status } => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                            "mode": "daemon_detached",
+                            "job_id": job_id,
+                            "status": status,
+                        }))?);
+                    } else {
+                        println!("{} Dispatched persistent background job {} (state={})", "✔".green().bold(), job_id.cyan(), status);
+                        println!("  Poll status via: hgb agy jobs --id {}", job_id);
+                    }
+                    return Ok(());
+                }
+                HgbResponse::AgyManifestResult {
+                    preflight,
+                    agent_output,
+                    turns_taken,
+                    duration_ms,
+                    steps_count,
+                    heal_recovery,
+                    otel_event_id,
+                } => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "mode": "daemon",
+                                "preflight": preflight,
+                                "agent_output": agent_output,
+                                "turns_taken": turns_taken,
+                                "duration_ms": duration_ms,
+                                "steps_count": steps_count,
+                                "heal_recovery": heal_recovery,
+                                "otel_event_id": otel_event_id,
+                            }))?
+                        );
+                    } else {
+                        println!("{}", "🪽 Antigravity Manifest Executed (hgbd Daemon) 🪽".cyan().bold());
+                        println!("  • eBPF Sandbox:    {}", if preflight.ebpf_verified { "VERIFIED".green().bold() } else { "SKIPPED".yellow() });
+                        if let Some(ref route) = preflight.npu_route {
+                            println!("  • Mojo NPU Route:  {} ({:.2} W/MInf, mojo_ffi={}, ast_weights={}, arrow_ipc={})",
+                                route.backend.cyan(), route.est_watts_per_minf, route.mojo_ffi_used, route.ast_weights_mojo_used, route.arrow_ipc_mojo_used);
+                        }
+                        println!("  • Agent Output:    {} ({} turns, {} steps, {} ms)", agent_output, turns_taken, steps_count, duration_ms);
+                        println!("  • OTel Event ID:   {}", otel_event_id.dimmed());
+                    }
+                    return Ok(());
+                }
+                HgbResponse::Error(err) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "daemon_error": err }))?);
+                    } else {
+                        eprintln!("  ⚠ Daemon returned error ({}), falling back to local preflight...", err.yellow());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let preflight = hgb_core::run_manifest_preflight(&ws, &spec)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&preflight)?);
+    } else {
+        println!("{}", "🪽 Antigravity Manifest Preflight Executed (Local Mode) 🪽".cyan().bold());
+        println!("  • Prompt:          {}", preflight.sanitized_prompt);
+        println!("  • eBPF Sandbox:    {}", if preflight.ebpf_verified { "VERIFIED".green().bold() } else { "SKIPPED".yellow() });
+        if let Some(ref route) = preflight.npu_route {
+            println!("  • Mojo NPU Route:  {} ({:.2} W/MInf, mojo_ffi={})", route.backend.cyan(), route.est_watts_per_minf, route.mojo_ffi_used);
+        }
+        if let Some(ref wasm) = preflight.wasm_result {
+            if let Some(ref rep) = wasm.report {
+                println!("  • Wasm Tool:       {}::{} -> {:?}", rep.plugin_name, rep.function_name, rep.results);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn execute_agy_subcommand(
+    client: &HgbClient,
+    action: AgySubcommand,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let ws = hgb_core::resolve_workspace_root(None);
+    match action {
+        AgySubcommand::Map { json } => {
+            let map = hgb_core::map_antigravity_surfaces(&ws);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&map)?);
+            } else {
+                println!("{}", "🪽 Google Antigravity CLI -> Hagibis Bridge Map 🪽".cyan().bold());
+                println!("  Workspace: {}", map.workspace_root);
+                println!("  eBPF ELF:  {}", if map.ebpf_object_verified { "VERIFIED".green().bold() } else { "NOT FOUND".yellow() });
+                println!("  OTel Sink: {}", map.otel_sink_path);
+                println!("  SPSC Ring: {}", map.spsc_ring_path);
+                println!("  Mojo Libs: {}", map.mojo_libs_detected.len());
+                println!("  Wasm Plug: {:?}\n", map.wasm_plugins_detected);
+                for (k, v) in hgb_core::surface_summary_table(&map) {
+                    println!("  • {:<30} => {}", k.bold(), v.cyan());
+                }
+            }
+            Ok(())
+        }
+        AgySubcommand::RouteNpu { query, vector, dim, json } => {
+            let parsed = parse_csv_f32(vector.as_deref());
+            let vec_opt = if parsed.is_empty() { None } else { Some(parsed.as_slice()) };
+            let report = hgb_core::route_query_and_vectors(Some(&ws), &query, vec_opt, dim);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", "⚡ Mojo NPU Tensor Router & Arrow/FlatBuffers Dispatch ⚡".cyan().bold());
+                println!("  • Selected Backend: {} (id={})", report.backend.green().bold(), report.backend_id);
+                println!("  • Mojo FFI Active:  npu={}, ast_weights={}, arrow_ipc={}", report.mojo_ffi_used, report.ast_weights_mojo_used, report.arrow_ipc_mojo_used);
+                if let Some(csum) = report.ast_weights_checksum {
+                    println!("  • AST Slab HGBWT002:0x{:x} | FlatBuf Verified={}B", csum, report.flatbuf_verified_bytes);
+                }
+                println!("  • Energy / Batch:   {:.2} W/MInf (thermal batch={})", report.est_watts_per_minf, report.recommended_batch);
+                println!("  • Envelope / Norm:  {} (L2={:.4}, sims={:?})", report.flatbuffers_envelope_tag, report.compacted_l2_norm, report.similarities);
+                println!("  • Latency:          {} µs", report.latency_us);
+            }
+            Ok(())
+        }
+        AgySubcommand::Wasm { list, plugin, function, args, vector, no_ebpf, json } => {
+            let selected = if list { "list".to_string() } else { plugin };
+            let summary = hgb_core::list_or_execute_wasm_plugin(
+                &ws,
+                &hgb_core::WasmInvocationRequest {
+                    plugin: selected,
+                    function,
+                    scalar_args: parse_csv_f64(args.as_deref()),
+                    arrow_read_vector: parse_csv_f32(vector.as_deref()),
+                    arrow_write_len: 0,
+                    require_ebpf: !no_ebpf,
+                },
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!("{}", "🧩 Antigravity Agentic Wasm + Arrow Zero-Copy Bridge 🧩".cyan().bold());
+                println!("  • Plugins Dir:       {}", summary.plugins_dir);
+                println!("  • Available Plugins: {:?}", summary.available_plugins);
+                if let Some(ref rep) = summary.report {
+                    println!("  • Executed:          {}::{}", rep.plugin_name.green(), rep.function_name);
+                    println!("  • Results:           {:?}", rep.results);
+                    println!("  • Arrow Reads/Writes:{}/{} | Fuel: {} | eBPF Verified: {}", rep.arrow_zero_copy_reads, rep.arrow_zero_copy_writes, rep.fuel_consumed, rep.ebpf_object_verified);
+                }
+            }
+            Ok(())
+        }
+        AgySubcommand::Sanitize { input, code, mode, output, json } => {
+            let rep = hgb_core::run_unslop_sanitize(
+                &ws,
+                input.as_deref(),
+                code.as_deref(),
+                &mode,
+                output.as_deref(),
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!("{}", rep.cleaned_output);
+            }
+            if rep.exit_code != 0 {
+                std::process::exit(rep.exit_code);
+            }
+            Ok(())
+        }
+        AgySubcommand::Compact { check: _, compact, verify_provenance, dataset, sqlite, json } => {
+            let flag = if verify_provenance {
+                "--verify-provenance"
+            } else if compact {
+                "--compact"
+            } else {
+                "--check"
+            };
+            let rep = hgb_core::run_ast_compaction(&ws, flag, dataset.as_deref(), sqlite.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!("{}", "📦 Vector & AST Compaction Bridge 📦".cyan().bold());
+                println!("  • Action:     {}", rep.action.cyan());
+                println!("  • SIMD Norm:  {:.4} -> {:.4}", rep.simd_norm_before, rep.simd_norm_after);
+                if !rep.stdout.is_empty() {
+                    println!("{}", rep.stdout);
+                }
+            }
+            if rep.exit_code != 0 {
+                std::process::exit(rep.exit_code);
+            }
+            Ok(())
+        }
+        AgySubcommand::SandboxExec { code, lang, patch, json } => {
+            let rep = hgb_core::run_sandboxed_dynamic_exec(&ws, &code, &lang, patch.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!("{} {} (exit={}, {} ms)", if rep.exit_code == 0 { "✔".green() } else { "✖".red() }, rep.backend.cyan(), rep.exit_code, rep.duration_ms);
+                println!("  • eBPF ELF BLAKE3: {}", rep.verified_ebpf.blake3_hex.green());
+                if !rep.stdout.is_empty() {
+                    println!("\n{}", rep.stdout);
+                }
+                if !rep.stderr.is_empty() {
+                    eprintln!("\n{}", rep.stderr);
+                }
+            }
+            if rep.exit_code != 0 {
+                std::process::exit(rep.exit_code);
+            }
+            Ok(())
+        }
+        AgySubcommand::RunManifest { manifest, local, detach, json } => {
+            execute_agy_agent_workflow(client, Some(manifest), None, 10, None, local, detach, json).await
+        }
+        AgySubcommand::Jobs { id, json } => {
+            let resp = client.send(HgbRequest::AgyJobStatus { job_id: id }).await?;
+            match resp {
+                HgbResponse::AgyJobReport(rows) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&rows)?);
+                    } else if rows.is_empty() {
+                        println!("No detached Antigravity background jobs recorded in active daemon session.");
+                    } else {
+                        for row in rows {
+                            println!("  • {} [{}] {} (started={})", row.job_id.cyan(), row.state.green(), row.manifest_name, row.started_at_iso);
+                        }
+                    }
+                }
+                HgbResponse::Error(e) => return Err(e.into()),
+                other => println!("{other:?}"),
+            }
+            Ok(())
+        }
+        AgySubcommand::HealMiddleware { command, skill, dry_run, json } => {
+            let rep = hgb_core::run_with_heal_middleware(&ws, &skill, &command, dry_run, None)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!("{} Circuit Breaker Allowed: {} | Exit: {:?} | Healer Invoked: {}",
+                    if rep.command_exit_code == Some(0) { "✔".green() } else { "⚠".yellow() },
+                    rep.circuit_breaker_allowed,
+                    rep.command_exit_code,
+                    rep.healer_invoked
+                );
+                if !rep.command_stdout.is_empty() {
+                    println!("{}", rep.command_stdout);
+                }
+                if !rep.command_stderr.is_empty() {
+                    eprintln!("{}", rep.command_stderr);
+                }
+            }
+            Ok(())
+        }
+        AgySubcommand::Otel { collect_hardware, emit, event_type, severity, json } => {
+            if collect_hardware {
+                let sample = hgb_core::collect_otel_hardware_telemetry(&ws)?;
+                println!("{}", serde_json::to_string_pretty(&sample)?);
+            } else if let Some(msg) = emit {
+                let id = hgb_core::emit_cli_otel_event(
+                    &event_type,
+                    &severity,
+                    &msg,
+                    serde_json::json!({ "source": "hgb agy otel" }),
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "event_id": id, "sink": hgb_core::antigravity_cli_bridge::resolved_otel_sink_path() }))?);
+                } else {
+                    println!("✔ OTel event emitted: {}", id.green());
+                }
+            } else {
+                let sink = hgb_core::antigravity_cli_bridge::resolved_otel_sink_path();
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                    "otel_sink_path": sink,
+                    "exists": sink.is_file(),
+                }))?);
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod agy_cli_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn test_cli_backward_compatibility_and_antigravity_subcommands() {
+        let handle = std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                let legacy_agent = Cli::try_parse_from(["hgb", "agent", "inspect cargo build"]).expect("legacy agent");
+                assert!(matches!(legacy_agent.command, Some(Commands::Agent { action: None, prompt: Some(_), .. })));
+
+                let agy_manifest = Cli::try_parse_from([
+                    "hgb", "agent", "run", "--manifest", "workflow.yaml", "--local", "--json",
+                ])
+                .expect("agent run --manifest");
+                assert!(matches!(
+                    agy_manifest.command,
+                    Some(Commands::Agent {
+                        action: Some(AgentSubcommand::Run { .. }),
+                        ..
+                    })
+                ));
+
+                let legacy_sandbox = Cli::try_parse_from(["hgb", "sandbox", "--stack", "axum-sqlite"])
+                    .expect("legacy sandbox");
+                assert!(matches!(
+                    legacy_sandbox.command,
+                    Some(Commands::Sandbox { action: None, .. })
+                ));
+
+                let sandbox_exec = Cli::try_parse_from(["hgb", "sandbox", "exec", "--code", "echo hi"])
+                    .expect("sandbox exec");
+                assert!(matches!(
+                    sandbox_exec.command,
+                    Some(Commands::Sandbox {
+                        action: Some(SandboxSubcommand::Exec { .. }),
+                        ..
+                    })
+                ));
+
+                let agy_route = Cli::try_parse_from([
+                    "hgb", "agy", "route-npu", "--query", "simd weights", "--json",
+                ])
+                .expect("agy route-npu");
+                assert!(matches!(agy_route.command, Some(Commands::Agy { action: AgySubcommand::RouteNpu { .. } })));
+
+                let agy_wasm = Cli::try_parse_from([
+                    "hgb", "agy", "wasm", "--plugin", "arrow_vector_dot", "--json",
+                ])
+                .expect("agy wasm");
+                assert!(matches!(agy_wasm.command, Some(Commands::Agy { action: AgySubcommand::Wasm { .. } })));
+            })
+            .expect("spawn 32MB stack CLI test thread");
+        handle.join().expect("CLI parser checks passed");
     }
 }
 

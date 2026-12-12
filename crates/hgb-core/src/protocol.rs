@@ -1667,6 +1667,19 @@ pub enum HgbRequest {
     FirecrackerTeardown {
         vm_id: String,
     },
+    /// Google Antigravity CLI -> Hagibis declarative manifest execution inside persistent daemon
+    AgyExecuteManifest {
+        manifest: crate::antigravity_cli_bridge::AgentManifestSpec,
+        #[serde(default)]
+        workspace_root: Option<String>,
+        #[serde(default)]
+        detach: bool,
+    },
+    /// Query status of detached background Antigravity daemon workflows
+    AgyJobStatus {
+        #[serde(default)]
+        job_id: Option<String>,
+    },
 }
 
 impl HgbRequest {
@@ -1677,6 +1690,7 @@ impl HgbRequest {
             | HgbRequest::CrudEdit { .. }
             | HgbRequest::RunCommand { .. }
             | HgbRequest::AgentRun { .. }
+            | HgbRequest::AgyExecuteManifest { .. }
             | HgbRequest::Heal { .. }
             | HgbRequest::Ship { dry_run: false, .. }
             | HgbRequest::Checkpoint { .. }
@@ -2403,6 +2417,24 @@ pub enum HgbResponse {
     FirecrackerProvisionResult(FirecrackerProvisionReport),
     FirecrackerExecResult(FirecrackerExecReport),
     FirecrackerTeardownResult(FirecrackerTeardownReport),
+
+    /// Google Antigravity declarative workflow execution result
+    AgyManifestResult {
+        preflight: crate::antigravity_cli_bridge::ManifestPreExecutionReport,
+        agent_output: String,
+        turns_taken: usize,
+        duration_ms: u64,
+        steps_count: usize,
+        heal_recovery: Option<crate::antigravity_cli_bridge::HealMiddlewareReport>,
+        otel_event_id: String,
+    },
+    /// Accepted detached background Antigravity daemon workflow
+    AgyJobAccepted {
+        job_id: String,
+        status: String,
+    },
+    /// Status list of background Antigravity daemon workflows
+    AgyJobReport(Vec<crate::antigravity_cli_bridge::AgyBackgroundJobStatus>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

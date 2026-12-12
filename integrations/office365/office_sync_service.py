@@ -293,6 +293,66 @@ class Office365SyncService:
             )
             raise
 
+    def _spill_to_offline_outbox(
+        self,
+        cmd: OfficeJsCommand,
+        title: str,
+        reason: str,
+        t0: float,
+        raft_loop: Optional[asyncio.AbstractEventLoop] = None,
+    ) -> OfficeSyncResult:
+        queued = self.queue.enqueue(
+            cmd.document_id,
+            cmd.app,
+            {
+                "document_id": cmd.document_id,
+                "app": cmd.app,
+                "content": cmd.content,
+                "base_etag": cmd.base_etag,
+                "author": cmd.author,
+                "conflict_policy": cmd.conflict_policy,
+                "item_id": cmd.item_id,
+                "drive_id": cmd.drive_id,
+                "title": title,
+            },
+            reason=reason,
+        )
+        offline_etag = f'"offline-{queued.op_id}"'
+        snap = self._record_diff_and_index(
+            cmd.document_id,
+            cmd.app,
+            title,
+            offline_etag,
+            cmd.content,
+            raft_loop=raft_loop,
+        )
+        lat_ms = (time.perf_counter() - t0) * 1000.0
+        evt = self._emit_span(
+            "document_save",
+            cmd.document_id,
+            cmd.app,
+            EditSurface.OFFLINE_QUEUED.value,
+            lat_ms,
+            queued_offline=True,
+            status_ok=False,
+        )
+        return OfficeSyncResult(
+            document_id=cmd.document_id,
+            new_etag=offline_etag,
+            version=int(snap["version"]),
+            snapshot_id=str(snap["snapshot_id"]),
+            added_lines=int(snap["added_lines"]),
+            removed_lines=int(snap["removed_lines"]),
+            unified_diff=str(snap["unified_diff"]),
+            queued_offline=True,
+            conflict_detected=False,
+            conflict_resolution=f"queued_offline:{queued.op_id}",
+            sync_latency_ms=lat_ms,
+            circuit_state=self.breaker.state.value,
+            traceparent=evt["traceparent"],
+            resolved_content=cmd.content,
+        )
+
     def save_document(
         self,
         cmd: OfficeJsCommand,
@@ -300,6 +360,9 @@ class Office365SyncService:
     ) -> OfficeSyncResult:
         t0 = time.perf_counter()
         title = cmd.title or f"{cmd.document_id}.{ 'xlsx' if cmd.app == OfficeApp.EXCEL.value else 'docx' }"
+        allowed, cb_reason = self.breaker.can_execute()
+        if not allowed:
+            return self._spill_to_offline_outbox(cmd, title, cb_reason, t0, raft_loop=raft_loop)
         try:
             commit = self.graph.save_document(cmd)
             self.breaker.record_success()
@@ -341,57 +404,7 @@ class Office365SyncService:
             )
         except GraphNetworkDropoutError as exc:
             self.breaker.record_failure(error_trace=str(exc), diagnostic_code="OFFICE365_DROPOUT")
-            queued = self.queue.enqueue(
-                cmd.document_id,
-                cmd.app,
-                {
-                    "document_id": cmd.document_id,
-                    "app": cmd.app,
-                    "content": cmd.content,
-                    "base_etag": cmd.base_etag,
-                    "author": cmd.author,
-                    "conflict_policy": cmd.conflict_policy,
-                    "item_id": cmd.item_id,
-                    "drive_id": cmd.drive_id,
-                    "title": title,
-                },
-                reason=str(exc),
-            )
-            offline_etag = f'"offline-{queued.op_id}"'
-            snap = self._record_diff_and_index(
-                cmd.document_id,
-                cmd.app,
-                title,
-                offline_etag,
-                cmd.content,
-                raft_loop=raft_loop,
-            )
-            lat_ms = (time.perf_counter() - t0) * 1000.0
-            evt = self._emit_span(
-                "document_save",
-                cmd.document_id,
-                cmd.app,
-                EditSurface.OFFLINE_QUEUED.value,
-                lat_ms,
-                queued_offline=True,
-                status_ok=False,
-            )
-            return OfficeSyncResult(
-                document_id=cmd.document_id,
-                new_etag=offline_etag,
-                version=int(snap["version"]),
-                snapshot_id=str(snap["snapshot_id"]),
-                added_lines=int(snap["added_lines"]),
-                removed_lines=int(snap["removed_lines"]),
-                unified_diff=str(snap["unified_diff"]),
-                queued_offline=True,
-                conflict_detected=False,
-                conflict_resolution=f"queued_offline:{queued.op_id}",
-                sync_latency_ms=lat_ms,
-                circuit_state=self.breaker.state.value,
-                traceparent=evt["traceparent"],
-                resolved_content=cmd.content,
-            )
+            return self._spill_to_offline_outbox(cmd, title, str(exc), t0, raft_loop=raft_loop)
 
     def launch_desktop(
         self,

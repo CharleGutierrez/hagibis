@@ -83,6 +83,38 @@ struct _ResolvedI8Buffer(TrivialRegisterPassable):
     var err: Int32
 
 
+@fieldwise_init
+struct _ValidatedRingHeader(TrivialRegisterPassable):
+    var cap: Int
+    var slot_bytes: Int
+    var dim: Int
+    var err: Int32
+
+
+def _validate_arrow_ring_header(
+    ring_base: Pointer[UInt8, MutExternalOrigin],
+    expected_magic: UInt64,
+    min_dim: Int,
+    max_dim: Int,
+) -> _ValidatedRingHeader:
+    if Int(ring_base) == 0 or (Int(ring_base) & 63) != 0:
+        return _ValidatedRingHeader(0, 0, 0, -1)
+    if _ring_read_u64(ring_base, 0) != expected_magic:
+        return _ValidatedRingHeader(0, 0, 0, -2)
+
+    var cap = Int(_read_u32_le(ring_base, 12))
+    var slot_bytes = Int(_read_u32_le(ring_base, 16))
+    var dim = Int(_read_u32_le(ring_base, 20))
+    if cap < 2 or cap > 1048576 or (cap & (cap - 1)) != 0:
+        return _ValidatedRingHeader(0, 0, 0, -3)
+    if dim < min_dim or dim > max_dim:
+        return _ValidatedRingHeader(0, 0, 0, -3)
+    var min_slot_bytes = (ARROW_RING_SLOT_HEADER_BYTES + dim * 4 + 63) & (~63)
+    if slot_bytes < min_slot_bytes or slot_bytes > 1048576:
+        return _ValidatedRingHeader(0, 0, 0, -3)
+    return _ValidatedRingHeader(cap, slot_bytes, dim, 0)
+
+
 @always_inline
 def _read_u16_le(buf: Pointer[UInt8, MutExternalOrigin], off: Int) -> UInt16:
     var b0 = UInt16(buf[unsafe_offset=off])
@@ -420,6 +452,32 @@ def hgb_mojo_arrow_cosine_batch(
     return Int32(rows)
 
 
+@always_inline
+def _ptr_is_aligned(addr: Int, align_bytes: Int) -> Bool:
+    return addr != 0 and (addr & (align_bytes - 1)) == 0
+
+
+@always_inline
+def _ring_check_push_state(
+    ring_base: Pointer[UInt8, MutExternalOrigin],
+    cap: Int,
+    slot_bytes: Int,
+    dim: Int,
+) -> Int32:
+    var min_slot = (ARROW_RING_SLOT_HEADER_BYTES + dim * 4 + 63) & (~63)
+    if dim <= 0 or slot_bytes < min_slot:
+        return -5
+    var head = _ring_read_u64(ring_base, 64)
+    fence[Ordering.ACQUIRE]()
+    var tail = _ring_read_u64(ring_base, 96)
+    if head < tail:
+        return -12
+    if head - tail >= UInt64(cap):
+        _ring_write_u64(ring_base, 72, _ring_read_u64(ring_base, 72) + 1)
+        return -8
+    return 0
+
+
 @export("hgb_mojo_arrow_int8_dequant_dot")
 def hgb_mojo_arrow_int8_dequant_dot(
     weights_array: Pointer[ArrowArray, MutExternalOrigin],
@@ -437,6 +495,8 @@ def hgb_mojo_arrow_int8_dequant_dot(
     """
     if len < 0 or Int(out_val) == 0:
         return -1
+    if not _ptr_is_aligned(Int(out_val), 8):
+        return -14
 
     var n = Int(len)
     var w_res = _resolve_i8_arrow_buffer(weights_array, Int64(n))
@@ -449,6 +509,8 @@ def hgb_mojo_arrow_int8_dequant_dot(
 
     if w_res.addr == 0 or Int(scales_ptr) == 0 or Int(input_ptr) == 0:
         return -6
+    if not _ptr_is_aligned(Int(scales_ptr), 4) or not _ptr_is_aligned(Int(input_ptr), 4):
+        return -14
 
     var w_ptr = Pointer[Int8, MutExternalOrigin](unsafe_from_address=w_res.addr)
     var total_acc: Float64 = 0.0
@@ -472,6 +534,8 @@ def hgb_mojo_arrow_int8_dequant_dot(
             i += 1
     else:
         var rows = Int(w_res.rows)
+        if rows <= 0 or (n % rows) != 0:
+            return -5
         var row_dim = n // rows
         for r in range(rows):
             var row_scale = Float64(scales_ptr[unsafe_offset=r])
@@ -490,6 +554,8 @@ def hgb_mojo_arrow_int8_dequant_dot(
                 j += 1
             total_acc += row_dot * row_scale
 
+    if (total_acc - total_acc) != 0.0:
+        return -9
     out_val[] = total_acc
     return Int32(n)
 
@@ -595,6 +661,8 @@ def hgb_mojo_flatbuf_verify_and_sum_f32(
 
     # Field 4 (vtable byte offset 12) holds the [Float32] vector across AstVectorEnvelope /
     # TensorWeightFrame / TelemetryFrame
+    if not _ptr_is_aligned(Int(out_sum), 8):
+        return -14
     if vtable_len <= Int64(HGBF_VECTOR_FIELD_VTABLE_OFFSET):
         out_sum[] = 0.0
         return 0
@@ -719,30 +787,25 @@ def hgb_mojo_arrow_ring_push_f32(
     seq: UInt64,
 ) abi("C") -> Int32:
     """Locklessly pushes a Float32 Apache Arrow `ArrowArray` vector into the SPSC ring."""
-    if Int(ring_base) == 0 or (Int(ring_base) & 63) != 0:
-        return -1
-    if _ring_read_u64(ring_base, 0) != ARROW_RING_MAGIC:
-        return -2
-
-    var cap = Int(_read_u32_le(ring_base, 12))
-    var slot_bytes = Int(_read_u32_le(ring_base, 16))
-    var elem_dim = Int(_read_u32_le(ring_base, 20))
-    if cap < 2 or (cap & (cap - 1)) != 0 or elem_dim <= 0:
-        return -3
+    var hdr = _validate_arrow_ring_header(ring_base, ARROW_RING_MAGIC, 1, 65536)
+    if hdr.err != 0:
+        return hdr.err
+    var cap = hdr.cap
+    var slot_bytes = hdr.slot_bytes
+    var elem_dim = hdr.dim
 
     var s_res = _resolve_f32_arrow_buffer(src_array, Int64(elem_dim), Int64(elem_dim))
     if s_res.err != 0:
         return s_res.err
     if s_res.addr == 0:
         return -6
+    if not _ptr_is_aligned(s_res.addr, 4):
+        return -14
 
+    var push_rc = _ring_check_push_state(ring_base, cap, slot_bytes, elem_dim)
+    if push_rc != 0:
+        return push_rc
     var head = _ring_read_u64(ring_base, 64)
-    fence[Ordering.ACQUIRE]()
-    var tail = _ring_read_u64(ring_base, 96)
-    if head - tail >= UInt64(cap):
-        var dropped = _ring_read_u64(ring_base, 72) + 1
-        _ring_write_u64(ring_base, 72, dropped)
-        return -8
 
     var slot_idx = Int(head & UInt64(cap - 1))
     var slot_addr = Int(ring_base) + ARROW_RING_HEADER_BYTES + slot_idx * slot_bytes
@@ -789,22 +852,29 @@ def hgb_mojo_arrow_ring_pop_cosine(
     max_items: Int32,
 ) abi("C") -> Int32:
     """Locklessly consumes Arrow vectors from the SPSC ring and computes SIMD cosine scores."""
-    if Int(ring_base) == 0 or (Int(ring_base) & 63) != 0 or Int(out_scores) == 0 or max_items <= 0:
+    if Int(out_scores) == 0 or max_items <= 0:
         return -1
-    if _ring_read_u64(ring_base, 0) != ARROW_RING_MAGIC:
-        return -2
-
-    var cap = Int(_read_u32_le(ring_base, 12))
-    var slot_bytes = Int(_read_u32_le(ring_base, 16))
-    var elem_dim = Int(_read_u32_le(ring_base, 20))
-    if cap < 2 or (cap & (cap - 1)) != 0 or elem_dim <= 0:
-        return -3
+    if not _ptr_is_aligned(Int(out_scores), 4):
+        return -14
+    if Int(out_seqs) != 0 and not _ptr_is_aligned(Int(out_seqs), 8):
+        return -14
+    var hdr = _validate_arrow_ring_header(ring_base, ARROW_RING_MAGIC, 1, 65536)
+    if hdr.err != 0:
+        return hdr.err
+    var cap = hdr.cap
+    var slot_bytes = hdr.slot_bytes
+    var elem_dim = hdr.dim
+    var min_slot = (ARROW_RING_SLOT_HEADER_BYTES + elem_dim * 4 + 63) & (~63)
+    if slot_bytes < min_slot:
+        return -5
 
     var q_res = _resolve_f32_arrow_buffer(query_array, Int64(elem_dim), Int64(elem_dim))
     if q_res.err != 0:
         return q_res.err
     if q_res.addr == 0:
         return -6
+    if not _ptr_is_aligned(q_res.addr, 4):
+        return -14
 
     var q_ptr = Pointer[Float32, MutExternalOrigin](unsafe_from_address=q_res.addr)
     var q_norm_acc = SIMD[DType.float32, SIMD_LANES](0.0)
@@ -827,8 +897,11 @@ def hgb_mojo_arrow_ring_pop_cosine(
     var tail = _ring_read_u64(ring_base, 96)
     if head <= tail:
         return 0
+    var diff_u64 = head - tail
+    if diff_u64 > UInt64(cap):
+        return -12
 
-    var avail = Int(head - tail)
+    var avail = Int(diff_u64)
     var to_pop = avail if avail < Int(max_items) else Int(max_items)
     var popped = 0
 
@@ -880,6 +953,8 @@ def hgb_mojo_arrow_ring_pop_cosine(
             j += 1
 
         var v_norm = sqrt(v_norm_sq)
+        if (v_norm - v_norm) != 0.0:
+            return -9
         if (v_norm - v_norm) != 0.0 or (dot - dot) != 0.0:
             return -9
         var denom = q_norm * v_norm
@@ -998,20 +1073,17 @@ def hgb_mojo_arrow_multimodal_push_video_u8(
     seq: UInt64,
 ) abi("C") -> Int32:
     """Zero-copy projects host RGB/RGBA video Arrow pixel buffers into normalized NPU ring vectors."""
-    if Int(ring_base) == 0 or (Int(ring_base) & 63) != 0:
-        return -1
-    if _ring_read_u64(ring_base, 0) != ARROW_MM_RING_MAGIC:
-        return -2
     if width <= 0 or height <= 0 or (channels != 3 and channels != 4):
         return -3
-
-    var cap = Int(_read_u32_le(ring_base, 12))
-    var slot_bytes = Int(_read_u32_le(ring_base, 16))
-    var out_dim = Int(_read_u32_le(ring_base, 20))
-    if cap < 2 or (cap & (cap - 1)) != 0 or out_dim < 8:
-        return -3
-
     var pixel_count = Int64(width) * Int64(height)
+    if pixel_count <= 0 or pixel_count > 67108864:
+        return -3
+    var hdr = _validate_arrow_ring_header(ring_base, ARROW_MM_RING_MAGIC, 8, 4096)
+    if hdr.err != 0:
+        return hdr.err
+    var cap = hdr.cap
+    var slot_bytes = hdr.slot_bytes
+    var out_dim = hdr.dim
     var byte_len = pixel_count * Int64(channels)
     var buf_res = _resolve_i8_arrow_buffer(pixel_array, byte_len)
     if buf_res.err != 0:
@@ -1019,12 +1091,10 @@ def hgb_mojo_arrow_multimodal_push_video_u8(
     if buf_res.addr == 0:
         return -6
 
+    var push_rc = _ring_check_push_state(ring_base, cap, slot_bytes, out_dim)
+    if push_rc != 0:
+        return push_rc
     var head = _ring_read_u64(ring_base, 64)
-    fence[Ordering.ACQUIRE]()
-    var tail = _ring_read_u64(ring_base, 96)
-    if head - tail >= UInt64(cap):
-        _ring_write_u64(ring_base, 72, _ring_read_u64(ring_base, 72) + 1)
-        return -8
 
     var slot_idx = Int(head & UInt64(cap - 1))
     var slot_addr = Int(ring_base) + ARROW_RING_HEADER_BYTES + slot_idx * slot_bytes
@@ -1087,18 +1157,14 @@ def hgb_mojo_arrow_multimodal_push_audio_f32(
     seq: UInt64,
 ) abi("C") -> Int32:
     """Zero-copy projects host Float32 PCM Arrow buffers into normalized NPU spectral-envelope vectors."""
-    if Int(ring_base) == 0 or (Int(ring_base) & 63) != 0:
-        return -1
-    if _ring_read_u64(ring_base, 0) != ARROW_MM_RING_MAGIC:
-        return -2
-    if num_samples <= 0 or channels <= 0:
+    if num_samples <= 0 or num_samples > 16777216 or channels <= 0 or channels > 64:
         return -3
-
-    var cap = Int(_read_u32_le(ring_base, 12))
-    var slot_bytes = Int(_read_u32_le(ring_base, 16))
-    var out_dim = Int(_read_u32_le(ring_base, 20))
-    if cap < 2 or (cap & (cap - 1)) != 0 or out_dim < 8:
-        return -3
+    var hdr = _validate_arrow_ring_header(ring_base, ARROW_MM_RING_MAGIC, 8, 4096)
+    if hdr.err != 0:
+        return hdr.err
+    var cap = hdr.cap
+    var slot_bytes = hdr.slot_bytes
+    var out_dim = hdr.dim
 
     var total_floats = Int64(num_samples) * Int64(channels)
     var s_res = _resolve_f32_arrow_buffer(pcm_array, total_floats, total_floats)
@@ -1106,13 +1172,13 @@ def hgb_mojo_arrow_multimodal_push_audio_f32(
         return s_res.err
     if s_res.addr == 0:
         return -6
+    if not _ptr_is_aligned(s_res.addr, 4):
+        return -14
 
+    var push_rc = _ring_check_push_state(ring_base, cap, slot_bytes, out_dim)
+    if push_rc != 0:
+        return push_rc
     var head = _ring_read_u64(ring_base, 64)
-    fence[Ordering.ACQUIRE]()
-    var tail = _ring_read_u64(ring_base, 96)
-    if head - tail >= UInt64(cap):
-        _ring_write_u64(ring_base, 72, _ring_read_u64(ring_base, 72) + 1)
-        return -8
 
     var slot_idx = Int(head & UInt64(cap - 1))
     var slot_addr = Int(ring_base) + ARROW_RING_HEADER_BYTES + slot_idx * slot_bytes
@@ -1151,6 +1217,8 @@ def hgb_mojo_arrow_multimodal_push_audio_f32(
         i += 1
 
     var rms = sqrt(rms_sq / Float32(n_total))
+    if (rms - rms) != 0.0:
+        return -9
     return _mm_l2_normalize_and_commit(
         ring_base,
         head,
@@ -1177,18 +1245,25 @@ def hgb_mojo_arrow_multimodal_pop_npu_batch(
     max_items: Int32,
 ) abi("C") -> Int32:
     """Consumes multi-modal Arrow slots and routes each vector against NPU prototypes zero-copy."""
-    if Int(ring_base) == 0 or (Int(ring_base) & 63) != 0 or proto_count <= 0 or max_items <= 0:
+    if proto_count <= 0 or proto_count > 65536 or max_items <= 0:
         return -1
     if Int(out_best_protos) == 0 or Int(out_best_scores) == 0:
         return -1
-    if _ring_read_u64(ring_base, 0) != ARROW_MM_RING_MAGIC:
-        return -2
-
-    var cap = Int(_read_u32_le(ring_base, 12))
-    var slot_bytes = Int(_read_u32_le(ring_base, 16))
-    var out_dim = Int(_read_u32_le(ring_base, 20))
-    if cap < 2 or (cap & (cap - 1)) != 0 or out_dim < 8:
-        return -3
+    if not _ptr_is_aligned(Int(out_best_protos), 4) or not _ptr_is_aligned(Int(out_best_scores), 4):
+        return -14
+    if Int(out_modalities) != 0 and not _ptr_is_aligned(Int(out_modalities), 4):
+        return -14
+    if Int(out_seqs) != 0 and not _ptr_is_aligned(Int(out_seqs), 8):
+        return -14
+    var hdr = _validate_arrow_ring_header(ring_base, ARROW_MM_RING_MAGIC, 8, 4096)
+    if hdr.err != 0:
+        return hdr.err
+    var cap = hdr.cap
+    var slot_bytes = hdr.slot_bytes
+    var out_dim = hdr.dim
+    var min_slot = (ARROW_RING_SLOT_HEADER_BYTES + out_dim * 4 + 63) & (~63)
+    if slot_bytes < min_slot:
+        return -5
 
     var total_proto_elems = Int64(proto_count) * Int64(out_dim)
     var p_res = _resolve_f32_arrow_buffer(proto_array, total_proto_elems, Int64(out_dim))
@@ -1196,6 +1271,8 @@ def hgb_mojo_arrow_multimodal_pop_npu_batch(
         return p_res.err
     if p_res.addr == 0:
         return -6
+    if not _ptr_is_aligned(p_res.addr, 4):
+        return -14
 
     var protos_f32 = Pointer[Float32, MutExternalOrigin](unsafe_from_address=p_res.addr)
     fence[Ordering.ACQUIRE]()
@@ -1203,8 +1280,11 @@ def hgb_mojo_arrow_multimodal_pop_npu_batch(
     var tail = _ring_read_u64(ring_base, 96)
     if head <= tail:
         return 0
+    var diff_u64 = head - tail
+    if diff_u64 > UInt64(cap):
+        return -12
 
-    var avail = Int(head - tail)
+    var avail = Int(diff_u64)
     var to_pop = avail if avail < Int(max_items) else Int(max_items)
     var n_protos = Int(proto_count)
     var popped = 0
@@ -1238,6 +1318,8 @@ def hgb_mojo_arrow_multimodal_pop_npu_batch(
             v_norm_sq += vs * vs
             j += 1
         var v_norm = sqrt(v_norm_sq)
+        if (v_norm - v_norm) != 0.0:
+            return -9
 
         var best_idx: Int32 = 0
         var best_score: Float32 = -2.0

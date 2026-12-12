@@ -26,6 +26,10 @@ if str(_REPO_ROOT) not in sys.path:
 from integrations.office365.offline_resilience import SpscMmapRingSpool  # noqa: E402
 from integrations.oss_office.governor_otel_connector import MojoPidGovernorClient  # noqa: E402
 from integrations.otel_sink_daemon import OtelSinkDaemon, OtelSinkDaemonConfig  # noqa: E402
+from integrations.resilient_outbox import (  # noqa: E402
+    OutboxStatus,
+    PersistentTransactionalOutbox,
+)
 from integrations.resilience import (  # noqa: E402
     CB_CLOSED,
     CB_HALF_OPEN,
@@ -363,9 +367,16 @@ class ErpCircuitGovernor:
 
 
 class ErpStorageFallbackQueue:
-    """Dual-tier `hgb-storage` offline queue & idempotency ledger (`SpscMmapRingSpool` + SQLite WAL + append-only event bus)."""
+    """Dual-tier `hgb-storage` offline queue & idempotency ledger (`SpscMmapRingSpool` + SQLite WAL transactional outbox)."""
 
-    def __init__(self, state_dir: Path | str, ring_capacity: int = 262_144) -> None:
+    def __init__(
+        self,
+        state_dir: Path | str,
+        ring_capacity: int = 262_144,
+        max_attempts: int = 5,
+        backoff_base_ms: float = 50.0,
+        backoff_max_ms: float = 30_000.0,
+    ) -> None:
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.sqlite_path = self.state_dir / "erp_offline_queue.db"
@@ -374,58 +385,17 @@ class ErpStorageFallbackQueue:
             self.state_dir / f"erp_spsc_{threading.get_ident()}.shm",
             capacity_bytes=ring_capacity,
         )
-        self._lock = threading.Lock()
-        self._conn = sqlite3.connect(str(self.sqlite_path), check_same_thread=False)
-        self._conn.execute("PRAGMA journal_mode=WAL;")
-        self._conn.execute("PRAGMA synchronous=NORMAL;")
-        self._conn.execute("PRAGMA busy_timeout=5000;")
-        self._conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS erp_offline_queue (
-                seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                op_id TEXT NOT NULL UNIQUE,
-                idempotency_key TEXT NOT NULL,
-                provider TEXT NOT NULL,
-                operation TEXT NOT NULL,
-                entity_id TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                created_at_ms INTEGER NOT NULL,
-                attempts INTEGER NOT NULL DEFAULT 0,
-                last_error TEXT NOT NULL DEFAULT '',
-                status TEXT NOT NULL DEFAULT 'PENDING'
-            );
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_erp_queue_idem
-                ON erp_offline_queue (idempotency_key)
-                WHERE status = 'PENDING';
-            CREATE TABLE IF NOT EXISTS erp_idempotency_ledger (
-                idempotency_key TEXT PRIMARY KEY,
-                provider TEXT NOT NULL,
-                operation TEXT NOT NULL,
-                entity_id TEXT NOT NULL,
-                status TEXT NOT NULL,
-                response_json TEXT NOT NULL,
-                response_blake2b TEXT NOT NULL,
-                created_at_ms INTEGER NOT NULL,
-                updated_at_ms INTEGER NOT NULL
-            );
-            """
+        self.outbox = PersistentTransactionalOutbox(
+            self.sqlite_path,
+            event_bus_path=self.event_bus_path,
+            ring=self.ring,
+            default_max_attempts=max_attempts,
+            default_backoff_base_ms=backoff_base_ms,
+            default_backoff_max_ms=backoff_max_ms,
         )
-        self._conn.commit()
-
-    def _append_event_bus(self, record: Dict[str, Any]) -> None:
-        line = json.dumps(record, sort_keys=True)
-        with self.event_bus_path.open("a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
 
     def get_idempotent_result(self, idempotency_key: str) -> Optional[Dict[str, Any]]:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT response_json FROM erp_idempotency_ledger WHERE idempotency_key = ? AND status = 'COMPLETED'",
-                (idempotency_key,),
-            ).fetchone()
-            if not row:
-                return None
-            return json.loads(row[0])
+        return self.outbox.get_idempotent_result(idempotency_key)
 
     def record_idempotent_result(
         self,
@@ -435,35 +405,9 @@ class ErpStorageFallbackQueue:
         entity_id: str,
         response: Dict[str, Any],
     ) -> None:
-        raw_json = json.dumps(response, sort_keys=True, default=str)
-        digest = hashlib.blake2b(raw_json.encode("utf-8"), digest_size=32).hexdigest()
-        now_ms = time.time_ns() // 1_000_000
-        with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO erp_idempotency_ledger
-                    (idempotency_key, provider, operation, entity_id, status, response_json, response_blake2b, created_at_ms, updated_at_ms)
-                VALUES (?, ?, ?, ?, 'COMPLETED', ?, ?, ?, ?)
-                ON CONFLICT(idempotency_key) DO UPDATE SET
-                    status='COMPLETED',
-                    response_json=excluded.response_json,
-                    response_blake2b=excluded.response_blake2b,
-                    updated_at_ms=excluded.updated_at_ms
-                """,
-                (idempotency_key, provider, operation, entity_id, raw_json, digest, now_ms, now_ms),
-            )
-            self._conn.commit()
-            self._append_event_bus(
-                {
-                    "event": "idempotency_committed",
-                    "idempotency_key": idempotency_key,
-                    "provider": provider,
-                    "operation": operation,
-                    "entity_id": entity_id,
-                    "response_blake2b": digest,
-                    "ts_ms": now_ms,
-                }
-            )
+        self.outbox.record_idempotent_result(
+            idempotency_key, provider, operation, entity_id, response
+        )
 
     def enqueue(
         self,
@@ -473,145 +417,74 @@ class ErpStorageFallbackQueue:
         entity_id: str,
         payload: Dict[str, Any],
         reason: str,
+        *,
+        max_attempts: Optional[int] = None,
     ) -> QueuedErpOperation:
-        op_id = f"erp-op-{uuid.uuid4().hex[:16]}"
-        now_ms = time.time_ns() // 1_000_000
-        payload_json = json.dumps(payload, sort_keys=True, default=str)
-        staged = {
-            "op_id": op_id,
-            "idempotency_key": idempotency_key,
-            "provider": provider,
-            "operation": operation,
-            "entity_id": entity_id,
-            "payload": payload,
-            "created_at_ms": now_ms,
-        }
-        self.ring.push(canonical_json_bytes(staged))
-
-        with self._lock:
-            existing = self._conn.execute(
-                "SELECT op_id, created_at_ms, attempts FROM erp_offline_queue WHERE idempotency_key = ? AND status = 'PENDING'",
-                (idempotency_key,),
-            ).fetchone()
-            if existing:
-                return QueuedErpOperation(
-                    op_id=existing[0],
-                    idempotency_key=idempotency_key,
-                    provider=provider,
-                    operation=operation,
-                    entity_id=entity_id,
-                    payload=payload,
-                    created_at_ms=existing[1],
-                    attempts=existing[2],
-                    last_error=reason,
-                    status="PENDING",
-                )
-
-            self._conn.execute(
-                """
-                INSERT INTO erp_offline_queue
-                    (op_id, idempotency_key, provider, operation, entity_id, payload_json, created_at_ms, attempts, last_error, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 'PENDING')
-                """,
-                (op_id, idempotency_key, provider, operation, entity_id, payload_json, now_ms, reason[:512]),
-            )
-            self._conn.commit()
-            self._append_event_bus(
-                {
-                    "event": "queued_offline",
-                    "op_id": op_id,
-                    "idempotency_key": idempotency_key,
-                    "provider": provider,
-                    "operation": operation,
-                    "reason": reason[:256],
-                    "ts_ms": now_ms,
-                }
-            )
-
-        return QueuedErpOperation(
-            op_id=op_id,
+        rec = self.outbox.enqueue(
             idempotency_key=idempotency_key,
-            provider=provider,
+            channel=provider,
             operation=operation,
             entity_id=entity_id,
             payload=payload,
-            created_at_ms=now_ms,
-            attempts=0,
-            last_error=reason,
-            status="PENDING",
+            reason=reason,
+            max_attempts=max_attempts,
+            op_prefix="erp-op",
+        )
+        return QueuedErpOperation(
+            op_id=rec.op_id,
+            idempotency_key=rec.idempotency_key,
+            provider=rec.channel,
+            operation=rec.operation,
+            entity_id=rec.entity_id,
+            payload=rec.payload,
+            created_at_ms=rec.created_at_ms,
+            attempts=rec.attempts,
+            last_error=rec.last_error,
+            status=rec.status,
         )
 
     def pending_count(self, provider: Optional[str] = None) -> int:
-        with self._lock:
-            if provider:
-                row = self._conn.execute(
-                    "SELECT COUNT(*) FROM erp_offline_queue WHERE status = 'PENDING' AND provider = ?",
-                    (provider,),
-                ).fetchone()
-            else:
-                row = self._conn.execute(
-                    "SELECT COUNT(*) FROM erp_offline_queue WHERE status = 'PENDING'"
-                ).fetchone()
-            return int(row[0]) if row else 0
+        return self.outbox.pending_count(channel=provider)
 
-    def peek_batch(self, max_batch: int = 32, provider: Optional[str] = None) -> List[QueuedErpOperation]:
-        while self.ring.pop() is not None:
-            pass
-        with self._lock:
-            if provider:
-                rows = self._conn.execute(
-                    """
-                    SELECT op_id, idempotency_key, provider, operation, entity_id, payload_json, created_at_ms, attempts, last_error, status
-                    FROM erp_offline_queue
-                    WHERE status = 'PENDING' AND provider = ?
-                    ORDER BY seq ASC LIMIT ?
-                    """,
-                    (provider, max(1, int(max_batch))),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    """
-                    SELECT op_id, idempotency_key, provider, operation, entity_id, payload_json, created_at_ms, attempts, last_error, status
-                    FROM erp_offline_queue
-                    WHERE status = 'PENDING'
-                    ORDER BY seq ASC LIMIT ?
-                    """,
-                    (max(1, int(max_batch)),),
-                ).fetchall()
+    def dead_letter_count(self, provider: Optional[str] = None) -> int:
+        return self.outbox.dead_letter_count(channel=provider)
+
+    def peek_batch(
+        self,
+        max_batch: int = 32,
+        provider: Optional[str] = None,
+        *,
+        respect_backoff: bool = True,
+    ) -> List[QueuedErpOperation]:
+        recs = self.outbox.peek_batch(
+            max_batch=max_batch,
+            channel=provider,
+            respect_backoff=respect_backoff,
+        )
         return [
             QueuedErpOperation(
-                op_id=r[0],
-                idempotency_key=r[1],
-                provider=r[2],
-                operation=r[3],
-                entity_id=r[4],
-                payload=json.loads(r[5]),
-                created_at_ms=r[6],
-                attempts=r[7],
-                last_error=r[8],
-                status=r[9],
+                op_id=r.op_id,
+                idempotency_key=r.idempotency_key,
+                provider=r.channel,
+                operation=r.operation,
+                entity_id=r.entity_id,
+                payload=r.payload,
+                created_at_ms=r.created_at_ms,
+                attempts=r.attempts,
+                last_error=r.last_error,
+                status=r.status,
             )
-            for r in rows
+            for r in recs
         ]
 
     def mark_replayed(self, op_id: str) -> None:
-        with self._lock:
-            self._conn.execute("DELETE FROM erp_offline_queue WHERE op_id = ?", (op_id,))
-            self._conn.commit()
-            self._append_event_bus({"event": "replayed", "op_id": op_id, "ts_ms": time.time_ns() // 1_000_000})
+        self.outbox.mark_delivered(op_id)
 
-    def mark_retry_failed(self, op_id: str, error: str) -> None:
-        with self._lock:
-            self._conn.execute(
-                "UPDATE erp_offline_queue SET attempts = attempts + 1, last_error = ? WHERE op_id = ?",
-                (error[:512], op_id),
-            )
-            self._conn.commit()
+    def mark_retry_failed(self, op_id: str, error: str, *, retryable: bool = True) -> OutboxStatus:
+        return self.outbox.mark_failed(op_id, error, retryable=retryable)
 
     def close(self) -> None:
-        self.ring.close()
-        with self._lock:
-            self._conn.close()
+        self.outbox.close()
 
 
 @dataclass
@@ -903,7 +776,12 @@ class ErpResilienceWrapper:
                     last_state = self.circuit.record_failure(exc, check_flapping=check_flapping)
                     break
                 if self.retry_policy.sleep_enabled:
-                    delay_s = self.retry_policy.delay_secs_for_attempt(attempt, kernel=self.mojo_kernel)
+                    retry_after = getattr(exc, "retry_after_secs", None)
+                    delay_s = self.retry_policy.delay_secs_for_attempt(
+                        attempt,
+                        kernel=self.mojo_kernel,
+                        retry_after_secs=retry_after,
+                    )
                     await asyncio.sleep(delay_s)
 
         err_msg = str(last_exc) if last_exc else "Unknown ERP error"
@@ -967,19 +845,40 @@ class ErpResilienceWrapper:
             if not allowed:
                 last_error = f"Circuit breaker {cb_state} stopped replay"
                 break
-            try:
-                resp = await dispatcher(op)
-                self.circuit.record_success()
-                self.pid_governor.record_outcome(ok=True, rate_limited=False)
-                self.storage_queue.record_idempotent_result(
-                    op.idempotency_key, op.provider, op.operation, op.entity_id, resp
-                )
-                self.storage_queue.mark_replayed(op.op_id)
-                replayed += 1
-            except Exception as exc:  # noqa: BLE001
+            op_ok = False
+            op_last_exc: Optional[Exception] = None
+            max_replay_attempts = max(1, self.retry_policy.max_attempts)
+            for attempt in range(1, max_replay_attempts + 1):
+                try:
+                    resp = await dispatcher(op)
+                    self.circuit.record_success()
+                    self.pid_governor.record_outcome(ok=True, rate_limited=False)
+                    self.storage_queue.record_idempotent_result(
+                        op.idempotency_key, op.provider, op.operation, op.entity_id, resp
+                    )
+                    self.storage_queue.mark_replayed(op.op_id)
+                    replayed += 1
+                    op_ok = True
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    op_last_exc = exc
+                    retryable = getattr(exc, "retryable", True)
+                    status_code = getattr(exc, "status_code", None)
+                    is_rl = status_code == 429 or "429" in str(exc) or "rate" in str(exc).lower()
+                    self.pid_governor.record_outcome(ok=False, rate_limited=is_rl)
+                    if not retryable or attempt >= max_replay_attempts:
+                        break
+                    if self.retry_policy.sleep_enabled:
+                        delay_s = self.retry_policy.delay_secs_for_attempt(
+                            attempt,
+                            kernel=self.mojo_kernel,
+                            retry_after_secs=getattr(exc, "retry_after_secs", None),
+                        )
+                        await asyncio.sleep(delay_s)
+            if not op_ok and op_last_exc is not None:
                 failed += 1
-                last_error = str(exc)
-                self.circuit.record_failure(exc, check_flapping=False)
+                last_error = str(op_last_exc)
+                self.circuit.record_failure(op_last_exc, check_flapping=False)
                 self.storage_queue.mark_retry_failed(op.op_id, last_error)
 
         return ErpReplayReport(

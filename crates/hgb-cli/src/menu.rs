@@ -843,6 +843,20 @@ impl InteractiveCommandCatalog {
                 syntax: "hgb mirror --selector <sel> [--prop <prop>] --old <val> --new <val> [--file <path>] [--component <name>]",
                 description: "AST/tag-attribute aware JSX/TSX DevTools Click-to-Source sync: surgical DOM-to-code synchronization with component scoping and class collision avoidance.",
             },
+            CommandEntry {
+                name: "agy",
+                aliases: &["antigravity"],
+                category: "Antigravity/Bridge",
+                syntax: "hgb agy <map|route-npu|wasm|sanitize|compact|sandbox-exec|run-manifest|heal-middleware|otel>",
+                description: "Google Antigravity CLI bridge wiring Mojo NPU tensor routing, Arrow/Wasm plugins, eBPF+MicroVM sandboxing, unslop/compaction, healer middleware, and OTel sinks.",
+            },
+            CommandEntry {
+                name: "agent run",
+                aliases: &["act run"],
+                category: "Antigravity/Agents",
+                syntax: "hgb agent run --manifest <workflow.yaml> [--local] [--json]",
+                description: "Execute declarative Antigravity manifests through persistent hgbd daemon with eBPF preflight, Mojo NPU routing, Wasm Arrow tools, and self-healing.",
+            },
         ]
     }
 

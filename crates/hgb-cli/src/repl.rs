@@ -6039,6 +6039,34 @@ impl HagibisRepl {
                     println!("  Stderr:\n{}", res.stderr);
                 }
             }
+            HgbResponse::AgyManifestResult {
+                preflight,
+                agent_output,
+                turns_taken,
+                duration_ms,
+                steps_count,
+                heal_recovery,
+                otel_event_id,
+            } => {
+                println!("{}", "🪽 ANTIGRAVITY MANIFEST WORKFLOW COMPLETED 🪽".bold().cyan());
+                println!("  [•] eBPF Verified:  {}", preflight.ebpf_verified);
+                if let Some(ref npu) = preflight.npu_route {
+                    println!("  [•] Mojo NPU Lane:  {} ({:.2} W/MInf)", npu.backend.cyan(), npu.est_watts_per_minf);
+                }
+                if let Some(ref heal) = heal_recovery {
+                    println!("  [•] Heal Recovery:  healer_invoked={}, exit={:?}", heal.healer_invoked, heal.command_exit_code);
+                }
+                println!("  [•] Execution:      {} turns, {} steps, {} ms (OTel={})", turns_taken, steps_count, duration_ms, otel_event_id.dimmed());
+                ChatCanvas::print_markdown(&agent_output);
+            }
+            HgbResponse::AgyJobAccepted { job_id, status } => {
+                println!("{} Antigravity background job {} accepted (state={})", "✔".green().bold(), job_id.cyan(), status);
+            }
+            HgbResponse::AgyJobReport(rows) => {
+                for row in rows {
+                    println!("  • {} [{}] {}", row.job_id.cyan(), row.state, row.manifest_name);
+                }
+            }
             #[allow(unreachable_patterns)]
             _ => {
                 println!("{}", "✔ Operation completed successfully.".green());

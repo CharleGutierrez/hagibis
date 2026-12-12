@@ -303,13 +303,29 @@ impl GrpcSwarmTransport {
         if header.magic != SWARM_RPC_MAGIC {
             return Err(HgbError::Execution(format!("Invalid magic header: {:x}", header.magic)));
         }
+        if header.version != 1 {
+            return Err(HgbError::Execution(format!("Unsupported RPC packet version: {}", header.version)));
+        }
 
         let payload_len = header.payload_len as usize;
-        if packet.len() < header_size + payload_len {
+        let total_len = header_size
+            .checked_add(payload_len)
+            .ok_or_else(|| HgbError::Execution("RPC packet payload length overflow".into()))?;
+        if packet.len() < total_len {
             return Err(HgbError::Execution("Incomplete packet payload".into()));
         }
 
-        let payload = &packet[header_size..header_size + payload_len];
+        let payload = &packet[header_size..total_len];
+        let computed_checksum = blake3::hash(payload).as_bytes()[0..4]
+            .iter()
+            .fold(0u32, |acc, &b| (acc << 8) | (b as u32));
+        if computed_checksum != header.checksum {
+            return Err(HgbError::Execution(format!(
+                "RPC payload checksum mismatch: expected 0x{:08x}, got 0x{:08x}",
+                header.checksum, computed_checksum
+            )));
+        }
+
         let msg: SwarmRpcMessage = serde_json::from_slice(payload)
             .map_err(|e| HgbError::Execution(format!("Deserialization error: {}", e)))?;
 
@@ -440,5 +456,11 @@ mod tests {
         transport.commit_task_result(result).unwrap();
         let report = transport.cluster_topology_report();
         assert_eq!(report["local_node_id"], "master-node");
+
+        // Security audit: tampered payload must fail checksum verification
+        let mut tampered = packet.clone();
+        let last_idx = tampered.len() - 1;
+        tampered[last_idx] ^= 0xFF;
+        assert!(transport.decode_rpc_packet(&tampered).is_err());
     }
 }

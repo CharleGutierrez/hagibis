@@ -113,6 +113,11 @@ HGB_EXPORT double hgb_mojo_pid_step(
 );
 HGB_EXPORT int32_t hgb_mojo_pid_get_state(void);
 HGB_EXPORT int32_t hgb_mojo_pid_reset(double kp, double ki, double kd);
+HGB_EXPORT int32_t hgb_mojo_pid_set_filter(
+    double err_deadband,
+    double deriv_tau_s,
+    double thermal_hyst_c
+);
 HGB_EXPORT int hgb_mojo_governor_evaluate(
     double p99_latency_ms,
     int64_t queue_depth,
@@ -163,6 +168,17 @@ HGB_EXPORT int32_t hgb_mojo_deadlock_watchdog_step(
     double thermal_c,
     double* out_anomaly_score,
     int32_t* out_freeze_recommend
+);
+HGB_EXPORT int32_t hgb_mojo_thermal_protection_step(
+    double cpu_temp_c,
+    double gpu_temp_c,
+    double mem_used_pct,
+    double thermal_warn_c,
+    double thermal_crit_c,
+    int32_t current_workers,
+    int32_t* out_action,
+    int32_t* out_max_freq_pct,
+    int32_t* out_target_workers
 );
 
 /* ------------------- NPU Exports (`libhgb_mojo_npu.so`) -------------------- */

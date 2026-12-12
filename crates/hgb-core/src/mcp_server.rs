@@ -4446,51 +4446,18 @@ impl HagibisMcpServer {
                 let query_norm_sq: f32 = query_vec.iter().map(|x| x * x).sum();
                 let query_norm = if query_norm_sq > 1e-12 { query_norm_sq.sqrt() } else { 1.0 };
 
-                let ptr = mmap.as_ptr();
                 let mut scored_indices: Vec<(f32, usize)> = Vec::with_capacity(current_count.min(top_k * 4));
 
                 for i in 0..current_count {
-                    let v_offset = payload_offset + i * vector_stride;
-                    if v_offset + dimension * std::mem::size_of::<f32>() > mmap.len() {
+                    let Some(v_offset) = i
+                        .checked_mul(vector_stride)
+                        .and_then(|rel| payload_offset.checked_add(rel))
+                    else {
                         break;
-                    }
-                    let candidate_slice = unsafe {
-                        std::slice::from_raw_parts(ptr.add(v_offset) as *const f32, dimension)
                     };
-
-                    // Single-pass 8-way unrolled cosine dot product
-                    let mut dot = 0.0f32;
-                    let mut norm_cand_sq = 0.0f32;
-                    let chunks_q = query_vec.chunks_exact(8);
-                    let chunks_c = candidate_slice.chunks_exact(8);
-                    let rem_q = chunks_q.remainder();
-                    let rem_c = chunks_c.remainder();
-
-                    let mut d0 = 0.0f32; let mut d1 = 0.0f32; let mut d2 = 0.0f32; let mut d3 = 0.0f32;
-                    let mut d4 = 0.0f32; let mut d5 = 0.0f32; let mut d6 = 0.0f32; let mut d7 = 0.0f32;
-                    let mut nc0 = 0.0f32; let mut nc1 = 0.0f32; let mut nc2 = 0.0f32; let mut nc3 = 0.0f32;
-                    let mut nc4 = 0.0f32; let mut nc5 = 0.0f32; let mut nc6 = 0.0f32; let mut nc7 = 0.0f32;
-
-                    for (cq, cc) in chunks_q.zip(chunks_c) {
-                        d0 += cq[0] * cc[0]; nc0 += cc[0] * cc[0];
-                        d1 += cq[1] * cc[1]; nc1 += cc[1] * cc[1];
-                        d2 += cq[2] * cc[2]; nc2 += cc[2] * cc[2];
-                        d3 += cq[3] * cc[3]; nc3 += cc[3] * cc[3];
-                        d4 += cq[4] * cc[4]; nc4 += cc[4] * cc[4];
-                        d5 += cq[5] * cc[5]; nc5 += cc[5] * cc[5];
-                        d6 += cq[6] * cc[6]; nc6 += cc[6] * cc[6];
-                        d7 += cq[7] * cc[7]; nc7 += cc[7] * cc[7];
-                    }
-                    dot += (d0 + d1) + (d2 + d3) + (d4 + d5) + (d6 + d7);
-                    norm_cand_sq += (nc0 + nc1) + (nc2 + nc3) + (nc4 + nc5) + (nc6 + nc7);
-
-                    for (&xq, &xc) in rem_q.iter().zip(rem_c.iter()) {
-                        dot += xq * xc;
-                        norm_cand_sq += xc * xc;
-                    }
-
-                    let norm_cand = if norm_cand_sq > 1e-12 { norm_cand_sq.sqrt() } else { 1.0 };
-                    let score = (dot / (query_norm * norm_cand)).clamp(-1.0, 1.0);
+                    let Some(score) = cosine_similarity_mmap_vector(&mmap, v_offset, &query_vec, query_norm) else {
+                        break;
+                    };
 
                     if score >= min_score {
                         scored_indices.push((score, i));
@@ -4632,7 +4599,6 @@ impl HagibisMcpServer {
                 let start = std::time::Instant::now();
                 let query_norm_sq: f32 = query_vec.iter().map(|x| x * x).sum();
                 let query_norm = if query_norm_sq > 1e-12 { query_norm_sq.sqrt() } else { 1.0 };
-                let ptr = mmap.as_ptr();
 
                 let mut scored_indices: Vec<(f32, usize)> = Vec::with_capacity(current_count.min(top_k * 4));
 
@@ -4662,47 +4628,15 @@ impl HagibisMcpServer {
                         }
                     }
 
-                    let v_offset = payload_offset + i * vector_stride;
-                    if v_offset + dimension * std::mem::size_of::<f32>() > mmap.len() {
+                    let Some(v_offset) = i
+                        .checked_mul(vector_stride)
+                        .and_then(|rel| payload_offset.checked_add(rel))
+                    else {
                         break;
-                    }
-
-                    let candidate_slice = unsafe {
-                        std::slice::from_raw_parts(ptr.add(v_offset) as *const f32, dimension)
                     };
-
-                    let mut dot = 0.0f32;
-                    let mut norm_cand_sq = 0.0f32;
-                    let chunks_q = query_vec.chunks_exact(8);
-                    let chunks_c = candidate_slice.chunks_exact(8);
-                    let rem_q = chunks_q.remainder();
-                    let rem_c = chunks_c.remainder();
-
-                    let mut d0 = 0.0f32; let mut d1 = 0.0f32; let mut d2 = 0.0f32; let mut d3 = 0.0f32;
-                    let mut d4 = 0.0f32; let mut d5 = 0.0f32; let mut d6 = 0.0f32; let mut d7 = 0.0f32;
-                    let mut nc0 = 0.0f32; let mut nc1 = 0.0f32; let mut nc2 = 0.0f32; let mut nc3 = 0.0f32;
-                    let mut nc4 = 0.0f32; let mut nc5 = 0.0f32; let mut nc6 = 0.0f32; let mut nc7 = 0.0f32;
-
-                    for (cq, cc) in chunks_q.zip(chunks_c) {
-                        d0 += cq[0] * cc[0]; nc0 += cc[0] * cc[0];
-                        d1 += cq[1] * cc[1]; nc1 += cc[1] * cc[1];
-                        d2 += cq[2] * cc[2]; nc2 += cc[2] * cc[2];
-                        d3 += cq[3] * cc[3]; nc3 += cc[3] * cc[3];
-                        d4 += cq[4] * cc[4]; nc4 += cc[4] * cc[4];
-                        d5 += cq[5] * cc[5]; nc5 += cc[5] * cc[5];
-                        d6 += cq[6] * cc[6]; nc6 += cc[6] * cc[6];
-                        d7 += cq[7] * cc[7]; nc7 += cc[7] * cc[7];
-                    }
-                    dot += ((d0 + d1) + (d2 + d3)) + ((d4 + d5) + (d6 + d7));
-                    norm_cand_sq += ((nc0 + nc1) + (nc2 + nc3)) + ((nc4 + nc5) + (nc6 + nc7));
-
-                    for (&xq, &xc) in rem_q.iter().zip(rem_c.iter()) {
-                        dot += xq * xc;
-                        norm_cand_sq += xc * xc;
-                    }
-
-                    let norm_cand = if norm_cand_sq > 1e-12 { norm_cand_sq.sqrt() } else { 1.0 };
-                    let score = (dot / (query_norm * norm_cand)).clamp(-1.0, 1.0);
+                    let Some(score) = cosine_similarity_mmap_vector(&mmap, v_offset, &query_vec, query_norm) else {
+                        break;
+                    };
 
                     if score >= min_score {
                         scored_indices.push((score, i));
@@ -4933,6 +4867,67 @@ impl HagibisMcpServer {
             other => Ok(format!("Tool '{}' recognized by Hagibis MCP dispatcher.", other)),
         }
     }
+}
+
+/// Computes bounded, alignment-safe cosine similarity between `query_vec` and an `f32` vector in `mmap`.
+fn cosine_similarity_mmap_vector(
+    mmap: &[u8],
+    v_offset: usize,
+    query_vec: &[f32],
+    query_norm: f32,
+) -> Option<f32> {
+    let byte_len = query_vec.len().checked_mul(std::mem::size_of::<f32>())?;
+    let end = v_offset.checked_add(byte_len)?;
+    if end > mmap.len() || query_vec.is_empty() {
+        return None;
+    }
+
+    let raw = &mmap[v_offset..end];
+    let mut dot = 0.0f32;
+    let mut norm_cand_sq = 0.0f32;
+
+    if (raw.as_ptr() as usize) % std::mem::align_of::<f32>() == 0 {
+        // SAFETY: `raw` is 4-byte aligned, has exact length `query_vec.len() * 4 <= isize::MAX`, and lives in `mmap`.
+        let candidate_slice = unsafe {
+            std::slice::from_raw_parts(raw.as_ptr() as *const f32, query_vec.len())
+        };
+        let chunks_q = query_vec.chunks_exact(8);
+        let chunks_c = candidate_slice.chunks_exact(8);
+        let rem_q = chunks_q.remainder();
+        let rem_c = chunks_c.remainder();
+
+        let (mut d0, mut d1, mut d2, mut d3, mut d4, mut d5, mut d6, mut d7) =
+            (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let (mut nc0, mut nc1, mut nc2, mut nc3, mut nc4, mut nc5, mut nc6, mut nc7) =
+            (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+
+        for (cq, cc) in chunks_q.zip(chunks_c) {
+            d0 += cq[0] * cc[0]; nc0 += cc[0] * cc[0];
+            d1 += cq[1] * cc[1]; nc1 += cc[1] * cc[1];
+            d2 += cq[2] * cc[2]; nc2 += cc[2] * cc[2];
+            d3 += cq[3] * cc[3]; nc3 += cc[3] * cc[3];
+            d4 += cq[4] * cc[4]; nc4 += cc[4] * cc[4];
+            d5 += cq[5] * cc[5]; nc5 += cc[5] * cc[5];
+            d6 += cq[6] * cc[6]; nc6 += cc[6] * cc[6];
+            d7 += cq[7] * cc[7]; nc7 += cc[7] * cc[7];
+        }
+        dot += ((d0 + d1) + (d2 + d3)) + ((d4 + d5) + (d6 + d7));
+        norm_cand_sq += ((nc0 + nc1) + (nc2 + nc3)) + ((nc4 + nc5) + (nc6 + nc7));
+
+        for (&xq, &xc) in rem_q.iter().zip(rem_c.iter()) {
+            dot += xq * xc;
+            norm_cand_sq += xc * xc;
+        }
+    } else {
+        for (&xq, bytes_c) in query_vec.iter().zip(raw.chunks_exact(4)) {
+            let xc = f32::from_le_bytes([bytes_c[0], bytes_c[1], bytes_c[2], bytes_c[3]]);
+            dot += xq * xc;
+            norm_cand_sq += xc * xc;
+        }
+    }
+
+    let norm_cand = if norm_cand_sq > 1e-12 { norm_cand_sq.sqrt() } else { 1.0 };
+    Some((dot / (query_norm * norm_cand)).clamp(-1.0, 1.0))
 }
 
 #[cfg(test)]

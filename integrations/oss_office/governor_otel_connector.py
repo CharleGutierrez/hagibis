@@ -48,6 +48,8 @@ class MojoPidGovernorClient:
             p
             for p in (
                 lib_path,
+                str(Path.home() / ".local" / "lib" / "libhgb_mojo_governor.so"),
+                "/var/tmp/hagibis-lexar-target/release/libhgb_mojo_governor.so",
                 str(Path.home() / ".cargo" / "bin" / "libhgb_mojo_governor.so"),
                 str(_REPO_ROOT / "mojo" / "build" / "libhgb_mojo_governor.so"),
                 "/usr/local/lib/libhgb_mojo_governor.so",
@@ -60,7 +62,21 @@ class MojoPidGovernorClient:
                 lib.hgb_mojo_pid_hysteresis_step.argtypes = [ctypes.c_double, ctypes.c_double]
                 lib.hgb_mojo_pid_hysteresis_step.restype = ctypes.c_double
                 lib.hgb_mojo_governor_version.restype = ctypes.c_char_p
-                lib.hgb_mojo_pid_reset.restype = None
+                lib.hgb_mojo_pid_reset.argtypes = [ctypes.c_double, ctypes.c_double, ctypes.c_double]
+                lib.hgb_mojo_pid_reset.restype = ctypes.c_int32
+                if hasattr(lib, "hgb_mojo_thermal_protection_step"):
+                    lib.hgb_mojo_thermal_protection_step.argtypes = [
+                        ctypes.c_double,
+                        ctypes.c_double,
+                        ctypes.c_double,
+                        ctypes.c_double,
+                        ctypes.c_double,
+                        ctypes.c_int32,
+                        ctypes.POINTER(ctypes.c_int32),
+                        ctypes.POINTER(ctypes.c_int32),
+                        ctypes.POINTER(ctypes.c_int32),
+                    ]
+                    lib.hgb_mojo_thermal_protection_step.restype = ctypes.c_int32
                 self._lib = lib
                 ver = lib.hgb_mojo_governor_version()
                 self._version = ver.decode("utf-8") if ver else "mojo-unknown"
@@ -72,9 +88,53 @@ class MojoPidGovernorClient:
     def is_accelerated(self) -> bool:
         return self._lib is not None
 
-    def reset(self) -> None:
+    def reset(self, kp: float = 2.0, ki: float = 0.5, kd: float = 1.0) -> None:
         if self._lib is not None:
-            self._lib.hgb_mojo_pid_reset()
+            self._lib.hgb_mojo_pid_reset(float(kp), float(ki), float(kd))
+
+    def evaluate_thermal_protection(
+        self,
+        cpu_temp_c: float,
+        gpu_temp_c: float = 0.0,
+        mem_used_pct: float = 0.0,
+        thermal_warn_c: float = 75.0,
+        thermal_crit_c: float = 84.0,
+        current_workers: int = 4,
+    ) -> Dict[str, Any]:
+        base_workers = max(1, int(current_workers))
+        if self._lib is not None and hasattr(self._lib, "hgb_mojo_thermal_protection_step"):
+            act_c = ctypes.c_int32(0)
+            freq_c = ctypes.c_int32(100)
+            wrk_c = ctypes.c_int32(base_workers)
+            self._lib.hgb_mojo_thermal_protection_step(
+                float(cpu_temp_c),
+                float(gpu_temp_c),
+                float(mem_used_pct),
+                float(thermal_warn_c),
+                float(thermal_crit_c),
+                base_workers,
+                ctypes.byref(act_c),
+                ctypes.byref(freq_c),
+                ctypes.byref(wrk_c),
+            )
+            action = int(act_c.value)
+            max_freq_pct = int(freq_c.value)
+            target_workers = int(wrk_c.value)
+        else:
+            peak_c = max(float(cpu_temp_c), float(gpu_temp_c))
+            if peak_c >= thermal_crit_c or mem_used_pct >= 92.0:
+                action, max_freq_pct, target_workers = 2, 50, 1
+            elif peak_c >= thermal_warn_c or mem_used_pct >= 85.0:
+                action, max_freq_pct, target_workers = 1, 75, max(1, base_workers // 2)
+            else:
+                action, max_freq_pct, target_workers = 0, 100, base_workers
+        labels = {0: "NOMINAL", 1: "DOWNCLOCK_WARN", 2: "THERMAL_SHED_CRITICAL"}
+        return {
+            "action_code": action,
+            "action": labels.get(action, "THERMAL_SHED_CRITICAL"),
+            "max_freq_pct": max_freq_pct,
+            "target_workers": target_workers,
+        }
 
     def evaluate(
         self,

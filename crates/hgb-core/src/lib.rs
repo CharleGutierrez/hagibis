@@ -2501,3 +2501,16 @@ pub use deadlock_replay_guard::{
     evaluate_deadlock_watchdog, AutonomousDeadlockReplayController, DeadlockEvaluationVerdict,
     DeadlockStatus, DeadlockTelemetrySample, RecordedWasmFrame, WasmForensicReplayReport,
 };
+pub mod antigravity_cli_bridge;
+pub use antigravity_cli_bridge::{
+    append_agy_job_ledger, collect_otel_hardware_telemetry, emit_cli_otel_event,
+    emit_cli_otel_event_to, list_or_execute_wasm_plugin, map_antigravity_surfaces,
+    parse_agent_manifest, parse_agent_manifest_str, resolve_workspace_root,
+    route_query_and_vectors, run_ast_compaction, run_manifest_preflight,
+    run_sandboxed_dynamic_exec, run_unslop_sanitize, run_with_heal_middleware,
+    surface_summary_table, AgentManifestSpec, AgyBackgroundJobStatus, AgyJobOutcomeSummary,
+    AntigravitySurfaceEntry, AntigravitySurfaceMap, AstCompactionBridgeReport,
+    HealMiddlewareReport, ManifestPreExecutionReport, NpuHwCapsSummary, NpuRouteReport,
+    SandboxedExecReport, UnslopSanitizeReport, WasmEbpfStatusSummary, WasmInvocationRequest,
+    WasmInvocationSummary,
+};

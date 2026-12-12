@@ -449,7 +449,16 @@ impl ZeroCopyTensorStream {
         };
 
         let payload_len = header.payload_len as usize;
-        let needed = align_up_64(INFER_FRAME_HEADER_SIZE + payload_len);
+        if payload_len > self.capacity {
+            return Err(HgbError::Verification(format!(
+                "Corrupt SHM frame payload_len={} exceeds ring capacity={}",
+                payload_len, self.capacity
+            )));
+        }
+        let total_frame = INFER_FRAME_HEADER_SIZE
+            .checked_add(payload_len)
+            .ok_or_else(|| HgbError::Verification("SHM frame size overflow".into()))?;
+        let needed = align_up_64(total_frame);
 
         if (occupied as usize) < needed {
             return Ok(None);
@@ -504,7 +513,16 @@ impl ZeroCopyTensorStream {
         };
 
         let payload_len = header.payload_len as usize;
-        let needed = align_up_64(INFER_FRAME_HEADER_SIZE + payload_len);
+        if payload_len > self.capacity {
+            return Err(HgbError::Verification(format!(
+                "Corrupt SHM frame payload_len={} exceeds ring capacity={}",
+                payload_len, self.capacity
+            )));
+        }
+        let total_frame = INFER_FRAME_HEADER_SIZE
+            .checked_add(payload_len)
+            .ok_or_else(|| HgbError::Verification("SHM frame size overflow".into()))?;
+        let needed = align_up_64(total_frame);
 
         if (occupied as usize) < needed {
             return Ok(None);
@@ -1063,7 +1081,16 @@ impl ZeroCopyTensorConsumer {
         };
 
         let payload_len = header.payload_len as usize;
-        let needed = align_up_64(INFER_FRAME_HEADER_SIZE + payload_len);
+        if payload_len > self.capacity {
+            return Err(HgbError::Verification(format!(
+                "Corrupt SHM frame payload_len={} exceeds ring capacity={}",
+                payload_len, self.capacity
+            )));
+        }
+        let total_frame = INFER_FRAME_HEADER_SIZE
+            .checked_add(payload_len)
+            .ok_or_else(|| HgbError::Verification("SHM frame size overflow".into()))?;
+        let needed = align_up_64(total_frame);
 
         if (occupied as usize) < needed {
             return Ok(None);
@@ -1116,7 +1143,16 @@ impl ZeroCopyTensorConsumer {
         };
 
         let payload_len = header.payload_len as usize;
-        let needed = align_up_64(INFER_FRAME_HEADER_SIZE + payload_len);
+        if payload_len > self.capacity {
+            return Err(HgbError::Verification(format!(
+                "Corrupt SHM frame payload_len={} exceeds ring capacity={}",
+                payload_len, self.capacity
+            )));
+        }
+        let total_frame = INFER_FRAME_HEADER_SIZE
+            .checked_add(payload_len)
+            .ok_or_else(|| HgbError::Verification("SHM frame size overflow".into()))?;
+        let needed = align_up_64(total_frame);
 
         if (occupied as usize) < needed {
             return Ok(None);

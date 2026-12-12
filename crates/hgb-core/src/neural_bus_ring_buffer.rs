@@ -357,11 +357,14 @@ impl NeuralBusRingBuffer {
 
     /// Publish a batch of vector embeddings directly from LanceDB with zero-copy SIMD alignment
     pub fn publish_vector_batch(&mut self, channel: SkillStreamingChannel, vectors: &[f32]) -> Result<u64> {
+        let byte_len = vectors
+            .len()
+            .checked_mul(std::mem::size_of::<f32>())
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| HgbError::Execution("Vector batch byte length overflow".into()))?;
+        // SAFETY: `vectors` is a valid non-null aligned `[f32]` slice whose byte length fits `isize::MAX`.
         let byte_slice = unsafe {
-            std::slice::from_raw_parts(
-                vectors.as_ptr() as *const u8,
-                vectors.len() * std::mem::size_of::<f32>(),
-            )
+            std::slice::from_raw_parts(vectors.as_ptr() as *const u8, byte_len)
         };
         self.publish_frame(channel, NeuralFrameKind::DenseVectors, byte_slice)
     }
@@ -380,21 +383,30 @@ impl NeuralBusRingBuffer {
 
         let slot_header: NeuralSlotHeader = unsafe {
             let src_ptr = self.mmap.as_ptr().add(header_offset) as *const NeuralSlotHeader;
-            std::ptr::read(src_ptr)
+            std::ptr::read_unaligned(src_ptr)
         };
 
         let len = slot_header.payload_len as usize;
         let payload = if slot_header.is_slab_allocated == 1 {
-            let slab_start = self.slab_offset_base() + (slot_header.slab_offset as usize);
-            if slab_start + len <= self.mmap.len() {
-                self.mmap[slab_start..slab_start + len].to_vec()
+            let slab_start = self
+                .slab_offset_base()
+                .checked_add(slot_header.slab_offset as usize)
+                .ok_or_else(|| HgbError::Execution("Slab offset arithmetic overflow".into()))?;
+            let slab_end = slab_start
+                .checked_add(len)
+                .ok_or_else(|| HgbError::Execution("Slab range arithmetic overflow".into()))?;
+            if slab_end <= self.mmap.len() {
+                self.mmap[slab_start..slab_end].to_vec()
             } else {
                 return Err(HgbError::Execution("Slab memory read bounds violation".into()));
             }
         } else {
             let inline_start = self.slot_payload_offset(slot_idx);
-            if inline_start + len <= self.mmap.len() {
-                self.mmap[inline_start..inline_start + len].to_vec()
+            let inline_end = inline_start
+                .checked_add(len)
+                .ok_or_else(|| HgbError::Execution("Inline payload range arithmetic overflow".into()))?;
+            if inline_end <= self.mmap.len() {
+                self.mmap[inline_start..inline_end].to_vec()
             } else {
                 return Err(HgbError::Execution("Inline payload read bounds violation".into()));
             }
@@ -407,7 +419,7 @@ impl NeuralBusRingBuffer {
         Ok(Some((slot_header, payload)))
     }
 
-    /// Read dense vector embedding batch directly with zero-copy f32 slice casting
+    /// Read dense vector embedding batch safely decoded as little-endian f32 elements
     pub fn read_next_vector_batch(&mut self) -> Result<Option<(NeuralSlotHeader, Vec<f32>)>> {
         if let Some((header, bytes)) = self.read_next_frame()? {
             if header.frame_kind != NeuralFrameKind::DenseVectors as u32 {
@@ -416,17 +428,17 @@ impl NeuralBusRingBuffer {
                     header.frame_kind
                 )));
             }
-
-            let num_floats = bytes.len() / std::mem::size_of::<f32>();
-            let mut floats = Vec::with_capacity(num_floats);
-            unsafe {
-                floats.set_len(num_floats);
-                std::ptr::copy_nonoverlapping(
-                    bytes.as_ptr() as *const f32,
-                    floats.as_mut_ptr(),
-                    num_floats,
-                );
+            if bytes.len() % std::mem::size_of::<f32>() != 0 {
+                return Err(HgbError::Execution(format!(
+                    "Unaligned DenseVectors payload byte length: {}",
+                    bytes.len()
+                )));
             }
+
+            let floats: Vec<f32> = bytes
+                .chunks_exact(std::mem::size_of::<f32>())
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
             Ok(Some((header, floats)))
         } else {
             Ok(None)

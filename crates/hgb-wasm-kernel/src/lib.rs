@@ -342,6 +342,9 @@ pub fn net_fetch(url: &str) -> Result<Vec<u8>, String> {
 /// Standard guest linear memory allocation for host string exchange
 #[no_mangle]
 pub extern "C" fn hgb_alloc(size: usize) -> *mut u8 {
+    if size == 0 || size > isize::MAX as usize {
+        return std::ptr::null_mut();
+    }
     let mut buf = Vec::with_capacity(size);
     let ptr = buf.as_mut_ptr();
     std::mem::forget(buf);
@@ -351,7 +354,7 @@ pub extern "C" fn hgb_alloc(size: usize) -> *mut u8 {
 /// Standard guest linear memory deallocation
 #[no_mangle]
 pub extern "C" fn hgb_dealloc(ptr: *mut u8, size: usize) {
-    if !ptr.is_null() {
+    if !ptr.is_null() && size > 0 && size <= isize::MAX as usize {
         unsafe {
             drop(Vec::from_raw_parts(ptr, 0, size));
         }
@@ -700,7 +703,14 @@ pub fn compute_vector_similarity(vec_a_offset: u32, vec_b_offset: u32, dims: u32
 /// Exported C-ABI: Stream raw f32 embedding vector directly into guest linear memory
 #[no_mangle]
 pub extern "C" fn hgb_stream_embedding_to_guest(dimensions: u32, raw_ptr: *const u8, len: usize) -> i32 {
-    if raw_ptr.is_null() || len != (dimensions as usize) * 4 {
+    let expected_len = match (dimensions as usize)
+        .checked_mul(std::mem::size_of::<f32>())
+        .filter(|&n| n > 0 && n <= isize::MAX as usize)
+    {
+        Some(n) => n,
+        None => return -1,
+    };
+    if raw_ptr.is_null() || len != expected_len {
         return -1;
     }
     let slice = unsafe { std::slice::from_raw_parts(raw_ptr, len) };
@@ -2174,7 +2184,38 @@ pub fn hgb_simd_relu_f32(tensor: &[f32]) -> Vec<f32> {
     output
 }
 
-#[inline(always)]
+#[inline]
+unsafe fn validate_ffi_f32_slice<'a>(ptr: *const f32, len: usize) -> Option<&'a [f32]> {
+    if ptr.is_null() || len == 0 {
+        return None;
+    }
+    let byte_len = len.checked_mul(std::mem::size_of::<f32>())?;
+    if byte_len > isize::MAX as usize || (ptr as usize) % std::mem::align_of::<f32>() != 0 {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+#[inline]
+unsafe fn validate_ffi_f32_slice_mut<'a>(ptr: *mut f32, len: usize) -> Option<&'a mut [f32]> {
+    if ptr.is_null() || len == 0 {
+        return None;
+    }
+    let byte_len = len.checked_mul(std::mem::size_of::<f32>())?;
+    if byte_len > isize::MAX as usize || (ptr as usize) % std::mem::align_of::<f32>() != 0 {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
+}
+
+#[inline]
+fn ranges_overlap(a_start: usize, a_bytes: usize, b_start: usize, b_bytes: usize) -> bool {
+    let a_end = a_start.saturating_add(a_bytes);
+    let b_end = b_start.saturating_add(b_bytes);
+    a_start < b_end && b_start < a_end
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn raw_simd_matmul(
     a_ptr: *const f32,
     b_ptr: *const f32,
@@ -2186,53 +2227,55 @@ pub fn raw_simd_matmul(
     if a_ptr.is_null() || b_ptr.is_null() || out_ptr.is_null() || m == 0 || k == 0 || n == 0 {
         return;
     }
+    let (Some(a_len), Some(b_len), Some(out_len)) =
+        (m.checked_mul(k), k.checked_mul(n), m.checked_mul(n))
+    else {
+        return;
+    };
+    let (Some(a_bytes), Some(b_bytes), Some(out_bytes)) = (
+        a_len.checked_mul(std::mem::size_of::<f32>()),
+        b_len.checked_mul(std::mem::size_of::<f32>()),
+        out_len.checked_mul(std::mem::size_of::<f32>()),
+    ) else {
+        return;
+    };
+    let out_addr = out_ptr as usize;
+    if ranges_overlap(out_addr, out_bytes, a_ptr as usize, a_bytes)
+        || ranges_overlap(out_addr, out_bytes, b_ptr as usize, b_bytes)
+    {
+        return;
+    }
 
-    unsafe {
-        std::ptr::write_bytes(out_ptr, 0, m * n);
+    let (Some(a), Some(b), Some(out)) = (unsafe {
+        (
+            validate_ffi_f32_slice(a_ptr, a_len),
+            validate_ffi_f32_slice(b_ptr, b_len),
+            validate_ffi_f32_slice_mut(out_ptr, out_len),
+        )
+    }) else {
+        return;
+    };
 
-        let n_chunks = n / 4;
-        let n_rem = n % 4;
+    out.fill(0.0);
+    let n_chunks = n / 4;
+    let rem_start = n_chunks * 4;
 
-        for i in 0..m {
-            let row_a_offset = i * k;
-            let row_c_offset = i * n;
-
-            for p in 0..k {
-                let a_val = *a_ptr.add(row_a_offset + p);
-                if a_val == 0.0 {
-                    continue;
-                }
-
-                let row_b_offset = p * n;
-
-                for c in 0..n_chunks {
-                    let j = c * 4;
-                    let b_idx = row_b_offset + j;
-                    let c_idx = row_c_offset + j;
-
-                    let b0 = *b_ptr.add(b_idx);
-                    let b1 = *b_ptr.add(b_idx + 1);
-                    let b2 = *b_ptr.add(b_idx + 2);
-                    let b3 = *b_ptr.add(b_idx + 3);
-
-                    let c0 = out_ptr.add(c_idx);
-                    let c1 = out_ptr.add(c_idx + 1);
-                    let c2 = out_ptr.add(c_idx + 2);
-                    let c3 = out_ptr.add(c_idx + 3);
-
-                    *c0 += a_val * b0;
-                    *c1 += a_val * b1;
-                    *c2 += a_val * b2;
-                    *c3 += a_val * b3;
-                }
-
-                let rem_start = n_chunks * 4;
-                for j in 0..n_rem {
-                    let col = rem_start + j;
-                    let b_val = *b_ptr.add(row_b_offset + col);
-                    let c_target = out_ptr.add(row_c_offset + col);
-                    *c_target += a_val * b_val;
-                }
+    for i in 0..m {
+        let row_a = &a[i * k..(i + 1) * k];
+        let row_c = &mut out[i * n..(i + 1) * n];
+        for (p, &a_val) in row_a.iter().enumerate() {
+            if a_val == 0.0 {
+                continue;
+            }
+            let row_b = &b[p * n..(p + 1) * n];
+            for (c_chunk, b_chunk) in row_c[..rem_start].chunks_exact_mut(4).zip(row_b[..rem_start].chunks_exact(4)) {
+                c_chunk[0] += a_val * b_chunk[0];
+                c_chunk[1] += a_val * b_chunk[1];
+                c_chunk[2] += a_val * b_chunk[2];
+                c_chunk[3] += a_val * b_chunk[3];
+            }
+            for (c_elem, &b_elem) in row_c[rem_start..].iter_mut().zip(&row_b[rem_start..]) {
+                *c_elem += a_val * b_elem;
             }
         }
     }
@@ -2272,31 +2315,40 @@ pub fn hgb_simd_matmul_f32(
 
 #[no_mangle]
 pub extern "C" fn wasm_simd_dot_f32(vec_a_ptr: *const f32, vec_b_ptr: *const f32, len: usize) -> f32 {
-    if vec_a_ptr.is_null() || vec_b_ptr.is_null() || len == 0 {
+    let (Some(slice_a), Some(slice_b)) = (unsafe {
+        (
+            validate_ffi_f32_slice(vec_a_ptr, len),
+            validate_ffi_f32_slice(vec_b_ptr, len),
+        )
+    }) else {
         return 0.0;
-    }
-    let slice_a = unsafe { std::slice::from_raw_parts(vec_a_ptr, len) };
-    let slice_b = unsafe { std::slice::from_raw_parts(vec_b_ptr, len) };
+    };
     hgb_simd_dot_product_f32(slice_a, slice_b)
 }
 
 #[no_mangle]
 pub extern "C" fn wasm_simd_cosine_f32(vec_a_ptr: *const f32, vec_b_ptr: *const f32, len: usize) -> f32 {
-    if vec_a_ptr.is_null() || vec_b_ptr.is_null() || len == 0 {
+    let (Some(slice_a), Some(slice_b)) = (unsafe {
+        (
+            validate_ffi_f32_slice(vec_a_ptr, len),
+            validate_ffi_f32_slice(vec_b_ptr, len),
+        )
+    }) else {
         return 0.0;
-    }
-    let slice_a = unsafe { std::slice::from_raw_parts(vec_a_ptr, len) };
-    let slice_b = unsafe { std::slice::from_raw_parts(vec_b_ptr, len) };
+    };
     cosine_similarity(slice_a, slice_b)
 }
 
 #[no_mangle]
 pub extern "C" fn wasm_simd_l2_f32(vec_a_ptr: *const f32, vec_b_ptr: *const f32, len: usize) -> f32 {
-    if vec_a_ptr.is_null() || vec_b_ptr.is_null() || len == 0 {
+    let (Some(slice_a), Some(slice_b)) = (unsafe {
+        (
+            validate_ffi_f32_slice(vec_a_ptr, len),
+            validate_ffi_f32_slice(vec_b_ptr, len),
+        )
+    }) else {
         return 0.0;
-    }
-    let slice_a = unsafe { std::slice::from_raw_parts(vec_a_ptr, len) };
-    let slice_b = unsafe { std::slice::from_raw_parts(vec_b_ptr, len) };
+    };
     let mut sum_sq = 0.0f32;
     for (&x, &y) in slice_a.iter().zip(slice_b.iter()) {
         let diff = x - y;
@@ -3096,6 +3148,27 @@ mod tests {
         let (cat2, conf2) = hgb_neural_classify_stacktrace_guest("Wasmtime trap: all fuel consumed");
         assert_eq!(cat2, "wasm_fuel_exhaustion");
         assert!(conf2 > 0.9);
+    }
+
+    #[test]
+    fn test_ffi_bounds_and_alignment_guards() {
+        // Overflow length in hgb_stream_embedding_to_guest must fail safely without UB
+        let dummy = [0u8; 16];
+        assert_eq!(hgb_stream_embedding_to_guest(u32::MAX, dummy.as_ptr(), 16), -1);
+        assert_eq!(hgb_stream_embedding_to_guest(0, dummy.as_ptr(), 0), -1);
+
+        // Unaligned pointer to wasm_simd_dot_f32 must be safely rejected (returns 0.0)
+        let aligned = [1.0f32, 2.0, 3.0, 4.0];
+        let raw_bytes = [0u8; 32];
+        let unaligned_ptr = unsafe { raw_bytes.as_ptr().add(1) as *const f32 };
+        assert_eq!(wasm_simd_dot_f32(unaligned_ptr, aligned.as_ptr(), 4), 0.0);
+        assert_eq!(wasm_simd_cosine_f32(unaligned_ptr, aligned.as_ptr(), 4), 0.0);
+        assert_eq!(wasm_simd_l2_f32(unaligned_ptr, aligned.as_ptr(), 4), 0.0);
+
+        // Overlapping output buffer in raw_simd_matmul must return cleanly without corrupting inputs
+        let mut buf = [1.0f32, 2.0, 3.0, 4.0];
+        raw_simd_matmul(buf.as_ptr(), buf.as_ptr(), buf.as_mut_ptr(), 2, 2, 2);
+        assert_eq!(buf, [1.0, 2.0, 3.0, 4.0]);
     }
 }
 

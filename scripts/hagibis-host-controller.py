@@ -234,15 +234,62 @@ def apply_host_modulation(
     sysfs_applied = False
     gov_script = repo_root / "scripts" / "cpu-governor.sh"
     if gov_script.is_file() and _sysfs_cpufreq_writable():
-        sp = subprocess.run(["bash", str(gov_script), profile], capture_output=True, text=True, timeout=5)
+        cmd_arg = profile
+        sp = subprocess.run(["bash", str(gov_script), cmd_arg], capture_output=True, text=True, timeout=5)
         sysfs_applied = sp.returncode == 0
-
     return {
         "profile": profile,
         "cgroup_applied": all(v["set_ok"] for v in cgroup_results.values()),
         "sysfs_cpufreq_writable": _sysfs_cpufreq_writable(),
         "sysfs_applied": sysfs_applied,
         "units": cgroup_results,
+    }
+
+
+def apply_thermal_downclock(
+    max_freq_pct: int,
+    target_workers: int,
+    target_units: Tuple[str, ...] = ("hgbd.service",),
+    repo_root: Path = _REPO_ROOT,
+) -> Dict[str, Any]:
+    """Enforces hardware frequency downclocking and systemd cgroup task shedding on thermal alert."""
+    pct = max(30, min(100, int(max_freq_pct)))
+    quota = f"{max(50, pct * 2)}%" if pct < 100 else ""
+    weight = "40" if pct <= 50 else ("60" if pct < 100 else "120")
+    cgroup_ok = True
+    for unit in target_units:
+        proc = subprocess.run(
+            [
+                "systemctl",
+                "--user",
+                "set-property",
+                unit,
+                f"CPUWeight={weight}",
+                f"CPUQuota={quota}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode != 0:
+            cgroup_ok = False
+
+    sysfs_downclocked = False
+    gov_script = repo_root / "scripts" / "cpu-governor.sh"
+    if gov_script.is_file() and _sysfs_cpufreq_writable():
+        if pct < 100:
+            sp = subprocess.run(
+                ["bash", str(gov_script), "downclock", str(pct)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            sysfs_downclocked = sp.returncode == 0
+    return {
+        "max_freq_pct": pct,
+        "target_workers": max(1, int(target_workers)),
+        "cgroup_shed_applied": cgroup_ok,
+        "sysfs_downclock_applied": sysfs_downclocked,
     }
 
 
@@ -309,11 +356,28 @@ class HagibisHostController:
             pid_output = err_scalar * 1.5
             pid_state = 0
 
+        thermal_prot = self.pid_client.evaluate_thermal_protection(
+            cpu_temp_c=sample.cpu_pkg_temp_c,
+            gpu_temp_c=0.0,
+            mem_used_pct=sample.mem_used_pct,
+            thermal_warn_c=75.0,
+            thermal_crit_c=84.0,
+            current_workers=4,
+        )
+
         profile = requested_profile or select_adaptive_profile(sample, pid_output)
+        if not requested_profile and thermal_prot["action_code"] >= 1:
+            profile = "powersave"
         modulation: Optional[Dict[str, Any]] = None
         if requested_profile or profile != self._last_profile:
             modulation = apply_host_modulation(profile)
             self._last_profile = profile
+        if thermal_prot["action_code"] >= 1:
+            thermal_shed = apply_thermal_downclock(
+                thermal_prot["max_freq_pct"],
+                thermal_prot["target_workers"],
+            )
+            modulation = {**(modulation or {}), "thermal_shed": thermal_shed}
 
         arrow_frame = self.arrow_bridge.publish_sample(sample, profile, pid_output)
 
@@ -323,6 +387,9 @@ class HagibisHostController:
                 "host_control.profile": profile,
                 "host_control.pid_output": round(pid_output, 4),
                 "host_control.pid_state": pid_state,
+                "host_control.thermal_action": thermal_prot["action"],
+                "host_control.thermal_max_freq_pct": thermal_prot["max_freq_pct"],
+                "host_control.thermal_target_workers": thermal_prot["target_workers"],
                 "host_control.pid_mojo_accelerated": self.pid_client.is_accelerated,
                 "host_control.arrow_mojo_accelerated": arrow_frame.mojo_accelerated,
                 "host_control.arrow_ipc_bytes": arrow_frame.arrow_bytes_len,

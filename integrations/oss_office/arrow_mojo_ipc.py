@@ -28,6 +28,12 @@ import arrow_flatbuffers_ipc as afb  # noqa: E402
 from integrations.oss_office.drivers import OssDocument  # noqa: E402
 
 EMBED_DIM = 16
+MAX_ARROW_SHM_BYTES = 256 * 1024 * 1024
+_EXPECTED_ARROW_FIELDS = (
+    ("row_index", "u32"),
+    ("text_cell", "utf8"),
+    ("embedding_f32", "fixed_list_f32"),
+)
 
 
 def deterministic_row_embedding(text: str, dim: int = EMBED_DIM) -> List[float]:
@@ -62,14 +68,46 @@ class ArrowInterchangePacket:
     mojo_flatbuf_sum_f32: float
 
     def verify_integrity(self) -> bool:
-        """Validates Arrow IPC header, HGBF FlatBuffer identifier, and finite Mojo outputs."""
-        if not self.arrow_ipc_bytes or len(self.flatbuf_hgbf_bytes) < 8:
+        """Validates Arrow IPC schema/batches, HGBF FlatBuffer envelope, and finite Mojo outputs."""
+        if (
+            self.num_rows < 0
+            or self.embed_dim <= 0
+            or not self.arrow_ipc_bytes
+            or len(self.flatbuf_hgbf_bytes) < 12
+        ):
             return False
         if self.flatbuf_hgbf_bytes[4:8] != b"HGBF":
             return False
         if not math.isfinite(self.mojo_flatbuf_sum_f32):
             return False
-        return all(math.isfinite(score) for score in self.mojo_cosine_scores)
+        if not all(math.isfinite(score) for score in self.mojo_cosine_scores):
+            return False
+        if self.mojo_accelerated and len(self.mojo_cosine_scores) != self.num_rows:
+            return False
+
+        try:
+            decoded_fields, decoded_batches = afb.parse_arrow_ipc_stream_metadata(self.arrow_ipc_bytes)
+            if len(decoded_fields) != len(_EXPECTED_ARROW_FIELDS):
+                return False
+            for field_spec, (exp_name, exp_kind) in zip(decoded_fields, _EXPECTED_ARROW_FIELDS):
+                if field_spec.name != exp_name or field_spec.kind != exp_kind:
+                    return False
+                if exp_kind == "fixed_list_f32" and field_spec.list_size != self.embed_dim:
+                    return False
+            if sum(b.num_rows for b in decoded_batches) != self.num_rows:
+                return False
+
+            env, _ = afb.verify_and_read_ast_vector_envelope(self.flatbuf_hgbf_bytes)
+            if (
+                env.dim != self.embed_dim
+                or env.num_vectors != self.num_rows
+                or len(env.vectors) != self.num_rows * self.embed_dim
+                or not all(math.isfinite(v) for v in env.vectors)
+            ):
+                return False
+        except Exception:  # noqa: BLE001
+            return False
+        return True
 
 
 class OssArrowMojoConnector:
@@ -141,14 +179,20 @@ class OssArrowMojoConnector:
         if self.mojo_bridge is not None:
             q_vec = deterministic_row_embedding(query_text or rows_text[0], EMBED_DIM)
             base_dir = Path(shm_dir) if shm_dir else Path(tempfile.gettempdir())
+            if base_dir.is_symlink():
+                raise RuntimeError(f"Refusing symlinked shared memory directory: {base_dir}")
             base_dir.mkdir(parents=True, exist_ok=True)
             shm_file = base_dir / (
                 f"hgb_oss_arrow_{os.getpid()}_{threading.get_ident()}_{uuid.uuid4().hex[:8]}.mmap"
             )
+            if shm_file.is_symlink():
+                raise RuntimeError(f"Refusing symlinked shared memory file: {shm_file}")
             need_bytes = max(
                 65_536,
                 afb.align_up(len(arrow_ipc_bytes) + len(flatbuf_hgbf_bytes) + 4096, 4096),
             )
+            if need_bytes > MAX_ARROW_SHM_BYTES:
+                raise RuntimeError(f"Arrow IPC shm region request {need_bytes} exceeds cap {MAX_ARROW_SHM_BYTES}")
             try:
                 with afb.PosixMmapArrowIpcRegion(shm_file, need_bytes, create=True) as region:
                     # 1. Stage query + candidate vectors & invoke Mojo Arrow cosine kernel

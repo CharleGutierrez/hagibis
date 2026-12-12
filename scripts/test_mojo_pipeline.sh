@@ -309,6 +309,39 @@ test("PID Integral Anti-Windup Saturation Bounded", out_clamped <= 10.0 * 0.5 + 
 gov.hgb_mojo_pid_reset(2.0, 0.5, 1.0)
 test("PID Clean Reset", gov.hgb_mojo_pid_get_state() == 0)
 
+# Noise Deadband + High-Freq LPF + Thermal Schmitt Hysteresis Verification
+gov.hgb_mojo_pid_set_filter.argtypes = [ctypes.c_double, ctypes.c_double, ctypes.c_double]
+gov.hgb_mojo_pid_set_filter.restype = ctypes.c_int32
+test("PID Filter Configuration Export", gov.hgb_mojo_pid_set_filter(0.01, 0.025, 2.5) == 0)
+
+# Micro-oscillation inside +/- 0.01 deadband produces exact 0.0 output
+jit_1 = gov.hgb_mojo_pid_hysteresis_step(0.008, 0.05)
+jit_2 = gov.hgb_mojo_pid_hysteresis_step(-0.008, 0.05)
+test("PID Deadband Suppresses Sensor Chatter", abs(jit_1) < 1e-9 and abs(jit_2) < 1e-9, f"jit=({jit_1:.6f},{jit_2:.6f})")
+
+# Derivative LPF attenuates 1kHz (dt=0.001s) step kick (unfiltered would exceed 40.0)
+step_hf = gov.hgb_mojo_pid_hysteresis_step(0.05, 0.001)
+test("PID Derivative LPF Attenuates 1kHz Spike", step_hf < 5.0, f"hf_out={step_hf:.4f}")
+
+# Thermal protection LPF + hysteresis holds throttle through minor dip and releases cleanly
+gov.hgb_mojo_pid_reset(2.0, 0.5, 1.0)
+gov.hgb_mojo_thermal_protection_step.argtypes = [
+    ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+    ctypes.c_int32, ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32),
+]
+gov.hgb_mojo_thermal_protection_step.restype = ctypes.c_int32
+t_act = ctypes.c_int32(0)
+t_freq = ctypes.c_int32(0)
+t_wk = ctypes.c_int32(0)
+rc_warn = gov.hgb_mojo_thermal_protection_step(78.0, 72.0, 60.0, 75.0, 88.0, 4, ctypes.byref(t_act), ctypes.byref(t_freq), ctypes.byref(t_wk))
+rc_dip = gov.hgb_mojo_thermal_protection_step(74.2, 71.0, 60.0, 75.0, 88.0, 4, ctypes.byref(t_act), ctypes.byref(t_freq), ctypes.byref(t_wk))
+test("Thermal Hysteresis Prevents Chatter on Shallow Dip", rc_warn == 1 and rc_dip == 1 and t_freq.value == 75, f"warn={rc_warn}, dip={rc_dip}, freq={t_freq.value}")
+rc_cool = rc_dip
+for _ in range(8):
+    rc_cool = gov.hgb_mojo_thermal_protection_step(62.0, 60.0, 50.0, 75.0, 88.0, 4, ctypes.byref(t_act), ctypes.byref(t_freq), ctypes.byref(t_wk))
+test("Thermal Hysteresis Releases Cleanly After Cooldown", rc_cool == 0 and t_freq.value == 100, f"cool={rc_cool}, freq={t_freq.value}")
+gov.hgb_mojo_pid_reset(2.0, 0.5, 1.0)
+
 # ==============================================================================
 # 5. SPSC Lock-Free Shared Memory Ring Buffer Drainage
 # ==============================================================================

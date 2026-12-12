@@ -35,6 +35,10 @@ from integrations.oss_office.arrow_mojo_ipc import (  # noqa: E402
     deterministic_row_embedding,
 )
 from integrations.otel_sink_daemon import OtelSinkDaemon  # noqa: E402
+from integrations.resilience import (  # noqa: E402
+    normalize_timeout_secs,
+    validate_external_target_url_or_path,
+)
 from integrations.security_sandbox_guard import (  # noqa: E402
     SandboxSecurityError,
     validate_outbound_url,
@@ -726,8 +730,12 @@ class AsyncErpHttpClient:
         verify_tls: bool = True,
         async_transport: Optional[AsyncTransportCallable] = None,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.timeout_secs = float(timeout_secs)
+        clean_base = (base_url or "").strip().rstrip("/")
+        ok_base, base_reason = validate_external_target_url_or_path(clean_base, strict=True)
+        if not ok_base:
+            raise ValueError(f"Unsafe ERP base_url rejected ({base_reason}): {base_url!r}")
+        self.base_url = clean_base
+        self.timeout_secs = normalize_timeout_secs(timeout_secs, default=10.0)
         self.verify_tls = bool(verify_tls)
         self._custom_transport = async_transport
         self._cookies: Dict[str, str] = {}
@@ -790,7 +798,13 @@ class AsyncErpHttpClient:
             if path_or_url.startswith(("http://", "https://"))
             else f"{self.base_url}/{path_or_url.lstrip('/')}"
         )
+        ok_url, url_reason = validate_external_target_url_or_path(url, strict=True)
+        if not ok_url:
+            raise SandboxSecurityError(f"Blocked unsafe ERP target URL ({url_reason}): {url!r}")
         req_headers = {"Accept": "application/json", **(headers or {})}
+        for hk, hv in req_headers.items():
+            if any(c in str(hk) or c in str(hv) for c in "\r\n\x00"):
+                raise SandboxSecurityError("Rejected CR/LF control byte in ERP request header")
         if self._cookies and "Cookie" not in req_headers:
             req_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in self._cookies.items())
 
@@ -854,7 +868,11 @@ class AsyncErpHttpClient:
             ) from exc
 
         if status == 429:
-            retry_after = float(resp_hdrs.get("retry-after", "1.0"))
+            raw_ra = resp_hdrs.get("retry-after", "1.0")
+            try:
+                retry_after = max(0.05, min(30.0, float(raw_ra)))
+            except (TypeError, ValueError):
+                retry_after = 1.0
             raise ErpRateLimitError(
                 f"{provider} rate limit hit (HTTP 429)",
                 retry_after_secs=retry_after,

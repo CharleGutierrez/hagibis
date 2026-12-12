@@ -781,6 +781,14 @@ pub use hdv_memory::{
     HdvAssociativeMemory, HdvMatchResult, HyperVector, DEFAULT_HDV_WORDS,
 };
 
+pub mod local_overlay_resilience;
+pub use local_overlay_resilience::{
+    build_overlayfs_mount_options, detect_kernel_overlayfs_support, normalize_rel_path,
+    DirtyOpKind, DirtySyncEntry, LocalOverlayStore, MountHealthState, OverlayConfig,
+    OverlayReadResult, OverlayStatusSnapshot, OverlaySyncReport, OverlayWriteResult,
+    ReadSource, WriteCommitMode,
+};
+
 
 
 

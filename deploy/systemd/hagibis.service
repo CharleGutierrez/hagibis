@@ -2,17 +2,15 @@
 Description=Hagibis Unified Host Integration, Hardware Governor & IPC Control Service
 Documentation=https://github.com/CharleGutierrez/hagibis
 After=media-toshiba-Lexar.mount network.target hgbd.service hgb-otel-sink.service
-Wants=hgbd.service hgb-otel-sink.service
-BindsTo=media-toshiba-Lexar.mount
-RequiresMountsFor=/media/toshiba/Lexar
-ConditionPathIsMountPoint=/media/toshiba/Lexar
+Wants=media-toshiba-Lexar.mount hgbd.service hgb-otel-sink.service
+JobTimeoutSec=10s
 ConditionPathExists=/media/toshiba/Lexar/hagibis/scripts/hagibis-host-controller.py
 StartLimitIntervalSec=120s
 StartLimitBurst=5
 
 [Service]
 Type=simple
-WorkingDirectory=/media/toshiba/Lexar/hagibis
+WorkingDirectory=-/media/toshiba/Lexar/hagibis
 Environment=PYTHONUNBUFFERED=1
 Environment=LD_LIBRARY_PATH=/home/toshiba/.local/lib:/var/tmp/hagibis-lexar-target/release
 Environment=CARGO_TARGET_DIR=/var/tmp/hagibis-lexar-target
@@ -35,10 +33,14 @@ MemoryMax=768M
 TasksMax=128
 ManagedOOMMemoryPressure=auto
 ManagedOOMMemoryPressureLimit=85%
+# User systemd service runs unprivileged (`CapabilityBoundingSet=` requires CAP_SETPCAP -> 218/CAPABILITIES)
 NoNewPrivileges=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 RestrictRealtime=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 StandardOutput=journal
 StandardError=journal
 

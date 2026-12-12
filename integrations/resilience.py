@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import http.client
 import json
+import math
 import os
 import random
 import re
@@ -25,6 +26,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlparse
 
 CB_CLOSED = "CLOSED"
 CB_OPEN = "OPEN"
@@ -248,18 +250,35 @@ class ResilienceAdaptiveProfile:
 
 
 _DANGEROUS_INJECTION_RE = re.compile(
-    r"(169\.254\.169\.254|fd00:ec2::254|metadata\.google\.internal|\.\./|;\s*rm\b|\|\s*sh\b|`|\$\()",
+    r"(169\.254\.169\.254|100\.100\.100\.200|fd00:(?:0)?ec2:|metadata\.google\.internal|\.\./|;\s*rm\b|\|\s*sh\b|`|\$\(|[\r\n\x00])",
     re.IGNORECASE,
 )
 
 
+def normalize_timeout_secs(timeout_secs: float, default: float = 3.0) -> float:
+    """Normalizes HTTP/IPC timeout seconds into a finite bounded range [0.1, 120.0]."""
+    try:
+        val = float(timeout_secs)
+    except (TypeError, ValueError):
+        return float(default)
+    if not math.isfinite(val) or val <= 0.0:
+        return float(default)
+    return max(0.1, min(120.0, val))
+
+
 def validate_external_target_url_or_path(target: str, strict: bool = True) -> Tuple[bool, Optional[str]]:
-    """Guards connector inputs against cloud IMDS SSRF, path traversal, and shell injection."""
+    """Guards connector inputs against cloud IMDS SSRF, embedded credentials, path traversal, and injection."""
     clean = (target or "").strip()
     if not clean:
         return False, "empty_target"
     if strict and _DANGEROUS_INJECTION_RE.search(clean):
         return False, "blocked_injection_or_ssrf_pattern"
+    if clean.lower().startswith(("http://", "https://")):
+        parsed = urlparse(clean)
+        if not parsed.hostname:
+            return False, "missing_url_hostname"
+        if strict and (parsed.username is not None or parsed.password is not None):
+            return False, "blocked_url_userinfo"
     return True, None
 
 
@@ -280,7 +299,10 @@ class RetryPolicy:
         )
 
     def delay_secs_for_attempt(
-        self, attempt: int, kernel: Optional[MojoPowerApexKernelBridge] = None
+        self,
+        attempt: int,
+        kernel: Optional[MojoPowerApexKernelBridge] = None,
+        retry_after_secs: Optional[float] = None,
     ) -> float:
         jitter = random.random()
         if kernel is not None:
@@ -290,7 +312,17 @@ class RetryPolicy:
             for _ in range(1, max(1, min(20, attempt))):
                 prev, curr = curr, prev + curr
             ms = min(self.max_delay_ms, curr * max(10.0, self.base_delay_ms) * (1.0 + 0.25 * jitter))
-        return ms / 1000.0
+        delay_s = ms / 1000.0
+        if retry_after_secs is not None:
+            try:
+                ra = float(retry_after_secs)
+            except (TypeError, ValueError):
+                ra = 0.0
+            if math.isfinite(ra) and ra > 0.0:
+                max_cap_s = max(self.max_delay_ms / 1000.0, 1.0)
+                jittered_ra = min(max_cap_s, ra * (1.0 + 0.15 * jitter))
+                delay_s = max(delay_s, jittered_ra)
+        return max(0.0, delay_s)
 
 
 class CircuitBreaker:
@@ -384,10 +416,19 @@ class KeepAliveHttpPool:
     """Thread-safe persistent HTTP/1.1 keep-alive connection pool using stdlib http.client."""
 
     def __init__(self, scheme: str, host: str, port: int, timeout_secs: float = 3.0) -> None:
-        self.scheme = scheme
-        self.host = host
-        self.port = port
-        self.timeout_secs = timeout_secs
+        clean_scheme = (scheme or "").strip().lower()
+        if clean_scheme not in ("http", "https"):
+            raise ValueError(f"Unsupported HTTP scheme: {scheme!r}")
+        clean_host = (host or "").strip()
+        if not clean_host or any(c in clean_host for c in "\r\n\x00"):
+            raise ValueError(f"Invalid HTTP host: {host!r}")
+        port_i = int(port)
+        if not (1 <= port_i <= 65535):
+            raise ValueError(f"Invalid TCP port: {port!r}")
+        self.scheme = clean_scheme
+        self.host = clean_host
+        self.port = port_i
+        self.timeout_secs = normalize_timeout_secs(timeout_secs, default=3.0)
         self._lock = threading.Lock()
         self._conn: Optional[http.client.HTTPConnection] = None
         self.connections_opened = 0
@@ -407,6 +448,11 @@ class KeepAliveHttpPool:
         body_bytes: Optional[bytes] = None,
         headers: Optional[Dict[str, str]] = None,
     ) -> Tuple[int, str]:
+        if any(c in path for c in "\r\n\x00"):
+            raise ValueError("Rejected CR/LF control byte in HTTP request path")
+        for hk, hv in (headers or {}).items():
+            if any(c in str(hk) or c in str(hv) for c in "\r\n\x00"):
+                raise ValueError("Rejected CR/LF control byte in HTTP header")
         with self._lock:
             last_exc: Optional[Exception] = None
             for attempt in range(2):

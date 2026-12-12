@@ -2,15 +2,12 @@
 Description=Hagibis Unified Rust OpenTelemetry Hardware & Sink Daemon (hgb-otel)
 Documentation=https://github.com/CharleGutierrez/hagibis
 After=media-toshiba-Lexar.mount hgbd.service network.target
-Wants=hgbd.service
-BindsTo=media-toshiba-Lexar.mount
-RequiresMountsFor=/media/toshiba/Lexar
-ConditionPathIsMountPoint=/media/toshiba/Lexar
-ConditionPathExists=/media/toshiba/Lexar/hagibis
+Wants=media-toshiba-Lexar.mount hgbd.service
+JobTimeoutSec=10s
 
 [Service]
 Type=simple
-WorkingDirectory=/media/toshiba/Lexar/hagibis
+WorkingDirectory=-/media/toshiba/Lexar/hagibis
 Environment=LD_LIBRARY_PATH=%h/.local/lib:/var/tmp/hagibis-lexar-target/release
 ExecStart=%h/.cargo/bin/hgb-otel --spool-dir %h/.hgb/otel_sinks --jsonl-sink /tmp/hgb_otel_events.jsonl --interval-ms 5000
 Restart=always
@@ -21,10 +18,14 @@ MemoryHigh=64M
 MemoryMax=128M
 CPUWeight=80
 TasksMax=64
+# User systemd service runs unprivileged (`CapabilityBoundingSet=` requires CAP_SETPCAP -> 218/CAPABILITIES)
 NoNewPrivileges=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 RestrictRealtime=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 StandardOutput=journal
 StandardError=journal
 

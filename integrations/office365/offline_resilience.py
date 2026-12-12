@@ -8,15 +8,26 @@ compatible with `skills/storage-sqlite/` schemas.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import mmap
-import sqlite3
 import struct
+import sys
 import threading
 import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from integrations.resilient_outbox import (  # noqa: E402
+    OutboxStatus,
+    PersistentTransactionalOutbox,
+)
 
 SPSC_HEADER_MAGIC = b"HGBO3651"
 SPSC_HEADER_SIZE = 64
@@ -130,39 +141,33 @@ class SpscMmapRingSpool:
 
 
 class OfficeOfflineResilienceQueue:
-    """Stores failed Office Web/Graph operations in SPSC SHM/mmap + SQLite WAL for replay."""
+    """Stores failed Office Web/Graph operations via SPSC SHM/mmap + `PersistentTransactionalOutbox`."""
 
-    def __init__(self, state_dir: Path | str, ring_capacity: int = 262_144) -> None:
+    def __init__(
+        self,
+        state_dir: Path | str,
+        ring_capacity: int = 262_144,
+        *,
+        max_attempts: int = 5,
+        backoff_base_ms: float = 50.0,
+        backoff_max_ms: float = 15_000.0,
+    ) -> None:
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.sqlite_path = self.state_dir / "office_offline_queue.db"
+        self.event_bus_path = self.state_dir / "office_outbox_events.jsonl"
         self.ring = SpscMmapRingSpool(
             self.state_dir / f"office_spsc_{threading.get_ident()}.shm",
             capacity_bytes=ring_capacity,
         )
-        self._lock = threading.Lock()
-        self._conn = sqlite3.connect(str(self.sqlite_path), check_same_thread=False)
-        self._conn.execute("PRAGMA journal_mode=WAL;")
-        self._conn.execute("PRAGMA synchronous=NORMAL;")
-        self._conn.execute("PRAGMA busy_timeout=5000;")
-        self._conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS office_offline_queue (
-                seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                op_id TEXT NOT NULL UNIQUE,
-                document_id TEXT NOT NULL,
-                app TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                enqueued_at_ms INTEGER NOT NULL,
-                attempts INTEGER NOT NULL DEFAULT 0,
-                last_error TEXT NOT NULL DEFAULT ''
-            )
-            """
+        self.outbox = PersistentTransactionalOutbox(
+            self.sqlite_path,
+            event_bus_path=self.event_bus_path,
+            ring=self.ring,
+            default_max_attempts=max_attempts,
+            default_backoff_base_ms=backoff_base_ms,
+            default_backoff_max_ms=backoff_max_ms,
         )
-        self._conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_office_py_queue_doc ON office_offline_queue (document_id, seq)"
-        )
-        self._conn.commit()
 
     def enqueue(
         self,
@@ -170,102 +175,86 @@ class OfficeOfflineResilienceQueue:
         app: str,
         payload: Dict[str, Any],
         reason: str = "",
+        *,
+        idempotency_key: Optional[str] = None,
+        max_attempts: Optional[int] = None,
     ) -> QueuedOfficeMutation:
-        import json
+        if idempotency_key and idempotency_key.strip():
+            eff_key = idempotency_key.strip()
+        else:
+            raw = json.dumps(
+                {"document_id": document_id, "app": app, "payload": payload},
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            ).encode("utf-8")
+            eff_key = f"o365:{hashlib.blake2b(raw, digest_size=24).hexdigest()}"
 
-        op_id = f"pyop-{uuid.uuid4().hex[:16]}"
-        now_ms = int(time.time() * 1000)
-        envelope = {
-            "op_id": op_id,
-            "document_id": document_id,
-            "app": app,
-            "payload": payload,
-            "enqueued_at_ms": now_ms,
-        }
-        encoded = json.dumps(envelope, separators=(",", ":"))
-        self.ring.push(encoded.encode("utf-8"))
-
-        with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO office_offline_queue
-                (op_id, document_id, app, payload_json, enqueued_at_ms, attempts, last_error)
-                VALUES (?, ?, ?, ?, ?, 0, ?)
-                """,
-                (op_id, document_id, app, json.dumps(payload), now_ms, reason),
-            )
-            self._conn.commit()
-
-        return QueuedOfficeMutation(
-            op_id=op_id,
-            document_id=document_id,
-            app=app,
+        rec = self.outbox.enqueue(
+            idempotency_key=eff_key,
+            channel=app,
+            operation="save_document",
+            entity_id=document_id,
             payload=payload,
-            enqueued_at_ms=now_ms,
-            attempts=0,
-            last_error=reason,
+            reason=reason,
+            max_attempts=max_attempts,
+            op_prefix="pyop",
+        )
+        return QueuedOfficeMutation(
+            op_id=rec.op_id,
+            document_id=rec.entity_id,
+            app=rec.channel,
+            payload=rec.payload,
+            enqueued_at_ms=rec.created_at_ms,
+            attempts=rec.attempts,
+            last_error=rec.last_error,
         )
 
     def pending_count(self) -> int:
-        with self._lock:
-            row = self._conn.execute("SELECT COUNT(*) FROM office_offline_queue").fetchone()
-            return int(row[0]) if row else 0
+        return self.outbox.pending_count()
 
-    def peek_batch(self, max_batch: int = 32) -> List[QueuedOfficeMutation]:
-        import json
+    def dead_letter_count(self) -> int:
+        return self.outbox.dead_letter_count()
 
-        while self.ring.pop() is not None:
-            pass
-
-        with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT op_id, document_id, app, payload_json, enqueued_at_ms, attempts, last_error
-                FROM office_offline_queue
-                ORDER BY seq ASC
-                LIMIT ?
-                """,
-                (max(1, int(max_batch)),),
-            ).fetchall()
-
+    def peek_batch(
+        self, max_batch: int = 32, *, respect_backoff: bool = True
+    ) -> List[QueuedOfficeMutation]:
+        recs = self.outbox.peek_batch(max_batch=max_batch, respect_backoff=respect_backoff)
         return [
             QueuedOfficeMutation(
-                op_id=r[0],
-                document_id=r[1],
-                app=r[2],
-                payload=json.loads(r[3]),
-                enqueued_at_ms=int(r[4]),
-                attempts=int(r[5]),
-                last_error=str(r[6]),
+                op_id=r.op_id,
+                document_id=r.entity_id,
+                app=r.channel,
+                payload=r.payload,
+                enqueued_at_ms=r.created_at_ms,
+                attempts=r.attempts,
+                last_error=r.last_error,
             )
-            for r in rows
+            for r in recs
         ]
 
     def mark_replayed(self, op_id: str) -> None:
-        with self._lock:
-            self._conn.execute("DELETE FROM office_offline_queue WHERE op_id = ?", (op_id,))
-            self._conn.commit()
+        self.outbox.mark_delivered(op_id)
 
-    def mark_failed(self, op_id: str, error_msg: str) -> None:
-        with self._lock:
-            self._conn.execute(
-                "UPDATE office_offline_queue SET attempts = attempts + 1, last_error = ? WHERE op_id = ?",
-                (error_msg, op_id),
-            )
-            self._conn.commit()
+    def mark_failed(
+        self, op_id: str, error_msg: str, *, retryable: bool = True
+    ) -> OutboxStatus:
+        return self.outbox.mark_failed(op_id, error_msg, retryable=retryable)
 
     def drain(
         self,
         replay_fn: Callable[[QueuedOfficeMutation], Any],
         max_batch: int = 32,
         stop_on_error: bool = True,
+        *,
+        respect_backoff: bool = True,
     ) -> ReplaySummary:
         t0 = time.perf_counter()
         replayed = 0
         failed = 0
         last_error = ""
 
-        for op in self.peek_batch(max_batch):
+        for op in self.peek_batch(max_batch, respect_backoff=respect_backoff):
             try:
                 replay_fn(op)
                 self.mark_replayed(op.op_id)
@@ -273,7 +262,8 @@ class OfficeOfflineResilienceQueue:
             except Exception as exc:  # noqa: BLE001
                 failed += 1
                 last_error = str(exc)
-                self.mark_failed(op.op_id, last_error)
+                retryable = getattr(exc, "retryable", True)
+                self.mark_failed(op.op_id, last_error, retryable=retryable)
                 if stop_on_error:
                     break
 
@@ -287,6 +277,4 @@ class OfficeOfflineResilienceQueue:
         )
 
     def close(self) -> None:
-        self.ring.close()
-        with self._lock:
-            self._conn.close()
+        self.outbox.close()

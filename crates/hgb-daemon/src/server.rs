@@ -242,6 +242,8 @@ pub struct DaemonState {
     pub firecracker_runner: Arc<crate::firecracker_microvm_runner::FirecrackerMicroVmRunner>,
     // Unified Enterprise Control Plane (MS Power Platform + Oracle APEX 23ai + eBPF/AF_XDP + Mojo)
     pub enterprise_control: Arc<crate::enterprise_control_plane::EnterpriseControlPlane>,
+    // Google Antigravity CLI persistent background agent workflow ledger
+    pub agy_background_jobs: Arc<tokio::sync::RwLock<HashMap<String, hgb_core::antigravity_cli_bridge::AgyBackgroundJobStatus>>>,
 }
 
 impl DaemonState {
@@ -679,6 +681,7 @@ impl DaemonState {
             hardware_telemetry_bridge,
             firecracker_runner,
             enterprise_control,
+            agy_background_jobs: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         }
     }
 
@@ -2231,82 +2234,14 @@ impl HagibisDaemon {
                 }
             }
             HgbRequest::AgentRun { prompt, model, max_turns, workspace_root } => {
-                let root = workspace_root.map(PathBuf::from).unwrap_or_else(|| ws_ctx.to_path_buf());
-                let active = state.active_model.read().await.clone();
-                let chosen = model.as_deref().unwrap_or(&active);
-                let req_model = if chosen == "auto" || chosen == "default" {
-                    active
-                } else {
-                    chosen.to_string()
-                };
-
-                let provider: Arc<dyn hgb_core::HgbProvider> = if hgb_core::OllamaProvider::is_ollama_model(&req_model) {
-                    if let Some(prov) = hgb_core::OllamaProvider::auto_discover() {
-                        Arc::new(prov)
-                    } else {
-                        return HgbResponse::Error("Ollama provider offline".to_string());
-                    }
-                } else if let Some(prov) = hgb_core::GeminiProvider::auto_discover() {
-                    Arc::new(prov)
-                } else if let Some(prov) = hgb_core::OllamaProvider::auto_discover() {
-                    Arc::new(prov)
-                } else {
-                    return HgbResponse::Error("No LLM provider available (run 'hgb login' or export GEMINI_API_KEY)".to_string());
-                };
-
-                let rules_mgr = hgb_core::WorkspaceRulesManager::discover(&root);
-                let rules_str = if rules_mgr.has_rules() { Some(rules_mgr.aggregate_rules()) } else { None };
-                let repomap = hgb_core::RepoMap::generate_map(&root, Some(50)).ok().map(|r| r.content);
-
-                let optimal_concurrency = state.governor_watchdog.optimal_task_concurrency();
-                let requested_turns = max_turns.unwrap_or(15);
-                let adjusted_turns = if optimal_concurrency == 1 {
-                    requested_turns.min(10)
-                } else {
-                    requested_turns
-                };
-
-                let config = hgb_core::AgentLoopConfig {
-                    max_turns: adjusted_turns,
-                    workspace_root: root,
-                    model: Some(req_model),
-                    auto_approve: true,
-                    turn_timeout_secs: 120,
-                };
-
-                let mut engine = hgb_core::ReActAgentEngine::new(provider, config);
-                let style_vault = state.style_vault.read().await;
-                let daemon_guidance = style_vault.render_prompt_guidance(5);
-                let fallback_style = if !daemon_guidance.is_empty() { Some(daemon_guidance.as_str()) } else { None };
-                let sys_prompt = engine.build_system_prompt(rules_str.as_deref(), repomap.as_deref(), None, fallback_style);
-                engine = engine.with_system_prompt(sys_prompt);
-
-                let mut final_prompt = prompt.clone();
-                if prompt.split_whitespace().count() > 3 {
-                    if let Ok(matched) = state.skill_store.match_skills(&prompt).await {
-                        let top_skills: Vec<_> = matched.into_iter().take(2).collect();
-                        if !top_skills.is_empty() {
-                            final_prompt.push_str("\n\n--- AUTO-INJECTED SKILLS ---\n");
-                            for skill in top_skills {
-                                let content = if skill.content.len() > 1000 {
-                                    &skill.content[..1000]
-                                } else {
-                                    &skill.content
-                                };
-                                final_prompt.push_str(&format!("Skill [{}]: {}\n{}\n\n", skill.name, skill.description, content));
-                            }
-                        }
-                    }
-                }
-
-                match engine.run(&final_prompt, |_| {}).await {
-                    Ok(report) => HgbResponse::AgentSession {
-                        output: report.final_output,
-                        turns: report.turns_taken,
-                        duration_ms: report.total_duration_ms,
-                        steps_count: report.steps.len(),
+                match Self::execute_react_agent_prompt(state, ws_ctx, prompt, model, max_turns, workspace_root).await {
+                    Ok((output, turns, duration_ms, steps_count)) => HgbResponse::AgentSession {
+                        output,
+                        turns,
+                        duration_ms,
+                        steps_count,
                     },
-                    Err(e) => HgbResponse::Error(e.to_string()),
+                    Err(e) => HgbResponse::Error(e),
                 }
             }
             HgbRequest::Heal { check_command, workspace_root } => {
@@ -5710,7 +5645,323 @@ impl HagibisDaemon {
                     Err(e) => HgbResponse::Error(format!("Firecracker teardown error: {}", e)),
                 }
             }
+
+            HgbRequest::AgyExecuteManifest { manifest, workspace_root, detach } => {
+                let _ = state.governor_watchdog.on_queue_active().await;
+                let root = workspace_root
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .or_else(|| manifest.workspace_root.as_deref().map(PathBuf::from))
+                    .unwrap_or_else(|| ws_ctx.to_path_buf());
+
+                if detach {
+                    let job_id = format!("agy-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+                    let manifest_name = manifest
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| "declarative-manifest".to_string());
+                    let started_at_iso = chrono::Utc::now().to_rfc3339();
+                    let initial = hgb_core::antigravity_cli_bridge::AgyBackgroundJobStatus {
+                        job_id: job_id.clone(),
+                        manifest_name: manifest_name.clone(),
+                        state: "running".to_string(),
+                        started_at_iso: started_at_iso.clone(),
+                        finished_at_iso: None,
+                        result: None,
+                        error: None,
+                    };
+                    state.agy_background_jobs.write().await.insert(job_id.clone(), initial.clone());
+                    hgb_core::append_agy_job_ledger(&root, &initial);
+
+                    let state_bg = Arc::clone(state);
+                    let job_id_bg = job_id.clone();
+                    tokio::spawn(async move {
+                        let resp = Self::execute_agy_manifest_internal(&state_bg, &root, manifest).await;
+                        let finished_at_iso = Some(chrono::Utc::now().to_rfc3339());
+                        let final_status = match resp {
+                            HgbResponse::AgyManifestResult {
+                                preflight,
+                                agent_output,
+                                turns_taken,
+                                duration_ms,
+                                steps_count,
+                                heal_recovery,
+                                otel_event_id,
+                            } => {
+                                let final_state = if heal_recovery.is_some() {
+                                    "recovered"
+                                } else {
+                                    "completed"
+                                };
+                                hgb_core::antigravity_cli_bridge::AgyBackgroundJobStatus {
+                                    job_id: job_id_bg.clone(),
+                                    manifest_name,
+                                    state: final_state.to_string(),
+                                    started_at_iso,
+                                    finished_at_iso,
+                                    result: Some(hgb_core::antigravity_cli_bridge::AgyJobOutcomeSummary {
+                                        ebpf_verified: Some(preflight.ebpf_verified),
+                                        npu_backend: preflight.npu_route.as_ref().map(|n| n.backend.clone()),
+                                        agent_output,
+                                        turns_taken,
+                                        duration_ms,
+                                        steps_count,
+                                        healer_invoked: heal_recovery.as_ref().map(|h| h.healer_invoked),
+                                        otel_event_id,
+                                    }),
+                                    error: None,
+                                }
+                            }
+                            HgbResponse::Error(err) => hgb_core::antigravity_cli_bridge::AgyBackgroundJobStatus {
+                                job_id: job_id_bg.clone(),
+                                manifest_name,
+                                state: "failed".to_string(),
+                                started_at_iso,
+                                finished_at_iso,
+                                result: None,
+                                error: Some(err),
+                            },
+                            other => hgb_core::antigravity_cli_bridge::AgyBackgroundJobStatus {
+                                job_id: job_id_bg.clone(),
+                                manifest_name,
+                                state: "completed".to_string(),
+                                started_at_iso,
+                                finished_at_iso,
+                                result: Some(hgb_core::antigravity_cli_bridge::AgyJobOutcomeSummary {
+                                    ebpf_verified: None,
+                                    npu_backend: None,
+                                    agent_output: format!("{other:?}"),
+                                    turns_taken: 0,
+                                    duration_ms: 0,
+                                    steps_count: 0,
+                                    healer_invoked: None,
+                                    otel_event_id: String::new(),
+                                }),
+                                error: None,
+                            },
+                        };
+                        state_bg
+                            .agy_background_jobs
+                            .write()
+                            .await
+                            .insert(job_id_bg, final_status.clone());
+                        hgb_core::append_agy_job_ledger(&root, &final_status);
+                    });
+
+                    HgbResponse::AgyJobAccepted {
+                        job_id,
+                        status: "running".to_string(),
+                    }
+                } else {
+                    Self::execute_agy_manifest_internal(state, &root, manifest).await
+                }
+            }
+
+            HgbRequest::AgyJobStatus { job_id } => {
+                let jobs = state.agy_background_jobs.read().await;
+                let mut rows: Vec<_> = match job_id {
+                    Some(id) => jobs.get(&id).cloned().into_iter().collect(),
+                    None => jobs.values().cloned().collect(),
+                };
+                rows.sort_by(|a, b| a.started_at_iso.cmp(&b.started_at_iso));
+                HgbResponse::AgyJobReport(rows)
+            }
         }
+    }
+
+    async fn execute_agy_manifest_internal(
+        state: &Arc<DaemonState>,
+        root: &Path,
+        manifest: hgb_core::antigravity_cli_bridge::AgentManifestSpec,
+    ) -> HgbResponse {
+        let manifest_for_pre = manifest.clone();
+        let root_for_pre = root.to_path_buf();
+        let preflight = match tokio::task::spawn_blocking(move || {
+            hgb_core::antigravity_cli_bridge::run_manifest_preflight(&root_for_pre, &manifest_for_pre)
+        })
+        .await
+        {
+            Ok(Ok(rep)) => rep,
+            Ok(Err(e)) => return HgbResponse::Error(format!("Antigravity manifest preflight failed: {e}")),
+            Err(e) => return HgbResponse::Error(format!("Antigravity manifest preflight join error: {e}")),
+        };
+
+        let mut heal_recovery = preflight.pre_command_heal.clone();
+        let (agent_output, turns_taken, duration_ms, steps_count) =
+            if manifest.model.as_deref() == Some("preflight-only") {
+                ("Declarative preflight pipeline completed.".to_string(), 0, 0, 0)
+            } else {
+                match Self::execute_react_agent_prompt(
+                    state,
+                    root,
+                    preflight.sanitized_prompt.clone(),
+                    manifest.model.clone(),
+                    Some(manifest.max_turns),
+                    Some(root.display().to_string()),
+                )
+                .await
+                {
+                    Ok(tuple) => tuple,
+                    Err(err_msg) => {
+                        if manifest.heal_on_failure {
+                            let _ = hgb_core::antigravity_cli_bridge::emit_cli_otel_event(
+                                "autonomous_healing_event",
+                                "WARN",
+                                &format!("Daemon auto-recovery triggered for manifest failure: {err_msg}"),
+                                serde_json::json!({
+                                    "manifest_name": manifest.name,
+                                    "workspace": root.display().to_string(),
+                                }),
+                            );
+                            let ws_heal = root.to_path_buf();
+                            let skill_name = manifest.name.clone().unwrap_or_else(|| "agy_daemon_recover".into());
+                            if let Ok(Ok(h)) = tokio::task::spawn_blocking(move || {
+                                hgb_core::antigravity_cli_bridge::run_with_heal_middleware(
+                                    &ws_heal,
+                                    &skill_name,
+                                    "cargo check --message-format=short",
+                                    true,
+                                    None,
+                                )
+                            })
+                            .await
+                            {
+                                heal_recovery = Some(h);
+                            }
+                        }
+                        let otel_event_id = hgb_core::antigravity_cli_bridge::emit_cli_otel_event(
+                            "agent_lifecycle_event",
+                            "WARN",
+                            &format!("AgyExecuteManifest failed after preflight: {err_msg}"),
+                            serde_json::json!({ "manifest_name": manifest.name }),
+                        )
+                        .unwrap_or_default();
+                        return HgbResponse::AgyManifestResult {
+                            preflight,
+                            agent_output: format!("Agent turn aborted: {err_msg}"),
+                            turns_taken: 0,
+                            duration_ms: 0,
+                            steps_count: 0,
+                            heal_recovery,
+                            otel_event_id,
+                        };
+                    }
+                }
+            };
+
+        let otel_event_id = hgb_core::antigravity_cli_bridge::emit_cli_otel_event(
+            "agent_lifecycle_event",
+            "INFO",
+            &format!(
+                "AgyExecuteManifest completed ({} turns, {} ms)",
+                turns_taken, duration_ms
+            ),
+            serde_json::json!({
+                "manifest_name": manifest.name,
+                "turns_taken": turns_taken,
+                "duration_ms": duration_ms,
+                "ebpf_verified": preflight.ebpf_verified,
+            }),
+        )
+        .unwrap_or_default();
+
+        HgbResponse::AgyManifestResult {
+            preflight,
+            agent_output,
+            turns_taken,
+            duration_ms,
+            steps_count,
+            heal_recovery,
+            otel_event_id,
+        }
+    }
+
+    async fn execute_react_agent_prompt(
+        state: &Arc<DaemonState>,
+        ws_ctx: &Path,
+        prompt: String,
+        model: Option<String>,
+        max_turns: Option<usize>,
+        workspace_root: Option<String>,
+    ) -> std::result::Result<(String, usize, u64, usize), String> {
+        let root = workspace_root.map(PathBuf::from).unwrap_or_else(|| ws_ctx.to_path_buf());
+        let active = state.active_model.read().await.clone();
+        let chosen = model.as_deref().unwrap_or(&active);
+        let req_model = if chosen == "auto" || chosen == "default" {
+            active
+        } else {
+            chosen.to_string()
+        };
+
+        let provider: Arc<dyn hgb_core::HgbProvider> = if hgb_core::OllamaProvider::is_ollama_model(&req_model) {
+            hgb_core::OllamaProvider::auto_discover()
+                .map(|p| Arc::new(p) as Arc<dyn hgb_core::HgbProvider>)
+                .ok_or_else(|| "Ollama provider offline".to_string())?
+        } else if let Some(prov) = hgb_core::GeminiProvider::auto_discover() {
+            Arc::new(prov)
+        } else if let Some(prov) = hgb_core::OllamaProvider::auto_discover() {
+            Arc::new(prov)
+        } else {
+            return Err("No LLM provider available (run 'hgb login' or export GEMINI_API_KEY)".to_string());
+        };
+
+        let rules_mgr = hgb_core::WorkspaceRulesManager::discover(&root);
+        let rules_str = if rules_mgr.has_rules() { Some(rules_mgr.aggregate_rules()) } else { None };
+        let repomap = hgb_core::RepoMap::generate_map(&root, Some(50)).ok().map(|r| r.content);
+
+        let optimal_concurrency = state.governor_watchdog.optimal_task_concurrency();
+        let requested_turns = max_turns.unwrap_or(15);
+        let adjusted_turns = if optimal_concurrency == 1 {
+            requested_turns.min(10)
+        } else {
+            requested_turns
+        };
+
+        let config = hgb_core::AgentLoopConfig {
+            max_turns: adjusted_turns,
+            workspace_root: root,
+            model: Some(req_model),
+            auto_approve: true,
+            turn_timeout_secs: 120,
+        };
+
+        let mut engine = hgb_core::ReActAgentEngine::new(provider, config);
+        let style_vault = state.style_vault.read().await;
+        let daemon_guidance = style_vault.render_prompt_guidance(5);
+        let fallback_style = if !daemon_guidance.is_empty() { Some(daemon_guidance.as_str()) } else { None };
+        let sys_prompt = engine.build_system_prompt(rules_str.as_deref(), repomap.as_deref(), None, fallback_style);
+        engine = engine.with_system_prompt(sys_prompt);
+
+        let mut final_prompt = prompt.clone();
+        if prompt.split_whitespace().count() > 3 {
+            if let Ok(matched) = state.skill_store.match_skills(&prompt).await {
+                let top_skills: Vec<_> = matched.into_iter().take(2).collect();
+                if !top_skills.is_empty() {
+                    final_prompt.push_str("\n\n--- AUTO-INJECTED SKILLS ---\n");
+                    for skill in top_skills {
+                        let content = if skill.content.len() > 1000 {
+                            &skill.content[..1000]
+                        } else {
+                            &skill.content
+                        };
+                        final_prompt.push_str(&format!("Skill [{}]: {}\n{}\n\n", skill.name, skill.description, content));
+                    }
+                }
+            }
+        }
+
+        engine
+            .run(&final_prompt, |_| {})
+            .await
+            .map(|report| {
+                (
+                    report.final_output,
+                    report.turns_taken,
+                    report.total_duration_ms,
+                    report.steps.len(),
+                )
+            })
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -6122,6 +6373,8 @@ mod tests {
         }.with_envelope(uuid::Uuid::new_v4().to_string(), Some(ws));
 
         let resp = HagibisDaemon::handle_request(&state, req).await;
+        let encoded = bincode::serialize(&resp).expect("bincode serialize AgyManifestResult");
+        let resp: HgbResponse = bincode::deserialize(&encoded).expect("bincode deserialize AgyManifestResult");
         match resp {
             HgbResponse::DaemonSelfHealResult(json_str) => {
                 assert!(json_str.contains("tool_module"));
@@ -6172,6 +6425,8 @@ mod tests {
         }.with_envelope(uuid::Uuid::new_v4().to_string(), Some(ws));
 
         let resp = HagibisDaemon::handle_request(&state, req).await;
+        let encoded = bincode::serialize(&resp).expect("bincode serialize AgyManifestResult");
+        let resp: HgbResponse = bincode::deserialize(&encoded).expect("bincode deserialize AgyManifestResult");
         match resp {
             HgbResponse::MultiTierSandboxResult(outcome) => {
                 assert_eq!(outcome.tier_used, hgb_core::multi_tier_sandbox::SandboxExecutionTier::Tier1WasmZig);
@@ -6252,6 +6507,107 @@ mod tests {
         } else {
             panic!("Expected text frame with updated telemetry");
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_agy_execute_manifest_preflight_and_otel_dispatch() {
+        let tmp = std::env::temp_dir().join(format!("hgb_agy_daemon_{}", uuid::Uuid::new_v4().simple()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let socket_path = tmp.join("daemon.sock");
+        let state = Arc::new(DaemonState::new(socket_path));
+
+        let repo_root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+        let ws = WorkspaceIdentity::from_path(&repo_root);
+        let manifest = hgb_core::antigravity_cli_bridge::AgentManifestSpec {
+            name: Some("daemon-agy-test".to_string()),
+            prompt: "route npu tensor and verify wasm plugin".to_string(),
+            model: Some("preflight-only".to_string()),
+            max_turns: 3,
+            workspace_root: Some(repo_root.display().to_string()),
+            sandbox_verify: true,
+            unslop_guard: true,
+            compact_ast: false,
+            heal_on_failure: false,
+            npu_route: Some(true),
+            wasm_plugin: Some("calculator".to_string()),
+            wasm_function: Some("add".to_string()),
+            wasm_args: vec![12.0, 30.0],
+            pre_command: None,
+            daemon_persist: true,
+        };
+
+        let req = HgbRequest::AgyExecuteManifest {
+            manifest: manifest.clone(),
+            workspace_root: Some(repo_root.display().to_string()),
+            detach: false,
+        }
+        .with_envelope(uuid::Uuid::new_v4().to_string(), Some(ws.clone()));
+
+        let resp = HagibisDaemon::handle_request(&state, req).await;
+        let encoded = bincode::serialize(&resp).expect("bincode serialize AgyManifestResult");
+        let resp: HgbResponse = bincode::deserialize(&encoded).expect("bincode deserialize AgyManifestResult");
+        match resp {
+            HgbResponse::AgyManifestResult {
+                preflight,
+                agent_output,
+                otel_event_id,
+                ..
+            } => {
+                assert!(preflight.ebpf_verified);
+                let npu = preflight.npu_route.expect("npu route");
+                assert!(npu.ast_weights_mojo_used);
+                assert!(npu.arrow_ipc_mojo_used);
+                let w = preflight.wasm_result.expect("wasm report").report.expect("inner");
+                assert_eq!(w.results, vec![hgb_core::agentic_wasm_runner::WasmScalarVal::I32(42)]);
+                assert!(!otel_event_id.is_empty());
+                assert!(agent_output.contains("preflight pipeline completed"));
+            }
+            other => panic!("Expected AgyManifestResult, got: {:?}", other),
+        }
+
+        // Verify persistent detached background execution & job status query
+        let bg_req = HgbRequest::AgyExecuteManifest {
+            manifest,
+            workspace_root: Some(repo_root.display().to_string()),
+            detach: true,
+        }
+        .with_envelope(uuid::Uuid::new_v4().to_string(), Some(ws.clone()));
+        let accepted = HagibisDaemon::handle_request(&state, bg_req).await;
+        let job_id = match accepted {
+            HgbResponse::AgyJobAccepted { job_id, status } => {
+                assert_eq!(status, "running");
+                job_id
+            }
+            other => panic!("Expected AgyJobAccepted, got: {:?}", other),
+        };
+
+        let mut finished = false;
+        for _ in 0..50 {
+            let poll = HagibisDaemon::handle_request(
+                &state,
+                HgbRequest::AgyJobStatus {
+                    job_id: Some(job_id.clone()),
+                },
+            )
+            .await;
+            if let HgbResponse::AgyJobReport(rows) = poll {
+                let rep_enc = bincode::serialize(&HgbResponse::AgyJobReport(rows.clone())).expect("bincode serialize AgyJobReport");
+                let rep_dec: HgbResponse = bincode::deserialize(&rep_enc).expect("bincode deserialize AgyJobReport");
+                if let HgbResponse::AgyJobReport(dec_rows) = rep_dec {
+                    if let Some(row) = dec_rows.first() {
+                        if row.state == "completed" || row.state == "recovered" {
+                            assert!(row.result.is_some());
+                            finished = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(finished, "Detached daemon manifest job must complete asynchronously");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

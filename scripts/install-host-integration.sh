@@ -17,7 +17,9 @@ if [ -f "$DEPLOY_SYSTEMD/hgb-otel-sink.service" ]; then
     install -m 644 "$DEPLOY_SYSTEMD/hgb-otel-sink.service" "$USER_SYSTEMD/hgb-otel-sink.service"
 fi
 
-for svc in hgbd.service hgb-otel-sink.service hgb-governor-loop.service hgb-build-hygiene.service; do
+mkdir -p "${HOME}/.hgb/local_overlay/upper" "${HOME}/.hgb/local_overlay/work" "${HOME}/.hgb/otel_sinks"
+
+for svc in hagibis.service hgbd.service hgb-otel-sink.service hgb-governor-loop.service hgb-build-hygiene.service; do
     mkdir -p "$USER_SYSTEMD/${svc}.d"
     install -m 644 "$DEPLOY_SYSTEMD/10-lexar-mount.conf" "$USER_SYSTEMD/${svc}.d/10-lexar-mount.conf"
 done

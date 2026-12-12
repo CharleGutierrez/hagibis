@@ -34,6 +34,7 @@
 #      - hgb_mojo_lookahead_temporal_infer_from_shm
 # ==============================================================================
 
+from std.atomic import fence, Ordering
 from std.memory import Pointer, stack_allocation
 from std.ffi import c_char, external_call
 from std.math import abs, min, max, exp, tanh, fma, sqrt, round
@@ -44,11 +45,16 @@ comptime MPSC_SIMD_LANES: Int = 4
 comptime XOR_TS_MIX: UInt64 = 0x9E3779B97F4A7C15
 comptime XOR_SEQ_MIX: UInt64 = 0xBF58476D1CE4E5B9
 
-# PID Default Constants
+comptime PID_FILTER_MAGIC_HEADER: Float64 = 1346980914.0 # 'PID2' filter metadata initialized
 comptime PID_MAGIC_HEADER: Float64 = 1346980913.0 # 0x50494431 'PID1'
+comptime PID_SHM_BYTES: Int64 = 128 # Slots 0..15 Float64 (64B ABI-compatible + LPF/deadband slots)
 comptime DEFAULT_KP: Float64 = 2.0
 comptime DEFAULT_KI: Float64 = 0.5
 comptime DEFAULT_KD: Float64 = 1.0
+comptime DEFAULT_ERR_DEADBAND: Float64 = 0.01
+comptime DEFAULT_DERIV_TAU_S: Float64 = 0.025
+comptime DEFAULT_THERMAL_LPF_ALPHA: Float64 = 0.35
+comptime DEFAULT_THERMAL_HYST_C: Float64 = 2.5
 comptime INTEGRAL_MAX_CLAMP: Float64 = 10.0
 comptime INTEGRAL_MIN_CLAMP: Float64 = -10.0
 
@@ -76,8 +82,8 @@ def _get_or_init_pid_state_shm() -> Pointer[Float64, MutOrigin]:
         var fb_span = fb_path.as_c_string_span()
         fd = external_call["open", Int32](fb_span.ptr(), 66, 438)
         
-    _ = external_call["ftruncate", Int32](fd, 64)
-    var addr = external_call["mmap", Int](0, 64, 3, 1, fd, 0) # PROT_READ|WRITE=3, MAP_SHARED=1
+    _ = external_call["ftruncate", Int32](fd, PID_SHM_BYTES)
+    var addr = external_call["mmap", Int](0, Int(PID_SHM_BYTES), 3, 1, fd, 0) # PROT_READ|WRITE=3, MAP_SHARED=1
     _ = external_call["close", Int32](fd)
     
     var ptr = Pointer[Float64, MutOrigin](unsafe_from_address=addr)
@@ -90,12 +96,40 @@ def _get_or_init_pid_state_shm() -> Pointer[Float64, MutOrigin]:
         ptr[unsafe_offset=4] = 0.0 # integral accumulator
         ptr[unsafe_offset=5] = 0.0 # previous error
         ptr[unsafe_offset=6] = 0.0 # state (0=CLOSED)
-        ptr[unsafe_offset=7] = 0.0 # reserved
+        ptr[unsafe_offset=7] = DEFAULT_ERR_DEADBAND
+        ptr[unsafe_offset=8] = DEFAULT_DERIV_TAU_S
+        ptr[unsafe_offset=9] = 0.0 # filtered_deriv
+        ptr[unsafe_offset=10] = 0.0 # filtered_err
+        ptr[unsafe_offset=11] = 0.0 # filtered_peak_temp
+        ptr[unsafe_offset=12] = 0.0 # thermal_prev_action
+        ptr[unsafe_offset=13] = DEFAULT_THERMAL_HYST_C
+        ptr[unsafe_offset=14] = PID_FILTER_MAGIC_HEADER
+    elif ptr[unsafe_offset=14] != PID_FILTER_MAGIC_HEADER:
+        ptr[unsafe_offset=7] = DEFAULT_ERR_DEADBAND
+        ptr[unsafe_offset=8] = DEFAULT_DERIV_TAU_S
+        ptr[unsafe_offset=9] = 0.0
+        ptr[unsafe_offset=10] = 0.0
+        ptr[unsafe_offset=11] = 0.0
+        ptr[unsafe_offset=12] = 0.0
+        ptr[unsafe_offset=13] = DEFAULT_THERMAL_HYST_C
+        ptr[unsafe_offset=14] = PID_FILTER_MAGIC_HEADER
     return ptr
+
+
+@always_inline
+def _apply_err_deadband(err: Float64, deadband: Float64) -> Float64:
+    if (deadband - deadband) != 0.0 or deadband <= 0.0:
+        return err
+    if abs(err) <= deadband:
+        return 0.0
+    if err > 0.0:
+        return err - deadband
+    return err + deadband
+
 
 @export("hgb_mojo_pid_hysteresis_step")
 def hgb_mojo_pid_hysteresis_step(current_err: Float64, dt_s: Float64) abi("C") -> Float64:
-    """Executes a single PID telemetry control step with anti-windup and adaptive hysteresis.
+    """Executes a single PID telemetry control step with noise deadband, derivative LPF, anti-windup, and hysteresis.
 
     Args:
         current_err: Present deviation error metric (e.g. failure rate or latency spike).
@@ -111,9 +145,12 @@ def hgb_mojo_pid_hysteresis_step(current_err: Float64, dt_s: Float64) abi("C") -
     var integral = ptr[unsafe_offset=4]
     var prev_err = ptr[unsafe_offset=5]
     var cur_state = ptr[unsafe_offset=6]
+    var deadband = ptr[unsafe_offset=7]
+    var deriv_tau_s = ptr[unsafe_offset=8]
+    var prev_fd = ptr[unsafe_offset=9]
 
     var dt = dt_s
-    if (dt - dt) != 0.0 or dt <= 0.0:
+    if (dt - dt) != 0.0 or dt <= 0.0001:
         dt = 0.01
 
     if (current_err - current_err) != 0.0:
@@ -121,26 +158,40 @@ def hgb_mojo_pid_hysteresis_step(current_err: Float64, dt_s: Float64) abi("C") -
         ptr[unsafe_offset=6] = 2.0
         return 2.5
 
-    # 1. Proportional Term
-    var p_term = kp * current_err
+    var eff_err = _apply_err_deadband(current_err, deadband)
 
-    # 2. Integral Term with Anti-Windup Clamping
-    integral += current_err * dt
-    if integral > INTEGRAL_MAX_CLAMP:
-        integral = INTEGRAL_MAX_CLAMP
-    elif integral < INTEGRAL_MIN_CLAMP:
-        integral = INTEGRAL_MIN_CLAMP
+    # 1. Proportional Term (deadband-gated)
+    var p_term = kp * eff_err
+
+    # 2. Integral Term with Anti-Windup Clamping (hold integral inside deadband)
+    if eff_err != 0.0:
+        integral += eff_err * dt
+        if integral > INTEGRAL_MAX_CLAMP:
+            integral = INTEGRAL_MAX_CLAMP
+        elif integral < INTEGRAL_MIN_CLAMP:
+            integral = INTEGRAL_MIN_CLAMP
     var i_term = ki * integral
 
-    # 3. Derivative Term
-    var derivative = (current_err - prev_err) / dt
+    # 3. Low-Pass Filtered Derivative Term: alpha = dt / (tau + dt)
+    var raw_deriv = (eff_err - prev_err) / dt
+    var alpha: Float64 = 1.0
+    if (deriv_tau_s - deriv_tau_s) == 0.0 and deriv_tau_s > 0.0:
+        alpha = dt / (deriv_tau_s + dt)
+    if (prev_fd - prev_fd) != 0.0:
+        prev_fd = 0.0
+    var derivative = prev_fd + alpha * (raw_deriv - prev_fd)
     var d_term = kd * derivative
 
     var output = p_term + i_term + d_term
+    if (output - output) != 0.0:
+        ptr[unsafe_offset=6] = 2.0
+        return 2.5
 
     # Persist updated state
     ptr[unsafe_offset=4] = integral
-    ptr[unsafe_offset=5] = current_err
+    ptr[unsafe_offset=5] = eff_err
+    ptr[unsafe_offset=9] = derivative
+    ptr[unsafe_offset=10] = eff_err
 
     # 4. Adaptive Hysteresis State Machine
     var err_magnitude = abs(output)
@@ -176,12 +227,47 @@ def hgb_mojo_pid_get_state() abi("C") -> Int32:
 def hgb_mojo_pid_reset(kp: Float64, ki: Float64, kd: Float64) abi("C") -> Int32:
     """Resets the governor PID parameters and resets accumulated integral state to zero."""
     var ptr = _get_or_init_pid_state_shm()
-    ptr[unsafe_offset=1] = kp if kp > 0.0 else DEFAULT_KP
-    ptr[unsafe_offset=2] = ki if ki >= 0.0 else DEFAULT_KI
-    ptr[unsafe_offset=3] = kd if kd >= 0.0 else DEFAULT_KD
+    var safe_kp = kp if ((kp - kp) == 0.0 and kp > 0.0) else DEFAULT_KP
+    var safe_ki = ki if ((ki - ki) == 0.0 and ki >= 0.0) else DEFAULT_KI
+    var safe_kd = kd if ((kd - kd) == 0.0 and kd >= 0.0) else DEFAULT_KD
+    ptr[unsafe_offset=1] = safe_kp
+    ptr[unsafe_offset=2] = safe_ki
+    ptr[unsafe_offset=3] = safe_kd
     ptr[unsafe_offset=4] = 0.0
     ptr[unsafe_offset=5] = 0.0
     ptr[unsafe_offset=6] = 0.0
+    ptr[unsafe_offset=7] = DEFAULT_ERR_DEADBAND
+    ptr[unsafe_offset=8] = DEFAULT_DERIV_TAU_S
+    ptr[unsafe_offset=9] = 0.0
+    ptr[unsafe_offset=10] = 0.0
+    ptr[unsafe_offset=11] = 0.0
+    ptr[unsafe_offset=12] = 0.0
+    ptr[unsafe_offset=13] = DEFAULT_THERMAL_HYST_C
+    ptr[unsafe_offset=14] = PID_FILTER_MAGIC_HEADER
+    return 0
+
+
+@export("hgb_mojo_pid_set_filter")
+def hgb_mojo_pid_set_filter(
+    err_deadband: Float64,
+    deriv_tau_s: Float64,
+    thermal_hyst_c: Float64,
+) abi("C") -> Int32:
+    """Configures PID noise deadband, derivative LPF time constant (tau), and thermal hysteresis band."""
+    if (
+        (err_deadband - err_deadband) != 0.0
+        or err_deadband < 0.0
+        or (deriv_tau_s - deriv_tau_s) != 0.0
+        or deriv_tau_s < 0.0
+        or (thermal_hyst_c - thermal_hyst_c) != 0.0
+        or thermal_hyst_c < 0.0
+    ):
+        return -1
+    var ptr = _get_or_init_pid_state_shm()
+    ptr[unsafe_offset=7] = err_deadband
+    ptr[unsafe_offset=8] = deriv_tau_s
+    ptr[unsafe_offset=13] = thermal_hyst_c
+    ptr[unsafe_offset=14] = PID_FILTER_MAGIC_HEADER
     return 0
 
 @export("hgb_mojo_spsc_ring_drain")
@@ -190,25 +276,20 @@ def hgb_mojo_spsc_ring_drain(shm_path: Pointer[c_char, ImmOrigin], max_records: 
 
     Verifies the binary ABI magic signature ("SPSCRING"), checks available elements
     between head and tail, consumes up to max_records, and updates the consumer tail index.
-
-    Args:
-        shm_path: Null-terminated C string pointing to the shared memory ring buffer file.
-        max_records: Maximum number of records to ingest in this invocation.
-
-    Returns:
-        Number of records successfully drained, 0 if empty, or negative error code.
     """
+    if Int(shm_path) == 0:
+        return -1
     if max_records <= 0:
         return 0
 
-    # Open target shared memory ring buffer with O_RDWR (2)
-    var fd = external_call["open", Int32](shm_path, 2, 0)
+    # Open target shared memory ring buffer with O_RDWR (2) | O_NOFOLLOW (131072 on x86_64 Linux)
+    var fd = external_call["open", Int32](shm_path, 131074, 0)
     if fd < 0:
-        return -1 # File not found or permission denied
+        return -1 # File not found, symlink rejected, or permission denied
 
-    # Inspect file size
+    # Inspect file size and enforce upper 1 GiB bound
     var file_size = external_call["lseek", Int64](fd, 0, 2) # SEEK_END = 2
-    if file_size < SPSC_CONTROL_HEADER_SIZE:
+    if file_size < SPSC_CONTROL_HEADER_SIZE or file_size > Int64(1073741824):
         _ = external_call["close", Int32](fd)
         return -2 # Invalid ring buffer file size
     _ = external_call["lseek", Int64](fd, 0, 0) # SEEK_SET = 0
@@ -225,15 +306,21 @@ def hgb_mojo_spsc_ring_drain(shm_path: Pointer[c_char, ImmOrigin], max_records: 
         _ = external_call["munmap", Int32](addr, mmap_size)
         return -4 # ABI magic mismatch
 
+    var slot_size_ptr = Pointer[UInt32, MutOrigin](unsafe_from_address=addr + OFFSET_SLOT_SIZE)
     var cap_ptr = Pointer[UInt32, MutOrigin](unsafe_from_address=addr + OFFSET_CAPACITY)
+    var slot_size = Int(slot_size_ptr[])
     var capacity = Int(cap_ptr[])
-    if capacity <= 0:
+    if capacity <= 0 or capacity > 16777216 or (capacity & (capacity - 1)) != 0:
         _ = external_call["munmap", Int32](addr, mmap_size)
         return -5 # Corrupted capacity
+    if slot_size > 0 and (Int64(OFFSET_SLOTS) + Int64(capacity) * Int64(slot_size)) > file_size:
+        _ = external_call["munmap", Int32](addr, mmap_size)
+        return -5
 
     var head_ptr = Pointer[UInt64, MutOrigin](unsafe_from_address=addr + OFFSET_HEAD)
     var tail_ptr = Pointer[UInt64, MutOrigin](unsafe_from_address=addr + OFFSET_TAIL)
 
+    fence[Ordering.ACQUIRE]()
     var head = head_ptr[]
     var tail = tail_ptr[]
 
@@ -241,10 +328,17 @@ def hgb_mojo_spsc_ring_drain(shm_path: Pointer[c_char, ImmOrigin], max_records: 
         _ = external_call["munmap", Int32](addr, mmap_size)
         return 0 # Ring is currently empty
 
-    var available = Int(head - tail)
-    var to_drain = min(available, max_records)
+    var diff_u64 = head - tail
+    if diff_u64 > UInt64(capacity):
+        _ = external_call["munmap", Int32](addr, mmap_size)
+        return -6 # Corrupted producer cursor exceeding ring capacity
+
+    var available = Int(diff_u64)
+    var capped_max = min(max_records, 2147483647)
+    var to_drain = min(available, capped_max)
 
     # Ingest records: update tail index to consume
+    fence[Ordering.RELEASE]()
     tail_ptr[] = tail + UInt64(to_drain)
 
     _ = external_call["munmap", Int32](addr, mmap_size)
@@ -4145,3 +4239,87 @@ def hgb_mojo_deadlock_watchdog_step(
     if Int(out_freeze_recommend) != 0:
         out_freeze_recommend[unsafe_offset=0] = freeze
     return status
+
+
+@export("hgb_mojo_thermal_protection_step")
+def hgb_mojo_thermal_protection_step(
+    cpu_temp_c: Float64,
+    gpu_temp_c: Float64,
+    mem_used_pct: Float64,
+    thermal_warn_c: Float64,
+    thermal_crit_c: Float64,
+    current_workers: Int32,
+    out_action: Pointer[Int32, MutOrigin],
+    out_max_freq_pct: Pointer[Int32, MutOrigin],
+    out_target_workers: Pointer[Int32, MutOrigin],
+) abi("C") -> Int32:
+    """Computes dynamic downclocking (`out_max_freq_pct`) and worker shedding during thermal/RAM stress.
+
+    Actions:
+      0 = NOMINAL (100% freq, full workers)
+      1 = DOWNCLOCK_WARN (75% freq cap, shed workers by 50%)
+      2 = THERMAL_SHED_CRITICAL (50% freq cap, shed workers to 1)
+    """
+    var base_workers = current_workers if current_workers > 0 else Int32(1)
+    if (
+        (cpu_temp_c - cpu_temp_c) != 0.0
+        or (gpu_temp_c - gpu_temp_c) != 0.0
+        or (mem_used_pct - mem_used_pct) != 0.0
+        or (thermal_warn_c - thermal_warn_c) != 0.0
+        or (thermal_crit_c - thermal_crit_c) != 0.0
+    ):
+        if Int(out_action) != 0:
+            out_action[unsafe_offset=0] = 2
+        if Int(out_max_freq_pct) != 0:
+            out_max_freq_pct[unsafe_offset=0] = 50
+        if Int(out_target_workers) != 0:
+            out_target_workers[unsafe_offset=0] = 1
+        return 2
+
+    var ptr = _get_or_init_pid_state_shm()
+    var warn_c = thermal_warn_c if thermal_warn_c >= 40.0 else 75.0
+    var crit_c = thermal_crit_c if thermal_crit_c > warn_c + 2.0 else max(warn_c + 5.0, 84.0)
+    var peak_temp = max(cpu_temp_c, gpu_temp_c)
+
+    var prev_filtered = ptr[unsafe_offset=11]
+    var filtered_temp = peak_temp
+    if (prev_filtered - prev_filtered) == 0.0 and prev_filtered > 0.0:
+        var t_alpha = 0.75 if peak_temp >= (crit_c + 2.0) else DEFAULT_THERMAL_LPF_ALPHA
+        filtered_temp = prev_filtered + t_alpha * (peak_temp - prev_filtered)
+    ptr[unsafe_offset=11] = filtered_temp
+
+    var prev_action = Int32(ptr[unsafe_offset=12])
+    var hyst_c = ptr[unsafe_offset=13]
+    if (hyst_c - hyst_c) != 0.0 or hyst_c < 0.0:
+        hyst_c = DEFAULT_THERMAL_HYST_C
+
+    var action: Int32 = 0
+    var max_freq_pct: Int32 = 100
+    var target_workers: Int32 = base_workers
+
+    if (
+        filtered_temp >= crit_c
+        or mem_used_pct >= 92.0
+        or (prev_action == 2 and (filtered_temp >= (crit_c - hyst_c) or mem_used_pct >= 90.0))
+    ):
+        action = 2
+        max_freq_pct = 50
+        target_workers = 1
+    elif (
+        filtered_temp >= warn_c
+        or mem_used_pct >= 85.0
+        or (prev_action >= 1 and (filtered_temp >= (warn_c - hyst_c) or mem_used_pct >= 82.0))
+    ):
+        action = 1
+        max_freq_pct = 75
+        target_workers = max(Int32(1), base_workers // Int32(2))
+
+    ptr[unsafe_offset=12] = Float64(action)
+
+    if Int(out_action) != 0:
+        out_action[unsafe_offset=0] = action
+    if Int(out_max_freq_pct) != 0:
+        out_max_freq_pct[unsafe_offset=0] = max_freq_pct
+    if Int(out_target_workers) != 0:
+        out_target_workers[unsafe_offset=0] = target_workers
+    return action

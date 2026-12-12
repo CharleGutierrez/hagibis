@@ -42,10 +42,18 @@ case "$ACTION" in
                 echo "performance" > "$gov" 2>/dev/null || true
             fi
         done
-        # Enable Intel Turbo Boost (no_turbo = 0)
+        # Enable Intel Turbo Boost (no_turbo = 0) & restore 100% performance ceiling
         if [ -w /sys/devices/system/cpu/intel_pstate/no_turbo ]; then
             echo 0 > /sys/devices/system/cpu/intel_pstate/no_turbo 2>/dev/null || true
         fi
+        if [ -w /sys/devices/system/cpu/intel_pstate/max_perf_pct ]; then
+            echo 100 > /sys/devices/system/cpu/intel_pstate/max_perf_pct 2>/dev/null || true
+        fi
+        for cpu_dir in /sys/devices/system/cpu/cpu*/cpufreq; do
+            if [ -r "$cpu_dir/cpuinfo_max_freq" ] && [ -w "$cpu_dir/scaling_max_freq" ]; then
+                cat "$cpu_dir/cpuinfo_max_freq" > "$cpu_dir/scaling_max_freq" 2>/dev/null || true
+            fi
+        done
         # Ensure MGLRU is active (0x0007) and tune min_ttl_ms to 1000 to protect working set
         if [ -w /sys/kernel/mm/lru_gen/enabled ]; then
             echo 7 > /sys/kernel/mm/lru_gen/enabled 2>/dev/null || true
@@ -69,12 +77,59 @@ case "$ACTION" in
                 echo "powersave" > "$gov" 2>/dev/null || true
             fi
         done
-        # Reset MGLRU min_ttl_ms to 0
+        # Restore 100% freq ceiling on balanced profile & reset MGLRU min_ttl_ms to 0
+        if [ -w /sys/devices/system/cpu/intel_pstate/max_perf_pct ]; then
+            echo 100 > /sys/devices/system/cpu/intel_pstate/max_perf_pct 2>/dev/null || true
+        fi
+        for cpu_dir in /sys/devices/system/cpu/cpu*/cpufreq; do
+            if [ -r "$cpu_dir/cpuinfo_max_freq" ] && [ -w "$cpu_dir/scaling_max_freq" ]; then
+                cat "$cpu_dir/cpuinfo_max_freq" > "$cpu_dir/scaling_max_freq" 2>/dev/null || true
+            fi
+        done
         if [ -w /sys/kernel/mm/lru_gen/min_ttl_ms ]; then
             echo 0 > /sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null || true
         fi
         record_state "balanced"
         echo "✔ Balanced mode activated."
+        ;;
+
+    downclock|thermal-throttle)
+        PCT="${2:-65}"
+        case "$PCT" in
+            ''|*[!0-9]*) PCT=65 ;;
+        esac
+        if [ "$PCT" -lt 30 ]; then PCT=30; fi
+        if [ "$PCT" -gt 95 ]; then PCT=95; fi
+        echo "🌡️ [Hagibis Thermal Protection] Downclocking CPU ceiling to ${PCT}%..."
+        for epp in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
+            if [ -w "$epp" ]; then
+                echo "power" > "$epp" 2>/dev/null || echo "balance_power" > "$epp" 2>/dev/null || true
+            fi
+        done
+        for gov in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+            if [ -w "$gov" ]; then
+                echo "powersave" > "$gov" 2>/dev/null || true
+            fi
+        done
+        if [ -w /sys/devices/system/cpu/intel_pstate/no_turbo ]; then
+            echo 1 > /sys/devices/system/cpu/intel_pstate/no_turbo 2>/dev/null || true
+        fi
+        if [ -w /sys/devices/system/cpu/intel_pstate/max_perf_pct ]; then
+            echo "$PCT" > /sys/devices/system/cpu/intel_pstate/max_perf_pct 2>/dev/null || true
+        fi
+        for cpu_dir in /sys/devices/system/cpu/cpu*/cpufreq; do
+            if [ -r "$cpu_dir/cpuinfo_max_freq" ] && [ -r "$cpu_dir/cpuinfo_min_freq" ] && [ -w "$cpu_dir/scaling_max_freq" ]; then
+                MAX_F=$(cat "$cpu_dir/cpuinfo_max_freq" 2>/dev/null || echo 0)
+                MIN_F=$(cat "$cpu_dir/cpuinfo_min_freq" 2>/dev/null || echo 0)
+                if [ "$MAX_F" -gt 0 ] && [ "$MIN_F" -gt 0 ]; then
+                    TARGET_F=$(( (MAX_F * PCT) / 100 ))
+                    if [ "$TARGET_F" -lt "$MIN_F" ]; then TARGET_F="$MIN_F"; fi
+                    echo "$TARGET_F" > "$cpu_dir/scaling_max_freq" 2>/dev/null || true
+                fi
+            fi
+        done
+        record_state "downclock_${PCT}"
+        echo "✔ Thermal downclock (${PCT}%) activated."
         ;;
 
     powersave|battery|idle|relax)
@@ -239,7 +294,7 @@ EOF
         ;;
 
     *)
-        echo "Usage: $0 [performance|balanced|powersave|status|telemetry|gpu-detect|gpu-status|gpu-boost|gpu-powersave|evaluate <p99_ms> <queue> <settle_s>]"
+        echo "Usage: $0 [performance|balanced|powersave|downclock [pct]|status|telemetry|gpu-detect|gpu-status|gpu-boost|gpu-powersave|evaluate <p99_ms> <queue> <settle_s>]"
         exit 1
         ;;
 esac

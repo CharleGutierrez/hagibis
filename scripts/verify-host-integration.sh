@@ -8,15 +8,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 CTRL_PY="$REPO_ROOT/scripts/hagibis-host-controller.py"
 
-echo "=== [1/5] Validating External Lexar Mount & Systemd Mount Bindings ==="
+echo "=== [1/5] Validating External Lexar Mount & Resilient Systemd Overlay Drop-ins ==="
 findmnt -n /media/toshiba/Lexar
 for svc in hagibis.service hgbd.service hgb-otel-sink.service; do
+    wants=$(systemctl --user show "$svc" -p Wants --value)
     binds=$(systemctl --user show "$svc" -p BindsTo --value)
     active=$(systemctl --user show "$svc" -p ActiveState --value)
     wd=$(systemctl --user show "$svc" -p WorkingDirectory --value)
-    echo "  • $svc: ActiveState=$active BindsTo=$binds WorkingDirectory=$wd"
+    echo "  • $svc: ActiveState=$active Wants=$wants BindsTo=$binds WorkingDirectory=$wd"
     [ "$active" = "active" ]
-    [[ "$binds" == *"media-toshiba-Lexar.mount"* ]]
+    [[ "$wants" == *"media-toshiba-Lexar.mount"* ]]
 done
 
 echo "=== [2/5] Verifying Hagibis Daemon <-> Host IPC Endpoints (:8085) ==="

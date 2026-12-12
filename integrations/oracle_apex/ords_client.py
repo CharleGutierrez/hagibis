@@ -35,6 +35,8 @@ from integrations.resilience import (  # noqa: E402
     RetryPolicy,
     compute_hmac_sha256_signature,
     derive_child_trace_context,
+    normalize_timeout_secs,
+    validate_external_target_url_or_path,
 )
 
 
@@ -58,8 +60,12 @@ class OracleApexOrdsClient:
 
     def __init__(self, config: OrdsClientConfig) -> None:
         self.config = config
+        ok_url, reason = validate_external_target_url_or_path(config.base_url, strict=True)
+        if not ok_url:
+            raise ValueError(f"Unsafe ORDS base URL rejected ({reason}): {config.base_url!r}")
+        eff_timeout = normalize_timeout_secs(config.timeout_secs, default=3.0)
         scheme, host, port, _ = resolve_ords_endpoint(config.base_url, "v1/power-platform/events")
-        self._pool = KeepAliveHttpPool(scheme, host, port, timeout_secs=config.timeout_secs)
+        self._pool = KeepAliveHttpPool(scheme, host, port, timeout_secs=eff_timeout)
         self.circuit_breaker = CircuitBreaker(
             failure_threshold=config.failure_threshold,
             recovery_timeout_secs=config.recovery_timeout_secs,
@@ -156,6 +162,9 @@ class OracleApexOrdsClient:
     ) -> Dict[str, Any]:
         traceparent, trace_id, span_id, parent_span_id = derive_child_trace_context(parent_traceparent)
         corr_id = correlation_id or span_id
+        ok_sub, sub_reason = validate_external_target_url_or_path(subpath, strict=True)
+        if not ok_sub:
+            raise ValueError(f"Unsafe ORDS endpoint subpath rejected ({sub_reason}): {subpath!r}")
         full_path = self._build_path(subpath, query=query)
         payload_json = json.dumps(payload, separators=(",", ":"), sort_keys=True) if payload is not None else ""
         body_bytes = payload_json.encode("utf-8")
@@ -375,36 +384,51 @@ class OracleApexOrdsClient:
 
             body_bytes = payload_json.encode("utf-8") if payload_json else b""
             headers = self._headers(body_bytes, traceparent, correlation_id=corr_id)
-            try:
-                status, raw = self._pool.request_json(
-                    method, endpoint_path, body_bytes=body_bytes if method in ("POST", "PUT") else None, headers=headers
-                )
-                if 200 <= status < 300:
-                    self.circuit_breaker.record_success()
-                    with self._db_lock:
-                        self._conn.execute(
-                            """
-                            UPDATE apex_ords_operations_dlq
-                            SET status = 'SENT', last_http_status = ?, delivered_at = ?, last_error = NULL
-                            WHERE op_id = ?
-                            """,
-                            (status, datetime.now(timezone.utc).isoformat(), op_id),
-                        )
-                        self._conn.commit()
-                    replayed += 1
-                    self.replayed_operations += 1
-                else:
-                    err = f"Replay HTTP {status}: {raw[:200]}"
+            replayed_ok = False
+            last_replay_err = ""
+            last_replay_status: Optional[int] = None
+            for attempt in range(1, self._retry.max_attempts + 1):
+                try:
+                    status, raw = self._pool.request_json(
+                        method,
+                        endpoint_path,
+                        body_bytes=body_bytes if method in ("POST", "PUT") else None,
+                        headers=headers,
+                    )
+                    last_replay_status = status
+                    if 200 <= status < 300:
+                        self.circuit_breaker.record_success()
+                        with self._db_lock:
+                            self._conn.execute(
+                                """
+                                UPDATE apex_ords_operations_dlq
+                                SET status = 'SENT', last_http_status = ?, delivered_at = ?, last_error = NULL
+                                WHERE op_id = ?
+                                """,
+                                (status, datetime.now(timezone.utc).isoformat(), op_id),
+                            )
+                            self._conn.commit()
+                        replayed += 1
+                        self.replayed_operations += 1
+                        replayed_ok = True
+                        break
+                    last_replay_err = f"Replay HTTP {status}: {raw[:200]}"
                     if status >= 500 or status == 429:
-                        self.circuit_breaker.record_failure(err)
-                    self._mark_retry(op_id, status, err)
-                    errors.append(err)
-                    failed += 1
-            except Exception as exc:
-                err = str(exc)
-                self.circuit_breaker.record_failure(err)
-                self._mark_retry(op_id, None, err)
-                errors.append(err)
+                        if attempt < self._retry.max_attempts and self._retry.sleep_enabled:
+                            time.sleep(self._retry.delay_secs_for_attempt(attempt, self._mojo_kernel))
+                            continue
+                        self.circuit_breaker.record_failure(last_replay_err)
+                    break
+                except Exception as exc:
+                    last_replay_err = str(exc)
+                    if attempt < self._retry.max_attempts and self._retry.sleep_enabled:
+                        time.sleep(self._retry.delay_secs_for_attempt(attempt, self._mojo_kernel))
+                        continue
+                    self.circuit_breaker.record_failure(last_replay_err)
+                    break
+            if not replayed_ok:
+                self._mark_retry(op_id, last_replay_status, last_replay_err)
+                errors.append(last_replay_err)
                 failed += 1
 
         return {

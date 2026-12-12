@@ -694,6 +694,14 @@ impl LockFreeShmRingBuffer {
             std::ptr::copy_nonoverlapping(header_ptr, header_buf.as_mut_ptr(), ShmRingElementHeader::SIZE);
         }
         let header = ShmRingElementHeader::from_bytes(&header_buf)?;
+        let payload_len = header.payload_length as usize;
+        let max_elem = self.descriptor.element_size as usize;
+        if payload_len > max_elem {
+            return Err(AbiError::BufferOverflow {
+                needed: payload_len,
+                capacity: max_elem,
+            });
+        }
 
         let payload_ptr = unsafe { header_ptr.add(ShmRingElementHeader::SIZE) } as u64;
         let slice = CanonicalMemorySlice {
@@ -737,6 +745,13 @@ impl LockFreeShmRingBuffer {
         let header = ShmRingElementHeader::from_bytes(&header_buf)?;
 
         let payload_len = header.payload_length as usize;
+        let max_elem = self.descriptor.element_size as usize;
+        if payload_len > max_elem {
+            return Err(AbiError::BufferOverflow {
+                needed: payload_len,
+                capacity: max_elem,
+            });
+        }
         let payload_ptr = unsafe { header_ptr.add(ShmRingElementHeader::SIZE) };
         let raw_slice = unsafe { std::slice::from_raw_parts(payload_ptr, payload_len) };
 
