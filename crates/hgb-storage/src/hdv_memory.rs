@@ -10,14 +10,22 @@
 
 use std::collections::HashMap;
 use std::ffi::CString;
+use std::io::{Read, Write};
 use std::sync::{Arc, OnceLock, RwLock};
 
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
 use serde::{Deserialize, Serialize};
 
 use hgb_core::error::{HgbError, Result};
 
 /// Default hypervector bit-width: 2,048 bits (`32 x u64` = 256 bytes per concept).
 pub const DEFAULT_HDV_WORDS: usize = 32;
+/// Non-commutative relation rotation offset for holographic ontology triples.
+pub const HOLOGRAPHIC_REL_SHIFT: i32 = 13;
+/// Non-commutative object rotation offset for holographic ontology triples.
+pub const HOLOGRAPHIC_OBJ_SHIFT: i32 = 29;
 
 type HdvXorBindFn = unsafe extern "C" fn(*const u64, *const u64, *mut u64, i32) -> i32;
 type HdvPermuteShiftFn = unsafe extern "C" fn(*const u64, *mut u64, i32, i32) -> i32;
@@ -31,12 +39,21 @@ type HdvAssociativeLookupFn = unsafe extern "C" fn(
     *mut f32,
     *mut f32,
 ) -> i32;
+type HdvHolographicTripleBindFn =
+    unsafe extern "C" fn(*const u64, *const u64, *const u64, *mut u64, i32) -> i32;
+type HdvHolographicUnbindObjectFn =
+    unsafe extern "C" fn(*const u64, *const u64, *const u64, *mut u64, i32) -> i32;
+type HdvZeroslopSemanticPruneFn =
+    unsafe extern "C" fn(*const u64, i32, i32, f32, *mut u8, *mut i32) -> i32;
 
 struct HdvMojoFfiTable {
     xor_bind: Option<HdvXorBindFn>,
     permute_shift: Option<HdvPermuteShiftFn>,
     bundle_majority: Option<HdvBundleMajorityFn>,
     associative_lookup: Option<HdvAssociativeLookupFn>,
+    holographic_triple_bind: Option<HdvHolographicTripleBindFn>,
+    holographic_unbind_object: Option<HdvHolographicUnbindObjectFn>,
+    zeroslop_semantic_prune: Option<HdvZeroslopSemanticPruneFn>,
 }
 
 unsafe impl Send for HdvMojoFfiTable {}
@@ -59,6 +76,9 @@ fn hdv_ffi() -> &'static HdvMojoFfiTable {
             permute_shift: None,
             bundle_majority: None,
             associative_lookup: None,
+            holographic_triple_bind: None,
+            holographic_unbind_object: None,
+            zeroslop_semantic_prune: None,
         };
         for path in candidates {
             let Ok(c_path) = CString::new(path) else {
@@ -74,15 +94,30 @@ fn hdv_ffi() -> &'static HdvMojoFfiTable {
                 let s2 = CString::new("hgb_mojo_hdv_permute_shift").unwrap();
                 let s3 = CString::new("hgb_mojo_hdv_bundle_majority").unwrap();
                 let s4 = CString::new("hgb_mojo_hdv_associative_lookup").unwrap();
+                let s5 = CString::new("hgb_mojo_hdv_holographic_triple_bind").unwrap();
+                let s6 = CString::new("hgb_mojo_hdv_holographic_unbind_object").unwrap();
+                let s7 = CString::new("hgb_mojo_hdv_zeroslop_semantic_prune").unwrap();
                 let p1 = libc::dlsym(handle, s1.as_ptr());
                 let p2 = libc::dlsym(handle, s2.as_ptr());
                 let p3 = libc::dlsym(handle, s3.as_ptr());
                 let p4 = libc::dlsym(handle, s4.as_ptr());
+                let p5 = libc::dlsym(handle, s5.as_ptr());
+                let p6 = libc::dlsym(handle, s6.as_ptr());
+                let p7 = libc::dlsym(handle, s7.as_ptr());
                 if !p1.is_null() && !p2.is_null() && !p3.is_null() && !p4.is_null() {
                     table.xor_bind = Some(std::mem::transmute(p1));
                     table.permute_shift = Some(std::mem::transmute(p2));
                     table.bundle_majority = Some(std::mem::transmute(p3));
                     table.associative_lookup = Some(std::mem::transmute(p4));
+                    if !p5.is_null() {
+                        table.holographic_triple_bind = Some(std::mem::transmute(p5));
+                    }
+                    if !p6.is_null() {
+                        table.holographic_unbind_object = Some(std::mem::transmute(p6));
+                    }
+                    if !p7.is_null() {
+                        table.zeroslop_semantic_prune = Some(std::mem::transmute(p7));
+                    }
                     break;
                 }
             }
@@ -281,6 +316,105 @@ impl HyperVector {
         let sim = 1.0 - (2.0 * (d as f32) / (self.bit_len() as f32));
         Ok(sim.clamp(-1.0, 1.0))
     }
+
+    /// Fraction of set bits in `[0.0, 1.0]`; healthy holographic basis vectors hover near `0.50`.
+    pub fn bit_density(&self) -> f32 {
+        let ones: u32 = self.words.iter().map(|w| w.count_ones()).sum();
+        (ones as f32) / (self.bit_len() as f32)
+    }
+
+    /// Binds a non-commutative holographic ontology triple `S ^ perm(R, 13) ^ perm(O, 29)`.
+    pub fn bind_holographic_triple(subject: &Self, relation: &Self, object: &Self) -> Result<Self> {
+        let nw = subject.words.len();
+        if relation.words.len() != nw || object.words.len() != nw {
+            return Err(HgbError::InvalidInput(
+                "Holographic triple dimension mismatch across subject, relation, or object".into(),
+            ));
+        }
+        let mut out = vec![0u64; nw];
+        if let Some(f) = hdv_ffi().holographic_triple_bind {
+            let rc = unsafe {
+                f(
+                    subject.words.as_ptr(),
+                    relation.words.as_ptr(),
+                    object.words.as_ptr(),
+                    out.as_mut_ptr(),
+                    nw as i32,
+                )
+            };
+            if rc == 0 {
+                return Ok(Self { words: out });
+            }
+        }
+        let r_rot = relation.permute(HOLOGRAPHIC_REL_SHIFT)?;
+        let o_rot = object.permute(HOLOGRAPHIC_OBJ_SHIFT)?;
+        for i in 0..nw {
+            out[i] = subject.words[i] ^ r_rot.words[i] ^ o_rot.words[i];
+        }
+        Ok(Self { words: out })
+    }
+
+    /// Algebraically unbinds object `O = perm(trace ^ S ^ perm(R, 13), -29)` in O(1).
+    pub fn unbind_holographic_object(trace: &Self, subject: &Self, relation: &Self) -> Result<Self> {
+        let nw = trace.words.len();
+        if subject.words.len() != nw || relation.words.len() != nw {
+            return Err(HgbError::InvalidInput(
+                "Holographic unbind dimension mismatch across trace, subject, or relation".into(),
+            ));
+        }
+        let mut out = vec![0u64; nw];
+        if let Some(f) = hdv_ffi().holographic_unbind_object {
+            let rc = unsafe {
+                f(
+                    trace.words.as_ptr(),
+                    subject.words.as_ptr(),
+                    relation.words.as_ptr(),
+                    out.as_mut_ptr(),
+                    nw as i32,
+                )
+            };
+            if rc == 0 {
+                return Ok(Self { words: out });
+            }
+        }
+        let t_inv = trace.permute(-HOLOGRAPHIC_OBJ_SHIFT)?;
+        let s_inv = subject.permute(-HOLOGRAPHIC_OBJ_SHIFT)?;
+        let r_inv = relation.permute(HOLOGRAPHIC_REL_SHIFT - HOLOGRAPHIC_OBJ_SHIFT)?;
+        for i in 0..nw {
+            out[i] = t_inv.words[i] ^ s_inv.words[i] ^ r_inv.words[i];
+        }
+        Ok(Self { words: out })
+    }
+}
+
+/// Receipt emitted when historical telemetry, code states, or cognitive outputs are compressed into HDV memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HolographicArchiveReceipt {
+    pub key: String,
+    pub category: String,
+    pub raw_bytes: usize,
+    pub compressed_bytes: usize,
+    pub blake3_hex: String,
+}
+
+/// Summary returned by automated zero-slop semantic pruning.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ZeroSlopPruneReport {
+    pub total_before: usize,
+    pub active_after: usize,
+    pub pruned_count: usize,
+    pub degenerate_slop_evicted: usize,
+    pub folded_into_prototypes: usize,
+    pub lossless_archives_retained: usize,
+    pub mojo_accelerated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CompressedHolographicPayload {
+    category: String,
+    compressed_zlib: Vec<u8>,
+    raw_bytes: usize,
+    blake3_hex: String,
 }
 
 /// Search match returned by `HdvAssociativeMemory::query`.
@@ -308,6 +442,8 @@ struct HdvMemState {
     records: Vec<StoredHdvRecord>,
     key_to_idx: HashMap<String, usize>,
     codebook_flat: Vec<u64>,
+    archived_payloads: HashMap<String, CompressedHolographicPayload>,
+    folded_lineage: HashMap<String, String>,
 }
 
 impl HdvAssociativeMemory {
@@ -318,6 +454,8 @@ impl HdvAssociativeMemory {
                 records: Vec::new(),
                 key_to_idx: HashMap::new(),
                 codebook_flat: Vec::new(),
+                archived_payloads: HashMap::new(),
+                folded_lineage: HashMap::new(),
             })),
         }
     }
@@ -430,5 +568,304 @@ impl HdvAssociativeMemory {
                 mojo_accelerated: mojo_used,
             })
             .collect())
+    }
+
+    /// Losslessly compresses an arbitrary state/telemetry/cognitive payload via zlib-best,
+    /// verifies BLAKE3 integrity, archives it permanently, and indexes its hypervector.
+    pub fn insert_compressed_state(
+        &self,
+        key: impl Into<String>,
+        category: impl Into<String>,
+        payload_bytes: &[u8],
+        hv: &HyperVector,
+        metadata_json: Option<String>,
+    ) -> Result<HolographicArchiveReceipt> {
+        let key_str = key.into();
+        let category_str = category.into();
+        let blake3_hex = blake3::hash(payload_bytes).to_hex().to_string();
+
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+        encoder
+            .write_all(payload_bytes)
+            .map_err(|e| HgbError::Storage(format!("Holographic zlib compress error: {e}")))?;
+        let compressed_zlib = encoder
+            .finish()
+            .map_err(|e| HgbError::Storage(format!("Holographic zlib finalize error: {e}")))?;
+        let compressed_bytes = compressed_zlib.len();
+
+        self.insert(key_str.clone(), hv, metadata_json)?;
+        {
+            let mut guard = self
+                .inner
+                .write()
+                .map_err(|_| HgbError::Storage("HDV lock poisoned".into()))?;
+            guard.archived_payloads.insert(
+                key_str.clone(),
+                CompressedHolographicPayload {
+                    category: category_str.clone(),
+                    compressed_zlib,
+                    raw_bytes: payload_bytes.len(),
+                    blake3_hex: blake3_hex.clone(),
+                },
+            );
+        }
+
+        Ok(HolographicArchiveReceipt {
+            key: key_str,
+            category: category_str,
+            raw_bytes: payload_bytes.len(),
+            compressed_bytes,
+            blake3_hex,
+        })
+    }
+
+    /// Decompresses and cryptographically verifies a lossless payload even if its redundant
+    /// active hypervector was folded into a prototype during zero-slop semantic pruning.
+    pub fn recall_lossless_payload(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        let archived = {
+            let guard = self
+                .inner
+                .read()
+                .map_err(|_| HgbError::Storage("HDV lock poisoned".into()))?;
+            guard.archived_payloads.get(key).cloned()
+        };
+        let Some(entry) = archived else {
+            return Ok(None);
+        };
+        let mut decoder = ZlibDecoder::new(entry.compressed_zlib.as_slice());
+        let mut raw = Vec::with_capacity(entry.raw_bytes);
+        decoder
+            .read_to_end(&mut raw)
+            .map_err(|e| HgbError::Storage(format!("Holographic zlib decompress error: {e}")))?;
+        let actual_hex = blake3::hash(&raw).to_hex().to_string();
+        if actual_hex != entry.blake3_hex {
+            return Err(HgbError::Storage(format!(
+                "Holographic BLAKE3 integrity mismatch on '{key}': expected {}, got {actual_hex}",
+                entry.blake3_hex
+            )));
+        }
+        Ok(Some(raw))
+    }
+
+    /// Resolves the active prototype representative key if `key` was folded during zero-slop pruning.
+    pub fn resolve_representative_key(&self, key: &str) -> Option<String> {
+        let guard = self.inner.read().ok()?;
+        if guard.key_to_idx.contains_key(key) {
+            return Some(key.to_string());
+        }
+        guard.folded_lineage.get(key).cloned()
+    }
+
+    /// Binds an ontological graph triple `(subject, relation, object)` into a holographic trace,
+    /// indexes the target object concept in the SIMD codebook, and optionally archives edge payload bytes.
+    pub fn insert_holographic_triple(
+        &self,
+        triple_key: impl Into<String>,
+        subject: &str,
+        relation: &str,
+        object: &str,
+        payload_bytes: Option<&[u8]>,
+    ) -> Result<HyperVector> {
+        let subj_hv = HyperVector::from_token(subject, self.n_words);
+        let rel_hv = HyperVector::from_token(relation, self.n_words);
+        let obj_hv = HyperVector::from_token(object, self.n_words);
+        let triple_hv = HyperVector::bind_holographic_triple(&subj_hv, &rel_hv, &obj_hv)?;
+
+        // Ensure object node basis vector is registered for O(1) unbound associative resolution
+        let obj_present = self
+            .inner
+            .read()
+            .map(|g| g.key_to_idx.contains_key(object))
+            .unwrap_or(false);
+        if !obj_present {
+            self.insert(
+                object.to_string(),
+                &obj_hv,
+                Some(format!("{{\"holographic_entity\":{:?}}}", object)),
+            )?;
+        }
+
+        let t_key = triple_key.into();
+        let meta = Some(format!(
+            "{{\"subject\":{:?},\"relation\":{:?},\"object\":{:?}}}",
+            subject, relation, object
+        ));
+        if let Some(bytes) = payload_bytes {
+            self.insert_compressed_state(t_key, "ontology_triple", bytes, &triple_hv, meta)?;
+        } else {
+            self.insert(t_key, &triple_hv, meta)?;
+        }
+        Ok(triple_hv)
+    }
+
+    /// Unbinds `object` from a single or superposed holographic graph trace in O(1)
+    /// and resolves top-K matching entities via SIMD Hamming lookup.
+    pub fn recall_holographic_object(
+        &self,
+        trace_hv: &HyperVector,
+        subject: &str,
+        relation: &str,
+        top_k: usize,
+    ) -> Result<Vec<HdvMatchResult>> {
+        let subj_hv = HyperVector::from_token(subject, self.n_words);
+        let rel_hv = HyperVector::from_token(relation, self.n_words);
+        let unbound_obj = HyperVector::unbind_holographic_object(trace_hv, &subj_hv, &rel_hv)?;
+        self.query(&unbound_obj, top_k)
+    }
+
+    /// Executes automated zero-slop semantic pruning over the active SIMD hypervector codebook:
+    /// - Evicts degenerate low-entropy slop vectors (bit density `< 0.05` or `> 0.95`).
+    /// - Folds near-duplicate hypervectors (`similarity >= redundancy_sim_threshold`) into
+    ///   majority-bundled representative prototypes while preserving 100% lossless payload archives.
+    pub fn zeroslop_semantic_prune(
+        &self,
+        redundancy_sim_threshold: f32,
+    ) -> Result<ZeroSlopPruneReport> {
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| HgbError::Storage("HDV lock poisoned".into()))?;
+        let n_entries = guard.records.len();
+        if n_entries == 0 {
+            return Ok(ZeroSlopPruneReport {
+                total_before: 0,
+                active_after: 0,
+                pruned_count: 0,
+                degenerate_slop_evicted: 0,
+                folded_into_prototypes: 0,
+                lossless_archives_retained: guard.archived_payloads.len(),
+                mojo_accelerated: false,
+            });
+        }
+
+        let thresh = if redundancy_sim_threshold <= 0.0 {
+            0.90
+        } else {
+            redundancy_sim_threshold.min(1.0)
+        };
+
+        let mut keep_mask = vec![0u8; n_entries];
+        let mut rep_indices = vec![-1i32; n_entries];
+        let mut mojo_used = false;
+
+        if let Some(f) = hdv_ffi().zeroslop_semantic_prune {
+            let rc = unsafe {
+                f(
+                    guard.codebook_flat.as_ptr(),
+                    n_entries as i32,
+                    self.n_words as i32,
+                    thresh,
+                    keep_mask.as_mut_ptr(),
+                    rep_indices.as_mut_ptr(),
+                )
+            };
+            if rc >= 0 {
+                mojo_used = true;
+            }
+        }
+
+        if !mojo_used {
+            let total_bits = (self.n_words * 64) as f32;
+            let inv_half_bits = 2.0f32 / total_bits;
+            for i in 0..n_entries {
+                let row_i = &guard.codebook_flat[i * self.n_words..(i + 1) * self.n_words];
+                let ones_i: u32 = row_i.iter().map(|w| w.count_ones()).sum();
+                let density = (ones_i as f32) / total_bits;
+                if !(0.05..=0.95).contains(&density) {
+                    keep_mask[i] = 0;
+                    rep_indices[i] = -1;
+                    continue;
+                }
+                let mut best_rep = -1i32;
+                let mut best_sim = -2.0f32;
+                for j in 0..i {
+                    if keep_mask[j] == 0 {
+                        continue;
+                    }
+                    let row_j = &guard.codebook_flat[j * self.n_words..(j + 1) * self.n_words];
+                    let hamming: u32 = row_i
+                        .iter()
+                        .zip(row_j.iter())
+                        .map(|(a, b)| (a ^ b).count_ones())
+                        .sum();
+                    let sim = 1.0f32 - (hamming as f32) * inv_half_bits;
+                    if sim > best_sim {
+                        best_sim = sim;
+                        best_rep = j as i32;
+                    }
+                }
+                if best_rep >= 0 && best_sim >= thresh {
+                    keep_mask[i] = 0;
+                    rep_indices[i] = best_rep;
+                } else {
+                    keep_mask[i] = 1;
+                    rep_indices[i] = i as i32;
+                }
+            }
+        }
+
+        // Group folded cluster members by representative index so surviving prototypes
+        // absorb majority-bundled semantic signal from their folded duplicates.
+        let mut cluster_members: HashMap<usize, Vec<HyperVector>> = HashMap::new();
+        let mut degenerate_slop_evicted = 0usize;
+        let mut folded_into_prototypes = 0usize;
+
+        for i in 0..n_entries {
+            let hv_i = HyperVector {
+                words: guard.codebook_flat[i * self.n_words..(i + 1) * self.n_words].to_vec(),
+            };
+            if keep_mask[i] == 1 {
+                cluster_members.entry(i).or_default().push(hv_i);
+            } else if rep_indices[i] >= 0 && (rep_indices[i] as usize) < n_entries {
+                let rep = rep_indices[i] as usize;
+                cluster_members.entry(rep).or_default().push(hv_i);
+                let rep_key = guard.records[rep].key.clone();
+                let dup_key = guard.records[i].key.clone();
+                guard.folded_lineage.insert(dup_key, rep_key);
+                folded_into_prototypes += 1;
+            } else {
+                degenerate_slop_evicted += 1;
+            }
+        }
+
+        let mut new_records = Vec::with_capacity(n_entries);
+        let mut new_key_to_idx = HashMap::with_capacity(n_entries);
+        let mut new_codebook_flat = Vec::with_capacity(n_entries * self.n_words);
+
+        for i in 0..n_entries {
+            if keep_mask[i] == 1 {
+                let members = cluster_members.remove(&i).unwrap_or_default();
+                let bundled_hv = if members.len() > 1 {
+                    HyperVector::bundle(&members)?
+                } else {
+                    members.into_iter().next().unwrap_or_else(|| HyperVector {
+                        words: guard.codebook_flat[i * self.n_words..(i + 1) * self.n_words]
+                            .to_vec(),
+                    })
+                };
+                let new_idx = new_records.len();
+                let rec = guard.records[i].clone();
+                new_key_to_idx.insert(rec.key.clone(), new_idx);
+                new_records.push(rec);
+                new_codebook_flat.extend_from_slice(&bundled_hv.words);
+            }
+        }
+
+        let active_after = new_records.len();
+        let pruned_count = n_entries.saturating_sub(active_after);
+        let lossless_archives_retained = guard.archived_payloads.len();
+        guard.records = new_records;
+        guard.key_to_idx = new_key_to_idx;
+        guard.codebook_flat = new_codebook_flat;
+
+        Ok(ZeroSlopPruneReport {
+            total_before: n_entries,
+            active_after,
+            pruned_count,
+            degenerate_slop_evicted,
+            folded_into_prototypes,
+            lossless_archives_retained,
+            mojo_accelerated: mojo_used,
+        })
     }
 }

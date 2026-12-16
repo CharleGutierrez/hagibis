@@ -1367,3 +1367,201 @@ def hgb_mojo_arrow_multimodal_pop_npu_batch(
     _ring_write_u64(ring_base, 104, total_consumed)
     _ring_write_u64(ring_base, 96, tail + UInt64(popped))
     return Int32(popped)
+
+
+# ==============================================================================
+# Phase 2 (v3.0): Zero-Copy Unified Cognitive Tensor Shared Memory Fabric
+# ==============================================================================
+# Eliminates cross-language serialization between Python OTel collectors,
+# Rust cognitive engines, and Mojo NPU tensor routers via 64-byte aligned
+# `MAP_SHARED` Arrow C Data slots (`"HGBCOG03"` = 0x484742434F473033).
+# ==============================================================================
+
+comptime COGNITIVE_FABRIC_MAGIC: UInt64 = 0x484742434F473033  # "HGBCOG03"
+
+
+@export("hgb_mojo_cognitive_fabric_init")
+def hgb_mojo_cognitive_fabric_init(
+    ring_base: Pointer[UInt8, MutExternalOrigin],
+    total_bytes: Int64,
+    capacity_slots: Int32,
+    tensor_dim: Int32,
+) abi("C") -> Int32:
+    """Initializes a 64-byte cache-line aligned Unified Cognitive Tensor SHM Fabric."""
+    if Int(ring_base) == 0 or (Int(ring_base) & 63) != 0:
+        return -1
+    if capacity_slots < 2 or (capacity_slots & (capacity_slots - 1)) != 0:
+        return -2
+    if tensor_dim < 8 or tensor_dim > 4096:
+        return -3
+
+    var raw_slot = ARROW_RING_SLOT_HEADER_BYTES + Int(tensor_dim) * 4
+    var slot_bytes = (raw_slot + 63) & (~63)
+    var need_bytes = Int64(ARROW_RING_HEADER_BYTES) + Int64(capacity_slots) * Int64(slot_bytes)
+    if total_bytes < need_bytes:
+        return -4
+
+    for i in range(ARROW_RING_HEADER_BYTES):
+        ring_base[unsafe_offset=i] = 0
+
+    _ring_write_u64(ring_base, 0, COGNITIVE_FABRIC_MAGIC)
+    _ring_write_u32(ring_base, 8, UInt32(3))
+    _ring_write_u32(ring_base, 12, UInt32(capacity_slots))
+    _ring_write_u32(ring_base, 16, UInt32(slot_bytes))
+    _ring_write_u32(ring_base, 20, UInt32(tensor_dim))
+    fence[Ordering.RELEASE]()
+    return Int32(need_bytes)
+
+
+@export("hgb_mojo_cognitive_fabric_ingest_otel_f32")
+def hgb_mojo_cognitive_fabric_ingest_otel_f32(
+    ring_base: Pointer[UInt8, MutExternalOrigin],
+    raw_metrics_array: Pointer[ArrowArray, MutExternalOrigin],
+    raw_count: Int32,
+    source_kind: UInt32,
+    seq: UInt64,
+    timestamp_ns: UInt64,
+) abi("C") -> Int32:
+    """Streams an OTel `ArrowArray` Float32 telemetry slice directly into a unified cognitive tensor slot."""
+    if raw_count <= 0 or raw_count > 65536:
+        return -3
+    var hdr = _validate_arrow_ring_header(ring_base, COGNITIVE_FABRIC_MAGIC, 8, 4096)
+    if hdr.err != 0:
+        return hdr.err
+    var cap = hdr.cap
+    var slot_bytes = hdr.slot_bytes
+    var out_dim = hdr.dim
+
+    var s_res = _resolve_f32_arrow_buffer(raw_metrics_array, Int64(raw_count), Int64(raw_count))
+    if s_res.err != 0:
+        return s_res.err
+    if s_res.addr == 0:
+        return -6
+    if not _ptr_is_aligned(s_res.addr, 4):
+        return -14
+
+    var push_rc = _ring_check_push_state(ring_base, cap, slot_bytes, out_dim)
+    if push_rc != 0:
+        return push_rc
+    var head = _ring_read_u64(ring_base, 64)
+
+    var slot_idx = Int(head & UInt64(cap - 1))
+    var slot_addr = Int(ring_base) + ARROW_RING_HEADER_BYTES + slot_idx * slot_bytes
+    var slot_u8 = Pointer[UInt8, MutExternalOrigin](unsafe_from_address=slot_addr)
+    var dst_f32 = Pointer[Float32, MutExternalOrigin](
+        unsafe_from_address=slot_addr + ARROW_RING_SLOT_HEADER_BYTES
+    )
+    var src_f32 = Pointer[Float32, MutExternalOrigin](unsafe_from_address=s_res.addr)
+
+    # Zero destination cognitive tensor in 8-wide SIMD
+    var z = 0
+    while z + SIMD_LANES <= out_dim:
+        dst_f32.unsafe_offset(z).unsafe_store[width=SIMD_LANES](SIMD[DType.float32, SIMD_LANES](0.0))
+        z += SIMD_LANES
+    while z < out_dim:
+        dst_f32[unsafe_offset=z] = 0.0
+        z += 1
+
+    # Project raw telemetry channels into unified cognitive tensor dimensions without allocation
+    var n_in = Int(raw_count)
+    if n_in == out_dim:
+        var c = 0
+        while c + SIMD_LANES <= out_dim:
+            var v = src_f32.unsafe_offset(c).unsafe_load[width=SIMD_LANES]()
+            var finite = (v - v).eq(SIMD[DType.float32, SIMD_LANES](0.0))
+            dst_f32.unsafe_offset(c).unsafe_store[width=SIMD_LANES](
+                finite.select(v, SIMD[DType.float32, SIMD_LANES](0.0))
+            )
+            c += SIMD_LANES
+        while c < out_dim:
+            var sv = src_f32[unsafe_offset=c]
+            dst_f32[unsafe_offset=c] = sv if _is_finite_f32(sv) else Float32(0.0)
+            c += 1
+    else:
+        for idx in range(out_dim):
+            var src_idx = idx % n_in
+            var raw_v = src_f32[unsafe_offset=src_idx]
+            var safe_v = raw_v if _is_finite_f32(raw_v) else Float32(0.0)
+            var harmonic = Float32(1.0) if idx < n_in else (Float32(0.5) if ((idx // n_in) & 1) == 1 else Float32(-0.5))
+            dst_f32[unsafe_offset=idx] = dst_f32[unsafe_offset=idx] + safe_v * harmonic
+
+    # In-place 8-wide SIMD L2 normalization onto cognitive unit hypersphere
+    var norm_acc = SIMD[DType.float32, SIMD_LANES](0.0)
+    var k = 0
+    while k + SIMD_LANES <= out_dim:
+        var dv = dst_f32.unsafe_offset(k).unsafe_load[width=SIMD_LANES]()
+        norm_acc = fma(dv, dv, norm_acc)
+        k += SIMD_LANES
+    var norm_sq: Float32 = norm_acc.reduce_add()
+    while k < out_dim:
+        var ds = dst_f32[unsafe_offset=k]
+        norm_sq += ds * ds
+        k += 1
+
+    var norm = sqrt(norm_sq)
+    if norm > COSINE_EPSILON and _is_finite_f32(norm):
+        var inv_vec = SIMD[DType.float32, SIMD_LANES](Float32(1.0) / norm)
+        var inv_s = Float32(1.0) / norm
+        var m = 0
+        while m + SIMD_LANES <= out_dim:
+            var dv = dst_f32.unsafe_offset(m).unsafe_load[width=SIMD_LANES]()
+            dst_f32.unsafe_offset(m).unsafe_store[width=SIMD_LANES](dv * inv_vec)
+            m += SIMD_LANES
+        while m < out_dim:
+            dst_f32[unsafe_offset=m] = dst_f32[unsafe_offset=m] * inv_s
+            m += 1
+
+    var ck = _ring_fnv1a_f32_checksum(dst_f32, out_dim)
+    for h_off in range(ARROW_RING_SLOT_HEADER_BYTES):
+        slot_u8[unsafe_offset=h_off] = 0
+    _ring_write_u32(slot_u8, 0, source_kind)
+    _ring_write_u32(slot_u8, 4, UInt32(out_dim))
+    _ring_write_u32(slot_u8, 8, ck)
+    _ring_write_u32(slot_u8, 12, UInt32(0))
+    _ring_write_u64(slot_u8, 16, seq)
+    _ring_write_u64(slot_u8, 24, timestamp_ns)
+    Pointer[Int32, MutExternalOrigin](unsafe_from_address=slot_addr + 32)[] = Int32(-1)
+
+    fence[Ordering.RELEASE]()
+    _ring_write_u64(ring_base, 64, head + 1)
+    return Int32(slot_idx)
+
+
+@export("hgb_mojo_cognitive_fabric_bind_slot_arrow")
+def hgb_mojo_cognitive_fabric_bind_slot_arrow(
+    ring_base: Pointer[UInt8, MutExternalOrigin],
+    slot_cursor: UInt64,
+    out_arrow_array: Pointer[ArrowArray, MutExternalOrigin],
+    out_buffers_pair: Pointer[Int, MutExternalOrigin],
+) abi("C") -> Int32:
+    """Zero-copy binds an official 80-byte `ArrowArray` directly to an `HGBCOG03` SHM tensor slot."""
+    if Int(out_arrow_array) == 0 or Int(out_buffers_pair) == 0:
+        return -1
+    var hdr = _validate_arrow_ring_header(ring_base, COGNITIVE_FABRIC_MAGIC, 8, 4096)
+    if hdr.err != 0:
+        return hdr.err
+
+    fence[Ordering.ACQUIRE]()
+    var head = _ring_read_u64(ring_base, 64)
+    if slot_cursor >= head:
+        return -7
+
+    var slot_idx = Int(slot_cursor & UInt64(hdr.cap - 1))
+    var slot_addr = Int(ring_base) + ARROW_RING_HEADER_BYTES + slot_idx * hdr.slot_bytes
+    var data_addr = slot_addr + ARROW_RING_SLOT_HEADER_BYTES
+
+    out_buffers_pair[unsafe_offset=0] = 0
+    out_buffers_pair[unsafe_offset=1] = data_addr
+
+    var arr_i64 = Pointer[Int64, MutExternalOrigin](unsafe_from_address=Int(out_arrow_array))
+    arr_i64[unsafe_offset=0] = Int64(hdr.dim)
+    arr_i64[unsafe_offset=1] = Int64(0)
+    arr_i64[unsafe_offset=2] = Int64(0)
+    arr_i64[unsafe_offset=3] = Int64(2)
+    arr_i64[unsafe_offset=4] = Int64(0)
+    arr_i64[unsafe_offset=5] = Int64(Int(out_buffers_pair))
+    arr_i64[unsafe_offset=6] = Int64(0)
+    arr_i64[unsafe_offset=7] = Int64(0)
+    arr_i64[unsafe_offset=8] = Int64(0)
+    arr_i64[unsafe_offset=9] = Int64(0)
+    return Int32(hdr.dim)

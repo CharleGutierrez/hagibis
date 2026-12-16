@@ -267,8 +267,51 @@ pub struct BpfElfVerificationReport {
     pub has_connect6_imds_guard: bool,
     pub has_sched_exec_audit: bool,
     pub has_cgroups_map: bool,
+    pub has_homeostatic_map: bool,
+    pub has_pid_velocity_map: bool,
     pub has_maps_section: bool,
     pub license_valid: bool,
+}
+
+/// 32-byte C-ABI forecast entry matching `struct hgb_homeostatic_forecast` in `hgb_syscall_sandbox.bpf.c`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeostaticEbpfForecast {
+    pub preempt_level: u32,
+    pub contention_permille: u32,
+    pub mem_friction_permille: u32,
+    pub security_anomaly_permille: u32,
+    pub forecast_timestamp_ns: u64,
+    pub horizon_ns: u64,
+}
+
+impl HomeostaticEbpfForecast {
+    pub const DEFAULT_HORIZON_NS: u64 = 100_000_000; // 100ms
+
+    pub fn from_governor_forecast(
+        forecast: &crate::mojo_governor_bridge::NeuralCausalHomeostaticForecast,
+        timestamp_ns: u64,
+    ) -> Self {
+        let to_permille = |p: f64| -> u32 { (p.clamp(0.0, 1.0) * 1000.0).round() as u32 };
+        Self {
+            preempt_level: forecast.ebpf_preempt_level.max(0) as u32,
+            contention_permille: to_permille(forecast.pred_contention_100ms),
+            mem_friction_permille: to_permille(forecast.pred_mem_friction_100ms),
+            security_anomaly_permille: to_permille(forecast.pred_security_anomaly_100ms),
+            forecast_timestamp_ns: timestamp_ns,
+            horizon_ns: Self::DEFAULT_HORIZON_NS,
+        }
+    }
+
+    pub fn to_bpf_map_value_bytes(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[0..4].copy_from_slice(&self.preempt_level.to_le_bytes());
+        out[4..8].copy_from_slice(&self.contention_permille.to_le_bytes());
+        out[8..12].copy_from_slice(&self.mem_friction_permille.to_le_bytes());
+        out[12..16].copy_from_slice(&self.security_anomaly_permille.to_le_bytes());
+        out[16..24].copy_from_slice(&self.forecast_timestamp_ns.to_le_bytes());
+        out[24..32].copy_from_slice(&self.horizon_ns.to_le_bytes());
+        out
+    }
 }
 
 /// Host Linux kernel capability status for eBPF / LSM / Seccomp sandboxing.
@@ -381,6 +424,8 @@ pub fn verify_bpf_elf_object(path: &Path) -> Result<BpfElfVerificationReport> {
     let has_exec = sections.iter().any(|s| s == "tracepoint/sched/sched_process_exec");
     let has_maps = sections.iter().any(|s| s == ".maps");
     let has_cgroups_map = bytes.windows(b"hgb_sandboxed_cgroups".len()).any(|w| w == b"hgb_sandboxed_cgroups");
+    let has_homeostatic_map = bytes.windows(b"hgb_homeostatic_map".len()).any(|w| w == b"hgb_homeostatic_map");
+    let has_pid_velocity_map = bytes.windows(b"hgb_pid_velocity_map".len()).any(|w| w == b"hgb_pid_velocity_map");
 
     if !license_valid || !has_sys_enter || !has_maps {
         return Err(HgbError::SandboxViolation(format!(
@@ -403,6 +448,8 @@ pub fn verify_bpf_elf_object(path: &Path) -> Result<BpfElfVerificationReport> {
         has_connect6_imds_guard: has_connect6,
         has_sched_exec_audit: has_exec,
         has_cgroups_map,
+        has_homeostatic_map,
+        has_pid_velocity_map,
         has_maps_section: has_maps,
         license_valid,
     })
@@ -590,6 +637,8 @@ mod tests {
         assert!(report.has_connect6_imds_guard);
         assert!(report.has_sched_exec_audit);
         assert!(report.has_cgroups_map);
+        assert!(report.has_homeostatic_map);
+        assert!(report.has_pid_velocity_map);
         assert!(report.has_maps_section);
         assert!(report.license_valid);
         assert_eq!(report.blake3_hex.len(), 64);

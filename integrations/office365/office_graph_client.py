@@ -171,9 +171,14 @@ class OfficeGraphClient:
         return f"{base}/me/drive" if d == "me" else f"{base}/drives/{d}"
 
     def _auth_headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        from integrations.enterprise_bus import get_default_token_manager
+
         headers = {"Accept": "application/json"}
-        if self.config.bearer_token:
-            headers["Authorization"] = f"Bearer {self.config.bearer_token}"
+        bundle = get_default_token_manager().resolve(
+            "office365", explicit_bearer=self.config.bearer_token
+        )
+        if bundle.bearer_token:
+            headers["Authorization"] = f"Bearer {bundle.bearer_token}"
         if extra:
             headers.update(extra)
         return headers

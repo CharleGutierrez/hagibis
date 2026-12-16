@@ -3991,6 +3991,53 @@ enum Commands {
         #[command(subcommand)]
         action: AgySubcommand,
     },
+
+    /// Unified Natural-Language Intent Parser & Execution Graph (`hgb intent "<operator request>"`)
+    Intent {
+        /// Free-form operator command or multi-step workflow (joined automatically)
+        #[arg(value_name = "PROMPT", num_args = 1..)]
+        prompt: Vec<String>,
+        /// Print the parsed topological execution graph without running stages
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Optional standalone local NVMe Wasm cache override directory
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+
+    /// Ephemeral Standalone Execution Profile (caches Wasm runtimes in memory & /var/lib/hagibis or ~/.hgb)
+    Standalone {
+        /// Synchronize workspace plugins/wasm artifacts into local/in-memory standalone cache
+        #[arg(long, default_value_t = false)]
+        sync: bool,
+        /// List cached/embedded Wasm plugins without executing
+        #[arg(long, default_value_t = false)]
+        list: bool,
+        /// Target Wasm plugin name to execute from standalone cache
+        #[arg(short, long)]
+        plugin: Option<String>,
+        /// Optional exported Wasm function name
+        #[arg(short, long)]
+        function: Option<String>,
+        /// Optional comma-separated scalar arguments (e.g. "21,21")
+        #[arg(short, long)]
+        args: Option<String>,
+        /// Optional comma-separated float vector for Arrow zero-copy bindings
+        #[arg(short, long)]
+        vector: Option<String>,
+        /// Optional standalone cache directory override (default: /var/lib/hagibis/plugins/wasm or ~/.hgb/standalone_cache/plugins/wasm)
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        /// Enforce strict on-disk eBPF ELF verification before Wasm execution
+        #[arg(long, default_value_t = false)]
+        ebpf: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -11831,8 +11878,77 @@ async fn test_calc() { assert!(calculate(5)); }".to_string()
         Commands::Agy { action } => {
             execute_agy_subcommand(&client, action).await
         }
+        Commands::Intent { prompt, dry_run, cache_dir, json } => {
+            let ws = hgb_core::resolve_workspace_root(None);
+            let joined = prompt.join(" ");
+            let graph = hgb_core::parse_natural_language_intent(&joined)?;
+            let report = hgb_core::execute_intent_graph(&ws, &graph, dry_run, cache_dir.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", "🪽 Antigravity Unified Intent Execution Graph 🪽".cyan().bold());
+                println!("  • Intent:     {}", report.graph.raw_intent.bold());
+                println!("  • Mode:       {}", if report.dry_run { "DRY-RUN PLAN".yellow() } else if report.all_succeeded { "EXECUTED (ALL OK)".green() } else { "DEGRADED / HEALER ADVISED".red() });
+                for st in &report.stages {
+                    let badge = if st.ok { "✔".green() } else { "✖".red() };
+                    println!("  {badge} {} [{:?}] ({} µs)", st.node_id.bold(), st.kind, st.duration_us);
+                    if let Some(ref hint) = st.recovery_hint {
+                        println!("      {} Recovery Hint: {}", "↳".yellow(), hint);
+                    }
+                }
+            }
+            if !report.all_succeeded {
+                return Err("One or more intent execution stages failed".into());
+            }
+            Ok(())
+        }
+        Commands::Standalone { sync: _, list, plugin, function, args, vector, cache_dir, ebpf, json } => {
+            let ws = hgb_core::resolve_workspace_root(None);
+            let req = if list {
+                Some(hgb_core::WasmInvocationRequest {
+                    plugin: "list".to_string(),
+                    function: None,
+                    scalar_args: Vec::new(),
+                    arrow_read_vector: Vec::new(),
+                    arrow_write_len: 0,
+                    require_ebpf: ebpf,
+                })
+            } else {
+                plugin.map(|p| hgb_core::WasmInvocationRequest {
+                    plugin: p,
+                    function,
+                    scalar_args: parse_csv_f64(args.as_deref()),
+                    arrow_read_vector: parse_csv_f32(vector.as_deref()),
+                    arrow_write_len: 0,
+                    require_ebpf: ebpf,
+                })
+            };
+            let rep = hgb_core::run_standalone_wasm(Some(&ws), cache_dir.as_deref(), req.as_ref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!("{}", "📦 Hagibis Ephemeral Standalone Mode (Mount-Decoupled) 📦".cyan().bold());
+                println!("  • Cache Dir:        {}", rep.sync.cache_dir.green());
+                println!("  • In-Memory Blobs:  {} (source_available={})", rep.sync.in_memory_entries, rep.sync.source_available);
+                if let Some(ref w) = rep.wasm {
+                    println!("  • Available Plugins: {:?}", w.available_plugins);
+                    if let Some(ref exec) = w.report {
+                        println!("  • Executed:          {}::{} => {:?} ({} µs)", exec.plugin_name.green(), exec.function_name, exec.results, exec.duration_us);
+                    }
+                }
+            }
+            Ok(())
+        }
         Commands::Ide { .. } => unreachable!(),
     };
+
+    if let Err(ref err) = dispatch_res {
+        let ws = hgb_core::resolve_workspace_root(None);
+        let diag = hgb_core::diagnose_failure_with_healer(&ws, &otel_cmd_name, &err.to_string(), false);
+        if let Some(guide) = diag["guidance"].as_str() {
+            eprintln!("{} [Autonomic Recovery Hint] {}", "🩺".yellow(), guide);
+        }
+    }
 
     if std::env::var("HGB_OTEL_CLI_TRACE").as_deref() != Ok("0") {
         let dur_us = otel_t0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
@@ -12590,6 +12706,18 @@ mod agy_cli_tests {
                 ])
                 .expect("agy wasm");
                 assert!(matches!(agy_wasm.command, Some(Commands::Agy { action: AgySubcommand::Wasm { .. } })));
+
+                let intent_cli = Cli::try_parse_from([
+                    "hgb", "intent", "route", "npu", "weights", "--dry-run", "--json",
+                ])
+                .expect("hgb intent");
+                assert!(matches!(intent_cli.command, Some(Commands::Intent { dry_run: true, json: true, .. })));
+
+                let standalone_cli = Cli::try_parse_from([
+                    "hgb", "standalone", "--sync", "--plugin", "calculator", "--args", "21,21", "--json",
+                ])
+                .expect("hgb standalone");
+                assert!(matches!(standalone_cli.command, Some(Commands::Standalone { sync: true, json: true, .. })));
             })
             .expect("spawn 32MB stack CLI test thread");
         handle.join().expect("CLI parser checks passed");

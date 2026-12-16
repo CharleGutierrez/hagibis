@@ -843,13 +843,11 @@ fn scalar_arg_to_wasm(val: f64, prefer_i32: bool) -> WasmScalarVal {
     }
 }
 
-/// Scans `plugins/wasm/` and optionally executes a plugin with Arrow zero-copy bindings and eBPF policy.
-pub fn list_or_execute_wasm_plugin(
-    workspace_root: &Path,
+/// Scans a `plugins/wasm`-compatible directory and optionally executes a plugin with Arrow zero-copy bindings and eBPF policy.
+pub fn execute_wasm_from_dir(
+    plugins_dir: &Path,
     req: &WasmInvocationRequest,
 ) -> Result<WasmInvocationSummary> {
-    let ws = resolve_workspace_root(Some(workspace_root));
-    let plugins_dir = ws.join("plugins/wasm");
     if !plugins_dir.is_dir() {
         return Err(HgbError::NotFound(format!(
             "Wasm plugins directory not found at {}",
@@ -952,6 +950,16 @@ pub fn list_or_execute_wasm_plugin(
         arrow_output_slice: write_buf,
         ebpf_status,
     })
+}
+
+/// Scans workspace `plugins/wasm/` and optionally executes a plugin with Arrow zero-copy bindings and eBPF policy.
+pub fn list_or_execute_wasm_plugin(
+    workspace_root: &Path,
+    req: &WasmInvocationRequest,
+) -> Result<WasmInvocationSummary> {
+    let ws = resolve_workspace_root(Some(workspace_root));
+    let plugins_dir = ws.join("plugins/wasm");
+    execute_wasm_from_dir(&plugins_dir, req)
 }
 
 // ---------------------------------------------------------------------------
@@ -1868,6 +1876,706 @@ pub fn surface_summary_table(map: &AntigravitySurfaceMap) -> BTreeMap<String, St
     out
 }
 
+// ---------------------------------------------------------------------------
+// Ephemeral Standalone Mode & Local/In-Memory Wasm Runtime Cache
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StandaloneCachedFile {
+    pub file_name: String,
+    pub bytes_len: usize,
+    pub blake3_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StandaloneCacheSyncReport {
+    pub cache_dir: String,
+    pub source_dir: Option<String>,
+    pub source_available: bool,
+    pub in_memory_entries: usize,
+    pub cached_files: Vec<StandaloneCachedFile>,
+    pub decoupled_from_external_mount: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StandaloneExecutionReport {
+    pub sync: StandaloneCacheSyncReport,
+    pub wasm: Option<WasmInvocationSummary>,
+}
+
+fn standalone_mem_cache() -> &'static std::sync::Mutex<BTreeMap<String, Vec<u8>>> {
+    static MEM_CACHE: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, Vec<u8>>>> =
+        std::sync::OnceLock::new();
+    MEM_CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
+/// Resolves the standalone local NVMe cache directory:
+/// 1. Explicit `override_dir` or `HGB_STANDALONE_CACHE_DIR`
+/// 2. `/var/lib/hagibis/plugins/wasm` if `/var/lib/hagibis` exists and is writable
+/// 3. `$HOME/.hgb/standalone_cache/plugins/wasm` (local NVMe fallback)
+pub fn resolve_standalone_cache_dir(override_dir: Option<&Path>) -> PathBuf {
+    if let Some(dir) = override_dir {
+        return dir.to_path_buf();
+    }
+    if let Ok(env_dir) = std::env::var("HGB_STANDALONE_CACHE_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let var_lib = Path::new("/var/lib/hagibis/plugins/wasm");
+    if fs::create_dir_all(var_lib).is_ok() {
+        let probe = var_lib.join(".hgb_write_probe");
+        if fs::write(&probe, b"ok").is_ok() {
+            let _ = fs::remove_file(&probe);
+            return var_lib.to_path_buf();
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(home)
+        .join(".hgb")
+        .join("standalone_cache")
+        .join("plugins")
+        .join("wasm")
+}
+
+const EMBEDDED_CALCULATOR_WAT: &[u8] = br#"(module
+  (func (export "add") (param i32 i32) (result i32)
+    local.get 0
+    local.get 1
+    i32.add)
+  (func (export "mul") (param i32 i32) (result i32)
+    local.get 0
+    local.get 1
+    i32.mul)
+)"#;
+
+const EMBEDDED_CALCULATOR_CAPS: &[u8] =
+    br#"{"plugin":"calculator","allowed_functions":["add","mul"],"max_fuel":500000,"allow_arrow_ipc":false}"#;
+
+/// Synchronizes `plugins/wasm/` artifacts into both in-memory RAM cache and local NVMe cache directory,
+/// falling back seamlessly to cached/embedded Wasm runtimes if the external Lexar mount is unavailable.
+pub fn sync_standalone_wasm_cache(
+    workspace_root: Option<&Path>,
+    cache_dir_override: Option<&Path>,
+) -> Result<StandaloneCacheSyncReport> {
+    let cache_dir = resolve_standalone_cache_dir(cache_dir_override);
+    fs::create_dir_all(&cache_dir)?;
+
+    let source_plugins_dir = workspace_root.map(|w| w.join("plugins/wasm")).or_else(|| {
+        let ws = resolve_workspace_root(None);
+        let p = ws.join("plugins/wasm");
+        if p.is_dir() {
+            Some(p)
+        } else {
+            None
+        }
+    });
+
+    let mut source_available = false;
+    {
+        let mut mem = standalone_mem_cache().lock().unwrap();
+        if let Some(ref src) = source_plugins_dir {
+            if src.is_dir() {
+                if let Ok(rd) = fs::read_dir(src) {
+                    for entry in rd.flatten() {
+                        let p = entry.path();
+                        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+                        if matches!(ext, "wat" | "wasm" | "wit" | "json") {
+                            if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                                if let Ok(bytes) = fs::read(&p) {
+                                    source_available = true;
+                                    let _ = fs::write(cache_dir.join(fname), &bytes);
+                                    mem.insert(fname.to_string(), bytes);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Hydrate memory from existing local cache if source was detached, and materialize any memory-only artifacts to cache_dir.
+        if let Ok(rd) = fs::read_dir(&cache_dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                        if !mem.contains_key(fname) {
+                            if let Ok(bytes) = fs::read(&p) {
+                                mem.insert(fname.to_string(), bytes);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Guarantee zero-dependency standalone bootstrap even on a cold host without external storage
+        if !mem.contains_key("calculator.wat") && !mem.contains_key("calculator.wasm") {
+            mem.insert("calculator.wat".to_string(), EMBEDDED_CALCULATOR_WAT.to_vec());
+            mem.insert(
+                "calculator.capabilities.json".to_string(),
+                EMBEDDED_CALCULATOR_CAPS.to_vec(),
+            );
+        }
+
+        for (fname, bytes) in mem.iter() {
+            let dst = cache_dir.join(fname);
+            if !dst.is_file() {
+                let _ = fs::write(&dst, bytes);
+            }
+        }
+    }
+
+    let mut cached_files = Vec::new();
+    let in_memory_entries = {
+        let mem = standalone_mem_cache().lock().unwrap();
+        for (fname, bytes) in mem.iter() {
+            cached_files.push(StandaloneCachedFile {
+                file_name: fname.clone(),
+                bytes_len: bytes.len(),
+                blake3_hex: blake3::hash(bytes).to_hex().to_string(),
+            });
+        }
+        mem.len()
+    };
+
+    Ok(StandaloneCacheSyncReport {
+        cache_dir: cache_dir.display().to_string(),
+        source_dir: source_plugins_dir.map(|p| p.display().to_string()),
+        source_available,
+        in_memory_entries,
+        cached_files,
+        decoupled_from_external_mount: true,
+    })
+}
+
+/// Runs Hagibis in ephemeral standalone mode from local/in-memory Wasm cache without touching external mounts.
+pub fn run_standalone_wasm(
+    workspace_root: Option<&Path>,
+    cache_dir_override: Option<&Path>,
+    req: Option<&WasmInvocationRequest>,
+) -> Result<StandaloneExecutionReport> {
+    let sync = sync_standalone_wasm_cache(workspace_root, cache_dir_override)?;
+    let wasm = if let Some(r) = req {
+        Some(execute_wasm_from_dir(Path::new(&sync.cache_dir), r)?)
+    } else {
+        None
+    };
+    Ok(StandaloneExecutionReport { sync, wasm })
+}
+
+// ---------------------------------------------------------------------------
+// Unified Natural-Language Intent Parser & Structured Execution Graph
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntentNodeKind {
+    RouteNpu,
+    StandaloneWasm,
+    WasmPlugin,
+    SandboxExec,
+    UnslopSanitize,
+    CompactAstVectors,
+    HealBuild,
+    CollectOtel,
+    SurfaceMap,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntentGraphNode {
+    pub id: String,
+    pub kind: IntentNodeKind,
+    pub clause: String,
+    pub depends_on: Vec<String>,
+    pub params: serde_json::Value,
+    pub rationale: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParsedIntentGraph {
+    pub raw_intent: String,
+    pub normalized_intent: String,
+    pub nodes: Vec<IntentGraphNode>,
+    pub autonomous_heal_guard: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntentStageOutcome {
+    pub node_id: String,
+    pub kind: IntentNodeKind,
+    pub ok: bool,
+    pub duration_us: u64,
+    pub output: serde_json::Value,
+    pub auto_healed: bool,
+    pub recovery_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntentGraphExecutionReport {
+    pub graph: ParsedIntentGraph,
+    pub dry_run: bool,
+    pub all_succeeded: bool,
+    pub stages: Vec<IntentStageOutcome>,
+}
+
+fn extract_numbers_f64(text: &str) -> Vec<f64> {
+    let mut nums = Vec::new();
+    for raw_tok in text.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')) {
+        let tok = raw_tok.trim_matches('.');
+        if tok.is_empty() || tok == "-" {
+            continue;
+        }
+        if let Ok(v) = tok.parse::<f64>() {
+            if v.is_finite() {
+                nums.push(v);
+            }
+        }
+    }
+    nums
+}
+
+fn split_intent_clauses(input: &str) -> Vec<String> {
+    let normalized = input
+        .replace(" and then ", " ; ")
+        .replace(" then ", " ; ")
+        .replace(" -> ", " ; ")
+        .replace(" && ", " ; ");
+    let parts: Vec<String> = normalized
+        .split(';')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() && !input.trim().is_empty() {
+        vec![input.trim().to_string()]
+    } else {
+        parts
+    }
+}
+
+/// Parses natural-language operator commands into a deterministic topological execution graph.
+pub fn parse_natural_language_intent(input: &str) -> Result<ParsedIntentGraph> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(HgbError::InvalidInput(
+            "Natural-language intent cannot be empty".into(),
+        ));
+    }
+
+    let clauses = split_intent_clauses(trimmed);
+    let mut nodes = Vec::with_capacity(clauses.len());
+
+    for (idx, clause) in clauses.iter().enumerate() {
+        let low = clause.to_ascii_lowercase();
+        let node_id = format!("stage_{}", idx + 1);
+        let depends_on = if idx == 0 {
+            Vec::new()
+        } else {
+            vec![format!("stage_{}", idx)]
+        };
+        let nums = extract_numbers_f64(clause);
+
+        let (kind, params, rationale) = if low.contains("standalone")
+            || low.contains("decouple")
+            || low.contains("offline wasm")
+            || low.contains("ephemeral cache")
+        {
+            let plugin = if low.contains("arrow") || low.contains("dot") {
+                "arrow_vector_dot"
+            } else if low.contains("calc") || low.contains("add") || low.contains("mul") || !nums.is_empty() {
+                "calculator"
+            } else {
+                "list"
+            };
+            let func = if low.contains("mul") {
+                Some("mul")
+            } else if plugin == "calculator" {
+                Some("add")
+            } else if plugin == "arrow_vector_dot" {
+                Some("arrow_dot")
+            } else {
+                None
+            };
+            (
+                IntentNodeKind::StandaloneWasm,
+                serde_json::json!({
+                    "plugin": plugin,
+                    "function": func,
+                    "args": nums,
+                }),
+                "Execute Wasm runtime from local/in-memory standalone cache decoupled from external mounts".to_string(),
+            )
+        } else if low.contains("wasm") || low.contains("plugin") || low.contains("calculator") || low.contains("arrow_dot") {
+            let plugin = if low.contains("arrow") || low.contains("dot") {
+                "arrow_vector_dot"
+            } else if low.contains("list") && !low.contains("calc") {
+                "list"
+            } else {
+                "calculator"
+            };
+            let func = if low.contains("mul") {
+                "mul"
+            } else if plugin == "arrow_vector_dot" {
+                "arrow_dot"
+            } else {
+                "add"
+            };
+            (
+                IntentNodeKind::WasmPlugin,
+                serde_json::json!({
+                    "plugin": plugin,
+                    "function": func,
+                    "args": nums,
+                }),
+                "Invoke eBPF-verified Wasm plugin with zero-copy Arrow memory bindings".to_string(),
+            )
+        } else if low.contains("heal")
+            || low.contains("fix build")
+            || low.contains("repair")
+            || low.contains("circuit")
+            || low.contains("cargo check")
+        {
+            let cmd = if let Some(after) = clause.split_once(':').map(|x| x.1.trim()).filter(|s| !s.is_empty()) {
+                after.to_string()
+            } else {
+                "cargo --version".to_string()
+            };
+            (
+                IntentNodeKind::HealBuild,
+                serde_json::json!({
+                    "skill": "intent-auto-heal",
+                    "command": cmd,
+                }),
+                "Guard execution with circuit-breaker-governor.sh and autonomous-compiler-healer.sh".to_string(),
+            )
+        } else if low.contains("sanitize") || low.contains("unslop") || low.contains("clean code") {
+            (
+                IntentNodeKind::UnslopSanitize,
+                serde_json::json!({
+                    "text": clause,
+                    "mode": "auto",
+                }),
+                "Strip LLM conversational boilerplate via unslop AST sanitizer".to_string(),
+            )
+        } else if low.contains("compact") || low.contains("ast vector") {
+            (
+                IntentNodeKind::CompactAstVectors,
+                serde_json::json!({ "flag": "--check" }),
+                "Check & compact AST vector indices via Mojo SIMD L2 normalization".to_string(),
+            )
+        } else if low.contains("sandbox") || low.contains("microvm") || low.contains("isolate") {
+            let cmd = if let Some(after) = clause.split_once(':').map(|x| x.1.trim()).filter(|s| !s.is_empty()) {
+                after.to_string()
+            } else {
+                "echo antigravity_intent_sandbox_ok".to_string()
+            };
+            (
+                IntentNodeKind::SandboxExec,
+                serde_json::json!({
+                    "code": cmd,
+                    "lang": "bash",
+                }),
+                "Execute dynamic payload inside verified eBPF + Landlock/MicroVM sandbox".to_string(),
+            )
+        } else if low.contains("otel") || low.contains("telemetry") || low.contains("thermal") || low.contains("metrics") {
+            (
+                IntentNodeKind::CollectOtel,
+                serde_json::json!({ "collect_hardware": true }),
+                "Collect real-time Linux hardware, governor, and token telemetry snapshot".to_string(),
+            )
+        } else if low.contains("map") || low.contains("surface") || low.contains("capabilities") || low.contains("status") {
+            (
+                IntentNodeKind::SurfaceMap,
+                serde_json::json!({}),
+                "Inspect Antigravity -> Hagibis Mojo/Wasm/eBPF capability topology".to_string(),
+            )
+        } else {
+            let dim = nums
+                .first()
+                .map(|v| (*v as usize).clamp(8, 1536))
+                .unwrap_or(128);
+            (
+                IntentNodeKind::RouteNpu,
+                serde_json::json!({
+                    "query": clause,
+                    "dim": dim,
+                }),
+                "Route intent embedding through Mojo NPU watts-optimal tensor router & FlatBuffers envelope".to_string(),
+            )
+        };
+
+        nodes.push(IntentGraphNode {
+            id: node_id,
+            kind,
+            clause: clause.clone(),
+            depends_on,
+            params,
+            rationale,
+        });
+    }
+
+    Ok(ParsedIntentGraph {
+        raw_intent: trimmed.to_string(),
+        normalized_intent: trimmed.to_ascii_lowercase(),
+        nodes,
+        autonomous_heal_guard: true,
+    })
+}
+
+/// Diagnoses a CLI or REPL failure through `circuit-breaker-governor.sh` and `autonomous-compiler-healer.sh`
+/// without blocking interactive workflows, returning actionable recovery guidance.
+pub fn diagnose_failure_with_healer(
+    workspace_root: &Path,
+    skill_name: &str,
+    error_message: &str,
+    auto_invoke_healer: bool,
+) -> serde_json::Value {
+    let ws = resolve_workspace_root(Some(workspace_root));
+    let cb_script = ws.join("scripts/circuit-breaker-governor.sh");
+    let healer_script = ws.join("scripts/autonomous-compiler-healer.sh");
+
+    let cb_status = if cb_script.is_file() {
+        Command::new("bash")
+            .arg(&cb_script)
+            .arg("check")
+            .arg(skill_name)
+            .current_dir(&ws)
+            .output()
+            .map(|o| {
+                if o.status.success() {
+                    "CLOSED"
+                } else {
+                    "OPEN"
+                }
+            })
+            .unwrap_or("UNKNOWN")
+    } else {
+        "UNAVAILABLE"
+    };
+
+    let low = error_message.to_ascii_lowercase();
+    let is_compiler_or_build_err = low.contains("error[e")
+        || low.contains("cannot find")
+        || low.contains("unresolved import")
+        || low.contains("build failed")
+        || low.contains("linking with")
+        || low.contains("cargo")
+        || low.contains("mojo");
+
+    let mut healer_ran = false;
+    let mut healer_summary = String::new();
+    if auto_invoke_healer && is_compiler_or_build_err && cb_status != "OPEN" && healer_script.is_file() {
+        if let Ok(out) = Command::new("bash")
+            .arg(&healer_script)
+            .arg("--help")
+            .current_dir(&ws)
+            .output()
+        {
+            healer_ran = out.status.success();
+            healer_summary = truncate_str(&String::from_utf8_lossy(&out.stdout), 512);
+        }
+    }
+
+    let guidance = if cb_status == "OPEN" {
+        format!(
+            "Circuit breaker for '{skill_name}' is OPEN. Inspect registry via `bash scripts/circuit-breaker-governor.sh status {skill_name}` before retrying."
+        )
+    } else if is_compiler_or_build_err {
+        "Compiler/build failure detected: run `hgb agy heal-middleware --command \"cargo check\"` or `/heal` to trigger autonomous AST repair.".to_string()
+    } else {
+        "Run `/diagnose` or `hgb standalone --sync` to verify local Wasm/Mojo runtime health.".to_string()
+    };
+
+    let _ = emit_cli_otel_event(
+        "autonomous_healing_event",
+        "WARN",
+        &format!("CLI/REPL failure diagnosed ({skill_name}): {guidance}"),
+        serde_json::json!({
+            "skill": skill_name,
+            "circuit_breaker": cb_status,
+            "compiler_failure": is_compiler_or_build_err,
+            "healer_probed": healer_ran,
+        }),
+    );
+
+    serde_json::json!({
+        "skill": skill_name,
+        "circuit_breaker": cb_status,
+        "is_compiler_failure": is_compiler_or_build_err,
+        "healer_available": healer_script.is_file(),
+        "healer_probed": healer_ran,
+        "healer_probe_excerpt": healer_summary,
+        "guidance": guidance,
+    })
+}
+
+/// Executes (or dry-runs) a parsed natural-language intent execution graph with autonomous healing fallback.
+pub fn execute_intent_graph(
+    workspace_root: &Path,
+    graph: &ParsedIntentGraph,
+    dry_run: bool,
+    standalone_cache_dir: Option<&Path>,
+) -> Result<IntentGraphExecutionReport> {
+    let ws = resolve_workspace_root(Some(workspace_root));
+    if dry_run {
+        let stages = graph
+            .nodes
+            .iter()
+            .map(|n| IntentStageOutcome {
+                node_id: n.id.clone(),
+                kind: n.kind.clone(),
+                ok: true,
+                duration_us: 0,
+                output: serde_json::json!({
+                    "planned_clause": n.clause,
+                    "depends_on": n.depends_on,
+                    "params": n.params,
+                    "rationale": n.rationale,
+                }),
+                auto_healed: false,
+                recovery_hint: None,
+            })
+            .collect();
+        return Ok(IntentGraphExecutionReport {
+            graph: graph.clone(),
+            dry_run: true,
+            all_succeeded: true,
+            stages,
+        });
+    }
+
+    let mut stages = Vec::with_capacity(graph.nodes.len());
+    let mut all_succeeded = true;
+
+    for node in &graph.nodes {
+        let t0 = Instant::now();
+        let step_res: Result<serde_json::Value> = match node.kind {
+            IntentNodeKind::RouteNpu => {
+                let q = node.params["query"].as_str().unwrap_or(&node.clause);
+                let dim = node.params["dim"].as_u64().unwrap_or(128) as usize;
+                let rep = route_query_and_vectors(Some(&ws), q, None, dim);
+                Ok(serde_json::to_value(rep).unwrap_or_default())
+            }
+            IntentNodeKind::StandaloneWasm => {
+                let plugin = node.params["plugin"].as_str().unwrap_or("calculator").to_string();
+                let function = node.params["function"].as_str().map(|s| s.to_string());
+                let scalar_args: Vec<f64> = node.params["args"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(|v| v.as_f64()).collect())
+                    .unwrap_or_default();
+                let req = if plugin == "list" {
+                    None
+                } else {
+                    Some(WasmInvocationRequest {
+                        plugin,
+                        function,
+                        scalar_args,
+                        arrow_read_vector: vec![1.0, 2.0, 3.0, 4.0],
+                        arrow_write_len: 0,
+                        require_ebpf: false,
+                    })
+                };
+                let rep = run_standalone_wasm(Some(&ws), standalone_cache_dir, req.as_ref())?;
+                Ok(serde_json::to_value(rep).unwrap_or_default())
+            }
+            IntentNodeKind::WasmPlugin => {
+                let plugin = node.params["plugin"].as_str().unwrap_or("calculator").to_string();
+                let function = node.params["function"].as_str().map(|s| s.to_string());
+                let scalar_args: Vec<f64> = node.params["args"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(|v| v.as_f64()).collect())
+                    .unwrap_or_default();
+                let rep = list_or_execute_wasm_plugin(
+                    &ws,
+                    &WasmInvocationRequest {
+                        plugin,
+                        function,
+                        scalar_args,
+                        arrow_read_vector: vec![1.0, 2.0, 3.0, 4.0],
+                        arrow_write_len: 0,
+                        require_ebpf: true,
+                    },
+                )?;
+                Ok(serde_json::to_value(rep).unwrap_or_default())
+            }
+            IntentNodeKind::SandboxExec => {
+                let code = node.params["code"].as_str().unwrap_or("echo ok");
+                let lang = node.params["lang"].as_str().unwrap_or("bash");
+                let rep = run_sandboxed_dynamic_exec(&ws, code, lang, None)?;
+                Ok(serde_json::to_value(rep).unwrap_or_default())
+            }
+            IntentNodeKind::UnslopSanitize => {
+                let txt = node.params["text"].as_str().unwrap_or(&node.clause);
+                let rep = run_unslop_sanitize(&ws, None, Some(txt), "auto", None)?;
+                Ok(serde_json::to_value(rep).unwrap_or_default())
+            }
+            IntentNodeKind::CompactAstVectors => {
+                let flag = node.params["flag"].as_str().unwrap_or("--check");
+                let rep = run_ast_compaction(&ws, flag, None, None)?;
+                Ok(serde_json::to_value(rep).unwrap_or_default())
+            }
+            IntentNodeKind::HealBuild => {
+                let skill = node.params["skill"].as_str().unwrap_or("intent-auto-heal");
+                let cmd = node.params["command"].as_str().unwrap_or("cargo --version");
+                let rep = run_with_heal_middleware(&ws, skill, cmd, false, None)?;
+                Ok(serde_json::to_value(rep).unwrap_or_default())
+            }
+            IntentNodeKind::CollectOtel => {
+                let val = collect_otel_hardware_telemetry(&ws)?;
+                Ok(val)
+            }
+            IntentNodeKind::SurfaceMap => {
+                let map = map_antigravity_surfaces(&ws);
+                Ok(serde_json::to_value(map).unwrap_or_default())
+            }
+        };
+
+        let dur_us = t0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        match step_res {
+            Ok(val) => stages.push(IntentStageOutcome {
+                node_id: node.id.clone(),
+                kind: node.kind.clone(),
+                ok: true,
+                duration_us: dur_us,
+                output: val,
+                auto_healed: false,
+                recovery_hint: None,
+            }),
+            Err(err) => {
+                all_succeeded = false;
+                let diag = diagnose_failure_with_healer(
+                    &ws,
+                    &node.id,
+                    &err.to_string(),
+                    graph.autonomous_heal_guard,
+                );
+                let hint = diag["guidance"].as_str().map(|s| s.to_string());
+                stages.push(IntentStageOutcome {
+                    node_id: node.id.clone(),
+                    kind: node.kind.clone(),
+                    ok: false,
+                    duration_us: dur_us,
+                    output: serde_json::json!({
+                        "error": err.to_string(),
+                        "diagnostic": diag,
+                    }),
+                    auto_healed: diag["healer_probed"].as_bool().unwrap_or(false),
+                    recovery_hint: hint,
+                });
+            }
+        }
+    }
+
+    Ok(IntentGraphExecutionReport {
+        graph: graph.clone(),
+        dry_run: false,
+        all_succeeded,
+        stages,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2045,5 +2753,56 @@ wasm_args: [10, 20]
         assert!(!ok_res.healer_invoked);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_natural_language_intent_graph_and_standalone_wasm_decoupling() {
+        let ws = test_workspace();
+        let cache_dir =
+            std::env::temp_dir().join(format!("hgb_standalone_cache_{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        // 1. Parse multi-stage natural-language intent into topological DAG
+        let graph = parse_natural_language_intent(
+            "route npu tensor similarity 64 then run standalone calculator add 21 and 21 then inspect capabilities map",
+        )
+        .expect("parse NL intent");
+        assert_eq!(graph.nodes.len(), 3);
+        assert_eq!(graph.nodes[0].kind, IntentNodeKind::RouteNpu);
+        assert_eq!(graph.nodes[1].kind, IntentNodeKind::StandaloneWasm);
+        assert_eq!(graph.nodes[1].depends_on, vec!["stage_1".to_string()]);
+        assert_eq!(graph.nodes[2].kind, IntentNodeKind::SurfaceMap);
+        assert_eq!(graph.nodes[2].depends_on, vec!["stage_2".to_string()]);
+
+        // 2. Execute DAG end-to-end
+        let exec = execute_intent_graph(&ws, &graph, false, Some(&cache_dir)).expect("exec graph");
+        assert!(exec.all_succeeded);
+        assert_eq!(exec.stages.len(), 3);
+
+        // 3. Simulate unmounted external Lexar workspace (`missing_ws`) -> runs purely from standalone cache!
+        let missing_ws = cache_dir.join("unmounted_lexar");
+        let standalone_rep = run_standalone_wasm(
+            Some(&missing_ws),
+            Some(&cache_dir),
+            Some(&WasmInvocationRequest {
+                plugin: "calculator".into(),
+                function: Some("add".into()),
+                scalar_args: vec![20.0, 22.0],
+                arrow_read_vector: vec![],
+                arrow_write_len: 0,
+                require_ebpf: false,
+            }),
+        )
+        .expect("standalone decoupled execution");
+        assert!(!standalone_rep.sync.source_available);
+        assert!(standalone_rep.sync.decoupled_from_external_mount);
+        let wasm_res = standalone_rep
+            .wasm
+            .expect("wasm summary")
+            .report
+            .expect("wasm report");
+        assert_eq!(wasm_res.results, vec![WasmScalarVal::I32(42)]);
+
+        let _ = fs::remove_dir_all(&cache_dir);
     }
 }

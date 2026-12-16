@@ -14,6 +14,7 @@ extern "C" {
 
 #define HGB_ARROW_RING_MAGIC UINT64_C(0x4847424152494E47) /* "HGBARING" */
 #define HGB_ARROW_MM_RING_MAGIC UINT64_C(0x4847424D4D524E47) /* "HGBMMRNG" */
+#define HGB_COGNITIVE_FABRIC_MAGIC UINT64_C(0x484742434F473033) /* "HGBCOG03" */
 #define HGB_ARROW_RING_HEADER_BYTES 128U
 #define HGB_CANONICAL_ABI_MAGIC UINT64_C(0x4847424142493031) /* "HGBABI01" */
 
@@ -99,6 +100,10 @@ typedef struct HgbMojoAcceleratorInventory {
 HGB_EXPORT const char* hgb_mojo_governor_version(void);
 HGB_EXPORT int hgb_mojo_governor_status(void);
 HGB_EXPORT int hgb_mojo_governor_hw_probe(HgbMojoHwCapabilities* out_caps);
+HGB_EXPORT double* hgb_mojo_pid_bind_shm(void);
+HGB_EXPORT int32_t hgb_mojo_pid_unbind_shm(double* state_ptr);
+HGB_EXPORT int32_t hgb_mojo_pid_init_buffer(double* state_ptr, double kp, double ki, double kd);
+HGB_EXPORT double hgb_mojo_pid_hysteresis_step_at_ptr(double* state_ptr, double current_err, double dt_s);
 HGB_EXPORT double hgb_mojo_pid_hysteresis_step(double current_err, double dt_s);
 HGB_EXPORT double hgb_mojo_pid_step(
     double current_value,
@@ -169,6 +174,18 @@ HGB_EXPORT int32_t hgb_mojo_deadlock_watchdog_step(
     double* out_anomaly_score,
     int32_t* out_freeze_recommend
 );
+HGB_EXPORT int32_t hgb_mojo_thermal_protection_step_at_ptr(
+    double* state_ptr,
+    double cpu_temp_c,
+    double gpu_temp_c,
+    double mem_used_pct,
+    double thermal_warn_c,
+    double thermal_crit_c,
+    int32_t current_workers,
+    int32_t* out_action,
+    int32_t* out_max_freq_pct,
+    int32_t* out_target_workers
+);
 HGB_EXPORT int32_t hgb_mojo_thermal_protection_step(
     double cpu_temp_c,
     double gpu_temp_c,
@@ -179,6 +196,23 @@ HGB_EXPORT int32_t hgb_mojo_thermal_protection_step(
     int32_t* out_action,
     int32_t* out_max_freq_pct,
     int32_t* out_target_workers
+);
+HGB_EXPORT int32_t hgb_mojo_neural_causal_homeostatic_init(
+    double* state_ptr,
+    int32_t state_len
+);
+HGB_EXPORT int32_t hgb_mojo_neural_causal_homeostatic_step(
+    double cpu_load_pct,
+    double mem_psi_pct,
+    double dmem_mb_s,
+    double syscall_rate_khz,
+    double syscall_anomaly_ratio,
+    double ipc_contention_ns,
+    double thermal_c,
+    double dt_s,
+    double* in_out_state_ptr,
+    int32_t state_len,
+    double* out_metrics_ptr
 );
 
 /* ------------------- NPU Exports (`libhgb_mojo_npu.so`) -------------------- */
@@ -238,6 +272,15 @@ HGB_EXPORT int32_t hgb_mojo_eval_int4_packed_cosine(
     int32_t dim,
     int32_t* out_best_idx,
     float* out_best_score
+);
+HGB_EXPORT int32_t hgb_mojo_autopoietic_profile_to_ast_mutation(
+    const float* profile_features_ptr,
+    int32_t feature_len,
+    int32_t* out_mutation_strategy,
+    int32_t* out_unroll_factor,
+    int32_t* out_simd_lanes,
+    int32_t* out_target_tier,
+    float* out_confidence_score
 );
 HGB_EXPORT int32_t hgb_mojo_canonical_abi_cosine_zero_copy(
     uint64_t magic,
@@ -317,6 +360,26 @@ HGB_EXPORT int32_t hgb_mojo_arrow_multimodal_pop_npu_batch(
     uint64_t* out_seqs,
     int32_t max_items
 );
+HGB_EXPORT int32_t hgb_mojo_cognitive_fabric_init(
+    uint8_t* ring_base,
+    int64_t total_bytes,
+    int32_t capacity_slots,
+    int32_t tensor_dim
+);
+HGB_EXPORT int32_t hgb_mojo_cognitive_fabric_ingest_otel_f32(
+    uint8_t* ring_base,
+    HgbArrowArray* raw_metrics_array,
+    int32_t raw_count,
+    uint32_t source_kind,
+    uint64_t seq,
+    uint64_t timestamp_ns
+);
+HGB_EXPORT int32_t hgb_mojo_cognitive_fabric_bind_slot_arrow(
+    uint8_t* ring_base,
+    uint64_t slot_cursor,
+    HgbArrowArray* out_arrow_array,
+    uintptr_t* out_buffers_pair
+);
 
 /* ------------ C-ABI Hardware Backend Probe & Arrow SHM Dispatch ---------- */
 HGB_EXPORT int32_t hgb_mojo_probe_accelerator_backends(
@@ -338,6 +401,19 @@ HGB_EXPORT int32_t hgb_mojo_stream_storage_shm_cosine(
     int32_t* out_best_slot,
     float* out_best_score,
     float* out_scores
+);
+HGB_EXPORT int32_t hgb_mojo_npu_route_cognitive_fabric_zero_copy(
+    uint8_t* ring_base,
+    const float* proto_matrix_ptr,
+    int32_t proto_count,
+    float cpu_temp_c,
+    int32_t npu_available,
+    float gpu_vram_free_mb,
+    int32_t* out_best_protos,
+    float* out_best_scores,
+    int32_t* out_backends,
+    uint64_t* out_seqs,
+    int32_t max_items
 );
 
 /* ------------ Hyper-Dimensional Vector (HDV) Exports (`libhgb_mojo_hdv.so`) -- */
@@ -367,6 +443,28 @@ HGB_EXPORT int32_t hgb_mojo_hdv_associative_lookup(
     int32_t* out_best_idx,
     float* out_best_sim,
     float* out_sims
+);
+HGB_EXPORT int32_t hgb_mojo_hdv_holographic_triple_bind(
+    const uint64_t* subj_words,
+    const uint64_t* rel_words,
+    const uint64_t* obj_words,
+    uint64_t* out_words,
+    int32_t n_words
+);
+HGB_EXPORT int32_t hgb_mojo_hdv_holographic_unbind_object(
+    const uint64_t* trace_words,
+    const uint64_t* subj_words,
+    const uint64_t* rel_words,
+    uint64_t* out_obj_words,
+    int32_t n_words
+);
+HGB_EXPORT int32_t hgb_mojo_hdv_zeroslop_semantic_prune(
+    const uint64_t* codebook_words,
+    int32_t n_entries,
+    int32_t n_words,
+    float redundancy_sim_threshold,
+    uint8_t* out_keep_mask,
+    int32_t* out_representative_idx
 );
 
 /* ------------ Extended Governor, Predictive PID & Lookahead Exports -------- */

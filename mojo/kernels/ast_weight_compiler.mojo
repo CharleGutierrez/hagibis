@@ -1150,3 +1150,119 @@ def hgb_mojo_eval_int4_packed_cosine(
     if Int(out_best_score) != 0:
         out_best_score[unsafe_offset=0] = best_score if best_idx >= 0 else Float32(0.0)
     return 0
+
+
+# ==============================================================================
+# Phase 3 (v3.0): Autopoietic Execution Profile -> AST Mutation Strategy Kernel
+# ==============================================================================
+# Feature layout (`profile_features_ptr`, 8 Float32 channels):
+#   [0] call_freq_khz
+#   [1] fuel_per_call
+#   [2] icache_miss_pct
+#   [3] branch_mispredict_pct
+#   [4] avg_loop_trips
+#   [5] thermal_c
+#   [6] chaos_resilience_pct
+#   [7] mem_pressure_pct
+#
+# Strategies:
+#   0 = STEADY_NOOP
+#   1 = HOT_INLINE_AND_UNROLL
+#   2 = SIMD_VECTORIZE_TILE
+#   3 = THERMAL_BATCH_CLAMP
+#   4 = BRANCHLESS_SELECT_REWRITE
+# ==============================================================================
+
+@export("hgb_mojo_autopoietic_profile_to_ast_mutation")
+def hgb_mojo_autopoietic_profile_to_ast_mutation(
+    profile_features_ptr: Pointer[Float32, ImmOrigin],
+    feature_len: Int32,
+    out_mutation_strategy: Pointer[Int32, MutOrigin],
+    out_unroll_factor: Pointer[Int32, MutOrigin],
+    out_simd_lanes: Pointer[Int32, MutOrigin],
+    out_target_tier: Pointer[Int32, MutOrigin],
+    out_confidence_score: Pointer[Float32, MutOrigin],
+) abi("C") -> Int32:
+    """Scores runtime execution telemetry in SIMD to synthesize optimal AST & Wasm/Native mutation parameters."""
+    if Int(profile_features_ptr) == 0 or Int(feature_len) < 8:
+        return -1
+    if (
+        Int(out_mutation_strategy) == 0
+        or Int(out_unroll_factor) == 0
+        or Int(out_simd_lanes) == 0
+        or Int(out_target_tier) == 0
+        or Int(out_confidence_score) == 0
+    ):
+        return -2
+
+    var fv = profile_features_ptr.unsafe_load[width=8]()
+    var finite_mask = (fv - fv).eq(SIMD[DType.float32, 8](0.0))
+    if not finite_mask.reduce_and():
+        out_mutation_strategy[unsafe_offset=0] = 0
+        out_unroll_factor[unsafe_offset=0] = 1
+        out_simd_lanes[unsafe_offset=0] = 1
+        out_target_tier[unsafe_offset=0] = 0
+        out_confidence_score[unsafe_offset=0] = 0.0
+        return -3
+
+    var call_khz = fv[0]
+    var fuel = fv[1]
+    var icache_miss = fv[2]
+    var branch_miss = fv[3]
+    var loop_trips = fv[4]
+    var thermal_c = fv[5]
+    var chaos_pct = fv[6]
+    var mem_pct = fv[7]
+
+    # Safety gate: never mutate AST toward aggressive optimization if chaos resilience < 95%
+    if chaos_pct < Float32(95.0):
+        out_mutation_strategy[unsafe_offset=0] = 0
+        out_unroll_factor[unsafe_offset=0] = 1
+        out_simd_lanes[unsafe_offset=0] = 4
+        out_target_tier[unsafe_offset=0] = 1
+        out_confidence_score[unsafe_offset=0] = Float32(0.25)
+        return 0
+
+    var strategy: Int32
+    var unroll: Int32
+    var lanes: Int32
+    var tier: Int32
+    var confidence: Float32
+
+    if thermal_c >= Float32(80.0) or mem_pct >= Float32(88.0):
+        strategy = 3  # THERMAL_BATCH_CLAMP
+        unroll = 1
+        lanes = 4
+        tier = 1
+        confidence = min(Float32(0.99), Float32(0.75) + (thermal_c - Float32(75.0)) * Float32(0.02))
+    elif branch_miss >= Float32(5.5) and call_khz >= Float32(1.0):
+        strategy = 4  # BRANCHLESS_SELECT_REWRITE
+        unroll = 4
+        lanes = 8
+        tier = 2
+        confidence = min(Float32(0.98), Float32(0.78) + branch_miss * Float32(0.02))
+    elif loop_trips >= Float32(32.0) and fuel >= Float32(250.0):
+        strategy = 2  # SIMD_VECTORIZE_TILE
+        unroll = 8 if (loop_trips >= Float32(128.0) and icache_miss < Float32(4.5)) else 4
+        lanes = 8
+        tier = 2
+        confidence = min(Float32(0.99), Float32(0.82) + min(loop_trips / Float32(1024.0), Float32(0.16)))
+    elif call_khz >= Float32(2.5) or icache_miss >= Float32(3.5):
+        strategy = 1  # HOT_INLINE_AND_UNROLL
+        unroll = 2 if icache_miss >= Float32(6.0) else 4
+        lanes = 8
+        tier = 2
+        confidence = min(Float32(0.97), Float32(0.80) + min(call_khz / Float32(100.0), Float32(0.15)))
+    else:
+        strategy = 0
+        unroll = 1
+        lanes = 4
+        tier = 0 if call_khz < Float32(0.2) else 1
+        confidence = Float32(0.90)
+
+    out_mutation_strategy[unsafe_offset=0] = strategy
+    out_unroll_factor[unsafe_offset=0] = unroll
+    out_simd_lanes[unsafe_offset=0] = lanes
+    out_target_tier[unsafe_offset=0] = tier
+    out_confidence_score[unsafe_offset=0] = confidence
+    return strategy

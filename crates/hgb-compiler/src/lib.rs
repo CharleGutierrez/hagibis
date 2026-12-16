@@ -19,6 +19,7 @@ pub mod intent_to_wit_compiler;
 pub mod agent_graph_compiler;
 pub mod unslop_sanitizer;
 pub mod zeroslop_mutation_cache;
+pub mod autopoietic_self_compiler;
 
 // Re-exports
 pub use formal_verification::*;
@@ -28,6 +29,10 @@ pub use zeroslop_mutation_cache::{
     ZeroSlopCacheHitKind, ZeroSlopCacheTelemetry, ZeroSlopCompilerIngestPipeline,
     ZeroSlopIngestResult, ZeroSlopMutationCache, ZeroSlopMutationRecord,
     DEFAULT_SIMILARITY_THRESHOLD, ZEROSLOP_LANCE_PARTITION, ZEROSLOP_VECTOR_DIM,
+};
+pub use autopoietic_self_compiler::{
+    AutopoieticCycleReceipt, AutopoieticExecutionProfile, AutopoieticMutationPlan,
+    AutopoieticMutationStrategy, AutopoieticSelfCompiler, HotSwappedGeneration,
 };
 pub use intent_to_wit_compiler::{
     locate_mojo_binary, locate_zig_binary, verify_wit_source, CompiledIntentArtifact,

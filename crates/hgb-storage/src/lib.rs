@@ -778,7 +778,8 @@ pub use model_registry::{
 
 pub mod hdv_memory;
 pub use hdv_memory::{
-    HdvAssociativeMemory, HdvMatchResult, HyperVector, DEFAULT_HDV_WORDS,
+    HdvAssociativeMemory, HdvMatchResult, HolographicArchiveReceipt, HyperVector,
+    ZeroSlopPruneReport, DEFAULT_HDV_WORDS, HOLOGRAPHIC_OBJ_SHIFT, HOLOGRAPHIC_REL_SHIFT,
 };
 
 pub mod local_overlay_resilience;

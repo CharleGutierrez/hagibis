@@ -20,11 +20,15 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
+_OTEL_SKILL_DIR = _REPO_ROOT / "skills" / "observability-otel"
+for _sp in (_REPO_ROOT, _OTEL_SKILL_DIR):
+    if str(_sp) not in sys.path:
+        sys.path.insert(0, str(_sp))
+
+import arrow_flatbuffers_ipc as afb  # noqa: E402
 
 from integrations.oracle_apex.apex_otel_streamer import ApexOtelStreamer, ApexStreamerConfig  # noqa: E402
 from integrations.power_platform.power_automate_otel_sink import (  # noqa: E402
@@ -57,6 +61,9 @@ class OtelSinkDaemonConfig:
     async_export: bool = False
     max_queue_size: int = 2048
     hardware_cache_ttl_ms: float = 0.0
+    cognitive_shm_path: Optional[Path] = None
+    cognitive_tensor_dim: int = 16
+    cognitive_capacity_slots: int = 64
 
 
 class OtelSinkDaemon:
@@ -75,6 +82,21 @@ class OtelSinkDaemon:
         self._enqueued_count = 0
         self._exported_count = 0
         self._dropped_count = 0
+        self._cognitive_seq = 0
+        self._cognitive_lock = threading.Lock()
+        self.cognitive_fabric: Optional[afb.UnifiedCognitiveTensorFabric] = None
+        eff_cog_shm = config.cognitive_shm_path
+        if eff_cog_shm is None:
+            env_cog = os.environ.get("HGB_COGNITIVE_SHM_PATH", "").strip()
+            if env_cog:
+                eff_cog_shm = Path(env_cog)
+        if eff_cog_shm is not None:
+            self.cognitive_fabric = afb.UnifiedCognitiveTensorFabric(
+                eff_cog_shm,
+                capacity_slots=config.cognitive_capacity_slots,
+                tensor_dim=config.cognitive_tensor_dim,
+                create_if_missing=True,
+            )
 
         self.collector = OtelHardwareCollector(
             HardwareCollectorConfig(
@@ -164,6 +186,7 @@ class OtelSinkDaemon:
 
         events_to_write = [health_event] + ([canary_event] if canary_event is not None else [])
         self._write_jsonl_events(events_to_write)
+        cognitive_slot = self.stream_sample_to_cognitive_fabric(sample)
 
         return {
             "node_id": sample.node_id,
@@ -177,12 +200,98 @@ class OtelSinkDaemon:
             "ai_total_power_w": sample.ai_total_power_w,
             "model_cache_hit_ratio": sample.model_cache_hit_ratio,
             "next_interval_ms": next_interval_ms,
+            "cognitive_fabric_slot": cognitive_slot,
             "apex_result": apex_result,
             "apex_replay": apex_replay,
             "power_health_alert": power_health,
             "power_canary_alert": power_canary,
             "power_replay": power_replay,
         }
+
+    def stream_sample_to_cognitive_fabric(self, sample: Any) -> Optional[int]:
+        """Streams a hardware & AI telemetry sample directly into zero-copy `HGBCOG03` shared memory."""
+        if self.cognitive_fabric is None:
+            return None
+        metrics_16 = [
+            float(sample.cpu_pkg_temp_c) / 100.0,
+            float(sample.max_temp_c) / 100.0,
+            float(sample.mem_used_pct) / 100.0,
+            float(sample.load_1m) / max(1.0, float(sample.cpu_count)),
+            float(sample.load_5m) / max(1.0, float(sample.cpu_count)),
+            float(sample.psi_memory.some_avg10) / 100.0,
+            float(sample.psi_memory.full_avg10) / 100.0,
+            float(sample.psi_cpu.some_avg10) / 100.0,
+            float(sample.cpu_avg_freq_mhz) / 5000.0,
+            float(sample.ai_ttft_p99_ms) / 200.0,
+            float(sample.inference_p99_ms) / 500.0,
+            float(sample.inference_tokens_per_sec) / 200.0,
+            float(sample.ai_total_power_w) / 150.0,
+            float(sample.model_cache_hit_ratio),
+            1.0 if sample.is_thermal_throttled else 0.0,
+            1.0 if sample.is_memory_pressured else 0.0,
+        ]
+        with self._cognitive_lock:
+            self._cognitive_seq += 1
+            seq = self._cognitive_seq
+            try:
+                return self.cognitive_fabric.ingest_otel_metrics_zero_copy(
+                    metrics_16,
+                    source_kind=1,
+                    seq=seq,
+                    timestamp_ns=int(sample.timestamp_unix_nano),
+                )
+            except BufferError:
+                return None
+
+    def route_cognitive_tensors_npu(
+        self,
+        prototypes: Sequence[Sequence[float]],
+        *,
+        cpu_temp_c: float = 55.0,
+        npu_available: bool = True,
+        gpu_vram_free_mb: float = 1024.0,
+        max_items: int = 32,
+    ) -> List[Dict[str, Any]]:
+        """Routes pending zero-copy SHM cognitive tensors directly via `npu_tensor_router.mojo`."""
+        if self.cognitive_fabric is None:
+            return []
+        with self._cognitive_lock:
+            return self.cognitive_fabric.route_pending_npu_zero_copy(
+                prototypes,
+                cpu_temp_c=cpu_temp_c,
+                npu_available=npu_available,
+                gpu_vram_free_mb=gpu_vram_free_mb,
+                max_items=max_items,
+            )
+
+    def emit_self_evolution_milestone_span(
+        self,
+        *,
+        phase: str,
+        milestone: str,
+        target_component: str,
+        target_file: str,
+        artifact_digest: str,
+        duration_ms: float = 1.0,
+        extra_attributes: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Logs a v3.0 Super Intelligence architectural self-evolution milestone to the OpenTelemetry sink."""
+        attrs = {
+            "hagibis.evolution.version": "3.0-SUPERINTELLIGENCE-AUTONOMOUS",
+            "hagibis.evolution.phase": phase,
+            "hagibis.evolution.milestone": milestone,
+            **(extra_attributes or {}),
+        }
+        return self.emit_autonomous_healing_span(
+            target_crate=target_component,
+            target_file=target_file,
+            diagnostic_code=f"EVOLUTION_{phase.upper().replace(' ', '_')}",
+            patch_blake3=artifact_digest,
+            healing_duration_ms=duration_ms,
+            first_green=True,
+            compiler_backend="hagibis-v3-autopoietic-core",
+            extra_attributes=attrs,
+        )
 
     def _write_jsonl_events(self, events: list[OtelSinkEvent]) -> None:
         if self.config.jsonl_sink is None or not events:
@@ -514,6 +623,9 @@ class OtelSinkDaemon:
             self.apex_streamer.close()
         if self.power_sink is not None:
             self.power_sink.close()
+        if self.cognitive_fabric is not None:
+            self.cognitive_fabric.close()
+            self.cognitive_fabric = None
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:

@@ -577,18 +577,29 @@ print(f"    Elapsed:     {c_elapsed*1000:.2f} ms")
 print(f"    Throughput:  {c_rate:,.0f} vectors/sec ({c_rate/1e3:.2f} kvec/s)")
 print(f"    Memory BW:   {c_mb_per_sec:.2f} MB/s (In-Place SIMD)")
 
-# Benchmark 3: PID Adaptive Governor Step Latency
+# Benchmark 3: PID Adaptive Governor Zero-Syscall Bound SHM Step Latency
 pid_iters = 100_000
+gov.hgb_mojo_pid_bind_shm.argtypes = []
+gov.hgb_mojo_pid_bind_shm.restype = ctypes.c_void_p
+gov.hgb_mojo_pid_unbind_shm.argtypes = [ctypes.c_void_p]
+gov.hgb_mojo_pid_unbind_shm.restype = ctypes.c_int32
+gov.hgb_mojo_pid_hysteresis_step_at_ptr.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_double]
+gov.hgb_mojo_pid_hysteresis_step_at_ptr.restype = ctypes.c_double
+
 gov.hgb_mojo_pid_reset(2.0, 0.5, 1.0)
+pid_shm_ptr = gov.hgb_mojo_pid_bind_shm()
+test("PID Bound SHM Pointer Valid", bool(pid_shm_ptr))
 
 t0 = time.perf_counter()
 for i in range(pid_iters):
-    gov.hgb_mojo_pid_hysteresis_step(0.01 * (i % 10), 0.05)
+    gov.hgb_mojo_pid_hysteresis_step_at_ptr(pid_shm_ptr, 0.01 * (i % 10), 0.05)
 t1 = time.perf_counter()
+test("PID Unbind SHM Pointer Clean", gov.hgb_mojo_pid_unbind_shm(pid_shm_ptr) == 0)
 
 pid_elapsed = t1 - t0
 pid_ops_per_sec = pid_iters / pid_elapsed
 pid_latency_ns = (pid_elapsed / pid_iters) * 1e9
+test("PID Zero-Syscall Step Meets Python ctypes Bound (< 3 us, Native Rust < 1 us)", pid_latency_ns < 3000.0, f"{pid_latency_ns:.1f} ns")
 
 print(f"\n{MAGENTA}{BOLD}⚡ [BENCHMARK] PID Adaptive Governor Step:{RESET}")
 print(f"    Iterations:  {pid_iters:,}")

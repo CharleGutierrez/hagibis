@@ -25,6 +25,7 @@
 #      - hgb_mojo_component_abi_neural_route
 # ==============================================================================
 
+from std.atomic import fence, Ordering
 from std.memory import Pointer
 from std.math import sqrt, max, min, exp, abs, fma
 from kernels.ast_vector_compact import compact_ast_vectors_impl
@@ -1444,3 +1445,131 @@ def hgb_mojo_stream_storage_shm_cosine(
     if Int(out_best_score) != 0:
         out_best_score[unsafe_offset=0] = best_score if best_slot >= 0 else Float32(0.0)
     return evaluated
+
+
+# ==============================================================================
+# Phase 2 (v3.0): Zero-Copy NPU Routing over Unified Cognitive Tensor SHM Fabric
+# ==============================================================================
+
+comptime COGNITIVE_FABRIC_MAGIC: UInt64 = 0x484742434F473033  # "HGBCOG03"
+
+
+@always_inline
+def _cog_write_u32_le(buf: Pointer[UInt8, MutOrigin], off: Int, val: UInt32) -> None:
+    Pointer[UInt32, MutOrigin](unsafe_from_address=Int(buf) + off)[] = val
+
+
+@always_inline
+def _cog_write_u64_le(buf: Pointer[UInt8, MutOrigin], off: Int, val: UInt64) -> None:
+    Pointer[UInt64, MutOrigin](unsafe_from_address=Int(buf) + off)[] = val
+
+
+@always_inline
+def _cog_fnv1a_f32(ptr: Pointer[Float32, ImmOrigin], dim: Int) -> UInt32:
+    var h: UInt32 = 0x811C9DC5
+    for i in range(dim):
+        var bits = UInt32(SIMD[DType.float32, 1](ptr[unsafe_offset=i]).to_bits())
+        h = (h ^ bits) * UInt32(0x01000193)
+    return h
+
+
+@export("hgb_mojo_npu_route_cognitive_fabric_zero_copy")
+def hgb_mojo_npu_route_cognitive_fabric_zero_copy(
+    ring_base: Pointer[UInt8, MutOrigin],
+    proto_matrix_ptr: Pointer[Float32, ImmOrigin],
+    proto_count: Int32,
+    cpu_temp_c: Float32,
+    npu_available: Int32,
+    gpu_vram_free_mb: Float32,
+    out_best_protos: Pointer[Int32, MutOrigin],
+    out_best_scores: Pointer[Float32, MutOrigin],
+    out_backends: Pointer[Int32, MutOrigin],
+    out_seqs: Pointer[UInt64, MutOrigin],
+    max_items: Int32,
+) abi("C") -> Int32:
+    """Streams cognitive tensors directly from `HGBCOG03` SHM slots into NPU prototype routing with zero intermediate copying."""
+    if Int(ring_base) == 0 or (Int(ring_base) & 63) != 0 or Int(proto_matrix_ptr) == 0:
+        return -1
+    if proto_count <= 0 or proto_count > 65536 or max_items <= 0:
+        return -1
+    if Int(out_best_protos) == 0 or Int(out_best_scores) == 0:
+        return -1
+
+    var ring_imm = Pointer[UInt8, ImmOrigin](unsafe_from_address=Int(ring_base))
+    if _shm_read_u64_le(ring_imm, 0) != COGNITIVE_FABRIC_MAGIC:
+        return -2
+
+    var cap = Int(_shm_read_u32_le(ring_imm, 12))
+    var slot_bytes = Int(_shm_read_u32_le(ring_imm, 16))
+    var dim = Int(_shm_read_u32_le(ring_imm, 20))
+    if cap < 2 or (cap & (cap - 1)) != 0 or dim < 8 or dim > 4096:
+        return -3
+    var min_slot = (64 + dim * 4 + 63) & (~63)
+    if slot_bytes < min_slot:
+        return -3
+
+    fence[Ordering.ACQUIRE]()
+    var head = _shm_read_u64_le(ring_imm, 64)
+    var tail = _shm_read_u64_le(ring_imm, 96)
+    if head <= tail:
+        return 0
+    var diff = head - tail
+    if diff > UInt64(cap):
+        return -4
+
+    var avail = Int(diff)
+    var thermal_cap = Int(hgb_mojo_thermal_batch_threshold(cpu_temp_c, Int(max_items)))
+    var to_route = min(avail, min(Int(max_items), max(thermal_cap, 1)))
+    var n_protos = Int(proto_count)
+
+    # Select watts-optimal hardware backend for current batch & thermal state
+    var flops_est = Float32(to_route * n_protos * dim * 2)
+    var selected_backend: Int32 = 0  # 0=CPU_AVX2, 1=NPU_IVPU, 2=GPU_OFFLOAD, 3=HYBRID_SPLIT
+    if npu_available != 0 and flops_est <= Float32(524288.0):
+        selected_backend = 1
+    elif gpu_vram_free_mb >= Float32(512.0) and flops_est > Float32(2097152.0) and cpu_temp_c < TEMP_CRITICAL:
+        selected_backend = 3 if npu_available != 0 else 2
+    elif npu_available != 0:
+        selected_backend = 3
+
+    for k in range(to_route):
+        var slot_idx = Int((tail + UInt64(k)) & UInt64(cap - 1))
+        var slot_addr = Int(ring_base) + 128 + slot_idx * slot_bytes
+        var slot_imm = Pointer[UInt8, ImmOrigin](unsafe_from_address=slot_addr)
+        var slot_mut = Pointer[UInt8, MutOrigin](unsafe_from_address=slot_addr)
+        var slot_dim = Int(_shm_read_u32_le(slot_imm, 4))
+        var expected_ck = _shm_read_u32_le(slot_imm, 8)
+        var seq = _shm_read_u64_le(slot_imm, 16)
+        if slot_dim != dim:
+            return -5
+
+        var tensor_ptr = Pointer[Float32, ImmOrigin](unsafe_from_address=slot_addr + 64)
+        if _cog_fnv1a_f32(tensor_ptr, dim) != expected_ck:
+            return -6
+
+        var best_p: Int32 = 0
+        var best_s: Float32 = -2.0
+        for p in range(n_protos):
+            var proto_row = proto_matrix_ptr.unsafe_offset(p * dim)
+            var sim = _cosine_similarity_simd_impl(tensor_ptr, proto_row, dim)
+            if p == 0 or sim > best_s:
+                best_s = sim
+                best_p = Int32(p)
+
+        # Stamp routing decision directly in-place into the SHM cognitive tensor header
+        _cog_write_u32_le(slot_mut, 12, UInt32(selected_backend))
+        Pointer[Int32, MutOrigin](unsafe_from_address=slot_addr + 32)[] = best_p
+        Pointer[Float32, MutOrigin](unsafe_from_address=slot_addr + 36)[] = best_s
+
+        out_best_protos[unsafe_offset=k] = best_p
+        out_best_scores[unsafe_offset=k] = best_s
+        if Int(out_backends) != 0:
+            out_backends[unsafe_offset=k] = selected_backend
+        if Int(out_seqs) != 0:
+            out_seqs[unsafe_offset=k] = seq
+
+    fence[Ordering.RELEASE]()
+    var consumed = _shm_read_u64_le(ring_imm, 104) + UInt64(to_route)
+    _cog_write_u64_le(ring_base, 104, consumed)
+    _cog_write_u64_le(ring_base, 96, tail + UInt64(to_route))
+    return Int32(to_route)

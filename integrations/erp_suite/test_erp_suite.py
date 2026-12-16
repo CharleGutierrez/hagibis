@@ -50,14 +50,32 @@ from integrations.erp_suite import (  # noqa: E402
     InventoryItem,
     InvoiceLine,
     InvoicePayload,
+    LedgerEntry,
     NetSuiteConnector,
     OdooConnector,
     SapNetWeaverConnector,
+    SovereignPlanetaryAgencyEngine,
+    StrategicEnterpriseWorkflow,
     WasmErpConnectorRuntime,
     BaseErpAdapter,
     compute_idempotency_key,
     resolve_erp_conflict,
 )
+from integrations.enterprise_bus import (  # noqa: E402
+    RecursiveAuthorizationAuthority,
+    RecursiveAuthorizationChain,
+    UnifiedEnterpriseEventBus,
+)
+from integrations.office365.office_graph_client import OfficeGraphConfig  # noqa: E402
+from integrations.office365.office_sync_service import (  # noqa: E402
+    Office365SyncService,
+    OfficeSyncConfig,
+)
+from integrations.oracle_apex.ords_client import (  # noqa: E402
+    OracleApexOrdsClient,
+    OrdsClientConfig,
+)
+from integrations.planetary_ontology_graph import PlanetaryOntologyGraph  # noqa: E402
 from integrations.otel_sink_daemon import OtelSinkDaemon, OtelSinkDaemonConfig  # noqa: E402
 from integrations.resilience import CB_CLOSED, CB_OPEN, RetryPolicy  # noqa: E402
 from integrations.telemetry.otel_hardware_collector import EVENT_ERP_INTEGRATION  # noqa: E402
@@ -1088,6 +1106,165 @@ class TestUnifiedErpIntegrationSuite(unittest.IsolatedAsyncioTestCase):
                 dyn.aclose(),
                 erpnext.aclose(),
             )
+
+    async def test_sovereign_planetary_agency_recursive_simulate_test_execute_and_merkle_proof(self) -> None:
+        bus = UnifiedEnterpriseEventBus(otel_daemon=self.otel)
+        graph = PlanetaryOntologyGraph(db_path=self.base_dir / "sovereign_ontology.db")
+        graph.ingest_erp_inventory(
+            ErpProvider.ODOO,
+            [
+                InventoryItem(
+                    sku="NPU-BLADE-V3",
+                    warehouse="WH-ZURICH-1",
+                    quantity_on_hand=40.0,
+                    unit_cost=1500.0,
+                    currency="USD",
+                )
+            ],
+        )
+
+        odoo = OdooConnector(
+            ErpConnectorConfig(
+                provider=ErpProvider.ODOO,
+                base_url=self.harness.base_url,
+                protocol_mode="jsonrpc",
+                credentials={"db": "hgb_sovereign", "username": "asi", "password": "pw"},
+                state_dir=self.base_dir / "sov_odoo",
+            ),
+            otel_daemon=self.otel,
+        )
+        sap = SapNetWeaverConnector(
+            ErpConnectorConfig(
+                provider=ErpProvider.SAP_S4HANA,
+                base_url=self.harness.base_url,
+                protocol_mode="odata",
+                credentials={"username": "sap_asi", "password": "pw"},
+                state_dir=self.base_dir / "sov_sap",
+            ),
+            otel_daemon=self.otel,
+        )
+        apex = OracleApexOrdsClient(
+            OrdsClientConfig(
+                base_url=f"{self.harness.base_url}/ords/hagibis",
+                spool_db_path=self.base_dir / "sov_apex_dlq.db",
+            ),
+            event_bus=bus,
+        )
+        office = Office365SyncService(
+            OfficeSyncConfig(
+                runtime_dir=self.base_dir / "sov_office",
+                graph_config=OfficeGraphConfig(),
+            ),
+            otel_daemon=self.otel,
+            event_bus=bus,
+        )
+
+        root_authority = RecursiveAuthorizationAuthority(
+            "spiffe://hagibis.mesh/ns/sovereign/sa/root-council"
+        )
+        asi_planner = RecursiveAuthorizationAuthority(
+            "spiffe://hagibis.mesh/ns/sovereign/sa/superintelligence-v3"
+        )
+        engine = SovereignPlanetaryAgencyEngine(
+            ontology_graph=graph,
+            event_bus=bus,
+            odoo_connector=odoo,
+            sap_connector=sap,
+            apex_client=apex,
+            office365_service=office,
+            trusted_root_public_key_hex=root_authority.public_key_hex,
+        )
+
+        try:
+            root_grant = root_authority.issue_root_grant(
+                delegate_spiffe_id=asi_planner.spiffe_id,
+                delegate_public_key_hex=asi_planner.public_key_hex,
+                allowed_actions=("simulate", "test", "execute"),
+                allowed_environments=("odoo", "sap_s4hana", "oracle_apex", "office365"),
+                max_financial_amount=250_000.0,
+                max_recursion_depth=2,
+            )
+            exec_grant = asi_planner.delegate_child_grant(
+                root_grant,
+                delegate_spiffe_id=engine.agency_authority.spiffe_id,
+                delegate_public_key_hex=engine.agency_authority.public_key_hex,
+                max_financial_amount=50_000.0,
+            )
+            auth_chain = RecursiveAuthorizationChain(grants=(root_grant, exec_grant))
+
+            workflow = StrategicEnterpriseWorkflow(
+                workflow_id="wf-sovereign-2026-01",
+                title="Autonomous NPU Blade Allocation & Settlement",
+                sku="NPU-BLADE-V3",
+                warehouse="WH-ZURICH-1",
+                quantity=6.0,
+                unit_price=2500.0,
+                currency="USD",
+                customer_id="CUST-CERN-AI",
+                company_code="1000",
+                invoice_id="INV-SOV-2026-001",
+                ledger_entries=[
+                    LedgerEntry(
+                        entry_id="sov-le-1",
+                        account_code="1200",
+                        debit=15000.0,
+                        credit=0.0,
+                        currency="USD",
+                        posting_date="2026-12-16",
+                        reference="INV-SOV-2026-001",
+                    ),
+                    LedgerEntry(
+                        entry_id="sov-le-2",
+                        account_code="4000",
+                        debit=0.0,
+                        credit=15000.0,
+                        currency="USD",
+                        posting_date="2026-12-16",
+                        reference="INV-SOV-2026-001",
+                    ),
+                ],
+                office_document_id="doc-sovereign-capex-001",
+                office_memo_title="Sovereign Allocation Board Record INV-SOV-2026-001",
+                office_memo_content="Verified autonomous allocation across Odoo, SAP, Oracle APEX, and Microsoft 365.",
+            )
+
+            reqs_before = len(self.harness.requests)
+            sim_report = engine.simulate_strategic_workflow(workflow, auth_chain)
+            self.assertTrue(sim_report.passed, sim_report.reason)
+            self.assertTrue(sim_report.balanced_ledger)
+            self.assertAlmostEqual(sim_report.projected_remaining_stock, 34.0)
+            self.assertEqual(len(self.harness.requests), reqs_before)
+
+            # Confirm live ontology stock was untouched during counterfactual simulation
+            live_sku_before = graph.get_node("erp:sku:NPU-BLADE-V3:WH-ZURICH-1")
+            self.assertAlmostEqual(live_sku_before.attributes["quantity_on_hand"], 40.0)
+
+            test_report = engine.test_strategic_workflow(workflow, auth_chain)
+            self.assertTrue(test_report.passed, str(test_report.diagnostics))
+            self.assertTrue(test_report.unbalanced_perturbation_rejected)
+            self.assertTrue(test_report.stock_underflow_rejected)
+            self.assertTrue(test_report.ssrf_guard_verified)
+            self.assertTrue(test_report.idempotency_determinism_verified)
+
+            attestation = await engine.execute_strategic_workflow(workflow, auth_chain)
+            self.assertTrue(attestation.approved, attestation.reason)
+            self.assertEqual(attestation.authorization_chain_depth, 2)
+            self.assertEqual(
+                set(attestation.environment_receipts.keys()),
+                {"odoo", "sap_s4hana", "oracle_apex", "office365"},
+            )
+            self.assertTrue(attestation.verify_cryptographic_proof())
+
+            # Verify live ontology stock decremented and holographic cognitive trace archived
+            live_sku_after = graph.get_node("erp:sku:NPU-BLADE-V3:WH-ZURICH-1")
+            self.assertAlmostEqual(live_sku_after.attributes["quantity_on_hand"], 34.0)
+            decompressed_trace = graph.decompress_holographic_memory(attestation.holographic_memory_id)
+            self.assertIsNotNone(decompressed_trace)
+            self.assertEqual(decompressed_trace["output"]["invoice_id"], "INV-SOV-2026-001")
+        finally:
+            await asyncio.gather(odoo.aclose(), sap.aclose())
+            apex.close()
+            office.close()
 
 
 if __name__ == "__main__":

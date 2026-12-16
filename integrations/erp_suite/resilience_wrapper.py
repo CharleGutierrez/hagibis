@@ -23,6 +23,10 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from integrations.enterprise_bus import (  # noqa: E402
+    EnterpriseBusEvent,
+    UnifiedEnterpriseEventBus,
+)
 from integrations.office365.offline_resilience import SpscMmapRingSpool  # noqa: E402
 from integrations.oss_office.governor_otel_connector import MojoPidGovernorClient  # noqa: E402
 from integrations.otel_sink_daemon import OtelSinkDaemon, OtelSinkDaemonConfig  # noqa: E402
@@ -516,6 +520,7 @@ class ErpResilienceWrapper:
         failure_threshold: int = 3,
         recovery_timeout_secs: float = 1.0,
         flapping_enabled: bool = True,
+        event_bus: Optional[UnifiedEnterpriseEventBus] = None,
     ) -> None:
         self.provider = provider
         self.protocol = protocol
@@ -545,6 +550,10 @@ class ErpResilienceWrapper:
         )
         self._owns_otel = otel_daemon is None
         self.emitted_spans: List[Dict[str, Any]] = []
+        self.event_bus = event_bus or UnifiedEnterpriseEventBus(
+            otel_daemon=self.otel_daemon,
+            fallback_outbox=self.storage_queue.outbox,
+        )
 
     def _emit_otel(
         self,
@@ -582,6 +591,27 @@ class ErpResilienceWrapper:
             extra_attributes=extra_attributes,
         )
         self.emitted_spans.append(res["event"])
+        self.event_bus.publish_sync(
+            EnterpriseBusEvent(
+                topic=f"erp.{self.provider}.{operation}",
+                domain="erp",
+                provider=self.provider,
+                operation=operation,
+                entity_id=entity_id,
+                status_ok=status_ok,
+                duration_ms=duration_ms,
+                traceparent=traceparent,
+                payload={
+                    "protocol": self.protocol,
+                    "idempotency_key": idempotency_key,
+                    "circuit_state": circuit_state,
+                    "pid_output": pid_output,
+                    "queued_offline": queued_offline,
+                },
+                error_message=error_message,
+            ),
+            emit_otel=False,
+        )
         return res["event"]
 
     async def _emit_otel_async(

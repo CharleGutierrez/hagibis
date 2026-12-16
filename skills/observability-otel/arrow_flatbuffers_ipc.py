@@ -55,6 +55,7 @@ ARROW_PRECISION_SINGLE = 1
 ARROW_PRECISION_DOUBLE = 2
 
 HGB_FLATBUF_FILE_IDENTIFIER = b"HGBF"
+HGB_COGNITIVE_FABRIC_MAGIC = 0x484742434F473033  # "HGBCOG03"
 HGB_FRAME_KIND_AST_VECTOR = 1
 HGB_FRAME_KIND_TENSOR_WEIGHT = 2
 HGB_FRAME_KIND_TELEMETRY = 3
@@ -2150,3 +2151,355 @@ class MojoAstWeightsBridge:
         if rc < 0:
             raise RuntimeError(f"hgb_mojo_eval_weight_tensor_healing failed with code {rc}")
         return int(best_idx.value), float(best_score.value), [float(scores_arr[i]) for i in range(num_patterns)]
+
+
+# ============================================================================
+# PHASE 2 (v3.0): UNIFIED COGNITIVE TENSOR ZERO-COPY SHM FABRIC ("HGBCOG03")
+# ============================================================================
+
+def _fnv1a_f32_py(values: Sequence[float]) -> int:
+    h = 0x811C9DC5
+    for val in values:
+        bits = struct.unpack("<I", struct.pack("<f", float(val)))[0]
+        h = ((h ^ bits) * 0x01000193) & 0xFFFFFFFF
+    return h
+
+
+class UnifiedCognitiveTensorFabric:
+    """Zero-copy `MAP_SHARED` cognitive tensor fabric shared across Python OTel, Mojo NPU, and Rust."""
+
+    def __init__(
+        self,
+        shm_path: Union[str, os.PathLike[str]],
+        *,
+        capacity_slots: int = 64,
+        tensor_dim: int = 16,
+        create_if_missing: bool = True,
+    ) -> None:
+        if capacity_slots < 2 or (capacity_slots & (capacity_slots - 1)) != 0:
+            raise ValueError("capacity_slots must be a power of two >= 2")
+        if not (8 <= tensor_dim <= 4096):
+            raise ValueError("tensor_dim must be in [8, 4096]")
+
+        self.shm_path = os.fspath(shm_path)
+        slot_bytes = align_up(64 + tensor_dim * 4, 64)
+        need_bytes = align_up(128 + capacity_slots * slot_bytes, 4096)
+
+        exists_valid = False
+        if os.path.isfile(self.shm_path) and os.path.getsize(self.shm_path) >= 128:
+            with open(self.shm_path, "rb") as fh:
+                hdr = fh.read(24)
+            if len(hdr) == 24:
+                magic, _ver, e_cap, e_slot, e_dim = struct.unpack("<QIIII", hdr)
+                if magic == HGB_COGNITIVE_FABRIC_MAGIC and e_cap >= 2 and 8 <= e_dim <= 4096:
+                    exists_valid = True
+                    capacity_slots = int(e_cap)
+                    slot_bytes = int(e_slot)
+                    tensor_dim = int(e_dim)
+                    need_bytes = os.path.getsize(self.shm_path)
+
+        if not exists_valid and not create_if_missing:
+            raise FileNotFoundError(f"Cognitive SHM fabric missing or uninitialized: {self.shm_path}")
+
+        os.makedirs(os.path.dirname(os.path.abspath(self.shm_path)) or ".", exist_ok=True)
+        self.capacity_slots = capacity_slots
+        self.tensor_dim = tensor_dim
+        self.slot_bytes = slot_bytes
+        self.region = PosixMmapArrowIpcRegion(self.shm_path, need_bytes, create=not exists_valid)
+        self._arrow_lib: Optional[ctypes.CDLL] = None
+        self._npu_lib: Optional[ctypes.CDLL] = None
+        self._bind_optional_mojo()
+
+        if not exists_valid:
+            self._init_header(need_bytes)
+
+    def _bind_optional_mojo(self) -> None:
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        dirs = [
+            os.path.expanduser("~/.local/lib"),
+            "/var/tmp/hagibis-lexar-target/release",
+            "/var/tmp/hagibis-target/release",
+            "/home/toshiba/hagibis/target/release",
+            os.path.join(repo_root, "target", "release"),
+        ]
+        for d in dirs:
+            if self._arrow_lib is None:
+                p_arr = os.path.join(d, "libhgb_mojo_arrow_ipc.so")
+                if os.path.isfile(p_arr):
+                    try:
+                        lib = ctypes.CDLL(p_arr)
+                        if hasattr(lib, "hgb_mojo_cognitive_fabric_init") and hasattr(
+                            lib, "hgb_mojo_cognitive_fabric_ingest_otel_f32"
+                        ):
+                            lib.hgb_mojo_cognitive_fabric_init.argtypes = [
+                                ctypes.POINTER(ctypes.c_uint8),
+                                ctypes.c_int64,
+                                ctypes.c_int32,
+                                ctypes.c_int32,
+                            ]
+                            lib.hgb_mojo_cognitive_fabric_init.restype = ctypes.c_int32
+                            lib.hgb_mojo_cognitive_fabric_ingest_otel_f32.argtypes = [
+                                ctypes.POINTER(ctypes.c_uint8),
+                                ctypes.POINTER(ArrowArray),
+                                ctypes.c_int32,
+                                ctypes.c_uint32,
+                                ctypes.c_uint64,
+                                ctypes.c_uint64,
+                            ]
+                            lib.hgb_mojo_cognitive_fabric_ingest_otel_f32.restype = ctypes.c_int32
+                            self._arrow_lib = lib
+                    except OSError:
+                        pass
+            if self._npu_lib is None:
+                p_npu = os.path.join(d, "libhgb_mojo_npu.so")
+                if os.path.isfile(p_npu):
+                    try:
+                        lib = ctypes.CDLL(p_npu)
+                        if hasattr(lib, "hgb_mojo_npu_route_cognitive_fabric_zero_copy"):
+                            lib.hgb_mojo_npu_route_cognitive_fabric_zero_copy.argtypes = [
+                                ctypes.POINTER(ctypes.c_uint8),
+                                ctypes.POINTER(ctypes.c_float),
+                                ctypes.c_int32,
+                                ctypes.c_float,
+                                ctypes.c_int32,
+                                ctypes.c_float,
+                                ctypes.POINTER(ctypes.c_int32),
+                                ctypes.POINTER(ctypes.c_float),
+                                ctypes.POINTER(ctypes.c_int32),
+                                ctypes.POINTER(ctypes.c_uint64),
+                                ctypes.c_int32,
+                            ]
+                            lib.hgb_mojo_npu_route_cognitive_fabric_zero_copy.restype = ctypes.c_int32
+                            self._npu_lib = lib
+                    except OSError:
+                        pass
+
+    def _init_header(self, total_bytes: int) -> None:
+        if self._arrow_lib is not None:
+            addr = self.region.base_address(0)
+            ptr = ctypes.cast(ctypes.c_void_p(addr), ctypes.POINTER(ctypes.c_uint8))
+            rc = self._arrow_lib.hgb_mojo_cognitive_fabric_init(
+                ptr,
+                ctypes.c_int64(total_bytes),
+                ctypes.c_int32(self.capacity_slots),
+                ctypes.c_int32(self.tensor_dim),
+            )
+            del ptr
+            if rc < 0:
+                raise RuntimeError(f"hgb_mojo_cognitive_fabric_init failed rc={rc}")
+            return
+
+        mm = self.region.mm
+        assert mm is not None
+        mm[0:128] = b"\x00" * 128
+        struct.pack_into(
+            "<QIIII",
+            mm,
+            0,
+            HGB_COGNITIVE_FABRIC_MAGIC,
+            3,
+            self.capacity_slots,
+            self.slot_bytes,
+            self.tensor_dim,
+        )
+
+    def cursors(self) -> Tuple[int, int]:
+        mm = self.region.mm
+        assert mm is not None
+        head = struct.unpack_from("<Q", mm, 64)[0]
+        tail = struct.unpack_from("<Q", mm, 96)[0]
+        return int(head), int(tail)
+
+    def ingest_otel_metrics_zero_copy(
+        self,
+        metrics: Sequence[float],
+        *,
+        source_kind: int = 1,
+        seq: int = 1,
+        timestamp_ns: int = 0,
+    ) -> int:
+        """Streams raw OTel Float32 channels directly into a 64-byte-aligned SHM cognitive tensor slot."""
+        vals = [float(x) if math.isfinite(float(x)) else 0.0 for x in metrics]
+        if not vals:
+            raise ValueError("metrics must be non-empty")
+
+        if self._arrow_lib is not None:
+            raw_arr = (ctypes.c_float * len(vals))(*vals)
+            raw_addr = ctypes.addressof(raw_arr)
+            arrow_arr = make_arrow_array_from_buffer_addrs(
+                len(vals), [0, raw_addr], keep_alive=raw_arr
+            )
+            try:
+                base_addr = self.region.base_address(0)
+                ptr = ctypes.cast(ctypes.c_void_p(base_addr), ctypes.POINTER(ctypes.c_uint8))
+                rc = self._arrow_lib.hgb_mojo_cognitive_fabric_ingest_otel_f32(
+                    ptr,
+                    ctypes.byref(arrow_arr),
+                    ctypes.c_int32(len(vals)),
+                    ctypes.c_uint32(source_kind),
+                    ctypes.c_uint64(seq),
+                    ctypes.c_uint64(timestamp_ns),
+                )
+                del ptr
+            finally:
+                release_arrow_array(arrow_arr)
+            if rc == -8:
+                raise BufferError("Cognitive tensor SHM fabric ring is full")
+            if rc < 0:
+                raise RuntimeError(f"hgb_mojo_cognitive_fabric_ingest_otel_f32 failed rc={rc}")
+            return int(rc)
+
+        mm = self.region.mm
+        assert mm is not None
+        head, tail = self.cursors()
+        if head - tail >= self.capacity_slots:
+            dropped = struct.unpack_from("<Q", mm, 72)[0] + 1
+            struct.pack_into("<Q", mm, 72, dropped)
+            raise BufferError("Cognitive tensor SHM fabric ring is full")
+
+        slot_idx = head & (self.capacity_slots - 1)
+        slot_off = 128 + slot_idx * self.slot_bytes
+        n_in = len(vals)
+        proj = [0.0] * self.tensor_dim
+        if n_in == self.tensor_dim:
+            proj = list(vals)
+        else:
+            for idx in range(self.tensor_dim):
+                sv = vals[idx % n_in]
+                harm = 1.0 if idx < n_in else (0.5 if ((idx // n_in) & 1) == 1 else -0.5)
+                proj[idx] += sv * harm
+
+        norm = math.sqrt(sum(v * v for v in proj))
+        if norm > 1e-12:
+            proj = [v / norm for v in proj]
+        ck = _fnv1a_f32_py(proj)
+
+        mm[slot_off : slot_off + 64] = b"\x00" * 64
+        struct.pack_into(
+            "<IIIIQQif",
+            mm,
+            slot_off,
+            int(source_kind),
+            self.tensor_dim,
+            ck,
+            0,
+            int(seq),
+            int(timestamp_ns),
+            -1,
+            0.0,
+        )
+        f_bytes = array.array("f", proj).tobytes()
+        mm[slot_off + 64 : slot_off + 64 + len(f_bytes)] = f_bytes
+        struct.pack_into("<Q", mm, 64, head + 1)
+        return int(slot_idx)
+
+    def borrow_slot_arrow_array(self, slot_cursor: int) -> Tuple[ArrowArray, int]:
+        """Exports a zero-copy `ArrowArray` whose `buffers[1]` points straight into the SHM tensor slot."""
+        head, _ = self.cursors()
+        if slot_cursor >= head:
+            raise IndexError(f"slot_cursor {slot_cursor} >= head {head}")
+        slot_idx = int(slot_cursor) & (self.capacity_slots - 1)
+        data_off = 128 + slot_idx * self.slot_bytes + 64
+        data_addr = self.region.base_address(data_off)
+        arr = make_arrow_array_from_buffer_addrs(self.tensor_dim, [0, data_addr])
+        return arr, data_addr
+
+    def route_pending_npu_zero_copy(
+        self,
+        prototypes: Sequence[Sequence[float]],
+        *,
+        cpu_temp_c: float = 55.0,
+        npu_available: bool = True,
+        gpu_vram_free_mb: float = 1024.0,
+        max_items: int = 32,
+    ) -> List[Dict[str, Any]]:
+        if not prototypes:
+            raise ValueError("prototypes must be non-empty")
+        flat_p: List[float] = []
+        for row in prototypes:
+            if len(row) != self.tensor_dim:
+                raise ValueError(f"Prototype row dim {len(row)} != {self.tensor_dim}")
+            flat_p.extend(float(v) for v in row)
+        n_protos = len(prototypes)
+        cap = max(1, int(max_items))
+
+        if self._npu_lib is not None:
+            p_arr = (ctypes.c_float * len(flat_p))(*flat_p)
+            out_protos = (ctypes.c_int32 * cap)()
+            out_scores = (ctypes.c_float * cap)()
+            out_backends = (ctypes.c_int32 * cap)()
+            out_seqs = (ctypes.c_uint64 * cap)()
+            base_addr = self.region.base_address(0)
+            ptr = ctypes.cast(ctypes.c_void_p(base_addr), ctypes.POINTER(ctypes.c_uint8))
+            rc = self._npu_lib.hgb_mojo_npu_route_cognitive_fabric_zero_copy(
+                ptr,
+                p_arr,
+                ctypes.c_int32(n_protos),
+                ctypes.c_float(cpu_temp_c),
+                ctypes.c_int32(1 if npu_available else 0),
+                ctypes.c_float(gpu_vram_free_mb),
+                out_protos,
+                out_scores,
+                out_backends,
+                out_seqs,
+                ctypes.c_int32(cap),
+            )
+            del ptr
+            if rc < 0:
+                raise RuntimeError(f"hgb_mojo_npu_route_cognitive_fabric_zero_copy failed rc={rc}")
+            return [
+                {
+                    "seq": int(out_seqs[i]),
+                    "best_prototype_idx": int(out_protos[i]),
+                    "cosine_similarity": float(out_scores[i]),
+                    "selected_backend": int(out_backends[i]),
+                    "mojo_accelerated": True,
+                }
+                for i in range(rc)
+            ]
+
+        mm = self.region.mm
+        assert mm is not None
+        head, tail = self.cursors()
+        if head <= tail:
+            return []
+        to_route = min(head - tail, cap)
+        backend = 1 if npu_available else 0
+        results: List[Dict[str, Any]] = []
+        for k in range(to_route):
+            slot_idx = (tail + k) & (self.capacity_slots - 1)
+            slot_off = 128 + slot_idx * self.slot_bytes
+            expected_ck = struct.unpack_from("<I", mm, slot_off + 8)[0]
+            seq = struct.unpack_from("<Q", mm, slot_off + 16)[0]
+            vec = list(struct.unpack_from(f"<{self.tensor_dim}f", mm, slot_off + 64))
+            if _fnv1a_f32_py(vec) != expected_ck:
+                raise RuntimeError("Cognitive tensor checksum mismatch in SHM")
+            v_norm = math.sqrt(sum(x * x for x in vec))
+            best_p = 0
+            best_s = -2.0
+            for p_idx, prow in enumerate(prototypes):
+                p_norm = math.sqrt(sum(float(x) ** 2 for x in prow))
+                denom = v_norm * p_norm
+                sim = (sum(a * float(b) for a, b in zip(vec, prow)) / denom) if denom > 1e-12 else 0.0
+                sim = max(-1.0, min(1.0, sim))
+                if p_idx == 0 or sim > best_s:
+                    best_s = sim
+                    best_p = p_idx
+            struct.pack_into("<I", mm, slot_off + 12, backend)
+            struct.pack_into("<if", mm, slot_off + 32, best_p, best_s)
+            results.append(
+                {
+                    "seq": int(seq),
+                    "best_prototype_idx": best_p,
+                    "cosine_similarity": best_s,
+                    "selected_backend": backend,
+                    "mojo_accelerated": False,
+                }
+            )
+        consumed = struct.unpack_from("<Q", mm, 104)[0] + to_route
+        struct.pack_into("<Q", mm, 104, consumed)
+        struct.pack_into("<Q", mm, 96, tail + to_route)
+        return results
+
+    def close(self) -> None:
+        self.region.close()

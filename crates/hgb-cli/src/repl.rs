@@ -553,6 +553,9 @@ impl ReplEditor {
                 ("/gatekeeper", "Alias for /anti-placebo"),
                 ("/claude", "Claude Code setup, ask, or conversational chat (/claude setup|ask|chat)"),
                 ("/diagnose", "Natural-language diagnostic bridge over telemetry & builds"),
+                ("/intent", "Parse & run natural-language intent DAG"),
+                ("/standalone", "Cache & run Wasm runtimes locally without external mount"),
+                ("/healer", "Run circuit-breaker & autonomous compiler-healer triage"),
                 ("/ponytail", "Ponytail chronological context vector manestream inspection"),
                 ("/unslop", "Unslop LLM code/commentary AST sanitization & debloating"),
                 ("/goldfish", "Elephant Goldfish tiered hot/cold associative memory recall"),
@@ -576,6 +579,32 @@ impl ReplEditor {
             for sub in subcmds {
                 if sub.starts_with(arg) {
                     let completed = format!("/mcp {} ", sub);
+                    let len = completed.chars().count();
+                    results.push((completed, len));
+                }
+            }
+            return results;
+        }
+
+        // Subcommand completions for /standalone [sync|list|calculator|arrow_vector_dot]
+        if let Some(rest) = trimmed_prefix.strip_prefix("/standalone ") {
+            let arg = rest.trim_start();
+            for sub in ["sync", "list", "calculator", "arrow_vector_dot"] {
+                if sub.starts_with(arg) {
+                    let completed = format!("/standalone {} ", sub);
+                    let len = completed.chars().count();
+                    results.push((completed, len));
+                }
+            }
+            return results;
+        }
+
+        // Subcommand completions for /intent [--dry-run|route npu|standalone calculator|collect otel]
+        if let Some(rest) = trimmed_prefix.strip_prefix("/intent ") {
+            let arg = rest.trim_start();
+            for sub in ["--dry-run", "route npu", "standalone calculator", "collect otel"] {
+                if sub.starts_with(arg) {
+                    let completed = format!("/intent {} ", sub);
                     let len = completed.chars().count();
                     results.push((completed, len));
                 }
@@ -1378,7 +1407,8 @@ impl HagibisRepl {
             | "/status" | "/doctor" | "/doc" | "/model" | "/models" | "/login" | "/auth"
             | "/provenance" | "/prov" | "/checkpoint" | "/ckpt" | "/fuzz" | "/verify"
             | "/mesh" | "/cockpit" | "/human"
-            | "/claude" | "/diagnose" | "/ponytail" | "/unslop" | "/goldfish" | "/reach" => {
+            | "/claude" | "/diagnose" | "/intent" | "/standalone" | "/healer"
+            | "/ponytail" | "/unslop" | "/goldfish" | "/reach" => {
                 self.handle_core_command(&cmd, &args, &parts).await
             }
             "/view" | "/cat" | "/write" | "/edit" | "/ls" | "/dir" | "/grep" | "/find" | "/search" => {
@@ -1410,7 +1440,21 @@ impl HagibisRepl {
                 self.handle_frontier_command(&cmd, &args).await
             }
             _ => {
-                println!("{} Unknown slash command '{}'. Type '/help' for available commands.", "⚠".yellow(), cmd);
+                let candidates = [
+                    "/intent", "/standalone", "/healer", "/diagnose", "/heal",
+                    "/claude", "/sandbox", "/model", "/status", "/help",
+                ];
+                let hints: Vec<&str> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|c| c.contains(cmd.trim_start_matches('/')) || cmd.trim_start_matches('/').starts_with(&c[1..2.min(c.len())]))
+                    .take(4)
+                    .collect();
+                if hints.is_empty() {
+                    println!("{} Unknown slash command '{}'. Type '/help' for commands or '/intent <request>' for NL routing.", "⚠".yellow(), cmd);
+                } else {
+                    println!("{} Unknown slash command '{}'. Did you mean: {} (or try '/intent <prompt>')?", "⚠".yellow(), cmd, hints.join(", ").cyan());
+                }
                 Ok(true)
             }
         }
@@ -1504,6 +1548,108 @@ impl HagibisRepl {
                 let bridge = ClaudeCodeDiagnosticBridge::from_env();
                 let reply = bridge.diagnose(query, &cwd, None, self.human_profile).await;
                 println!("{}", format_diagnostic_reply_text(&reply));
+            }
+            "/intent" => {
+                let ws = hgb_core::resolve_workspace_root(None);
+                let trimmed = args.trim();
+                let (dry_run, prompt) = if let Some(rest) = trimmed.strip_prefix("--dry-run") {
+                    (true, rest.trim())
+                } else {
+                    (false, trimmed)
+                };
+                if prompt.is_empty() {
+                    println!("  {} Usage: /intent [--dry-run] <natural-language task>", "ℹ".yellow());
+                    return Ok(true);
+                }
+                match hgb_core::parse_natural_language_intent(prompt) {
+                    Ok(graph) => match hgb_core::execute_intent_graph(&ws, &graph, dry_run, None) {
+                        Ok(rep) => {
+                            println!("{} Intent DAG ({} stages, dry_run={}):", "🪽".cyan(), rep.stages.len(), rep.dry_run);
+                            for st in &rep.stages {
+                                let badge = if st.ok { "✔".green() } else { "✖".red() };
+                                println!("  {badge} {} [{:?}] ({} µs)", st.node_id.bold(), st.kind, st.duration_us);
+                                if let Some(ref hint) = st.recovery_hint {
+                                    println!("      {} Recovery Hint: {}", "↳".yellow(), hint);
+                                }
+                            }
+                        }
+                        Err(e) => println!("  ✖ Intent execution error: {}", e.to_string().red()),
+                    },
+                    Err(e) => println!("  ✖ Intent parse error: {}", e.to_string().red()),
+                }
+            }
+            "/standalone" => {
+                let ws = hgb_core::resolve_workspace_root(None);
+                let trimmed = args.trim();
+                let req = match trimmed {
+                    "" | "sync" => None,
+                    "list" => Some(hgb_core::WasmInvocationRequest {
+                        plugin: "list".to_string(),
+                        function: None,
+                        scalar_args: Vec::new(),
+                        arrow_read_vector: Vec::new(),
+                        arrow_write_len: 0,
+                        require_ebpf: false,
+                    }),
+                    _ => {
+                        let mut parts_it = trimmed.split_whitespace();
+                        let plug = parts_it.next().unwrap_or("calculator").to_string();
+                        let func = parts_it.next().map(|s| s.to_string());
+                        let nums: Vec<f64> = parts_it
+                            .flat_map(|tok| tok.split(','))
+                            .filter_map(|s| s.trim().parse::<f64>().ok())
+                            .collect();
+                        Some(hgb_core::WasmInvocationRequest {
+                            plugin: plug,
+                            function: func,
+                            scalar_args: nums,
+                            arrow_read_vector: Vec::new(),
+                            arrow_write_len: 0,
+                            require_ebpf: false,
+                        })
+                    }
+                };
+                match hgb_core::run_standalone_wasm(Some(&ws), None, req.as_ref()) {
+                    Ok(rep) => {
+                        println!(
+                            "  {} Standalone Wasm Cache: {} (blobs={}, source_available={})",
+                            "📦".cyan(),
+                            rep.sync.cache_dir.green(),
+                            rep.sync.in_memory_entries,
+                            rep.sync.source_available
+                        );
+                        if let Some(ref w) = rep.wasm {
+                            println!("    • Available: {:?}", w.available_plugins);
+                            if let Some(ref exec) = w.report {
+                                println!("    • Executed:  {}::{} => {:?}", exec.plugin_name.green(), exec.function_name, exec.results);
+                            }
+                        }
+                    }
+                    Err(e) => println!("  ✖ Standalone mode error: {}", e.to_string().red()),
+                }
+            }
+            "/healer" => {
+                let ws = hgb_core::resolve_workspace_root(None);
+                let cmd_str = if args.trim().is_empty() {
+                    "cargo check --workspace --offline"
+                } else {
+                    args.trim()
+                };
+                match hgb_core::run_with_heal_middleware(&ws, "repl-healer", cmd_str, false, None) {
+                    Ok(rep) => {
+                        println!(
+                            "  {} Circuit Breaker Allowed: {} | Exit: {:?} | Healer Invoked: {}",
+                            if rep.command_exit_code == Some(0) { "✔".green() } else { "⚠".yellow() },
+                            rep.circuit_breaker_allowed,
+                            rep.command_exit_code,
+                            rep.healer_invoked
+                        );
+                        if !rep.healer_output.is_empty() {
+                            println!("{}", rep.healer_output);
+                        }
+                    }
+                    Err(e) => println!("  ✖ Healer middleware error: {}", e.to_string().red()),
+                }
             }
             "/ponytail" => {
                 use crate::claude_code_setup::{
@@ -3789,6 +3935,16 @@ impl HagibisRepl {
                     error: display_err.clone(),
                 }).with_output(&display_err);
                 card.print();
+                let ws = hgb_core::resolve_workspace_root(None);
+                let heal_diag = hgb_core::diagnose_failure_with_healer(&ws, "repl-exec", &err, true);
+                if let Some(guide) = heal_diag["guidance"].as_str() {
+                    println!(
+                        "  {} Circuit Breaker={} | {}",
+                        "🩺".yellow(),
+                        heal_diag["circuit_breaker"].as_str().unwrap_or("UNKNOWN").cyan(),
+                        guide
+                    );
+                }
             }
             HgbResponse::ModelSwitched { previous, current, duration_ms } => {
                 println!("{} {} ➔ {} (in {} ms)", "✔ Model Switched:".green().bold(), previous.dimmed(), current.bold().cyan(), duration_ms);
@@ -6107,6 +6263,9 @@ impl HagibisRepl {
         println!("  {:<25} {}", "/mcp [list|call]".cyan(), "Universal MCP: list tools or call tool on server");
         println!("  {:<25} {}", "/claude [setup|ask|chat]".cyan(), "Claude Code onboarding & natural-language diagnostics");
         println!("  {:<25} {}", "/diagnose [query]".cyan(), "Translate live telemetry, WASM & builds into English");
+        println!("  {:<25} {}", "/intent [prompt]".cyan(), "Parse natural-language prompt into execution DAG");
+        println!("  {:<25} {}", "/standalone [sync|plug]".cyan(), "Run cached Wasm runtimes decoupled from external mount");
+        println!("  {:<25} {}", "/healer [cmd]".cyan(), "Run circuit-breaker & autonomous compiler-healer loop");
         println!("  {:<25} {}", "/ponytail [query]".cyan(), "Ponytail chronological context vector manestream");
         println!("  {:<25} {}", "/unslop [code]".cyan(), "Unslop LLM code sanitization & token compaction");
         println!("  {:<25} {}", "/goldfish [query]".cyan(), "Elephant Goldfish tiered episodic recall buffer");

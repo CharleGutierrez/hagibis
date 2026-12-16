@@ -45,8 +45,18 @@ from integrations.erp_suite.resilience_wrapper import (
     compute_idempotency_key,
 )
 from integrations.erp_suite.sap_netweaver_connector import SapNetWeaverConnector
+from integrations.erp_suite.sovereign_agency import (
+    ActiveCognitiveEnterpriseNode,
+    NodeExecutionReceipt,
+    SovereignExecutionAttestation,
+    SovereignPlanetaryAgencyEngine,
+    StrategicEnterpriseWorkflow,
+    WorkflowAdversarialTestReport,
+    WorkflowSimulationReport,
+)
 
 __all__ = [
+    "ActiveCognitiveEnterpriseNode",
     "AsyncErpHttpClient",
     "BaseErpAdapter",
     "BidirectionalSyncReport",
@@ -79,13 +89,19 @@ __all__ = [
     "InvoicePayload",
     "LedgerEntry",
     "NetSuiteConnector",
+    "NodeExecutionReceipt",
     "OdooConnector",
     "QueuedErpOperation",
     "ResilienceOutcome",
     "SapNetWeaverConnector",
+    "SovereignExecutionAttestation",
+    "SovereignPlanetaryAgencyEngine",
+    "StrategicEnterpriseWorkflow",
     "SyncResult",
     "TransactionValidationResult",
     "WasmErpConnectorRuntime",
+    "WorkflowAdversarialTestReport",
+    "WorkflowSimulationReport",
     "compute_idempotency_key",
     "resolve_erp_conflict",
 ]

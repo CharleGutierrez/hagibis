@@ -961,6 +961,18 @@ class BaseErpAdapter(ABC):
         )
         self.wasm_runtime = wasm_runtime or WasmErpConnectorRuntime(config.wasm_lib_path)
         self.arrow_encoder = arrow_encoder or ErpArrowBatchEncoder()
+        # Zero-config token hydration when explicit connector credentials omit bearer_token/api_key
+        from integrations.enterprise_bus import get_default_token_manager
+
+        bundle = get_default_token_manager().resolve(
+            config.provider.value,
+            explicit_bearer=str(config.credentials.get("bearer_token") or "") or None,
+            explicit_api_key=str(config.credentials.get("api_key") or "") or None,
+        )
+        if not config.credentials.get("bearer_token") and bundle.bearer_token:
+            config.credentials["bearer_token"] = bundle.bearer_token
+        if not config.credentials.get("api_key") and bundle.api_key:
+            config.credentials["api_key"] = bundle.api_key
         self.resilience = resilience or ErpResilienceWrapper(
             provider=config.provider.value,
             protocol=self.protocol.value,

@@ -302,6 +302,7 @@ for target in verification_targets:
         assert hasattr(npu, "hgb_mojo_eval_weight_tensor_healing"), "Missing hgb_mojo_eval_weight_tensor_healing"
         assert hasattr(npu, "hgb_mojo_quantized_match_top_k"), "Missing hgb_mojo_quantized_match_top_k"
         assert hasattr(npu, "hgb_mojo_ast_weights_verify_checksum"), "Missing hgb_mojo_ast_weights_verify_checksum"
+        assert hasattr(npu, "hgb_mojo_npu_route_cognitive_fabric_zero_copy"), "Missing hgb_mojo_npu_route_cognitive_fabric_zero_copy"
         
         gov = ctypes.CDLL(gov_so)
         assert hasattr(gov, "hgb_mojo_pid_hysteresis_step"), "Missing hgb_mojo_pid_hysteresis_step"
@@ -312,12 +313,15 @@ for target in verification_targets:
         assert hasattr(gov, "hgb_mojo_security_anomaly_step"), "Missing hgb_mojo_security_anomaly_step"
         assert hasattr(gov, "hgb_mojo_model_hotswap_governor_step"), "Missing hgb_mojo_model_hotswap_governor_step"
         assert hasattr(gov, "hgb_mojo_deadlock_watchdog_step"), "Missing hgb_mojo_deadlock_watchdog_step"
+        assert hasattr(gov, "hgb_mojo_neural_causal_homeostatic_init"), "Missing hgb_mojo_neural_causal_homeostatic_init"
+        assert hasattr(gov, "hgb_mojo_neural_causal_homeostatic_step"), "Missing hgb_mojo_neural_causal_homeostatic_step"
         ast_so = f"{target}/libhgb_mojo_ast_weights.so"
         ast_lib = ctypes.CDLL(ast_so)
         assert hasattr(ast_lib, "hgb_mojo_ast_weights_compile_mmap_v2"), "Missing hgb_mojo_ast_weights_compile_mmap_v2"
         assert hasattr(ast_lib, "hgb_mojo_ast_weights_attach_mmap_v2"), "Missing hgb_mojo_ast_weights_attach_mmap_v2"
         assert hasattr(ast_lib, "hgb_mojo_ast_weights_compile_int4_packed"), "Missing hgb_mojo_ast_weights_compile_int4_packed"
         assert hasattr(ast_lib, "hgb_mojo_eval_int4_packed_cosine"), "Missing hgb_mojo_eval_int4_packed_cosine"
+        assert hasattr(ast_lib, "hgb_mojo_autopoietic_profile_to_ast_mutation"), "Missing hgb_mojo_autopoietic_profile_to_ast_mutation"
         arrow_so = f"{target}/libhgb_mojo_arrow_ipc.so"
         arrow = ctypes.CDLL(arrow_so)
         assert hasattr(arrow, "hgb_mojo_arrow_cosine_batch"), "Missing hgb_mojo_arrow_cosine_batch"
@@ -330,6 +334,9 @@ for target in verification_targets:
         assert hasattr(arrow, "hgb_mojo_arrow_multimodal_push_video_u8"), "Missing hgb_mojo_arrow_multimodal_push_video_u8"
         assert hasattr(arrow, "hgb_mojo_arrow_multimodal_push_audio_f32"), "Missing hgb_mojo_arrow_multimodal_push_audio_f32"
         assert hasattr(arrow, "hgb_mojo_arrow_multimodal_pop_npu_batch"), "Missing hgb_mojo_arrow_multimodal_pop_npu_batch"
+        assert hasattr(arrow, "hgb_mojo_cognitive_fabric_init"), "Missing hgb_mojo_cognitive_fabric_init"
+        assert hasattr(arrow, "hgb_mojo_cognitive_fabric_ingest_otel_f32"), "Missing hgb_mojo_cognitive_fabric_ingest_otel_f32"
+        assert hasattr(arrow, "hgb_mojo_cognitive_fabric_bind_slot_arrow"), "Missing hgb_mojo_cognitive_fabric_bind_slot_arrow"
         power_apex_so = f"{target}/libhgb_mojo_power_apex.so"
         pa = ctypes.CDLL(power_apex_so)
         assert hasattr(pa, "hgb_mojo_apex_fibonacci_backoff_ms"), "Missing hgb_mojo_apex_fibonacci_backoff_ms"
@@ -348,6 +355,9 @@ for target in verification_targets:
             assert hasattr(hdv, "hgb_mojo_hdv_permute_shift"), "Missing hgb_mojo_hdv_permute_shift"
             assert hasattr(hdv, "hgb_mojo_hdv_bundle_majority"), "Missing hgb_mojo_hdv_bundle_majority"
             assert hasattr(hdv, "hgb_mojo_hdv_associative_lookup"), "Missing hgb_mojo_hdv_associative_lookup"
+            assert hasattr(hdv, "hgb_mojo_hdv_holographic_triple_bind"), "Missing hgb_mojo_hdv_holographic_triple_bind"
+            assert hasattr(hdv, "hgb_mojo_hdv_holographic_unbind_object"), "Missing hgb_mojo_hdv_holographic_unbind_object"
+            assert hasattr(hdv, "hgb_mojo_hdv_zeroslop_semantic_prune"), "Missing hgb_mojo_hdv_zeroslop_semantic_prune"
         print(f"✔ [C-ABI OK] All symbols verified in {target}")
     except Exception as err:
         print(f"✖ [C-ABI FAIL] Verification failure in {target}: {err}", file=sys.stderr)

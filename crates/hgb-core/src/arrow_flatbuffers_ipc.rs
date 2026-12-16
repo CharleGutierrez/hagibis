@@ -2504,3 +2504,467 @@ impl ArrowWasmIpcBridge {
             .map_err(|e| HgbError::Execution(format!("WASM linear dot failed: {}", e)))
     }
 }
+
+// ============================================================================
+// 9. PHASE 2 (v3.0): UNIFIED COGNITIVE TENSOR ZERO-COPY SHM FABRIC ("HGBCOG03")
+// ============================================================================
+
+pub const HGB_COGNITIVE_FABRIC_MAGIC: u64 = 0x4847_4243_4F47_3033; // "HGBCOG03"
+pub const COGNITIVE_SOURCE_OTEL_HARDWARE: u32 = 1;
+pub const COGNITIVE_SOURCE_NPU_INFERENCE: u32 = 2;
+pub const COGNITIVE_SOURCE_ENTERPRISE_EVENT: u32 = 3;
+pub const COGNITIVE_SOURCE_AUTOPOIETIC_PROFILE: u32 = 4;
+
+type MojoCogInitFn = unsafe extern "C" fn(*mut u8, i64, i32, i32) -> i32;
+type MojoCogIngestFn = unsafe extern "C" fn(*mut u8, *const ArrowArray, i32, u32, u64, u64) -> i32;
+type MojoNpuRouteCogFn = unsafe extern "C" fn(
+    *mut u8,
+    *const f32,
+    i32,
+    f32,
+    i32,
+    f32,
+    *mut i32,
+    *mut f32,
+    *mut i32,
+    *mut u64,
+    i32,
+) -> i32;
+
+/// Zero-copy NPU routing receipt produced directly from an `HGBCOG03` shared memory cognitive tensor slot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CognitiveNpuRouteReceipt {
+    pub seq: u64,
+    pub best_prototype_idx: i32,
+    pub cosine_similarity: f32,
+    pub selected_backend: i32,
+    pub mojo_accelerated: bool,
+}
+
+/// Zero-copy `MAP_SHARED` cognitive tensor fabric uniting Python `otel_sink_daemon.py`,
+/// Mojo `arrow_flatbuffers_bridge.mojo` / `npu_tensor_router.mojo`, and Rust `ArrowArray` views.
+pub struct UnifiedCognitiveShmFabric {
+    region: PosixMmapArrowIpcRegion,
+    capacity_slots: usize,
+    tensor_dim: usize,
+    slot_bytes: usize,
+    arrow_handle: *mut c_void,
+    npu_handle: *mut c_void,
+    cog_init_fn: Option<MojoCogInitFn>,
+    cog_ingest_fn: Option<MojoCogIngestFn>,
+    npu_route_fn: Option<MojoNpuRouteCogFn>,
+}
+
+unsafe impl Send for UnifiedCognitiveShmFabric {}
+unsafe impl Sync for UnifiedCognitiveShmFabric {}
+
+impl Drop for UnifiedCognitiveShmFabric {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.arrow_handle.is_null() {
+                libc::dlclose(self.arrow_handle);
+                self.arrow_handle = ptr::null_mut();
+            }
+            if !self.npu_handle.is_null() {
+                libc::dlclose(self.npu_handle);
+                self.npu_handle = ptr::null_mut();
+            }
+        }
+    }
+}
+
+impl UnifiedCognitiveShmFabric {
+    fn resolve_optional_mojo() -> (
+        *mut c_void,
+        *mut c_void,
+        Option<MojoCogInitFn>,
+        Option<MojoCogIngestFn>,
+        Option<MojoNpuRouteCogFn>,
+    ) {
+        let dirs = [
+            "/home/toshiba/.local/lib",
+            "/var/tmp/hagibis-lexar-target/release",
+            "/var/tmp/hagibis-target/release",
+            "/home/toshiba/hagibis/target/release",
+            "target/release",
+        ];
+        let mut arrow_h: *mut c_void = ptr::null_mut();
+        let mut npu_h: *mut c_void = ptr::null_mut();
+        let mut f_init = None;
+        let mut f_ingest = None;
+        let mut f_route = None;
+
+        for d in dirs {
+            if arrow_h.is_null() {
+                if let Ok(cp) = CString::new(format!("{d}/libhgb_mojo_arrow_ipc.so")) {
+                    let h = unsafe { libc::dlopen(cp.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+                    if !h.is_null() {
+                        let p1 = unsafe { libc::dlsym(h, c"hgb_mojo_cognitive_fabric_init".as_ptr()) };
+                        let p2 = unsafe {
+                            libc::dlsym(h, c"hgb_mojo_cognitive_fabric_ingest_otel_f32".as_ptr())
+                        };
+                        if !p1.is_null() && !p2.is_null() {
+                            arrow_h = h;
+                            f_init = unsafe { Some(std::mem::transmute_copy(&p1)) };
+                            f_ingest = unsafe { Some(std::mem::transmute_copy(&p2)) };
+                        } else {
+                            unsafe { libc::dlclose(h) };
+                        }
+                    }
+                }
+            }
+            if npu_h.is_null() {
+                if let Ok(cp) = CString::new(format!("{d}/libhgb_mojo_npu.so")) {
+                    let h = unsafe { libc::dlopen(cp.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+                    if !h.is_null() {
+                        let p3 = unsafe {
+                            libc::dlsym(h, c"hgb_mojo_npu_route_cognitive_fabric_zero_copy".as_ptr())
+                        };
+                        if !p3.is_null() {
+                            npu_h = h;
+                            f_route = unsafe { Some(std::mem::transmute_copy(&p3)) };
+                        } else {
+                            unsafe { libc::dlclose(h) };
+                        }
+                    }
+                }
+            }
+        }
+        (arrow_h, npu_h, f_init, f_ingest, f_route)
+    }
+
+    #[inline]
+    fn fnv1a_f32(vals: &[f32]) -> u32 {
+        let mut h: u32 = 0x811C_9DC5;
+        for &v in vals {
+            h = (h ^ v.to_bits()).wrapping_mul(0x0100_0193);
+        }
+        h
+    }
+
+    pub fn create(
+        path: impl AsRef<Path>,
+        capacity_slots: usize,
+        tensor_dim: usize,
+        unlink_on_drop: bool,
+    ) -> Result<Self> {
+        if capacity_slots < 2 || !capacity_slots.is_power_of_two() {
+            return Err(HgbError::InvalidInput(
+                "capacity_slots must be a power of two >= 2".into(),
+            ));
+        }
+        if !(8..=4096).contains(&tensor_dim) {
+            return Err(HgbError::InvalidInput("tensor_dim must be in 8..=4096".into()));
+        }
+        let slot_bytes = align_up(64 + tensor_dim * 4, 64);
+        let total_bytes = align_up(128 + capacity_slots * slot_bytes, 4096);
+        let region = PosixMmapArrowIpcRegion::create(path, total_bytes, unlink_on_drop)?;
+        let (arrow_handle, npu_handle, cog_init_fn, cog_ingest_fn, npu_route_fn) =
+            Self::resolve_optional_mojo();
+
+        let base_ptr = region.base_address(0)? as *mut u8;
+        if let Some(init_f) = cog_init_fn {
+            let rc = unsafe {
+                init_f(
+                    base_ptr,
+                    total_bytes as i64,
+                    capacity_slots as i32,
+                    tensor_dim as i32,
+                )
+            };
+            if rc < 0 {
+                return Err(HgbError::Execution(format!(
+                    "hgb_mojo_cognitive_fabric_init failed rc={rc}"
+                )));
+            }
+        } else {
+            unsafe {
+                ptr::write_bytes(base_ptr, 0, 128);
+                ptr::write_unaligned(base_ptr as *mut u64, HGB_COGNITIVE_FABRIC_MAGIC.to_le());
+                ptr::write_unaligned(base_ptr.add(8) as *mut u32, 3u32.to_le());
+                ptr::write_unaligned(base_ptr.add(12) as *mut u32, (capacity_slots as u32).to_le());
+                ptr::write_unaligned(base_ptr.add(16) as *mut u32, (slot_bytes as u32).to_le());
+                ptr::write_unaligned(base_ptr.add(20) as *mut u32, (tensor_dim as u32).to_le());
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            }
+        }
+
+        Ok(Self {
+            region,
+            capacity_slots,
+            tensor_dim,
+            slot_bytes,
+            arrow_handle,
+            npu_handle,
+            cog_init_fn,
+            cog_ingest_fn,
+            npu_route_fn,
+        })
+    }
+
+    pub fn attach_existing(path: impl AsRef<Path>) -> Result<Self> {
+        let region = PosixMmapArrowIpcRegion::open_existing(path)?;
+        if region.len() < 128 {
+            return Err(HgbError::InvalidInput("Cognitive fabric file too small".into()));
+        }
+        let raw = region.as_slice();
+        let magic = read_u64_le(raw, 0)?;
+        if magic != HGB_COGNITIVE_FABRIC_MAGIC {
+            return Err(HgbError::InvalidInput(format!(
+                "Invalid cognitive fabric magic: 0x{magic:016x}"
+            )));
+        }
+        let capacity_slots = read_u32_le(raw, 12)? as usize;
+        let slot_bytes = read_u32_le(raw, 16)? as usize;
+        let tensor_dim = read_u32_le(raw, 20)? as usize;
+        let (arrow_handle, npu_handle, cog_init_fn, cog_ingest_fn, npu_route_fn) =
+            Self::resolve_optional_mojo();
+        Ok(Self {
+            region,
+            capacity_slots,
+            tensor_dim,
+            slot_bytes,
+            arrow_handle,
+            npu_handle,
+            cog_init_fn,
+            cog_ingest_fn,
+            npu_route_fn,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        self.region.path()
+    }
+
+    pub fn tensor_dim(&self) -> usize {
+        self.tensor_dim
+    }
+
+    pub fn cursors(&self) -> (u64, u64) {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        let raw = self.region.as_slice();
+        let head = read_u64_le(raw, 64).unwrap_or(0);
+        let tail = read_u64_le(raw, 96).unwrap_or(0);
+        (head, tail)
+    }
+
+    /// Streams raw telemetry floats into the next 64-byte-aligned SHM cognitive tensor slot without serialization.
+    pub fn ingest_otel_metrics_zero_copy(
+        &mut self,
+        metrics: &[f32],
+        source_kind: u32,
+        seq: u64,
+        timestamp_ns: u64,
+    ) -> Result<usize> {
+        if metrics.is_empty() {
+            return Err(HgbError::InvalidInput("Empty OTel metrics slice".into()));
+        }
+        let base_ptr = self.region.base_address(0)? as *mut u8;
+        if let Some(ingest_f) = self.cog_ingest_fn {
+            let arr = ArrowArray::from_f32_vec(metrics.to_vec(), 0);
+            let rc = unsafe {
+                ingest_f(
+                    base_ptr,
+                    &arr as *const ArrowArray,
+                    metrics.len() as i32,
+                    source_kind,
+                    seq,
+                    timestamp_ns,
+                )
+            };
+            if rc < 0 {
+                return Err(HgbError::Execution(format!(
+                    "hgb_mojo_cognitive_fabric_ingest_otel_f32 failed rc={rc}"
+                )));
+            }
+            return Ok(rc as usize);
+        }
+
+        let (head, tail) = self.cursors();
+        if head.saturating_sub(tail) >= self.capacity_slots as u64 {
+            return Err(HgbError::Execution("Cognitive SHM fabric ring full".into()));
+        }
+        let slot_idx = (head as usize) & (self.capacity_slots - 1);
+        let slot_off = 128 + slot_idx * self.slot_bytes;
+        let mut proj = vec![0.0f32; self.tensor_dim];
+        let n_in = metrics.len();
+        if n_in == self.tensor_dim {
+            for (i, &v) in metrics.iter().enumerate() {
+                proj[i] = if v.is_finite() { v } else { 0.0 };
+            }
+        } else {
+            for idx in 0..self.tensor_dim {
+                let raw_v = metrics[idx % n_in];
+                let safe_v = if raw_v.is_finite() { raw_v } else { 0.0 };
+                let harm = if idx < n_in {
+                    1.0
+                } else if ((idx / n_in) & 1) == 1 {
+                    0.5
+                } else {
+                    -0.5
+                };
+                proj[idx] += safe_v * harm;
+            }
+        }
+        let norm = proj.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if norm > 1e-12 && norm.is_finite() {
+            for v in &mut proj {
+                *v /= norm;
+            }
+        }
+        let ck = Self::fnv1a_f32(&proj);
+        unsafe {
+            let slot_ptr = base_ptr.add(slot_off);
+            ptr::write_bytes(slot_ptr, 0, 64);
+            ptr::write_unaligned(slot_ptr as *mut u32, source_kind.to_le());
+            ptr::write_unaligned(slot_ptr.add(4) as *mut u32, (self.tensor_dim as u32).to_le());
+            ptr::write_unaligned(slot_ptr.add(8) as *mut u32, ck.to_le());
+            ptr::write_unaligned(slot_ptr.add(16) as *mut u64, seq.to_le());
+            ptr::write_unaligned(slot_ptr.add(24) as *mut u64, timestamp_ns.to_le());
+            ptr::write_unaligned(slot_ptr.add(32) as *mut i32, (-1i32).to_le());
+            let dst_f32 = slot_ptr.add(64) as *mut f32;
+            ptr::copy_nonoverlapping(proj.as_ptr(), dst_f32, self.tensor_dim);
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            ptr::write_unaligned(base_ptr.add(64) as *mut u64, (head + 1).to_le());
+        }
+        Ok(slot_idx)
+    }
+
+    /// Exports an official 80-byte Apache Arrow C Data `ArrowArray` pointing directly at the 64-byte-aligned SHM slot.
+    pub fn borrow_slot_arrow_array(&self, slot_cursor: u64) -> Result<(ArrowArray, usize)> {
+        let (head, _) = self.cursors();
+        if slot_cursor >= head {
+            return Err(HgbError::NotFound(format!(
+                "Cognitive cursor {slot_cursor} >= head {head}"
+            )));
+        }
+        let slot_idx = (slot_cursor as usize) & (self.capacity_slots - 1);
+        let data_off = 128 + slot_idx * self.slot_bytes + 64;
+        let data_addr = self.region.base_address(data_off)?;
+        let arr = ArrowArray::borrow_mmap_primitive(
+            Arc::clone(&self.region.mmap),
+            self.tensor_dim as i64,
+            0,
+            data_addr,
+            0,
+        );
+        Ok((arr, data_addr))
+    }
+
+    /// Routes pending cognitive tensors directly in-place through Mojo NPU SIMD kernels (or Rust parity fallback).
+    pub fn route_pending_npu_zero_copy(
+        &mut self,
+        prototypes_flat: &[f32],
+        proto_count: usize,
+        cpu_temp_c: f32,
+        npu_available: bool,
+        gpu_vram_free_mb: f32,
+        max_items: usize,
+    ) -> Result<Vec<CognitiveNpuRouteReceipt>> {
+        if proto_count == 0 || prototypes_flat.len() < proto_count * self.tensor_dim {
+            return Err(HgbError::InvalidInput("Invalid prototype matrix dimensions".into()));
+        }
+        let cap = max_items.max(1);
+        let base_ptr = self.region.base_address(0)? as *mut u8;
+
+        if let Some(route_f) = self.npu_route_fn {
+            let mut best_protos = vec![0i32; cap];
+            let mut best_scores = vec![0.0f32; cap];
+            let mut backends = vec![0i32; cap];
+            let mut seqs = vec![0u64; cap];
+            let rc = unsafe {
+                route_f(
+                    base_ptr,
+                    prototypes_flat.as_ptr(),
+                    proto_count as i32,
+                    cpu_temp_c,
+                    i32::from(npu_available),
+                    gpu_vram_free_mb,
+                    best_protos.as_mut_ptr(),
+                    best_scores.as_mut_ptr(),
+                    backends.as_mut_ptr(),
+                    seqs.as_mut_ptr(),
+                    cap as i32,
+                )
+            };
+            if rc < 0 {
+                return Err(HgbError::Execution(format!(
+                    "hgb_mojo_npu_route_cognitive_fabric_zero_copy failed rc={rc}"
+                )));
+            }
+            let n = rc as usize;
+            return Ok((0..n)
+                .map(|i| CognitiveNpuRouteReceipt {
+                    seq: seqs[i],
+                    best_prototype_idx: best_protos[i],
+                    cosine_similarity: best_scores[i],
+                    selected_backend: backends[i],
+                    mojo_accelerated: true,
+                })
+                .collect());
+        }
+
+        let (head, tail) = self.cursors();
+        if head <= tail {
+            return Ok(Vec::new());
+        }
+        let to_route = ((head - tail) as usize).min(cap);
+        let backend = if npu_available { 1 } else { 0 };
+        let mut out = Vec::with_capacity(to_route);
+
+        for k in 0..to_route {
+            let slot_idx = ((tail + k as u64) as usize) & (self.capacity_slots - 1);
+            let slot_off = 128 + slot_idx * self.slot_bytes;
+            let raw = self.region.as_slice();
+            let expected_ck = read_u32_le(raw, slot_off + 8)?;
+            let seq = read_u64_le(raw, slot_off + 16)?;
+            let tensor_slice = unsafe {
+                std::slice::from_raw_parts(
+                    base_ptr.add(slot_off + 64) as *const f32,
+                    self.tensor_dim,
+                )
+            };
+            if Self::fnv1a_f32(tensor_slice) != expected_ck {
+                return Err(HgbError::Verification("Cognitive tensor checksum mismatch".into()));
+            }
+            let t_norm = tensor_slice.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let mut best_p = 0i32;
+            let mut best_s = -2.0f32;
+            for p in 0..proto_count {
+                let prow = &prototypes_flat[p * self.tensor_dim..(p + 1) * self.tensor_dim];
+                let dot: f32 = tensor_slice.iter().zip(prow.iter()).map(|(a, b)| a * b).sum();
+                let p_norm = prow.iter().map(|v| v * v).sum::<f32>().sqrt();
+                let denom = t_norm * p_norm;
+                let sim = if denom > 1e-12 {
+                    (dot / denom).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                if p == 0 || sim > best_s {
+                    best_s = sim;
+                    best_p = p as i32;
+                }
+            }
+            unsafe {
+                let slot_ptr = base_ptr.add(slot_off);
+                ptr::write_unaligned(slot_ptr.add(12) as *mut u32, (backend as u32).to_le());
+                ptr::write_unaligned(slot_ptr.add(32) as *mut i32, best_p.to_le());
+                ptr::write_unaligned(slot_ptr.add(36) as *mut f32, best_s);
+            }
+            out.push(CognitiveNpuRouteReceipt {
+                seq,
+                best_prototype_idx: best_p,
+                cosine_similarity: best_s,
+                selected_backend: backend,
+                mojo_accelerated: false,
+            });
+        }
+        unsafe {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            let prev_consumed = ptr::read_unaligned(base_ptr.add(104) as *const u64);
+            ptr::write_unaligned(base_ptr.add(104) as *mut u64, prev_consumed + to_route as u64);
+            ptr::write_unaligned(base_ptr.add(96) as *mut u64, tail + to_route as u64);
+        }
+        Ok(out)
+    }
+}

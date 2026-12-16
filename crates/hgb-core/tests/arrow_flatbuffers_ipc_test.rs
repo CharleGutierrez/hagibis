@@ -11,7 +11,8 @@ use hgb_core::arrow_flatbuffers_ipc::{
     verify_and_read_ast_vector_envelope, verify_and_read_telemetry_frame,
     verify_and_read_tensor_weight_frame, ArrowArray, ArrowIpcColumnData, ArrowIpcFieldKind,
     ArrowIpcFieldSpec, ArrowSchema, ArrowWasmIpcBridge, AstVectorEnvelope, MojoArrowIpcFfi,
-    PosixMmapArrowIpcRegion, TelemetryFrame, TensorWeightFrame, ARROW_IPC_EOS_MARKER,
+    PosixMmapArrowIpcRegion, TelemetryFrame, TensorWeightFrame, UnifiedCognitiveShmFabric,
+    ARROW_IPC_EOS_MARKER, COGNITIVE_SOURCE_OTEL_HARDWARE, HGB_COGNITIVE_FABRIC_MAGIC,
     HGB_FLATBUF_FILE_IDENTIFIER, HGB_FRAME_KIND_AST_VECTOR,
 };
 
@@ -384,4 +385,78 @@ fn test_mojo_arrow_flatbuffers_boundary_and_alignment_safety() {
     assert_eq!(rc_push, -12, "corrupted head < tail cursor must return -12");
 
     unsafe { libc::dlclose(handle) };
+}
+
+#[test]
+fn test_unified_cognitive_shm_fabric_zero_copy_python_otel_mojo_npu_and_rust_arrow() {
+    let dir = tempdir().unwrap();
+    let shm_path = dir.path().join("unified_cognitive_v3.shm");
+
+    let mut fabric =
+        UnifiedCognitiveShmFabric::create(&shm_path, 16, 16, false).expect("create fabric");
+    assert_eq!(
+        u64::from_le_bytes(std::fs::read(&shm_path).unwrap()[0..8].try_into().unwrap()),
+        HGB_COGNITIVE_FABRIC_MAGIC
+    );
+
+    // 1. Ingest OTel telemetry vector directly from Rust (zero-copy slot 0)
+    let otel_vec: Vec<f32> = (0..16).map(|i| if i == 0 { 1.0 } else { 0.05 }).collect();
+    let slot0 = fabric
+        .ingest_otel_metrics_zero_copy(&otel_vec, COGNITIVE_SOURCE_OTEL_HARDWARE, 101, 1_000_000)
+        .expect("ingest slot 0");
+    assert_eq!(slot0, 0);
+
+    // Verify 64-byte alignment and zero-copy ArrowArray buffer pointer identity
+    let (arrow_view, raw_slot_addr) = fabric.borrow_slot_arrow_array(0).expect("borrow slot 0");
+    assert_eq!(raw_slot_addr & 63, 0, "Cognitive tensor SHM buffer must be 64-byte aligned");
+    let arrow_data_ptr = unsafe { *arrow_view.buffers.add(1) as usize };
+    assert_eq!(
+        arrow_data_ptr, raw_slot_addr,
+        "ArrowArray buffers[1] must point directly into MAP_SHARED mmap without copying"
+    );
+    drop(arrow_view);
+
+    // 2. Spawn Python `OtelSinkDaemon` streaming a live hardware telemetry sample straight into the same SHM fabric
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let py_status = Command::new("python3")
+        .current_dir(repo_root)
+        .arg("-c")
+        .arg(format!(
+            "from pathlib import Path\n\
+             from integrations.otel_sink_daemon import OtelSinkDaemon, OtelSinkDaemonConfig\n\
+             d = OtelSinkDaemon(OtelSinkDaemonConfig(spool_dir=Path({:?}), cognitive_shm_path=Path({:?}), cognitive_tensor_dim=16, cognitive_capacity_slots=16))\n\
+             rep = d.run_once(flush_batch=False, replay_spool=False)\n\
+             assert rep['cognitive_fabric_slot'] == 1, rep\n\
+             d.close()",
+            dir.path().join("spool"),
+            shm_path
+        ))
+        .status()
+        .expect("python3 OtelSinkDaemon SHM stream");
+    assert!(py_status.success(), "Python OtelSinkDaemon failed to stream into cognitive SHM fabric");
+
+    let (head, tail) = fabric.cursors();
+    assert_eq!(head, 2);
+    assert_eq!(tail, 0);
+
+    // 3. Route both Rust & Python cognitive tensors zero-copy through NPU prototype matrix
+    let mut protos = vec![0.0f32; 3 * 16];
+    protos[0] = 1.0; // prototype 0 aligns with slot 0
+    for j in 0..16 {
+        protos[16 + j] = 0.25; // prototype 1 aligns with positive hardware metrics
+        protos[32 + j] = -1.0; // prototype 2 anti-aligned
+    }
+    let routed = fabric
+        .route_pending_npu_zero_copy(&protos, 3, 58.0, true, 1024.0, 8)
+        .expect("route NPU zero-copy");
+    assert_eq!(routed.len(), 2);
+    assert_eq!(routed[0].seq, 101);
+    assert_eq!(routed[0].best_prototype_idx, 0);
+    assert!(routed[0].cosine_similarity > 0.95);
+    assert_eq!(routed[1].selected_backend, 1); // NPU_IVPU watts-optimal route
+    assert_eq!(fabric.cursors(), (2, 2));
 }

@@ -57,6 +57,10 @@ from integrations.office365.offline_resilience import (  # noqa: E402
     OfficeOfflineResilienceQueue,
     ReplaySummary,
 )
+from integrations.enterprise_bus import (  # noqa: E402
+    EnterpriseBusEvent,
+    UnifiedEnterpriseEventBus,
+)
 from integrations.otel_sink_daemon import OtelSinkDaemon, OtelSinkDaemonConfig  # noqa: E402
 from integrations.security_sandbox_guard import run_confined_subprocess  # noqa: E402
 
@@ -99,6 +103,7 @@ class Office365SyncService:
         config: OfficeSyncConfig,
         otel_daemon: Optional[OtelSinkDaemon] = None,
         raft_coordinator: Optional[EventDrivenRaftLanceCoordinator] = None,
+        event_bus: Optional[UnifiedEnterpriseEventBus] = None,
     ) -> None:
         self.config = config
         self.base_dir = Path(config.runtime_dir) / "office365"
@@ -159,6 +164,10 @@ class Office365SyncService:
         )
         self._snap_conn.commit()
         self.emitted_otel_events: List[Dict[str, Any]] = []
+        self.event_bus = event_bus or UnifiedEnterpriseEventBus(
+            otel_daemon=self.otel_daemon,
+            fallback_outbox=self.queue.outbox,
+        )
 
     def _emit_span(
         self,
@@ -184,6 +193,25 @@ class Office365SyncService:
             circuit_state=circuit_state,
         )
         self.emitted_otel_events.append(emitted["event"])
+        self.event_bus.publish_sync(
+            EnterpriseBusEvent(
+                topic=f"office365.{app}.{operation}",
+                domain="office365",
+                provider="office365",
+                operation=operation,
+                entity_id=document_id,
+                status_ok=status_ok,
+                duration_ms=sync_latency_ms,
+                traceparent=emitted["event"]["traceparent"],
+                payload={
+                    "app": app,
+                    "surface": surface,
+                    "queued_offline": queued_offline,
+                    "circuit_state": circuit_state,
+                },
+            ),
+            emit_otel=False,
+        )
         return emitted["event"]
 
     def _record_diff_and_index(

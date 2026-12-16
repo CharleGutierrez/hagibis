@@ -26,6 +26,12 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from integrations.enterprise_bus import (  # noqa: E402
+    EnterpriseBusEvent,
+    UnifiedEnterpriseEventBus,
+    ZeroConfigTokenManager,
+    get_default_token_manager,
+)
 from integrations.oracle_apex.apex_otel_streamer import resolve_ords_endpoint  # noqa: E402
 from integrations.resilience import (  # noqa: E402
     CB_OPEN,
@@ -58,8 +64,16 @@ class OrdsClientConfig:
 class OracleApexOrdsClient:
     """Thread-safe Oracle APEX ORDS client with partition fallback & SQLite WAL replay."""
 
-    def __init__(self, config: OrdsClientConfig) -> None:
+    def __init__(
+        self,
+        config: OrdsClientConfig,
+        *,
+        event_bus: Optional[UnifiedEnterpriseEventBus] = None,
+        token_manager: Optional[ZeroConfigTokenManager] = None,
+    ) -> None:
         self.config = config
+        self.event_bus = event_bus
+        self.token_manager = token_manager or get_default_token_manager()
         ok_url, reason = validate_external_target_url_or_path(config.base_url, strict=True)
         if not ok_url:
             raise ValueError(f"Unsafe ORDS base URL rejected ({reason}): {config.base_url!r}")
@@ -140,15 +154,52 @@ class OracleApexOrdsClient:
         }
         if correlation_id:
             headers["X-Hagibis-Correlation-Id"] = correlation_id
-        if self.config.hmac_secret:
+        bundle = self.token_manager.resolve(
+            "oracle_apex",
+            explicit_bearer=self.config.bearer_token,
+            explicit_api_key=self.config.api_key,
+            explicit_hmac_secret=self.config.hmac_secret,
+        )
+        eff_hmac = self.config.hmac_secret or (
+            bundle.hmac_secret if not bundle.source.startswith("zero_config") else None
+        )
+        if eff_hmac:
             headers["X-Hagibis-Signature-256"] = compute_hmac_sha256_signature(
-                self.config.hmac_secret, body_bytes
+                eff_hmac, body_bytes
             )
-        if self.config.bearer_token:
-            headers["Authorization"] = f"Bearer {self.config.bearer_token}"
-        if self.config.api_key:
-            headers["X-Hgb-Api-Key"] = self.config.api_key
+        if bundle.bearer_token:
+            headers["Authorization"] = f"Bearer {bundle.bearer_token}"
+        if bundle.api_key:
+            headers["X-Hgb-Api-Key"] = bundle.api_key
         return headers
+
+    def _emit_bus_event(
+        self,
+        *,
+        method: str,
+        endpoint_path: str,
+        ok: bool,
+        traceparent: str,
+        duration_ms: float = 0.0,
+        correlation_id: str = "",
+        error: Optional[str] = None,
+    ) -> None:
+        if self.event_bus is None:
+            return
+        self.event_bus.publish_sync(
+            EnterpriseBusEvent(
+                topic=f"oracle_apex.ords.{method.lower()}",
+                domain="oracle_apex",
+                provider="oracle_apex",
+                operation=method.upper(),
+                entity_id=correlation_id or endpoint_path,
+                status_ok=ok,
+                duration_ms=duration_ms,
+                traceparent=traceparent,
+                payload={"endpoint": endpoint_path},
+                error_message=error,
+            )
+        )
 
     def request(
         self,
@@ -207,6 +258,13 @@ class OracleApexOrdsClient:
                         parsed = json.loads(raw) if raw.strip() else {}
                     except Exception:
                         pass
+                    self._emit_bus_event(
+                        method=method,
+                        endpoint_path=full_path,
+                        ok=True,
+                        traceparent=traceparent,
+                        correlation_id=corr_id,
+                    )
                     return {
                         "ok": True,
                         "degraded": False,

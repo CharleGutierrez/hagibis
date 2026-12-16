@@ -20,6 +20,11 @@ use serde::{Deserialize, Serialize};
 use crate::error::{HgbError, Result};
 
 // Function pointer signatures for Mojo governor exports
+type PidBindShmFn = unsafe extern "C" fn() -> *mut f64;
+type PidUnbindShmFn = unsafe extern "C" fn(state_ptr: *mut f64) -> i32;
+type PidInitBufferFn = unsafe extern "C" fn(state_ptr: *mut f64, kp: f64, ki: f64, kd: f64) -> i32;
+type PidHysteresisStepAtPtrFn =
+    unsafe extern "C" fn(state_ptr: *mut f64, current_err: f64, dt_s: f64) -> f64;
 type PidHysteresisStepFn = unsafe extern "C" fn(current_err: f64, dt_s: f64) -> f64;
 type PidStepDetailedFn = unsafe extern "C" fn(
     current_value: f64,
@@ -166,6 +171,21 @@ type NeuralPidRlTrainStepFn = unsafe extern "C" fn(
     weights_len: i32,
     out_train_metrics_ptr: *mut f64,
 ) -> i32;
+type NeuralCausalHomeostaticInitFn =
+    unsafe extern "C" fn(state_ptr: *mut f64, state_len: i32) -> i32;
+type NeuralCausalHomeostaticStepFn = unsafe extern "C" fn(
+    cpu_load_pct: f64,
+    mem_psi_pct: f64,
+    dmem_mb_s: f64,
+    syscall_rate_khz: f64,
+    syscall_anomaly_ratio: f64,
+    ipc_contention_ns: f64,
+    thermal_c: f64,
+    dt_s: f64,
+    in_out_state_ptr: *mut f64,
+    state_len: i32,
+    out_metrics_ptr: *mut f64,
+) -> i32;
 
 struct DlHandle {
     handle: *mut libc::c_void,
@@ -186,6 +206,11 @@ impl Drop for DlHandle {
 
 struct MojoGovernorSymbols {
     _handle: DlHandle,
+    pid_bind_shm_fn: Option<PidBindShmFn>,
+    pid_unbind_shm_fn: Option<PidUnbindShmFn>,
+    pid_init_buffer_fn: Option<PidInitBufferFn>,
+    pid_hysteresis_step_at_ptr_fn: Option<PidHysteresisStepAtPtrFn>,
+    cached_shm_ptr: *mut f64,
     pid_hysteresis_step_fn: Option<PidHysteresisStepFn>,
     pid_step_detailed_fn: Option<PidStepDetailedFn>,
     pid_reset_fn: Option<PidResetFn>,
@@ -201,7 +226,25 @@ struct MojoGovernorSymbols {
     neural_pid_rl_init_weights_fn: Option<NeuralPidRlInitWeightsFn>,
     neural_pid_rl_step_fn: Option<NeuralPidRlStepFn>,
     neural_pid_rl_train_step_fn: Option<NeuralPidRlTrainStepFn>,
+    neural_causal_homeostatic_init_fn: Option<NeuralCausalHomeostaticInitFn>,
+    neural_causal_homeostatic_step_fn: Option<NeuralCausalHomeostaticStepFn>,
 }
+
+impl Drop for MojoGovernorSymbols {
+    fn drop(&mut self) {
+        if !self.cached_shm_ptr.is_null() {
+            if let Some(unbind_fn) = self.pid_unbind_shm_fn {
+                unsafe {
+                    let _ = unbind_fn(self.cached_shm_ptr);
+                }
+            }
+            self.cached_shm_ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+unsafe impl Send for MojoGovernorSymbols {}
+unsafe impl Sync for MojoGovernorSymbols {}
 
 /// Action commanded by the hardware governor
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -817,6 +860,41 @@ impl MojoGovernorBridge {
             None
         };
 
+        let bind_ptr = libc::dlsym(handle, c"hgb_mojo_pid_bind_shm".as_ptr());
+        let pid_bind_shm_fn: Option<PidBindShmFn> = if !bind_ptr.is_null() {
+            Some(std::mem::transmute(bind_ptr))
+        } else {
+            None
+        };
+
+        let unbind_ptr = libc::dlsym(handle, c"hgb_mojo_pid_unbind_shm".as_ptr());
+        let pid_unbind_shm_fn: Option<PidUnbindShmFn> = if !unbind_ptr.is_null() {
+            Some(std::mem::transmute(unbind_ptr))
+        } else {
+            None
+        };
+
+        let init_buf_ptr = libc::dlsym(handle, c"hgb_mojo_pid_init_buffer".as_ptr());
+        let pid_init_buffer_fn: Option<PidInitBufferFn> = if !init_buf_ptr.is_null() {
+            Some(std::mem::transmute(init_buf_ptr))
+        } else {
+            None
+        };
+
+        let hyst_at_ptr = libc::dlsym(handle, c"hgb_mojo_pid_hysteresis_step_at_ptr".as_ptr());
+        let pid_hysteresis_step_at_ptr_fn: Option<PidHysteresisStepAtPtrFn> =
+            if !hyst_at_ptr.is_null() {
+                Some(std::mem::transmute(hyst_at_ptr))
+            } else {
+                None
+            };
+
+        let cached_shm_ptr = if let Some(bind_fn) = pid_bind_shm_fn {
+            bind_fn()
+        } else {
+            std::ptr::null_mut()
+        };
+
         let step_sym = b"hgb_mojo_pid_step\0";
         let step_ptr = libc::dlsym(handle, step_sym.as_ptr() as *const libc::c_char);
         let pid_step_detailed_fn: Option<PidStepDetailedFn> = if !step_ptr.is_null() {
@@ -932,8 +1010,31 @@ impl MojoGovernorBridge {
                 None
             };
 
+        let nch_init_ptr =
+            libc::dlsym(handle, c"hgb_mojo_neural_causal_homeostatic_init".as_ptr());
+        let neural_causal_homeostatic_init_fn: Option<NeuralCausalHomeostaticInitFn> =
+            if !nch_init_ptr.is_null() {
+                Some(std::mem::transmute(nch_init_ptr))
+            } else {
+                None
+            };
+
+        let nch_step_ptr =
+            libc::dlsym(handle, c"hgb_mojo_neural_causal_homeostatic_step".as_ptr());
+        let neural_causal_homeostatic_step_fn: Option<NeuralCausalHomeostaticStepFn> =
+            if !nch_step_ptr.is_null() {
+                Some(std::mem::transmute(nch_step_ptr))
+            } else {
+                None
+            };
+
         MojoGovernorSymbols {
             _handle: dl_handle,
+            pid_bind_shm_fn,
+            pid_unbind_shm_fn,
+            pid_init_buffer_fn,
+            pid_hysteresis_step_at_ptr_fn,
+            cached_shm_ptr,
             pid_hysteresis_step_fn,
             pid_step_detailed_fn,
             pid_reset_fn,
@@ -949,6 +1050,8 @@ impl MojoGovernorBridge {
             neural_pid_rl_init_weights_fn,
             neural_pid_rl_step_fn,
             neural_pid_rl_train_step_fn,
+            neural_causal_homeostatic_init_fn,
+            neural_causal_homeostatic_step_fn,
         }
     }
 
@@ -965,9 +1068,14 @@ impl MojoGovernorBridge {
         })
     }
 
-    /// Executes `hgb_mojo_pid_hysteresis_step` (or pure-Rust parity fallback if `.so` unavailable)
+    /// Executes `hgb_mojo_pid_hysteresis_step` via zero-syscall cached SHM pointer (or fallback)
     pub fn pid_hysteresis_step(&self, current_err: f64, dt_s: f64) -> f64 {
         if let Some(ref sym) = self.symbols {
+            if !sym.cached_shm_ptr.is_null() {
+                if let Some(fast_fn) = sym.pid_hysteresis_step_at_ptr_fn {
+                    return unsafe { fast_fn(sym.cached_shm_ptr, current_err, dt_s) };
+                }
+            }
             if let Some(hyst_fn) = sym.pid_hysteresis_step_fn {
                 return unsafe { hyst_fn(current_err, dt_s) };
             }
@@ -977,8 +1085,51 @@ impl MojoGovernorBridge {
         Self::step_pid_fallback(current_err, 0.0, 2.0, 0.5, 1.0, dt_s, &mut integral, &mut prev_err)
     }
 
+    /// Lock-free, zero-syscall PID hysteresis step operating directly on a caller-owned `[f64; 16]` state buffer.
+    #[inline]
+    pub fn pid_hysteresis_step_buf(&self, buf: &mut [f64; 16], current_err: f64, dt_s: f64) -> f64 {
+        if let Some(ref sym) = self.symbols {
+            if let Some(fast_fn) = sym.pid_hysteresis_step_at_ptr_fn {
+                return unsafe { fast_fn(buf.as_mut_ptr(), current_err, dt_s) };
+            }
+        }
+        let mut integral = buf[4];
+        let mut prev_err = buf[5];
+        let out = Self::step_pid_fallback(
+            current_err,
+            0.0,
+            if buf[1] > 0.0 { buf[1] } else { 2.0 },
+            if buf[2] >= 0.0 { buf[2] } else { 0.5 },
+            if buf[3] >= 0.0 { buf[3] } else { 1.0 },
+            dt_s,
+            &mut integral,
+            &mut prev_err,
+        );
+        buf[4] = integral;
+        buf[5] = prev_err;
+        out
+    }
+
+    /// Initializes a caller-owned `[f64; 16]` state block for zero-syscall PID governance.
+    pub fn pid_init_buffer(&self, buf: &mut [f64; 16], kp: f64, ki: f64, kd: f64) -> i32 {
+        if let Some(ref sym) = self.symbols {
+            if let Some(init_fn) = sym.pid_init_buffer_fn {
+                return unsafe { init_fn(buf.as_mut_ptr(), kp, ki, kd) };
+            }
+        }
+        buf.fill(0.0);
+        buf[0] = 1_346_980_913.0;
+        buf[1] = if kp.is_finite() && kp > 0.0 { kp } else { 2.0 };
+        buf[2] = if ki.is_finite() && ki >= 0.0 { ki } else { 0.5 };
+        buf[3] = if kd.is_finite() && kd >= 0.0 { kd } else { 1.0 };
+        0
+    }
+
     pub fn pid_get_state(&self) -> i32 {
         if let Some(ref sym) = self.symbols {
+            if !sym.cached_shm_ptr.is_null() {
+                return unsafe { *sym.cached_shm_ptr.add(6) as i32 };
+            }
             if let Some(get_fn) = sym.pid_get_state_fn {
                 return unsafe { get_fn() };
             }
@@ -988,6 +1139,11 @@ impl MojoGovernorBridge {
 
     pub fn pid_reset(&self, kp: f64, ki: f64, kd: f64) -> i32 {
         if let Some(ref sym) = self.symbols {
+            if !sym.cached_shm_ptr.is_null() {
+                if let Some(init_fn) = sym.pid_init_buffer_fn {
+                    return unsafe { init_fn(sym.cached_shm_ptr, kp, ki, kd) };
+                }
+            }
             if let Some(rst_fn) = sym.pid_reset_fn {
                 return unsafe { rst_fn(kp, ki, kd) };
             }
@@ -3743,6 +3899,343 @@ impl MojoGovernorBridge {
             is_mojo_accelerated: used_mojo || self.has_neural_pid_rl(),
         })
     }
+
+    /// Returns true when `libhgb_mojo_governor.so` exposes the v3.0 100ms Neural-Causal Homeostatic exports.
+    pub fn has_neural_causal_homeostatic(&self) -> bool {
+        self.symbols
+            .as_ref()
+            .is_some_and(|s| s.neural_causal_homeostatic_step_fn.is_some())
+    }
+
+    /// Evaluates one real-time 100ms lookahead Neural-Causal Homeostatic governance step,
+    /// predicting OS kernel resource contention, memory PSI friction, and syscall security anomalies
+    /// 100ms ahead while self-optimizing Lyapunov-bounded PID gains and causal coupling weights.
+    pub fn neural_causal_homeostatic_step(
+        &self,
+        frame: &NeuralCausalTelemetryFrame,
+        dt_s: f64,
+        state: &mut NeuralCausalHomeostaticState,
+    ) -> NeuralCausalHomeostaticForecast {
+        state.ensure_initialized();
+        let mut metrics = [0.0f64; HOMEOSTATIC_METRICS_LEN];
+
+        if let Some(ref sym) = self.symbols {
+            if let Some(step_fn) = sym.neural_causal_homeostatic_step_fn {
+                let rc = unsafe {
+                    step_fn(
+                        frame.cpu_load_pct,
+                        frame.mem_psi_pct,
+                        frame.dmem_mb_s,
+                        frame.syscall_rate_khz,
+                        frame.syscall_anomaly_ratio,
+                        frame.ipc_contention_ns,
+                        frame.thermal_c,
+                        dt_s,
+                        state.slots.as_mut_ptr(),
+                        HOMEOSTATIC_STATE_LEN as i32,
+                        metrics.as_mut_ptr(),
+                    )
+                };
+                if rc >= 0 {
+                    return NeuralCausalHomeostaticForecast::from_metrics(&metrics, rc, true);
+                }
+            }
+        }
+
+        let rc = Self::neural_causal_homeostatic_step_rust(frame, dt_s, &mut state.slots, &mut metrics);
+        NeuralCausalHomeostaticForecast::from_metrics(&metrics, rc, false)
+    }
+
+    fn neural_causal_homeostatic_step_rust(
+        frame: &NeuralCausalTelemetryFrame,
+        dt_s: f64,
+        st: &mut [f64; HOMEOSTATIC_STATE_LEN],
+        out: &mut [f64; HOMEOSTATIC_METRICS_LEN],
+    ) -> i32 {
+        if st[0] != HOMEOSTATIC_MAGIC {
+            *st = NeuralCausalHomeostaticState::default().slots;
+        }
+        if !frame.cpu_load_pct.is_finite()
+            || !frame.mem_psi_pct.is_finite()
+            || !frame.dmem_mb_s.is_finite()
+            || !frame.syscall_rate_khz.is_finite()
+            || !frame.syscall_anomaly_ratio.is_finite()
+            || !frame.ipc_contention_ns.is_finite()
+            || !frame.thermal_c.is_finite()
+        {
+            st[23] = 3.0;
+            out[0] = 1.0;
+            out[1] = 1.0;
+            out[2] = 1.0;
+            out[3] = 10.0;
+            out[4] = st[1];
+            out[5] = st[2];
+            out[6] = st[3];
+            out[7] = 100.0;
+            out[8] = st[20];
+            out[9] = 3.0;
+            out[10] = 0.25;
+            out[11] = 0.15;
+            return 3;
+        }
+
+        let dt = if dt_s.is_finite() {
+            dt_s.clamp(0.001, 1.0)
+        } else {
+            0.01
+        };
+        let cpu_norm = (frame.cpu_load_pct / 100.0).clamp(0.0, 1.5);
+        let mem_norm = (frame.mem_psi_pct / 100.0).clamp(0.0, 1.5);
+        let alloc_norm = (frame.dmem_mb_s / 256.0).clamp(-1.0, 2.0);
+        let sys_norm = (frame.syscall_rate_khz / 150.0).clamp(0.0, 2.0);
+        let anom_norm = frame.syscall_anomaly_ratio.clamp(0.0, 1.5);
+        let ipc_norm = (frame.ipc_contention_ns / 5000.0).clamp(0.0, 2.0);
+        let therm_norm = ((frame.thermal_c - 65.0) / 25.0).clamp(0.0, 1.5);
+
+        let mut kp = st[1];
+        let mut ki = st[2];
+        let mut kd = st[3];
+        let mut integral = st[4];
+        let prev_err = st[5];
+        let prev_fd = st[6];
+        let mut w_ipc_cpu = st[8];
+        let mut w_sys_cpu = st[9];
+        let mut w_alloc_mem = st[10];
+        let mut w_sys_mem = st[11];
+        let mut w_anom_sec = st[12];
+        let mut w_mem_sec = st[13];
+        let prev_cpu = st[14];
+        let prev_mem = st[15];
+        let prev_sys = st[16];
+        let prev_p_cont = st[17];
+        let prev_p_mem = st[18];
+        let prev_p_sec = st[19];
+        let mut mse_ema = st[20];
+        let steps = st[21];
+        let lr = st[22].clamp(0.005, 0.20);
+
+        let pos_alloc = alloc_norm.max(0.0);
+        if steps >= 1.0 {
+            let actual_cont = (0.65 * cpu_norm + 0.35 * ipc_norm).clamp(0.0, 1.0);
+            let actual_mem = (0.70 * mem_norm + 0.30 * pos_alloc).clamp(0.0, 1.0);
+            let actual_sec = (0.80 * anom_norm + 0.20 * (sys_norm - 0.8).max(0.0)).clamp(0.0, 1.0);
+
+            let e_cont = actual_cont - prev_p_cont;
+            let e_mem = actual_mem - prev_p_mem;
+            let e_sec = actual_sec - prev_p_sec;
+            let step_mse = (e_cont * e_cont + e_mem * e_mem + e_sec * e_sec) / 3.0;
+            mse_ema = if steps < 1.5 {
+                step_mse
+            } else {
+                0.85 * mse_ema + 0.15 * step_mse
+            };
+
+            w_ipc_cpu = (w_ipc_cpu + lr * e_cont * ipc_norm).clamp(0.05, 1.25);
+            w_sys_cpu = (w_sys_cpu + lr * e_cont * prev_sys).clamp(0.05, 1.25);
+            w_alloc_mem = (w_alloc_mem + lr * e_mem * pos_alloc).clamp(0.05, 1.25);
+            w_sys_mem = (w_sys_mem + lr * e_mem * prev_sys).clamp(0.02, 1.00);
+            w_anom_sec = (w_anom_sec + lr * e_sec * anom_norm).clamp(0.10, 1.50);
+            w_mem_sec = (w_mem_sec + lr * e_sec * prev_mem).clamp(0.02, 1.00);
+        }
+
+        let (d_cpu, d_mem, d_sys) = if steps >= 1.0 {
+            (
+                ((cpu_norm - prev_cpu) / dt).clamp(-5.0, 5.0),
+                ((mem_norm - prev_mem) / dt).clamp(-5.0, 5.0),
+                ((sys_norm - prev_sys) / dt).clamp(-8.0, 8.0),
+            )
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+
+        let sigmoid = |z: f64| -> f64 { 1.0 / (1.0 + (-z.clamp(-40.0, 40.0)).exp()) };
+        let z_cont = 3.4
+            * (cpu_norm + 0.100 * d_cpu + w_ipc_cpu * ipc_norm + w_sys_cpu * sys_norm + 0.15 * therm_norm - 0.55);
+        let pred_cont_100ms = sigmoid(z_cont);
+
+        let z_mem =
+            3.6 * (mem_norm + 0.100 * d_mem + w_alloc_mem * pos_alloc + w_sys_mem * sys_norm - 0.50);
+        let pred_mem_100ms = sigmoid(z_mem);
+
+        let z_sec = 4.2
+            * (w_anom_sec * anom_norm
+                + 0.100 * d_sys.max(0.0)
+                + w_mem_sec * (pred_mem_100ms - 0.4).max(0.0)
+                + 0.25 * (sys_norm - 0.6).max(0.0)
+                - 0.42);
+        let pred_sec_100ms = sigmoid(z_sec);
+
+        let composite_load = 0.38 * pred_cont_100ms + 0.34 * pred_mem_100ms + 0.28 * pred_sec_100ms;
+        let allostatic_sp = (0.35 - 0.10 * therm_norm - 0.12 * pred_sec_100ms).clamp(0.15, 0.45);
+        let err = composite_load - allostatic_sp;
+
+        let alpha = dt / (0.025 + dt);
+        let raw_d = (err - prev_err) / dt;
+        let filt_d = prev_fd + alpha * (raw_d - prev_fd);
+        integral = (integral + err * dt).clamp(-6.0, 6.0);
+
+        let gain_lr = 0.08 * dt;
+        kp = (kp + gain_lr * err * err.abs() - 0.01 * dt * (kp - 2.20)).clamp(0.50, 6.50);
+        ki = (ki + 0.5 * gain_lr * err * integral - 0.01 * dt * (ki - 0.55)).clamp(0.10, 2.50);
+        kd = (kd + 0.4 * gain_lr * filt_d.abs() * err.abs() - 0.01 * dt * (kd - 1.15)).clamp(0.20, 3.50);
+
+        let control_u = (kp * err + ki * integral + kd * filt_d).clamp(-10.0, 10.0);
+
+        let preempt_level = if pred_sec_100ms >= 0.78 || composite_load >= 0.85 {
+            3
+        } else if pred_cont_100ms >= 0.68
+            || pred_mem_100ms >= 0.68
+            || pred_sec_100ms >= 0.55
+            || control_u >= 1.20
+        {
+            2
+        } else if composite_load >= 0.45 || control_u >= 0.45 {
+            1
+        } else {
+            0
+        };
+
+        let worker_scale = (1.25 - 0.35 * control_u).clamp(0.25, 2.0);
+
+        st[1] = kp;
+        st[2] = ki;
+        st[3] = kd;
+        st[4] = integral;
+        st[5] = err;
+        st[6] = filt_d;
+        st[7] = allostatic_sp;
+        st[8] = w_ipc_cpu;
+        st[9] = w_sys_cpu;
+        st[10] = w_alloc_mem;
+        st[11] = w_sys_mem;
+        st[12] = w_anom_sec;
+        st[13] = w_mem_sec;
+        st[14] = cpu_norm;
+        st[15] = mem_norm;
+        st[16] = sys_norm;
+        st[17] = pred_cont_100ms;
+        st[18] = pred_mem_100ms;
+        st[19] = pred_sec_100ms;
+        st[20] = mse_ema;
+        st[21] = steps + 1.0;
+        st[22] = lr;
+        st[23] = preempt_level as f64;
+
+        out[0] = pred_cont_100ms;
+        out[1] = pred_mem_100ms;
+        out[2] = pred_sec_100ms;
+        out[3] = control_u;
+        out[4] = kp;
+        out[5] = ki;
+        out[6] = kd;
+        out[7] = 100.0;
+        out[8] = mse_ema;
+        out[9] = preempt_level as f64;
+        out[10] = worker_scale;
+        out[11] = allostatic_sp;
+        preempt_level
+    }
+}
+
+pub const HOMEOSTATIC_MAGIC: f64 = 1313032243.0;
+pub const HOMEOSTATIC_STATE_LEN: usize = 24;
+pub const HOMEOSTATIC_METRICS_LEN: usize = 12;
+
+/// Real-time OS boundary telemetry frame consumed by the 100ms Neural-Causal Homeostatic Governor.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NeuralCausalTelemetryFrame {
+    pub cpu_load_pct: f64,
+    pub mem_psi_pct: f64,
+    pub dmem_mb_s: f64,
+    pub syscall_rate_khz: f64,
+    pub syscall_anomaly_ratio: f64,
+    pub ipc_contention_ns: f64,
+    pub thermal_c: f64,
+}
+
+impl Default for NeuralCausalTelemetryFrame {
+    fn default() -> Self {
+        Self {
+            cpu_load_pct: 20.0,
+            mem_psi_pct: 12.0,
+            dmem_mb_s: 2.0,
+            syscall_rate_khz: 15.0,
+            syscall_anomaly_ratio: 0.01,
+            ipc_contention_ns: 120.0,
+            thermal_c: 52.0,
+        }
+    }
+}
+
+/// Persistent 24-Float64 state block for the Neural-Causal Homeostatic Governor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NeuralCausalHomeostaticState {
+    pub slots: [f64; HOMEOSTATIC_STATE_LEN],
+}
+
+impl Default for NeuralCausalHomeostaticState {
+    fn default() -> Self {
+        let mut slots = [0.0f64; HOMEOSTATIC_STATE_LEN];
+        slots[0] = HOMEOSTATIC_MAGIC;
+        slots[1] = 2.20;
+        slots[2] = 0.55;
+        slots[3] = 1.15;
+        slots[7] = 0.35;
+        slots[8] = 0.32;
+        slots[9] = 0.24;
+        slots[10] = 0.45;
+        slots[11] = 0.18;
+        slots[12] = 0.68;
+        slots[13] = 0.22;
+        slots[22] = 0.04;
+        Self { slots }
+    }
+}
+
+impl NeuralCausalHomeostaticState {
+    pub fn ensure_initialized(&mut self) {
+        if self.slots[0] != HOMEOSTATIC_MAGIC {
+            *self = Self::default();
+        }
+    }
+}
+
+/// 100ms ahead predictive forecast & kernel preemption directive returned by the homeostatic governor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NeuralCausalHomeostaticForecast {
+    pub pred_contention_100ms: f64,
+    pub pred_mem_friction_100ms: f64,
+    pub pred_security_anomaly_100ms: f64,
+    pub homeostatic_control_u: f64,
+    pub eff_kp: f64,
+    pub eff_ki: f64,
+    pub eff_kd: f64,
+    pub causal_lead_ms: f64,
+    pub residual_mse_ema: f64,
+    pub ebpf_preempt_level: i32,
+    pub recommended_worker_scale: f64,
+    pub allostatic_setpoint: f64,
+    pub is_mojo_accelerated: bool,
+}
+
+impl NeuralCausalHomeostaticForecast {
+    pub fn from_metrics(m: &[f64; HOMEOSTATIC_METRICS_LEN], rc: i32, is_mojo_accelerated: bool) -> Self {
+        Self {
+            pred_contention_100ms: m[0],
+            pred_mem_friction_100ms: m[1],
+            pred_security_anomaly_100ms: m[2],
+            homeostatic_control_u: m[3],
+            eff_kp: m[4],
+            eff_ki: m[5],
+            eff_kd: m[6],
+            causal_lead_ms: m[7],
+            residual_mse_ema: m[8],
+            ebpf_preempt_level: rc,
+            recommended_worker_scale: m[10],
+            allostatic_setpoint: m[11],
+            is_mojo_accelerated,
+        }
+    }
 }
 
 /// Output of `hgb_mojo_predictive_hysteresis_step` (`0=CLOSED, 1=HALF_OPEN, 2=OPEN, 3=RECOVERY`).
@@ -3900,6 +4393,19 @@ mod tests {
             bridge.is_neural_accelerated(),
             "Expected neural GRU C-ABI exports in libhgb_mojo_governor.so"
         );
+
+        // Zero-syscall fast path verification over isolated [f64; 16] buffer
+        let mut pid_buf = [0.0f64; 16];
+        assert_eq!(bridge.pid_init_buffer(&mut pid_buf, 2.0, 0.5, 1.0), 0);
+        let fast_low = bridge.pid_hysteresis_step_buf(&mut pid_buf, 0.05, 0.1);
+        assert!(fast_low < 1.0);
+        assert_eq!(pid_buf[6] as i32, 0);
+        let t_fast = std::time::Instant::now();
+        for i in 0..10_000 {
+            let _ = bridge.pid_hysteresis_step_buf(&mut pid_buf, 0.02 * ((i % 5) as f64), 0.05);
+        }
+        let per_step_ns = t_fast.elapsed().as_nanos() / 10_000;
+        assert!(per_step_ns < 1_000, "zero-syscall FFI PID step exceeded 1us SLA: {per_step_ns}ns");
 
         let calm_window = [
             NeuralTelemetrySample {
@@ -4298,6 +4804,56 @@ mod tests {
                 assert!((mojo_state.mem_bias - rust_state.mem_bias).abs() < 1e-12);
                 assert!((mojo_state.updates_count - rust_state.updates_count).abs() < 1e-12);
             }
+        }
+    }
+
+    #[test]
+    fn test_neural_causal_homeostatic_100ms_preemption_and_parity() {
+        let mojo_bridge = MojoGovernorBridge::discover();
+        let rust_bridge = MojoGovernorBridge::fallback_only();
+
+        let mut rust_state = NeuralCausalHomeostaticState::default();
+        let mut mojo_state = NeuralCausalHomeostaticState::default();
+
+        // Calm baseline -> nominal homeostasis (level 0)
+        let calm = NeuralCausalTelemetryFrame::default();
+        let r0 = rust_bridge.neural_causal_homeostatic_step(&calm, 0.05, &mut rust_state);
+        assert_eq!(r0.ebpf_preempt_level, 0);
+        assert_eq!(r0.causal_lead_ms, 100.0);
+
+        if mojo_bridge.has_neural_causal_homeostatic() {
+            let m0 = mojo_bridge.neural_causal_homeostatic_step(&calm, 0.05, &mut mojo_state);
+            assert!(m0.is_mojo_accelerated);
+            assert_eq!(m0.ebpf_preempt_level, r0.ebpf_preempt_level);
+            assert!((m0.pred_contention_100ms - r0.pred_contention_100ms).abs() < 1e-9);
+            assert!((m0.pred_mem_friction_100ms - r0.pred_mem_friction_100ms).abs() < 1e-9);
+            assert!((m0.pred_security_anomaly_100ms - r0.pred_security_anomaly_100ms).abs() < 1e-9);
+            assert!((m0.homeostatic_control_u - r0.homeostatic_control_u).abs() < 1e-9);
+        }
+
+        // Rapid causal surge in memory friction + syscall anomaly -> triggers 100ms preemptive lock
+        let surge = NeuralCausalTelemetryFrame {
+            cpu_load_pct: 79.0,
+            mem_psi_pct: 74.0,
+            dmem_mb_s: 220.0,
+            syscall_rate_khz: 165.0,
+            syscall_anomaly_ratio: 0.85,
+            ipc_contention_ns: 3900.0,
+            thermal_c: 77.0,
+        };
+        let r1 = rust_bridge.neural_causal_homeostatic_step(&surge, 0.02, &mut rust_state);
+        assert!(r1.ebpf_preempt_level >= 2, "expected 100ms preemptive lock, got {:?}", r1);
+        assert!(r1.pred_security_anomaly_100ms > 0.70);
+        assert!(r1.eff_kp != 2.20, "expected Lyapunov gain self-optimization");
+
+        if mojo_bridge.has_neural_causal_homeostatic() {
+            let m1 = mojo_bridge.neural_causal_homeostatic_step(&surge, 0.02, &mut mojo_state);
+            assert_eq!(m1.ebpf_preempt_level, r1.ebpf_preempt_level);
+            assert!((m1.pred_contention_100ms - r1.pred_contention_100ms).abs() < 1e-9);
+            assert!((m1.pred_mem_friction_100ms - r1.pred_mem_friction_100ms).abs() < 1e-9);
+            assert!((m1.pred_security_anomaly_100ms - r1.pred_security_anomaly_100ms).abs() < 1e-9);
+            assert!((m1.homeostatic_control_u - r1.homeostatic_control_u).abs() < 1e-9);
+            assert!((m1.eff_kp - r1.eff_kp).abs() < 1e-9);
         }
     }
 }

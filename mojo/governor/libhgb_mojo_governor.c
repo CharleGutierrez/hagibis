@@ -30,6 +30,39 @@ static _Atomic double g_filtered_err = 0.0;
 static _Atomic double g_filtered_peak_temp = 0.0;
 static _Atomic int32_t g_thermal_prev_action = 0;
 static _Atomic double g_thermal_hyst_c = 2.5;
+static double g_bound_state_block[16] = {
+    1346980913.0, 2.0, 0.5, 1.0, 0.0, 0.0, 0.0, 0.01, 0.025, 0.0, 0.0, 0.0, 0.0, 2.5, 1346980914.0, 0.0
+};
+
+HGB_EXPORT int32_t hgb_mojo_pid_init_buffer(double* state_ptr, double kp, double ki, double kd) {
+    if (!state_ptr || (((uintptr_t)state_ptr) & 7u) != 0) {
+        return -1;
+    }
+    state_ptr[0] = 1346980913.0;
+    state_ptr[1] = (isfinite(kp) && kp > 0.0) ? kp : 2.0;
+    state_ptr[2] = (isfinite(ki) && ki >= 0.0) ? ki : 0.5;
+    state_ptr[3] = (isfinite(kd) && kd >= 0.0) ? kd : 1.0;
+    for (int i = 4; i <= 12; ++i) {
+        state_ptr[i] = 0.0;
+    }
+    state_ptr[7] = 0.01;
+    state_ptr[8] = 0.025;
+    state_ptr[13] = 2.5;
+    state_ptr[14] = 1346980914.0;
+    state_ptr[15] = 0.0;
+    return 0;
+}
+
+HGB_EXPORT double* hgb_mojo_pid_bind_shm(void) {
+    if (g_bound_state_block[14] != 1346980914.0) {
+        hgb_mojo_pid_init_buffer(g_bound_state_block, 2.0, 0.5, 1.0);
+    }
+    return g_bound_state_block;
+}
+
+HGB_EXPORT int32_t hgb_mojo_pid_unbind_shm(double* state_ptr) {
+    return state_ptr ? 0 : -1;
+}
 
 static inline double hgb_apply_deadband(double err, double deadband) {
     if (!isfinite(deadband) || deadband <= 0.0) {
@@ -371,6 +404,137 @@ HGB_EXPORT int hgb_mojo_governor_evaluate(
     return 0;
 }
 
+HGB_EXPORT double hgb_mojo_pid_hysteresis_step_at_ptr(
+    double* state_ptr,
+    double current_err,
+    double dt_s
+) {
+    if (!state_ptr || (((uintptr_t)state_ptr) & 7u) != 0) {
+        return 2.5;
+    }
+    if (state_ptr[0] != 1346980913.0 || state_ptr[14] != 1346980914.0) {
+        hgb_mojo_pid_init_buffer(state_ptr, 2.0, 0.5, 1.0);
+    }
+    if (!isfinite(current_err)) {
+        state_ptr[6] = 2.0;
+        return 2.5;
+    }
+    if (!isfinite(dt_s) || dt_s <= 0.0001) dt_s = 0.01;
+    else if (dt_s > 60.0) dt_s = 60.0;
+
+    double kp = state_ptr[1];
+    double ki = state_ptr[2];
+    double kd = state_ptr[3];
+    double integral = state_ptr[4];
+    double prev_err = state_ptr[5];
+    double cur_state = state_ptr[6];
+    double deadband = state_ptr[7];
+    double tau_s = state_ptr[8];
+    double prev_fd = state_ptr[9];
+
+    double eff_err = hgb_apply_deadband(current_err, deadband);
+    if (eff_err != 0.0) {
+        integral += eff_err * dt_s;
+        if (!isfinite(integral)) integral = 0.0;
+        if (integral > 10.0) integral = 10.0;
+        if (integral < -10.0) integral = -10.0;
+    }
+    double raw_deriv = (eff_err - prev_err) / dt_s;
+    double alpha = hgb_deriv_lpf_alpha(dt_s, tau_s);
+    double deriv = prev_fd + alpha * (raw_deriv - prev_fd);
+    double output = kp * eff_err + ki * integral + kd * deriv;
+    if (!isfinite(output)) {
+        state_ptr[6] = 2.0;
+        return 2.5;
+    }
+    state_ptr[4] = integral;
+    state_ptr[5] = eff_err;
+    state_ptr[9] = deriv;
+    state_ptr[10] = eff_err;
+
+    double mag = fabs(output);
+    int32_t next_s = (int32_t)cur_state;
+    if (next_s == 0) {
+        if (mag >= 2.5) next_s = 2;
+        else if (mag >= 1.0) next_s = 1;
+    } else if (next_s == 1) {
+        if (mag >= 2.5) next_s = 2;
+        else if (mag < 0.5) next_s = 0;
+    } else if (next_s == 2) {
+        if (mag < 1.5) next_s = 3;
+    } else {
+        if (mag < 0.5) next_s = 0;
+        else if (mag >= 2.5) next_s = 2;
+    }
+    state_ptr[6] = (double)next_s;
+    return output;
+}
+
+HGB_EXPORT int32_t hgb_mojo_thermal_protection_step_at_ptr(
+    double* state_ptr,
+    double cpu_temp_c,
+    double gpu_temp_c,
+    double mem_used_pct,
+    double thermal_warn_c,
+    double thermal_crit_c,
+    int32_t current_workers,
+    int32_t* out_action,
+    int32_t* out_max_freq_pct,
+    int32_t* out_target_workers
+) {
+    int32_t base_workers = (current_workers > 0) ? current_workers : 1;
+    if (!state_ptr || (((uintptr_t)state_ptr) & 7u) != 0 ||
+        !isfinite(cpu_temp_c) || !isfinite(gpu_temp_c) || !isfinite(mem_used_pct) ||
+        !isfinite(thermal_warn_c) || !isfinite(thermal_crit_c)) {
+        if (out_action) *out_action = 2;
+        if (out_max_freq_pct) *out_max_freq_pct = 50;
+        if (out_target_workers) *out_target_workers = 1;
+        return 2;
+    }
+    if (state_ptr[0] != 1346980913.0 || state_ptr[14] != 1346980914.0) {
+        hgb_mojo_pid_init_buffer(state_ptr, 2.0, 0.5, 1.0);
+    }
+
+    double warn_c = (thermal_warn_c >= 40.0) ? thermal_warn_c : 75.0;
+    double crit_c = (thermal_crit_c > warn_c + 2.0)
+                        ? thermal_crit_c
+                        : ((warn_c + 5.0 > 84.0) ? (warn_c + 5.0) : 84.0);
+    double peak_temp = (cpu_temp_c > gpu_temp_c) ? cpu_temp_c : gpu_temp_c;
+    double prev_filtered = state_ptr[11];
+    double filtered_temp = peak_temp;
+    if (isfinite(prev_filtered) && prev_filtered > 0.0) {
+        double t_alpha = (peak_temp >= crit_c + 2.0) ? 0.75 : 0.35;
+        filtered_temp = prev_filtered + t_alpha * (peak_temp - prev_filtered);
+    }
+    state_ptr[11] = filtered_temp;
+
+    int32_t prev_action = (int32_t)state_ptr[12];
+    double hyst_c = state_ptr[13];
+    if (!isfinite(hyst_c) || hyst_c < 0.0) hyst_c = 2.5;
+
+    int32_t action = 0;
+    int32_t max_freq_pct = 100;
+    int32_t target_workers = base_workers;
+
+    if (filtered_temp >= crit_c || mem_used_pct >= 92.0 ||
+        (prev_action == 2 && (filtered_temp >= (crit_c - hyst_c) || mem_used_pct >= 90.0))) {
+        action = 2;
+        max_freq_pct = 50;
+        target_workers = 1;
+    } else if (filtered_temp >= warn_c || mem_used_pct >= 85.0 ||
+               (prev_action >= 1 && (filtered_temp >= (warn_c - hyst_c) || mem_used_pct >= 82.0))) {
+        action = 1;
+        max_freq_pct = 75;
+        target_workers = (base_workers / 2 > 1) ? (base_workers / 2) : 1;
+    }
+    state_ptr[12] = (double)action;
+
+    if (out_action) *out_action = action;
+    if (out_max_freq_pct) *out_max_freq_pct = max_freq_pct;
+    if (out_target_workers) *out_target_workers = target_workers;
+    return action;
+}
+
 HGB_EXPORT int32_t hgb_mojo_thermal_protection_step(
     double cpu_temp_c,
     double gpu_temp_c,
@@ -429,4 +593,222 @@ HGB_EXPORT int32_t hgb_mojo_thermal_protection_step(
     if (out_max_freq_pct) *out_max_freq_pct = max_freq_pct;
     if (out_target_workers) *out_target_workers = target_workers;
     return action;
+}
+
+static inline double hgb_clamp_f64(double v, double lo, double hi) {
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+static inline double hgb_sigmoid_f64(double v) {
+    double c = hgb_clamp_f64(v, -40.0, 40.0);
+    return 1.0 / (1.0 + exp(-c));
+}
+
+HGB_EXPORT int32_t hgb_mojo_neural_causal_homeostatic_init(
+    double* state_ptr,
+    int32_t state_len
+) {
+    if (!state_ptr || (((uintptr_t)state_ptr) & 7u) != 0 || state_len < 24) {
+        return -1;
+    }
+    state_ptr[0] = 1313032243.0;
+    state_ptr[1] = 2.20;
+    state_ptr[2] = 0.55;
+    state_ptr[3] = 1.15;
+    state_ptr[4] = 0.0;
+    state_ptr[5] = 0.0;
+    state_ptr[6] = 0.0;
+    state_ptr[7] = 0.35;
+    state_ptr[8] = 0.32;
+    state_ptr[9] = 0.24;
+    state_ptr[10] = 0.45;
+    state_ptr[11] = 0.18;
+    state_ptr[12] = 0.68;
+    state_ptr[13] = 0.22;
+    for (int i = 14; i < 22; ++i) {
+        state_ptr[i] = 0.0;
+    }
+    state_ptr[22] = 0.04;
+    state_ptr[23] = 0.0;
+    return 0;
+}
+
+HGB_EXPORT int32_t hgb_mojo_neural_causal_homeostatic_step(
+    double cpu_load_pct,
+    double mem_psi_pct,
+    double dmem_mb_s,
+    double syscall_rate_khz,
+    double syscall_anomaly_ratio,
+    double ipc_contention_ns,
+    double thermal_c,
+    double dt_s,
+    double* in_out_state_ptr,
+    int32_t state_len,
+    double* out_metrics_ptr
+) {
+    if (!in_out_state_ptr || !out_metrics_ptr ||
+        (((uintptr_t)in_out_state_ptr) & 7u) != 0 ||
+        (((uintptr_t)out_metrics_ptr) & 7u) != 0 ||
+        state_len < 24) {
+        return -1;
+    }
+    if (in_out_state_ptr[0] != 1313032243.0) {
+        hgb_mojo_neural_causal_homeostatic_init(in_out_state_ptr, state_len);
+    }
+    if (!isfinite(cpu_load_pct) || !isfinite(mem_psi_pct) || !isfinite(dmem_mb_s) ||
+        !isfinite(syscall_rate_khz) || !isfinite(syscall_anomaly_ratio) ||
+        !isfinite(ipc_contention_ns) || !isfinite(thermal_c)) {
+        in_out_state_ptr[23] = 3.0;
+        out_metrics_ptr[0] = 1.0;
+        out_metrics_ptr[1] = 1.0;
+        out_metrics_ptr[2] = 1.0;
+        out_metrics_ptr[3] = 10.0;
+        out_metrics_ptr[4] = in_out_state_ptr[1];
+        out_metrics_ptr[5] = in_out_state_ptr[2];
+        out_metrics_ptr[6] = in_out_state_ptr[3];
+        out_metrics_ptr[7] = 100.0;
+        out_metrics_ptr[8] = in_out_state_ptr[20];
+        out_metrics_ptr[9] = 3.0;
+        out_metrics_ptr[10] = 0.25;
+        out_metrics_ptr[11] = 0.15;
+        return 3;
+    }
+
+    double dt = isfinite(dt_s) ? hgb_clamp_f64(dt_s, 0.001, 1.0) : 0.01;
+    double cpu_norm = hgb_clamp_f64(cpu_load_pct / 100.0, 0.0, 1.5);
+    double mem_norm = hgb_clamp_f64(mem_psi_pct / 100.0, 0.0, 1.5);
+    double alloc_norm = hgb_clamp_f64(dmem_mb_s / 256.0, -1.0, 2.0);
+    double sys_norm = hgb_clamp_f64(syscall_rate_khz / 150.0, 0.0, 2.0);
+    double anom_norm = hgb_clamp_f64(syscall_anomaly_ratio, 0.0, 1.5);
+    double ipc_norm = hgb_clamp_f64(ipc_contention_ns / 5000.0, 0.0, 2.0);
+    double therm_norm = hgb_clamp_f64((thermal_c - 65.0) / 25.0, 0.0, 1.5);
+
+    double kp = in_out_state_ptr[1];
+    double ki = in_out_state_ptr[2];
+    double kd = in_out_state_ptr[3];
+    double integral = in_out_state_ptr[4];
+    double prev_err = in_out_state_ptr[5];
+    double prev_fd = in_out_state_ptr[6];
+    double w_ipc_cpu = in_out_state_ptr[8];
+    double w_sys_cpu = in_out_state_ptr[9];
+    double w_alloc_mem = in_out_state_ptr[10];
+    double w_sys_mem = in_out_state_ptr[11];
+    double w_anom_sec = in_out_state_ptr[12];
+    double w_mem_sec = in_out_state_ptr[13];
+    double prev_cpu = in_out_state_ptr[14];
+    double prev_mem = in_out_state_ptr[15];
+    double prev_sys = in_out_state_ptr[16];
+    double prev_p_cont = in_out_state_ptr[17];
+    double prev_p_mem = in_out_state_ptr[18];
+    double prev_p_sec = in_out_state_ptr[19];
+    double mse_ema = in_out_state_ptr[20];
+    double steps = in_out_state_ptr[21];
+    double lr = hgb_clamp_f64(in_out_state_ptr[22], 0.005, 0.20);
+
+    double pos_alloc = alloc_norm > 0.0 ? alloc_norm : 0.0;
+    if (steps >= 1.0) {
+        double actual_cont = hgb_clamp_f64(0.65 * cpu_norm + 0.35 * ipc_norm, 0.0, 1.0);
+        double actual_mem = hgb_clamp_f64(0.70 * mem_norm + 0.30 * pos_alloc, 0.0, 1.0);
+        double sys_excess = (sys_norm - 0.8 > 0.0) ? (sys_norm - 0.8) : 0.0;
+        double actual_sec = hgb_clamp_f64(0.80 * anom_norm + 0.20 * sys_excess, 0.0, 1.0);
+
+        double e_cont = actual_cont - prev_p_cont;
+        double e_mem = actual_mem - prev_p_mem;
+        double e_sec = actual_sec - prev_p_sec;
+        double step_mse = (e_cont * e_cont + e_mem * e_mem + e_sec * e_sec) / 3.0;
+        mse_ema = (steps < 1.5) ? step_mse : (0.85 * mse_ema + 0.15 * step_mse);
+
+        w_ipc_cpu = hgb_clamp_f64(w_ipc_cpu + lr * e_cont * ipc_norm, 0.05, 1.25);
+        w_sys_cpu = hgb_clamp_f64(w_sys_cpu + lr * e_cont * prev_sys, 0.05, 1.25);
+        w_alloc_mem = hgb_clamp_f64(w_alloc_mem + lr * e_mem * pos_alloc, 0.05, 1.25);
+        w_sys_mem = hgb_clamp_f64(w_sys_mem + lr * e_mem * prev_sys, 0.02, 1.00);
+        w_anom_sec = hgb_clamp_f64(w_anom_sec + lr * e_sec * anom_norm, 0.10, 1.50);
+        w_mem_sec = hgb_clamp_f64(w_mem_sec + lr * e_sec * prev_mem, 0.02, 1.00);
+    }
+
+    double d_cpu = 0.0;
+    double d_mem = 0.0;
+    double d_sys = 0.0;
+    if (steps >= 1.0) {
+        d_cpu = hgb_clamp_f64((cpu_norm - prev_cpu) / dt, -5.0, 5.0);
+        d_mem = hgb_clamp_f64((mem_norm - prev_mem) / dt, -5.0, 5.0);
+        d_sys = hgb_clamp_f64((sys_norm - prev_sys) / dt, -8.0, 8.0);
+    }
+
+    double z_cont = 3.4 * (cpu_norm + 0.100 * d_cpu + w_ipc_cpu * ipc_norm + w_sys_cpu * sys_norm + 0.15 * therm_norm - 0.55);
+    double pred_cont_100ms = hgb_sigmoid_f64(z_cont);
+
+    double z_mem = 3.6 * (mem_norm + 0.100 * d_mem + w_alloc_mem * pos_alloc + w_sys_mem * sys_norm - 0.50);
+    double pred_mem_100ms = hgb_sigmoid_f64(z_mem);
+
+    double pos_d_sys = d_sys > 0.0 ? d_sys : 0.0;
+    double mem_excess = (pred_mem_100ms - 0.4 > 0.0) ? (pred_mem_100ms - 0.4) : 0.0;
+    double sys_mid_ex = (sys_norm - 0.6 > 0.0) ? (sys_norm - 0.6) : 0.0;
+    double z_sec = 4.2 * (w_anom_sec * anom_norm + 0.100 * pos_d_sys + w_mem_sec * mem_excess + 0.25 * sys_mid_ex - 0.42);
+    double pred_sec_100ms = hgb_sigmoid_f64(z_sec);
+
+    double composite_load = 0.38 * pred_cont_100ms + 0.34 * pred_mem_100ms + 0.28 * pred_sec_100ms;
+    double allostatic_sp = hgb_clamp_f64(0.35 - 0.10 * therm_norm - 0.12 * pred_sec_100ms, 0.15, 0.45);
+    double err = composite_load - allostatic_sp;
+
+    double alpha = dt / (0.025 + dt);
+    double raw_d = (err - prev_err) / dt;
+    double filt_d = prev_fd + alpha * (raw_d - prev_fd);
+    integral = hgb_clamp_f64(integral + err * dt, -6.0, 6.0);
+
+    double gain_lr = 0.08 * dt;
+    kp = hgb_clamp_f64(kp + gain_lr * err * fabs(err) - 0.01 * dt * (kp - 2.20), 0.50, 6.50);
+    ki = hgb_clamp_f64(ki + 0.5 * gain_lr * err * integral - 0.01 * dt * (ki - 0.55), 0.10, 2.50);
+    kd = hgb_clamp_f64(kd + 0.4 * gain_lr * fabs(filt_d) * fabs(err) - 0.01 * dt * (kd - 1.15), 0.20, 3.50);
+
+    double control_u = hgb_clamp_f64(kp * err + ki * integral + kd * filt_d, -10.0, 10.0);
+
+    int32_t preempt_level = 0;
+    if (pred_sec_100ms >= 0.78 || composite_load >= 0.85) {
+        preempt_level = 3;
+    } else if (pred_cont_100ms >= 0.68 || pred_mem_100ms >= 0.68 || pred_sec_100ms >= 0.55 || control_u >= 1.20) {
+        preempt_level = 2;
+    } else if (composite_load >= 0.45 || control_u >= 0.45) {
+        preempt_level = 1;
+    }
+
+    double worker_scale = hgb_clamp_f64(1.25 - 0.35 * control_u, 0.25, 2.0);
+
+    in_out_state_ptr[1] = kp;
+    in_out_state_ptr[2] = ki;
+    in_out_state_ptr[3] = kd;
+    in_out_state_ptr[4] = integral;
+    in_out_state_ptr[5] = err;
+    in_out_state_ptr[6] = filt_d;
+    in_out_state_ptr[7] = allostatic_sp;
+    in_out_state_ptr[8] = w_ipc_cpu;
+    in_out_state_ptr[9] = w_sys_cpu;
+    in_out_state_ptr[10] = w_alloc_mem;
+    in_out_state_ptr[11] = w_sys_mem;
+    in_out_state_ptr[12] = w_anom_sec;
+    in_out_state_ptr[13] = w_mem_sec;
+    in_out_state_ptr[14] = cpu_norm;
+    in_out_state_ptr[15] = mem_norm;
+    in_out_state_ptr[16] = sys_norm;
+    in_out_state_ptr[17] = pred_cont_100ms;
+    in_out_state_ptr[18] = pred_mem_100ms;
+    in_out_state_ptr[19] = pred_sec_100ms;
+    in_out_state_ptr[20] = mse_ema;
+    in_out_state_ptr[21] = steps + 1.0;
+    in_out_state_ptr[22] = lr;
+    in_out_state_ptr[23] = (double)preempt_level;
+
+    out_metrics_ptr[0] = pred_cont_100ms;
+    out_metrics_ptr[1] = pred_mem_100ms;
+    out_metrics_ptr[2] = pred_sec_100ms;
+    out_metrics_ptr[3] = control_u;
+    out_metrics_ptr[4] = kp;
+    out_metrics_ptr[5] = ki;
+    out_metrics_ptr[6] = kd;
+    out_metrics_ptr[7] = 100.0;
+    out_metrics_ptr[8] = mse_ema;
+    out_metrics_ptr[9] = (double)preempt_level;
+    out_metrics_ptr[10] = worker_scale;
+    out_metrics_ptr[11] = allostatic_sp;
+    return preempt_level;
 }

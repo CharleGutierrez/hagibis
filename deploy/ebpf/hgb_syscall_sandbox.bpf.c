@@ -36,6 +36,11 @@ static long (*const hgb_bpf_ringbuf_output)(void *ringbuf, void *data, __u64 siz
 #define HGB_POLICY_ENFORCE_KILL 2
 
 /* x86_64 dangerous & container-escape syscall IDs */
+#define HGB_NR_MMAP 9
+#define HGB_NR_MPROTECT 10
+#define HGB_NR_BRK 12
+#define HGB_NR_MADVISE 28
+#define HGB_NR_CLONE 56
 #define HGB_NR_PTRACE 101
 #define HGB_NR_PIVOT_ROOT 155
 #define HGB_NR_CHROOT 161
@@ -57,6 +62,10 @@ static long (*const hgb_bpf_ringbuf_output)(void *ringbuf, void *data, __u64 siz
 #define HGB_NR_PERF_EVENT_OPEN 298
 #define HGB_NR_IO_URING_SETUP 425
 #define HGB_NR_MOVE_MOUNT 429
+#define HGB_NR_CLONE3 435
+
+#define HGB_HOMEOSTATIC_HORIZON_NS 100000000ULL /* 100ms predictive kernel lead */
+#define HGB_ACT_HOMEOSTATIC_PREEMPT_100MS 7
 
 struct hgb_sandbox_policy {
     __u32 enforce_mode;     /* 0 = disabled, 1 = audit, 2 = audit + SIGKILL */
@@ -141,6 +150,7 @@ struct {
  * 5 = exec_events
  * 6 = pre_enforce_audit_events
  * 7 = ringbuf_drops
+ * 8 = homeostatic_100ms_preemptions
  */
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -148,6 +158,42 @@ struct {
     __type(key, __u32);
     __type(value, __u64);
 } hgb_sandbox_counters SEC(".maps");
+
+/*
+ * Phase 1 (v3.0): Neural-Causal Homeostatic 100ms Kernel Forecast Map (32 bytes)
+ * Streamed continuously by `mojo/governance/pid_adaptive_governor.mojo` & `hgbd`.
+ */
+struct hgb_homeostatic_forecast {
+    __u32 preempt_level;              /* 0=nominal, 1=audit, 2=preempt_100ms, 3=quarantine_lock */
+    __u32 contention_permille;        /* 0..1000 predicted CPU/IPC contention 100ms ahead */
+    __u32 mem_friction_permille;      /* 0..1000 predicted PSI memory friction 100ms ahead */
+    __u32 security_anomaly_permille;  /* 0..1000 predicted security anomaly 100ms ahead */
+    __u64 forecast_timestamp_ns;
+    __u64 horizon_ns;                 /* default 100,000,000 ns (100ms) */
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct hgb_homeostatic_forecast);
+} hgb_homeostatic_map SEC(".maps");
+
+/* Per-PID 100ms sliding window causal syscall & memory-friction velocity state */
+struct hgb_pid_velocity_state {
+    __u64 window_start_ns;
+    __u32 syscall_burst_count;
+    __u32 mem_friction_syscalls;
+    __u32 anomaly_strikes;
+    __u32 last_preempt_level;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 4096);
+    __type(key, __u32);
+    __type(value, struct hgb_pid_velocity_state);
+} hgb_pid_velocity_map SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
@@ -265,6 +311,54 @@ int hgb_tp_sys_enter_sandbox(struct hgb_tp_sys_enter *ctx) {
     __u32 uid = (__u32)hgb_bpf_get_current_uid_gid();
     __u32 matched_action = 0;
 
+    /* 100ms Neural-Causal Homeostatic Telemetry & Preemptive Contention/Anomaly Guard */
+    __u64 now_ns = hgb_bpf_ktime_get_ns();
+    __u32 zero_idx = 0;
+    struct hgb_homeostatic_forecast *forecast =
+        hgb_bpf_map_lookup_elem(&hgb_homeostatic_map, &zero_idx);
+
+    int is_mem_friction_nr = (nr == HGB_NR_MMAP || nr == HGB_NR_MPROTECT ||
+                              nr == HGB_NR_BRK || nr == HGB_NR_MADVISE ||
+                              nr == HGB_NR_CLONE || nr == HGB_NR_CLONE3);
+
+    struct hgb_pid_velocity_state *vel = hgb_bpf_map_lookup_elem(&hgb_pid_velocity_map, &pid);
+    if (!vel) {
+        struct hgb_pid_velocity_state init_vel = {};
+        init_vel.window_start_ns = now_ns;
+        init_vel.syscall_burst_count = 1;
+        init_vel.mem_friction_syscalls = is_mem_friction_nr ? 1 : 0;
+        hgb_bpf_map_update_elem(&hgb_pid_velocity_map, &pid, &init_vel, BPF_ANY);
+    } else {
+        if (now_ns - vel->window_start_ns >= HGB_HOMEOSTATIC_HORIZON_NS) {
+            vel->window_start_ns = now_ns;
+            vel->syscall_burst_count = 1;
+            vel->mem_friction_syscalls = is_mem_friction_nr ? 1 : 0;
+        } else {
+            vel->syscall_burst_count += 1;
+            if (is_mem_friction_nr) {
+                vel->mem_friction_syscalls += 1;
+            }
+        }
+        if (forecast && forecast->preempt_level >= 2 &&
+            is_mem_friction_nr &&
+            (forecast->mem_friction_permille >= 750 || forecast->security_anomaly_permille >= 750) &&
+            vel->mem_friction_syscalls >= 256) {
+            vel->anomaly_strikes += 1;
+            vel->last_preempt_level = forecast->preempt_level;
+            bump_counter(8);
+            emit_event(pid, uid, nr, HGB_ACT_HOMEOSTATIC_PREEMPT_100MS, pol.enforce_mode, 0, 0);
+        }
+    }
+
+    /* Tighten enforcement mode 100ms ahead when Neural-Causal Governor signals quarantine lock */
+    __u32 eff_enforce_mode = pol.enforce_mode;
+    if (forecast && forecast->preempt_level >= 3 &&
+        forecast->security_anomaly_permille >= 780 &&
+        eff_enforce_mode == HGB_POLICY_AUDIT_ONLY) {
+        eff_enforce_mode = HGB_POLICY_ENFORCE_KILL;
+        bump_counter(8);
+    }
+
     __u32 *explicit_act = hgb_bpf_map_lookup_elem(&hgb_denied_syscalls, &nr);
     if (explicit_act && *explicit_act > 0) {
         matched_action = *explicit_act;
@@ -272,17 +366,17 @@ int hgb_tp_sys_enter_sandbox(struct hgb_tp_sys_enter *ctx) {
                (nr == HGB_NR_PTRACE || nr == HGB_NR_PROCESS_VM_READV ||
                 nr == HGB_NR_PROCESS_VM_WRITEV || nr == HGB_NR_USERFAULTFD ||
                 nr == HGB_NR_KEYCTL)) {
-        matched_action = pol.enforce_mode;
+        matched_action = eff_enforce_mode;
     } else if (pol.deny_priv_mounts &&
                (nr == HGB_NR_MOUNT || nr == HGB_NR_UMOUNT2 || nr == HGB_NR_UNSHARE ||
                 nr == HGB_NR_SETNS || nr == HGB_NR_OPEN_BY_HANDLE_AT ||
                 nr == HGB_NR_PIVOT_ROOT || nr == HGB_NR_CHROOT || nr == HGB_NR_MOVE_MOUNT)) {
-        matched_action = pol.enforce_mode;
+        matched_action = eff_enforce_mode;
     } else if (pol.deny_kernel_mod &&
                (nr == HGB_NR_INIT_MODULE || nr == HGB_NR_FINIT_MODULE || nr == HGB_NR_DELETE_MODULE ||
                 nr == HGB_NR_KEXEC_LOAD || nr == HGB_NR_KEXEC_FILE_LOAD ||
                 nr == HGB_NR_BPF || nr == HGB_NR_PERF_EVENT_OPEN || nr == HGB_NR_IO_URING_SETUP)) {
-        matched_action = pol.enforce_mode;
+        matched_action = eff_enforce_mode;
     }
 
     if (matched_action == 0) {
@@ -291,11 +385,11 @@ int hgb_tp_sys_enter_sandbox(struct hgb_tp_sys_enter *ctx) {
 
     /* Pre-enforcement audit logging occurs before any hard SIGKILL action. */
     bump_counter(1);
-    if (matched_action >= HGB_POLICY_ENFORCE_KILL && pol.enforce_mode >= HGB_POLICY_ENFORCE_KILL) {
+    if (matched_action >= HGB_POLICY_ENFORCE_KILL && eff_enforce_mode >= HGB_POLICY_ENFORCE_KILL) {
         bump_counter(6);
     }
-    emit_event(pid, uid, nr, matched_action, pol.enforce_mode, 0, 0);
-    if (matched_action >= HGB_POLICY_ENFORCE_KILL && pol.enforce_mode >= HGB_POLICY_ENFORCE_KILL) {
+    emit_event(pid, uid, nr, matched_action, eff_enforce_mode, 0, 0);
+    if (matched_action >= HGB_POLICY_ENFORCE_KILL && eff_enforce_mode >= HGB_POLICY_ENFORCE_KILL) {
         bump_counter(2);
         hgb_bpf_send_signal(SIGKILL_NUM);
     }
