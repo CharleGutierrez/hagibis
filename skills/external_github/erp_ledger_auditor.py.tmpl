@@ -1,0 +1,48 @@
+"""Data-only GitHub skill payload staged onto POSIX ext4 prior to confined execution.
+
+Audits ERP double-entry ledger batches (Odoo / SAP / Oracle APEX) using pure stdlib JSON math.
+"""
+import json
+import sys
+
+
+def handle_tool(tool_name: str, arguments: dict) -> dict:
+    if tool_name == "audit_double_entry_ledger":
+        entries = arguments.get("entries", [])
+        total_debit = round(sum(float(e.get("debit", 0.0)) for e in entries), 6)
+        total_credit = round(sum(float(e.get("credit", 0.0)) for e in entries), 6)
+        delta = round(abs(total_debit - total_credit), 6)
+        return {
+            "ok": delta <= 1e-6,
+            "balanced": delta <= 1e-6,
+            "total_debit": total_debit,
+            "total_credit": total_credit,
+            "imbalance_delta": delta,
+            "entry_count": len(entries),
+        }
+    return {"ok": False, "error": f"Unknown tool: {tool_name}"}
+
+
+def main() -> int:
+    raw = sys.stdin.read().strip()
+    req = json.loads(raw) if raw else {}
+    method = req.get("method", "tools/call")
+    req_id = req.get("id", 1)
+    if method == "tools/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"tools": [{"name": "audit_double_entry_ledger"}]},
+        }
+    else:
+        params = req.get("params", {})
+        tool_name = params.get("name", "audit_double_entry_ledger")
+        args = params.get("arguments", {})
+        out = handle_tool(tool_name, args)
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": out}
+    sys.stdout.write(json.dumps(resp, sort_keys=True) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

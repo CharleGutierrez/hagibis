@@ -1,0 +1,153 @@
+{
+  "schema_version": "3.0.0",
+  "vfat_safe_storage": true,
+  "ext4_staging_root": "/var/tmp/hagibis-skill-sandbox",
+  "max_concurrency_default": 6,
+  "skills": [
+    {
+      "skill_id": "github-erp-ledger-auditor",
+      "version": "1.2.0",
+      "source_repo": "https://github.com/hagibis-skills/erp-ledger-auditor-mcp",
+      "commit_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+      "manifest_sha256": "52d7ad7e4f5541c78a8aacdb6da5ffeff1199c1e132b72630628d7251c4e97ae",
+      "runtime_kind": "mcp_stdio",
+      "entrypoint_relpath": "skills/external_github/erp_ledger_auditor.py.tmpl",
+      "prompt_template_relpath": null,
+      "required_capabilities": [
+        "erp:read",
+        "ontology:verify",
+        "sandbox:ext4_stage"
+      ],
+      "enterprise_bus_topics": [
+        "erp.audit.ledger_verified",
+        "erp.odoo.reconcile",
+        "erp.sap_s4hana.reconcile"
+      ],
+      "sandbox_policy": {
+        "tier": "ext4_seccomp_ebpf",
+        "timeout_secs": 10,
+        "max_memory_mb": 256,
+        "enforce_seccomp": true,
+        "ebpf_mode": "enforce_eperm",
+        "allow_network": false,
+        "allowed_hosts": [],
+        "stage_to_ext4": true
+      },
+      "tools": [
+        {
+          "name": "audit_double_entry_ledger",
+          "description": "Audits Odoo, SAP S/4HANA, and Oracle APEX double-entry invoice ledger lines for exact debit/credit balance conservation before commitment.",
+          "inputSchema": {
+            "type": "object",
+            "required": ["entries"],
+            "properties": {
+              "entries": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["account_code", "debit", "credit"],
+                  "properties": {
+                    "account_code": { "type": "string" },
+                    "debit": { "type": "number", "minimum": 0 },
+                    "credit": { "type": "number", "minimum": 0 }
+                  }
+                }
+              }
+            }
+          },
+          "routing_tags": ["erp", "odoo", "sap", "invoice", "ledger", "double_entry", "audit"],
+          "estimated_latency_ms": 12.0,
+          "idempotent": true
+        }
+      ]
+    },
+    {
+      "skill_id": "github-code-ast-sanitizer",
+      "version": "2.0.1",
+      "source_repo": "https://github.com/hagibis-skills/code-ast-sanitizer-mcp",
+      "commit_sha": "f0e1d2c3b4a5968778695a4b3c2d1e0f9a8b7c6d",
+      "manifest_sha256": "3e5774f441c3b2c89de709526d967785b22d0a08b3a6bb9d38c3bc39cd762ef9",
+      "runtime_kind": "mcp_stdio",
+      "entrypoint_relpath": "skills/external_github/code_ast_sanitizer_mcp.py.tmpl",
+      "prompt_template_relpath": null,
+      "required_capabilities": [
+        "code:ast_analyze",
+        "sandbox:ext4_stage"
+      ],
+      "enterprise_bus_topics": [
+        "skill.code_audit.ast_checked"
+      ],
+      "sandbox_policy": {
+        "tier": "ext4_seccomp_ebpf",
+        "timeout_secs": 10,
+        "max_memory_mb": 256,
+        "enforce_seccomp": true,
+        "ebpf_mode": "enforce_eperm",
+        "allow_network": false,
+        "allowed_hosts": [],
+        "stage_to_ext4": true
+      },
+      "tools": [
+        {
+          "name": "audit_python_ast_safety",
+          "description": "Parses external GitHub Python skill scripts into an AST to detect unsafe eval/exec/dynamic import patterns before sandbox staging.",
+          "inputSchema": {
+            "type": "object",
+            "required": ["source_code"],
+            "properties": {
+              "source_code": { "type": "string", "maxLength": 131072 }
+            }
+          },
+          "routing_tags": ["ast", "python", "security", "sanitize", "code_audit", "mcp"],
+          "estimated_latency_ms": 18.0,
+          "idempotent": true
+        }
+      ]
+    },
+    {
+      "skill_id": "github-office365-compliance-mcp",
+      "version": "1.1.0",
+      "source_repo": "https://github.com/hagibis-skills/office365-compliance-mcp",
+      "commit_sha": "11223344556677889900aabbccddeeff00112233",
+      "manifest_sha256": "99887766554433221100ffeeddccbbaa99887766554433221100ffeeddccbbaa",
+      "runtime_kind": "mcp_http_sse",
+      "entrypoint_relpath": "skills/external_github/office365_compliance_manifest.json",
+      "prompt_template_relpath": null,
+      "required_capabilities": [
+        "office365:read",
+        "compliance:verify",
+        "net:allowlisted_http"
+      ],
+      "enterprise_bus_topics": [
+        "office365.compliance.verified"
+      ],
+      "sandbox_policy": {
+        "tier": "wasm_component",
+        "timeout_secs": 15,
+        "max_memory_mb": 256,
+        "enforce_seccomp": true,
+        "ebpf_mode": "enforce_eperm",
+        "allow_network": true,
+        "allowed_hosts": ["127.0.0.1", "localhost"],
+        "stage_to_ext4": false
+      },
+      "tools": [
+        {
+          "name": "verify_office365_board_approval",
+          "description": "Cross-checks Microsoft Office 365 Word/Excel board approval documents against enterprise ERP invoice references over SSRF-guarded MCP HTTP.",
+          "inputSchema": {
+            "type": "object",
+            "required": ["document_id", "invoice_id"],
+            "properties": {
+              "document_id": { "type": "string" },
+              "invoice_id": { "type": "string" }
+            }
+          },
+          "routing_tags": ["office365", "word", "excel", "compliance", "approval", "mcp"],
+          "estimated_latency_ms": 35.0,
+          "idempotent": true
+        }
+      ]
+    }
+  ]
+}

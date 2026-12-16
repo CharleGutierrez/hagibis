@@ -197,6 +197,14 @@ pub use holographic_spiffe_mesh::{
     DEFAULT_SPIFFE_TRUST_DOMAIN,
 };
 
+pub mod external_skill_router;
+pub use external_skill_router::{
+    ExternalMcpToolSpec, ExternalSkillDescriptor, ExternalSkillMeshRouter,
+    ExternalSkillRegistryDocument, ExternalSkillRuntimeKind, HagibisLlmToolSchema,
+    MeshSkillRouteDecision, SkillConcurrencyDecision, SkillInvocationTelemetry,
+    SkillSandboxPolicy, DEFAULT_EXT4_STAGING_ROOT, EXTERNAL_SKILL_SCHEMA_VERSION,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

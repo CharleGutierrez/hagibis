@@ -1,0 +1,39 @@
+"""Data-only GitHub MCP stdio skill payload staged onto ext4 for static AST & security checks."""
+import ast
+import json
+import sys
+
+
+def audit_python_source(source: str) -> dict:
+    tree = ast.parse(source)
+    imports = []
+    calls = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imports.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imports.append(node.module)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            calls.append(node.func.id)
+    risky_calls = sorted({c for c in calls if c in ("eval", "exec", "compile", "__import__")})
+    return {
+        "ok": len(risky_calls) == 0,
+        "imports": sorted(set(imports)),
+        "risky_calls": risky_calls,
+        "ast_node_count": sum(1 for _ in ast.walk(tree)),
+    }
+
+
+def main() -> int:
+    raw = sys.stdin.read().strip()
+    req = json.loads(raw) if raw else {}
+    req_id = req.get("id", 1)
+    params = req.get("params", {})
+    args = params.get("arguments", {})
+    result = audit_python_source(str(args.get("source_code", "")))
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}, sort_keys=True) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
