@@ -133,6 +133,27 @@ class TestTop10OssOfficeIntegration(unittest.TestCase):
                     self.assertTrue(
                         any(c["path"].endswith("/otel/oss-office-events") for c in captured)
                     )
+
+                    # Verify Phase 2 v5.0 direct zero-copy OSS Office -> HGBCOG03 cognitive tensor fabric -> Mojo NPU
+                    doc_obj = coord.registry.driver("onlyoffice").load(
+                        document_id="oss-cog-fabric-01",
+                        filename="kpi.xlsx",
+                        raw_bytes=b"Node,P99\nalpha,4.1\nbeta,5.2",
+                        source_format="xlsx",
+                    )
+                    prototypes = [
+                        [1.0 if i == 0 else 0.0 for i in range(16)],
+                        [0.25 for _ in range(16)],
+                    ]
+                    stream_rep = coord.arrow_mojo.stream_document_to_cognitive_fabric(
+                        doc_obj,
+                        base / "oss_cognitive_fabric.shm",
+                        prototypes=prototypes,
+                        cpu_temp_c=54.0,
+                    )
+                    self.assertEqual(stream_rep["fabric_magic"], "HGBCOG03")
+                    self.assertGreaterEqual(len(stream_rep["slots_written"]), 1)
+                    self.assertEqual(len(stream_rep["routed_receipts"]), len(stream_rep["slots_written"]))
                 finally:
                     coord.close()
         finally:

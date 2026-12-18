@@ -31,8 +31,9 @@ pub use zeroslop_mutation_cache::{
     DEFAULT_SIMILARITY_THRESHOLD, ZEROSLOP_LANCE_PARTITION, ZEROSLOP_VECTOR_DIM,
 };
 pub use autopoietic_self_compiler::{
-    AutopoieticCycleReceipt, AutopoieticExecutionProfile, AutopoieticMutationPlan,
-    AutopoieticMutationStrategy, AutopoieticSelfCompiler, HotSwappedGeneration,
+    AstWeightMutationReceipt, AutopoieticCycleReceipt, AutopoieticExecutionProfile,
+    AutopoieticMutationPlan, AutopoieticMutationStrategy, AutopoieticSelfCompiler,
+    HotSwappedGeneration,
 };
 pub use intent_to_wit_compiler::{
     locate_mojo_binary, locate_zig_binary, verify_wit_source, CompiledIntentArtifact,

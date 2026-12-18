@@ -1266,3 +1266,103 @@ def hgb_mojo_autopoietic_profile_to_ast_mutation(
     out_target_tier[unsafe_offset=0] = tier
     out_confidence_score[unsafe_offset=0] = confidence
     return strategy
+
+
+@export("hgb_mojo_ast_weights_mutate_online")
+def hgb_mojo_ast_weights_mutate_online(
+    quantized_weights: Pointer[Int8, MutOrigin],
+    scales: Pointer[Float32, MutOrigin],
+    num_patterns: Int32,
+    dim: Int32,
+    target_pattern_idx: Int32,
+    feedback_embedding: Pointer[Float32, ImmOrigin],
+    reward_signal: Float32,
+    learning_rate: Float32,
+    out_new_checksum: Pointer[UInt64, MutOrigin],
+) abi("C") -> Int32:
+    """Autopoietically mutates an INT8 AST weight pattern row in-place via reward-guided
+    online Hebbian update and re-seals the tensor with a deterministic FNV-1a checksum."""
+    var np = Int(num_patterns)
+    var d = Int(dim)
+    var pidx = Int(target_pattern_idx)
+    if (
+        Int(quantized_weights) == 0
+        or Int(scales) == 0
+        or Int(feedback_embedding) == 0
+        or np <= 0
+        or d <= 0
+        or pidx < 0
+        or pidx >= np
+    ):
+        return -1
+
+    var lr = learning_rate
+    if (lr - lr) != Float32(0.0) or lr <= Float32(0.0):
+        lr = Float32(0.15)
+    elif lr > Float32(0.75):
+        lr = Float32(0.75)
+
+    var rew = reward_signal
+    if (rew - rew) != Float32(0.0):
+        return -2
+    if rew > Float32(2.0):
+        rew = Float32(2.0)
+    elif rew < Float32(-2.0):
+        rew = Float32(-2.0)
+
+    var row_off = pidx * d
+    var cur_scale = scales[unsafe_offset=pidx]
+    if cur_scale < Float32(1e-6) or (cur_scale - cur_scale) != Float32(0.0):
+        cur_scale = Float32(1.0 / 127.0)
+
+    var step_gain = lr * rew
+    var max_abs: Float32 = Float32(1e-6)
+    for j in range(d):
+        var w_f32 = Float32(Int(quantized_weights[unsafe_offset=row_off + j])) * cur_scale
+        var fb = feedback_embedding[unsafe_offset=j]
+        if (fb - fb) != Float32(0.0):
+            fb = Float32(0.0)
+        var updated = w_f32 + step_gain * (fb - w_f32)
+        var a = updated if updated >= Float32(0.0) else -updated
+        if a > max_abs:
+            max_abs = a
+
+    var new_scale = max_abs / Float32(127.0)
+    if new_scale < Float32(1e-6):
+        new_scale = Float32(1e-6)
+    var inv_new_scale = Float32(1.0) / new_scale
+
+    var mutated_elements: Int32 = 0
+    for j in range(d):
+        var old_q = quantized_weights[unsafe_offset=row_off + j]
+        var w_f32 = Float32(Int(old_q)) * cur_scale
+        var fb = feedback_embedding[unsafe_offset=j]
+        if (fb - fb) != Float32(0.0):
+            fb = Float32(0.0)
+        var updated = w_f32 + step_gain * (fb - w_f32)
+        var scaled = updated * inv_new_scale
+        var q_int: Int
+        if scaled >= Float32(127.0):
+            q_int = 127
+        elif scaled <= Float32(-127.0):
+            q_int = -127
+        elif scaled >= Float32(0.0):
+            q_int = Int(scaled + Float32(0.5))
+        else:
+            q_int = Int(scaled - Float32(0.5))
+        var new_q = Int8(q_int)
+        if new_q != old_q:
+            mutated_elements += 1
+        quantized_weights[unsafe_offset=row_off + j] = new_q
+
+    scales[unsafe_offset=pidx] = new_scale
+
+    # Recompute FNV-1a 64-bit checksum across all quantized AST weights
+    var h: UInt64 = 14695981039346656037
+    var total_elems = np * d
+    for i in range(total_elems):
+        var b = UInt64(UInt8(quantized_weights[unsafe_offset=i]))
+        h = (h ^ b) * UInt64(1099511628211)
+    if Int(out_new_checksum) != 0:
+        out_new_checksum[unsafe_offset=0] = h
+    return mutated_elements

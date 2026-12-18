@@ -44,6 +44,8 @@ class MojoPidGovernorClient:
     def __init__(self, lib_path: Optional[str] = None) -> None:
         self._lib = None
         self._version = "python-fallback"
+        self._state_buf = (ctypes.c_double * 16)()
+        self._has_isolated_buf = False
         candidates = [
             p
             for p in (
@@ -64,6 +66,24 @@ class MojoPidGovernorClient:
                 lib.hgb_mojo_governor_version.restype = ctypes.c_char_p
                 lib.hgb_mojo_pid_reset.argtypes = [ctypes.c_double, ctypes.c_double, ctypes.c_double]
                 lib.hgb_mojo_pid_reset.restype = ctypes.c_int32
+                if hasattr(lib, "hgb_mojo_pid_init_buffer") and hasattr(
+                    lib, "hgb_mojo_pid_hysteresis_step_at_ptr"
+                ):
+                    lib.hgb_mojo_pid_init_buffer.argtypes = [
+                        ctypes.POINTER(ctypes.c_double),
+                        ctypes.c_double,
+                        ctypes.c_double,
+                        ctypes.c_double,
+                    ]
+                    lib.hgb_mojo_pid_init_buffer.restype = ctypes.c_int32
+                    lib.hgb_mojo_pid_hysteresis_step_at_ptr.argtypes = [
+                        ctypes.POINTER(ctypes.c_double),
+                        ctypes.c_double,
+                        ctypes.c_double,
+                    ]
+                    lib.hgb_mojo_pid_hysteresis_step_at_ptr.restype = ctypes.c_double
+                    lib.hgb_mojo_pid_init_buffer(self._state_buf, 2.0, 0.5, 1.0)
+                    self._has_isolated_buf = True
                 if hasattr(lib, "hgb_mojo_thermal_protection_step"):
                     lib.hgb_mojo_thermal_protection_step.argtypes = [
                         ctypes.c_double,
@@ -90,7 +110,10 @@ class MojoPidGovernorClient:
 
     def reset(self, kp: float = 2.0, ki: float = 0.5, kd: float = 1.0) -> None:
         if self._lib is not None:
-            self._lib.hgb_mojo_pid_reset(float(kp), float(ki), float(kd))
+            if self._has_isolated_buf:
+                self._lib.hgb_mojo_pid_init_buffer(self._state_buf, float(kp), float(ki), float(kd))
+            else:
+                self._lib.hgb_mojo_pid_reset(float(kp), float(ki), float(kd))
 
     def evaluate_thermal_protection(
         self,
@@ -149,7 +172,12 @@ class MojoPidGovernorClient:
             + float(payload_bytes) / (64.0 * 1024.0 * 1024.0)
         )
         if self._lib is not None:
-            pid_out = float(self._lib.hgb_mojo_pid_hysteresis_step(err, 0.1))
+            if self._has_isolated_buf:
+                pid_out = float(
+                    self._lib.hgb_mojo_pid_hysteresis_step_at_ptr(self._state_buf, err, 0.1)
+                )
+            else:
+                pid_out = float(self._lib.hgb_mojo_pid_hysteresis_step(err, 0.1))
         else:
             pid_out = err * 1.25
 

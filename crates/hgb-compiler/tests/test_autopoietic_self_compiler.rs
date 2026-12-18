@@ -88,4 +88,16 @@ pub fn cognitive_reduce_step(n: i32, scale: i32) -> i32 {
     let (gen2, out2) = compiler.invoke_active(10, 4).expect("invoke gen 2");
     assert_eq!(gen2, 2);
     assert_eq!(out2, 250);
+
+    // Phase 3 v5.0: Autopoietic online INT8 AST weight mutation + FNV-1a checksum re-seal
+    let mut weights: Vec<i8> = vec![10, -20, 30, -40, 50, -60, 70, -80, 15, 15, 15, 15, 15, 15, 15, 15];
+    let mut scales: Vec<f32> = vec![1.0 / 127.0, 1.0 / 127.0];
+    let feedback = [0.9f32, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2];
+    let mut_receipt = compiler
+        .mutate_ast_weights_online(&mut weights, &mut scales, 2, 8, 0, &feedback, 1.0, 0.35)
+        .expect("online AST weight mutation");
+    assert_eq!(mut_receipt.target_pattern_idx, 0);
+    assert!(mut_receipt.mutated_elements >= 4);
+    assert_ne!(mut_receipt.new_checksum, 0);
+    assert!(mut_receipt.new_scale > 0.0);
 }

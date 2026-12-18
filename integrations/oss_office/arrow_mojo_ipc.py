@@ -255,3 +255,63 @@ class OssArrowMojoConnector:
         if not pkt.verify_integrity():
             raise RuntimeError("ArrowInterchangePacket zero-copy integrity verification failed")
         return pkt
+
+    def stream_document_to_cognitive_fabric(
+        self,
+        doc: OssDocument,
+        fabric_shm_path: Path | str,
+        *,
+        source_kind: int = 2,
+        seq_start: int = 1,
+        capacity_slots: int = 128,
+        prototypes: Optional[List[List[float]]] = None,
+        cpu_temp_c: float = 55.0,
+    ) -> dict[str, Any]:
+        """Streams OSS Office document row embeddings directly zero-copy into the unified
+        `HGBCOG03` shared-memory cognitive tensor fabric (`arrow_flatbuffers_bridge.mojo`)
+        and optionally routes them through `npu_tensor_router.mojo` without intermediate marshalling."""
+        rows_text: List[str] = (
+            ["\t".join(r) for r in doc.tabular_rows]
+            if doc.tabular_rows
+            else (list(doc.sections) if doc.sections else [doc.markdown_body])
+        )
+        if not rows_text:
+            rows_text = [doc.document_id]
+
+        shm_path = Path(fabric_shm_path)
+        fabric = afb.UnifiedCognitiveTensorFabric(
+            shm_path=shm_path,
+            capacity_slots=capacity_slots,
+            tensor_dim=EMBED_DIM,
+            create_if_missing=True,
+        )
+        slots: List[int] = []
+        try:
+            for idx, row_s in enumerate(rows_text):
+                vec = deterministic_row_embedding(row_s, EMBED_DIM)
+                slot = fabric.ingest_otel_metrics_zero_copy(
+                    vec,
+                    source_kind=source_kind,
+                    seq=int(seq_start) + idx,
+                )
+                slots.append(slot)
+            routed: List[dict[str, Any]] = []
+            if prototypes:
+                routed = fabric.route_pending_npu_zero_copy(
+                    prototypes,
+                    cpu_temp_c=cpu_temp_c,
+                    npu_available=True,
+                    gpu_vram_free_mb=1024.0,
+                    max_items=len(slots),
+                )
+            return {
+                "document_id": doc.document_id,
+                "software": doc.software,
+                "fabric_shm_path": str(shm_path),
+                "fabric_magic": "HGBCOG03",
+                "slots_written": slots,
+                "routed_receipts": routed,
+                "mojo_accelerated": (fabric._arrow_lib is not None and fabric._npu_lib is not None),
+            }
+        finally:
+            fabric.close()

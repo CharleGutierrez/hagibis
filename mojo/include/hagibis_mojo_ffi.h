@@ -282,6 +282,17 @@ HGB_EXPORT int32_t hgb_mojo_autopoietic_profile_to_ast_mutation(
     int32_t* out_target_tier,
     float* out_confidence_score
 );
+HGB_EXPORT int32_t hgb_mojo_ast_weights_mutate_online(
+    int8_t* quantized_weights,
+    float* scales,
+    int32_t num_patterns,
+    int32_t dim,
+    int32_t target_pattern_idx,
+    const float* feedback_embedding,
+    float reward_signal,
+    float learning_rate,
+    uint64_t* out_new_checksum
+);
 HGB_EXPORT int32_t hgb_mojo_canonical_abi_cosine_zero_copy(
     uint64_t magic,
     const float* a_ptr,

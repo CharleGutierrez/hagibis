@@ -41,8 +41,21 @@ type MojoAutopoieticMutationFn = unsafe extern "C" fn(
     *mut f32,
 ) -> i32;
 
+type MojoAstWeightsMutateOnlineFn = unsafe extern "C" fn(
+    *mut i8,
+    *mut f32,
+    i32,
+    i32,
+    i32,
+    *const f32,
+    f32,
+    f32,
+    *mut u64,
+) -> i32;
+
 struct MojoAutopoieticFfi {
     profile_to_mutation: Option<MojoAutopoieticMutationFn>,
+    mutate_ast_weights_online: Option<MojoAstWeightsMutateOnlineFn>,
 }
 
 unsafe impl Send for MojoAutopoieticFfi {}
@@ -60,6 +73,7 @@ fn autopoietic_ffi() -> &'static MojoAutopoieticFfi {
             "target/release",
         ];
         let mut profile_to_mutation = None;
+        let mut mutate_ast_weights_online = None;
         for dir in search_dirs {
             let p = format!("{dir}/libhgb_mojo_ast_weights.so");
             if let Ok(cp) = CString::new(p) {
@@ -71,16 +85,36 @@ fn autopoietic_ffi() -> &'static MojoAutopoieticFfi {
                             c"hgb_mojo_autopoietic_profile_to_ast_mutation".as_ptr(),
                         )
                     };
+                    let sym_mut = unsafe {
+                        libc::dlsym(handle, c"hgb_mojo_ast_weights_mutate_online".as_ptr())
+                    };
                     if !sym.is_null() {
                         profile_to_mutation = unsafe { Some(std::mem::transmute_copy(&sym)) };
+                        if !sym_mut.is_null() {
+                            mutate_ast_weights_online =
+                                unsafe { Some(std::mem::transmute_copy(&sym_mut)) };
+                        }
                         break;
                     }
                     unsafe { libc::dlclose(handle) };
                 }
             }
         }
-        MojoAutopoieticFfi { profile_to_mutation }
+        MojoAutopoieticFfi {
+            profile_to_mutation,
+            mutate_ast_weights_online,
+        }
     })
+}
+
+/// Receipt emitted after online Hebbian mutation of compiled INT8 AST weight tensors.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AstWeightMutationReceipt {
+    pub target_pattern_idx: usize,
+    pub mutated_elements: usize,
+    pub new_scale: f32,
+    pub new_checksum: u64,
+    pub mojo_accelerated: bool,
 }
 
 /// AST & kernel mutation strategy selected from live execution telemetry.
@@ -602,5 +636,114 @@ impl AutopoieticSelfCompiler {
             .and_then(|v| v.i32())
             .ok_or_else(|| HgbError::Execution("Missing i32 return value".into()))?;
         Ok((snap.generation, val))
+    }
+
+    /// Autopoietically mutates compiled INT8 AST weight tensors in-place using live feedback embeddings
+    /// and re-seals their FNV-1a checksum via `libhgb_mojo_ast_weights.so` (`hgb_mojo_ast_weights_mutate_online`).
+    pub fn mutate_ast_weights_online(
+        &self,
+        quantized_weights: &mut [i8],
+        scales: &mut [f32],
+        num_patterns: usize,
+        dim: usize,
+        target_pattern_idx: usize,
+        feedback_embedding: &[f32],
+        reward_signal: f32,
+        learning_rate: f32,
+    ) -> Result<AstWeightMutationReceipt> {
+        if num_patterns == 0
+            || dim == 0
+            || target_pattern_idx >= num_patterns
+            || quantized_weights.len() < num_patterns * dim
+            || scales.len() < num_patterns
+            || feedback_embedding.len() < dim
+        {
+            return Err(HgbError::InvalidInput(
+                "Invalid AST weight tensor dimensions or target index".into(),
+            ));
+        }
+
+        let mut new_checksum: u64 = 0;
+        if let Some(func) = autopoietic_ffi().mutate_ast_weights_online {
+            let rc = unsafe {
+                func(
+                    quantized_weights.as_mut_ptr(),
+                    scales.as_mut_ptr(),
+                    num_patterns as i32,
+                    dim as i32,
+                    target_pattern_idx as i32,
+                    feedback_embedding.as_ptr(),
+                    reward_signal,
+                    learning_rate,
+                    &mut new_checksum,
+                )
+            };
+            if rc >= 0 {
+                return Ok(AstWeightMutationReceipt {
+                    target_pattern_idx,
+                    mutated_elements: rc as usize,
+                    new_scale: scales[target_pattern_idx],
+                    new_checksum,
+                    mojo_accelerated: true,
+                });
+            }
+        }
+
+        // Deterministic Rust parity fallback
+        let lr = if !learning_rate.is_finite() || learning_rate <= 0.0 {
+            0.15
+        } else {
+            learning_rate.min(0.75)
+        };
+        let rew = reward_signal.clamp(-2.0, 2.0);
+        let row_off = target_pattern_idx * dim;
+        let cur_scale = if scales[target_pattern_idx].is_finite() && scales[target_pattern_idx] >= 1e-6 {
+            scales[target_pattern_idx]
+        } else {
+            1.0 / 127.0
+        };
+        let step_gain = lr * rew;
+        let mut max_abs = 1e-6f32;
+        for j in 0..dim {
+            let w_f32 = (quantized_weights[row_off + j] as f32) * cur_scale;
+            let fb = if feedback_embedding[j].is_finite() {
+                feedback_embedding[j]
+            } else {
+                0.0
+            };
+            let updated = w_f32 + step_gain * (fb - w_f32);
+            max_abs = max_abs.max(updated.abs());
+        }
+        let new_scale = (max_abs / 127.0).max(1e-6);
+        let inv_new_scale = 1.0 / new_scale;
+        let mut mutated_elements = 0usize;
+        for j in 0..dim {
+            let old_q = quantized_weights[row_off + j];
+            let w_f32 = (old_q as f32) * cur_scale;
+            let fb = if feedback_embedding[j].is_finite() {
+                feedback_embedding[j]
+            } else {
+                0.0
+            };
+            let updated = w_f32 + step_gain * (fb - w_f32);
+            let q = (updated * inv_new_scale).round().clamp(-127.0, 127.0) as i8;
+            if q != old_q {
+                mutated_elements += 1;
+            }
+            quantized_weights[row_off + j] = q;
+        }
+        scales[target_pattern_idx] = new_scale;
+
+        let mut h: u64 = 14695981039346656037;
+        for &w in &quantized_weights[..num_patterns * dim] {
+            h = (h ^ (w as u8 as u64)).wrapping_mul(1099511628211);
+        }
+        Ok(AstWeightMutationReceipt {
+            target_pattern_idx,
+            mutated_elements,
+            new_scale,
+            new_checksum: h,
+            mojo_accelerated: false,
+        })
     }
 }

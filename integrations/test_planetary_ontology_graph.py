@@ -203,6 +203,12 @@ class TestPlanetaryOntologyGraph(unittest.TestCase):
             self.assertGreaterEqual(prune_summary.folded_into_prototypes, 1)
             self.assertLess(prune_summary.active_after, prune_summary.total_before)
 
+            # Verify full v5.0 holographic memory purification + lossless SHA-256 audit
+            purify_report = graph.purify_holographic_memory_and_verify(redundancy_threshold=0.90)
+            self.assertTrue(purify_report.all_archives_lossless_verified)
+            self.assertGreaterEqual(purify_report.verified_record_count, 5)
+            self.assertGreater(purify_report.aggregate_compression_ratio, 1.0)
+
             # 4. Verify 100% loss-free decompression for every historical record (kept, folded, and evicted)
             self.assertEqual(
                 graph.decompress_holographic_memory(r_telem.memory_id)["telemetry"],

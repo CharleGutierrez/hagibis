@@ -1143,6 +1143,22 @@ class TestUnifiedErpIntegrationSuite(unittest.IsolatedAsyncioTestCase):
             ),
             otel_daemon=self.otel,
         )
+        netsuite = NetSuiteConnector(
+            ErpConnectorConfig(
+                provider=ErpProvider.ORACLE_NETSUITE,
+                base_url=self.harness.base_url,
+                protocol_mode="suitetalk",
+                credentials={
+                    "account_id": "TSTDRV_SOV",
+                    "consumer_key": "ck_sov",
+                    "consumer_secret": "cs_sov",
+                    "token_id": "tk_sov",
+                    "token_secret": "ts_sov",
+                },
+                state_dir=self.base_dir / "sov_netsuite",
+            ),
+            otel_daemon=self.otel,
+        )
         apex = OracleApexOrdsClient(
             OrdsClientConfig(
                 base_url=f"{self.harness.base_url}/ords/hagibis",
@@ -1170,6 +1186,7 @@ class TestUnifiedErpIntegrationSuite(unittest.IsolatedAsyncioTestCase):
             event_bus=bus,
             odoo_connector=odoo,
             sap_connector=sap,
+            netsuite_connector=netsuite,
             apex_client=apex,
             office365_service=office,
             trusted_root_public_key_hex=root_authority.public_key_hex,
@@ -1180,7 +1197,7 @@ class TestUnifiedErpIntegrationSuite(unittest.IsolatedAsyncioTestCase):
                 delegate_spiffe_id=asi_planner.spiffe_id,
                 delegate_public_key_hex=asi_planner.public_key_hex,
                 allowed_actions=("simulate", "test", "execute"),
-                allowed_environments=("odoo", "sap_s4hana", "oracle_apex", "office365"),
+                allowed_environments=("odoo", "sap_s4hana", "oracle_netsuite", "oracle_apex", "office365"),
                 max_financial_amount=250_000.0,
                 max_recursion_depth=2,
             )
@@ -1225,7 +1242,8 @@ class TestUnifiedErpIntegrationSuite(unittest.IsolatedAsyncioTestCase):
                 ],
                 office_document_id="doc-sovereign-capex-001",
                 office_memo_title="Sovereign Allocation Board Record INV-SOV-2026-001",
-                office_memo_content="Verified autonomous allocation across Odoo, SAP, Oracle APEX, and Microsoft 365.",
+                office_memo_content="Verified autonomous allocation across Odoo, SAP, NetSuite, Oracle APEX, and Microsoft 365.",
+                target_environments=("odoo", "sap_s4hana", "oracle_netsuite", "oracle_apex", "office365"),
             )
 
             reqs_before = len(self.harness.requests)
@@ -1251,7 +1269,7 @@ class TestUnifiedErpIntegrationSuite(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(attestation.authorization_chain_depth, 2)
             self.assertEqual(
                 set(attestation.environment_receipts.keys()),
-                {"odoo", "sap_s4hana", "oracle_apex", "office365"},
+                {"odoo", "sap_s4hana", "oracle_netsuite", "oracle_apex", "office365"},
             )
             self.assertTrue(attestation.verify_cryptographic_proof())
 
@@ -1262,7 +1280,7 @@ class TestUnifiedErpIntegrationSuite(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(decompressed_trace)
             self.assertEqual(decompressed_trace["output"]["invoice_id"], "INV-SOV-2026-001")
         finally:
-            await asyncio.gather(odoo.aclose(), sap.aclose())
+            await asyncio.gather(odoo.aclose(), sap.aclose(), netsuite.aclose())
             apex.close()
             office.close()
 

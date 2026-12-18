@@ -322,6 +322,7 @@ for target in verification_targets:
         assert hasattr(ast_lib, "hgb_mojo_ast_weights_compile_int4_packed"), "Missing hgb_mojo_ast_weights_compile_int4_packed"
         assert hasattr(ast_lib, "hgb_mojo_eval_int4_packed_cosine"), "Missing hgb_mojo_eval_int4_packed_cosine"
         assert hasattr(ast_lib, "hgb_mojo_autopoietic_profile_to_ast_mutation"), "Missing hgb_mojo_autopoietic_profile_to_ast_mutation"
+        assert hasattr(ast_lib, "hgb_mojo_ast_weights_mutate_online"), "Missing hgb_mojo_ast_weights_mutate_online"
         arrow_so = f"{target}/libhgb_mojo_arrow_ipc.so"
         arrow = ctypes.CDLL(arrow_so)
         assert hasattr(arrow, "hgb_mojo_arrow_cosine_batch"), "Missing hgb_mojo_arrow_cosine_batch"

@@ -72,6 +72,17 @@ class ZeroSlopPruneSummary:
     mojo_accelerated: bool
 
 
+@dataclass
+class HolographicPurificationReport:
+    prune_summary: ZeroSlopPruneSummary
+    noise_eliminated_pct: float
+    total_raw_bytes: int
+    total_compressed_bytes: int
+    aggregate_compression_ratio: float
+    all_archives_lossless_verified: bool
+    verified_record_count: int
+
+
 class HolographicHdvBridge:
     """Mojo SIMD C-ABI Hyperdimensional Vector (HDV) runtime bridge with bit-exact Python fallback."""
 
@@ -1309,4 +1320,59 @@ class PlanetaryOntologyGraph:
             folded_into_prototypes=folded_count,
             lossless_records_verified=total_before,
             mojo_accelerated=mojo_used,
+        )
+
+    def purify_holographic_memory_and_verify(
+        self,
+        *,
+        redundancy_threshold: float = 0.90,
+        category: Optional[str] = None,
+    ) -> HolographicPurificationReport:
+        """Executes Mojo SIMD zero-slop semantic pruning and audits 100% lossless SHA-256
+        decompression across all archived enterprise telemetry, code states, and cognitive outputs."""
+        summary = self.zeroslop_semantic_prune(
+            redundancy_threshold=redundancy_threshold,
+            category=category,
+        )
+        clauses: List[str] = []
+        params: List[Any] = []
+        if category:
+            clauses.append("category = ?")
+            params.append(category)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        cur = self._conn.execute(
+            f"SELECT memory_id, raw_bytes, compressed_bytes FROM holographic_memories{where}",
+            tuple(params),
+        )
+        rows = cur.fetchall()
+        total_raw = 0
+        total_comp = 0
+        verified = 0
+        all_ok = True
+        for mem_id, raw_b, comp_b in rows:
+            total_raw += int(raw_b)
+            total_comp += int(comp_b)
+            try:
+                rec = self.decompress_holographic_memory(mem_id)
+                if rec is not None:
+                    verified += 1
+                else:
+                    all_ok = False
+            except Exception:
+                all_ok = False
+
+        noise_pct = (
+            (100.0 * float(summary.pruned_count) / float(summary.total_before))
+            if summary.total_before > 0
+            else 0.0
+        )
+        ratio = float(total_raw) / float(max(1, total_comp))
+        return HolographicPurificationReport(
+            prune_summary=summary,
+            noise_eliminated_pct=round(noise_pct, 4),
+            total_raw_bytes=total_raw,
+            total_compressed_bytes=total_comp,
+            aggregate_compression_ratio=round(ratio, 4),
+            all_archives_lossless_verified=all_ok,
+            verified_record_count=verified,
         )

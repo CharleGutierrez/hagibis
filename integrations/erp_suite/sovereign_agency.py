@@ -36,6 +36,7 @@ from integrations.erp_suite.base_adapter import (
     LedgerEntry,
     WasmErpConnectorRuntime,
 )
+from integrations.erp_suite.netsuite_connector import NetSuiteConnector
 from integrations.erp_suite.odoo_connector import OdooConnector
 from integrations.erp_suite.resilience_wrapper import ErpPidGovernor, compute_idempotency_key
 from integrations.erp_suite.sap_netweaver_connector import SapNetWeaverConnector
@@ -314,7 +315,8 @@ class ActiveCognitiveEnterpriseNode:
 
 
 class SovereignPlanetaryAgencyEngine:
-    """Autonomous Super Intelligence coordinator across Odoo, SAP S/4HANA, Oracle APEX & Microsoft 365."""
+    """Autonomous Super Intelligence coordinator across Odoo, SAP S/4HANA, Oracle NetSuite,
+    Oracle APEX ORDS & Microsoft 365."""
 
     def __init__(
         self,
@@ -325,6 +327,7 @@ class SovereignPlanetaryAgencyEngine:
         sap_connector: SapNetWeaverConnector,
         apex_client: OracleApexOrdsClient,
         office365_service: Office365SyncService,
+        netsuite_connector: Optional[NetSuiteConnector] = None,
         trusted_root_public_key_hex: Optional[str] = None,
     ) -> None:
         self.graph = ontology_graph
@@ -370,6 +373,17 @@ class SovereignPlanetaryAgencyEngine:
             "oracle_apex": self.apex_node,
             "office365": self.office_node,
         }
+        self.netsuite_node: Optional[ActiveCognitiveEnterpriseNode] = None
+        if netsuite_connector is not None:
+            self.netsuite_node = ActiveCognitiveEnterpriseNode(
+                node_id="cog-oracle-netsuite",
+                environment="oracle_netsuite",
+                connector=netsuite_connector,
+                event_bus=event_bus,
+                capabilities=("suitetalk_invoice", "suiteql_ledger", "tba_oauth_hmac", "simulate"),
+            )
+            self.nodes["oracle_netsuite"] = self.netsuite_node
+            self.graph.register_erp_connector(netsuite_connector)
 
         self.graph.register_erp_connector(odoo_connector)
         self.graph.register_erp_connector(sap_connector)
@@ -749,6 +763,38 @@ class SovereignPlanetaryAgencyEngine:
                 "exposure": workflow.total_financial_exposure,
             },
         )
+
+        # 2b. Oracle NetSuite Active Cognitive Node (when configured or requested in target_environments)
+        if self.netsuite_node is not None and "oracle_netsuite" in workflow.target_environments:
+            ns_conn: NetSuiteConnector = self.netsuite_node.connector
+            ns_inv_idem = compute_idempotency_key(
+                "oracle_netsuite",
+                "post_invoice",
+                workflow.invoice_id,
+                {"workflow_id": workflow.workflow_id, "exposure": workflow.total_financial_exposure},
+            )
+            ns_inv = InvoicePayload(
+                invoice_id=workflow.invoice_id,
+                customer_id=workflow.customer_id,
+                currency=workflow.currency,
+                issue_date=inv_payload.issue_date,
+                company_code=workflow.company_code,
+                idempotency_key=ns_inv_idem,
+                lines=inv_payload.lines,
+            )
+            ns_res = await ns_conn.post_invoice(ns_inv)
+            env_receipts["oracle_netsuite"] = self.netsuite_node.sign_execution_receipt(
+                operation="post_invoice",
+                status=ns_res.status,
+                queued_offline=(ns_res.status == "queued_offline"),
+                idempotency_key=ns_inv_idem,
+                traceparent=ns_res.traceparent or traceparent,
+                details={
+                    "invoice_id": workflow.invoice_id,
+                    "protocol_mode": ns_conn.mode,
+                    "account_id": ns_conn.account_id,
+                },
+            )
 
         # 3. Oracle APEX ORDS Active Cognitive Node: trigger enterprise settlement workflow
         apex_conn: OracleApexOrdsClient = self.apex_node.connector

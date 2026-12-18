@@ -14,7 +14,10 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use hgb_core::arrow_flatbuffers_ipc::{CognitiveNpuRouteReceipt, UnifiedCognitiveShmFabric};
 use hgb_core::error::{HgbError, Result};
+use std::path::Path;
+use std::sync::RwLock;
 use hgb_storage::shm_ipc_broker::{
     ColumnarIpcBenchReport, ShmChannelDescriptor, ShmIpcBroker, ZeroCopyColumnarDescriptor,
     ZeroCopyPayloadDescriptor, DEFAULT_SHM_CAPACITY,
@@ -40,6 +43,7 @@ pub struct ZeroCopyShmServer {
     total_requests: AtomicU64,
     total_bytes_processed: AtomicU64,
     total_columnar_batches: AtomicU64,
+    cognitive_fabric: RwLock<Option<UnifiedCognitiveShmFabric>>,
 }
 
 impl ZeroCopyShmServer {
@@ -54,6 +58,7 @@ impl ZeroCopyShmServer {
             total_requests: AtomicU64::new(0),
             total_bytes_processed: AtomicU64::new(0),
             total_columnar_batches: AtomicU64::new(0),
+            cognitive_fabric: RwLock::new(None),
         })
     }
 
@@ -66,7 +71,84 @@ impl ZeroCopyShmServer {
             total_requests: AtomicU64::new(0),
             total_bytes_processed: AtomicU64::new(0),
             total_columnar_batches: AtomicU64::new(0),
+            cognitive_fabric: RwLock::new(None),
         })
+    }
+
+    /// Attaches a unified zero-copy `HGBCOG03` Arrow SHM cognitive tensor fabric directly to `hgbd`
+    /// so Rust daemons, Mojo NPU routers, and Python telemetry/OSS-Office sinks share one memory ring.
+    pub fn attach_cognitive_fabric(
+        &self,
+        shm_path: impl AsRef<Path>,
+        capacity_slots: u32,
+        tensor_dim: u32,
+        create: bool,
+    ) -> Result<()> {
+        let fabric = if create {
+            UnifiedCognitiveShmFabric::create(
+                shm_path,
+                capacity_slots as usize,
+                tensor_dim as usize,
+                false,
+            )?
+        } else {
+            UnifiedCognitiveShmFabric::attach_existing(shm_path)?
+        };
+        let mut guard = self
+            .cognitive_fabric
+            .write()
+            .map_err(|_| HgbError::System("Daemon cognitive fabric lock poisoned".into()))?;
+        *guard = Some(fabric);
+        Ok(())
+    }
+
+    /// Streams raw f32 telemetry/document metrics zero-copy into the attached `HGBCOG03` fabric.
+    pub fn ingest_cognitive_telemetry_zero_copy(
+        &self,
+        metrics: &[f32],
+        source_kind: u32,
+        seq: u64,
+        timestamp_ns: u64,
+    ) -> Result<usize> {
+        let mut guard = self
+            .cognitive_fabric
+            .write()
+            .map_err(|_| HgbError::System("Daemon cognitive fabric lock poisoned".into()))?;
+        let fabric = guard.as_mut().ok_or_else(|| {
+            HgbError::InvalidInput("Daemon UnifiedCognitiveShmFabric not attached".into())
+        })?;
+        let slot = fabric.ingest_otel_metrics_zero_copy(metrics, source_kind, seq, timestamp_ns)?;
+        self.total_requests.fetch_add(1, Ordering::Relaxed);
+        self.total_bytes_processed
+            .fetch_add((metrics.len() * std::mem::size_of::<f32>()) as u64, Ordering::Relaxed);
+        Ok(slot)
+    }
+
+    /// Routes pending `HGBCOG03` cognitive tensors directly via `mojo/kernels/npu_tensor_router.mojo`.
+    pub fn route_cognitive_fabric_npu_zero_copy(
+        &self,
+        proto_matrix: &[f32],
+        proto_count: usize,
+        cpu_temp_c: f32,
+        npu_available: bool,
+        gpu_vram_free_mb: f32,
+        max_items: usize,
+    ) -> Result<Vec<CognitiveNpuRouteReceipt>> {
+        let mut guard = self
+            .cognitive_fabric
+            .write()
+            .map_err(|_| HgbError::System("Daemon cognitive fabric lock poisoned".into()))?;
+        let fabric = guard.as_mut().ok_or_else(|| {
+            HgbError::InvalidInput("Daemon UnifiedCognitiveShmFabric not attached".into())
+        })?;
+        fabric.route_pending_npu_zero_copy(
+            proto_matrix,
+            proto_count,
+            cpu_temp_c,
+            npu_available,
+            gpu_vram_free_mb,
+            max_items,
+        )
     }
 
     /// Returns the channel descriptor to send to `hgb` CLI over Unix domain socket
@@ -275,5 +357,42 @@ mod tests {
         assert!(cmp.speedup_ratio > 1.0);
 
         let _ = std::fs::remove_file(std::path::Path::new(&chan_desc.ring_path));
+    }
+
+    #[test]
+    fn test_zero_copy_shm_server_unified_cognitive_fabric_npu_routing() {
+        let session_id = format!("srv_cog_{}", uuid::Uuid::new_v4());
+        let server = ZeroCopyShmServer::new(&session_id, Some(1024 * 1024)).unwrap();
+        let cog_path = std::env::temp_dir().join(format!("hgb_daemon_cog_{}.shm", uuid::Uuid::new_v4()));
+
+        server
+            .attach_cognitive_fabric(&cog_path, 32, 16, true)
+            .expect("attach cognitive fabric");
+
+        let sample = [
+            0.55f32, 0.58, 0.35, 0.25, 0.20, 0.05, 0.01, 0.04, 0.65, 0.12, 0.18, 0.44, 0.30, 0.92,
+            0.0, 0.0,
+        ];
+        let slot = server
+            .ingest_cognitive_telemetry_zero_copy(&sample, 1, 77, 1_797_600_000_000)
+            .expect("ingest cognitive tensor zero-copy");
+        assert_eq!(slot, 0);
+
+        let mut protos = vec![0.0f32; 3 * 16];
+        for i in 0..16 {
+            protos[i] = if i == 0 { 1.0 } else { 0.0 };
+            protos[16 + i] = sample[i];
+            protos[32 + i] = if i % 2 == 0 { -0.5 } else { 0.5 };
+        }
+        let receipts = server
+            .route_cognitive_fabric_npu_zero_copy(&protos, 3, 56.0, true, 2048.0, 8)
+            .expect("route cognitive fabric via Mojo NPU");
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].seq, 77);
+        assert_eq!(receipts[0].best_prototype_idx, 1);
+        assert!(receipts[0].cosine_similarity > 0.95);
+
+        let _ = std::fs::remove_file(&cog_path);
+        let _ = std::fs::remove_file(std::path::Path::new(&server.descriptor().ring_path));
     }
 }
