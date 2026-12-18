@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write as _};
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -362,25 +363,71 @@ impl GeminiOAuthManager {
             encoded_client_id, encoded_redirect, encoded_scopes, encoded_state, encoded_challenge
         );
 
+        let timeout_secs: u64 = std::env::var("HGB_OAUTH_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&secs| secs >= 15 && secs <= 1800)
+            .unwrap_or(300);
+
         println!("\n{}", "Authenticating Hagibis with Google...".bold().cyan());
         println!("Open the URL below in your browser:\n");
         println!("  {}\n", auth_url.underline().bright_blue());
-        println!("Waiting for authentication on {} ...", redirect_uri.dimmed());
+        println!(
+            "Waiting for authentication on {} (timeout: {}s) ...",
+            redirect_uri.dimmed(),
+            timeout_secs
+        );
+        let _ = std::io::stdout().flush();
 
-        // Attempt to launch default browser
+        // Attempt to launch default browser (detached stdio so browser logs don't pollute terminal)
         #[cfg(target_os = "linux")]
-        let _ = std::process::Command::new("xdg-open").arg(&auth_url).spawn();
+        let browser_spawn = std::process::Command::new("xdg-open")
+            .arg(&auth_url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
         #[cfg(target_os = "macos")]
-        let _ = std::process::Command::new("open").arg(&auth_url).spawn();
+        let browser_spawn = std::process::Command::new("open")
+            .arg(&auth_url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
         #[cfg(target_os = "windows")]
-        let _ = std::process::Command::new("cmd").args(&["/C", "start", &auth_url]).spawn();
+        let browser_spawn = std::process::Command::new("cmd")
+            .args(&["/C", "start", &auth_url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        let browser_spawn: std::io::Result<std::process::Child> = Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "browser launch unsupported on this platform",
+        ));
 
-        // Wait for loopback callback with 120-second timeout
-        let auth_code = tokio::time::timeout(Duration::from_secs(120), async {
+        if let Err(e) = browser_spawn {
+            println!(
+                "{}",
+                format!(
+                    "Note: could not auto-open browser ({}). Please open the URL above manually.",
+                    e
+                )
+                .yellow()
+            );
+            let _ = std::io::stdout().flush();
+        }
+
+        // Wait for loopback callback with configurable timeout (default 300 seconds)
+        let auth_code = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
             loop {
                 let (mut socket, _) = listener.accept().await?;
                 let mut buf = [0u8; 4096];
                 let bytes_read = socket.read(&mut buf).await?;
+                if bytes_read == 0 {
+                    continue;
+                }
                 let request_str = String::from_utf8_lossy(&buf[..bytes_read]);
 
                 if let Some(first_line) = request_str.lines().next() {
@@ -442,13 +489,21 @@ impl GeminiOAuthManager {
                                 let _ = socket.flush().await;
                                 return Ok(code);
                             }
+                        } else {
+                            let not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = socket.write_all(not_found.as_bytes()).await;
                         }
                     }
                 }
             }
         })
         .await
-        .map_err(|_| HgbError::Authentication("Authentication timed out after 120 seconds".into()))??;
+        .map_err(|_| {
+            HgbError::Authentication(format!(
+                "Authentication timed out after {} seconds. Please open the printed OAuth URL in your browser and ensure {} is reachable.",
+                timeout_secs, redirect_uri
+            ))
+        })??;
 
         println!("{}", "✔ Authorization code received from browser!".green().bold());
         println!("Exchanging authorization code for OAuth access and refresh tokens...");
@@ -576,4 +631,20 @@ fn url_decode(input: &str) -> String {
         }
     }
     String::from_utf8_lossy(&bytes).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_oauth_query_string_and_url_roundtrip() {
+        let encoded = url_encode("http://127.0.0.1:8086/oauth/callback");
+        assert_eq!(encoded, "http%3A%2F%2F127.0.0.1%3A8086%2Foauth%2Fcallback");
+        assert_eq!(url_decode(&encoded), "http://127.0.0.1:8086/oauth/callback");
+
+        let qs = parse_query_string("/oauth/callback?state=abc123&code=4%2F0AQlEd8_test+val");
+        assert_eq!(qs.get("state").map(String::as_str), Some("abc123"));
+        assert_eq!(qs.get("code").map(String::as_str), Some("4/0AQlEd8_test val"));
+    }
 }

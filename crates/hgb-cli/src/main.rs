@@ -5914,8 +5914,26 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Commands::Login => {
+            // Run OAuth loopback + browser launch directly in the interactive CLI process so the
+            // user sees the clickable URL in their terminal and `xdg-open` runs in the desktop
+            // session (outside the sandboxed `hgbd.service` systemd unit where Chrome's namespace
+            // zygote sandbox would crash). Saved tokens in `~/.config/hagibis/gemini_oauth.json`
+            // are picked up automatically by `hgbd`.
             let repl_helper = HagibisRepl::new(client);
-            let resp = repl_helper.dispatch(HgbRequest::Login).await;
+            let resp = match hgb_core::GeminiOAuthManager::start_web_login(None, None).await {
+                Ok(tokens) => {
+                    let email = tokens.email.unwrap_or_else(|| "Google Account".to_string());
+                    HgbResponse::Complete {
+                        output: format!(
+                            "✔ Successfully authenticated Hagibis with Google Account: {}",
+                            email
+                        ),
+                        tokens_used: 0,
+                        duration_ms: 0,
+                    }
+                }
+                Err(e) => HgbResponse::Error(format!("Google OAuth authentication failed: {}", e)),
+            };
             repl_helper.render_response(resp);
             Ok(())
         }

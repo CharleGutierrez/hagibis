@@ -1484,7 +1484,10 @@ impl HagibisDaemon {
                             duration_ms: 5,
                         }
                     }
-                    Err(e) => HgbResponse::Error(format!("Google OAuth authentication failed: {}", e)),
+                    Err(e) => HgbResponse::Error(format!(
+                        "Google OAuth authentication failed: {} (Tip: run 'hgb login' directly in your terminal so your browser opens outside the sandboxed hgbd systemd service)",
+                        e
+                    )),
                 }
             }
             HgbRequest::Prompt { prompt, model, .. } => {

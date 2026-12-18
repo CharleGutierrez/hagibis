@@ -1858,7 +1858,23 @@ impl HagibisRepl {
                 }
             }
             "/login" => {
-                let resp = self.dispatch(HgbRequest::Login).await;
+                // Execute interactive browser OAuth flow locally inside the CLI process so the
+                // auth URL is printed directly to this terminal and the browser spawns outside
+                // `hgbd.service`'s restricted systemd cgroup.
+                let resp = match hgb_core::GeminiOAuthManager::start_web_login(None, None).await {
+                    Ok(tokens) => {
+                        let email = tokens.email.unwrap_or_else(|| "Google Account".to_string());
+                        HgbResponse::Complete {
+                            output: format!(
+                                "✔ Successfully authenticated Hagibis with Google Account: {}",
+                                email
+                            ),
+                            tokens_used: 0,
+                            duration_ms: 0,
+                        }
+                    }
+                    Err(e) => HgbResponse::Error(format!("Google OAuth authentication failed: {}", e)),
+                };
                 self.render_response(resp);
             }
             "/auth" => {
@@ -3935,15 +3951,19 @@ impl HagibisRepl {
                     error: display_err.clone(),
                 }).with_output(&display_err);
                 card.print();
-                let ws = hgb_core::resolve_workspace_root(None);
-                let heal_diag = hgb_core::diagnose_failure_with_healer(&ws, "repl-exec", &err, true);
-                if let Some(guide) = heal_diag["guidance"].as_str() {
-                    println!(
-                        "  {} Circuit Breaker={} | {}",
-                        "🩺".yellow(),
-                        heal_diag["circuit_breaker"].as_str().unwrap_or("UNKNOWN").cyan(),
-                        guide
-                    );
+                let err_low = err.to_ascii_lowercase();
+                let is_auth_err = err_low.contains("oauth") || err_low.contains("authentication");
+                if !is_auth_err {
+                    let ws = hgb_core::resolve_workspace_root(None);
+                    let heal_diag = hgb_core::diagnose_failure_with_healer(&ws, "repl-exec", &err, true);
+                    if let Some(guide) = heal_diag["guidance"].as_str() {
+                        println!(
+                            "  {} Circuit Breaker={} | {}",
+                            "🩺".yellow(),
+                            heal_diag["circuit_breaker"].as_str().unwrap_or("UNKNOWN").cyan(),
+                            guide
+                        );
+                    }
                 }
             }
             HgbResponse::ModelSwitched { previous, current, duration_ms } => {
