@@ -1,0 +1,58 @@
+{
+  "schema_version": "1.0.0",
+  "bridge_name": "hagibis-google-antigravity-interop",
+  "vfat_safe_storage": true,
+  "ext4_sandbox_root": "/var/tmp/hagibis-antigravity-sandbox",
+  "mcpServers": {
+    "hagibis-antigravity-bridge": {
+      "transport": "stdio",
+      "command": "python3",
+      "args": [
+        "/media/toshiba/Lexar/hagibis/integrations/antigravity_mcp_bridge.py",
+        "--stdio"
+      ],
+      "env": {
+        "PYTHONPATH": "/media/toshiba/Lexar/hagibis",
+        "LD_LIBRARY_PATH": "/home/toshiba/.local/lib:/var/tmp/hagibis-lexar-target/release",
+        "HGB_OTEL_SINK": "/tmp/hgb_otel_events.jsonl",
+        "HGB_COGNITIVE_SHM_PATH": "/dev/shm/hagibis_antigravity_cog.shm"
+      }
+    },
+    "hagibis-daemon-sse": {
+      "transport": "sse",
+      "url": "http://127.0.0.1:8085/mcp/sse",
+      "messageUrl": "http://127.0.0.1:8085/mcp/message",
+      "protocolVersion": "2024-11-05"
+    }
+  },
+  "hardware_acceleration": {
+    "cognitive_shm_magic": "HGBCOG03",
+    "cognitive_shm_path": "/dev/shm/hagibis_antigravity_cog.shm",
+    "tensor_dim": 16,
+    "capacity_slots": 64,
+    "mojo_libraries": [
+      "libhgb_mojo_arrow_ipc.so",
+      "libhgb_mojo_npu.so",
+      "libhgb_mojo_governor.so",
+      "libhgb_mojo_ast_weights.so",
+      "libhgb_mojo_hdv.so"
+    ]
+  },
+  "closed_loop_telemetry": {
+    "otel_sink_daemon": "integrations/otel_sink_daemon.py",
+    "apex_streamer": "integrations/oracle_apex/apex_otel_streamer.py",
+    "resilient_outbox": "integrations/resilient_outbox.py",
+    "enterprise_bus": "integrations/enterprise_bus.py",
+    "compiler_healer": "scripts/autonomous-compiler-healer.sh",
+    "pid_governor_kernel": "mojo/governance/pid_adaptive_governor.mojo"
+  },
+  "security_guardrails": {
+    "ebpf_program": "deploy/ebpf/hgb_syscall_sandbox.bpf.c",
+    "sandbox_guard": "integrations/security_sandbox_guard.py",
+    "wasm_capability_dir": "plugins/wasm",
+    "default_wasm_fuel_ceiling": 5000000,
+    "default_wasm_memory_ceiling_bytes": 16777216,
+    "fail_closed_production": true,
+    "audit_log_sink": "/tmp/hgb_otel_events.jsonl"
+  }
+}
