@@ -1378,6 +1378,7 @@ def hgb_mojo_arrow_multimodal_pop_npu_batch(
 # ==============================================================================
 
 comptime COGNITIVE_FABRIC_MAGIC: UInt64 = 0x484742434F473033  # "HGBCOG03"
+comptime MAX_COGNITIVE_RING_SLOTS: Int = 65536
 
 
 @export("hgb_mojo_cognitive_fabric_init")
@@ -1390,7 +1391,11 @@ def hgb_mojo_cognitive_fabric_init(
     """Initializes a 64-byte cache-line aligned Unified Cognitive Tensor SHM Fabric."""
     if Int(ring_base) == 0 or (Int(ring_base) & 63) != 0:
         return -1
-    if capacity_slots < 2 or (capacity_slots & (capacity_slots - 1)) != 0:
+    if (
+        capacity_slots < 2
+        or Int(capacity_slots) > MAX_COGNITIVE_RING_SLOTS
+        or (capacity_slots & (capacity_slots - 1)) != 0
+    ):
         return -2
     if tensor_dim < 8 or tensor_dim > 4096:
         return -3
@@ -1398,7 +1403,7 @@ def hgb_mojo_cognitive_fabric_init(
     var raw_slot = ARROW_RING_SLOT_HEADER_BYTES + Int(tensor_dim) * 4
     var slot_bytes = (raw_slot + 63) & (~63)
     var need_bytes = Int64(ARROW_RING_HEADER_BYTES) + Int64(capacity_slots) * Int64(slot_bytes)
-    if total_bytes < need_bytes:
+    if need_bytes > Int64(2147483647) or total_bytes < need_bytes:
         return -4
 
     for i in range(ARROW_RING_HEADER_BYTES):
@@ -1543,12 +1548,21 @@ def hgb_mojo_cognitive_fabric_bind_slot_arrow(
 
     fence[Ordering.ACQUIRE]()
     var head = _ring_read_u64(ring_base, 64)
-    if slot_cursor >= head:
+    var tail = _ring_read_u64(ring_base, 96)
+    if slot_cursor >= head or slot_cursor < tail or (head - slot_cursor) > UInt64(hdr.cap):
         return -7
 
     var slot_idx = Int(slot_cursor & UInt64(hdr.cap - 1))
     var slot_addr = Int(ring_base) + ARROW_RING_HEADER_BYTES + slot_idx * hdr.slot_bytes
+    var slot_u8 = Pointer[UInt8, MutExternalOrigin](unsafe_from_address=slot_addr)
+    var slot_dim = Int(_read_u32_le(slot_u8, 4))
+    var stored_ck = _read_u32_le(slot_u8, 8)
+    if slot_dim != hdr.dim:
+        return -10
     var data_addr = slot_addr + ARROW_RING_SLOT_HEADER_BYTES
+    var data_f32 = Pointer[Float32, MutExternalOrigin](unsafe_from_address=data_addr)
+    if _ring_fnv1a_f32_checksum(data_f32, hdr.dim) != stored_ck:
+        return -11
 
     out_buffers_pair[unsafe_offset=0] = 0
     out_buffers_pair[unsafe_offset=1] = data_addr

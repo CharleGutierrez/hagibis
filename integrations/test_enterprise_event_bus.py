@@ -260,6 +260,47 @@ class UnifiedEnterpriseBusTests(unittest.TestCase):
         self.assertFalse(ok_rev)
         self.assertIn("revoked", reason_rev)
 
+    def test_outbox_backpressure_ring_dedup_and_csprng_dev_tokens(self) -> None:
+        from integrations.resilient_outbox import (
+            OutboxBackpressureError,
+            PersistentTransactionalOutbox,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pushes: list[bytes] = []
+
+            class MockRing:
+                def push(self, b: bytes) -> None:
+                    pushes.append(b)
+
+                def pop(self) -> bytes | None:
+                    return pushes.pop(0) if pushes else None
+
+            ob = PersistentTransactionalOutbox(
+                Path(tmp) / "outbox.db",
+                event_bus_path=Path(tmp) / "events.jsonl",
+                ring=MockRing(),
+                max_pending_messages=2,
+                max_payload_bytes=2048,
+                max_event_log_bytes=4096,
+            )
+            ob.enqueue("k1", "erp", "post", "e1", {"v": 1})
+            ob.enqueue("k1", "erp", "post", "e1", {"v": 1})
+            self.assertEqual(len(pushes), 1, "Duplicate idempotency_key must not double-push SPSC ring")
+
+            ob.enqueue("k2", "erp", "post", "e2", {"v": 2})
+            with self.assertRaises(OutboxBackpressureError):
+                ob.enqueue("k3", "erp", "post", "e3", {"v": 3})
+            with self.assertRaises(OutboxBackpressureError):
+                ob.enqueue("k4", "erp", "post", "e4", {"blob": "x" * 4096})
+
+            tm1 = ZeroConfigTokenManager(token_file=Path(tmp) / "none1.json")
+            tm2 = ZeroConfigTokenManager(token_file=Path(tmp) / "none2.json")
+            b1 = tm1.resolve("sap_s4hana")
+            b2 = tm2.resolve("sap_s4hana")
+            self.assertNotEqual(b1.hmac_secret, b2.hmac_secret)
+            self.assertNotEqual(b1.bearer_token, b2.bearer_token)
+
 
 if __name__ == "__main__":
     unittest.main()

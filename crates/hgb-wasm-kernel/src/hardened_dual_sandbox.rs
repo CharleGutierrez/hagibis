@@ -246,18 +246,80 @@ impl CapabilityToken {
     }
 
     pub fn compute_signature(&self, secret: &[u8]) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(secret);
-        hasher.update(self.token_id.to_le_bytes());
-        hasher.update(self.principal_id.as_bytes());
-        hasher.update(self.issued_timestamp_ns.to_le_bytes());
-        hasher.update(self.expiry_timestamp_ns.to_le_bytes());
-        hasher.update(self.instruction_fuel_quota.to_le_bytes());
-        hasher.update(self.memory_ceiling_bytes.to_le_bytes());
-        for p in &self.permissions {
-            hasher.update(p.as_bytes());
+        // RFC 2104 HMAC-SHA256 over canonical length-prefixed serialization of ALL capability fields
+        const BLOCK_LEN: usize = 64;
+        let mut key_block = [0u8; BLOCK_LEN];
+        if secret.len() > BLOCK_LEN {
+            let hashed = Sha256::digest(secret);
+            key_block[..hashed.len()].copy_from_slice(&hashed);
+        } else {
+            key_block[..secret.len()].copy_from_slice(secret);
         }
-        let digest = hasher.finalize();
+        let mut ipad = [0x36u8; BLOCK_LEN];
+        let mut opad = [0x5cu8; BLOCK_LEN];
+        for i in 0..BLOCK_LEN {
+            ipad[i] ^= key_block[i];
+            opad[i] ^= key_block[i];
+        }
+
+        let mut inner = Sha256::new();
+        inner.update(&ipad);
+        let feed_strs = |h: &mut Sha256, tag: &[u8], items: &[String]| {
+            h.update(tag);
+            h.update((items.len() as u64).to_le_bytes());
+            for s in items {
+                h.update((s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
+            }
+        };
+
+        inner.update(b"hgb-cap-hmac-v2\0");
+        inner.update(self.token_id.to_le_bytes());
+        inner.update((self.principal_id.len() as u64).to_le_bytes());
+        inner.update(self.principal_id.as_bytes());
+        inner.update(self.issued_timestamp_ns.to_le_bytes());
+        inner.update(self.expiry_timestamp_ns.to_le_bytes());
+        inner.update(self.instruction_fuel_quota.to_le_bytes());
+        inner.update(self.memory_ceiling_bytes.to_le_bytes());
+        inner.update(self.timeout_sla_us.to_le_bytes());
+        inner.update(self.vcpu_quota.to_le_bytes());
+        inner.update([
+            self.allow_egress as u8,
+            self.allow_ingress as u8,
+            self.allow_process_spawn as u8,
+        ]);
+        inner.update(self.max_bandwidth_kbps.to_le_bytes());
+
+        let mut sorted_perms: Vec<String> = self.permissions.iter().cloned().collect();
+        sorted_perms.sort();
+        feed_strs(&mut inner, b"perms", &sorted_perms);
+
+        let read_s: Vec<String> = self
+            .read_roots
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let write_s: Vec<String> = self
+            .write_roots
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        feed_strs(&mut inner, b"read", &read_s);
+        feed_strs(&mut inner, b"write", &write_s);
+        feed_strs(&mut inner, b"hosts", &self.allowed_hosts);
+        feed_strs(&mut inner, b"cidrs", &self.allowed_cidrs);
+        feed_strs(&mut inner, b"bins", &self.allowed_binary_hashes);
+        inner.update((self.allowed_ports.len() as u64).to_le_bytes());
+        for port in &self.allowed_ports {
+            inner.update(port.to_le_bytes());
+        }
+
+        let inner_digest = inner.finalize();
+        let mut outer = Sha256::new();
+        outer.update(&opad);
+        outer.update(&inner_digest);
+        let digest = outer.finalize();
+
         let mut hex = String::with_capacity(64);
         for byte in digest {
             hex.push_str(&format!("{:02x}", byte));
@@ -271,7 +333,16 @@ impl CapabilityToken {
 
     pub fn verify_signature(&self, secret: &[u8]) -> bool {
         let expected = self.compute_signature(secret);
-        self.issuer_signature == expected
+        let a = self.issuer_signature.as_bytes();
+        let b = expected.as_bytes();
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        diff == 0
     }
 
     pub fn is_expired(&self) -> bool {
@@ -2308,21 +2379,78 @@ pub fn is_contained_within(path: &Path, root: &Path) -> bool {
     let norm_path = normalize_path(path);
     let norm_root = normalize_path(root);
 
-    if let Ok(c_root) = root.canonicalize() {
-        if let Ok(c_path) = path.canonicalize() {
-            return c_path.starts_with(&c_root);
-        }
-        let mut ancestor = path.parent();
-        while let Some(anc) = ancestor {
-            if let Ok(c_anc) = anc.canonicalize() {
-                return c_anc.starts_with(&c_root);
-            }
-            ancestor = anc.parent();
-        }
-    }
-
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+    if norm_path.components().any(|c| matches!(c, Component::ParentDir)) {
         return false;
     }
+
+    if let Ok(c_root) = root.canonicalize() {
+        if let Ok(c_path) = norm_path.canonicalize() {
+            return c_path.starts_with(&c_root);
+        }
+        // Walk ancestors ONLY on the lexically normalized path and re-attach remaining segments
+        let mut tail = Vec::new();
+        let mut cur = norm_path.as_path();
+        while let Some(parent) = cur.parent() {
+            if let Some(name) = cur.file_name() {
+                tail.push(name.to_os_string());
+            }
+            if let Ok(c_parent) = parent.canonicalize() {
+                let mut rebuilt = c_parent;
+                for seg in tail.into_iter().rev() {
+                    rebuilt.push(seg);
+                }
+                return rebuilt.starts_with(&c_root);
+            }
+            cur = parent;
+        }
+        return false;
+    }
+
     norm_path.starts_with(&norm_root)
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn test_capability_token_hmac_covers_all_fields_and_blocks_nonexistent_traversal() {
+        let secret = b"hagibis-hardened-32-byte-hmac-key";
+        let root_dir = std::env::temp_dir().join(format!(
+            "hgb_cap_hardening_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&root_dir).unwrap();
+
+        let mut token = CapabilityToken::builder("sandbox-agent")
+            .with_fs_read(&root_dir)
+            .with_crypto_verify()
+            .build(secret);
+        assert!(token.verify_signature(secret));
+
+        // Tampering with write_roots or allow_process_spawn MUST invalidate HMAC
+        let mut tampered_write = token.clone();
+        tampered_write.write_roots.push(PathBuf::from("/etc"));
+        assert!(!tampered_write.verify_signature(secret));
+
+        token.allow_process_spawn = true;
+        assert!(!token.verify_signature(secret));
+
+        // Non-existent nested `..` traversal MUST NOT escape root_dir
+        let valid_child = root_dir.join("new_subdir").join("output.txt");
+        assert!(is_contained_within(&valid_child, &root_dir));
+
+        let escape_path = root_dir
+            .join("nonexistent_dir")
+            .join("..")
+            .join("..")
+            .join("etc")
+            .join("passwd");
+        assert!(!is_contained_within(&escape_path, &root_dir));
+
+        let _ = fs::remove_dir_all(&root_dir);
+    }
 }

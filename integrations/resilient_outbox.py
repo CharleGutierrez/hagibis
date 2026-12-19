@@ -29,6 +29,10 @@ class OutboxStatus(str, Enum):
     DEAD_LETTER = "DEAD_LETTER"
 
 
+class OutboxBackpressureError(RuntimeError):
+    """Raised when outbox pending queue depth or payload size exceeds configured SLA limits."""
+
+
 @dataclass
 class OutboxRecord:
     op_id: str
@@ -95,6 +99,9 @@ class PersistentTransactionalOutbox:
         default_backoff_base_ms: float = 50.0,
         default_backoff_max_ms: float = 30_000.0,
         in_flight_lease_ms: int = 60_000,
+        max_pending_messages: int = 10_000,
+        max_payload_bytes: int = 1_048_576,
+        max_event_log_bytes: int = 33_554_432,
     ) -> None:
         self.sqlite_path = Path(sqlite_path)
         self.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
@@ -106,6 +113,9 @@ class PersistentTransactionalOutbox:
         self.default_backoff_base_ms = max(1.0, float(default_backoff_base_ms))
         self.default_backoff_max_ms = max(self.default_backoff_base_ms, float(default_backoff_max_ms))
         self.in_flight_lease_ms = max(100, int(in_flight_lease_ms))
+        self.max_pending_messages = max(1, int(max_pending_messages))
+        self.max_payload_bytes = max(1024, int(max_payload_bytes))
+        self.max_event_log_bytes = max(4096, int(max_event_log_bytes))
 
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self.sqlite_path), check_same_thread=False)
@@ -153,6 +163,12 @@ class PersistentTransactionalOutbox:
     def _append_event(self, record: Dict[str, Any]) -> None:
         if self.event_bus_path is None:
             return
+        try:
+            if self.event_bus_path.exists() and self.event_bus_path.stat().st_size >= self.max_event_log_bytes:
+                rotated = self.event_bus_path.with_suffix(self.event_bus_path.suffix + ".1")
+                self.event_bus_path.replace(rotated)
+        except OSError:
+            pass
         line = json.dumps(record, sort_keys=True, default=str)
         with self.event_bus_path.open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
@@ -255,19 +271,11 @@ class PersistentTransactionalOutbox:
         now_ms = time.time_ns() // 1_000_000
         eff_max_attempts = max(1, int(max_attempts or self.default_max_attempts))
         payload_json = json.dumps(payload, sort_keys=True, default=str)
+        if len(payload_json.encode("utf-8")) > self.max_payload_bytes:
+            raise OutboxBackpressureError(
+                f"Outbox payload exceeds max_payload_bytes ({self.max_payload_bytes})"
+            )
         op_id = f"{op_prefix}-{uuid.uuid4().hex[:16]}"
-
-        if self.ring is not None:
-            staged = {
-                "op_id": op_id,
-                "idempotency_key": idempotency_key,
-                "channel": channel,
-                "operation": operation,
-                "entity_id": entity_id,
-                "payload": payload,
-                "created_at_ms": now_ms,
-            }
-            self.ring.push(canonical_json_bytes(staged))
 
         with self._lock:
             existing = self._conn.execute(
@@ -283,6 +291,15 @@ class PersistentTransactionalOutbox:
             ).fetchone()
             if existing:
                 return self._row_to_record(existing)
+
+            active_row = self._conn.execute(
+                "SELECT COUNT(*) FROM outbox_messages WHERE status IN ('PENDING', 'IN_FLIGHT')"
+            ).fetchone()
+            active_count = int(active_row[0]) if active_row else 0
+            if active_count >= self.max_pending_messages:
+                raise OutboxBackpressureError(
+                    f"Outbox backpressure ceiling reached ({active_count}/{self.max_pending_messages})"
+                )
 
             self._conn.execute(
                 """
@@ -308,6 +325,17 @@ class PersistentTransactionalOutbox:
                 ),
             )
             self._conn.commit()
+            if self.ring is not None:
+                staged = {
+                    "op_id": op_id,
+                    "idempotency_key": idempotency_key,
+                    "channel": channel,
+                    "operation": operation,
+                    "entity_id": entity_id,
+                    "payload": payload,
+                    "created_at_ms": now_ms,
+                }
+                self.ring.push(canonical_json_bytes(staged))
             self._append_event(
                 {
                     "event": "queued_offline",

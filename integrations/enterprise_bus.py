@@ -20,6 +20,7 @@ import hashlib
 import inspect
 import json
 import os
+import secrets
 import socket
 import sys
 import threading
@@ -91,12 +92,16 @@ class ZeroConfigTokenManager:
 
         self.cache_ttl_secs = max(1.0, float(cache_ttl_secs))
         if allow_dev_ephemeral is None:
-            strict_no_dev = os.environ.get("HGB_STRICT_NO_DEV_TOKENS", "").strip() in ("1", "true", "yes")
+            strict_no_dev = (
+                os.environ.get("HGB_STRICT_NO_DEV_TOKENS", "").strip().lower() in ("1", "true", "yes")
+                or os.environ.get("HGB_PRODUCTION_MODE", "").strip().lower() in ("1", "true", "yes")
+            )
             self.allow_dev_ephemeral = not strict_no_dev
         else:
             self.allow_dev_ephemeral = bool(allow_dev_ephemeral)
 
         self._lock = threading.Lock()
+        self._ephemeral_salt = secrets.token_bytes(32)
         self._cache: Dict[str, ResolvedTokenBundle] = {}
         self._ephemeral_overrides: Dict[str, ResolvedTokenBundle] = {}
 
@@ -209,12 +214,20 @@ class ZeroConfigTokenManager:
                 bearer = entry.strip()
                 source = f"keystore:{self.token_file}"
 
-        # 3. Deterministic zero-config local/dev fallback token
+        # 3. CSPRNG-salted zero-config local/dev fallback token (unforgeable from hostname alone)
         if not bearer and not api_key and self.allow_dev_ephemeral:
-            host = socket.gethostname()
-            digest = hashlib.blake2b(f"hagibis-zc:{host}:{key}".encode("utf-8"), digest_size=16).hexdigest()
+            digest = hashlib.blake2b(
+                f"hagibis-zc:{key}".encode("utf-8"),
+                key=self._ephemeral_salt,
+                digest_size=16,
+            ).hexdigest()
+            hmac_digest = hashlib.blake2b(
+                f"hagibis-zc-hmac:{key}".encode("utf-8"),
+                key=self._ephemeral_salt,
+                digest_size=32,
+            ).hexdigest()
             bearer = f"hgb-zc-{key}-{digest}"
-            hmac_secret = hmac_secret or f"hgb-zc-hmac-{digest}"
+            hmac_secret = hmac_secret or f"hgb-zc-hmac-{hmac_digest}"
             source = "zero_config_ephemeral"
 
         bundle = ResolvedTokenBundle(

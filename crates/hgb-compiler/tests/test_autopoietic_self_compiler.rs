@@ -100,4 +100,15 @@ pub fn cognitive_reduce_step(n: i32, scale: i32) -> i32 {
     assert!(mut_receipt.mutated_elements >= 4);
     assert_ne!(mut_receipt.new_checksum, 0);
     assert!(mut_receipt.new_scale > 0.0);
+
+    // Hardening checks: reject integer overflow, NaN hyperparameters, and unsafe target_fn traversal
+    assert!(compiler
+        .mutate_ast_weights_online(&mut weights, &mut scales, usize::MAX / 2, 8, 0, &feedback, 1.0, 0.35)
+        .is_err());
+    assert!(compiler
+        .mutate_ast_weights_online(&mut weights, &mut scales, 2, 8, 0, &feedback, f32::NAN, 0.35)
+        .is_err());
+    assert!(compiler
+        .execute_autopoietic_cycle(&receipt1.mutated_rust_source, "../escape_fn", &thermal_profile)
+        .is_err());
 }

@@ -43,13 +43,16 @@ RUN_TEST_SUITE=false
 TEST_PID_QUARANTINE=false
 LLM_MODEL="${LLM_MODEL:-deepseek-coder}"
 LLM_PROVIDER="${LLM_PROVIDER:-auto}"
-CIRCUIT_BREAKER_FILE="${CIRCUIT_BREAKER_FILE:-/tmp/hgb_healer_circuit_breaker.json}"
 _HGB_STATE_DIR_OVERRIDE=false
 if [ -n "${HGB_STATE_DIR:-}" ]; then
     _HGB_STATE_DIR_OVERRIDE=true
 fi
 _HGB_IMMUNITY_DIR_EXPLICIT="${HGB_IMMUNITY_DIR:-}"
 HGB_STATE_DIR="${HGB_STATE_DIR:-${HOME:-/tmp}/.hagibis}"
+_HGB_RUNTIME_STATE_DIR="${XDG_RUNTIME_DIR:-${HGB_STATE_DIR}/run}"
+mkdir -p "$HGB_STATE_DIR" "$_HGB_RUNTIME_STATE_DIR" 2>/dev/null || true
+chmod 700 "$HGB_STATE_DIR" "$_HGB_RUNTIME_STATE_DIR" 2>/dev/null || true
+CIRCUIT_BREAKER_FILE="${CIRCUIT_BREAKER_FILE:-${_HGB_RUNTIME_STATE_DIR}/hgb_healer_circuit_breaker.json}"
 HGB_FINGERPRINT_STATE="${HGB_FINGERPRINT_STATE:-${HGB_STATE_DIR}/healer_fingerprints.json}"
 HGB_PID_STATE="${HGB_PID_STATE:-${HGB_STATE_DIR}/healer_pid_state.json}"
 HGB_QUARANTINE_DIR="${HGB_QUARANTINE_DIR:-${WORKSPACE_ROOT}/.hgb/quarantine}"
@@ -57,7 +60,17 @@ HGB_IMMUNITY_DIR="${HGB_IMMUNITY_DIR:-}"
 HGB_IMMUNITY_LEDGER="${HGB_IMMUNITY_LEDGER:-}"
 HGB_PREEMPTIVE_PATCHES_JSON="${HGB_PREEMPTIVE_PATCHES_JSON:-}"
 HGB_BUILDER_OVERRIDES_ENV="${HGB_BUILDER_OVERRIDES_ENV:-}"
-HGB_MESH_HMAC_SECRET="${HGB_MESH_HMAC_SECRET:-hagibis-cognition-mesh-default-32b}"
+if [ -z "${HGB_MESH_HMAC_SECRET:-}" ]; then
+    _HGB_MESH_SECRET_FILE="${HGB_STATE_DIR}/mesh_hmac.key"
+    if [ ! -f "$_HGB_MESH_SECRET_FILE" ]; then
+        (umask 077 && head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$_HGB_MESH_SECRET_FILE") 2>/dev/null || true
+    fi
+    if [ -f "$_HGB_MESH_SECRET_FILE" ]; then
+        HGB_MESH_HMAC_SECRET="$(cat "$_HGB_MESH_SECRET_FILE")"
+    else
+        HGB_MESH_HMAC_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+    fi
+fi
 HGB_MESH_NODE_ID="${HGB_MESH_NODE_ID:-$(hostname -s 2>/dev/null || echo hgb-local-healer)}"
 HGB_MESH_PEERS="${HGB_MESH_PEERS:-}"
 PID_KP="${PID_KP:-2.0}"
@@ -186,7 +199,7 @@ track_ast_fingerprint_occurrence() {
 
     mkdir -p "$(dirname "$HGB_FINGERPRINT_STATE")"
     python3 -c "
-import json, os, time, sys
+import fcntl, json, os, tempfile, time, sys
 
 state_file = sys.argv[1]
 fp = sys.argv[2]
@@ -197,46 +210,59 @@ span = sys.argv[6]
 msg = sys.argv[7]
 now = time.time()
 
-data = {
-    'last_fingerprint': '',
-    'consecutive_count': 0,
-    'fingerprint_counts': {},
-    'history': []
-}
-if os.path.exists(state_file):
+lock_file = state_file + '.lock'
+state_dir = os.path.dirname(state_file) or '.'
+with open(lock_file, 'w') as lf:
+    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+    data = {
+        'last_fingerprint': '',
+        'consecutive_count': 0,
+        'fingerprint_counts': {},
+        'history': []
+    }
+    if os.path.exists(state_file) and not os.path.islink(state_file):
+        try:
+            with open(state_file, 'r') as f:
+                data = json.load(f)
+        except Exception:
+            pass
+
+    last_fp = data.get('last_fingerprint', '')
+    consecutive = data.get('consecutive_count', 0)
+
+    if last_fp == fp:
+        consecutive += 1
+    else:
+        consecutive = 1
+        data['last_fingerprint'] = fp
+
+    data['consecutive_count'] = consecutive
+    counts = data.setdefault('fingerprint_counts', {})
+    counts[fp] = counts.get(fp, 0) + 1
+
+    hist = data.setdefault('history', [])
+    hist.append({
+        'fingerprint': fp,
+        'timestamp': now,
+        'code': code,
+        'file': file_p,
+        'line': line,
+        'span': span,
+        'consecutive': consecutive
+    })
+    data['history'] = hist[-50:]
+
+    fd, tmp_path = tempfile.mkstemp(dir=state_dir, suffix='.tmp')
     try:
-        with open(state_file, 'r') as f:
-            data = json.load(f)
+        with os.fdopen(fd, 'w') as tf:
+            json.dump(data, tf, indent=2)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_path, state_file)
     except Exception:
-        pass
-
-last_fp = data.get('last_fingerprint', '')
-consecutive = data.get('consecutive_count', 0)
-
-if last_fp == fp:
-    consecutive += 1
-else:
-    consecutive = 1
-    data['last_fingerprint'] = fp
-
-data['consecutive_count'] = consecutive
-counts = data.setdefault('fingerprint_counts', {})
-counts[fp] = counts.get(fp, 0) + 1
-
-hist = data.setdefault('history', [])
-hist.append({
-    'fingerprint': fp,
-    'timestamp': now,
-    'code': code,
-    'file': file_p,
-    'line': line,
-    'span': span,
-    'consecutive': consecutive
-})
-data['history'] = hist[-50:]
-
-with open(state_file, 'w') as f:
-    json.dump(data, f, indent=2)
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
 
 print(consecutive)
 " "$HGB_FINGERPRINT_STATE" "$fingerprint" "$error_code" "$file_path" "$line_num" "$span_str" "$error_msg"

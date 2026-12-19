@@ -63,19 +63,57 @@ unsafe impl Sync for MojoAutopoieticFfi {}
 
 static AUTOPOIETIC_FFI: OnceLock<MojoAutopoieticFfi> = OnceLock::new();
 
+#[cfg(unix)]
+fn is_trusted_shared_lib(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if !path.is_absolute() {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let my_uid = unsafe { libc::geteuid() };
+    let owner_ok = meta.uid() == my_uid || meta.uid() == 0;
+    let mode_ok = (meta.mode() & 0o022) == 0;
+    owner_ok && mode_ok
+}
+
+#[cfg(not(unix))]
+fn is_trusted_shared_lib(path: &Path) -> bool {
+    path.is_absolute() && path.is_file()
+}
+
+fn validate_target_fn_identifier(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(HgbError::InvalidInput(format!(
+            "Unsafe target function identifier: {name:?}"
+        )));
+    }
+    Ok(())
+}
+
 fn autopoietic_ffi() -> &'static MojoAutopoieticFfi {
     AUTOPOIETIC_FFI.get_or_init(|| {
         let search_dirs = [
             "/home/toshiba/.local/lib",
+            "/home/toshiba/.cargo/bin",
+            "/home/toshiba/hagibis/target/release",
             "/var/tmp/hagibis-lexar-target/release",
             "/var/tmp/hagibis-target/release",
-            "/home/toshiba/hagibis/target/release",
-            "target/release",
         ];
         let mut profile_to_mutation = None;
         let mut mutate_ast_weights_online = None;
         for dir in search_dirs {
             let p = format!("{dir}/libhgb_mojo_ast_weights.so");
+            if !is_trusted_shared_lib(Path::new(&p)) {
+                continue;
+            }
             if let Ok(cp) = CString::new(p) {
                 let handle = unsafe { libc::dlopen(cp.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
                 if !handle.is_null() {
@@ -572,11 +610,17 @@ impl AutopoieticSelfCompiler {
             .as_ref()
             .map_or(1, |g| g.generation + 1);
 
+        validate_target_fn_identifier(target_fn)?;
         let active_path = self.staging_dir.join(format!("{target_fn}.active.wasm"));
         let staging_path = self
             .staging_dir
             .join(format!("{target_fn}.staging.gen{next_gen}.wasm"));
-        fs::write(&staging_path, &candidate_wasm)?;
+        {
+            use std::io::Write;
+            let mut file = fs::File::create(&staging_path)?;
+            file.write_all(&candidate_wasm)?;
+            file.sync_all()?;
+        }
         fs::rename(&staging_path, &active_path)?;
 
         let new_slot = HotSwappedGeneration {
@@ -651,15 +695,30 @@ impl AutopoieticSelfCompiler {
         reward_signal: f32,
         learning_rate: f32,
     ) -> Result<AstWeightMutationReceipt> {
+        let total_elems = num_patterns.checked_mul(dim).ok_or_else(|| {
+            HgbError::InvalidInput("AST weight tensor dimensions overflow usize".into())
+        })?;
+        let num_patterns_i32 = i32::try_from(num_patterns).map_err(|_| {
+            HgbError::InvalidInput("AST weight num_patterns exceeds i32::MAX".into())
+        })?;
+        let dim_i32 = i32::try_from(dim)
+            .map_err(|_| HgbError::InvalidInput("AST weight dim exceeds i32::MAX".into()))?;
+        let target_idx_i32 = i32::try_from(target_pattern_idx).map_err(|_| {
+            HgbError::InvalidInput("AST weight target_pattern_idx exceeds i32::MAX".into())
+        })?;
+
         if num_patterns == 0
             || dim == 0
             || target_pattern_idx >= num_patterns
-            || quantized_weights.len() < num_patterns * dim
+            || quantized_weights.len() < total_elems
             || scales.len() < num_patterns
             || feedback_embedding.len() < dim
+            || !reward_signal.is_finite()
+            || !learning_rate.is_finite()
         {
             return Err(HgbError::InvalidInput(
-                "Invalid AST weight tensor dimensions or target index".into(),
+                "Invalid AST weight tensor dimensions, target index, or non-finite hyperparameters"
+                    .into(),
             ));
         }
 
@@ -669,9 +728,9 @@ impl AutopoieticSelfCompiler {
                 func(
                     quantized_weights.as_mut_ptr(),
                     scales.as_mut_ptr(),
-                    num_patterns as i32,
-                    dim as i32,
-                    target_pattern_idx as i32,
+                    num_patterns_i32,
+                    dim_i32,
+                    target_idx_i32,
                     feedback_embedding.as_ptr(),
                     reward_signal,
                     learning_rate,

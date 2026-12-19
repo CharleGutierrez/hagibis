@@ -61,8 +61,12 @@ static long (*const hgb_bpf_ringbuf_output)(void *ringbuf, void *data, __u64 siz
 #define HGB_NR_USERFAULTFD 323
 #define HGB_NR_PERF_EVENT_OPEN 298
 #define HGB_NR_IO_URING_SETUP 425
+#define HGB_NR_OPEN_TREE 428
 #define HGB_NR_MOVE_MOUNT 429
+#define HGB_NR_FSOPEN 430
+#define HGB_NR_FSMOUNT 432
 #define HGB_NR_CLONE3 435
+#define HGB_NR_PIDFD_GETFD 438
 
 #define HGB_HOMEOSTATIC_HORIZON_NS 100000000ULL /* 100ms predictive kernel lead */
 #define HGB_ACT_HOMEOSTATIC_PREEMPT_100MS 7
@@ -321,6 +325,16 @@ int hgb_tp_sys_enter_sandbox(struct hgb_tp_sys_enter *ctx) {
                               nr == HGB_NR_BRK || nr == HGB_NR_MADVISE ||
                               nr == HGB_NR_CLONE || nr == HGB_NR_CLONE3);
 
+    /* Verify forecast freshness so a stalled governor never locks processes in permanent quarantine */
+    int forecast_fresh = 0;
+    if (forecast && forecast->forecast_timestamp_ns > 0 && now_ns >= forecast->forecast_timestamp_ns) {
+        __u64 horizon = forecast->horizon_ns ? forecast->horizon_ns : HGB_HOMEOSTATIC_HORIZON_NS;
+        if (horizon > 5000000000ULL) {
+            horizon = 5000000000ULL;
+        }
+        forecast_fresh = ((now_ns - forecast->forecast_timestamp_ns) <= horizon);
+    }
+
     struct hgb_pid_velocity_state *vel = hgb_bpf_map_lookup_elem(&hgb_pid_velocity_map, &pid);
     if (!vel) {
         struct hgb_pid_velocity_state init_vel = {};
@@ -329,30 +343,33 @@ int hgb_tp_sys_enter_sandbox(struct hgb_tp_sys_enter *ctx) {
         init_vel.mem_friction_syscalls = is_mem_friction_nr ? 1 : 0;
         hgb_bpf_map_update_elem(&hgb_pid_velocity_map, &pid, &init_vel, BPF_ANY);
     } else {
+        __u32 cur_mem_syscalls = 0;
         if (now_ns - vel->window_start_ns >= HGB_HOMEOSTATIC_HORIZON_NS) {
             vel->window_start_ns = now_ns;
             vel->syscall_burst_count = 1;
             vel->mem_friction_syscalls = is_mem_friction_nr ? 1 : 0;
+            cur_mem_syscalls = vel->mem_friction_syscalls;
         } else {
-            vel->syscall_burst_count += 1;
+            __sync_fetch_and_add(&vel->syscall_burst_count, 1);
             if (is_mem_friction_nr) {
-                vel->mem_friction_syscalls += 1;
+                __sync_fetch_and_add(&vel->mem_friction_syscalls, 1);
+                cur_mem_syscalls = vel->mem_friction_syscalls;
             }
         }
-        if (forecast && forecast->preempt_level >= 2 &&
+        if (forecast_fresh && forecast && forecast->preempt_level >= 2 &&
             is_mem_friction_nr &&
             (forecast->mem_friction_permille >= 750 || forecast->security_anomaly_permille >= 750) &&
-            vel->mem_friction_syscalls >= 256) {
-            vel->anomaly_strikes += 1;
+            cur_mem_syscalls >= 256) {
+            __sync_fetch_and_add(&vel->anomaly_strikes, 1);
             vel->last_preempt_level = forecast->preempt_level;
             bump_counter(8);
             emit_event(pid, uid, nr, HGB_ACT_HOMEOSTATIC_PREEMPT_100MS, pol.enforce_mode, 0, 0);
         }
     }
 
-    /* Tighten enforcement mode 100ms ahead when Neural-Causal Governor signals quarantine lock */
+    /* Tighten enforcement mode 100ms ahead when fresh Neural-Causal Governor signals quarantine lock */
     __u32 eff_enforce_mode = pol.enforce_mode;
-    if (forecast && forecast->preempt_level >= 3 &&
+    if (forecast_fresh && forecast && forecast->preempt_level >= 3 &&
         forecast->security_anomaly_permille >= 780 &&
         eff_enforce_mode == HGB_POLICY_AUDIT_ONLY) {
         eff_enforce_mode = HGB_POLICY_ENFORCE_KILL;
@@ -365,12 +382,13 @@ int hgb_tp_sys_enter_sandbox(struct hgb_tp_sys_enter *ctx) {
     } else if (pol.deny_ptrace &&
                (nr == HGB_NR_PTRACE || nr == HGB_NR_PROCESS_VM_READV ||
                 nr == HGB_NR_PROCESS_VM_WRITEV || nr == HGB_NR_USERFAULTFD ||
-                nr == HGB_NR_KEYCTL)) {
+                nr == HGB_NR_KEYCTL || nr == HGB_NR_PIDFD_GETFD)) {
         matched_action = eff_enforce_mode;
     } else if (pol.deny_priv_mounts &&
                (nr == HGB_NR_MOUNT || nr == HGB_NR_UMOUNT2 || nr == HGB_NR_UNSHARE ||
                 nr == HGB_NR_SETNS || nr == HGB_NR_OPEN_BY_HANDLE_AT ||
-                nr == HGB_NR_PIVOT_ROOT || nr == HGB_NR_CHROOT || nr == HGB_NR_MOVE_MOUNT)) {
+                nr == HGB_NR_PIVOT_ROOT || nr == HGB_NR_CHROOT || nr == HGB_NR_MOVE_MOUNT ||
+                nr == HGB_NR_OPEN_TREE || nr == HGB_NR_FSOPEN || nr == HGB_NR_FSMOUNT)) {
         matched_action = eff_enforce_mode;
     } else if (pol.deny_kernel_mod &&
                (nr == HGB_NR_INIT_MODULE || nr == HGB_NR_FINIT_MODULE || nr == HGB_NR_DELETE_MODULE ||
@@ -407,9 +425,11 @@ int hgb_cg_connect4_imds_guard(struct bpf_sock_addr *ctx) {
         return 1; /* Allow */
     }
 
-    /* Block link-local 169.254.0.0/16 cloud metadata endpoints */
+    /* Block link-local 169.254.0.0/16 and Alibaba Cloud 100.100.100.200 metadata endpoints */
     __u32 dst_ip = ctx->user_ip4;
-    if ((dst_ip & __hgb_htonl(0xFFFF0000U)) == __hgb_htonl(0xA9FE0000U)) {
+    int is_link_local_imds = ((dst_ip & __hgb_htonl(0xFFFF0000U)) == __hgb_htonl(0xA9FE0000U));
+    int is_alibaba_imds = (dst_ip == __hgb_htonl(0x646464C8U));
+    if (is_link_local_imds || is_alibaba_imds) {
         __u32 uid = (__u32)hgb_bpf_get_current_uid_gid();
         bump_counter(1);
         bump_counter(6);
@@ -438,10 +458,12 @@ int hgb_cg_connect6_imds_guard(struct bpf_sock_addr *ctx) {
      */
     int is_v4_mapped_imds = (ctx->user_ip6[0] == 0 && ctx->user_ip6[1] == 0 &&
         ctx->user_ip6[2] == __hgb_htonl(0x0000FFFFU) &&
-        (ctx->user_ip6[3] & __hgb_htonl(0xFFFF0000U)) == __hgb_htonl(0xA9FE0000U));
+        ((ctx->user_ip6[3] & __hgb_htonl(0xFFFF0000U)) == __hgb_htonl(0xA9FE0000U) ||
+         ctx->user_ip6[3] == __hgb_htonl(0x646464C8U)));
     int is_aws_v6_imds = (ctx->user_ip6[0] == __hgb_htonl(0xFD000EC2U));
+    int is_link_local_v6 = ((ctx->user_ip6[0] & __hgb_htonl(0xFFC00000U)) == __hgb_htonl(0xFE800000U));
 
-    if (is_v4_mapped_imds || is_aws_v6_imds) {
+    if (is_v4_mapped_imds || is_aws_v6_imds || is_link_local_v6) {
         __u32 uid = (__u32)hgb_bpf_get_current_uid_gid();
         bump_counter(1);
         bump_counter(6);
