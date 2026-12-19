@@ -2179,7 +2179,7 @@ impl HagibisDaemon {
                 }
             }
             HgbRequest::ModelList => {
-                let inventory = hgb_core::ModelDiscoveryEngine::discover_installed().await;
+                let inventory = hgb_core::ModelDiscoveryEngine::refresh_live_catalog(false).await;
                 HgbResponse::ModelList(inventory.to_ipc_model_strings())
             }
             HgbRequest::VibeRace { prompt, target_dir } => {

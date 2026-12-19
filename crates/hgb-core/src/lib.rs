@@ -804,8 +804,8 @@ pub use cloud_fabric::{
 pub use model_catalog::{
     canonical_frontier_specs, classify_model_provider, find_binary_in_path,
     is_known_frontier_model, is_local_model_id, scan_offline_ollama_manifests,
-    DetectedProviderInfo, DiscoveredModelEntry, FrontierModelSpec, ModelDiscoveryEngine,
-    ModelDiscoveryOptions, ModelOrigin, SystemModelInventory,
+    CachedModelInventory, DetectedProviderInfo, DiscoveredModelEntry, FrontierModelSpec,
+    ModelDiscoveryEngine, ModelDiscoveryOptions, ModelOrigin, SystemModelInventory,
 };
 
 // ===========================================================================

@@ -618,11 +618,12 @@ impl ReplEditor {
             let mut candidates: Vec<String> = vec![
                 "list".to_string(),
                 "list --all".to_string(),
+                "refresh".to_string(),
                 "current".to_string(),
                 "auto".to_string(),
             ];
 
-            let inventory = hgb_core::ModelDiscoveryEngine::discover_sync_snapshot(true);
+            let inventory = hgb_core::ModelDiscoveryEngine::cached_or_sync_snapshot(true);
             for entry in inventory.all_models() {
                 if !candidates.contains(&entry.id) {
                     candidates.push(entry.id.clone());
@@ -1356,6 +1357,16 @@ impl HagibisRepl {
 
         Self::print_banner_with_model(self.model.as_deref());
 
+        // Refresh live local & frontier serving AI model catalog on program load
+        let refreshed_inv = hgb_core::ModelDiscoveryEngine::refresh_live_catalog(false).await;
+        println!(
+            "  {} Refreshed AI models on startup: {} local • {} frontier ({} live-serving verified)\n",
+            "🔄".cyan(),
+            refreshed_inv.local_models.len().to_string().magenta().bold(),
+            refreshed_inv.frontier_models.len().to_string().cyan().bold(),
+            refreshed_inv.live_verified_count().to_string().green().bold(),
+        );
+
         let mut editor = ReplEditor::new();
 
         loop {
@@ -1788,6 +1799,10 @@ impl HagibisRepl {
                 if lower.is_empty() || lower == "list" || lower == "ls" || lower == "show" || lower == "list --all" || lower == "--all" || lower == "all" {
                     let show_all = lower.contains("all");
                     self.show_models(show_all).await;
+                } else if lower == "refresh" || lower == "sync" || lower == "update" || lower == "refresh --all" {
+                    let show_all = lower.contains("all");
+                    println!("  {} Refreshing live local & frontier AI model catalog...", "🔄".cyan());
+                    self.show_models(show_all).await;
                 } else if lower == "current" || lower == "status" || lower == "get" {
                     let current = self.model.as_deref().unwrap_or("auto");
                     let (pkey, pdisplay) = hgb_core::classify_model_provider(current);
@@ -1808,6 +1823,7 @@ impl HagibisRepl {
                     println!("\n{}", "💡 Model Switch Command Usage:".bold().cyan());
                     println!("  /model [list|ls|show]           List autodetected local and frontier models");
                     println!("  /model list --all               Include all frontier LLM catalogs (including unconfigured)");
+                    println!("  /model refresh [--all]          Force live refresh of local runtimes & frontier serving models");
                     println!("  /model [current|status]         Display currently active model");
                     println!("  /model <name>                   Switch to specific model (e.g. /model gpt-6.2-astra, /model gemini-3.8-flash)");
                     println!("  /model switch <name>            Explicit switch syntax");
@@ -3778,16 +3794,14 @@ impl HagibisRepl {
 
     pub async fn show_models(&self, show_all: bool) {
         let current = self.model.as_deref().unwrap_or("auto");
-        let inventory = hgb_core::ModelDiscoveryEngine::discover_with_options(
-            hgb_core::ModelDiscoveryOptions {
-                include_unconfigured_frontier: show_all,
-                ..Default::default()
-            },
-        )
-        .await;
+        let inventory = hgb_core::ModelDiscoveryEngine::refresh_live_catalog(show_all).await;
 
-        println!("\n{}", "🪽 HAGIBIS AUTODETECTED MODEL REGISTRY 🪽".bold().cyan());
-        println!("  [•] Active Model: {}", current.yellow().bold());
+        println!("\n{}", "🪽 HAGIBIS AUTODETECTED MODEL REGISTRY (LIVE REFRESHED) 🪽".bold().cyan());
+        println!(
+            "  [•] Active Model: {}  |  Live-Serving Verified: {}",
+            current.yellow().bold(),
+            inventory.live_verified_count().to_string().green().bold()
+        );
 
         for p in &inventory.providers {
             if !show_all && !p.available && p.cli_installed.is_none() && p.model_count == 0 {
@@ -3860,7 +3874,13 @@ impl HagibisRepl {
                 } else {
                     "".to_string()
                 };
-                let avail_mark = if m.is_available {
+                let is_live_served = m.details.contains("Live API")
+                    || m.details.contains("Live Codex")
+                    || m.details.contains("Live Copilot")
+                    || m.details.contains("Live • Serving");
+                let avail_mark = if is_live_served {
+                    "LIVE • SERVING".green().bold().to_string()
+                } else if m.is_available {
                     "READY".green().to_string()
                 } else {
                     "NEEDS AUTH".yellow().to_string()

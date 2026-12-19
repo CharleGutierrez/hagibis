@@ -151,6 +151,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // Immediately refresh live local + frontier AI model catalog on daemon startup,
+    // and keep it periodically synced in the background every 15 minutes.
+    hgb_core::ModelDiscoveryEngine::spawn_startup_refresh();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(900));
+        interval.tick().await; // skip immediate tick (already started above)
+        loop {
+            interval.tick().await;
+            let _ = hgb_core::ModelDiscoveryEngine::refresh_live_catalog(true).await;
+        }
+    });
+
     let daemon = HagibisDaemon::new(socket_path);
     daemon.run().await?;
     Ok(())

@@ -20,7 +20,8 @@
 use std::collections::HashSet;
 use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -124,7 +125,60 @@ pub struct SystemModelInventory {
     pub providers: Vec<DetectedProviderInfo>,
 }
 
+/// Cached live-refreshed model inventory stored in memory and at `~/.hgb/model_catalog_cache.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedModelInventory {
+    pub refreshed_at_unix: u64,
+    pub include_unconfigured_frontier: bool,
+    pub live_verified_count: usize,
+    pub inventory: SystemModelInventory,
+}
+
+static LIVE_MODEL_CACHE: OnceLock<RwLock<Option<CachedModelInventory>>> = OnceLock::new();
+
+fn live_model_cache() -> &'static RwLock<Option<CachedModelInventory>> {
+    LIVE_MODEL_CACHE.get_or_init(|| RwLock::new(None))
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 impl SystemModelInventory {
+    /// Count models backed by live local runtimes or live remote provider `/models` probes.
+    pub fn live_verified_count(&self) -> usize {
+        let local_live = self.local_models.iter().filter(|m| m.is_available).count();
+        let frontier_live = self
+            .frontier_models
+            .iter()
+            .filter(|m| m.details.contains("Live API") || m.details.contains("Live Codex") || m.details.contains("Live Copilot") || m.details.contains("Live • Serving"))
+            .count();
+        local_live + frontier_live
+    }
+
+    /// Filter a full superset inventory down to configured / CLI-detected frontier providers.
+    pub fn filtered_for_configured(&self) -> Self {
+        let cli_providers: HashSet<&str> = self
+            .providers
+            .iter()
+            .filter(|p| p.available || p.cli_installed.is_some())
+            .map(|p| p.provider_id.as_str())
+            .collect();
+        let frontier_models = self
+            .frontier_models
+            .iter()
+            .filter(|m| m.is_available || cli_providers.contains(m.provider_id.as_str()))
+            .cloned()
+            .collect();
+        Self {
+            local_models: self.local_models.clone(),
+            frontier_models,
+            providers: self.providers.clone(),
+        }
+    }
     /// Returns all discovered model entries (local runtimes first, then frontier providers).
     pub fn all_models(&self) -> impl Iterator<Item = &DiscoveredModelEntry> {
         self.local_models.iter().chain(self.frontier_models.iter())
@@ -166,6 +220,12 @@ impl SystemModelInventory {
             }
             let status_tag = if m.is_local {
                 "Local • 0ms"
+            } else if m.details.contains("Live API")
+                || m.details.contains("Live Codex")
+                || m.details.contains("Live Copilot")
+                || m.details.contains("Live • Serving")
+            {
+                "Live • Serving"
             } else if m.is_available {
                 "Ready"
             } else {
@@ -1298,6 +1358,71 @@ fn sanitize_models_url(base_url: &str) -> String {
     }
 }
 
+async fn probe_gemini_live_models(
+    client: &reqwest::Client,
+    api_key: Option<&str>,
+    oauth_token: Option<&str>,
+) -> Vec<(String, String)> {
+    let req = if let Some(key) = api_key {
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models?key={}&pageSize=100",
+            key
+        );
+        client.get(url)
+    } else if let Some(tok) = oauth_token {
+        client
+            .get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100")
+            .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", tok))
+    } else {
+        return Vec::new();
+    };
+
+    let Ok(resp) = req.send().await else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(val) = resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    let Some(items) = val.get("models").and_then(|d| d.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut out: Vec<(String, String)> = Vec::new();
+    for item in items {
+        let Some(raw_name) = item.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let id = raw_name.strip_prefix("models/").unwrap_or(raw_name).to_string();
+        let lower = id.to_ascii_lowercase();
+        if !lower.starts_with("gemini-")
+            || lower.contains("embedding")
+            || lower.contains("aqa")
+            || lower.contains("tts")
+            || lower.contains("imagen")
+        {
+            continue;
+        }
+        if let Some(methods) = item
+            .get("supportedGenerationMethods")
+            .and_then(|m| m.as_array())
+        {
+            let supports_generate = methods
+                .iter()
+                .any(|m| m.as_str() == Some("generateContent"));
+            if !supports_generate {
+                continue;
+            }
+        }
+        out.push((id, "Live API • Serving".to_string()));
+    }
+    // Sort newest Gemini versions first
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out
+}
+
 fn filter_openai_chat_model(id: &str) -> bool {
     let l = id.to_lowercase();
     (l.starts_with("gpt-")
@@ -1318,6 +1443,122 @@ fn filter_openai_chat_model(id: &str) -> bool {
 pub struct ModelDiscoveryEngine;
 
 impl ModelDiscoveryEngine {
+    /// On-disk JSON cache path (`$HGB_MODEL_CACHE_PATH` or `~/.hgb/model_catalog_cache.json`).
+    pub fn cache_file_path() -> PathBuf {
+        if let Ok(explicit) = std::env::var("HGB_MODEL_CACHE_PATH") {
+            if !explicit.trim().is_empty() {
+                return PathBuf::from(explicit);
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            PathBuf::from(home).join(".hgb").join("model_catalog_cache.json")
+        } else {
+            PathBuf::from(".hgb_model_catalog_cache.json")
+        }
+    }
+
+    fn store_cached_inventory(inv: &SystemModelInventory, include_unconfigured_frontier: bool) -> CachedModelInventory {
+        let cached = CachedModelInventory {
+            refreshed_at_unix: unix_now_secs(),
+            include_unconfigured_frontier,
+            live_verified_count: inv.live_verified_count(),
+            inventory: inv.clone(),
+        };
+        if let Ok(mut guard) = live_model_cache().write() {
+            *guard = Some(cached.clone());
+        }
+        let path = Self::cache_file_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&cached) {
+            let tmp_path = path.with_extension("json.tmp");
+            if std::fs::write(&tmp_path, json).is_ok() {
+                let _ = std::fs::rename(&tmp_path, &path);
+            }
+        }
+        cached
+    }
+
+    fn load_cached_inventory(max_age_secs: u64) -> Option<CachedModelInventory> {
+        let now = unix_now_secs();
+        if let Ok(guard) = live_model_cache().read() {
+            if let Some(ref cached) = *guard {
+                if now.saturating_sub(cached.refreshed_at_unix) <= max_age_secs {
+                    return Some(cached.clone());
+                }
+            }
+        }
+        let path = Self::cache_file_path();
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Ok(cached) = serde_json::from_str::<CachedModelInventory>(&content) {
+                if now.saturating_sub(cached.refreshed_at_unix) <= max_age_secs {
+                    if let Ok(mut guard) = live_model_cache().write() {
+                        *guard = Some(cached.clone());
+                    }
+                    return Some(cached);
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns `(refreshed_at_unix, local_count, frontier_count, live_verified_count)` if refreshed.
+    pub fn last_refresh_summary() -> Option<(u64, usize, usize, usize)> {
+        Self::load_cached_inventory(86_400).map(|c| {
+            (
+                c.refreshed_at_unix,
+                c.inventory.local_models.len(),
+                c.inventory.frontier_models.len(),
+                c.live_verified_count,
+            )
+        })
+    }
+
+    /// Perform a full live refresh of local runtimes and authenticated frontier APIs,
+    /// updating both the in-memory cache and `~/.hgb/model_catalog_cache.json`.
+    pub async fn refresh_live_catalog(include_unconfigured_frontier: bool) -> SystemModelInventory {
+        let full = Self::discover_with_options(ModelDiscoveryOptions {
+            include_unconfigured_frontier: true,
+            query_live_remote_apis: true,
+            extra_gguf_dirs: Vec::new(),
+            extra_local_servers: Vec::new(),
+            remote_timeout_ms: 2_500,
+        })
+        .await;
+        Self::store_cached_inventory(&full, true);
+        if include_unconfigured_frontier {
+            full
+        } else {
+            full.filtered_for_configured()
+        }
+    }
+
+    /// Spawn a non-blocking startup refresh task on the active Tokio runtime so the UI/CLI
+    /// opens immediately while local and frontier serving models refresh in the background.
+    pub fn spawn_startup_refresh() {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = Self::refresh_live_catalog(true).await;
+            });
+        }
+    }
+
+    /// Instant non-blocking lookup for TUI/REPL pickers: returns the live-refreshed catalog
+    /// from memory or disk cache (up to 30 min old), falling back to a synchronous local scan.
+    pub fn cached_or_sync_snapshot(include_unconfigured_frontier: bool) -> SystemModelInventory {
+        if let Some(cached) = Self::load_cached_inventory(1_800) {
+            if include_unconfigured_frontier {
+                if cached.include_unconfigured_frontier {
+                    return cached.inventory;
+                }
+            } else {
+                return cached.inventory.filtered_for_configured();
+            }
+        }
+        Self::discover_sync_snapshot(include_unconfigured_frontier)
+    }
+
     /// Discover installed local LLMs and authenticated/installed frontier LLMs using default options.
     pub async fn discover_installed() -> SystemModelInventory {
         Self::discover_with_options(ModelDiscoveryOptions::default()).await
@@ -1538,30 +1779,185 @@ impl ModelDiscoveryEngine {
         }
 
         // ------------------------------------------------------------------
-        // 2. FRONTIER LLM AUTODETECTION & LIVE + NEW FRONTIER VERSIONS
+        // 2. FRONTIER LLM AUTODETECTION & CONCURRENT LIVE SERVING PROBES
         // ------------------------------------------------------------------
-
-        // 2a. Google Gemini (Google OAuth / GEMINI_API_KEY / GOOGLE_API_KEY / gemini CLI)
         let gemini_cli = find_binary_in_path(&["gemini"]).map(|p| p.to_string_lossy().to_string());
         let gemini_key = GeminiProvider::resolve_api_key();
         let gemini_oauth = GeminiOAuthManager::is_authenticated();
         let gemini_available = gemini_key.is_some() || gemini_oauth;
         let gemini_details = GeminiProvider::credential_status();
-        let mut live_gemini_ids = Vec::new();
-        if opts.query_live_remote_apis {
-            if let Some(ref api_key) = gemini_key {
-                let url = format!(
-                    "https://generativelanguage.googleapis.com/v1beta/models?key={}",
-                    api_key
-                );
-                let ids = probe_openai_v1_models(&http_client, &url, None, &[]).await;
-                for id in ids {
-                    if id.starts_with("gemini-") && !id.contains("embedding") {
-                        live_gemini_ids.push((id, "Live API".to_string()));
+
+        let codex_cli = find_binary_in_path(&["codex"]).map(|p| p.to_string_lossy().to_string());
+        let codex_creds = CodexAuthEngine::load_credentials();
+        let codex_available = codex_creds.is_some();
+        let codex_reason = if let Some(ref c) = codex_creds {
+            format!("ChatGPT Web Auth ({})", c.email.as_deref().unwrap_or("Authenticated"))
+        } else if codex_cli.is_some() {
+            "Codex CLI installed (run 'hgb auth-codex' to link)".to_string()
+        } else {
+            "Unauthenticated (run 'hgb auth-codex')".to_string()
+        };
+
+        let openai_key = OpenAiCompatibleProvider::resolve_key_for(&["OPENAI_API_KEY"], "openai_api_key");
+        let azure_available = AzureOpenAiProvider::auto_discover().is_some();
+        let openai_available = openai_key.is_some() || azure_available;
+        let openai_reason = if openai_key.is_some() {
+            "OpenAI API Key configured".to_string()
+        } else if azure_available {
+            "Azure OpenAI Service configured".to_string()
+        } else if codex_available {
+            "Auto-Routed via Codex ChatGPT Web Auth".to_string()
+        } else {
+            "Unconfigured (export OPENAI_API_KEY or run 'hgb auth openai')".to_string()
+        };
+
+        let claude_cli = find_binary_in_path(&["claude"]).map(|p| p.to_string_lossy().to_string());
+        let anthropic_key =
+            OpenAiCompatibleProvider::resolve_key_for(&["ANTHROPIC_API_KEY"], "anthropic_api_key");
+        let anthropic_available = anthropic_key.is_some();
+        let anthropic_reason = if anthropic_available {
+            AnthropicProvider::credential_status()
+        } else if claude_cli.is_some() {
+            "Claude CLI detected (export ANTHROPIC_API_KEY for direct API)".to_string()
+        } else {
+            AnthropicProvider::credential_status()
+        };
+
+        let copilot_engine = CopilotAuthEngine::new();
+        let copilot_available = copilot_engine.load_credentials().ok().flatten().is_some();
+        let copilot_reason = if copilot_available {
+            "Copilot OAuth Device Flow authenticated".to_string()
+        } else {
+            "Unauthenticated (run 'hgb auth-copilot')".to_string()
+        };
+
+        // Fire all authenticated frontier `/models` probes concurrently so startup refresh stays fast
+        let query_live = opts.query_live_remote_apis;
+        let timeout_ms = opts.remote_timeout_ms;
+
+        let gemini_fut = async {
+            if !query_live || !gemini_available {
+                return Vec::new();
+            }
+            let oauth_tok = if gemini_key.is_none() && gemini_oauth {
+                let mut mgr = GeminiOAuthManager::new();
+                tokio::time::timeout(
+                    Duration::from_millis(timeout_ms),
+                    mgr.get_valid_access_token(),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+            } else {
+                None
+            };
+            probe_gemini_live_models(&http_client, gemini_key.as_deref(), oauth_tok.as_deref()).await
+        };
+
+        let codex_fut = async {
+            let mut out = Vec::new();
+            if query_live && codex_available {
+                let codex_engine = CodexAuthEngine::new();
+                if let Ok(Ok(live_models)) = tokio::time::timeout(
+                    Duration::from_millis(timeout_ms),
+                    codex_engine.fetch_models(),
+                )
+                .await
+                {
+                    for m in live_models {
+                        if m.visibility.as_deref() != Some("hide") {
+                            out.push((
+                                m.slug,
+                                m.title.unwrap_or_else(|| "Live Codex • Serving".to_string()),
+                            ));
+                        }
                     }
                 }
             }
-        }
+            out
+        };
+
+        let openai_fut = async {
+            let mut out = Vec::new();
+            if query_live {
+                if let Some(ref key) = openai_key {
+                    let ids = probe_openai_v1_models(
+                        &http_client,
+                        "https://api.openai.com/v1/models",
+                        Some(key),
+                        &[],
+                    )
+                    .await;
+                    for id in ids {
+                        if filter_openai_chat_model(&id) {
+                            out.push((id, "Live API • Serving".to_string()));
+                        }
+                    }
+                    out.sort_by(|a, b| b.0.cmp(&a.0));
+                }
+            }
+            out
+        };
+
+        let anthropic_fut = async {
+            let mut out = Vec::new();
+            if query_live {
+                if let Some(ref key) = anthropic_key {
+                    if let Ok(resp) = http_client
+                        .get("https://api.anthropic.com/v1/models")
+                        .header("x-api-key", key)
+                        .header("anthropic-version", "2023-06-01")
+                        .send()
+                        .await
+                    {
+                        if resp.status().is_success() {
+                            if let Ok(v) = resp.json::<serde_json::Value>().await {
+                                if let Some(items) = v.get("data").and_then(|d| d.as_array()) {
+                                    for it in items {
+                                        if let Some(id) = it.get("id").and_then(|s| s.as_str()) {
+                                            out.push((id.to_string(), "Live API • Serving".to_string()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        let copilot_fut = async {
+            let mut out = Vec::new();
+            if query_live && copilot_available {
+                if let Ok(Ok(tok)) = tokio::time::timeout(
+                    Duration::from_millis(timeout_ms),
+                    copilot_engine.get_valid_session_token(),
+                )
+                .await
+                {
+                    let ids = probe_openai_v1_models(
+                        &http_client,
+                        "https://api.individual.githubcopilot.com/models",
+                        Some(&tok),
+                        &[
+                            ("Editor-Version", "vscode/1.99.0"),
+                            ("Copilot-Integration-Id", "vscode-chat"),
+                        ],
+                    )
+                    .await;
+                    for id in ids {
+                        out.push((id, "Live Copilot • Serving".to_string()));
+                    }
+                }
+            }
+            out
+        };
+
+        let (live_gemini_ids, live_codex_ids, live_openai_ids, live_anthropic_ids, live_copilot_ids) =
+            tokio::join!(gemini_fut, codex_fut, openai_fut, anthropic_fut, copilot_fut);
+
+        // 2a. Google Gemini
         let before_g = frontier_models.len();
         if gemini_available || gemini_cli.is_some() || opts.include_unconfigured_frontier {
             push_specs_merged(
@@ -1584,36 +1980,7 @@ impl ModelDiscoveryEngine {
             model_count: frontier_models.len().saturating_sub(before_g),
         });
 
-        // 2b. OpenAI Codex ChatGPT Web Auth (~/.hgb/codex_auth.json, ~/.codex/auth.json, codex CLI)
-        let codex_cli = find_binary_in_path(&["codex"]).map(|p| p.to_string_lossy().to_string());
-        let codex_creds = CodexAuthEngine::load_credentials();
-        let codex_available = codex_creds.is_some();
-        let codex_reason = if let Some(ref c) = codex_creds {
-            format!("ChatGPT Web Auth ({})", c.email.as_deref().unwrap_or("Authenticated"))
-        } else if codex_cli.is_some() {
-            "Codex CLI installed (run 'hgb auth-codex' to link)".to_string()
-        } else {
-            "Unauthenticated (run 'hgb auth-codex')".to_string()
-        };
-        let mut live_codex_ids = Vec::new();
-        if opts.query_live_remote_apis && codex_available {
-            let codex_engine = CodexAuthEngine::new();
-            if let Ok(Ok(live_models)) = tokio::time::timeout(
-                Duration::from_millis(opts.remote_timeout_ms),
-                codex_engine.fetch_models(),
-            )
-            .await
-            {
-                for m in live_models {
-                    if m.visibility.as_deref() != Some("hide") {
-                        live_codex_ids.push((
-                            m.slug,
-                            m.title.unwrap_or_else(|| "Live Codex Catalog".to_string()),
-                        ));
-                    }
-                }
-            }
-        }
+        // 2b. OpenAI Codex ChatGPT Web Auth
         let before_codex = frontier_models.len();
         if codex_available || codex_cli.is_some() || opts.include_unconfigured_frontier {
             push_specs_merged(
@@ -1636,36 +2003,7 @@ impl ModelDiscoveryEngine {
             model_count: frontier_models.len().saturating_sub(before_codex),
         });
 
-        // 2c. OpenAI Direct API & Azure OpenAI (note: also exposed when Codex Web Auth is active for fallback parity)
-        let openai_key = OpenAiCompatibleProvider::resolve_key_for(&["OPENAI_API_KEY"], "openai_api_key");
-        let azure_available = AzureOpenAiProvider::auto_discover().is_some();
-        let openai_available = openai_key.is_some() || azure_available;
-        let openai_reason = if openai_key.is_some() {
-            "OpenAI API Key configured".to_string()
-        } else if azure_available {
-            "Azure OpenAI Service configured".to_string()
-        } else if codex_available {
-            "Auto-Routed via Codex ChatGPT Web Auth".to_string()
-        } else {
-            "Unconfigured (export OPENAI_API_KEY or run 'hgb auth openai')".to_string()
-        };
-        let mut live_openai_ids = Vec::new();
-        if opts.query_live_remote_apis {
-            if let Some(ref key) = openai_key {
-                let ids = probe_openai_v1_models(
-                    &http_client,
-                    "https://api.openai.com/v1/models",
-                    Some(key),
-                    &[],
-                )
-                .await;
-                for id in ids {
-                    if filter_openai_chat_model(&id) {
-                        live_openai_ids.push((id, "Live API".to_string()));
-                    }
-                }
-            }
-        }
+        // 2c. OpenAI Direct API & Azure OpenAI
         let before_oa = frontier_models.len();
         if openai_available || codex_available || opts.include_unconfigured_frontier {
             push_specs_merged(
@@ -1688,42 +2026,7 @@ impl ModelDiscoveryEngine {
             model_count: frontier_models.len().saturating_sub(before_oa),
         });
 
-        // 2d. Anthropic Claude (API Key, credentials.json, .env, or installed claude CLI)
-        let claude_cli = find_binary_in_path(&["claude"]).map(|p| p.to_string_lossy().to_string());
-        let anthropic_key =
-            OpenAiCompatibleProvider::resolve_key_for(&["ANTHROPIC_API_KEY"], "anthropic_api_key");
-        let anthropic_available = anthropic_key.is_some();
-        let anthropic_reason = if anthropic_available {
-            AnthropicProvider::credential_status()
-        } else if claude_cli.is_some() {
-            "Claude CLI detected (export ANTHROPIC_API_KEY for direct API)".to_string()
-        } else {
-            AnthropicProvider::credential_status()
-        };
-        let mut live_anthropic_ids = Vec::new();
-        if opts.query_live_remote_apis {
-            if let Some(ref key) = anthropic_key {
-                let mut req = http_client
-                    .get("https://api.anthropic.com/v1/models")
-                    .header("x-api-key", key)
-                    .header("anthropic-version", "2023-06-01");
-                let _ = &mut req;
-                if let Ok(resp) = req.send().await {
-                    if resp.status().is_success() {
-                        if let Ok(v) = resp.json::<serde_json::Value>().await {
-                            if let Some(items) = v.get("data").and_then(|d| d.as_array()) {
-                                for it in items {
-                                    if let Some(id) = it.get("id").and_then(|s| s.as_str()) {
-                                        live_anthropic_ids
-                                            .push((id.to_string(), "Live API".to_string()));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // 2d. Anthropic Claude
         let before_anth = frontier_models.len();
         if anthropic_available || claude_cli.is_some() || opts.include_unconfigured_frontier {
             push_specs_merged(
@@ -1746,21 +2049,14 @@ impl ModelDiscoveryEngine {
             model_count: frontier_models.len().saturating_sub(before_anth),
         });
 
-        // 2e. GitHub Copilot Bridge (~/.hgb/copilot_auth.json or gh copilot CLI)
-        let copilot_engine = CopilotAuthEngine::new();
-        let copilot_available = copilot_engine.load_credentials().ok().flatten().is_some();
-        let copilot_reason = if copilot_available {
-            "Copilot OAuth Device Flow authenticated".to_string()
-        } else {
-            "Unauthenticated (run 'hgb auth-copilot')".to_string()
-        };
+        // 2e. GitHub Copilot Bridge
         let before_cop = frontier_models.len();
         if copilot_available || opts.include_unconfigured_frontier {
             push_specs_merged(
                 &mut frontier_models,
                 &mut seen_frontier_ids,
                 FRONTIER_COPILOT_MODELS,
-                Vec::new(),
+                live_copilot_ids,
                 copilot_available,
                 &copilot_reason,
             );
@@ -1838,13 +2134,14 @@ impl ModelDiscoveryEngine {
             };
 
             let mut live_ids = Vec::new();
-            if opts.query_live_remote_apis && *pid != "openrouter" {
+            if opts.query_live_remote_apis {
                 if let Some(ref key) = key_opt {
                     let models_url = sanitize_models_url(base_url);
                     let fetched =
                         probe_openai_v1_models(&http_client, &models_url, Some(key), &[]).await;
-                    for id in fetched {
-                        live_ids.push((id, "Live API".to_string()));
+                    let cap = if *pid == "openrouter" { 25 } else { 100 };
+                    for id in fetched.into_iter().take(cap) {
+                        live_ids.push((id, "Live API • Serving".to_string()));
                     }
                 }
             }
@@ -2118,5 +2415,31 @@ mod tests {
         assert!(ipc.contains(&"in-process-gguf".to_string()));
         assert!(ipc.iter().any(|s| s.starts_with("gguf/qwen3-coder-local")));
         assert!(ipc.iter().any(|s| s == "local/llama.cpp-test/qwen3-coder-30b-a3b-instruct"));
+    }
+
+    #[tokio::test]
+    async fn test_live_cache_roundtrip_and_serving_tag() {
+        let tmp = TempDir::new().unwrap();
+        let cache_file = tmp.path().join("model_catalog_cache.json");
+        std::env::set_var("HGB_MODEL_CACHE_PATH", &cache_file);
+
+        let inv = ModelDiscoveryEngine::discover_with_options(ModelDiscoveryOptions {
+            include_unconfigured_frontier: true,
+            query_live_remote_apis: false,
+            ..Default::default()
+        })
+        .await;
+        let stored = ModelDiscoveryEngine::store_cached_inventory(&inv, true);
+        assert!(cache_file.exists(), "Expected model catalog cache file to be written");
+        assert!(stored.live_verified_count >= 1);
+
+        let loaded = ModelDiscoveryEngine::cached_or_sync_snapshot(true);
+        assert!(loaded.all_models().any(|m| m.id == "in-process-gguf"));
+        assert!(loaded.all_models().any(|m| m.id == "gemini-3.8-flash"));
+
+        let summary = ModelDiscoveryEngine::last_refresh_summary();
+        assert!(summary.is_some());
+
+        std::env::remove_var("HGB_MODEL_CACHE_PATH");
     }
 }

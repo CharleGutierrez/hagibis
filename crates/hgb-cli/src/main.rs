@@ -53,6 +53,12 @@ pub enum ModelSubcommand {
         #[arg(long)]
         all: bool,
     },
+    /// Force a live refresh of local runtimes and frontier serving AI models
+    Refresh {
+        /// Include all frontier LLM catalogs even before API keys are configured
+        #[arg(long)]
+        all: bool,
+    },
     /// Display currently active model
     Current,
 }
@@ -4080,6 +4086,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let client = HgbClient::new();
 
     if cli.resume {
+        hgb_core::ModelDiscoveryEngine::spawn_startup_refresh();
         let mut state = hgb_nextgen::CockpitState::resume_or_new();
         return state.run_interactive().await.map_err(|e| Box::new(e) as Box<dyn std::error::Error>);
     }
@@ -4095,6 +4102,14 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     };
+
+    // Trigger non-blocking live model catalog refresh on interactive program startup
+    if matches!(
+        command,
+        Commands::Chat | Commands::Cockpit { .. } | Commands::Ide { .. }
+    ) {
+        hgb_core::ModelDiscoveryEngine::spawn_startup_refresh();
+    }
 
     if matches!(command, Commands::Classic) {
         let mut repl = HagibisRepl::new(client);
@@ -5969,6 +5984,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                         let resp = repl_helper.dispatch(HgbRequest::ModelList).await;
                         repl_helper.render_response(resp);
                     }
+                    hgb_core::play_vibe_chime(true);
+                }
+                Some(ModelSubcommand::Refresh { all }) => {
+                    println!("{} Refreshing live local & frontier AI model catalog...", "🔄".cyan());
+                    repl_helper.show_models(all).await;
                     hgb_core::play_vibe_chime(true);
                 }
                 Some(ModelSubcommand::Current) => {

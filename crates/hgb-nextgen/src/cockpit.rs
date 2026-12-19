@@ -2419,7 +2419,9 @@ impl CockpitState {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "/home/dyna/TGS Projects/hagibis".to_string());
 
-        let default_model = if let Some(ollama) = hgb_core::OllamaProvider::auto_discover() {
+        let default_model = if let Some(persisted) = hgb_core::load_active_model() {
+            persisted
+        } else if let Some(ollama) = hgb_core::OllamaProvider::auto_discover() {
             ollama.default_model().to_string()
         } else {
             "gemini-2.5-flash".to_string()
@@ -7012,9 +7014,9 @@ impl CockpitState {
         frame.render_widget(table, modal_area);
     }
 
-    /// Get available models dynamically from installed local runtimes and frontier providers
+    /// Get available models dynamically from the live-refreshed local & frontier catalog cache
     pub fn get_available_models() -> Vec<(String, String)> {
-        hgb_core::ModelDiscoveryEngine::discover_sync_snapshot(true).to_cockpit_items()
+        hgb_core::ModelDiscoveryEngine::cached_or_sync_snapshot(true).to_cockpit_items()
     }
 
     /// Render Model Picker Modal Overlay with responsive viewport windowing and live filter
@@ -7259,7 +7261,40 @@ impl CockpitState {
     async fn event_loop<B: ratatui::backend::Backend>(&mut self, terminal: &mut Terminal<B>) -> io::Result<()> {
         let mut prompt_rx: Option<tokio::sync::oneshot::Receiver<PromptExecutionResult>> = None;
 
+        // Automatically refresh local (Ollama/GGUF/local servers) & frontier serving AI models on startup
+        let (model_tx, mut model_rx_opt) = {
+            let (tx, rx) = tokio::sync::oneshot::channel::<(usize, usize, usize)>();
+            (tx, Some(rx))
+        };
+        tokio::spawn(async move {
+            let inv = hgb_core::ModelDiscoveryEngine::refresh_live_catalog(true).await;
+            let _ = model_tx.send((
+                inv.local_models.len(),
+                inv.frontier_models.len(),
+                inv.live_verified_count(),
+            ));
+        });
+
         loop {
+            // Collect non-blocking startup model refresh result
+            if let Some(mut mrx) = model_rx_opt.take() {
+                match mrx.try_recv() {
+                    Ok((local_n, frontier_n, live_n)) => {
+                        self.log_feed.push(format!(
+                            "[MODEL SYNC] Refreshed AI catalog on load: {} local • {} frontier ({} live-serving verified)",
+                            local_n, frontier_n, live_n
+                        ));
+                        if self.log_feed.len() > 200 {
+                            self.log_feed.remove(0);
+                        }
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                        model_rx_opt = Some(mrx);
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
+                }
+            }
+
             // Check background prompt execution if active
             if self.is_processing {
                 self.processing_tick = self.processing_tick.wrapping_add(1);
@@ -7911,8 +7946,22 @@ impl CockpitState {
                                             let trimmed = arg.trim();
                                             let lower = trimmed.to_lowercase();
                                             if trimmed.is_empty() || lower == "list" || lower == "show" || lower == "ls" {
+                                                hgb_core::ModelDiscoveryEngine::spawn_startup_refresh();
                                                 self.overlay = CockpitOverlay::ModelPicker { selected: 0, filter: String::new() };
+                                            } else if lower == "refresh" || lower == "sync" || lower == "update" {
+                                                let (tx, rx) = tokio::sync::oneshot::channel::<(usize, usize, usize)>();
+                                                model_rx_opt = Some(rx);
+                                                tokio::spawn(async move {
+                                                    let inv = hgb_core::ModelDiscoveryEngine::refresh_live_catalog(true).await;
+                                                    let _ = tx.send((
+                                                        inv.local_models.len(),
+                                                        inv.frontier_models.len(),
+                                                        inv.live_verified_count(),
+                                                    ));
+                                                });
+                                                self.add_system_notice("🔄 Refreshing live local & frontier AI model catalog...".to_string());
                                             } else if lower.starts_with("search ") || lower.starts_with("find ") {
+                                                hgb_core::ModelDiscoveryEngine::spawn_startup_refresh();
                                                 let query = trimmed.split_whitespace().skip(1).collect::<Vec<_>>().join(" ");
                                                 self.overlay = CockpitOverlay::ModelPicker { selected: 0, filter: query };
                                             } else if lower == "current" || lower == "status" {
