@@ -23,8 +23,23 @@
       "url": "http://127.0.0.1:8085/mcp/sse",
       "messageUrl": "http://127.0.0.1:8085/mcp/message",
       "protocolVersion": "2024-11-05"
+    },
+    "hagibis-antigravity-unix": {
+      "transport": "unix_socket",
+      "socketPath": "/tmp/hgb_antigravity_mcp.sock",
+      "launchCommand": "bash /media/toshiba/Lexar/hagibis/scripts/agy-hagibis-cli-bridge.sh serve-unix /tmp/hgb_antigravity_mcp.sock",
+      "protocolVersion": "2024-11-05"
+    },
+    "hagibis-antigravity-http": {
+      "transport": "http",
+      "url": "http://127.0.0.1:8766/mcp",
+      "healthUrl": "http://127.0.0.1:8766/health",
+      "launchCommand": "bash /media/toshiba/Lexar/hagibis/scripts/agy-hagibis-cli-bridge.sh serve-http 8766",
+      "protocolVersion": "2024-11-05"
     }
   },
+  "cli_bindings_manifest": "integrations/antigravity_cli_bindings.json",
+  "cli_wrapper_script": "scripts/agy-hagibis-cli-bridge.sh",
   "hardware_acceleration": {
     "cognitive_shm_magic": "HGBCOG03",
     "cognitive_shm_path": "/dev/shm/hagibis_antigravity_cog.shm",

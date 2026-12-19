@@ -1,0 +1,63 @@
+{
+  "schema_version": "1.0.0",
+  "cli_bridge_script": "scripts/agy-hagibis-cli-bridge.sh",
+  "mcp_bridge_module": "integrations/antigravity_mcp_bridge.py",
+  "vfat_safe_invocation": "bash /media/toshiba/Lexar/hagibis/scripts/agy-hagibis-cli-bridge.sh <command>",
+  "transports": {
+    "stdio": "python3 /media/toshiba/Lexar/hagibis/integrations/antigravity_mcp_bridge.py --stdio",
+    "unix_socket": "/tmp/hgb_antigravity_mcp.sock",
+    "loopback_http": "http://127.0.0.1:8766/mcp",
+    "hgbd_sse": "http://127.0.0.1:8085/mcp/sse"
+  },
+  "bindings": [
+    {
+      "antigravity_cli_command": "agy hagibis map",
+      "hgb_cli_argv": ["agy", "map", "--json"],
+      "mcp_tool": "hagibis_cli_dispatch",
+      "mcp_default_args": { "verb": "map" },
+      "required_capabilities": ["cli:dispatch"],
+      "sandbox_tier": "microvm"
+    },
+    {
+      "antigravity_cli_command": "agy hagibis otel",
+      "hgb_cli_argv": ["agy", "otel", "--collect-hardware", "--json"],
+      "mcp_tool": "hagibis_cli_dispatch",
+      "mcp_default_args": { "verb": "otel" },
+      "required_capabilities": ["cli:dispatch"],
+      "sandbox_tier": "microvm"
+    },
+    {
+      "antigravity_cli_command": "agy hagibis route-npu",
+      "hgb_cli_argv": ["agy", "route-npu", "--json"],
+      "mcp_tool": "hagibis_mojo_npu_route",
+      "mojo_kernel": "mojo/kernels/npu_tensor_router.mojo",
+      "required_capabilities": ["mojo:npu"],
+      "sandbox_tier": "ebpf_shm"
+    },
+    {
+      "antigravity_cli_command": "agy hagibis wasm",
+      "hgb_cli_argv": ["agy", "wasm", "--list", "--json"],
+      "mcp_tool": "hagibis_wasm_kernel_invoke",
+      "capability_manifest_dir": "plugins/wasm",
+      "required_capabilities": ["wasm:invoke"],
+      "sandbox_tier": "wasm"
+    },
+    {
+      "antigravity_cli_command": "agy hagibis heal",
+      "hgb_cli_argv": ["agy", "heal-middleware"],
+      "mcp_tool": "hagibis_closed_loop_tune_and_heal",
+      "mojo_kernel": "mojo/governance/pid_adaptive_governor.mojo",
+      "healer_script": "scripts/autonomous-compiler-healer.sh",
+      "required_capabilities": ["governor:tune", "healer:invoke"],
+      "sandbox_tier": "microvm"
+    },
+    {
+      "antigravity_cli_command": "agy hagibis mutation-gate",
+      "mcp_tool": "hagibis_sandboxed_mutation_gate",
+      "security_guard": "integrations/security_sandbox_guard.py",
+      "ebpf_program": "deploy/ebpf/hgb_syscall_sandbox.bpf.c",
+      "required_capabilities": ["mutation:verify"],
+      "sandbox_tier": "wasm"
+    }
+  ]
+}

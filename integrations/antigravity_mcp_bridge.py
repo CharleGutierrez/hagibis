@@ -24,9 +24,13 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import http.server
 import json
 import math
 import os
+import shutil
+import socket
+import socketserver
 import subprocess
 import sys
 import threading
@@ -71,6 +75,18 @@ SERVER_NAME = "hagibis-antigravity-bridge"
 SERVER_VERSION = "5.0.0"
 DEFAULT_WASM_PLUGINS_DIR = _REPO_ROOT / "plugins" / "wasm"
 DEFAULT_EXT4_SANDBOX_ROOT = Path("/var/tmp/hagibis-antigravity-sandbox")
+DEFAULT_UNIX_SOCKET_PATH = Path("/tmp/hgb_antigravity_mcp.sock")
+MAX_MCP_HTTP_BODY_BYTES = 1_048_576
+
+# Strict allowlist of Hagibis Rust CLI commands callable by Google Antigravity CLI over MCP
+_ALLOWED_HGB_CLI_VERBS: Dict[str, Tuple[str, ...]] = {
+    "map": ("agy", "map", "--json"),
+    "otel": ("agy", "otel", "--collect-hardware", "--json"),
+    "wasm_list": ("agy", "wasm", "--list", "--json"),
+    "jobs": ("agy", "jobs", "--json"),
+    "auth": ("auth",),
+    "version": ("--version",),
+}
 
 # Dangerous Rust/shell patterns rejected for unprivileged AI-generated mutations
 _UNSAFE_RUST_TOKENS = (
@@ -360,6 +376,24 @@ class AntigravityHagibisMcpBridge:
                     "required": ["language", "source_code"],
                 },
             },
+            {
+                "name": "hagibis_cli_dispatch",
+                "description": (
+                    "Dispatches a strictly allowlisted Hagibis Rust CLI (`hgb agy`) subcommand "
+                    "(map, otel, wasm_list, jobs, auth, version) under sandbox guard env."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "verb": {
+                            "type": "string",
+                            "enum": sorted(_ALLOWED_HGB_CLI_VERBS.keys()),
+                        },
+                        "granted_capabilities": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["verb"],
+                },
+            },
         ]
         if self.external_orchestrator is not None:
             for schema in self.external_orchestrator.registry.to_llm_tool_use_schemas():
@@ -466,6 +500,11 @@ class AntigravityHagibisMcpBridge:
                 outbound_urls=arguments.get("outbound_urls") or (),
                 granted_capabilities=arguments.get("granted_capabilities") or ("mutation:verify",),
             ).to_dict()
+        if tool_name == "hagibis_cli_dispatch":
+            return self.dispatch_hgb_cli(
+                verb=str(arguments.get("verb") or ""),
+                granted_capabilities=arguments.get("granted_capabilities") or ("cli:dispatch",),
+            )
         if self.external_orchestrator is not None:
             return self.external_orchestrator.invoke_skill_tool(
                 tool_name,
@@ -813,6 +852,66 @@ class AntigravityHagibisMcpBridge:
         except OSError:
             pass
 
+    def dispatch_hgb_cli(
+        self,
+        *,
+        verb: str,
+        granted_capabilities: Iterable[str] = ("cli:dispatch",),
+    ) -> Dict[str, Any]:
+        """Executes a strictly allowlisted `hgb` Rust CLI verb (`shell=False`) under sandbox env."""
+        enforce_agent_capability(granted_capabilities, "cli:dispatch", sandbox_tier="microvm")
+        clean_verb = verb.strip().lower()
+        if clean_verb not in _ALLOWED_HGB_CLI_VERBS:
+            raise SandboxSecurityError(
+                f"CLI verb {verb!r} rejected: allowed={sorted(_ALLOWED_HGB_CLI_VERBS.keys())}"
+            )
+        hgb_bin = (
+            str(Path.home() / ".cargo" / "bin" / "hgb")
+            if (Path.home() / ".cargo" / "bin" / "hgb").is_file()
+            else shutil.which("hgb")
+        )
+        if not hgb_bin:
+            raise FileNotFoundError("Installed `hgb` binary not found in ~/.cargo/bin or PATH")
+
+        argv = [hgb_bin, *_ALLOWED_HGB_CLI_VERBS[clean_verb]]
+        t0 = time.perf_counter()
+        proc = subprocess.run(
+            argv,
+            cwd=str(self.config.repo_root),
+            env=build_sandbox_guard_env(os.environ),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        duration_ms = (time.perf_counter() - t0) * 1000.0
+        parsed_json: Any = None
+        stdout_s = proc.stdout.strip()
+        if stdout_s.startswith("{") or stdout_s.startswith("["):
+            try:
+                parsed_json = json.loads(stdout_s)
+            except json.JSONDecodeError:
+                parsed_json = None
+
+        result = {
+            "verb": clean_verb,
+            "argv": list(_ALLOWED_HGB_CLI_VERBS[clean_verb]),
+            "exit_code": proc.returncode,
+            "stdout": stdout_s[:4096],
+            "stderr": proc.stderr.strip()[:1024],
+            "parsed": parsed_json,
+            "duration_ms": round(duration_ms, 3),
+        }
+        self._publish_and_record(
+            topic=f"antigravity.cli.{clean_verb}",
+            operation="cli_dispatch",
+            entity_id=f"{clean_verb}-{self._next_seq()}",
+            status_ok=proc.returncode == 0,
+            duration_ms=duration_ms,
+            payload={"verb": clean_verb, "exit_code": proc.returncode, "duration_ms": result["duration_ms"]},
+        )
+        return result
+
     def serve_stdio(self) -> None:
         """Runs newline-delimited MCP JSON-RPC 2.0 loop over stdin/stdout."""
         for raw_line in sys.stdin:
@@ -831,10 +930,151 @@ class AntigravityHagibisMcpBridge:
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
 
+    def create_unix_socket_server(
+        self, socket_path: Path | str = DEFAULT_UNIX_SOCKET_PATH
+    ) -> socketserver.ThreadingUnixStreamServer:
+        """Creates a sub-millisecond POSIX AF_UNIX JSON-RPC 2.0 server (`0o600`, non-vfat)."""
+        sock_path = Path(socket_path)
+        if str(sock_path).startswith("/media/") or ".." in sock_path.parts:
+            raise SandboxSecurityError(
+                f"Refusing to bind Unix socket on unsafe/vfat path: {sock_path}"
+            )
+        sock_path.parent.mkdir(parents=True, exist_ok=True)
+        if sock_path.exists():
+            sock_path.unlink()
+
+        bridge = self
+
+        class _UnixRpcHandler(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                while True:
+                    raw = self.rfile.readline(MAX_MCP_HTTP_BODY_BYTES)
+                    if not raw:
+                        break
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        req = json.loads(line)
+                        resp = bridge.handle_jsonrpc(req)
+                    except Exception as exc:
+                        resp = {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                        }
+                    self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
+                    self.wfile.flush()
+
+        server = socketserver.ThreadingUnixStreamServer(str(sock_path), _UnixRpcHandler)
+        os.chmod(sock_path, 0o600)
+        return server
+
+    def create_http_server(
+        self, host: str = "127.0.0.1", port: int = 8766
+    ) -> http.server.ThreadingHTTPServer:
+        """Creates a loopback-only HTTP JSON-RPC 2.0 MCP server (`POST /mcp`, `GET /health`)."""
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            raise SandboxSecurityError(f"MCP HTTP server restricted to loopback; rejected host={host!r}")
+
+        bridge = self
+
+        class _HttpMcpHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _send_json(self, status: int, body: Mapping[str, Any]) -> None:
+                raw = json.dumps(body, sort_keys=True).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/health":
+                    self._send_json(
+                        200,
+                        {
+                            "status": "ok",
+                            "server": SERVER_NAME,
+                            "version": SERVER_VERSION,
+                            "protocol": MCP_PROTOCOL_VERSION,
+                            "tools": len(bridge.list_tools()),
+                        },
+                    )
+                    return
+                self._send_json(404, {"error": "not_found"})
+
+            def do_POST(self) -> None:  # noqa: N802
+                if self.path != "/mcp":
+                    self._send_json(404, {"error": "not_found"})
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                if length <= 0 or length > MAX_MCP_HTTP_BODY_BYTES:
+                    self._send_json(413, {"error": "payload_size_invalid"})
+                    return
+                raw = self.rfile.read(length)
+                try:
+                    req = json.loads(raw.decode("utf-8"))
+                    resp = bridge.handle_jsonrpc(req)
+                    self._send_json(200, resp)
+                except Exception as exc:
+                    self._send_json(
+                        400,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                        },
+                    )
+
+        return http.server.ThreadingHTTPServer((host, int(port)), _HttpMcpHandler)
+
+
+def send_unix_socket_jsonrpc(
+    socket_path: Path | str,
+    request: Mapping[str, Any],
+    *,
+    timeout_secs: float = 5.0,
+) -> Dict[str, Any]:
+    """Low-latency AF_UNIX JSON-RPC 2.0 client helper for Google Antigravity CLI."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout_secs)
+        sock.connect(str(socket_path))
+        sock.sendall((json.dumps(request) + "\n").encode("utf-8"))
+        chunks: List[bytes] = []
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            if b"\n" in chunk:
+                break
+    return json.loads(b"".join(chunks).decode("utf-8").splitlines()[0])
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Hagibis <-> Google Antigravity MCP Bridge")
     parser.add_argument("--stdio", action="store_true", help="Serve MCP JSON-RPC 2.0 on stdio")
+    parser.add_argument(
+        "--unix-socket",
+        type=str,
+        default=None,
+        help="Serve sub-ms MCP JSON-RPC 2.0 on a POSIX Unix domain socket (e.g. /tmp/hgb_antigravity_mcp.sock)",
+    )
+    parser.add_argument(
+        "--http-port",
+        type=int,
+        default=None,
+        help="Serve loopback HTTP MCP JSON-RPC 2.0 on 127.0.0.1:<port>",
+    )
+    parser.add_argument(
+        "--cli-exec",
+        type=str,
+        default=None,
+        help="Execute an allowlisted hgb CLI verb (map, otel, wasm_list, jobs, auth, version)",
+    )
     parser.add_argument("--list-tools", action="store_true", help="Print MCP tools JSON and exit")
     args = parser.parse_args()
 
@@ -843,8 +1083,30 @@ def main() -> int:
         if args.list_tools:
             print(json.dumps({"tools": bridge.list_tools()}, indent=2))
             return 0
+        if args.cli_exec:
+            res = bridge.dispatch_hgb_cli(verb=args.cli_exec)
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("exit_code", 1) == 0 else 1
         if args.stdio:
             bridge.serve_stdio()
+            return 0
+        if args.unix_socket:
+            srv = bridge.create_unix_socket_server(args.unix_socket)
+            try:
+                srv.serve_forever()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                srv.server_close()
+            return 0
+        if args.http_port is not None:
+            srv = bridge.create_http_server("127.0.0.1", args.http_port)
+            try:
+                srv.serve_forever()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                srv.server_close()
             return 0
         print(json.dumps({"status": "ready", "server": SERVER_NAME, "tools": len(bridge.list_tools())}))
         return 0
