@@ -190,9 +190,11 @@ pub struct ChatPayload {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ChatMessage {
+    #[serde(default)]
     pub id: String,
     pub role: String,
     pub content: String,
+    #[serde(default)]
     pub timestamp_utc: String,
     pub model: Option<String>,
 }

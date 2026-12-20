@@ -5483,6 +5483,7 @@
                         
                         if (activeChatSession) {
                             activeChatSession.messages.push({
+                                id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
                                 role: 'assistant',
                                 content: `[Devin Loop (${stepIdx} steps)] ${stepRes.final_answer || stepRes.agent_message || ''}`,
                                 timestamp_utc: new Date().toISOString()
@@ -5669,6 +5670,7 @@
                 chatStream.scrollTop = chatStream.scrollHeight;
                 if (activeChatSession) {
                     activeChatSession.messages.push({
+                        id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
                         role: 'user',
                         content: text,
                         timestamp_utc: new Date().toISOString()
@@ -5683,6 +5685,7 @@
 
             if (activeChatSession) {
                 activeChatSession.messages.push({
+                    id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
                     role: 'user',
                     content: text,
                     timestamp_utc: new Date().toISOString()
@@ -5835,8 +5838,10 @@
 
             if (activeChatSession) {
                 activeChatSession.messages.push({
+                    id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
                     role: 'assistant',
-                    content: fullText,
+                    content: displayText,
+                    model: finalModel || null,
                     timestamp_utc: new Date().toISOString()
                 });
                 activeChatSession.updated_at_utc = new Date().toISOString();
