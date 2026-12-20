@@ -198,6 +198,8 @@ def _pid_hysteresis_step_at_addr(
     var dt = dt_s
     if (dt - dt) != 0.0 or dt <= 0.0001:
         dt = 0.01
+    elif dt > 60.0:
+        dt = 60.0
 
     if (current_err - current_err) != 0.0:
         ptr[unsafe_offset=6] = 2.0
@@ -206,24 +208,42 @@ def _pid_hysteresis_step_at_addr(
     var eff_err = _apply_err_deadband(current_err, deadband)
     var p_term = kp * eff_err
 
-    if eff_err != 0.0:
-        integral += eff_err * dt
-        if integral > INTEGRAL_MAX_CLAMP:
-            integral = INTEGRAL_MAX_CLAMP
-        elif integral < INTEGRAL_MIN_CLAMP:
-            integral = INTEGRAL_MIN_CLAMP
-    var i_term = ki * integral
-
     var raw_deriv = (eff_err - prev_err) / dt
+    if (raw_deriv - raw_deriv) != 0.0:
+        raw_deriv = 0.0
     var alpha: Float64 = 1.0
     if (deriv_tau_s - deriv_tau_s) == 0.0 and deriv_tau_s > 0.0:
         alpha = dt / (deriv_tau_s + dt)
     if (prev_fd - prev_fd) != 0.0:
         prev_fd = 0.0
     var derivative = prev_fd + alpha * (raw_deriv - prev_fd)
+    # Clamp derivative kick to prevent sudden NPU power/thermal spikes from oscillating control
+    if derivative > 25.0:
+        derivative = 25.0
+    elif derivative < -25.0:
+        derivative = -25.0
     var d_term = kd * derivative
 
-    var output = p_term + i_term + d_term
+    # Dynamic back-calculation integral anti-windup clamping
+    if eff_err != 0.0:
+        integral += eff_err * dt
+        if integral > INTEGRAL_MAX_CLAMP:
+            integral = INTEGRAL_MAX_CLAMP
+        elif integral < INTEGRAL_MIN_CLAMP:
+            integral = INTEGRAL_MIN_CLAMP
+    var u_unsat = p_term + ki * integral + d_term
+    var output = u_unsat
+    if output > 10.0:
+        output = 10.0
+    elif output < -10.0:
+        output = -10.0
+    if u_unsat != output and ki > 0.0:
+        # Back-calculate excess integral energy to recover instantly when NPU load drops
+        integral += (output - u_unsat) * (0.25 / ki)
+        if integral > INTEGRAL_MAX_CLAMP:
+            integral = INTEGRAL_MAX_CLAMP
+        elif integral < INTEGRAL_MIN_CLAMP:
+            integral = INTEGRAL_MIN_CLAMP
     if (output - output) != 0.0:
         ptr[unsafe_offset=6] = 2.0
         return 2.5

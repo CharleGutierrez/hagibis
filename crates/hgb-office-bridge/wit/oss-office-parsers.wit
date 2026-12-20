@@ -1,5 +1,6 @@
 // Hagibis WASI 0.2 Component Model Specification for Top 10 Open Source Office Productivity Softwares
-// Mirrors /wit/oss-office-parsers.wit for crate-local WIT schema compilation and validation.
+// Covers lightweight format parsers, Apache Arrow / HGBF FlatBuffers streaming IPC,
+// and Firecracker MicroVM + PID Adaptive Governor resource protection.
 package hagibis:oss-office@0.2.0;
 
 /// Lightweight format parsers & unified operations across Top 10 OSS Office suites

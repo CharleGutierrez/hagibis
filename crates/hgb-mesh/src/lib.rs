@@ -15,6 +15,7 @@
 //!   replay attack prevention, and multiplexed swarm channels for task gossip, telemetry, and work stealing.
 
 pub mod error;
+pub mod causal_quorum;
 pub mod microvm_raft_consensus;
 pub mod p2p_mesh;
 pub mod secure_transport;

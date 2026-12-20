@@ -1,0 +1,164 @@
+{
+  "interfaces": {
+    "agent-orchestrator.wit": {
+      "canonical_in_root": false,
+      "locations": [
+        "skills/agent-orchestrator-rig/wit/agent-orchestrator.wit"
+      ],
+      "sha256": "4ef9e982cb2da2e9fd677e72df69cf44ff57552c9f6c1eed221d0120d6b9e9ab"
+    },
+    "canonical_abi_shm_views.wit": {
+      "canonical_in_root": true,
+      "locations": [
+        "wit/canonical_abi_shm_views.wit"
+      ],
+      "sha256": "964368a35830173407e9ae397cfbcafbbdd3e9a1d9dd90f5b62bbe19abf433d9"
+    },
+    "component-model.wit": {
+      "canonical_in_root": true,
+      "locations": [
+        "wit/component-model.wit",
+        "crates/hgb-wasm-kernel/wit/component-model.wit"
+      ],
+      "sha256": "7332306ecfcb56a5967afd6fc90d61a1c7c63f4cbe98bbc0ae4b8bdff58cfc0f"
+    },
+    "dual-sandbox.wit": {
+      "canonical_in_root": true,
+      "locations": [
+        "wit/dual-sandbox.wit"
+      ],
+      "sha256": "e06fd84b0e75ae73338ff8240ba8ea3ca659136602bd3703f73e7a431431eb83"
+    },
+    "dynatune.wit": {
+      "canonical_in_root": false,
+      "locations": [
+        "skills/perf-dynatune/wit/dynatune.wit"
+      ],
+      "sha256": "116261ada3f5994b6a6976d7797c4c2dfe4e1817136d26715fea4b4865abfec2"
+    },
+    "erp-protocol-connectors.wit": {
+      "canonical_in_root": true,
+      "locations": [
+        "wit/erp-protocol-connectors.wit"
+      ],
+      "sha256": "09bea75a1b8921774206a74d138b0effb2e1cb5b336ccec5893a67bed51f842f"
+    },
+    "hagibis-kernel.wit": {
+      "canonical_in_root": false,
+      "locations": [
+        "crates/hgb-wasm-kernel/wit/hagibis-kernel.wit"
+      ],
+      "sha256": "8ea87fe2a5d339cbbc2d8386f558c8394da8ad170eb2b2cd842e0b67c97e9223"
+    },
+    "hagibis-skills.wit": {
+      "canonical_in_root": false,
+      "locations": [
+        "crates/hgb-wasm-kernel/wit/hagibis-skills.wit"
+      ],
+      "sha256": "02cd7d044aee5e4cf0f434f3130654e66320014d45642718765d6ccb5129ffce"
+    },
+    "hardened_dual_sandbox.wit": {
+      "canonical_in_root": true,
+      "locations": [
+        "wit/hardened_dual_sandbox.wit"
+      ],
+      "sha256": "abd1cfdd90e89ed130b46469de996ce6f66fcc4e84b4df446d7cff65af9ba327"
+    },
+    "microvm-firecracker.wit": {
+      "canonical_in_root": false,
+      "locations": [
+        "skills/microvm-firecracker/wit/microvm-firecracker.wit"
+      ],
+      "sha256": "b139bc8278d04947dd76ff6e040cbdccecde9052e812ee84661f85b014977126"
+    },
+    "nextgen-cockpit.wit": {
+      "canonical_in_root": true,
+      "locations": [
+        "wit/nextgen-cockpit.wit",
+        "crates/hgb-nextgen/wit/nextgen-cockpit.wit"
+      ],
+      "sha256": "c204e6fba9ecffef1d134ae4f9871152f9dc82c1f377a39c91e3dfe2fe4f2e5b"
+    },
+    "observability.wit": {
+      "canonical_in_root": false,
+      "locations": [
+        "skills/observability-otel/wit/observability.wit"
+      ],
+      "sha256": "30073cc62f7e0661adc8588d6bae8fdbc10dd3c7b5862be307957d2833a89bfb"
+    },
+    "observability_polyglot.wit": {
+      "canonical_in_root": true,
+      "locations": [
+        "wit/observability_polyglot.wit",
+        "skills/observability-otel/wit/observability_polyglot.wit"
+      ],
+      "sha256": "971f872db89907633db90bdacaffd3ee69cb175e008134c4eceb850ca137593a"
+    },
+    "office365-bridge.wit": {
+      "canonical_in_root": true,
+      "locations": [
+        "wit/office365-bridge.wit",
+        "crates/hgb-office-bridge/wit/office365-bridge.wit"
+      ],
+      "sha256": "37444ad2e36f511a129fdcf5a4c0aca7a0958f0c988abfb78878e5962d65b403"
+    },
+    "oss-office-parsers.wit": {
+      "canonical_in_root": true,
+      "locations": [
+        "wit/oss-office-parsers.wit",
+        "crates/hgb-office-bridge/wit/oss-office-parsers.wit"
+      ],
+      "sha256": "1e41cb8c72397107a93469b7c4ef67f04c416ae01122c73a17b42776068580f0"
+    },
+    "reverse_engineer_anything.wit": {
+      "canonical_in_root": true,
+      "locations": [
+        "wit/reverse_engineer_anything.wit"
+      ],
+      "sha256": "5c5ef4f864d3296a4e6e1c0fd227b102671c74a6bb0a84ec1b6f1ae6ad800050"
+    },
+    "self-healing.wit": {
+      "canonical_in_root": false,
+      "locations": [
+        "skills/self-healing-loop/wit/self-healing.wit"
+      ],
+      "sha256": "4c79c4656083252e2236c740b3d182f6fab354e61639518a36c84230221a7df2"
+    },
+    "storage-sqlite.wit": {
+      "canonical_in_root": false,
+      "locations": [
+        "skills/storage-sqlite/wit/storage-sqlite.wit"
+      ],
+      "sha256": "e94791f0029f3af7992860a913090cd3f89c64e013b24a289f10fa5bf2ba8347"
+    },
+    "untangle.wit": {
+      "canonical_in_root": false,
+      "locations": [
+        "skills/untangle-codebase/wit/untangle.wit"
+      ],
+      "sha256": "4e1120bc9ed04b9ca91819cc463f21bb97650da45c200a214ff8dfd2531df56b"
+    },
+    "vector-lancedb.wit": {
+      "canonical_in_root": false,
+      "locations": [
+        "skills/vector-lancedb/wit/vector-lancedb.wit"
+      ],
+      "sha256": "649ce751635d835f8f48719444b2428481c64d96a9e5cdc3c0ca007f0ac2fb1b"
+    },
+    "wasi-nn.wit": {
+      "canonical_in_root": false,
+      "locations": [
+        "crates/hgb-wasm-kernel/wit/wasi-nn.wit"
+      ],
+      "sha256": "8bda0dd4bd30687e56fed93d010e9764c6deffd9e7126a8deff97d81bdd814e1"
+    },
+    "wasm-kernel.wit": {
+      "canonical_in_root": false,
+      "locations": [
+        "skills/wasm-kernel-zig/wit/wasm-kernel.wit"
+      ],
+      "sha256": "c715df242306750d193f19b18985946ee8df943519f7086f60680ccdfc7a4933"
+    }
+  },
+  "schema_version": "1.0.0"
+}

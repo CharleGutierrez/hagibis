@@ -1,6 +1,5 @@
 // Hagibis WASI 0.2 (Preview 2) Component Model Specification for hgb-nextgen
-// Standardizes Unified Control Plane Cockpit HUD telemetry, MCP tool bridge,
-// drag-and-drop WASM hot-swap ingest, and autonomous self-healing dispatch.
+// Mirrors crates/hgb-nextgen/wit/nextgen-cockpit.wit at workspace root.
 package hagibis:nextgen@0.2.0;
 
 /// Live Telemetry HUD, Neural PID Governor, and MicroVM Control Plane

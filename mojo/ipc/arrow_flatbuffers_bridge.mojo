@@ -1579,3 +1579,139 @@ def hgb_mojo_cognitive_fabric_bind_slot_arrow(
     arr_i64[unsafe_offset=8] = Int64(0)
     arr_i64[unsafe_offset=9] = Int64(0)
     return Int32(hdr.dim)
+
+
+@export("hgb_mojo_flatbuf_validate_bounded")
+def hgb_mojo_flatbuf_validate_bounded(
+    buf_ptr: Pointer[UInt8, MutExternalOrigin],
+    buf_len: Int64,
+    min_elems: Int32,
+    max_elems: Int32,
+    out_elem_count: Pointer[Int32, MutExternalOrigin],
+) abi("C") -> Int32:
+    """Bounds-checked zero-copy FlatBuffers (`HGBF`) header/vtable/vector verifier.
+
+    Ownership: Borrowed immutable view valid for call duration only.
+    Returns 0 on success with `*out_elem_count` populated, negative code on error.
+    """
+    if Int(buf_ptr) == 0 or buf_len < 16 or buf_len > 268435456:
+        return -1
+    if Int(out_elem_count) == 0:
+        return -1
+    if (
+        buf_ptr[unsafe_offset=4] != HGBF_B0
+        or buf_ptr[unsafe_offset=5] != HGBF_B1
+        or buf_ptr[unsafe_offset=6] != HGBF_B2
+        or buf_ptr[unsafe_offset=7] != HGBF_B3
+    ):
+        return -10
+
+    var blen = Int(buf_len)
+    var root_off = Int(_read_u32_le(buf_ptr, 0))
+    if root_off < 8 or root_off + 8 > blen:
+        return -11
+
+    var vtable_rel = Int(_read_i32_le(buf_ptr, root_off))
+    var vtable_pos = root_off - vtable_rel
+    if vtable_pos < 8 or vtable_pos + 4 > blen:
+        return -12
+
+    var vtable_len = Int(_read_u16_le(buf_ptr, vtable_pos))
+    if vtable_len < 6 or vtable_pos + vtable_len > blen:
+        return -13
+
+    var field_off = Int(_read_u16_le(buf_ptr, vtable_pos + 4))
+    if field_off == 0 or root_off + field_off + 4 > blen:
+        return -14
+
+    var vec_rel = Int(_read_u32_le(buf_ptr, root_off + field_off))
+    var vec_pos = root_off + field_off + vec_rel
+    if vec_pos < root_off or vec_pos + 4 > blen:
+        return -15
+
+    var elem_count = Int(_read_u32_le(buf_ptr, vec_pos))
+    if elem_count < Int(min_elems) or (max_elems > 0 and elem_count > Int(max_elems)):
+        return -16
+    if elem_count * 4 > blen - (vec_pos + 4):
+        return -17
+
+    out_elem_count[] = Int32(elem_count)
+    return 0
+
+
+comptime HGB_HOST_PAGE_SIZE: Int = 4096
+
+
+@export("hgb_mojo_validate_page_aligned_buffer")
+def hgb_mojo_validate_page_aligned_buffer(
+    buf_ptr: Pointer[UInt8, MutExternalOrigin],
+    buf_len: Int64,
+    is_external_mount_backing: Int32,
+) abi("C") -> Int32:
+    """Validates pinned, 4096-byte page-aligned host RAM buffer contracts.
+
+    Rejects unaligned pointers, oversized/zero buffers, and direct `vfat` external-mount
+    backed mappings (`is_external_mount_backing != 0`) to prevent I/O stalls on `/media/toshiba/Lexar`.
+    """
+    if is_external_mount_backing != 0:
+        return -20
+    var addr = Int(buf_ptr)
+    if addr == 0 or buf_len <= 0 or buf_len > 268435456:
+        return -1
+    if (addr & (HGB_HOST_PAGE_SIZE - 1)) != 0:
+        return -21
+    if (Int(buf_len) & (HGB_HOST_PAGE_SIZE - 1)) != 0:
+        return -22
+    return 0
+
+
+@export("hgb_mojo_arrow_batch_prefetch_dot")
+def hgb_mojo_arrow_batch_prefetch_dot(
+    query_ptr: Pointer[Float32, MutExternalOrigin],
+    matrix_ptr: Pointer[Float32, MutExternalOrigin],
+    out_dots_ptr: Pointer[Float32, MutExternalOrigin],
+    rows: Int32,
+    dim: Int32,
+    prefetch_stride_rows: Int32,
+) abi("C") -> Int32:
+    """Page-aligned pipelined batch dot-product with bounded prefetch lookahead.
+
+    Streams contiguous `rows x dim` f32 slabs in SIMD-width chunks without stalling on
+    external storage I/O. Ownership: borrowed views valid for call duration only.
+    """
+    if Int(query_ptr) == 0 or Int(matrix_ptr) == 0 or Int(out_dots_ptr) == 0:
+        return -1
+    if rows <= 0 or dim <= 0 or rows > 1048576 or dim > 16384:
+        return -2
+    var r_count = Int(rows)
+    var d_count = Int(dim)
+    var stride = Int(prefetch_stride_rows)
+    if stride <= 0 or stride > 64:
+        stride = 4
+
+    var processed = 0
+    for r in range(r_count):
+        var row_base = r * d_count
+        # Software cache-line warm hint (read-ahead into L1) for upcoming row batch
+        var next_r = r + stride
+        if next_r < r_count:
+            var _warm = matrix_ptr[unsafe_offset=next_r * d_count]
+            _ = _warm
+
+        var acc_vec = SIMD[DType.float32, SIMD_LANES](0.0)
+        var i = 0
+        while i + SIMD_LANES <= d_count:
+            var qv = query_ptr.unsafe_offset(i).unsafe_load[width=SIMD_LANES]()
+            var mv = matrix_ptr.unsafe_offset(row_base + i).unsafe_load[width=SIMD_LANES]()
+            acc_vec = fma(qv, mv, acc_vec)
+            i += SIMD_LANES
+        var acc = acc_vec.reduce_add()
+        while i < d_count:
+            acc += query_ptr[unsafe_offset=i] * matrix_ptr[unsafe_offset=row_base + i]
+            i += 1
+        if not _is_finite_f32(acc):
+            out_dots_ptr[unsafe_offset=r] = 0.0
+            return -3
+        out_dots_ptr[unsafe_offset=r] = acc
+        processed += 1
+    return Int32(processed)

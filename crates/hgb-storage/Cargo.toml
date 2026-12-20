@@ -23,9 +23,9 @@ hmac = { workspace = true }
 hex = { workspace = true }
 uuid = { workspace = true, features = ["serde"] }
 libc = { workspace = true }
-zstd = "0.11"
+zstd = { workspace = true }
 flate2 = { workspace = true }
-crc32fast = "1.3"
+crc32fast = { workspace = true }
 
 [dev-dependencies]
 wat = { workspace = true }

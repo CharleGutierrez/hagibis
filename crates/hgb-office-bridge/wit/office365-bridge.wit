@@ -1,5 +1,6 @@
 // Hagibis WASI 0.2 Component Model Specification for Microsoft Office 365 Integration
-// Mirrors /wit/office365-bridge.wit for crate-local WIT schema compilation and validation.
+// Bridges Office.js / Microsoft Graph Web edits, Desktop protocol URIs, resilient offline
+// SPSC/SQLite replay queues, LanceDB/Raft vector snapshots, and OpenTelemetry governance.
 package hagibis:office365@0.2.0;
 
 /// Office.js Host Bridge & Microsoft Graph API Document Synchronization

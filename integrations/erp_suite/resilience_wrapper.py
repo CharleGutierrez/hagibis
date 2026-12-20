@@ -31,9 +31,24 @@ from integrations.office365.offline_resilience import SpscMmapRingSpool  # noqa:
 from integrations.oss_office.governor_otel_connector import MojoPidGovernorClient  # noqa: E402
 from integrations.otel_sink_daemon import OtelSinkDaemon, OtelSinkDaemonConfig  # noqa: E402
 from integrations.resilient_outbox import (  # noqa: E402
+    OutboxRateLimiter,
     OutboxStatus,
     PersistentTransactionalOutbox,
+    compute_exponential_backoff_ms,
 )
+
+# Automated per-provider token-bucket limits protecting SAP, NetSuite, Odoo & Microsoft Graph APIs
+DEFAULT_PROVIDER_TOKEN_BUCKETS: Dict[str, Tuple[float, float]] = {
+    "sap": (15.0, 30.0),
+    "sap_s4hana": (15.0, 30.0),
+    "netsuite": (10.0, 20.0),
+    "oracle_netsuite": (10.0, 20.0),
+    "odoo": (25.0, 50.0),
+    "erpnext": (25.0, 50.0),
+    "microsoft_graph": (20.0, 40.0),
+    "office365": (20.0, 40.0),
+    "ms_dynamics365": (20.0, 40.0),
+}
 from integrations.resilience import (  # noqa: E402
     CB_CLOSED,
     CB_HALF_OPEN,
@@ -487,6 +502,37 @@ class ErpStorageFallbackQueue:
     def mark_retry_failed(self, op_id: str, error: str, *, retryable: bool = True) -> OutboxStatus:
         return self.outbox.mark_failed(op_id, error, retryable=retryable)
 
+    def quarantine_poisoned_payload(
+        self,
+        idempotency_key: str,
+        provider: str,
+        operation: str,
+        entity_id: str,
+        payload: Dict[str, Any],
+        error: str,
+    ) -> QueuedErpOperation:
+        """Routes non-retryable poisoned ERP payloads directly to the DLQ."""
+        rec = self.outbox.quarantine_poisoned_payload(
+            idempotency_key=idempotency_key,
+            channel=provider,
+            operation=operation,
+            entity_id=entity_id,
+            payload=payload,
+            error=error,
+        )
+        return QueuedErpOperation(
+            op_id=rec.op_id,
+            idempotency_key=rec.idempotency_key,
+            provider=rec.channel,
+            operation=rec.operation,
+            entity_id=rec.entity_id,
+            payload=rec.payload,
+            created_at_ms=rec.created_at_ms,
+            attempts=rec.attempts,
+            last_error=rec.last_error,
+            status=rec.status,
+        )
+
     def close(self) -> None:
         self.outbox.close()
 
@@ -521,11 +567,20 @@ class ErpResilienceWrapper:
         recovery_timeout_secs: float = 1.0,
         flapping_enabled: bool = True,
         event_bus: Optional[UnifiedEnterpriseEventBus] = None,
+        rate_limit_rps: Optional[float] = None,
+        rate_limit_burst: Optional[float] = None,
     ) -> None:
         self.provider = provider
         self.protocol = protocol
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        default_rps, default_burst = DEFAULT_PROVIDER_TOKEN_BUCKETS.get(
+            provider.strip().lower(), (20.0, 40.0)
+        )
+        self.rate_limiter = OutboxRateLimiter(
+            rate_per_sec=default_rps if rate_limit_rps is None else rate_limit_rps,
+            burst=default_burst if rate_limit_burst is None else rate_limit_burst,
+        )
         self.mojo_kernel = MojoPowerApexKernelBridge()
         self.pid_governor = ErpPidGovernor()
         self.circuit = ErpCircuitGovernor(
@@ -753,10 +808,49 @@ class ErpResilienceWrapper:
                 otel_event=evt,
             )
 
+        # 2b. Automated per-provider token-bucket rate limiter (SAP, NetSuite, Odoo, MS Graph)
+        if not self.rate_limiter.try_acquire():
+            rl_reason = f"Token-bucket rate limit exceeded for provider '{self.provider}'"
+            queued = False
+            if queue_on_failure:
+                self.storage_queue.enqueue(
+                    idem_key, self.provider, operation, entity_id, canonical_payload, rl_reason
+                )
+                queued = True
+            dur_ms = (time.perf_counter() - t0) * 1000.0
+            evt = await self._emit_otel_async(
+                operation=operation,
+                entity_id=entity_id,
+                idempotency_key=idem_key,
+                duration_ms=dur_ms,
+                circuit_state=cb_state,
+                pid_output=pid_dec.pid_output,
+                wasm_sandbox_tier=wasm_sandbox_tier,
+                arrow_rows=arrow_rows,
+                queued_offline=queued,
+                throttled=True,
+                status_ok=False,
+                traceparent=traceparent,
+                error_message=rl_reason,
+                extra_attributes={"erp.rate_limited": True},
+            )
+            return ResilienceOutcome(
+                ok=False,
+                result={"queued": queued, "rate_limited": True, "reason": rl_reason, "idempotency_key": idem_key},
+                idempotency_key=idem_key,
+                traceparent=traceparent,
+                circuit_state=cb_state,
+                pid_output=pid_dec.pid_output,
+                queued_offline=queued,
+                error=rl_reason,
+                attempts=0,
+                otel_event=evt,
+            )
+
         if pid_dec.throttle_delay_ms > 0:
             await asyncio.sleep(pid_dec.throttle_delay_ms / 1000.0)
 
-        # 3. Retry loop with Mojo Fibonacci backoff
+        # 3. Retry loop with randomized exponential backoff + jitter
         last_exc: Optional[Exception] = None
         last_state = cb_state
         attempts = 0
@@ -807,21 +901,30 @@ class ErpResilienceWrapper:
                     break
                 if self.retry_policy.sleep_enabled:
                     retry_after = getattr(exc, "retry_after_secs", None)
-                    delay_s = self.retry_policy.delay_secs_for_attempt(
+                    jitter_ms = compute_exponential_backoff_ms(
                         attempt,
-                        kernel=self.mojo_kernel,
-                        retry_after_secs=retry_after,
+                        base_ms=self.retry_policy.base_delay_ms,
+                        max_ms=self.retry_policy.max_delay_ms,
+                        jitter_ratio=0.35,
                     )
+                    delay_s = max(float(retry_after or 0.0), jitter_ms / 1000.0)
                     await asyncio.sleep(delay_s)
 
         err_msg = str(last_exc) if last_exc else "Unknown ERP error"
         retryable_final = getattr(last_exc, "retryable", True) if last_exc else True
         queued = False
+        dead_lettered = False
         if queue_on_failure and retryable_final:
             self.storage_queue.enqueue(
                 idem_key, self.provider, operation, entity_id, canonical_payload, err_msg
             )
             queued = True
+        elif queue_on_failure and not retryable_final:
+            # Offload poisoned / non-retryable payload straight to DLQ for operator audit.
+            self.storage_queue.quarantine_poisoned_payload(
+                idem_key, self.provider, operation, entity_id, canonical_payload, err_msg
+            )
+            dead_lettered = True
 
         dur_ms = (time.perf_counter() - t0) * 1000.0
         evt = await self._emit_otel_async(
@@ -838,10 +941,11 @@ class ErpResilienceWrapper:
             status_ok=False,
             traceparent=traceparent,
             error_message=err_msg,
+            extra_attributes={"erp.dead_lettered": True} if dead_lettered else None,
         )
         return ResilienceOutcome(
             ok=False,
-            result={"queued": queued, "error": err_msg, "idempotency_key": idem_key},
+            result={"queued": queued, "dead_lettered": dead_lettered, "error": err_msg, "idempotency_key": idem_key},
             idempotency_key=idem_key,
             traceparent=traceparent,
             circuit_state=last_state,
@@ -899,17 +1003,21 @@ class ErpResilienceWrapper:
                     if not retryable or attempt >= max_replay_attempts:
                         break
                     if self.retry_policy.sleep_enabled:
-                        delay_s = self.retry_policy.delay_secs_for_attempt(
+                        jitter_ms = compute_exponential_backoff_ms(
                             attempt,
-                            kernel=self.mojo_kernel,
-                            retry_after_secs=getattr(exc, "retry_after_secs", None),
+                            base_ms=self.retry_policy.base_delay_ms,
+                            max_ms=self.retry_policy.max_delay_ms,
+                            jitter_ratio=0.25,
                         )
+                        retry_after = getattr(exc, "retry_after_secs", None)
+                        delay_s = max(float(retry_after or 0.0), jitter_ms / 1000.0)
                         await asyncio.sleep(delay_s)
             if not op_ok and op_last_exc is not None:
                 failed += 1
                 last_error = str(op_last_exc)
+                retryable_flag = bool(getattr(op_last_exc, "retryable", True))
                 self.circuit.record_failure(op_last_exc, check_flapping=False)
-                self.storage_queue.mark_retry_failed(op.op_id, last_error)
+                self.storage_queue.mark_retry_failed(op.op_id, last_error, retryable=retryable_flag)
 
         return ErpReplayReport(
             replayed_count=replayed,

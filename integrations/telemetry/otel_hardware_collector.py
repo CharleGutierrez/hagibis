@@ -1700,3 +1700,102 @@ def build_security_incident_event(
     doc["timestamp"] = doc["timestamp_iso"]
     doc["unix_ms"] = doc["timestamp_unix_ms"]
     return doc
+
+
+class AdaptiveTelemetrySampler:
+    """Dynamically modulates telemetry sampling cadence to cut CPU/I/O overhead during heavy NPU workloads.
+
+    - Under heavy sustained NPU/compute load (high power/load, nominal thermals/memory), scales up
+      the interval smoothly to avoid observer overhead.
+    - Under thermal throttling or memory PSI spikes, tightens cadence up to `min_interval_ms` so
+      governor safety loops react immediately.
+    """
+
+    def __init__(
+        self,
+        *,
+        base_interval_ms: int = 1500,
+        min_interval_ms: int = 500,
+        max_interval_ms: int = 10_000,
+        heavy_npu_power_w: float = 6.0,
+        thermal_alert_c: float = 78.0,
+        psi_alert_avg10: float = 10.0,
+    ) -> None:
+        self.base_interval_ms = max(50, int(base_interval_ms))
+        self.min_interval_ms = max(50, min(self.base_interval_ms, int(min_interval_ms)))
+        self.max_interval_ms = max(self.base_interval_ms, int(max_interval_ms))
+        self.heavy_npu_power_w = float(heavy_npu_power_w)
+        self.thermal_alert_c = float(thermal_alert_c)
+        self.psi_alert_avg10 = float(psi_alert_avg10)
+        self.current_interval_ms = self.base_interval_ms
+
+    def compute_next_interval_ms(self, sample: HardwareTelemetrySample) -> int:
+        critical = (
+            sample.is_thermal_throttled
+            or sample.is_memory_pressured
+            or (sample.thermal_available and sample.max_temp_c >= self.thermal_alert_c)
+            or sample.psi_memory.some_avg10 >= self.psi_alert_avg10
+        )
+        if critical:
+            self.current_interval_ms = max(
+                self.min_interval_ms,
+                int(self.current_interval_ms * 0.6),
+            )
+            return self.current_interval_ms
+
+        norm_load = sample.load_1m / max(1.0, float(sample.cpu_count))
+        heavy_npu = sample.ai_npu_power_w >= self.heavy_npu_power_w
+        if heavy_npu or norm_load >= 0.85:
+            # Reduce telemetry CPU/I/O overhead during sustained NPU or saturated CPU bursts.
+            self.current_interval_ms = min(
+                self.max_interval_ms,
+                int(max(self.base_interval_ms, self.current_interval_ms * 1.5)),
+            )
+        elif norm_load <= 0.35:
+            # Gradually relax back toward base interval when system settles.
+            self.current_interval_ms = int(0.7 * self.current_interval_ms + 0.3 * self.base_interval_ms)
+            self.current_interval_ms = max(self.min_interval_ms, min(self.max_interval_ms, self.current_interval_ms))
+        return self.current_interval_ms
+
+
+class BoundedTelemetryRingBuffer:
+    """Lock-free style bounded ring buffer (`collections.deque`) for low-overhead batched OTel export."""
+
+    def __init__(self, capacity: int = 2048) -> None:
+        self.capacity = max(16, int(capacity))
+        self._buf: deque[Any] = deque(maxlen=self.capacity)
+        self._pushed = 0
+        self._dropped = 0
+        self._drained = 0
+
+    def push_nowait(self, item: Any) -> bool:
+        was_full = len(self._buf) >= self.capacity
+        self._buf.append(item)
+        self._pushed += 1
+        if was_full:
+            self._dropped += 1
+            return False
+        return True
+
+    def drain_batch(self, max_items: int = 64) -> List[Any]:
+        batch: List[Any] = []
+        limit = max(1, int(max_items))
+        for _ in range(limit):
+            try:
+                batch.append(self._buf.popleft())
+            except IndexError:
+                break
+        self._drained += len(batch)
+        return batch
+
+    def __len__(self) -> int:
+        return len(self._buf)
+
+    def stats(self) -> Dict[str, int]:
+        return {
+            "capacity": self.capacity,
+            "depth": len(self._buf),
+            "pushed": self._pushed,
+            "dropped": self._dropped,
+            "drained": self._drained,
+        }

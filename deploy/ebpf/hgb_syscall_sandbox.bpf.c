@@ -72,12 +72,14 @@ static long (*const hgb_bpf_ringbuf_output)(void *ringbuf, void *data, __u64 siz
 #define HGB_ACT_HOMEOSTATIC_PREEMPT_100MS 7
 
 struct hgb_sandbox_policy {
-    __u32 enforce_mode;     /* 0 = disabled, 1 = audit, 2 = audit + SIGKILL */
-    __u32 deny_imds_ssrf;   /* 1 = drop connect4 to 169.254.0.0/16 */
-    __u32 deny_ptrace;      /* 1 = block ptrace attach/peek */
-    __u32 deny_priv_mounts; /* 1 = block mount/umount2/unshare/setns */
-    __u32 deny_kernel_mod;  /* 1 = block init_module/finit_module/kexec */
-    __u32 audit_all_exec;   /* 1 = emit sched_process_exec events */
+    __u32 enforce_mode;        /* 0 = disabled, 1 = audit, 2 = audit + SIGKILL */
+    __u32 deny_imds_ssrf;      /* 1 = drop connect4 to 169.254.0.0/16 */
+    __u32 deny_ptrace;         /* 1 = block ptrace attach/peek */
+    __u32 deny_priv_mounts;    /* 1 = block mount/umount2/unshare/setns */
+    __u32 deny_kernel_mod;     /* 1 = block init_module/finit_module/kexec */
+    __u32 audit_all_exec;      /* 1 = emit sched_process_exec events */
+    __u32 dynamic_map_only;    /* 1 = ignore static fallback lists, use hash maps exclusively */
+    __u32 edge_case_audit_only;/* 1 = graceful audit-only fallback for unlisted/edge syscalls */
 };
 
 struct hgb_sandbox_event {
@@ -114,6 +116,38 @@ struct {
     __type(value, struct hgb_sandbox_policy);
 } hgb_policy_map SEC(".maps");
 
+/* Dynamic per-syscall explicit allowlist: key = syscall_nr, value = 1 (allow override) */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 512);
+    __type(key, __u32);
+    __type(value, __u32);
+} hgb_allowed_syscalls SEC(".maps");
+
+/* Dynamic per-(cgroup_id, syscall_nr) policy rule: 0=allow, 1=audit, 2=kill */
+struct hgb_cgroup_syscall_key {
+    __u64 cgroup_id;
+    __u32 syscall_nr;
+    __u32 pad;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 4096);
+    __type(key, struct hgb_cgroup_syscall_key);
+    __type(value, __u32);
+} hgb_cgroup_syscall_rules SEC(".maps");
+
+/* Dynamic syscall risk-category map:
+ *   value: 1 = ptrace/mem-inspect, 2 = priv-mount/ns, 3 = kernel-mod/bpf/io_uring
+ */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 512);
+    __type(key, __u32);
+    __type(value, __u32);
+} hgb_syscall_category_map SEC(".maps");
+
 /* Custom per-syscall deny overrides: key = syscall_nr, value = action (1=audit, 2=kill) */
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
@@ -121,6 +155,32 @@ struct {
     __type(key, __u32);
     __type(value, __u32);
 } hgb_denied_syscalls SEC(".maps");
+
+#define HGB_ACT_EDGE_CASE_AUDIT 9
+#define HGB_ACT_WASM_MEM_DENY 10
+#define HGB_CAT_PTRACE 1
+#define HGB_CAT_PRIV_MOUNT 2
+#define HGB_CAT_KERNEL_MOD 3
+
+/* Linux mmap/mprotect protection bits */
+#define HGB_PROT_READ 0x1UL
+#define HGB_PROT_WRITE 0x2UL
+#define HGB_PROT_EXEC 0x4UL
+
+/* Per-PID whitelisted linear memory region for guest Wasm runtimes */
+struct hgb_wasm_mem_region {
+    __u64 base_addr;
+    __u64 end_addr;      /* exclusive upper bound */
+    __u32 allow_exec;    /* 0 = forbid PROT_EXEC (strict W^X data-only linear memory) */
+    __u32 enforce_kill;  /* 1 = SIGKILL on breach, 0 = audit-only */
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 1024);
+    __type(key, __u32);
+    __type(value, struct hgb_wasm_mem_region);
+} hgb_wasm_mem_regions SEC(".maps");
 
 /* Monitored PIDs: empty map applies globally when policy != 0, or PID > 0 filter if key 0 == 1 */
 struct {
@@ -155,6 +215,9 @@ struct {
  * 6 = pre_enforce_audit_events
  * 7 = ringbuf_drops
  * 8 = homeostatic_100ms_preemptions
+ * 9 = dynamic_allowlist_hits
+ * 10 = edge_case_audit_fallbacks
+ * 11 = wasm_mem_region_violations
  */
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -243,6 +306,8 @@ static __always_inline int resolve_effective_policy(
         out->deny_priv_mounts = 0;
         out->deny_kernel_mod = 0;
         out->audit_all_exec = 0;
+        out->dynamic_map_only = 0;
+        out->edge_case_audit_only = 1;
     }
 
     __u64 cg_id = hgb_bpf_get_current_cgroup_id();
@@ -315,6 +380,31 @@ int hgb_tp_sys_enter_sandbox(struct hgb_tp_sys_enter *ctx) {
     __u32 uid = (__u32)hgb_bpf_get_current_uid_gid();
     __u32 matched_action = 0;
 
+    /* 0. Strict Wasm Guest Memory-Region Whitelisting on mmap(9) / mprotect(10) */
+    if (nr == HGB_NR_MMAP || nr == HGB_NR_MPROTECT) {
+        struct hgb_wasm_mem_region *wreg = hgb_bpf_map_lookup_elem(&hgb_wasm_mem_regions, &pid);
+        if (wreg != (void *)0) {
+            __u64 req_addr = (__u64)ctx->args[0];
+            __u64 req_len = (__u64)ctx->args[1];
+            __u64 req_prot = (__u64)ctx->args[2];
+            __u64 req_end = req_addr + req_len;
+            int wx_violation = ((req_prot & (HGB_PROT_WRITE | HGB_PROT_EXEC)) == (HGB_PROT_WRITE | HGB_PROT_EXEC));
+            int exec_violation = (!wreg->allow_exec && (req_prot & HGB_PROT_EXEC));
+            int range_overflow = (req_end < req_addr);
+            int range_violation = (req_addr != 0 && (req_addr < wreg->base_addr || req_end > wreg->end_addr || range_overflow));
+            if (wx_violation || exec_violation || range_violation) {
+                bump_counter(11);
+                bump_counter(1);
+                emit_event(pid, uid, nr, HGB_ACT_WASM_MEM_DENY, pol.enforce_mode, 0, 0);
+                if (wreg->enforce_kill && pol.enforce_mode >= HGB_POLICY_ENFORCE_KILL) {
+                    bump_counter(2);
+                    hgb_bpf_send_signal(SIGKILL_NUM);
+                }
+                return 0;
+            }
+        }
+    }
+
     /* 100ms Neural-Causal Homeostatic Telemetry & Preemptive Contention/Anomaly Guard */
     __u64 now_ns = hgb_bpf_ktime_get_ns();
     __u32 zero_idx = 0;
@@ -376,28 +466,85 @@ int hgb_tp_sys_enter_sandbox(struct hgb_tp_sys_enter *ctx) {
         bump_counter(8);
     }
 
-    __u32 *explicit_act = hgb_bpf_map_lookup_elem(&hgb_denied_syscalls, &nr);
-    if (explicit_act && *explicit_act > 0) {
-        matched_action = *explicit_act;
-    } else if (pol.deny_ptrace &&
-               (nr == HGB_NR_PTRACE || nr == HGB_NR_PROCESS_VM_READV ||
-                nr == HGB_NR_PROCESS_VM_WRITEV || nr == HGB_NR_USERFAULTFD ||
-                nr == HGB_NR_KEYCTL || nr == HGB_NR_PIDFD_GETFD)) {
-        matched_action = eff_enforce_mode;
-    } else if (pol.deny_priv_mounts &&
-               (nr == HGB_NR_MOUNT || nr == HGB_NR_UMOUNT2 || nr == HGB_NR_UNSHARE ||
-                nr == HGB_NR_SETNS || nr == HGB_NR_OPEN_BY_HANDLE_AT ||
-                nr == HGB_NR_PIVOT_ROOT || nr == HGB_NR_CHROOT || nr == HGB_NR_MOVE_MOUNT ||
-                nr == HGB_NR_OPEN_TREE || nr == HGB_NR_FSOPEN || nr == HGB_NR_FSMOUNT)) {
-        matched_action = eff_enforce_mode;
-    } else if (pol.deny_kernel_mod &&
-               (nr == HGB_NR_INIT_MODULE || nr == HGB_NR_FINIT_MODULE || nr == HGB_NR_DELETE_MODULE ||
-                nr == HGB_NR_KEXEC_LOAD || nr == HGB_NR_KEXEC_FILE_LOAD ||
-                nr == HGB_NR_BPF || nr == HGB_NR_PERF_EVENT_OPEN || nr == HGB_NR_IO_URING_SETUP)) {
-        matched_action = eff_enforce_mode;
+    /* 1. Explicit per-(cgroup, syscall) dynamic rule takes highest priority */
+    __u64 cur_cg = hgb_bpf_get_current_cgroup_id();
+    struct hgb_cgroup_syscall_key cg_sys_key = { .cgroup_id = cur_cg, .syscall_nr = nr, .pad = 0 };
+    __u32 *cg_sys_act = hgb_bpf_map_lookup_elem(&hgb_cgroup_syscall_rules, &cg_sys_key);
+    if (cg_sys_act != (void *)0) {
+        if (*cg_sys_act == 0) {
+            bump_counter(9);
+            return 0;
+        }
+        matched_action = *cg_sys_act;
+    }
+
+    /* 2. Dynamic explicit allowlist map bypasses category/static blocks cleanly */
+    if (matched_action == 0) {
+        __u32 *allow_flag = hgb_bpf_map_lookup_elem(&hgb_allowed_syscalls, &nr);
+        if (allow_flag && *allow_flag > 0) {
+            bump_counter(9);
+            return 0;
+        }
+    }
+
+    /* 3. Dynamic explicit per-syscall deny map */
+    if (matched_action == 0) {
+        __u32 *explicit_act = hgb_bpf_map_lookup_elem(&hgb_denied_syscalls, &nr);
+        if (explicit_act && *explicit_act > 0) {
+            matched_action = *explicit_act;
+        }
+    }
+
+    /* 4. Dynamic risk-category map lookup (userspace hot-configurable without BPF reload) */
+    if (matched_action == 0) {
+        __u32 *dyn_cat = hgb_bpf_map_lookup_elem(&hgb_syscall_category_map, &nr);
+        if (dyn_cat != (void *)0) {
+            if ((*dyn_cat == HGB_CAT_PTRACE && pol.deny_ptrace) ||
+                (*dyn_cat == HGB_CAT_PRIV_MOUNT && pol.deny_priv_mounts) ||
+                (*dyn_cat == HGB_CAT_KERNEL_MOD && pol.deny_kernel_mod)) {
+                matched_action = eff_enforce_mode;
+            }
+        }
+    }
+
+    /* 5. Backwards-compatible defaults when dynamic_map_only == 0 */
+    if (matched_action == 0 && !pol.dynamic_map_only) {
+        if (pol.deny_ptrace &&
+            (nr == HGB_NR_PTRACE || nr == HGB_NR_PROCESS_VM_READV ||
+             nr == HGB_NR_PROCESS_VM_WRITEV || nr == HGB_NR_USERFAULTFD ||
+             nr == HGB_NR_KEYCTL || nr == HGB_NR_PIDFD_GETFD)) {
+            matched_action = eff_enforce_mode;
+        } else if (pol.deny_priv_mounts &&
+                   (nr == HGB_NR_MOUNT || nr == HGB_NR_UMOUNT2 || nr == HGB_NR_UNSHARE ||
+                    nr == HGB_NR_SETNS || nr == HGB_NR_OPEN_BY_HANDLE_AT ||
+                    nr == HGB_NR_PIVOT_ROOT || nr == HGB_NR_CHROOT || nr == HGB_NR_MOVE_MOUNT ||
+                    nr == HGB_NR_OPEN_TREE || nr == HGB_NR_FSOPEN || nr == HGB_NR_FSMOUNT)) {
+            matched_action = eff_enforce_mode;
+        } else if (pol.deny_kernel_mod &&
+                   (nr == HGB_NR_INIT_MODULE || nr == HGB_NR_FINIT_MODULE || nr == HGB_NR_DELETE_MODULE ||
+                    nr == HGB_NR_KEXEC_LOAD || nr == HGB_NR_KEXEC_FILE_LOAD ||
+                    nr == HGB_NR_BPF || nr == HGB_NR_PERF_EVENT_OPEN || nr == HGB_NR_IO_URING_SETUP)) {
+            matched_action = eff_enforce_mode;
+        }
     }
 
     if (matched_action == 0) {
+        /* Graceful audit-only logging for rare/edge syscalls (>450) instead of abrupt SIGKILL */
+        if (pol.edge_case_audit_only && nr >= 450) {
+            bump_counter(10);
+            emit_event(pid, uid, nr, HGB_ACT_EDGE_CASE_AUDIT, HGB_POLICY_AUDIT_ONLY, 0, 0);
+        }
+        return 0;
+    }
+
+    /* Graceful downgrade: if edge_case_audit_only is set and syscall is unlisted in explicit deny map,
+     * log audit event rather than killing high-throughput enterprise plugins. */
+    if (pol.edge_case_audit_only &&
+        matched_action >= HGB_POLICY_ENFORCE_KILL &&
+        hgb_bpf_map_lookup_elem(&hgb_denied_syscalls, &nr) == (void *)0 &&
+        cg_sys_act == (void *)0) {
+        bump_counter(10);
+        emit_event(pid, uid, nr, HGB_ACT_EDGE_CASE_AUDIT, HGB_POLICY_AUDIT_ONLY, 0, 0);
         return 0;
     }
 

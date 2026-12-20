@@ -25,14 +25,14 @@ base64 = { workspace = true }
 rusqlite = { workspace = true }
 hgb-storage = { workspace = true }
 wit-parser = { workspace = true }
-syn = { version = "2.0", features = ["full", "extra-traits", "visit"] }
+syn = { workspace = true, features = ["full", "extra-traits", "visit"] }
 quote = { workspace = true }
-cpal = "0.15"
-arboard = "3.4"
+cpal = { workspace = true }
+arboard = { workspace = true }
 tempfile = { workspace = true }
 uuid = { workspace = true }
 axum = { workspace = true, features = ["ws"] }
-portable-pty = "0.9"
+portable-pty = { workspace = true }
 notify = { workspace = true }
 futures-util = { workspace = true }
 tokio-tungstenite = { workspace = true }

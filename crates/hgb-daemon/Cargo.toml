@@ -35,7 +35,7 @@ unicode-width = { workspace = true }
 clap = { workspace = true }
 thiserror = { workspace = true }
 axum = { workspace = true, features = ["ws"] }
-tower = { version = "0.5", features = ["util"] }
+tower = { workspace = true }
 reqwest = { workspace = true }
 futures-util = { workspace = true }
 uuid = { workspace = true }

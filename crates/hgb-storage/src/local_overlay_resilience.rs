@@ -18,12 +18,13 @@
 use hgb_core::error::{HgbError, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
 
 /// Operating state of the external storage circuit breaker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,6 +244,166 @@ fn atomic_write_local(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Bounded in-memory / `tmpfs` ring-buffer fallback entry staged when external storage drops.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RingBufferedWrite {
+    pub rel_path: String,
+    pub data: Vec<u8>,
+    pub blake3_hex: String,
+    pub staged_at_ms: i64,
+    pub attempt: u32,
+}
+
+/// Thread-safe bounded ring-buffer fallback cache backed by RAM (and optionally `/dev/shm` `tmpfs`).
+#[derive(Debug, Clone)]
+pub struct TmpfsRingBufferCache {
+    max_bytes: usize,
+    max_entries: usize,
+    tmpfs_dir: Option<PathBuf>,
+    inner: Arc<Mutex<TmpfsRingInner>>,
+}
+
+#[derive(Debug, Default)]
+struct TmpfsRingInner {
+    entries: VecDeque<RingBufferedWrite>,
+    current_bytes: usize,
+    dropped_entries: u64,
+    total_staged: u64,
+}
+
+impl TmpfsRingBufferCache {
+    pub fn new(max_bytes: usize, max_entries: usize, tmpfs_dir: Option<PathBuf>) -> Self {
+        Self {
+            max_bytes: max_bytes.max(1024),
+            max_entries: max_entries.max(1),
+            tmpfs_dir,
+            inner: Arc::new(Mutex::new(TmpfsRingInner::default())),
+        }
+    }
+
+    pub fn from_env() -> Self {
+        let max_bytes = std::env::var("HGB_TMPFS_RING_MAX_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v >= 1024)
+            .unwrap_or(64 * 1024 * 1024);
+        let dir = std::env::var("HGB_TMPFS_RING_BUFFER_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .filter(|p| !p.starts_with("/media/"));
+        Self::new(max_bytes, 4096, dir)
+    }
+
+    pub fn push(&self, rel_path: &str, data: Vec<u8>) -> Result<RingBufferedWrite> {
+        let clean = normalize_rel_path(rel_path)?;
+        let rel_key = clean.to_string_lossy().into_owned();
+        let entry_bytes = data.len();
+        if entry_bytes > self.max_bytes {
+            return Err(HgbError::InvalidInput(format!(
+                "Ring-buffer payload ({entry_bytes}B) exceeds max_bytes ({})",
+                self.max_bytes
+            )));
+        }
+        let digest = blake3::hash(&data).to_hex().to_string();
+        let entry = RingBufferedWrite {
+            rel_path: rel_key.clone(),
+            data: data.clone(),
+            blake3_hex: digest,
+            staged_at_ms: Utc::now().timestamp_millis(),
+            attempt: 0,
+        };
+        {
+            let mut st = self.inner.lock().unwrap();
+            while (st.current_bytes + entry_bytes > self.max_bytes
+                || st.entries.len() >= self.max_entries)
+                && !st.entries.is_empty()
+            {
+                if let Some(evicted) = st.entries.pop_front() {
+                    st.current_bytes = st.current_bytes.saturating_sub(evicted.data.len());
+                    st.dropped_entries = st.dropped_entries.saturating_add(1);
+                }
+            }
+            st.current_bytes = st.current_bytes.saturating_add(entry_bytes);
+            st.total_staged = st.total_staged.saturating_add(1);
+            st.entries.push_back(entry.clone());
+        }
+        if let Some(ref dir) = self.tmpfs_dir {
+            let spill = dir.join(&clean);
+            let _ = atomic_write_local(&spill, &data);
+        }
+        Ok(entry)
+    }
+
+    pub fn pop_batch(&self, max_items: usize) -> Vec<RingBufferedWrite> {
+        let mut st = self.inner.lock().unwrap();
+        let count = max_items.min(st.entries.len());
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            if let Some(item) = st.entries.pop_front() {
+                st.current_bytes = st.current_bytes.saturating_sub(item.data.len());
+                out.push(item);
+            }
+        }
+        out
+    }
+
+    pub fn stats(&self) -> (usize, usize, u64, u64) {
+        let st = self.inner.lock().unwrap();
+        (st.entries.len(), st.current_bytes, st.dropped_entries, st.total_staged)
+    }
+}
+
+/// Computes bounded exponential backoff delay (ms) for external USB mount reconnect attempts.
+pub fn compute_mount_backoff_ms(attempt: u32, base_ms: u64, max_ms: u64) -> u64 {
+    let eff_base = base_ms.max(1);
+    let eff_max = max_ms.max(eff_base);
+    let shift = attempt.saturating_sub(1).min(20);
+    eff_base.saturating_mul(1u64 << shift).min(eff_max)
+}
+
+/// Buffered asynchronous write using `tokio::fs` with explicit `fsync` timeout protection.
+///
+/// Prevents USB/vfat medium stalls from pinning async executor worker threads indefinitely.
+pub async fn atomic_write_async_with_fsync_timeout(
+    path: &Path,
+    bytes: &[u8],
+    fsync_timeout: Duration,
+) -> Result<bool> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let tmp = path.with_extension(format!(
+        "hgb_atmp_{}_{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+
+    let write_res = async {
+        let file = tokio::fs::File::create(&tmp).await?;
+        let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, file);
+        writer.write_all(bytes).await?;
+        writer.flush().await?;
+        let inner = writer.into_inner();
+        let synced = match tokio::time::timeout(fsync_timeout, inner.sync_all()).await {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => false,
+        };
+        tokio::fs::rename(&tmp, path).await?;
+        Ok::<bool, std::io::Error>(synced)
+    }
+    .await;
+
+    match write_res {
+        Ok(synced) => Ok(synced),
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            Err(e.into())
+        }
+    }
 }
 
 /// User-space OverlayFS + non-blocking write-through/read-through fallback store.
@@ -702,6 +863,98 @@ impl LocalOverlayStore {
         self.config.simulated_lower_delay_ms = delay_ms;
     }
 
+    /// Buffered async write path using `tokio::fs` with explicit fsync timeout and automatic
+    /// `tmpfs` ring-buffer fallback staging when external storage is unavailable or slow.
+    pub async fn put_async_buffered(
+        &self,
+        rel_path: &str,
+        data: &[u8],
+        fsync_timeout: Duration,
+        ring_fallback: Option<&TmpfsRingBufferCache>,
+    ) -> Result<OverlayWriteResult> {
+        let started = Instant::now();
+        let clean = normalize_rel_path(rel_path)?;
+        let rel_key = clean.to_string_lossy().into_owned();
+        let digest = blake3::hash(data).to_hex().to_string();
+
+        // Commit durably to fast local NVMe upper cache with bounded fsync timeout.
+        let upper_target = self.config.upper_dir.join(&clean);
+        let _upper_synced =
+            atomic_write_async_with_fsync_timeout(&upper_target, data, fsync_timeout).await?;
+
+        let (attempt_lower, _) = self.can_attempt_lower();
+        let lower_target = self.config.lower_dir.join(&clean);
+        let mut synced_lower = false;
+        let mut fallback_reason: Option<String> = None;
+
+        if !attempt_lower || !self.config.lower_dir.exists() {
+            fallback_reason = Some("external mount unavailable or breaker degraded".to_string());
+        } else if self.config.simulated_lower_delay_ms > self.config.max_io_latency_ms {
+            self.record_lower_failure(true, "simulated lower latency exceeded SLA");
+            fallback_reason = Some("simulated lower latency exceeded SLA".to_string());
+        } else {
+            let io_budget = Duration::from_millis(self.config.max_io_latency_ms.max(1));
+            let lower_op =
+                atomic_write_async_with_fsync_timeout(&lower_target, data, fsync_timeout);
+            match tokio::time::timeout(io_budget, lower_op).await {
+                Ok(Ok(true)) => {
+                    self.record_lower_success();
+                    synced_lower = true;
+                }
+                Ok(Ok(false)) => {
+                    self.record_lower_failure(true, "lower fsync timed out");
+                    fallback_reason = Some("lower fsync timed out".to_string());
+                }
+                Ok(Err(e)) => {
+                    let msg = format!("lower async write failed: {e}");
+                    self.record_lower_failure(false, &msg);
+                    fallback_reason = Some(msg);
+                }
+                Err(_) => {
+                    let msg = format!(
+                        "lower async write exceeded {}ms budget",
+                        self.config.max_io_latency_ms
+                    );
+                    self.record_lower_failure(true, &msg);
+                    fallback_reason = Some(msg);
+                }
+            }
+        }
+
+        if !synced_lower {
+            if let Some(ring) = ring_fallback {
+                let _ = ring.push(&rel_key, data.to_vec());
+            }
+            let mut st = self.state.lock().unwrap();
+            st.total_fallback_writes = st.total_fallback_writes.saturating_add(1);
+            st.dirty.insert(
+                rel_key.clone(),
+                DirtySyncEntry {
+                    rel_path: rel_key.clone(),
+                    op: DirtyOpKind::Upsert,
+                    blake3_hex: Some(digest.clone()),
+                    bytes_len: data.len(),
+                    staged_at_ms: Utc::now().timestamp_millis(),
+                    reason: fallback_reason.unwrap_or_else(|| "fallback".to_string()),
+                },
+            );
+            self.persist_dirty_locked(&st.dirty)?;
+        }
+
+        Ok(OverlayWriteResult {
+            rel_path: rel_key,
+            mode: if synced_lower {
+                WriteCommitMode::WriteThroughBoth
+            } else {
+                WriteCommitMode::LocalStagedFallback
+            },
+            degraded: !synced_lower,
+            synced_lower,
+            latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+            blake3_hex: Some(digest),
+        })
+    }
+
     pub fn status(&self) -> OverlayStatusSnapshot {
         let st = self.state.lock().unwrap();
         OverlayStatusSnapshot {
@@ -875,5 +1128,62 @@ mod tests {
             normalize_rel_path("a/./b/model.safetensors").unwrap(),
             PathBuf::from("a/b/model.safetensors")
         );
+    }
+
+    #[test]
+    fn test_tmpfs_ring_buffer_bounds_and_backoff() {
+        let tmp = tempdir().unwrap();
+        let ring = TmpfsRingBufferCache::new(4096, 2, Some(tmp.path().join("shm_ring")));
+        ring.push("a.bin", vec![1u8; 1024]).unwrap();
+        ring.push("b.bin", vec![2u8; 1024]).unwrap();
+        // Third push evicts oldest ("a.bin") to keep memory bounded
+        ring.push("c.bin", vec![3u8; 1024]).unwrap();
+
+        let (len, bytes, dropped, staged) = ring.stats();
+        assert_eq!(len, 2);
+        assert_eq!(bytes, 2048);
+        assert_eq!(dropped, 1);
+        assert_eq!(staged, 3);
+
+        let batch = ring.pop_batch(10);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].rel_path, "b.bin");
+        assert_eq!(batch[1].rel_path, "c.bin");
+
+        assert_eq!(compute_mount_backoff_ms(1, 250, 30_000), 250);
+        assert_eq!(compute_mount_backoff_ms(3, 250, 30_000), 1000);
+        assert_eq!(compute_mount_backoff_ms(20, 250, 30_000), 30_000);
+    }
+
+    #[tokio::test]
+    async fn test_async_buffered_write_and_ring_fallback() {
+        let tmp = tempdir().unwrap();
+        let ring = TmpfsRingBufferCache::new(64 * 1024, 16, Some(tmp.path().join("ring")));
+        let missing_lower = tmp.path().join("unmounted_usb");
+        let store = LocalOverlayStore::open(OverlayConfig {
+            upper_dir: tmp.path().join("upper"),
+            work_dir: tmp.path().join("work"),
+            lower_dir: missing_lower,
+            simulated_lower_delay_ms: 0,
+            max_io_latency_ms: 50,
+            failure_trip_threshold: 1,
+            recovery_cooldown_ms: 100,
+        })
+        .unwrap();
+
+        let wr = store
+            .put_async_buffered(
+                "telemetry/frame.json",
+                br#"{"ok":true}"#,
+                Duration::from_millis(200),
+                Some(&ring),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wr.mode, WriteCommitMode::LocalStagedFallback);
+        assert!(!wr.synced_lower);
+        let (ring_len, _, _, staged) = ring.stats();
+        assert_eq!(ring_len, 1);
+        assert_eq!(staged, 1);
     }
 }

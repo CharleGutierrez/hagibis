@@ -25,13 +25,13 @@ ed25519-dalek = { workspace = true }
 hex = { workspace = true }
 rusqlite = { workspace = true }
 libc = { workspace = true }
-proc-macro2 = "1.0"
-syn = { version = "2.0", default-features = false, features = ["parsing", "proc-macro"] }
-h2 = "0.4"
-http = "1.5"
-bytes = "1.12"
-prost = "0.14"
-futures = "0.3"
+proc-macro2 = { workspace = true }
+syn = { workspace = true, features = ["parsing", "proc-macro"] }
+h2 = { workspace = true }
+http = { workspace = true }
+bytes = { workspace = true }
+prost = { workspace = true }
+futures = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

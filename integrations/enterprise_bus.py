@@ -255,6 +255,90 @@ def get_default_token_manager() -> ZeroConfigTokenManager:
         return _DEFAULT_TOKEN_MANAGER
 
 
+class CausalVectorClock:
+    """Deterministic Lamport vector clock guaranteeing causal ordering across edge bus nodes."""
+
+    def __init__(self, initial: Optional[Dict[str, int]] = None) -> None:
+        self._clocks: Dict[str, int] = {str(k): int(v) for k, v in (initial or {}).items()}
+        self._lock = threading.Lock()
+
+    def tick(self, node_id: str) -> Dict[str, int]:
+        with self._lock:
+            self._clocks[node_id] = self._clocks.get(node_id, 0) + 1
+            return dict(self._clocks)
+
+    def merge(self, remote: Optional[Dict[str, int]]) -> Dict[str, int]:
+        with self._lock:
+            if remote:
+                for node, ts in remote.items():
+                    if int(ts) > self._clocks.get(node, 0):
+                        self._clocks[node] = int(ts)
+            return dict(self._clocks)
+
+    def snapshot(self) -> Dict[str, int]:
+        with self._lock:
+            return dict(self._clocks)
+
+    @staticmethod
+    def compare(a: Dict[str, int], b: Dict[str, int]) -> str:
+        keys = set(a.keys()) | set(b.keys())
+        a_lt = any(a.get(k, 0) < b.get(k, 0) for k in keys)
+        a_gt = any(a.get(k, 0) > b.get(k, 0) for k in keys)
+        if not a_lt and not a_gt:
+            return "equal"
+        if a_lt and not a_gt:
+            return "happens_before"
+        if a_gt and not a_lt:
+            return "happens_after"
+        return "concurrent"
+
+
+class RaftQuorumCoordinator:
+    """Lightweight majority-quorum fencing guard preventing split-brain bus state sync."""
+
+    def __init__(self, node_id: str, total_voters: int = 3, initial_term: int = 1) -> None:
+        self.node_id = node_id
+        self.total_voters = max(1, int(total_voters))
+        self.current_term = int(initial_term)
+        self.leader_id: Optional[str] = None
+        self._acked: set[str] = set()
+        self._lock = threading.Lock()
+
+    @property
+    def quorum_size(self) -> int:
+        return (self.total_voters // 2) + 1
+
+    def record_ack(self, voter_id: str, term: int) -> bool:
+        with self._lock:
+            if term < self.current_term:
+                raise ValueError(f"Stale Raft term {term} < {self.current_term}")
+            if term > self.current_term:
+                self.current_term = term
+                self._acked.clear()
+                self.leader_id = None
+            self._acked.add(voter_id)
+            return len(self._acked) >= self.quorum_size
+
+    def verify_leader(self, claimed_leader: str, term: int) -> None:
+        with self._lock:
+            if term < self.current_term:
+                raise ValueError(f"Split-brain fenced: stale leader {claimed_leader} term={term}")
+            if term > self.current_term:
+                self.current_term = term
+                self.leader_id = claimed_leader
+                self._acked = {claimed_leader}
+                return
+            if self.leader_id is not None and self.leader_id != claimed_leader:
+                raise ValueError(
+                    f"Split-brain detected term={term}: active={self.leader_id} vs claimed={claimed_leader}"
+                )
+            self.leader_id = claimed_leader
+
+    def authorize_commit(self, term: int) -> bool:
+        with self._lock:
+            return term == self.current_term and len(self._acked) >= self.quorum_size
+
+
 @dataclass
 class EnterpriseBusEvent:
     topic: str
@@ -270,6 +354,7 @@ class EnterpriseBusEvent:
     event_id: str = field(default_factory=lambda: uuid.uuid4().hex[:16])
     ts_ns: int = field(default_factory=time.time_ns)
     node_id: str = field(default_factory=socket.gethostname)
+    vector_clock: Dict[str, int] = field(default_factory=dict)
 
     def to_otel_event(self) -> OtelSinkEvent:
         severity = "INFO" if self.status_ok else "WARN"
@@ -324,6 +409,9 @@ class UnifiedEnterpriseEventBus:
         self.otel_daemon = otel_daemon
         self.fallback_outbox = fallback_outbox
         self.token_manager = token_manager or get_default_token_manager()
+        self.node_id = socket.gethostname()
+        self.vector_clock = CausalVectorClock()
+        self.quorum_guard = RaftQuorumCoordinator(node_id=self.node_id, total_voters=3, initial_term=1)
         self._lock = threading.Lock()
         self._subscribers: List[tuple[str, Callable[[EnterpriseBusEvent], Any]]] = []
         self._history: List[EnterpriseBusEvent] = []
@@ -378,6 +466,9 @@ class UnifiedEnterpriseEventBus:
             self.outbox_spilled_count += 1
 
     def publish_sync(self, event: EnterpriseBusEvent, *, emit_otel: bool = True) -> int:
+        if event.vector_clock:
+            self.vector_clock.merge(event.vector_clock)
+        event.vector_clock = self.vector_clock.tick(event.node_id or self.node_id)
         """Publishes an event synchronously from thread/sync code paths."""
         with self._lock:
             self._history.append(event)

@@ -9,8 +9,10 @@ SPSC mmap ring spooling across `integrations/erp_suite/` and
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import os
 import random
 import sqlite3
 import threading
@@ -20,6 +22,13 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+
+try:
+    import aiofiles  # type: ignore[import-not-found]
+    _HAS_AIOFILES = True
+except ImportError:
+    aiofiles = None
+    _HAS_AIOFILES = False
 
 
 class OutboxStatus(str, Enum):
@@ -31,6 +40,137 @@ class OutboxStatus(str, Enum):
 
 class OutboxBackpressureError(RuntimeError):
     """Raised when outbox pending queue depth or payload size exceeds configured SLA limits."""
+
+
+class OutboxRateLimitError(OutboxBackpressureError):
+    """Raised when outbox token-bucket rate limit is exceeded."""
+
+
+class OutboxCircuitOpenError(RuntimeError):
+    """Raised when the outbox downstream circuit breaker is OPEN."""
+
+
+class OutboxRateLimiter:
+    """Thread-safe token-bucket rate limiter protecting downstream ERP/bus consumers."""
+
+    def __init__(self, rate_per_sec: float = 500.0, burst: Optional[float] = None) -> None:
+        self.rate_per_sec = max(0.0, float(rate_per_sec))
+        self.burst = max(1.0, float(burst if burst is not None else max(1.0, self.rate_per_sec)))
+        self._tokens = self.burst
+        self._last_refill = time.monotonic()
+        self._lock = threading.RLock()
+        self._rejected = 0
+
+    def try_acquire(self, tokens: float = 1.0) -> bool:
+        if self.rate_per_sec <= 0.0:
+            return True
+        now = time.monotonic()
+        with self._lock:
+            elapsed = max(0.0, now - self._last_refill)
+            self._last_refill = now
+            self._tokens = min(self.burst, self._tokens + elapsed * self.rate_per_sec)
+            if self._tokens >= tokens:
+                self._tokens -= tokens
+                return True
+            self._rejected += 1
+            return False
+
+    @property
+    def rejected_count(self) -> int:
+        with self._lock:
+            return self._rejected
+
+
+class OutboxCircuitBreaker:
+    """Lightweight circuit breaker preventing retry storms during network partitions."""
+
+    def __init__(self, failure_threshold: int = 5, recovery_timeout_secs: float = 5.0) -> None:
+        self.failure_threshold = max(1, int(failure_threshold))
+        self.recovery_timeout_secs = max(0.05, float(recovery_timeout_secs))
+        self._lock = threading.RLock()
+        self._state = "CLOSED"
+        self._consecutive_failures = 0
+        self._opened_at = 0.0
+        self._total_trips = 0
+
+    def allow(self) -> bool:
+        with self._lock:
+            if self._state == "CLOSED":
+                return True
+            if self._state == "OPEN":
+                if (time.monotonic() - self._opened_at) >= self.recovery_timeout_secs:
+                    self._state = "HALF_OPEN"
+                    return True
+                return False
+            return True
+
+    def record_success(self) -> str:
+        with self._lock:
+            self._consecutive_failures = 0
+            self._state = "CLOSED"
+            return self._state
+
+    def record_failure(self) -> str:
+        with self._lock:
+            self._consecutive_failures += 1
+            if self._state == "HALF_OPEN" or self._consecutive_failures >= self.failure_threshold:
+                if self._state != "OPEN":
+                    self._total_trips += 1
+                self._state = "OPEN"
+                self._opened_at = time.monotonic()
+            return self._state
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "state": self._state,
+                "consecutive_failures": self._consecutive_failures,
+                "total_trips": self._total_trips,
+            }
+
+
+def _sync_write_with_fsync(path: Path, line: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8", buffering=65536) as fh:
+        fh.write(line)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+async def buffered_append_async(
+    path: Path,
+    payload_line: str,
+    *,
+    fsync_timeout_secs: float = 0.5,
+) -> bool:
+    """Buffered asynchronous file append using `aiofiles` when installed, else `asyncio.to_thread`.
+
+    Enforces an explicit fsync timeout so USB/vfat stalls never block the event loop.
+    Returns True if fsync succeeded within timeout, False if timed out after flush.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if _HAS_AIOFILES and aiofiles is not None:
+        async with aiofiles.open(str(path), mode="a", encoding="utf-8", buffering=65536) as fh:
+            await fh.write(payload_line)
+            await fh.flush()
+            fileno = fh.fileno()
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(os.fsync, fileno),
+                timeout=max(0.01, float(fsync_timeout_secs)),
+            )
+            return True
+        except (asyncio.TimeoutError, OSError):
+            return False
+
+    try:
+        await asyncio.wait_for(
+            asyncio.to_thread(_sync_write_with_fsync, path, payload_line),
+            timeout=max(0.01, float(fsync_timeout_secs)),
+        )
+        return True
+    except (asyncio.TimeoutError, OSError):
+        return False
 
 
 @dataclass
@@ -102,6 +242,13 @@ class PersistentTransactionalOutbox:
         max_pending_messages: int = 10_000,
         max_payload_bytes: int = 1_048_576,
         max_event_log_bytes: int = 33_554_432,
+        rate_limit_per_sec: float = 0.0,
+        rate_limit_burst: Optional[float] = None,
+        circuit_failure_threshold: int = 5,
+        circuit_recovery_secs: float = 5.0,
+        disk_spill_dir: Optional[Path | str] = None,
+        max_disk_spill_bytes: int = 67_108_864,
+        fsync_timeout_secs: float = 0.5,
     ) -> None:
         self.sqlite_path = Path(sqlite_path)
         self.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
@@ -116,8 +263,20 @@ class PersistentTransactionalOutbox:
         self.max_pending_messages = max(1, int(max_pending_messages))
         self.max_payload_bytes = max(1024, int(max_payload_bytes))
         self.max_event_log_bytes = max(4096, int(max_event_log_bytes))
+        self.fsync_timeout_secs = max(0.01, float(fsync_timeout_secs))
+        self.rate_limiter = OutboxRateLimiter(rate_per_sec=rate_limit_per_sec, burst=rate_limit_burst)
+        self.circuit_breaker = OutboxCircuitBreaker(
+            failure_threshold=circuit_failure_threshold,
+            recovery_timeout_secs=circuit_recovery_secs,
+        )
+        self.disk_spill_dir = Path(disk_spill_dir) if disk_spill_dir is not None else None
+        if self.disk_spill_dir is not None:
+            self.disk_spill_dir.mkdir(parents=True, exist_ok=True)
+        self.max_disk_spill_bytes = max(4096, int(max_disk_spill_bytes))
+        self._spill_file_name = "outbox_disk_spill.jsonl"
+        self._spill_count = 0
 
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self.sqlite_path), check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA synchronous=NORMAL;")
@@ -255,6 +414,205 @@ class PersistentTransactionalOutbox:
                 }
             )
 
+    def _spill_path(self) -> Optional[Path]:
+        if self.disk_spill_dir is None:
+            return None
+        return self.disk_spill_dir / self._spill_file_name
+
+    def spill_to_disk(
+        self,
+        idempotency_key: str,
+        channel: str,
+        operation: str,
+        entity_id: str,
+        payload: Dict[str, Any],
+        reason: str,
+    ) -> bool:
+        """Spills an event to the bounded disk-spill JSONL queue under backpressure."""
+        spill_path = self._spill_path()
+        if spill_path is None:
+            return False
+        record = {
+            "idempotency_key": idempotency_key,
+            "channel": channel,
+            "operation": operation,
+            "entity_id": entity_id,
+            "payload": payload,
+            "reason": reason[:512],
+            "spilled_at_ms": time.time_ns() // 1_000_000,
+        }
+        line = json.dumps(record, sort_keys=True, default=str) + "\n"
+        encoded = line.encode("utf-8")
+        with self._lock:
+            cur_size = spill_path.stat().st_size if spill_path.exists() else 0
+            if cur_size + len(encoded) > self.max_disk_spill_bytes:
+                return False
+            spill_path.parent.mkdir(parents=True, exist_ok=True)
+            with spill_path.open("a", encoding="utf-8", buffering=65536) as fh:
+                fh.write(line)
+            self._spill_count += 1
+        return True
+
+    def drain_disk_spill(self, max_items: int = 100) -> int:
+        """Re-ingests spilled events back into the SQLite WAL outbox once capacity clears."""
+        spill_path = self._spill_path()
+        if spill_path is None or not spill_path.exists():
+            return 0
+        with self._lock:
+            lines = [ln for ln in spill_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if not lines:
+            return 0
+        drained = 0
+        remaining: List[str] = []
+        for idx, line in enumerate(lines):
+            if drained >= max_items:
+                remaining.extend(lines[idx:])
+                break
+            try:
+                rec = json.loads(line)
+                self.enqueue(
+                    idempotency_key=str(rec["idempotency_key"]),
+                    channel=str(rec["channel"]),
+                    operation=str(rec["operation"]),
+                    entity_id=str(rec["entity_id"]),
+                    payload=rec["payload"],
+                    reason=str(rec.get("reason", "drained_from_spill")),
+                )
+                drained += 1
+            except OutboxBackpressureError:
+                remaining.extend(lines[idx:])
+                break
+            except Exception:
+                # Corrupt spill line skipped safely
+                continue
+        with self._lock:
+            if remaining:
+                spill_path.write_text("\n".join(remaining) + "\n", encoding="utf-8")
+            else:
+                spill_path.unlink(missing_ok=True)
+            self._spill_count = len(remaining)
+        return drained
+
+    def quarantine_poisoned_payload(
+        self,
+        idempotency_key: str,
+        channel: str,
+        operation: str,
+        entity_id: str,
+        payload: Dict[str, Any],
+        error: str,
+    ) -> OutboxRecord:
+        """Offloads non-retryable / poisoned payloads directly to the DEAD_LETTER queue (DLQ)."""
+        now_ms = time.time_ns() // 1_000_000
+        payload_json = json.dumps(payload, sort_keys=True, default=str)[: self.max_payload_bytes]
+        op_id = f"dlq-{uuid.uuid4().hex[:16]}"
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO outbox_messages (
+                    op_id, idempotency_key, channel, operation, entity_id,
+                    payload_json, status, attempts, max_attempts,
+                    created_at_ms, updated_at_ms, next_attempt_at_ms, last_error
+                )
+                VALUES (?, ?, ?, ?, ?, ?, 'DEAD_LETTER', 1, 1, ?, ?, ?, ?)
+                """,
+                (
+                    op_id,
+                    idempotency_key,
+                    channel,
+                    operation,
+                    entity_id,
+                    payload_json,
+                    now_ms,
+                    now_ms,
+                    now_ms,
+                    error[:512],
+                ),
+            )
+            self._conn.commit()
+            self._append_event(
+                {
+                    "event": "dlq_quarantined",
+                    "op_id": op_id,
+                    "idempotency_key": idempotency_key,
+                    "channel": channel,
+                    "operation": operation,
+                    "error": error[:256],
+                    "ts_ms": now_ms,
+                }
+            )
+        return OutboxRecord(
+            op_id=op_id,
+            idempotency_key=idempotency_key,
+            channel=channel,
+            operation=operation,
+            entity_id=entity_id,
+            payload=payload,
+            created_at_ms=now_ms,
+            updated_at_ms=now_ms,
+            next_attempt_at_ms=now_ms,
+            attempts=1,
+            max_attempts=1,
+            last_error=error[:512],
+            status=OutboxStatus.DEAD_LETTER.value,
+        )
+
+    async def enqueue_async(
+        self,
+        idempotency_key: str,
+        channel: str,
+        operation: str,
+        entity_id: str,
+        payload: Dict[str, Any],
+        reason: str = "",
+        *,
+        max_attempts: Optional[int] = None,
+        next_attempt_at_ms: int = 0,
+        op_prefix: str = "outbox-op",
+    ) -> OutboxRecord:
+        """Async wrapper executing enqueue off the event loop with bounded fsync event logging."""
+        rec = await asyncio.to_thread(
+            self.enqueue,
+            idempotency_key,
+            channel,
+            operation,
+            entity_id,
+            payload,
+            reason,
+            max_attempts=max_attempts,
+            next_attempt_at_ms=next_attempt_at_ms,
+            op_prefix=op_prefix,
+        )
+        if self.event_bus_path is not None:
+            line = json.dumps(
+                {
+                    "event": "queued_offline_async",
+                    "op_id": rec.op_id,
+                    "channel": channel,
+                    "operation": operation,
+                    "ts_ms": rec.created_at_ms,
+                },
+                sort_keys=True,
+            ) + "\n"
+            await buffered_append_async(
+                self.event_bus_path,
+                line,
+                fsync_timeout_secs=self.fsync_timeout_secs,
+            )
+        return rec
+
+    def health_snapshot(self) -> Dict[str, Any]:
+        """Returns queue depth, DLQ count, rate-limiter rejections, disk spill, and breaker state."""
+        spill_path = self._spill_path()
+        return {
+            "pending_count": self.pending_count(),
+            "dead_letter_count": self.dead_letter_count(),
+            "rate_limit_rejected": self.rate_limiter.rejected_count,
+            "circuit_breaker": self.circuit_breaker.snapshot(),
+            "disk_spill_bytes": spill_path.stat().st_size if (spill_path and spill_path.exists()) else 0,
+            "aiofiles_enabled": _HAS_AIOFILES,
+        }
+
     def enqueue(
         self,
         idempotency_key: str,
@@ -268,6 +626,10 @@ class PersistentTransactionalOutbox:
         next_attempt_at_ms: int = 0,
         op_prefix: str = "outbox-op",
     ) -> OutboxRecord:
+        if not self.rate_limiter.try_acquire():
+            raise OutboxRateLimitError(
+                f"Outbox rate limit exceeded for channel '{channel}'"
+            )
         now_ms = time.time_ns() // 1_000_000
         eff_max_attempts = max(1, int(max_attempts or self.default_max_attempts))
         payload_json = json.dumps(payload, sort_keys=True, default=str)
@@ -297,6 +659,22 @@ class PersistentTransactionalOutbox:
             ).fetchone()
             active_count = int(active_row[0]) if active_row else 0
             if active_count >= self.max_pending_messages:
+                if self.spill_to_disk(idempotency_key, channel, operation, entity_id, payload, reason):
+                    return OutboxRecord(
+                        op_id=f"spill-{uuid.uuid4().hex[:16]}",
+                        idempotency_key=idempotency_key,
+                        channel=channel,
+                        operation=operation,
+                        entity_id=entity_id,
+                        payload=payload,
+                        created_at_ms=now_ms,
+                        updated_at_ms=now_ms,
+                        next_attempt_at_ms=int(next_attempt_at_ms),
+                        attempts=0,
+                        max_attempts=eff_max_attempts,
+                        last_error=f"spilled_to_disk:{reason[:256]}",
+                        status=OutboxStatus.PENDING.value,
+                    )
                 raise OutboxBackpressureError(
                     f"Outbox backpressure ceiling reached ({active_count}/{self.max_pending_messages})"
                 )

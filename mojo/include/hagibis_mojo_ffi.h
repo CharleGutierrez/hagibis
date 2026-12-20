@@ -834,6 +834,67 @@ HGB_EXPORT int32_t hgb_mojo_component_abi_tensor_dispatch(
     uint32_t param_dim
 );
 
+/* ---------- Bounded FFI View & Ownership Contract Types (v2.1 Hardened) --- */
+#define HGB_FFI_PID_STATE_LEN 16U
+#define HGB_FFI_HOMEOSTATIC_STATE_LEN 24U
+#define HGB_FFI_HOMEOSTATIC_METRICS_LEN 12U
+#define HGB_FFI_MAX_VIEW_BYTES (UINT64_C(1) << 28) /* 256 MiB hard FFI cap */
+#define HGB_FLATBUF_IDENT_HGBF UINT32_C(0x46424748) /* "HGBF" little-endian */
+
+typedef enum HgbFfiOwnership {
+    HGB_FFI_OWNERSHIP_BORROWED_IMM = 0, /* Caller retains ownership; read-only for call duration */
+    HGB_FFI_OWNERSHIP_BORROWED_MUT = 1, /* Caller retains ownership; exclusive mutable access for call */
+    HGB_FFI_OWNERSHIP_STATIC_PIN   = 2  /* Callee-owned static arena; caller MUST NOT free() */
+} HgbFfiOwnership;
+
+typedef struct HgbByteSpan {
+    const uint8_t* ptr;
+    size_t len;
+    uint32_t alignment;
+    uint32_t ownership; /* HgbFfiOwnership */
+} HgbByteSpan;
+
+typedef struct HgbMutByteSpan {
+    uint8_t* ptr;
+    size_t len;
+    uint32_t alignment;
+    uint32_t ownership; /* HgbFfiOwnership */
+} HgbMutByteSpan;
+
+typedef struct HgbFlatBufView {
+    HgbByteSpan bytes;
+    uint32_t expected_magic_le; /* e.g. HGB_FLATBUF_IDENT_HGBF */
+    uint32_t element_size;      /* e.g. 4 for float32 */
+    uint32_t min_elements;
+    uint32_t max_elements;
+} HgbFlatBufView;
+
+/* Bounded C-ABI wrappers with explicit capacity, alignment, and ownership assertions */
+HGB_EXPORT int32_t hgb_mojo_validate_byte_span(const HgbByteSpan* span, size_t min_len, uint32_t required_align);
+HGB_EXPORT int32_t hgb_mojo_validate_mut_byte_span(const HgbMutByteSpan* span, size_t min_len, uint32_t required_align);
+HGB_EXPORT int32_t hgb_mojo_validate_flatbuf_view(const HgbFlatBufView* view, uint32_t* out_elem_count);
+HGB_EXPORT int32_t hgb_mojo_pid_bind_shm_bounded(HgbMutByteSpan* out_view);
+HGB_EXPORT int32_t hgb_mojo_pid_init_buffer_bounded(HgbMutByteSpan* state_view, double kp, double ki, double kd);
+HGB_EXPORT int32_t hgb_mojo_pid_hysteresis_step_bounded(
+    HgbMutByteSpan* state_view,
+    double current_err,
+    double dt_s,
+    double* out_control_u
+);
+HGB_EXPORT int32_t hgb_mojo_neural_causal_homeostatic_step_bounded(
+    double cpu_load_pct,
+    double mem_psi_pct,
+    double dmem_mb_s,
+    double syscall_rate_khz,
+    double syscall_anomaly_ratio,
+    double ipc_contention_ns,
+    double thermal_c,
+    double dt_s,
+    HgbMutByteSpan* state_view,
+    HgbMutByteSpan* out_metrics_view,
+    int32_t* out_preempt_level
+);
+
 /* ---------- Power Automate & Oracle APEX Bridge (`libhgb_mojo_power_apex.so`) */
 HGB_EXPORT double hgb_mojo_apex_fibonacci_backoff_ms(
     int32_t attempt,

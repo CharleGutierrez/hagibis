@@ -433,16 +433,29 @@ HGB_EXPORT double hgb_mojo_pid_hysteresis_step_at_ptr(
     double prev_fd = state_ptr[9];
 
     double eff_err = hgb_apply_deadband(current_err, deadband);
+    double raw_deriv = (eff_err - prev_err) / dt_s;
+    if (!isfinite(raw_deriv)) raw_deriv = 0.0;
+    double alpha = hgb_deriv_lpf_alpha(dt_s, tau_s);
+    double deriv = prev_fd + alpha * (raw_deriv - prev_fd);
+    if (deriv > 25.0) deriv = 25.0;
+    else if (deriv < -25.0) deriv = -25.0;
+
     if (eff_err != 0.0) {
         integral += eff_err * dt_s;
         if (!isfinite(integral)) integral = 0.0;
         if (integral > 10.0) integral = 10.0;
         if (integral < -10.0) integral = -10.0;
     }
-    double raw_deriv = (eff_err - prev_err) / dt_s;
-    double alpha = hgb_deriv_lpf_alpha(dt_s, tau_s);
-    double deriv = prev_fd + alpha * (raw_deriv - prev_fd);
-    double output = kp * eff_err + ki * integral + kd * deriv;
+    double u_unsat = kp * eff_err + ki * integral + kd * deriv;
+    double output = u_unsat;
+    if (output > 10.0) output = 10.0;
+    else if (output < -10.0) output = -10.0;
+    if (u_unsat != output && ki > 0.0) {
+        /* Dynamic back-calculation anti-windup clamping for peak NPU load recovery */
+        integral += (output - u_unsat) * (0.25 / ki);
+        if (integral > 10.0) integral = 10.0;
+        if (integral < -10.0) integral = -10.0;
+    }
     if (!isfinite(output)) {
         state_ptr[6] = 2.0;
         return 2.5;
@@ -811,4 +824,238 @@ HGB_EXPORT int32_t hgb_mojo_neural_causal_homeostatic_step(
     out_metrics_ptr[10] = worker_scale;
     out_metrics_ptr[11] = allostatic_sp;
     return preempt_level;
+}
+
+/* ============================================================================
+ * Bounded FFI View Validators & Ownership-Safe Wrappers (v2.1 Hardened)
+ * ============================================================================ */
+
+static inline int32_t hgb_is_power_of_two_u32(uint32_t v) {
+    return v != 0u && (v & (v - 1u)) == 0u;
+}
+
+static inline int32_t hgb_check_span_common(
+    const void* ptr,
+    size_t len,
+    uint32_t declared_align,
+    uint32_t ownership,
+    size_t min_len,
+    uint32_t required_align,
+    int32_t require_mutable
+) {
+    if (!ptr || len < min_len || len > (size_t)HGB_FFI_MAX_VIEW_BYTES) {
+        return -1;
+    }
+    if (ownership > (uint32_t)HGB_FFI_OWNERSHIP_STATIC_PIN) {
+        return -2;
+    }
+    if (require_mutable && ownership == (uint32_t)HGB_FFI_OWNERSHIP_BORROWED_IMM) {
+        return -3;
+    }
+    uint32_t eff_align = required_align > declared_align ? required_align : declared_align;
+    if (eff_align > 0u) {
+        if (!hgb_is_power_of_two_u32(eff_align)) {
+            return -4;
+        }
+        if ((((uintptr_t)ptr) & ((uintptr_t)eff_align - 1u)) != 0u) {
+            return -5;
+        }
+    }
+    return 0;
+}
+
+HGB_EXPORT int32_t hgb_mojo_validate_byte_span(
+    const HgbByteSpan* span,
+    size_t min_len,
+    uint32_t required_align
+) {
+    if (!span) {
+        return -1;
+    }
+    return hgb_check_span_common(
+        span->ptr, span->len, span->alignment, span->ownership, min_len, required_align, 0
+    );
+}
+
+HGB_EXPORT int32_t hgb_mojo_validate_mut_byte_span(
+    const HgbMutByteSpan* span,
+    size_t min_len,
+    uint32_t required_align
+) {
+    if (!span) {
+        return -1;
+    }
+    return hgb_check_span_common(
+        span->ptr, span->len, span->alignment, span->ownership, min_len, required_align, 1
+    );
+}
+
+HGB_EXPORT int32_t hgb_mojo_validate_flatbuf_view(
+    const HgbFlatBufView* view,
+    uint32_t* out_elem_count
+) {
+    if (!view) {
+        return -1;
+    }
+    int32_t rc = hgb_mojo_validate_byte_span(&view->bytes, 16u, 4u);
+    if (rc != 0) {
+        return rc;
+    }
+    const uint8_t* buf = view->bytes.ptr;
+    size_t len = view->bytes.len;
+    uint32_t root_off = 0u, ident = 0u;
+    memcpy(&root_off, buf, sizeof(uint32_t));
+    memcpy(&ident, buf + 4u, sizeof(uint32_t));
+    if (view->expected_magic_le != 0u && ident != view->expected_magic_le) {
+        return -10;
+    }
+    if (root_off < 8u || (size_t)root_off + 8u > len) {
+        return -11;
+    }
+    int32_t vtable_rel = 0;
+    memcpy(&vtable_rel, buf + root_off, sizeof(int32_t));
+    int64_t vtable_pos = (int64_t)root_off - (int64_t)vtable_rel;
+    if (vtable_pos < 8 || (uint64_t)vtable_pos + 4u > (uint64_t)len) {
+        return -12;
+    }
+    uint16_t vtable_len = 0u;
+    memcpy(&vtable_len, buf + vtable_pos, sizeof(uint16_t));
+    if (vtable_len < 6u || (uint64_t)vtable_pos + vtable_len > (uint64_t)len) {
+        return -13;
+    }
+    uint16_t field_off = 0u;
+    if (vtable_len >= 6u) {
+        memcpy(&field_off, buf + vtable_pos + 4u, sizeof(uint16_t));
+    }
+    if (field_off == 0u || (size_t)root_off + field_off + 4u > len) {
+        return -14;
+    }
+    uint32_t vec_rel = 0u;
+    memcpy(&vec_rel, buf + root_off + field_off, sizeof(uint32_t));
+    size_t vec_pos = (size_t)root_off + (size_t)field_off + (size_t)vec_rel;
+    if (vec_pos < (size_t)root_off || vec_pos + 4u > len) {
+        return -15;
+    }
+    uint32_t elem_count = 0u;
+    memcpy(&elem_count, buf + vec_pos, sizeof(uint32_t));
+    if (elem_count < view->min_elements || (view->max_elements > 0u && elem_count > view->max_elements)) {
+        return -16;
+    }
+    if (view->element_size > 0u) {
+        uint64_t data_bytes = (uint64_t)elem_count * (uint64_t)view->element_size;
+        if (data_bytes > (uint64_t)(len - (vec_pos + 4u))) {
+            return -17;
+        }
+    }
+    if (out_elem_count) {
+        *out_elem_count = elem_count;
+    }
+    return 0;
+}
+
+HGB_EXPORT int32_t hgb_mojo_pid_bind_shm_bounded(HgbMutByteSpan* out_view) {
+    if (!out_view) {
+        return -1;
+    }
+    double* ptr = hgb_mojo_pid_bind_shm();
+    if (!ptr) {
+        return -2;
+    }
+    out_view->ptr = (uint8_t*)ptr;
+    out_view->len = sizeof(double) * HGB_FFI_PID_STATE_LEN;
+    out_view->alignment = (uint32_t)_Alignof(double);
+    out_view->ownership = (uint32_t)HGB_FFI_OWNERSHIP_STATIC_PIN;
+    return 0;
+}
+
+HGB_EXPORT int32_t hgb_mojo_pid_init_buffer_bounded(
+    HgbMutByteSpan* state_view,
+    double kp,
+    double ki,
+    double kd
+) {
+    int32_t rc = hgb_mojo_validate_mut_byte_span(
+        state_view,
+        sizeof(double) * HGB_FFI_PID_STATE_LEN,
+        (uint32_t)_Alignof(double)
+    );
+    if (rc != 0) {
+        return rc;
+    }
+    return hgb_mojo_pid_init_buffer((double*)state_view->ptr, kp, ki, kd);
+}
+
+HGB_EXPORT int32_t hgb_mojo_pid_hysteresis_step_bounded(
+    HgbMutByteSpan* state_view,
+    double current_err,
+    double dt_s,
+    double* out_control_u
+) {
+    if (!out_control_u) {
+        return -1;
+    }
+    int32_t rc = hgb_mojo_validate_mut_byte_span(
+        state_view,
+        sizeof(double) * HGB_FFI_PID_STATE_LEN,
+        (uint32_t)_Alignof(double)
+    );
+    if (rc != 0) {
+        *out_control_u = 2.5;
+        return rc;
+    }
+    double u = hgb_mojo_pid_hysteresis_step_at_ptr((double*)state_view->ptr, current_err, dt_s);
+    if (!isfinite(u)) {
+        *out_control_u = 2.5;
+        return -6;
+    }
+    *out_control_u = u;
+    return 0;
+}
+
+HGB_EXPORT int32_t hgb_mojo_neural_causal_homeostatic_step_bounded(
+    double cpu_load_pct,
+    double mem_psi_pct,
+    double dmem_mb_s,
+    double syscall_rate_khz,
+    double syscall_anomaly_ratio,
+    double ipc_contention_ns,
+    double thermal_c,
+    double dt_s,
+    HgbMutByteSpan* state_view,
+    HgbMutByteSpan* out_metrics_view,
+    int32_t* out_preempt_level
+) {
+    int32_t rc = hgb_mojo_validate_mut_byte_span(
+        state_view,
+        sizeof(double) * HGB_FFI_HOMEOSTATIC_STATE_LEN,
+        (uint32_t)_Alignof(double)
+    );
+    if (rc != 0) {
+        return rc;
+    }
+    rc = hgb_mojo_validate_mut_byte_span(
+        out_metrics_view,
+        sizeof(double) * HGB_FFI_HOMEOSTATIC_METRICS_LEN,
+        (uint32_t)_Alignof(double)
+    );
+    if (rc != 0) {
+        return rc;
+    }
+    int32_t lvl = hgb_mojo_neural_causal_homeostatic_step(
+        cpu_load_pct,
+        mem_psi_pct,
+        dmem_mb_s,
+        syscall_rate_khz,
+        syscall_anomaly_ratio,
+        ipc_contention_ns,
+        thermal_c,
+        dt_s,
+        (double*)state_view->ptr,
+        (int32_t)(state_view->len / sizeof(double)),
+        (double*)out_metrics_view->ptr
+    );
+    if (out_preempt_level) {
+        *out_preempt_level = lvl;
+    }
+    return lvl >= 0 ? 0 : lvl;
 }

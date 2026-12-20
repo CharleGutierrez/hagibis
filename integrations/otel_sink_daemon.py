@@ -37,6 +37,8 @@ from integrations.power_platform.power_automate_otel_sink import (  # noqa: E402
 )
 from integrations.telemetry.otel_hardware_collector import (  # noqa: E402
     EVENT_SECURITY_INCIDENT,
+    AdaptiveTelemetrySampler,
+    BoundedTelemetryRingBuffer,
     HardwareCollectorConfig,
     OtelHardwareCollector,
     OtelSinkEvent,
@@ -58,6 +60,8 @@ class OtelSinkDaemonConfig:
     node_id: str = socket.gethostname()
     tenant_id: str = "default"
     jsonl_sink: Optional[Path] = None
+    unix_socket_sink: Optional[Path] = None
+    export_batch_size: int = 32
     async_export: bool = False
     max_queue_size: int = 2048
     hardware_cache_ttl_ms: float = 0.0
@@ -78,6 +82,17 @@ class OtelSinkDaemon:
         self._export_queue: "queue.Queue[Optional[Tuple[OtelSinkEvent, bool]]]" = queue.Queue(
             maxsize=max(16, int(config.max_queue_size))
         )
+        self._telemetry_ring = BoundedTelemetryRingBuffer(capacity=max(16, int(config.max_queue_size)))
+        self._adaptive_sampler = AdaptiveTelemetrySampler(
+            base_interval_ms=config.interval_ms,
+            thermal_alert_c=config.temp_threshold_c,
+            psi_alert_avg10=config.psi_threshold,
+        )
+        self._unix_sock_path: Optional[Path] = None
+        if config.unix_socket_sink is not None:
+            cand = Path(config.unix_socket_sink)
+            if not str(cand).startswith("/media/") and ".." not in cand.parts:
+                self._unix_sock_path = cand
         self._worker_thread: Optional[threading.Thread] = None
         self._enqueued_count = 0
         self._exported_count = 0
@@ -181,11 +196,16 @@ class OtelSinkDaemon:
                 power_replay = self.power_sink.flush_spool()
 
         next_interval_ms = self.config.interval_ms
-        if self.apex_streamer is not None and not self.config.fixed_interval:
-            next_interval_ms = self.apex_streamer.cadence.interval_ms
+        if not self.config.fixed_interval:
+            next_interval_ms = self._adaptive_sampler.compute_next_interval_ms(sample)
+            if self.apex_streamer is not None:
+                next_interval_ms = min(next_interval_ms, self.apex_streamer.cadence.interval_ms)
 
         events_to_write = [health_event] + ([canary_event] if canary_event is not None else [])
-        self._write_jsonl_events(events_to_write)
+        for ev in events_to_write:
+            self._telemetry_ring.push_nowait(ev)
+        if flush_batch or len(self._telemetry_ring) >= max(1, int(self.config.export_batch_size)):
+            self.flush_ring_batch(max_items=max(1, int(self.config.export_batch_size)))
         cognitive_slot = self.stream_sample_to_cognitive_fabric(sample)
 
         return {
@@ -292,6 +312,29 @@ class OtelSinkDaemon:
             compiler_backend="hagibis-v3-autopoietic-core",
             extra_attributes=attrs,
         )
+
+    def flush_ring_batch(self, max_items: int = 32) -> int:
+        """Drains a batch from the lock-free style ring buffer to JSONL and optional AF_UNIX stream."""
+        batch = self._telemetry_ring.drain_batch(max_items=max_items)
+        if not batch:
+            return 0
+        self._write_jsonl_events(batch)
+        if self._unix_sock_path is not None and self._unix_sock_path.exists():
+            payload = "".join(json.dumps(ev.to_dict(), sort_keys=True) + "\n" for ev in batch).encode("utf-8")
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                    sock.settimeout(0.25)
+                    sock.connect(str(self._unix_sock_path))
+                    sock.sendall(payload)
+            except OSError:
+                pass
+        return len(batch)
+
+    def ring_stats(self) -> Dict[str, Any]:
+        return {
+            **self._telemetry_ring.stats(),
+            "current_interval_ms": self._adaptive_sampler.current_interval_ms,
+        }
 
     def _write_jsonl_events(self, events: list[OtelSinkEvent]) -> None:
         if self.config.jsonl_sink is None or not events:
@@ -612,6 +655,8 @@ class OtelSinkDaemon:
 
     def close(self) -> None:
         self.stop()
+        # Flush any buffered telemetry ring events cleanly before shutdown.
+        self.flush_ring_batch(max_items=max(64, len(self._telemetry_ring) or 1))
         if self._worker_thread is not None and self._worker_thread.is_alive():
             self.flush_async(timeout_secs=3.0)
             try:
@@ -648,6 +693,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default=os.environ.get("HGB_OTEL_SINK"),
         help="Optional JSONL sink path to append emitted OTel events",
     )
+    parser.add_argument(
+        "--unix-socket-sink",
+        default=os.environ.get("HGB_OTEL_UNIX_SOCKET"),
+        help="Optional non-vfat POSIX AF_UNIX stream socket for low-overhead batched OTel exports",
+    )
+    parser.add_argument("--export-batch-size", type=int, default=32, help="Batch size for ring-buffer exports")
     parser.add_argument("--once", action="store_true", help="Run a single telemetry cycle and exit")
     parser.add_argument("--interval-ms", type=int, default=1500, help="Base collection interval in ms")
     parser.add_argument("--fixed-interval", action="store_true", help="Disable dynamic cadence modulation")
@@ -678,6 +729,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             node_id=args.node_id,
             tenant_id=args.tenant_id,
             jsonl_sink=Path(args.jsonl_sink) if args.jsonl_sink else None,
+            unix_socket_sink=Path(args.unix_socket_sink) if args.unix_socket_sink else None,
+            export_batch_size=args.export_batch_size,
             async_export=args.async_export,
             hardware_cache_ttl_ms=args.cache_ttl_ms,
         )

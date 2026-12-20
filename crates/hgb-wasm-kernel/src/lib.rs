@@ -17,6 +17,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 pub mod canonical_abi_shm_views;
+pub mod guarded_vector_dot;
 pub use canonical_abi_shm_views::{
     CanonicalAbiShmView, CanonicalAbiShmViewMut, CanonicalInvocationHeader,
     CanonicalAbiInvocationPayload, CanonicalMemoryLender, LentRegionGuard,
