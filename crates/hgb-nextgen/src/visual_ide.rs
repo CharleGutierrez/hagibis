@@ -4469,15 +4469,15 @@ impl VisualIdeServer {
         let recommended_port = active_ports
             .iter()
             .find(|&&p| p != ide_port && p != 4173)
-            .copied()
-            .unwrap_or_else(|| {
-                if active_ports.contains(&ide_port) { ide_port } else { 3000 }
-            });
-        let recommended_url = format!("http://127.0.0.1:{}", recommended_port);
+            .copied();
+        let recommended_url = recommended_port
+            .map(|p| format!("http://127.0.0.1:{}", p))
+            .unwrap_or_default();
 
         (StatusCode::OK, Json(serde_json::json!({
             "active_ports": active_ports,
             "recommended_url": recommended_url,
+            "ide_port": ide_port,
         }))).into_response()
     }
 

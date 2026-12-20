@@ -529,10 +529,15 @@
         }
         @media (max-width: 640px) {
             :root { --activity-width: 36px; }
+            .mobile-hide { display: none !important; }
             .header-actions {
                 overflow-x: auto;
-                max-width: calc(100vw - 115px);
+                max-width: calc(100vw - 90px);
+                gap: 4px !important;
                 scrollbar-width: none;
+            }
+            .header-actions #model-select {
+                max-width: 96px !important;
             }
             .mode-tabs {
                 overflow-x: auto;
@@ -967,14 +972,14 @@
             <button type="button" class="btn btn-primary" aria-label="Save Active File" onclick="saveActiveFile()" title="Save Active File (Ctrl+S)"><i class="fa fa-save"></i> <span class="btn-text">Save</span></button>
             <button type="button" class="btn btn-green" aria-label="Compute Myers SES Diff" onclick="triggerDiff()" title="Myers SES Diff"><i class="fa fa-code-compare"></i> <span class="btn-text">Diff</span></button>
             <button type="button" class="btn btn-green" aria-label="Toggle Terminal Drawer" onclick="toggleTerminal()" title="Toggle Terminal Drawer (Ctrl+` / Ctrl+J)"><i class="fa fa-terminal"></i> <span class="btn-text">Term</span></button>
-            <button type="button" class="btn" style="background:#450a0a; border-color:#991b1b; color:#fca5a5;" aria-label="Atomic Rollback to Checkpoint" onclick="triggerRollback()" title="1-Click Atomic Rollback to previous checkpoint"><i class="fa fa-rotate-left"></i> <span class="btn-text-optional">Rollback</span></button>
+            <button type="button" class="btn mobile-hide" style="background:#450a0a; border-color:#991b1b; color:#fca5a5;" aria-label="Atomic Rollback to Checkpoint" onclick="triggerRollback()" title="1-Click Atomic Rollback to previous checkpoint"><i class="fa fa-rotate-left"></i> <span class="btn-text-optional">Rollback</span></button>
             <button type="button" class="btn btn-indigo" id="pwa-install-btn" style="display:none; background:#4338ca; border-color:#6366f1;" aria-label="Install Hagibis Desktop PWA" onclick="installPwaApp()" title="Install Hagibis as Native Desktop PWA"><i class="fa fa-download"></i> <span class="btn-text">Install</span></button>
-            <button type="button" class="btn" id="compact-mode-btn" aria-label="Toggle Compact Density" onclick="toggleCompactDensity()" title="Toggle Laptop Compact Density (Maximize Screen Space)"><i class="fa fa-compress"></i></button>
-            <button type="button" class="btn" id="efficiency-mode-btn" aria-label="Toggle Hardware Efficiency Profile" onclick="toggleEfficiencyMode()" title="Hardware Efficiency Profile (8GB / i3-7th Gen / Low GPU Mode)" style="color:#10b981;"><i class="fa fa-bolt"></i></button>
+            <button type="button" class="btn mobile-hide" id="compact-mode-btn" aria-label="Toggle Compact Density" onclick="toggleCompactDensity()" title="Toggle Laptop Compact Density (Maximize Screen Space)"><i class="fa fa-compress"></i></button>
+            <button type="button" class="btn mobile-hide" id="efficiency-mode-btn" aria-label="Toggle Hardware Efficiency Profile" onclick="toggleEfficiencyMode()" title="Hardware Efficiency Profile (8GB / i3-7th Gen / Low GPU Mode)" style="color:#10b981;"><i class="fa fa-bolt"></i></button>
             <button type="button" class="btn" id="toggle-sidebar-btn" aria-label="Toggle Left Sidebar" onclick="toggleSidebar()" title="Toggle Left Sidebar (Ctrl+B)"><i class="fa fa-bars"></i></button>
             <button type="button" class="btn" id="toggle-chat-btn" aria-label="Toggle AI Copilot Panel" onclick="toggleChatPanel()" title="Toggle AI Copilot (Ctrl+L)"><i class="fa fa-comments"></i></button>
-            <button type="button" class="btn" aria-label="Open Settings" onclick="openSettingsModal()" title="Cloud LLM Models & API Keys Settings"><i class="fa fa-gear"></i></button>
-            <button type="button" class="btn" aria-label="Open Keyboard Shortcuts" onclick="openShortcutsModal()" title="Keyboard Shortcuts (?)"><i class="fa fa-circle-question"></i></button>
+            <button type="button" class="btn mobile-hide" aria-label="Open Settings" onclick="openSettingsModal()" title="Cloud LLM Models & API Keys Settings"><i class="fa fa-gear"></i></button>
+            <button type="button" class="btn mobile-hide" aria-label="Open Keyboard Shortcuts" onclick="openShortcutsModal()" title="Keyboard Shortcuts (?)"><i class="fa fa-circle-question"></i></button>
         </div>
     </header>
 
@@ -2105,7 +2110,7 @@
                             <label class="settings-label">Anthropic API Key</label>
                             <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
                                 <input type="password" id="cfg-anthropic-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="sk-ant-api03-...">
-                                <button class="btn" type="button" onclick="togglePasswordVisibility('cfg-anthropic-key')"><i class="fa fa-eye"></i></button>
+                                <button class="btn" type="button" aria-label="Toggle API key visibility" title="Show/Hide API key" onclick="togglePasswordVisibility('cfg-anthropic-key')"><i class="fa fa-eye"></i></button>
                             </form>
                             <span style="font-size:11px; color:#71717a;">Keys are stored encrypted on local disk in ~/.hgb/credentials.json.</span>
                         </div>
@@ -2129,7 +2134,7 @@
                             <label class="settings-label">OpenAI API Key</label>
                             <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
                                 <input type="password" id="cfg-openai-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="sk-proj-...">
-                                <button class="btn" type="button" onclick="togglePasswordVisibility('cfg-openai-key')"><i class="fa fa-eye"></i></button>
+                                <button class="btn" type="button" aria-label="Toggle API key visibility" title="Show/Hide API key" onclick="togglePasswordVisibility('cfg-openai-key')"><i class="fa fa-eye"></i></button>
                             </form>
                         </div>
                         <div class="settings-group">
@@ -2152,7 +2157,7 @@
                             <label class="settings-label">Gemini API Key</label>
                             <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
                                 <input type="password" id="cfg-gemini-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="AIzaSy...">
-                                <button class="btn" type="button" onclick="togglePasswordVisibility('cfg-gemini-key')"><i class="fa fa-eye"></i></button>
+                                <button class="btn" type="button" aria-label="Toggle API key visibility" title="Show/Hide API key" onclick="togglePasswordVisibility('cfg-gemini-key')"><i class="fa fa-eye"></i></button>
                             </form>
                         </div>
                         <div class="settings-group">
@@ -2175,7 +2180,7 @@
                             <label class="settings-label">DeepSeek API Key</label>
                             <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
                                 <input type="password" id="cfg-deepseek-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="sk-...">
-                                <button class="btn" type="button" onclick="togglePasswordVisibility('cfg-deepseek-key')"><i class="fa fa-eye"></i></button>
+                                <button class="btn" type="button" aria-label="Toggle API key visibility" title="Show/Hide API key" onclick="togglePasswordVisibility('cfg-deepseek-key')"><i class="fa fa-eye"></i></button>
                             </form>
                         </div>
                         <div class="settings-group">
@@ -2198,7 +2203,7 @@
                             <label class="settings-label">xAI API Key</label>
                             <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
                                 <input type="password" id="cfg-xai-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="xai-...">
-                                <button class="btn" type="button" onclick="togglePasswordVisibility('cfg-xai-key')"><i class="fa fa-eye"></i></button>
+                                <button class="btn" type="button" aria-label="Toggle API key visibility" title="Show/Hide API key" onclick="togglePasswordVisibility('cfg-xai-key')"><i class="fa fa-eye"></i></button>
                             </form>
                         </div>
                         <div class="settings-group">
@@ -2221,7 +2226,7 @@
                             <label class="settings-label">Mistral API Key</label>
                             <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
                                 <input type="password" id="cfg-mistral-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="...">
-                                <button class="btn" type="button" onclick="togglePasswordVisibility('cfg-mistral-key')"><i class="fa fa-eye"></i></button>
+                                <button class="btn" type="button" aria-label="Toggle API key visibility" title="Show/Hide API key" onclick="togglePasswordVisibility('cfg-mistral-key')"><i class="fa fa-eye"></i></button>
                             </form>
                         </div>
                         <div class="settings-group">
@@ -2244,7 +2249,7 @@
                             <label class="settings-label">Groq API Key</label>
                             <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
                                 <input type="password" id="cfg-groq-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="gsk_...">
-                                <button class="btn" type="button" onclick="togglePasswordVisibility('cfg-groq-key')"><i class="fa fa-eye"></i></button>
+                                <button class="btn" type="button" aria-label="Toggle API key visibility" title="Show/Hide API key" onclick="togglePasswordVisibility('cfg-groq-key')"><i class="fa fa-eye"></i></button>
                             </form>
                         </div>
                         <div class="settings-group">
@@ -2267,7 +2272,7 @@
                             <label class="settings-label">OpenRouter API Key</label>
                             <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
                                 <input type="password" id="cfg-openrouter-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="sk-or-v1-...">
-                                <button class="btn" type="button" onclick="togglePasswordVisibility('cfg-openrouter-key')"><i class="fa fa-eye"></i></button>
+                                <button class="btn" type="button" aria-label="Toggle API key visibility" title="Show/Hide API key" onclick="togglePasswordVisibility('cfg-openrouter-key')"><i class="fa fa-eye"></i></button>
                             </form>
                         </div>
                         <div class="settings-group">
@@ -2290,7 +2295,7 @@
                             <label class="settings-label">NVIDIA API Key</label>
                             <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
                                 <input type="password" id="cfg-nvidia-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="nvapi-...">
-                                <button class="btn" type="button" onclick="togglePasswordVisibility('cfg-nvidia-key')"><i class="fa fa-eye"></i></button>
+                                <button class="btn" type="button" aria-label="Toggle API key visibility" title="Show/Hide API key" onclick="togglePasswordVisibility('cfg-nvidia-key')"><i class="fa fa-eye"></i></button>
                             </form>
                         </div>
                         <div class="settings-group">
@@ -2321,7 +2326,7 @@
                             <label class="settings-label">Azure API Key</label>
                             <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
                                 <input type="password" id="cfg-azure-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="...">
-                                <button class="btn" type="button" onclick="togglePasswordVisibility('cfg-azure-key')"><i class="fa fa-eye"></i></button>
+                                <button class="btn" type="button" aria-label="Toggle API key visibility" title="Show/Hide API key" onclick="togglePasswordVisibility('cfg-azure-key')"><i class="fa fa-eye"></i></button>
                             </form>
                         </div>
                         <div class="settings-group">
@@ -2374,7 +2379,7 @@
                             <label class="settings-label">Optional API Key</label>
                             <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
                                 <input type="password" id="cfg-local_openai-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="(optional)">
-                                <button class="btn" type="button" onclick="togglePasswordVisibility('cfg-local_openai-key')"><i class="fa fa-eye"></i></button>
+                                <button class="btn" type="button" aria-label="Toggle API key visibility" title="Show/Hide API key" onclick="togglePasswordVisibility('cfg-local_openai-key')"><i class="fa fa-eye"></i></button>
                             </form>
                         </div>
                         <div style="display:flex; align-items:center; gap:10px; margin-top:8px;">
@@ -6979,9 +6984,15 @@
         async function runDapLaunch() {
             try {
                 toast.info('Launching DAP debug session...');
-                await apiInvoke('dap_launch', { program: 'cargo run', args: [] });
+                await apiInvoke('dap_launch', { program: '', args: [] });
                 await refreshDapStatus();
             } catch (e) {
+                const badge = document.getElementById('dap-state-badge');
+                if (badge) {
+                    badge.innerText = 'IDLE';
+                    badge.style.background = '#1e293b';
+                    badge.style.color = '#94a3b8';
+                }
                 toast.error('DAP launch failed: ' + e);
             }
         }
@@ -7622,23 +7633,32 @@
                 const ports = (res && res.active_ports) ? res.active_ports : [];
                 const badge = document.getElementById('preview-active-ports-badge');
 
-                if (ports.length > 0) {
-                    const firstPort = ports[0];
+                const selfPort = Number(window.location.port || (window.location.protocol === 'https:' ? 443 : 80));
+                const externalPorts = ports.filter(p => Number(p) !== selfPort && Number(p) !== 4173);
+
+                if (externalPorts.length > 0) {
+                    const firstPort = externalPorts[0];
                     livePreviewCurrentUrl = `http://localhost:${firstPort}`;
                     const inp = document.getElementById('preview-url-input');
                     if (inp) inp.value = livePreviewCurrentUrl;
-                    
+
                     const iframe = document.getElementById('live-preview-iframe');
-                    if (iframe && (iframe.src === 'about:blank' || !iframe.src)) {
+                    if (iframe && (iframe.src === 'about:blank' || !iframe.src || iframe.hasAttribute('srcdoc'))) {
+                        iframe.removeAttribute('srcdoc');
                         iframe.src = livePreviewCurrentUrl;
                     }
 
                     if (badge) {
-                        badge.innerHTML = `<span class="badge" style="background:#064e3b; color:#6ee7b7; font-size:10px;" title="Active dev servers detected on ports: ${ports.join(', ')}"><i class="fa fa-circle-check"></i> :${firstPort} Active</span>`;
+                        badge.innerHTML = `<span class="badge" style="background:#064e3b; color:#6ee7b7; font-size:10px;" title="Active dev servers detected on ports: ${externalPorts.join(', ')}"><i class="fa fa-circle-check"></i> :${firstPort} Active</span>`;
                     }
                 } else {
+                    const iframe = document.getElementById('live-preview-iframe');
+                    if (iframe && (!iframe.src || iframe.src === 'about:blank' || iframe.src.startsWith(window.location.origin))) {
+                        iframe.src = 'about:blank';
+                        iframe.srcdoc = '<!doctype html><body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0e0e11;color:#a1a1aa;font-family:system-ui,sans-serif;text-align:center;padding:24px;"><div><h3 style="color:#f4f4f5;margin:0 0 8px;">No external dev server detected</h3><p style="margin:0;font-size:13px;">Start your app on e.g. <code>:3000</code>, <code>:5173</code>, or <code>:8080</code> and click <strong>Auto-Detect</strong>.<br><span style="opacity:.7;">(The IDE port itself is excluded to preserve clickjacking protection.)</span></p></div></body>';
+                    }
                     if (badge) {
-                        badge.innerHTML = `<span class="badge" style="background:#27272a; color:#a1a1aa; font-size:10px;" onclick="detectAndInitLivePreview()" title="Click to rescan dev ports"><i class="fa fa-rotate-right"></i> Probing...</span>`;
+                        badge.innerHTML = `<span class="badge" style="background:#27272a; color:#a1a1aa; font-size:10px; cursor:pointer;" onclick="detectAndInitLivePreview()" title="Click to rescan dev ports"><i class="fa fa-rotate-right"></i> No dev server</span>`;
                     }
                 }
             } catch (err) {
@@ -7658,6 +7678,7 @@
             }
             inp.value = url;
             livePreviewCurrentUrl = url;
+            iframe.removeAttribute('srcdoc');
             iframe.src = url;
         }
 
@@ -7729,10 +7750,13 @@
             try {
                 const res = await apiInvoke('git_generate_commit_msg', {});
                 const msgInput = document.getElementById('git-commit-msg');
-                if (msgInput && res && res.message) {
-                    msgInput.value = res.message;
+                const generated = res && (res.commit_message || res.message);
+                if (msgInput && generated) {
+                    msgInput.value = generated;
                     msgInput.focus();
                     toast.success('AI Synthesized conventional commit message!');
+                } else {
+                    toast.error('No commit message returned.');
                 }
             } catch (err) {
                 toast.error('AI commit message generation failed: ' + err);
