@@ -2518,3 +2518,8 @@ pub use antigravity_cli_bridge::{
     StandaloneExecutionReport, UnslopSanitizeReport, WasmEbpfStatusSummary,
     WasmInvocationRequest, WasmInvocationSummary,
 };
+
+pub mod ffi_safety;
+pub use ffi_safety::{
+    catch_ffi_panic, write_ffi_error_message, HgbFfiError, HgbFfiStatus, HGB_FFI_ERR_MSG_CAP,
+};

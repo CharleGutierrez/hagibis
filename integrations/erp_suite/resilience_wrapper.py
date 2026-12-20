@@ -1032,3 +1032,41 @@ class ErpResilienceWrapper:
         self.storage_queue.close()
         if self._owns_otel:
             self.otel_daemon.close()
+
+
+_ERP_WRAPPER_LOCK = threading.Lock()
+_SHARED_ERP_WRAPPERS: Dict[str, ErpResilienceWrapper] = {}
+
+
+def get_shared_erp_resilience_wrapper(
+    provider: str,
+    *,
+    state_dir: Optional[Path] = None,
+) -> ErpResilienceWrapper:
+    """Returns a keyed singleton `ErpResilienceWrapper` for standardized ERP resilience."""
+    key = provider.strip().lower() or "generic"
+    with _ERP_WRAPPER_LOCK:
+        existing = _SHARED_ERP_WRAPPERS.get(key)
+        if existing is not None:
+            return existing
+        if state_dir is None:
+            from integrations.storage_paths import resolve_storage_paths
+
+            paths = resolve_storage_paths(create_local_dirs=True)
+            eff_dir = paths.outbox_dir / f"erp_{key}"
+        else:
+            eff_dir = Path(state_dir)
+        wrapper = ErpResilienceWrapper(provider=key, state_dir=eff_dir)
+        _SHARED_ERP_WRAPPERS[key] = wrapper
+        return wrapper
+
+
+def reset_shared_erp_resilience_wrappers() -> None:
+    """Closes and clears all cached singleton ERP resilience wrappers."""
+    with _ERP_WRAPPER_LOCK:
+        for w in _SHARED_ERP_WRAPPERS.values():
+            try:
+                w.close()
+            except Exception:
+                pass
+        _SHARED_ERP_WRAPPERS.clear()

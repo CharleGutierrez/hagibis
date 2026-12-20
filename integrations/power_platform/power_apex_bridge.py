@@ -39,6 +39,8 @@ from integrations.resilience import (  # noqa: E402
     PARTITION_HEALTHY,
     PARTITION_ISOLATED,
     derive_child_trace_context,
+    get_shared_circuit_breaker,
+    get_shared_retry_policy,
     verify_hmac_sha256_signature,
 )
 from integrations.telemetry.otel_hardware_collector import (  # noqa: E402
@@ -63,6 +65,7 @@ class PowerApexFederationConfig:
     recovery_timeout_secs: float = 5.0
     timeout_secs: float = 3.0
     retry_attempts: int = 2
+    circuit_namespace: Optional[str] = None
 
 
 @dataclass
@@ -193,6 +196,17 @@ class PowerApexFederationOrchestrator:
         self.collector = OtelHardwareCollector(
             HardwareCollectorConfig(node_id=config.node_id, tenant_id=config.tenant_id)
         )
+        self.shared_circuit_breaker = get_shared_circuit_breaker(
+            f"power_apex:{config.circuit_namespace or config.tenant_id}",
+            failure_threshold=config.failure_threshold,
+            recovery_timeout_secs=config.recovery_timeout_secs,
+        )
+        self.shared_retry_policy = get_shared_retry_policy(
+            f"power_apex:{config.circuit_namespace or config.tenant_id}",
+            max_attempts=config.retry_attempts,
+            base_delay_ms=50.0,
+            max_delay_ms=5_000.0,
+        )
         self.ords_client = OracleApexOrdsClient(
             OrdsClientConfig(
                 base_url=config.ords_base_url,
@@ -204,6 +218,7 @@ class PowerApexFederationOrchestrator:
                 failure_threshold=config.failure_threshold,
                 recovery_timeout_secs=config.recovery_timeout_secs,
                 retry_attempts=config.retry_attempts,
+                circuit_namespace=config.circuit_namespace,
             )
         )
         self.apex_otel = ApexOtelStreamer(

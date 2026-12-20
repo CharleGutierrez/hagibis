@@ -147,9 +147,22 @@ class OfficeGraphClient:
     """Microsoft Graph v1.0 & Office.js client with automatic 412 conflict reconciliation."""
 
     def __init__(self, config: Optional[OfficeGraphConfig] = None) -> None:
+        from integrations.resilience import get_shared_circuit_breaker, get_shared_retry_policy
+
         self.config = config or OfficeGraphConfig()
         self._lock = threading.Lock()
         self._mirror: Dict[str, OfficeDocumentRef] = {}
+        self.circuit_breaker = get_shared_circuit_breaker(
+            "office365",
+            failure_threshold=3,
+            recovery_timeout_secs=15.0,
+        )
+        self.retry_policy = get_shared_retry_policy(
+            "office365",
+            max_attempts=3,
+            base_delay_ms=50.0,
+            max_delay_ms=5_000.0,
+        )
 
     def set_force_offline(self, offline: bool) -> None:
         self.config.force_offline = bool(offline)

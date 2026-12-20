@@ -907,6 +907,57 @@ HGB_EXPORT int32_t hgb_mojo_acquire_tracked_pid_view(HgbTrackedView* out_view);
 HGB_EXPORT int32_t hgb_mojo_validate_tracked_view(const HgbTrackedView* view, size_t min_len);
 HGB_EXPORT int32_t hgb_mojo_release_tracked_view(HgbTrackedView* view);
 
+/* Unified result-code & error-message contract across C, Rust, Mojo, and Python FFI (v2.2) */
+#define HGB_FFI_ERR_MSG_CAP 128U
+
+typedef enum HgbFfiStatus {
+    HGB_FFI_OK                    = 0,
+    HGB_FFI_ERR_NULL_PTR          = -1,
+    HGB_FFI_ERR_BAD_OWNERSHIP     = -2,
+    HGB_FFI_ERR_MUT_REQUIRED      = -3,
+    HGB_FFI_ERR_BAD_ALIGN         = -4,
+    HGB_FFI_ERR_MISALIGNED        = -5,
+    HGB_FFI_ERR_NON_FINITE        = -6,
+    HGB_FFI_ERR_FLATBUF_BAD_MAGIC = -10,
+    HGB_FFI_ERR_USE_AFTER_RELEASE = -30,
+    HGB_FFI_ERR_STALE_GENERATION  = -31,
+    HGB_FFI_ERR_PANIC_CAUGHT      = -40,
+    HGB_FFI_ERR_BUF_TOO_SMALL     = -41
+} HgbFfiStatus;
+
+typedef struct HgbFfiError {
+    int32_t code;
+    uint32_t reserved;
+    char message[HGB_FFI_ERR_MSG_CAP];
+} HgbFfiError;
+
+HGB_EXPORT const char* hgb_mojo_status_name(int32_t code);
+HGB_EXPORT void hgb_mojo_last_error_clear(void);
+HGB_EXPORT int32_t hgb_mojo_last_error_copy(char* out_buf, size_t out_cap);
+HGB_EXPORT int32_t hgb_mojo_pid_hysteresis_step_result(
+    HgbMutByteSpan* state_view,
+    double current_err,
+    double dt_s,
+    double* out_control_u,
+    HgbFfiError* out_err
+);
+HGB_EXPORT int32_t hgb_mojo_validate_flatbuf_view_result(
+    const HgbFlatBufView* view,
+    uint32_t* out_elem_count,
+    HgbFfiError* out_err
+);
+HGB_EXPORT int32_t hgb_mojo_pid_stage_telemetry_sample(
+    double* ring_doubles_ptr,
+    int32_t capacity_slots,
+    int64_t write_seq,
+    double timestamp_ns,
+    double err,
+    double control_u,
+    double thermal_c,
+    double mem_psi_pct,
+    double action_code
+);
+
 /* ---------- Power Automate & Oracle APEX Bridge (`libhgb_mojo_power_apex.so`) */
 HGB_EXPORT double hgb_mojo_apex_fibonacci_backoff_ms(
     int32_t attempt,

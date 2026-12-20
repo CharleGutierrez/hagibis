@@ -41,6 +41,7 @@ from integrations.resilience import (  # noqa: E402
     RetryPolicy,
     compute_hmac_sha256_signature,
     derive_child_trace_context,
+    get_shared_circuit_breaker,
     normalize_timeout_secs,
     validate_external_target_url_or_path,
 )
@@ -59,6 +60,7 @@ class OrdsClientConfig:
     retry_attempts: int = 2
     base_retry_delay_ms: float = 20.0
     max_retry_delay_ms: float = 250.0
+    circuit_namespace: Optional[str] = None
 
 
 class OracleApexOrdsClient:
@@ -80,10 +82,17 @@ class OracleApexOrdsClient:
         eff_timeout = normalize_timeout_secs(config.timeout_secs, default=3.0)
         scheme, host, port, _ = resolve_ords_endpoint(config.base_url, "v1/power-platform/events")
         self._pool = KeepAliveHttpPool(scheme, host, port, timeout_secs=eff_timeout)
-        self.circuit_breaker = CircuitBreaker(
-            failure_threshold=config.failure_threshold,
-            recovery_timeout_secs=config.recovery_timeout_secs,
-        )
+        if config.circuit_namespace:
+            self.circuit_breaker = get_shared_circuit_breaker(
+                f"oracle_apex:{config.circuit_namespace}",
+                failure_threshold=config.failure_threshold,
+                recovery_timeout_secs=config.recovery_timeout_secs,
+            )
+        else:
+            self.circuit_breaker = CircuitBreaker(
+                failure_threshold=config.failure_threshold,
+                recovery_timeout_secs=config.recovery_timeout_secs,
+            )
         self._mojo_kernel = MojoPowerApexKernelBridge()
         self._retry = RetryPolicy(
             max_attempts=max(1, int(config.retry_attempts)),

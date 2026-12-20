@@ -1123,3 +1123,103 @@ HGB_EXPORT int32_t hgb_mojo_release_tracked_view(HgbTrackedView* view) {
     view->generation = 0u;
     return 0;
 }
+
+/* ============================================================================
+ * Unified Result-Code & Thread-Local Error-Message Contract (v2.2 Hardened)
+ * ============================================================================ */
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(HgbFfiError) == 136u, "HgbFfiError ABI size mismatch");
+_Static_assert(sizeof(HgbByteSpan) == 24u, "HgbByteSpan ABI size mismatch");
+_Static_assert(sizeof(HgbTrackedView) == 40u, "HgbTrackedView ABI size mismatch");
+#endif
+
+static _Thread_local char g_hgb_last_error[HGB_FFI_ERR_MSG_CAP];
+static _Thread_local int32_t g_hgb_last_error_code = 0;
+
+static void hgb_set_error(HgbFfiError* out_err, int32_t code, const char* msg) {
+    const char* safe_msg = msg ? msg : hgb_mojo_status_name(code);
+    size_t n = strnlen(safe_msg, HGB_FFI_ERR_MSG_CAP - 1u);
+    g_hgb_last_error_code = code;
+    memcpy(g_hgb_last_error, safe_msg, n);
+    g_hgb_last_error[n] = '\0';
+    if (out_err) {
+        out_err->code = code;
+        out_err->reserved = 0u;
+        memcpy(out_err->message, safe_msg, n);
+        out_err->message[n] = '\0';
+    }
+}
+
+HGB_EXPORT const char* hgb_mojo_status_name(int32_t code) {
+    switch (code) {
+        case HGB_FFI_OK:                    return "OK";
+        case HGB_FFI_ERR_NULL_PTR:          return "NULL_PTR_OR_INVALID_LEN";
+        case HGB_FFI_ERR_BAD_OWNERSHIP:     return "BAD_OWNERSHIP_TAG";
+        case HGB_FFI_ERR_MUT_REQUIRED:      return "MUTABLE_OWNERSHIP_REQUIRED";
+        case HGB_FFI_ERR_BAD_ALIGN:         return "ALIGNMENT_NOT_POWER_OF_TWO";
+        case HGB_FFI_ERR_MISALIGNED:        return "POINTER_MISALIGNED";
+        case HGB_FFI_ERR_NON_FINITE:        return "NON_FINITE_FLOAT_RESULT";
+        case HGB_FFI_ERR_FLATBUF_BAD_MAGIC: return "FLATBUF_BAD_MAGIC";
+        case HGB_FFI_ERR_USE_AFTER_RELEASE: return "VIEW_USE_AFTER_RELEASE";
+        case HGB_FFI_ERR_STALE_GENERATION:  return "VIEW_STALE_GENERATION";
+        case HGB_FFI_ERR_PANIC_CAUGHT:      return "FFI_PANIC_CAUGHT";
+        case HGB_FFI_ERR_BUF_TOO_SMALL:     return "OUTPUT_BUFFER_TOO_SMALL";
+        default:                            return "UNKNOWN_FFI_ERROR";
+    }
+}
+
+HGB_EXPORT void hgb_mojo_last_error_clear(void) {
+    g_hgb_last_error_code = 0;
+    g_hgb_last_error[0] = '\0';
+}
+
+HGB_EXPORT int32_t hgb_mojo_last_error_copy(char* out_buf, size_t out_cap) {
+    if (!out_buf || out_cap == 0u) {
+        return HGB_FFI_ERR_BUF_TOO_SMALL;
+    }
+    size_t n = strnlen(g_hgb_last_error, HGB_FFI_ERR_MSG_CAP - 1u);
+    if (n >= out_cap) {
+        n = out_cap - 1u;
+    }
+    memcpy(out_buf, g_hgb_last_error, n);
+    out_buf[n] = '\0';
+    return g_hgb_last_error_code;
+}
+
+HGB_EXPORT int32_t hgb_mojo_pid_hysteresis_step_result(
+    HgbMutByteSpan* state_view,
+    double current_err,
+    double dt_s,
+    double* out_control_u,
+    HgbFfiError* out_err
+) {
+    if (!isfinite(current_err) || !isfinite(dt_s) || dt_s <= 0.0) {
+        if (out_control_u) {
+            *out_control_u = 2.5;
+        }
+        hgb_set_error(out_err, HGB_FFI_ERR_NON_FINITE, "current_err/dt_s must be finite with dt_s > 0");
+        return HGB_FFI_ERR_NON_FINITE;
+    }
+    int32_t rc = hgb_mojo_pid_hysteresis_step_bounded(state_view, current_err, dt_s, out_control_u);
+    if (rc != 0) {
+        hgb_set_error(out_err, rc, hgb_mojo_status_name(rc));
+        return rc;
+    }
+    hgb_set_error(out_err, HGB_FFI_OK, "OK");
+    return HGB_FFI_OK;
+}
+
+HGB_EXPORT int32_t hgb_mojo_validate_flatbuf_view_result(
+    const HgbFlatBufView* view,
+    uint32_t* out_elem_count,
+    HgbFfiError* out_err
+) {
+    int32_t rc = hgb_mojo_validate_flatbuf_view(view, out_elem_count);
+    if (rc != 0) {
+        hgb_set_error(out_err, rc, hgb_mojo_status_name(rc));
+        return rc;
+    }
+    hgb_set_error(out_err, HGB_FFI_OK, "OK");
+    return HGB_FFI_OK;
+}

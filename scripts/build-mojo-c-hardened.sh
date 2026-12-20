@@ -7,6 +7,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUT_DIR="${HGB_MOJO_OUT_DIR:-${HOME}/.local/lib}"
+LIB_NAME="${HGB_MOJO_C_LIB_NAME:-libhgb_mojo_governor.so}"
 mkdir -p "$OUT_DIR"
 
 HARDEN_FLAGS=(
@@ -16,6 +17,7 @@ HARDEN_FLAGS=(
     -fno-strict-overflow
     -Wall
     -Wextra
+    -Werror
     -Wno-unused-parameter
     -Wl,-z,relro,-z,now
 )
@@ -25,9 +27,9 @@ if [[ "${HGB_ENABLE_SAN:-0}" == "1" ]]; then
 fi
 
 zig cc -shared -fPIC "${HARDEN_FLAGS[@]}" \
-    -o "${OUT_DIR}/libhgb_mojo_governor.so.new" \
+    -o "${OUT_DIR}/${LIB_NAME}.new" \
     "${REPO_ROOT}/mojo/governor/libhgb_mojo_governor.c" \
     -lm
-mv -f "${OUT_DIR}/libhgb_mojo_governor.so.new" "${OUT_DIR}/libhgb_mojo_governor.so"
+mv -f "${OUT_DIR}/${LIB_NAME}.new" "${OUT_DIR}/${LIB_NAME}"
 
-echo "[OK] Built hardened ${OUT_DIR}/libhgb_mojo_governor.so (FORTIFY_SOURCE=3, RELRO+NOW)"
+echo "[OK] Built hardened ${OUT_DIR}/${LIB_NAME} (FORTIFY_SOURCE=3, RELRO+NOW)"

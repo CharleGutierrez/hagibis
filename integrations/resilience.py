@@ -500,3 +500,114 @@ class KeepAliveHttpPool:
                 except Exception:
                     pass
                 self._conn = None
+
+
+class SharedResilienceRegistry:
+    """Thread-safe singleton registry unifying CircuitBreaker & RetryPolicy across integrations.
+
+    Prevents ERP, Office 365, and Oracle APEX connectors from drifting onto separate
+    ad-hoc retry/backoff loops during downstream outages or mount flaps.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._breakers: Dict[str, CircuitBreaker] = {}
+        self._policies: Dict[str, RetryPolicy] = {}
+
+    def get_circuit_breaker(
+        self,
+        namespace: str,
+        *,
+        failure_threshold: int = 3,
+        recovery_timeout_secs: float = 15.0,
+    ) -> CircuitBreaker:
+        key = namespace.strip().lower() or "default"
+        with self._lock:
+            cb = self._breakers.get(key)
+            if cb is None:
+                cb = CircuitBreaker(
+                    failure_threshold=max(1, int(failure_threshold)),
+                    recovery_timeout_secs=max(0.1, float(recovery_timeout_secs)),
+                )
+                self._breakers[key] = cb
+            return cb
+
+    def get_retry_policy(
+        self,
+        namespace: str,
+        *,
+        max_attempts: int = 3,
+        base_delay_ms: float = 50.0,
+        max_delay_ms: float = 5_000.0,
+        sleep_enabled: bool = True,
+    ) -> RetryPolicy:
+        key = namespace.strip().lower() or "default"
+        with self._lock:
+            pol = self._policies.get(key)
+            if pol is None:
+                pol = RetryPolicy(
+                    max_attempts=max(1, int(max_attempts)),
+                    base_delay_ms=max(1.0, float(base_delay_ms)),
+                    max_delay_ms=max(1.0, float(max_delay_ms)),
+                    sleep_enabled=bool(sleep_enabled),
+                )
+                self._policies[key] = pol
+            return pol
+
+    def snapshot(self) -> Dict[str, str]:
+        with self._lock:
+            return {ns: cb.state for ns, cb in self._breakers.items()}
+
+    def reset(self, namespace: Optional[str] = None) -> None:
+        with self._lock:
+            if namespace is None:
+                self._breakers.clear()
+                self._policies.clear()
+            else:
+                key = namespace.strip().lower()
+                self._breakers.pop(key, None)
+                self._policies.pop(key, None)
+
+
+_SHARED_REGISTRY_LOCK = threading.Lock()
+_SHARED_REGISTRY: Optional[SharedResilienceRegistry] = None
+
+
+def get_shared_resilience_registry() -> SharedResilienceRegistry:
+    """Returns the process-wide singleton `SharedResilienceRegistry`."""
+    global _SHARED_REGISTRY
+    if _SHARED_REGISTRY is None:
+        with _SHARED_REGISTRY_LOCK:
+            if _SHARED_REGISTRY is None:
+                _SHARED_REGISTRY = SharedResilienceRegistry()
+    return _SHARED_REGISTRY
+
+
+def get_shared_circuit_breaker(
+    namespace: str,
+    *,
+    failure_threshold: int = 3,
+    recovery_timeout_secs: float = 15.0,
+) -> CircuitBreaker:
+    return get_shared_resilience_registry().get_circuit_breaker(
+        namespace,
+        failure_threshold=failure_threshold,
+        recovery_timeout_secs=recovery_timeout_secs,
+    )
+
+
+def get_shared_retry_policy(
+    namespace: str,
+    *,
+    max_attempts: int = 3,
+    base_delay_ms: float = 50.0,
+    max_delay_ms: float = 5_000.0,
+    sleep_enabled: bool = True,
+) -> RetryPolicy:
+    return get_shared_resilience_registry().get_retry_policy(
+        namespace,
+        max_attempts=max_attempts,
+        base_delay_ms=base_delay_ms,
+        max_delay_ms=max_delay_ms,
+        sleep_enabled=sleep_enabled,
+    )

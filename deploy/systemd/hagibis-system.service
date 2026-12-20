@@ -3,12 +3,8 @@
 [Unit]
 Description=Hagibis Sovereign Resident Daemon & Host Control Plane
 Documentation=https://github.com/CharleGutierrez/hagibis
-After=media-toshiba-Lexar.mount network-online.target
-Wants=network-online.target
-BindsTo=media-toshiba-Lexar.mount
-RequiresMountsFor=/media/toshiba/Lexar
-ConditionPathIsMountPoint=/media/toshiba/Lexar
-ConditionPathExists=/media/toshiba/Lexar/hagibis
+After=media-toshiba-Lexar.mount local-fs.target network-online.target
+Wants=network-online.target media-toshiba-Lexar.mount
 StartLimitIntervalSec=120s
 StartLimitBurst=5
 
@@ -16,8 +12,13 @@ StartLimitBurst=5
 Type=simple
 User=toshiba
 Group=toshiba
-WorkingDirectory=/media/toshiba/Lexar/hagibis
+EnvironmentFile=-/etc/hagibis/paths.env
+WorkingDirectory=-/var/lib/hagibis
+WorkingDirectory=-/media/toshiba/Lexar/hagibis
 Environment=RUST_LOG=info
+Environment=HGB_ROOT=/media/toshiba/Lexar/hagibis
+Environment=HGB_LOCAL_FALLBACK_DIR=/home/toshiba/.hgb/local_overlay
+Environment=HGB_STORAGE_GRACEFUL_DEGRADE=1
 Environment=LD_LIBRARY_PATH=/home/toshiba/.local/lib:/var/tmp/hagibis-lexar-target/release
 Environment=CARGO_TARGET_DIR=/var/tmp/hagibis-lexar-target
 Environment=HGB_OTEL_SINK=/tmp/hgb_otel_events.jsonl

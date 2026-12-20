@@ -7,8 +7,12 @@ JobTimeoutSec=10s
 
 [Service]
 Type=simple
+EnvironmentFile=-%h/.config/hagibis/paths.env
+EnvironmentFile=-/etc/hagibis/paths.env
 WorkingDirectory=-/media/toshiba/Lexar/hagibis
+Environment=HGB_ROOT=/media/toshiba/Lexar/hagibis
 Environment=LD_LIBRARY_PATH=%h/.local/lib:/var/tmp/hagibis-lexar-target/release
+Environment=HGB_OTEL_SPOOL_DIR=%h/.hgb/otel_sinks
 Environment=HGB_SWARM_OTEL_ENABLED=1
 Environment=HGB_WEB_AGENT_OTEL_ENABLED=1
 ExecStart=%h/.cargo/bin/hgb-otel --spool-dir %h/.hgb/otel_sinks --jsonl-sink /tmp/hgb_otel_events.jsonl --interval-ms 5000

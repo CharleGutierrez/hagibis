@@ -1,0 +1,55 @@
+# Unified Declarative Security Policy Schema (Native eBPF + Firecracker + Wasm)
+# Single source of truth validated by `integrations/unified_sandbox_policy.py`
+
+[meta]
+schema_version = "2.0.0"
+profile = "sovereign-fail-closed"
+fail_closed = true
+
+[memory]
+firecracker_mem_size_mib = 1024
+wasm_max_linear_memory_bytes = 268435456
+host_cgroup_memory_max_mb = 4096
+guard_page_bytes = 65536
+allow_wx_pages = false
+
+[syscalls]
+ebpf_enforce_mode = "ENFORCE_KILL"
+deny_ptrace = true
+deny_priv_mounts = true
+deny_kernel_mod = true
+deny_imds_ssrf = true
+denied_syscalls = [
+    "ptrace",
+    "mount",
+    "umount2",
+    "unshare",
+    "setns",
+    "pivot_root",
+    "chroot",
+    "init_module",
+    "finit_module",
+    "delete_module",
+    "kexec_load",
+    "kexec_file_load",
+    "process_vm_readv",
+    "process_vm_writev",
+    "bpf",
+    "userfaultfd",
+    "perf_event_open",
+    "io_uring_setup",
+    "pidfd_getfd",
+]
+
+[firecracker]
+vcpu_count = 2
+smt = false
+landlock_strict = true
+ebpf_cgroup_enforced = true
+config_path = "crates/hgb-core/firecracker.toml"
+
+[wasm]
+epoch_interruption = true
+capability_token_required = true
+max_fuel_per_invocation = 10000000
+enforce_linear_memory_bounds = true

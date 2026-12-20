@@ -26,4 +26,5 @@ enabled = true
 ram_cow_base = "/dev/shm"
 isolation_level = "strict"
 ebpf_cgroup_enforced = true
+unified_policy_path = "deploy/policy/unified_sandbox_policy.toml"
 

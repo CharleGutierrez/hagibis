@@ -4718,3 +4718,37 @@ def hgb_mojo_neural_causal_homeostatic_step(
     out_metrics_ptr[unsafe_offset=10] = worker_scale
     out_metrics_ptr[unsafe_offset=11] = allostatic_sp
     return preempt_level
+
+
+# ------------------------------------------------------------------------------
+# Zero-I/O Telemetry Ring Staging Helper (Decouples Control Loop from Disk/OTel)
+# ------------------------------------------------------------------------------
+@export("hgb_mojo_pid_stage_telemetry_sample")
+def hgb_mojo_pid_stage_telemetry_sample(
+    ring_doubles_ptr: Pointer[Float64, MutOrigin],
+    capacity_slots: Int32,
+    write_seq: Int64,
+    timestamp_ns: Float64,
+    err: Float64,
+    control_u: Float64,
+    thermal_c: Float64,
+    mem_psi_pct: Float64,
+    action_code: Float64,
+) abi("C") -> Int32:
+    """Stages a 6-double telemetry sample into a caller-owned ring buffer with zero I/O."""
+    if (
+        Int(ring_doubles_ptr) == 0
+        or (Int(ring_doubles_ptr) & 7) != 0
+        or capacity_slots <= 0
+        or write_seq < 0
+    ):
+        return -1
+    var slot: Int = Int(write_seq % Int64(capacity_slots))
+    var base: Int = slot * 6
+    ring_doubles_ptr[unsafe_offset=base + 0] = timestamp_ns
+    ring_doubles_ptr[unsafe_offset=base + 1] = err
+    ring_doubles_ptr[unsafe_offset=base + 2] = control_u
+    ring_doubles_ptr[unsafe_offset=base + 3] = thermal_c
+    ring_doubles_ptr[unsafe_offset=base + 4] = mem_psi_pct
+    ring_doubles_ptr[unsafe_offset=base + 5] = action_code
+    return Int32(slot)

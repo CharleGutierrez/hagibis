@@ -102,7 +102,9 @@ class TestHagibisPlatformHardening(unittest.TestCase):
 
     def test_systemd_lexar_dropin_has_bindsto_backoff_and_tmpfs_ring(self) -> None:
         dropin = (REPO_ROOT / "deploy" / "systemd" / "10-lexar-mount.conf").read_text(encoding="utf-8")
-        self.assertIn("BindsTo=media-toshiba-Lexar.mount", dropin)
+        self.assertIn("Wants=media-toshiba-Lexar.mount", dropin)
+        self.assertIn("EnvironmentFile=-%h/.config/hagibis/paths.env", dropin)
+        self.assertIn("HGB_STORAGE_GRACEFUL_DEGRADE=1", dropin)
         self.assertIn("Restart=on-failure", dropin)
         self.assertIn("RestartSteps=", dropin)
         self.assertIn("RestartMaxDelaySec=", dropin)

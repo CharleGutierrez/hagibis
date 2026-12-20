@@ -111,15 +111,85 @@ pub struct OverlayConfig {
     pub recovery_cooldown_ms: u64,
 }
 
+/// Discovered storage layout honoring environment overrides, XDG dirs, and fallback mounts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredStoragePaths {
+    pub fallback_root: PathBuf,
+    pub external_root: PathBuf,
+    pub ring_buffer_dir: PathBuf,
+    pub writeback_dir: PathBuf,
+}
+
+/// Resolves Hagibis storage paths dynamically without hardcoding a single external mount.
+///
+/// Order for `external_root`: `HGB_EXTERNAL_STORAGE_ROOT` -> `HGB_EXTERNAL_MOUNT` ->
+/// `HGB_ROOT` -> `$XDG_DATA_HOME/hagibis` -> `/var/lib/hagibis` -> `/media/toshiba/Lexar/hagibis`.
+pub fn discover_hagibis_storage_paths() -> DiscoveredStoragePaths {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    let home_path = PathBuf::from(&home);
+
+    let fallback_root = std::env::var("HGB_LOCAL_FALLBACK_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_path.join(".hgb").join("local_overlay"));
+
+    let writeback_dir = std::env::var("HGB_NVME_WRITEBACK_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_path.join(".hgb").join("writeback_cache"));
+
+    let ring_buffer_dir = std::env::var("HGB_TMPFS_RING_BUFFER_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("XDG_RUNTIME_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|r| PathBuf::from(r).join("hagibis_ring"))
+        })
+        .unwrap_or_else(|| PathBuf::from("/dev/shm/hagibis_ring"));
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for var in ["HGB_EXTERNAL_STORAGE_ROOT", "HGB_EXTERNAL_MOUNT", "HGB_ROOT"] {
+        if let Ok(val) = std::env::var(var) {
+            if !val.trim().is_empty() {
+                let p = PathBuf::from(val.trim());
+                candidates.push(p.clone());
+                if p.file_name().and_then(|n| n.to_str()) != Some("hagibis") {
+                    candidates.push(p.join("hagibis"));
+                }
+            }
+        }
+    }
+    if let Ok(xdg_data) = std::env::var("XDG_DATA_HOME") {
+        if !xdg_data.trim().is_empty() {
+            candidates.push(PathBuf::from(xdg_data.trim()).join("hagibis"));
+        }
+    }
+    candidates.push(home_path.join(".local").join("share").join("hagibis"));
+    candidates.push(PathBuf::from("/var/lib/hagibis"));
+    candidates.push(PathBuf::from("/media/toshiba/Lexar/hagibis"));
+
+    let external_root = candidates
+        .iter()
+        .find(|p| p.is_dir())
+        .cloned()
+        .unwrap_or_else(|| fallback_root.clone());
+
+    DiscoveredStoragePaths {
+        fallback_root,
+        external_root,
+        ring_buffer_dir,
+        writeback_dir,
+    }
+}
+
 impl Default for OverlayConfig {
     fn default() -> Self {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-        let fallback_root = std::env::var("HGB_LOCAL_FALLBACK_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from(&home).join(".hgb").join("local_overlay"));
-        let external_root = std::env::var("HGB_EXTERNAL_STORAGE_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("/media/toshiba/Lexar/hagibis"));
+        let discovered = discover_hagibis_storage_paths();
         let max_io_latency_ms = std::env::var("HGB_OVERLAY_MAX_IO_LATENCY_MS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -127,9 +197,9 @@ impl Default for OverlayConfig {
             .unwrap_or(250);
 
         Self {
-            upper_dir: fallback_root.join("upper"),
-            work_dir: fallback_root.join("work"),
-            lower_dir: external_root,
+            upper_dir: discovered.fallback_root.join("upper"),
+            work_dir: discovered.fallback_root.join("work"),
+            lower_dir: discovered.external_root,
             simulated_lower_delay_ms: 0,
             max_io_latency_ms,
             failure_trip_threshold: 1,

@@ -1021,3 +1021,49 @@ class PersistentTransactionalOutbox:
             self.ring.close()
         with self._lock:
             self._conn.close()
+
+
+_OUTBOX_REGISTRY_LOCK = threading.Lock()
+_SHARED_OUTBOXES: Dict[str, PersistentTransactionalOutbox] = {}
+
+
+def get_shared_outbox(
+    namespace: str = "default",
+    *,
+    db_path: Optional[Path] = None,
+    strict_acid: bool = True,
+) -> PersistentTransactionalOutbox:
+    """Returns a keyed singleton `PersistentTransactionalOutbox` backed by dynamic storage paths."""
+    key = namespace.strip().lower() or "default"
+    with _OUTBOX_REGISTRY_LOCK:
+        existing = _SHARED_OUTBOXES.get(key)
+        if existing is not None:
+            return existing
+        if db_path is None:
+            from integrations.storage_paths import resolve_storage_paths
+
+            paths = resolve_storage_paths(create_local_dirs=True)
+            safe_key = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in key)
+            eff_db = paths.outbox_dir / f"{safe_key}_outbox.db"
+            eff_log = paths.outbox_dir / f"{safe_key}_events.jsonl"
+        else:
+            eff_db = Path(db_path)
+            eff_log = eff_db.with_suffix(".events.jsonl")
+        ob = PersistentTransactionalOutbox(
+            eff_db,
+            event_bus_path=eff_log,
+            strict_acid=strict_acid,
+        )
+        _SHARED_OUTBOXES[key] = ob
+        return ob
+
+
+def reset_shared_outbox_registry() -> None:
+    """Closes and clears all cached singleton outboxes (used in tests/shutdown)."""
+    with _OUTBOX_REGISTRY_LOCK:
+        for ob in _SHARED_OUTBOXES.values():
+            try:
+                ob.close()
+            except Exception:
+                pass
+        _SHARED_OUTBOXES.clear()

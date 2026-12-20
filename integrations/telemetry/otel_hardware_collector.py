@@ -2079,3 +2079,186 @@ class BoundedTelemetryRingBuffer:
             "dropped": self._dropped,
             "drained": self._drained,
         }
+
+
+_TRING_MAGIC = b"HGBTRNG1"
+_TRING_HEADER_BYTES = 64
+
+
+class MmapTelemetryRingStager:
+    """Memory-mapped local ring buffer decoupling telemetry staging from USB/external I/O.
+
+    Uses a 64-byte header (`magic`, `write_head`, `read_head`, `capacity`, `dropped`)
+    backed by local RAMFS/NVMe so high-frequency governor loops never block on slow storage.
+    """
+
+    def __init__(self, ring_path: Optional[Path] = None, capacity_bytes: int = 262_144) -> None:
+        import mmap as _mmap
+        import struct as _struct
+
+        self._struct = _struct
+        self._mmap_mod = _mmap
+        if ring_path is None:
+            from integrations.storage_paths import resolve_storage_paths
+
+            paths = resolve_storage_paths(create_local_dirs=True)
+            ring_path = paths.runtime_ring_dir / f"telemetry_stage_{os.getpid()}.mmap"
+        self.ring_path = Path(ring_path)
+        self.ring_path.parent.mkdir(parents=True, exist_ok=True)
+        self.capacity = max(4096, int(capacity_bytes))
+        total = _TRING_HEADER_BYTES + self.capacity
+        self._fh = open(self.ring_path, "a+b")
+        self._fh.seek(0, 2)
+        if self._fh.tell() < total:
+            self._fh.truncate(total)
+        self._mm = _mmap.mmap(self._fh.fileno(), total)
+        self._lock = threading.Lock()
+        if self._mm[:8] != _TRING_MAGIC:
+            hdr = _struct.pack("<8sQQQQ", _TRING_MAGIC, 0, 0, self.capacity, 0)
+            self._mm[: len(hdr)] = hdr
+
+    def _read_header(self) -> Tuple[int, int, int, int]:
+        _, w, r, cap, dropped = self._struct.unpack("<8sQQQQ", self._mm[:40])
+        return int(w), int(r), int(cap), int(dropped)
+
+    def stage(self, record: Dict[str, Any]) -> bool:
+        payload = json.dumps(record, separators=(",", ":"), sort_keys=True, default=str).encode("utf-8")
+        frame = self._struct.pack("<I", len(payload)) + payload
+        if len(frame) > self.capacity:
+            return False
+        with self._lock:
+            w, r, cap, dropped = self._read_header()
+            if (w - r) + len(frame) > cap:
+                self._struct.pack_into("<Q", self._mm, 32, dropped + 1)
+                return False
+            start = w % cap
+            first = min(len(frame), cap - start)
+            self._mm[_TRING_HEADER_BYTES + start : _TRING_HEADER_BYTES + start + first] = frame[:first]
+            if first < len(frame):
+                rem = len(frame) - first
+                self._mm[_TRING_HEADER_BYTES : _TRING_HEADER_BYTES + rem] = frame[first:]
+            self._struct.pack_into("<Q", self._mm, 8, w + len(frame))
+            return True
+
+    def drain(self, max_records: int = 128) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        limit = max(1, int(max_records))
+        with self._lock:
+            w, r, cap, _ = self._read_header()
+            while len(out) < limit and (w - r) >= 4:
+                pos = r % cap
+                first = min(4, cap - pos)
+                hdr = self._mm[_TRING_HEADER_BYTES + pos : _TRING_HEADER_BYTES + pos + first]
+                if first < 4:
+                    hdr += self._mm[_TRING_HEADER_BYTES : _TRING_HEADER_BYTES + (4 - first)]
+                msg_len = self._struct.unpack("<I", hdr)[0]
+                if msg_len == 0 or (w - r) < 4 + msg_len:
+                    break
+                ppos = (r + 4) % cap
+                pfirst = min(msg_len, cap - ppos)
+                raw = self._mm[_TRING_HEADER_BYTES + ppos : _TRING_HEADER_BYTES + ppos + pfirst]
+                if pfirst < msg_len:
+                    raw += self._mm[_TRING_HEADER_BYTES : _TRING_HEADER_BYTES + (msg_len - pfirst)]
+                r += 4 + msg_len
+                self._struct.pack_into("<Q", self._mm, 16, r)
+                try:
+                    out.append(json.loads(raw.decode("utf-8")))
+                except Exception:
+                    continue
+        return out
+
+    def stats(self) -> Dict[str, int]:
+        with self._lock:
+            w, r, cap, dropped = self._read_header()
+            return {"capacity_bytes": cap, "unread_bytes": max(0, w - r), "dropped": dropped}
+
+    def close(self) -> None:
+        with self._lock:
+            if getattr(self, "_mm", None) is not None:
+                self._mm.close()
+                self._mm = None  # type: ignore[assignment]
+            if getattr(self, "_fh", None) is not None:
+                self._fh.close()
+                self._fh = None  # type: ignore[assignment]
+
+
+class AsyncBatchedTelemetrySink:
+    """Asynchronous batched writer decoupling high-frequency producers from JSONL/OTel sinks."""
+
+    def __init__(
+        self,
+        sink_path: Path,
+        *,
+        ring_capacity: int = 4096,
+        batch_size: int = 64,
+        flush_interval_s: float = 0.25,
+        mmap_stager: Optional[MmapTelemetryRingStager] = None,
+    ) -> None:
+        self.sink_path = Path(sink_path)
+        self.ring = BoundedTelemetryRingBuffer(capacity=ring_capacity)
+        self.batch_size = max(1, int(batch_size))
+        self.flush_interval_s = max(0.02, float(flush_interval_s))
+        self.mmap_stager = mmap_stager
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._flushed = 0
+        self._errors = 0
+        self._lock = threading.Lock()
+
+    def submit_nowait(self, record: Dict[str, Any]) -> bool:
+        ok = self.ring.push_nowait(record)
+        if not ok and self.mmap_stager is not None:
+            return self.mmap_stager.stage(record)
+        return ok
+
+    def flush_once(self) -> int:
+        batch = self.ring.drain_batch(max_items=self.batch_size)
+        if self.mmap_stager is not None and len(batch) < self.batch_size:
+            batch.extend(self.mmap_stager.drain(max_records=self.batch_size - len(batch)))
+        if not batch:
+            return 0
+        lines = "".join(
+            json.dumps(item, separators=(",", ":"), sort_keys=True, default=str) + "\n"
+            for item in batch
+        )
+        try:
+            self.sink_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.sink_path, "a", encoding="utf-8") as fh:
+                fh.write(lines)
+                fh.flush()
+            with self._lock:
+                self._flushed += len(batch)
+            return len(batch)
+        except OSError:
+            with self._lock:
+                self._errors += 1
+            return 0
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+
+        def _worker() -> None:
+            while not self._stop.is_set():
+                self.flush_once()
+                self._stop.wait(self.flush_interval_s)
+            self.flush_once()
+
+        self._thread = threading.Thread(target=_worker, name="hgb-otel-batch", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=3.0)
+        self.flush_once()
+
+    def stats(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "flushed": self._flushed,
+                "errors": self._errors,
+                "ring": self.ring.stats(),
+                "mmap": self.mmap_stager.stats() if self.mmap_stager is not None else None,
+            }
