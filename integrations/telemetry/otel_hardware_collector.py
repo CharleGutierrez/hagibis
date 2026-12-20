@@ -44,6 +44,8 @@ EVENT_SECURITY_INCIDENT = "security_incident_event"
 EVENT_AGENT_LIFECYCLE = "agent_lifecycle_event"
 EVENT_AI_INFERENCE = "ai_inference_event"
 EVENT_VISUAL_TELEMETRY = "visual_telemetry_event"
+EVENT_SWARM_COGNITIVE = "swarm_cognitive_event"
+EVENT_WEB_CRAWLER = "web_crawler_event"
 VALID_EVENT_TYPES = (
     EVENT_NODE_HEALTH,
     EVENT_CANARY_ROLLBACK,
@@ -55,6 +57,8 @@ VALID_EVENT_TYPES = (
     EVENT_AGENT_LIFECYCLE,
     EVENT_AI_INFERENCE,
     EVENT_VISUAL_TELEMETRY,
+    EVENT_SWARM_COGNITIVE,
+    EVENT_WEB_CRAWLER,
 )
 
 
@@ -1780,6 +1784,88 @@ def build_visual_telemetry_event(
             "visual.detected_error_labels": ",".join(frame.detected_error_labels),
             "visual.dominant_luma": frame.dominant_luma,
             **({"visual.thumbnail_b64": frame.thumbnail_b64} if frame.thumbnail_b64 else {}),
+        },
+    )
+
+
+def build_swarm_cognitive_event(
+    *,
+    goal: str,
+    active_peers: int,
+    token_budget: int,
+    max_freq_hz: float,
+    throttled: bool,
+    reflections_triggered: int = 0,
+    tasks_count: int = 0,
+    collector: Optional[OtelHardwareCollector] = None,
+) -> OtelSinkEvent:
+    """Emits Hermes multi-agent swarm cognitive telemetry into the OTel sink pipeline."""
+    coll = collector or _get_default_collector()
+    hw = coll.collect_hardware_sample(include_hgbd=False)
+    iso, now_ms, now_ns = _utc_now_parts()
+    trace_id, span_id = _new_trace_id(), _new_span_id()
+    return OtelSinkEvent(
+        event_id=f"swm-{uuid.uuid4().hex[:12]}",
+        event_type=EVENT_SWARM_COGNITIVE,
+        tenant_id=coll.config.tenant_id,
+        node_id=coll.config.node_id,
+        severity="WARN" if throttled else "INFO",
+        timestamp_iso=iso,
+        timestamp_unix_ms=now_ms,
+        timestamp_unix_nano=now_ns,
+        trace_id=trace_id,
+        span_id=span_id,
+        traceparent=f"00-{trace_id}-{span_id}-01",
+        summary=f"Swarm cognitive cycle: peers={active_peers}, tasks={tasks_count}, budget={token_budget}, throttled={throttled}",
+        hardware_sample=hw,
+        attributes={
+            "swarm.goal_preview": goal[:128],
+            "swarm.active_peers": int(active_peers),
+            "swarm.token_budget": int(token_budget),
+            "swarm.max_freq_hz": round(float(max_freq_hz), 3),
+            "swarm.throttled": bool(throttled),
+            "swarm.reflections_triggered": int(reflections_triggered),
+            "swarm.tasks_count": int(tasks_count),
+        },
+    )
+
+
+def build_web_crawler_event(
+    *,
+    url: str,
+    elements_count: int,
+    healed_count: int,
+    flatbuf_verified: bool,
+    blocked_by_challenge: bool = False,
+    elapsed_ms: float = 0.0,
+    collector: Optional[OtelHardwareCollector] = None,
+) -> OtelSinkEvent:
+    """Emits OpenClaw web-crawler scraping & DOM healing telemetry into the OTel sink."""
+    coll = collector or _get_default_collector()
+    hw = coll.collect_hardware_sample(include_hgbd=False)
+    iso, now_ms, now_ns = _utc_now_parts()
+    trace_id, span_id = _new_trace_id(), _new_span_id()
+    return OtelSinkEvent(
+        event_id=f"web-{uuid.uuid4().hex[:12]}",
+        event_type=EVENT_WEB_CRAWLER,
+        tenant_id=coll.config.tenant_id,
+        node_id=coll.config.node_id,
+        severity="WARN" if blocked_by_challenge else "INFO",
+        timestamp_iso=iso,
+        timestamp_unix_ms=now_ms,
+        timestamp_unix_nano=now_ns,
+        trace_id=trace_id,
+        span_id=span_id,
+        traceparent=f"00-{trace_id}-{span_id}-01",
+        summary=f"Web-agent crawl: elements={elements_count}, healed={healed_count}, mojo_fb={flatbuf_verified}",
+        hardware_sample=hw,
+        attributes={
+            "web.url": url[:256],
+            "web.elements_count": int(elements_count),
+            "web.healed_selectors_count": int(healed_count),
+            "web.flatbuf_verified_by_mojo": bool(flatbuf_verified),
+            "web.blocked_by_challenge": bool(blocked_by_challenge),
+            "web.elapsed_ms": round(float(elapsed_ms), 3),
         },
     )
 

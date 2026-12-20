@@ -40,6 +40,17 @@
   },
   "cli_bindings_manifest": "integrations/antigravity_cli_bindings.json",
   "cli_wrapper_script": "scripts/agy-hagibis-cli-bridge.sh",
+  "swarm_orchestrator": {
+    "rust_module": "crates/hgb-daemon/src/swarm_orchestrator.rs",
+    "mcp_tool": "hagibis_swarm_orchestrate",
+    "otel_event_type": "swarm_cognitive_event"
+  },
+  "web_crawler_agent": {
+    "python_package": "integrations/web_crawler_agent/",
+    "mcp_tool": "hagibis_web_crawler_extract",
+    "otel_event_type": "web_crawler_event",
+    "arrow_flatbuf_lib": "libhgb_mojo_arrow_ipc.so"
+  },
   "hardware_acceleration": {
     "cognitive_shm_magic": "HGBCOG03",
     "cognitive_shm_path": "/dev/shm/hagibis_antigravity_cog.shm",

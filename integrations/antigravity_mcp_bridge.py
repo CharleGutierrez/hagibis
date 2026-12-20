@@ -394,6 +394,42 @@ class AntigravityHagibisMcpBridge:
                     "required": ["verb"],
                 },
             },
+            {
+                "name": "hagibis_swarm_orchestrate",
+                "description": (
+                    "Hermes-style decentralized cognitive swarm task decomposition & PID-governed "
+                    "token budget regulation streaming telemetry into OpenTelemetry."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "goal": {"type": "string"},
+                        "cpu_temp_c": {"type": "number", "default": 56.0},
+                        "npu_util_pct": {"type": "number", "default": 35.0},
+                        "mem_psi_pct": {"type": "number", "default": 2.0},
+                        "base_token_budget": {"type": "integer", "default": 16000},
+                        "granted_capabilities": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["goal"],
+                },
+            },
+            {
+                "name": "hagibis_web_crawler_extract",
+                "description": (
+                    "OpenClaw-style sandboxed DOM extraction, visual grounding, selector healing, "
+                    "and zero-copy Mojo-verified HGBF FlatBuffer streaming with anti-bot challenge halting."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string"},
+                        "html": {"type": "string"},
+                        "expected_selectors": {"type": "array", "items": {"type": "string"}},
+                        "granted_capabilities": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["url", "html"],
+                },
+            },
         ]
         if self.external_orchestrator is not None:
             for schema in self.external_orchestrator.registry.to_llm_tool_use_schemas():
@@ -504,6 +540,22 @@ class AntigravityHagibisMcpBridge:
             return self.dispatch_hgb_cli(
                 verb=str(arguments.get("verb") or ""),
                 granted_capabilities=arguments.get("granted_capabilities") or ("cli:dispatch",),
+            )
+        if tool_name == "hagibis_swarm_orchestrate":
+            return self.orchestrate_swarm_goal(
+                goal=str(arguments.get("goal") or ""),
+                cpu_temp_c=float(arguments.get("cpu_temp_c", 56.0)),
+                npu_util_pct=float(arguments.get("npu_util_pct", 35.0)),
+                mem_psi_pct=float(arguments.get("mem_psi_pct", 2.0)),
+                base_token_budget=int(arguments.get("base_token_budget", 16000)),
+                granted_capabilities=arguments.get("granted_capabilities") or ("swarm:orchestrate",),
+            )
+        if tool_name == "hagibis_web_crawler_extract":
+            return self.extract_web_crawler_dom(
+                url=str(arguments.get("url") or ""),
+                html=str(arguments.get("html") or ""),
+                expected_selectors=list(arguments.get("expected_selectors") or []),
+                granted_capabilities=arguments.get("granted_capabilities") or ("browser:extract",),
             )
         if self.external_orchestrator is not None:
             return self.external_orchestrator.invoke_skill_tool(
@@ -851,6 +903,97 @@ class AntigravityHagibisMcpBridge:
                 )
         except OSError:
             pass
+
+    def orchestrate_swarm_goal(
+        self,
+        *,
+        goal: str,
+        cpu_temp_c: float = 56.0,
+        npu_util_pct: float = 35.0,
+        mem_psi_pct: float = 2.0,
+        base_token_budget: int = 16000,
+        granted_capabilities: Iterable[str] = ("swarm:orchestrate",),
+    ) -> Dict[str, Any]:
+        """Decomposes a goal across Hermes cognitive roles with Mojo PID-governed budgets."""
+        enforce_agent_capability(granted_capabilities, "swarm:orchestrate", sandbox_tier="ebpf_shm")
+        t0 = time.perf_counter()
+        decision = self.governor.evaluate_and_record(
+            duration_ms=max(1.0, npu_util_pct * 0.8),
+            failed=False,
+            cpu_load_pct=min(100.0, max(5.0, npu_util_pct)),
+            mem_psi_pct=mem_psi_pct,
+            thermal_c=cpu_temp_c,
+            syscall_anomaly_ratio=0.0,
+        )
+        lower = goal.lower()
+        roles = ["planner"]
+        if any(k in lower for k in ("browse", "scrape", "dom", "web", "url")):
+            roles.append("browser_agent")
+        roles.extend(["executor", "verifier", "reflection_guard"])
+        scale = max(0.15, min(1.0, 1.0 - max(0.0, decision.pid_output) / 10.0 * 0.85))
+        eff_budget = max(512, int(round(max(512, base_token_budget) * scale)))
+        per_task = max(128, eff_budget // len(roles))
+        tasks = [
+            {"task_id": f"task-{i + 1}-{r}", "role": r, "token_budget": per_task}
+            for i, r in enumerate(roles)
+        ]
+        duration_ms = (time.perf_counter() - t0) * 1000.0
+        result = {
+            "goal": goal[:256],
+            "tasks": tasks,
+            "regulated_token_budget": eff_budget,
+            "throttled": scale < 0.9,
+            "pid_output": decision.pid_output,
+            "mojo_accelerated": decision.mojo_accelerated,
+            "duration_ms": round(duration_ms, 3),
+        }
+        self._publish_and_record(
+            topic="antigravity.swarm.orchestrate",
+            operation="swarm_orchestrate",
+            entity_id=f"swarm-{self._next_seq()}",
+            status_ok=True,
+            duration_ms=duration_ms,
+            payload=result,
+        )
+        return result
+
+    def extract_web_crawler_dom(
+        self,
+        *,
+        url: str,
+        html: str,
+        expected_selectors: Sequence[str] = (),
+        granted_capabilities: Iterable[str] = ("browser:extract",),
+    ) -> Dict[str, Any]:
+        """Executes OpenClaw DOM grounding, selector healing & Mojo HGBF verification."""
+        enforce_agent_capability(granted_capabilities, "browser:extract", sandbox_tier="wasm")
+        from integrations.web_crawler_agent import OpenClawWebCrawlerAgent
+
+        agent = OpenClawWebCrawlerAgent(min_host_interval_s=0.0)
+        res = agent.process_html_snapshot(
+            url, html, expected_selectors=list(expected_selectors), fail_on_challenge=False
+        )
+        payload = {
+            "url": res.url,
+            "title": res.title,
+            "elements_count": len(res.elements),
+            "grounded_count": len(res.grounded_elements),
+            "healed_selectors": res.healed_selectors,
+            "flatbuf_verified_by_mojo": res.flatbuf_verified_by_mojo,
+            "flatbuf_elem_count": res.flatbuf_elem_count,
+            "blocked_by_challenge": res.blocked_by_challenge,
+            "challenge_reason": res.challenge_reason,
+            "elapsed_ms": round(res.elapsed_ms, 3),
+        }
+        self._publish_and_record(
+            topic="antigravity.web_crawler.extract",
+            operation="web_crawler_extract",
+            entity_id=f"web-{self._next_seq()}",
+            status_ok=not res.blocked_by_challenge,
+            duration_ms=res.elapsed_ms,
+            payload=payload,
+        )
+        return payload
 
     def dispatch_hgb_cli(
         self,

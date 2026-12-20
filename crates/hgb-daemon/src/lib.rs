@@ -1,4 +1,5 @@
 pub mod server;
+pub mod swarm_orchestrator;
 pub mod ambient_service;
 pub mod cockpit_wasm_host;
 pub mod standardized_mcp_server;
