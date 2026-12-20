@@ -43,6 +43,7 @@ EVENT_ERP_INTEGRATION = "erp_integration_event"
 EVENT_SECURITY_INCIDENT = "security_incident_event"
 EVENT_AGENT_LIFECYCLE = "agent_lifecycle_event"
 EVENT_AI_INFERENCE = "ai_inference_event"
+EVENT_VISUAL_TELEMETRY = "visual_telemetry_event"
 VALID_EVENT_TYPES = (
     EVENT_NODE_HEALTH,
     EVENT_CANARY_ROLLBACK,
@@ -53,6 +54,7 @@ VALID_EVENT_TYPES = (
     EVENT_SECURITY_INCIDENT,
     EVENT_AGENT_LIFECYCLE,
     EVENT_AI_INFERENCE,
+    EVENT_VISUAL_TELEMETRY,
 )
 
 
@@ -1700,6 +1702,103 @@ def build_security_incident_event(
     doc["timestamp"] = doc["timestamp_iso"]
     doc["unix_ms"] = doc["timestamp_unix_ms"]
     return doc
+
+
+def build_visual_telemetry_event(
+    *,
+    image_bytes: bytes,
+    source: str = "openclaw_headless",
+    mime_type: str = "image/png",
+    width: int = 1280,
+    height: int = 720,
+    ui_error_detected: bool = False,
+    detected_error_labels: Optional[List[str]] = None,
+    summary: Optional[str] = None,
+    include_thumbnail_b64: bool = False,
+    max_thumbnail_bytes: int = 65_536,
+    traceparent: Optional[str] = None,
+    collector: Optional[OtelHardwareCollector] = None,
+) -> OtelSinkEvent:
+    """Ingests a UI screenshot/visual error state alongside live hardware telemetry into an OTel event."""
+    import base64
+    import hashlib
+
+    coll = collector or _get_default_collector()
+    hw = coll.collect_hardware_sample(include_hgbd=False)
+    iso, now_ms, now_ns = _utc_now_parts()
+    digest = hashlib.sha256(image_bytes).hexdigest()
+    frame_id = f"vis-{digest[:12]}"
+    thumb: Optional[str] = None
+    if include_thumbnail_b64 and len(image_bytes) <= max_thumbnail_bytes:
+        thumb = base64.b64encode(image_bytes).decode("ascii")
+    dominant_luma = round(sum(image_bytes[:256]) / max(1, len(image_bytes[:256])) / 255.0, 4)
+
+    frame = VisualTelemetryFrame(
+        frame_id=frame_id,
+        source=source,
+        mime_type=mime_type,
+        width=max(1, int(width)),
+        height=max(1, int(height)),
+        sha256=digest,
+        byte_size=len(image_bytes),
+        ui_error_detected=bool(ui_error_detected),
+        detected_error_labels=list(detected_error_labels or []),
+        dominant_luma=dominant_luma,
+        thumbnail_b64=thumb,
+    )
+    trace_id = _new_trace_id()
+    span_id = _new_span_id()
+    eff_tp = traceparent or f"00-{trace_id}-{span_id}-01"
+    severity = "WARN" if ui_error_detected else "INFO"
+    eff_summary = summary or (
+        f"Visual telemetry frame {frame_id} from {source} "
+        f"({frame.width}x{frame.height}, ui_error={ui_error_detected})"
+    )
+    return OtelSinkEvent(
+        event_id=f"evt-{uuid.uuid4().hex[:12]}",
+        event_type=EVENT_VISUAL_TELEMETRY,
+        tenant_id=coll.config.tenant_id,
+        node_id=coll.config.node_id,
+        severity=severity,
+        timestamp_iso=iso,
+        timestamp_unix_ms=now_ms,
+        timestamp_unix_nano=now_ns,
+        trace_id=trace_id,
+        span_id=span_id,
+        traceparent=eff_tp,
+        summary=eff_summary,
+        hardware_sample=hw,
+        attributes={
+            "visual.frame_id": frame.frame_id,
+            "visual.source": frame.source,
+            "visual.mime_type": frame.mime_type,
+            "visual.width": frame.width,
+            "visual.height": frame.height,
+            "visual.sha256": frame.sha256,
+            "visual.byte_size": frame.byte_size,
+            "visual.ui_error_detected": frame.ui_error_detected,
+            "visual.detected_error_labels": ",".join(frame.detected_error_labels),
+            "visual.dominant_luma": frame.dominant_luma,
+            **({"visual.thumbnail_b64": frame.thumbnail_b64} if frame.thumbnail_b64 else {}),
+        },
+    )
+
+
+@dataclass
+class VisualTelemetryFrame:
+    """Multi-modal UI screenshot & visual error-state telemetry attachment."""
+
+    frame_id: str
+    source: str
+    mime_type: str
+    width: int
+    height: int
+    sha256: str
+    byte_size: int
+    ui_error_detected: bool = False
+    detected_error_labels: List[str] = field(default_factory=list)
+    dominant_luma: float = 0.0
+    thumbnail_b64: Optional[str] = None
 
 
 class AdaptiveTelemetrySampler:

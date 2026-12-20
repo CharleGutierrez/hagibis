@@ -4,6 +4,7 @@
 //! and live OpenTelemetry metrics.
 
 pub mod anomaly_monitor;
+pub mod hermes_reflection;
 pub mod ast_patcher;
 pub mod slm_synthesis_pipeline;
 pub mod sandbox_verifier;

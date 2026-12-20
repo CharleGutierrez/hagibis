@@ -1,4 +1,5 @@
 pub mod auto_spec;
+pub mod openclaw_browser;
 pub mod browser_snoop;
 pub mod checkpoint;
 pub mod chrono_warp;
