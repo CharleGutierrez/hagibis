@@ -174,6 +174,19 @@ impl DesktopIdeLauncher {
             cmd.arg(format!("--user-data-dir={}", prof.display()));
         }
 
+        // Ensure Chromium locates system fontconfig and does not spam terminal stderr/stdout
+        if std::env::var_os("FONTCONFIG_FILE").is_none()
+            && Path::new("/etc/fonts/fonts.conf").exists()
+        {
+            cmd.env("FONTCONFIG_FILE", "/etc/fonts/fonts.conf");
+        }
+        if std::env::var_os("FONTCONFIG_PATH").is_none() && Path::new("/etc/fonts").is_dir() {
+            cmd.env("FONTCONFIG_PATH", "/etc/fonts");
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+
         cmd.spawn().map_err(|e| {
             io::Error::new(
                 e.kind(),

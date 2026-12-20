@@ -4121,10 +4121,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         return state.run_interactive().await.map_err(|e| Box::new(e) as Box<dyn std::error::Error>);
     }
 
-    if let Commands::Ide { path, pwa, web, port, no_open, token, generate_token } = command {
-        if pwa && web {
-            eprintln!("Note: both --pwa and --web specified; serving unified PWA Studio.");
-        }
+    if let Commands::Ide { path, pwa: _, web: _, port, no_open, token, generate_token } = command {
         let target_dir = path
             .as_ref()
             .map(|p| {
@@ -4173,6 +4170,14 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         println!("Press Ctrl+C to terminate the PWA Studio server.");
 
         if !no_open {
+            // Briefly wait until the local HTTP listener is accepting connections before launching browser
+            for _ in 0..20 {
+                if desktop_ide::DesktopIdeLauncher::probe_server_reachable(port) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+
             // Attempt to launch in dedicated standalone desktop PWA window via Chromium --app flag
             let app_arg = format!("--app={}", url);
             let chromium_bins = [
@@ -4185,7 +4190,23 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             ];
             let mut launched_standalone = false;
             for bin in &chromium_bins {
-                if let Ok(child) = std::process::Command::new(bin).arg(&app_arg).spawn() {
+                let mut cmd = std::process::Command::new(bin);
+                cmd.arg(&app_arg)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                // Ensure Chromium locates system fontconfig when launched from minimal/sandboxed shells
+                if std::env::var_os("FONTCONFIG_FILE").is_none()
+                    && std::path::Path::new("/etc/fonts/fonts.conf").exists()
+                {
+                    cmd.env("FONTCONFIG_FILE", "/etc/fonts/fonts.conf");
+                }
+                if std::env::var_os("FONTCONFIG_PATH").is_none()
+                    && std::path::Path::new("/etc/fonts").is_dir()
+                {
+                    cmd.env("FONTCONFIG_PATH", "/etc/fonts");
+                }
+                if let Ok(child) = cmd.spawn() {
                     let _ = child;
                     launched_standalone = true;
                     break;
@@ -4193,8 +4214,19 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             if !launched_standalone {
-                if std::process::Command::new("xdg-open").arg(&url).spawn().is_err() {
-                    let _ = std::process::Command::new("firefox").arg("--new-window").arg(&url).spawn();
+                let mut fb = std::process::Command::new("xdg-open");
+                fb.arg(&url)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                if fb.spawn().is_err() {
+                    let _ = std::process::Command::new("firefox")
+                        .arg("--new-window")
+                        .arg(&url)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
                 }
             }
         }
