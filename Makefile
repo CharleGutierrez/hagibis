@@ -103,7 +103,7 @@ execve-shim: scripts/execve_shim.so
 scripts/execve_shim.so: scripts/execve_shim.c
 	@echo "[Security] Compiling scripts/execve_shim.so..."
 	@if command -v zig >/dev/null 2>&1; then \
-		zig cc -target x86_64-linux-gnu -shared -fPIC -O2 -Wall -Wextra -Werror $< -o $@ -ldl -lpthread; \
+		zig cc -target x86_64-linux-gnu -shared -fPIC -O2 -D_FORTIFY_SOURCE=3 -fstack-protector-strong -fno-strict-overflow -Wall -Wextra -Werror $< -o $@ -ldl -lpthread; \
 	else \
 		$(CC) -shared -fPIC -O2 -Wall -Wextra -Werror $< -o $@ -ldl -lpthread; \
 	fi

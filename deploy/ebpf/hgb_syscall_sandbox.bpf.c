@@ -312,6 +312,19 @@ static __always_inline int resolve_effective_policy(
 
     __u64 cg_id = hgb_bpf_get_current_cgroup_id();
     struct hgb_tenant_cgroup_rule *cg_rule = hgb_bpf_map_lookup_elem(&hgb_sandboxed_cgroups, &cg_id);
+    if (global_pol == (void *)0 && cg_rule == (void *)0) {
+        /* FAIL-CLOSED: missing/unloaded global policy map defaults to strict confinement
+         * (audit+SIGKILL for dangerous syscalls + IMDS SSRF block), never unconstrained allow. */
+        out->enforce_mode = HGB_POLICY_ENFORCE_KILL;
+        out->deny_imds_ssrf = 1;
+        out->deny_ptrace = 1;
+        out->deny_priv_mounts = 1;
+        out->deny_kernel_mod = 1;
+        out->audit_all_exec = 1;
+        out->dynamic_map_only = 0;
+        out->edge_case_audit_only = 0;
+        return 1;
+    }
     if (cg_rule != (void *)0) {
         if (cg_rule->enforce_mode > out->enforce_mode) {
             out->enforce_mode = cg_rule->enforce_mode;

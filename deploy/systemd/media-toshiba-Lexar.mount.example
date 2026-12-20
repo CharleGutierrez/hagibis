@@ -1,0 +1,15 @@
+# Reference systemd automount unit for the external Lexar USB volume
+# Install with: sudo cp deploy/systemd/media-toshiba-Lexar.mount.example /etc/systemd/system/media-toshiba-Lexar.mount
+# (Or add these Options to your /etc/fstab entry.)
+[Unit]
+Description=Hagibis External Lexar USB Storage (Fault-Tolerant Automount)
+
+[Mount]
+What=/dev/disk/by-label/Lexar
+Where=/media/toshiba/Lexar
+Type=vfat
+Options=x-systemd.automount,x-systemd.device-timeout=5s,nofail,noatime,nodiratime,uid=1000,gid=1000,fmask=0022,dmask=0022
+TimeoutSec=5s
+
+[Install]
+WantedBy=multi-user.target

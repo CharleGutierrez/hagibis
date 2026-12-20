@@ -339,6 +339,88 @@ class RaftQuorumCoordinator:
             return term == self.current_term and len(self._acked) >= self.quorum_size
 
 
+class BusAtomicStateStore:
+    """ACID SQLite WAL commit ledger with BLAKE2b hash-chaining for distributed bus events."""
+
+    def __init__(self, db_path: Path | str = ":memory:") -> None:
+        import sqlite3
+
+        self._db_path = str(db_path)
+        if self._db_path != ":memory:":
+            Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=FULL;")
+        self._conn.execute("PRAGMA busy_timeout=5000;")
+        self._lock = threading.RLock()
+        self._last_hash = "0" * 64
+        with self._conn:
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS bus_commit_ledger (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id TEXT NOT NULL UNIQUE,
+                    topic TEXT NOT NULL,
+                    vector_clock_json TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    prev_hash TEXT NOT NULL,
+                    entry_hash TEXT NOT NULL,
+                    ts_ns INTEGER NOT NULL
+                )
+                """
+            )
+            row = self._conn.execute(
+                "SELECT entry_hash FROM bus_commit_ledger ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+            if row:
+                self._last_hash = str(row[0])
+
+    def commit_event(self, event: "EnterpriseBusEvent") -> str:
+        vc_json = json.dumps(event.vector_clock, sort_keys=True)
+        p_json = json.dumps(event.payload, sort_keys=True, default=str)
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT entry_hash FROM bus_commit_ledger WHERE event_id = ?",
+                (event.event_id,),
+            ).fetchone()
+            if existing:
+                return str(existing[0])
+            material = f"{self._last_hash}|{event.event_id}|{event.topic}|{vc_json}|{p_json}"
+            entry_hash = hashlib.blake2b(material.encode("utf-8"), digest_size=32).hexdigest()
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO bus_commit_ledger
+                        (event_id, topic, vector_clock_json, payload_json, prev_hash, entry_hash, ts_ns)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (event.event_id, event.topic, vc_json, p_json, self._last_hash, entry_hash, event.ts_ns),
+                )
+            self._last_hash = entry_hash
+            return entry_hash
+
+    def verify_chain(self) -> Dict[str, Any]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT event_id, topic, vector_clock_json, payload_json, prev_hash, entry_hash "
+                "FROM bus_commit_ledger ORDER BY seq ASC"
+            ).fetchall()
+        expected_prev = "0" * 64
+        for ev_id, topic, vc_json, p_json, prev_hash, entry_hash in rows:
+            if prev_hash != expected_prev:
+                return {"ok": False, "entries": len(rows), "broken_at": ev_id}
+            material = f"{prev_hash}|{ev_id}|{topic}|{vc_json}|{p_json}"
+            recomputed = hashlib.blake2b(material.encode("utf-8"), digest_size=32).hexdigest()
+            if recomputed != entry_hash:
+                return {"ok": False, "entries": len(rows), "broken_at": ev_id}
+            expected_prev = entry_hash
+        return {"ok": True, "entries": len(rows), "head_hash": expected_prev}
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+
 @dataclass
 class EnterpriseBusEvent:
     topic: str
@@ -412,6 +494,7 @@ class UnifiedEnterpriseEventBus:
         self.node_id = socket.gethostname()
         self.vector_clock = CausalVectorClock()
         self.quorum_guard = RaftQuorumCoordinator(node_id=self.node_id, total_voters=3, initial_term=1)
+        self.state_store = BusAtomicStateStore()
         self._lock = threading.Lock()
         self._subscribers: List[tuple[str, Callable[[EnterpriseBusEvent], Any]]] = []
         self._history: List[EnterpriseBusEvent] = []
@@ -469,6 +552,7 @@ class UnifiedEnterpriseEventBus:
         if event.vector_clock:
             self.vector_clock.merge(event.vector_clock)
         event.vector_clock = self.vector_clock.tick(event.node_id or self.node_id)
+        self.state_store.commit_event(event)
         """Publishes an event synchronously from thread/sync code paths."""
         with self._lock:
             self._history.append(event)

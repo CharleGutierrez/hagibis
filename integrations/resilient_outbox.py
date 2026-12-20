@@ -249,6 +249,7 @@ class PersistentTransactionalOutbox:
         disk_spill_dir: Optional[Path | str] = None,
         max_disk_spill_bytes: int = 67_108_864,
         fsync_timeout_secs: float = 0.5,
+        strict_acid: bool = True,
     ) -> None:
         self.sqlite_path = Path(sqlite_path)
         self.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
@@ -279,7 +280,7 @@ class PersistentTransactionalOutbox:
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self.sqlite_path), check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL;")
-        self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._conn.execute(f"PRAGMA synchronous={'FULL' if strict_acid else 'NORMAL'};")
         self._conn.execute("PRAGMA busy_timeout=5000;")
         self._conn.executescript(
             """
@@ -328,9 +329,33 @@ class PersistentTransactionalOutbox:
                 self.event_bus_path.replace(rotated)
         except OSError:
             pass
-        line = json.dumps(record, sort_keys=True, default=str)
+        raw = json.dumps(record, sort_keys=True, default=str)
+        checksum = hashlib.blake2b(raw.encode("utf-8"), digest_size=16).hexdigest()
+        envelope = json.dumps({"checksum_blake2b": checksum, "record": record}, sort_keys=True, default=str)
         with self.event_bus_path.open("a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
+            fh.write(envelope + "\n")
+
+    def verify_event_log_integrity(self) -> Dict[str, Any]:
+        """Verifies BLAKE2b checksums across the append-only event log."""
+        if self.event_bus_path is None or not self.event_bus_path.is_file():
+            return {"ok": True, "checked": 0, "corrupted": 0}
+        checked = 0
+        corrupted = 0
+        with self._lock:
+            for line in self.event_bus_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                checked += 1
+                try:
+                    env = json.loads(line)
+                    if "checksum_blake2b" in env and "record" in env:
+                        raw = json.dumps(env["record"], sort_keys=True, default=str)
+                        expected = hashlib.blake2b(raw.encode("utf-8"), digest_size=16).hexdigest()
+                        if env["checksum_blake2b"] != expected:
+                            corrupted += 1
+                except Exception:
+                    corrupted += 1
+        return {"ok": corrupted == 0, "checked": checked, "corrupted": corrupted}
 
     def _drain_ring(self) -> None:
         if self.ring is None:

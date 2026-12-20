@@ -21,6 +21,9 @@ Environment=RUST_LOG=info
 Environment=LD_LIBRARY_PATH=/home/toshiba/.local/lib:/var/tmp/hagibis-lexar-target/release
 Environment=CARGO_TARGET_DIR=/var/tmp/hagibis-lexar-target
 Environment=HGB_OTEL_SINK=/tmp/hgb_otel_events.jsonl
+Environment=HGB_EBPF_FAIL_CLOSED=1
+Environment=HGB_EBPF_SANDBOX_OBJ=/media/toshiba/Lexar/hagibis/deploy/ebpf/hgb_syscall_sandbox.bpf.o
+ExecStartPre=/usr/bin/test -r /media/toshiba/Lexar/hagibis/deploy/ebpf/hgb_syscall_sandbox.bpf.o
 ExecStart=/home/toshiba/.cargo/bin/hgbd --ambient
 Restart=always
 RestartSec=5

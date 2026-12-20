@@ -239,6 +239,25 @@ HGB_EXPORT int32_t hgb_mojo_pid_set_filter(
     return 0;
 }
 
+/* Safe, bounds-checked, alignment-independent readers eliminating raw pointer casts */
+static inline int32_t hgb_safe_read_u32_le(const uint8_t* base, size_t total_len, size_t offset, uint32_t* out) {
+    if (!base || !out || offset > total_len || (total_len - offset) < sizeof(uint32_t)) {
+        return -1;
+    }
+    memcpy(out, base + offset, sizeof(uint32_t));
+    return 0;
+}
+
+static inline int32_t hgb_safe_read_u64_le(const uint8_t* base, size_t total_len, size_t offset, uint64_t* out) {
+    if (!base || !out || offset > total_len || (total_len - offset) < sizeof(uint64_t)) {
+        return -1;
+    }
+    memcpy(out, base + offset, sizeof(uint64_t));
+    return 0;
+}
+
+static _Atomic uint64_t g_tracked_view_generation = 1;
+
 HGB_EXPORT int32_t hgb_mojo_spsc_ring_drain(const char* shm_path, intptr_t max_records) {
     if (!shm_path || max_records <= 0) {
         return max_records <= 0 ? 0 : -1;
@@ -259,14 +278,18 @@ HGB_EXPORT int32_t hgb_mojo_spsc_ring_drain(const char* shm_path, intptr_t max_r
     if (addr == MAP_FAILED) {
         return -3;
     }
-    uint64_t magic = *(const uint64_t*)((const uint8_t*)addr + 0);
-    if (magic != UINT64_C(0x5350534352494E47)) { /* "SPSCRING" */
+    const uint8_t* bytes = (const uint8_t*)addr;
+    uint64_t magic = 0;
+    uint32_t slot_sz = 0;
+    uint32_t cap = 0;
+    if (hgb_safe_read_u64_le(bytes, map_sz, 0, &magic) != 0 ||
+        magic != UINT64_C(0x5350534352494E47)) { /* "SPSCRING" */
         munmap(addr, map_sz);
         return -4;
     }
-    uint32_t slot_sz = *(const uint32_t*)((const uint8_t*)addr + 12);
-    uint32_t cap = *(const uint32_t*)((const uint8_t*)addr + 16);
-    if (cap == 0 || cap > (UINT32_C(1) << 24) || (cap & (cap - 1)) != 0) {
+    if (hgb_safe_read_u32_le(bytes, map_sz, 12, &slot_sz) != 0 ||
+        hgb_safe_read_u32_le(bytes, map_sz, 16, &cap) != 0 ||
+        cap == 0 || cap > (UINT32_C(1) << 24) || (cap & (cap - 1)) != 0) {
         munmap(addr, map_sz);
         return -5;
     }
@@ -276,6 +299,10 @@ HGB_EXPORT int32_t hgb_mojo_spsc_ring_drain(const char* shm_path, intptr_t max_r
             munmap(addr, map_sz);
             return -5;
         }
+    }
+    if (map_sz < 136u) {
+        munmap(addr, map_sz);
+        return -5;
     }
     _Atomic uint64_t* head_ptr = (_Atomic uint64_t*)((uint8_t*)addr + 64);
     _Atomic uint64_t* tail_ptr = (_Atomic uint64_t*)((uint8_t*)addr + 128);
@@ -1058,4 +1085,41 @@ HGB_EXPORT int32_t hgb_mojo_neural_causal_homeostatic_step_bounded(
         *out_preempt_level = lvl;
     }
     return lvl >= 0 ? 0 : lvl;
+}
+
+HGB_EXPORT int32_t hgb_mojo_acquire_tracked_pid_view(HgbTrackedView* out_view) {
+    if (!out_view) {
+        return -1;
+    }
+    int32_t rc = hgb_mojo_pid_bind_shm_bounded(&out_view->span);
+    if (rc != 0) {
+        out_view->active = 0u;
+        out_view->generation = 0u;
+        return rc;
+    }
+    out_view->generation = atomic_fetch_add_explicit(&g_tracked_view_generation, 1u, memory_order_acq_rel);
+    out_view->active = 1u;
+    out_view->reserved = 0u;
+    return 0;
+}
+
+HGB_EXPORT int32_t hgb_mojo_validate_tracked_view(const HgbTrackedView* view, size_t min_len) {
+    if (!view || view->active != 1u || view->generation == 0u) {
+        return -30;
+    }
+    if (view->generation >= atomic_load_explicit(&g_tracked_view_generation, memory_order_acquire)) {
+        return -31;
+    }
+    return hgb_mojo_validate_mut_byte_span(&view->span, min_len, (uint32_t)_Alignof(double));
+}
+
+HGB_EXPORT int32_t hgb_mojo_release_tracked_view(HgbTrackedView* view) {
+    if (!view || view->active != 1u) {
+        return -30;
+    }
+    view->span.ptr = NULL;
+    view->span.len = 0u;
+    view->active = 0u;
+    view->generation = 0u;
+    return 0;
 }

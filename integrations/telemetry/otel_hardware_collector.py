@@ -1870,6 +1870,101 @@ def build_web_crawler_event(
     )
 
 
+class AsyncWriteBackCache:
+    """Asynchronous local NVMe/RAMFS write-back cache preventing USB/Lexar I/O starvation.
+
+    Accepts high-frequency telemetry JSONL records into a local fast staging directory
+    and periodically flushes them asynchronously with BLAKE2b integrity metadata to the
+    target external volume without stalling producers.
+    """
+
+    def __init__(
+        self,
+        *,
+        local_stage_dir: Path | str,
+        external_target_path: Optional[Path | str] = None,
+        sync_interval_s: float = 30.0,
+        max_stage_bytes: int = 33_554_432,
+    ) -> None:
+        self.local_stage_dir = Path(local_stage_dir)
+        self.local_stage_dir.mkdir(parents=True, exist_ok=True)
+        self.stage_file = self.local_stage_dir / "telemetry_writeback.jsonl"
+        self.external_target_path = Path(external_target_path) if external_target_path else None
+        self.sync_interval_s = max(0.05, float(sync_interval_s))
+        self.max_stage_bytes = max(4096, int(max_stage_bytes))
+        self._lock = threading.Lock()
+        self._staged_count = 0
+        self._flushed_count = 0
+        self._last_sync_error: Optional[str] = None
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def stage_record(self, record: Dict[str, Any]) -> bool:
+        import hashlib
+
+        body = json.dumps(record, sort_keys=True, default=str)
+        digest = hashlib.blake2b(body.encode("utf-8"), digest_size=16).hexdigest()
+        line = json.dumps({"blake2b_16": digest, "record": record}, sort_keys=True, default=str) + "\n"
+        encoded = line.encode("utf-8")
+        with self._lock:
+            cur_sz = self.stage_file.stat().st_size if self.stage_file.exists() else 0
+            if cur_sz + len(encoded) > self.max_stage_bytes:
+                return False
+            with self.stage_file.open("a", encoding="utf-8", buffering=65536) as fh:
+                fh.write(line)
+            self._staged_count += 1
+            return True
+
+    def sync_to_external(self) -> int:
+        if self.external_target_path is None:
+            return 0
+        with self._lock:
+            if not self.stage_file.exists():
+                return 0
+            pending = self.stage_file.read_text(encoding="utf-8")
+            lines = [ln for ln in pending.splitlines() if ln.strip()]
+            if not lines:
+                return 0
+            try:
+                self.external_target_path.parent.mkdir(parents=True, exist_ok=True)
+                with self.external_target_path.open("a", encoding="utf-8", buffering=65536) as fh:
+                    fh.write("\n".join(lines) + "\n")
+                    fh.flush()
+                self.stage_file.unlink(missing_ok=True)
+                self._flushed_count += len(lines)
+                self._last_sync_error = None
+                return len(lines)
+            except OSError as exc:
+                self._last_sync_error = str(exc)
+                return 0
+
+    def start_background_sync(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+
+        def _loop() -> None:
+            while not self._stop.wait(timeout=self.sync_interval_s):
+                self.sync_to_external()
+
+        self._thread = threading.Thread(target=_loop, name="hgb-wb-sync", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+    def stats(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "staged_count": self._staged_count,
+                "flushed_count": self._flushed_count,
+                "stage_bytes": self.stage_file.stat().st_size if self.stage_file.exists() else 0,
+                "last_sync_error": self._last_sync_error,
+            }
+
+
 @dataclass
 class VisualTelemetryFrame:
     """Multi-modal UI screenshot & visual error-state telemetry attachment."""

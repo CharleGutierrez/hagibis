@@ -895,6 +895,18 @@ HGB_EXPORT int32_t hgb_mojo_neural_causal_homeostatic_step_bounded(
     int32_t* out_preempt_level
 );
 
+/* Lifetime-tracked bounded view preventing use-after-release across C/Rust/Mojo borders */
+typedef struct HgbTrackedView {
+    HgbMutByteSpan span;
+    uint64_t generation;
+    uint32_t active;
+    uint32_t reserved;
+} HgbTrackedView;
+
+HGB_EXPORT int32_t hgb_mojo_acquire_tracked_pid_view(HgbTrackedView* out_view);
+HGB_EXPORT int32_t hgb_mojo_validate_tracked_view(const HgbTrackedView* view, size_t min_len);
+HGB_EXPORT int32_t hgb_mojo_release_tracked_view(HgbTrackedView* view);
+
 /* ---------- Power Automate & Oracle APEX Bridge (`libhgb_mojo_power_apex.so`) */
 HGB_EXPORT double hgb_mojo_apex_fibonacci_backoff_ms(
     int32_t attempt,
