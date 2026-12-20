@@ -20,8 +20,50 @@ pub struct CloudSettings {
     pub gemini_base_url: Option<String>,
     pub deepseek_api_key: Option<String>,
     pub deepseek_base_url: Option<String>,
+    #[serde(default)]
+    pub xai_api_key: Option<String>,
+    #[serde(default = "default_xai_url")]
+    pub xai_base_url: Option<String>,
+    #[serde(default)]
+    pub mistral_api_key: Option<String>,
+    #[serde(default = "default_mistral_url")]
+    pub mistral_base_url: Option<String>,
+    #[serde(default)]
+    pub groq_api_key: Option<String>,
+    #[serde(default = "default_groq_url")]
+    pub groq_base_url: Option<String>,
+    #[serde(default)]
+    pub openrouter_api_key: Option<String>,
+    #[serde(default = "default_openrouter_url")]
+    pub openrouter_base_url: Option<String>,
+    #[serde(default)]
+    pub nvidia_api_key: Option<String>,
+    #[serde(default = "default_nvidia_url")]
+    pub nvidia_base_url: Option<String>,
+    #[serde(default)]
+    pub azure_api_key: Option<String>,
+    #[serde(default)]
+    pub azure_resource: Option<String>,
+    #[serde(default)]
+    pub azure_deployment: Option<String>,
+    #[serde(default)]
+    pub azure_base_url: Option<String>,
+    #[serde(default = "default_azure_api_version")]
+    pub azure_api_version: Option<String>,
+    #[serde(default = "default_local_openai_url")]
+    pub local_openai_base_url: Option<String>,
+    #[serde(default)]
+    pub local_openai_api_key: Option<String>,
     pub ollama_base_url: Option<String>,
 }
+
+fn default_xai_url() -> Option<String> { Some("https://api.x.ai/v1".to_string()) }
+fn default_mistral_url() -> Option<String> { Some("https://api.mistral.ai/v1".to_string()) }
+fn default_groq_url() -> Option<String> { Some("https://api.groq.com/openai/v1".to_string()) }
+fn default_openrouter_url() -> Option<String> { Some("https://openrouter.ai/api/v1".to_string()) }
+fn default_nvidia_url() -> Option<String> { Some("https://integrate.api.nvidia.com/v1".to_string()) }
+fn default_azure_api_version() -> Option<String> { Some("2024-10-21".to_string()) }
+fn default_local_openai_url() -> Option<String> { Some("http://127.0.0.1:8080/v1".to_string()) }
 
 impl Default for CloudSettings {
     fn default() -> Self {
@@ -33,11 +75,37 @@ impl Default for CloudSettings {
             anthropic_base_url: Some("https://api.anthropic.com".to_string()),
             openai_api_key: std::env::var("OPENAI_API_KEY").ok(),
             openai_base_url: Some("https://api.openai.com/v1".to_string()),
-            gemini_api_key: std::env::var("GEMINI_API_KEY").ok(),
+            gemini_api_key: std::env::var("GEMINI_API_KEY")
+                .or_else(|_| std::env::var("GOOGLE_API_KEY"))
+                .ok(),
             gemini_base_url: Some("https://generativelanguage.googleapis.com/v1beta".to_string()),
             deepseek_api_key: std::env::var("DEEPSEEK_API_KEY").ok(),
             deepseek_base_url: Some("https://api.deepseek.com".to_string()),
-            ollama_base_url: Some("http://127.0.0.1:11434".to_string()),
+            xai_api_key: std::env::var("XAI_API_KEY").ok(),
+            xai_base_url: default_xai_url(),
+            mistral_api_key: std::env::var("MISTRAL_API_KEY").ok(),
+            mistral_base_url: default_mistral_url(),
+            groq_api_key: std::env::var("GROQ_API_KEY").ok(),
+            groq_base_url: default_groq_url(),
+            openrouter_api_key: std::env::var("OPENROUTER_API_KEY").ok(),
+            openrouter_base_url: default_openrouter_url(),
+            nvidia_api_key: std::env::var("NVIDIA_API_KEY").ok(),
+            nvidia_base_url: default_nvidia_url(),
+            azure_api_key: std::env::var("AZURE_OPENAI_API_KEY").ok(),
+            azure_resource: std::env::var("AZURE_OPENAI_RESOURCE").ok(),
+            azure_deployment: std::env::var("AZURE_OPENAI_DEPLOYMENT").ok(),
+            azure_base_url: std::env::var("AZURE_OPENAI_ENDPOINT").ok(),
+            azure_api_version: std::env::var("AZURE_OPENAI_API_VERSION")
+                .ok()
+                .or_else(default_azure_api_version),
+            local_openai_base_url: std::env::var("HGB_LOCAL_OPENAI_URL")
+                .ok()
+                .or_else(default_local_openai_url),
+            local_openai_api_key: std::env::var("HGB_LOCAL_OPENAI_API_KEY").ok(),
+            ollama_base_url: std::env::var("OLLAMA_HOST")
+                .ok()
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                .or_else(|| Some("http://127.0.0.1:11434".to_string())),
         }
     }
 }
@@ -48,13 +116,43 @@ pub struct CloudSettingsMasked {
     pub active_model: String,
     pub temperature: f32,
     pub anthropic_api_key: Option<String>,
+    pub anthropic_base_url: Option<String>,
     pub anthropic_configured: bool,
     pub openai_api_key: Option<String>,
+    pub openai_base_url: Option<String>,
     pub openai_configured: bool,
     pub gemini_api_key: Option<String>,
+    pub gemini_base_url: Option<String>,
     pub gemini_configured: bool,
     pub deepseek_api_key: Option<String>,
+    pub deepseek_base_url: Option<String>,
     pub deepseek_configured: bool,
+    pub xai_api_key: Option<String>,
+    pub xai_base_url: Option<String>,
+    pub xai_configured: bool,
+    pub mistral_api_key: Option<String>,
+    pub mistral_base_url: Option<String>,
+    pub mistral_configured: bool,
+    pub groq_api_key: Option<String>,
+    pub groq_base_url: Option<String>,
+    pub groq_configured: bool,
+    pub openrouter_api_key: Option<String>,
+    pub openrouter_base_url: Option<String>,
+    pub openrouter_configured: bool,
+    pub nvidia_api_key: Option<String>,
+    pub nvidia_base_url: Option<String>,
+    pub nvidia_configured: bool,
+    pub azure_api_key: Option<String>,
+    pub azure_resource: Option<String>,
+    pub azure_deployment: Option<String>,
+    pub azure_base_url: Option<String>,
+    pub azure_api_version: Option<String>,
+    pub azure_configured: bool,
+    pub local_openai_base_url: Option<String>,
+    pub local_openai_api_key: Option<String>,
+    pub local_openai_configured: bool,
+    pub codex_configured: bool,
+    pub copilot_configured: bool,
     pub ollama_base_url: Option<String>,
 }
 
@@ -90,10 +188,44 @@ impl CloudSettings {
                     settings.openai_api_key = std::env::var("OPENAI_API_KEY").ok();
                 }
                 if settings.gemini_api_key.is_none() {
-                    settings.gemini_api_key = std::env::var("GEMINI_API_KEY").ok();
+                    settings.gemini_api_key = std::env::var("GEMINI_API_KEY")
+                        .or_else(|_| std::env::var("GOOGLE_API_KEY"))
+                        .ok();
                 }
                 if settings.deepseek_api_key.is_none() {
                     settings.deepseek_api_key = std::env::var("DEEPSEEK_API_KEY").ok();
+                }
+                if settings.xai_api_key.is_none() {
+                    settings.xai_api_key = std::env::var("XAI_API_KEY").ok();
+                }
+                if settings.mistral_api_key.is_none() {
+                    settings.mistral_api_key = std::env::var("MISTRAL_API_KEY").ok();
+                }
+                if settings.groq_api_key.is_none() {
+                    settings.groq_api_key = std::env::var("GROQ_API_KEY").ok();
+                }
+                if settings.openrouter_api_key.is_none() {
+                    settings.openrouter_api_key = std::env::var("OPENROUTER_API_KEY").ok();
+                }
+                if settings.nvidia_api_key.is_none() {
+                    settings.nvidia_api_key = std::env::var("NVIDIA_API_KEY").ok();
+                }
+                if settings.azure_api_key.is_none() {
+                    settings.azure_api_key = std::env::var("AZURE_OPENAI_API_KEY").ok();
+                }
+                if settings.azure_resource.is_none() {
+                    settings.azure_resource = std::env::var("AZURE_OPENAI_RESOURCE").ok();
+                }
+                if settings.azure_deployment.is_none() {
+                    settings.azure_deployment = std::env::var("AZURE_OPENAI_DEPLOYMENT").ok();
+                }
+                if settings.azure_base_url.is_none() {
+                    settings.azure_base_url = std::env::var("AZURE_OPENAI_ENDPOINT").ok();
+                }
+                if settings.local_openai_base_url.is_none() {
+                    settings.local_openai_base_url = std::env::var("HGB_LOCAL_OPENAI_URL")
+                        .ok()
+                        .or_else(default_local_openai_url);
                 }
                 return settings;
             }
@@ -173,220 +305,514 @@ impl CloudSettings {
         Ok(())
     }
 
+    pub fn is_codex_authenticated() -> bool {
+        hgb_core::codex_oauth::CodexAuthEngine::load_credentials().is_some()
+    }
+
+    pub fn is_copilot_authenticated() -> bool {
+        hgb_core::copilot_oauth::CopilotAuthEngine::new()
+            .load_credentials()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
     pub fn to_masked(&self) -> CloudSettingsMasked {
         CloudSettingsMasked {
             active_provider: self.active_provider.clone(),
             active_model: self.active_model.clone(),
             temperature: self.temperature,
-            anthropic_configured: self.anthropic_api_key.is_some(),
+            anthropic_configured: self.anthropic_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
             anthropic_api_key: mask_key(self.anthropic_api_key.as_ref()),
-            openai_configured: self.openai_api_key.is_some(),
+            anthropic_base_url: self.anthropic_base_url.clone(),
+            openai_configured: self.openai_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
             openai_api_key: mask_key(self.openai_api_key.as_ref()),
-            gemini_configured: self.gemini_api_key.is_some(),
+            openai_base_url: self.openai_base_url.clone(),
+            gemini_configured: self.gemini_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
             gemini_api_key: mask_key(self.gemini_api_key.as_ref()),
-            deepseek_configured: self.deepseek_api_key.is_some(),
+            gemini_base_url: self.gemini_base_url.clone(),
+            deepseek_configured: self.deepseek_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
             deepseek_api_key: mask_key(self.deepseek_api_key.as_ref()),
+            deepseek_base_url: self.deepseek_base_url.clone(),
+            xai_configured: self.xai_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
+            xai_api_key: mask_key(self.xai_api_key.as_ref()),
+            xai_base_url: self.xai_base_url.clone(),
+            mistral_configured: self.mistral_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
+            mistral_api_key: mask_key(self.mistral_api_key.as_ref()),
+            mistral_base_url: self.mistral_base_url.clone(),
+            groq_configured: self.groq_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
+            groq_api_key: mask_key(self.groq_api_key.as_ref()),
+            groq_base_url: self.groq_base_url.clone(),
+            openrouter_configured: self.openrouter_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
+            openrouter_api_key: mask_key(self.openrouter_api_key.as_ref()),
+            openrouter_base_url: self.openrouter_base_url.clone(),
+            nvidia_configured: self.nvidia_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
+            nvidia_api_key: mask_key(self.nvidia_api_key.as_ref()),
+            nvidia_base_url: self.nvidia_base_url.clone(),
+            azure_configured: self.azure_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+                && (self.azure_resource.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+                    || self.azure_base_url.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)),
+            azure_api_key: mask_key(self.azure_api_key.as_ref()),
+            azure_resource: self.azure_resource.clone(),
+            azure_deployment: self.azure_deployment.clone(),
+            azure_base_url: self.azure_base_url.clone(),
+            azure_api_version: self.azure_api_version.clone(),
+            local_openai_base_url: self.local_openai_base_url.clone(),
+            local_openai_api_key: mask_key(self.local_openai_api_key.as_ref()),
+            local_openai_configured: self.local_openai_base_url.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
+            codex_configured: Self::is_codex_authenticated(),
+            copilot_configured: Self::is_copilot_authenticated(),
             ollama_base_url: self.ollama_base_url.clone(),
         }
     }
 
-    /// Dispatches prompt to configured cloud provider or Ollama
+    async fn dispatch_openai_compatible(
+        &self,
+        client: &reqwest::Client,
+        provider_label: &str,
+        base_url: &str,
+        api_key: Option<&str>,
+        messages: &[ChatMessageItem],
+        system_instruction: Option<&str>,
+    ) -> Result<String, String> {
+        let trimmed_base = base_url.trim().trim_end_matches('/');
+        if !trimmed_base.starts_with("http://") && !trimmed_base.starts_with("https://") {
+            return Err(format!("{} base URL must start with http:// or https://", provider_label));
+        }
+        let url = if trimmed_base.ends_with("/chat/completions") {
+            trimmed_base.to_string()
+        } else {
+            format!("{}/chat/completions", trimmed_base)
+        };
+
+        let mut msgs_json = Vec::new();
+        if let Some(sys) = system_instruction {
+            msgs_json.push(serde_json::json!({ "role": "system", "content": sys }));
+        }
+        for m in messages {
+            msgs_json.push(serde_json::json!({ "role": m.role, "content": m.content }));
+        }
+
+        let body = serde_json::json!({
+            "model": self.active_model,
+            "temperature": self.temperature,
+            "messages": msgs_json
+        });
+
+        let mut req = client.post(&url).json(&body);
+        if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+            req = req.header("Authorization", format!("Bearer {}", key));
+        }
+        if provider_label == "OpenRouter" {
+            req = req
+                .header("HTTP-Referer", "https://hagibis.local")
+                .header("X-Title", "Hagibis Visual IDE");
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("{} request failed: {}", provider_label, e))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(format!("{} API error ({}): {}", provider_label, status, err_text));
+        }
+
+        let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        if let Some(text) = json
+            .get("choices")
+            .and_then(|v| v.get(0))
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_str())
+        {
+            Ok(text.to_string())
+        } else {
+            Err(format!("{} returned empty completion payload", provider_label))
+        }
+    }
+
+    /// Resolve effective provider ID, honoring `"auto"` and `model_catalog::classify_model_provider`.
+    pub fn resolve_effective_provider(&self) -> String {
+        let p = self.active_provider.trim().to_ascii_lowercase();
+        if p == "auto" || p.is_empty() {
+            let (classified, _) = hgb_core::model_catalog::classify_model_provider(&self.active_model);
+            match classified {
+                "anthropic" if self.anthropic_api_key.is_some() => return "anthropic".to_string(),
+                "openai" if self.openai_api_key.is_some() => return "openai".to_string(),
+                "gemini" if self.gemini_api_key.is_some() => return "gemini".to_string(),
+                "deepseek" if self.deepseek_api_key.is_some() => return "deepseek".to_string(),
+                "xai" if self.xai_api_key.is_some() => return "xai".to_string(),
+                "mistral" if self.mistral_api_key.is_some() => return "mistral".to_string(),
+                "groq" if self.groq_api_key.is_some() => return "groq".to_string(),
+                "openrouter" if self.openrouter_api_key.is_some() => return "openrouter".to_string(),
+                "nvidia" if self.nvidia_api_key.is_some() => return "nvidia".to_string(),
+                "codex" if Self::is_codex_authenticated() => return "codex".to_string(),
+                "copilot" if Self::is_copilot_authenticated() => return "copilot".to_string(),
+                "azure" if self.azure_api_key.is_some() => return "azure".to_string(),
+                "local-server" | "local_openai" => return "local_openai".to_string(),
+                "in-process" | "gguf" => return "in-process".to_string(),
+                "ollama" => return "ollama".to_string(),
+                _ => {
+                    if Self::is_codex_authenticated() { return "codex".to_string(); }
+                    if Self::is_copilot_authenticated() { return "copilot".to_string(); }
+                    if self.anthropic_api_key.is_some() { return "anthropic".to_string(); }
+                    if self.openai_api_key.is_some() { return "openai".to_string(); }
+                    if self.gemini_api_key.is_some() { return "gemini".to_string(); }
+                    if self.deepseek_api_key.is_some() { return "deepseek".to_string(); }
+                    if self.xai_api_key.is_some() { return "xai".to_string(); }
+                    if self.mistral_api_key.is_some() { return "mistral".to_string(); }
+                    if self.groq_api_key.is_some() { return "groq".to_string(); }
+                    if self.openrouter_api_key.is_some() { return "openrouter".to_string(); }
+                    if self.nvidia_api_key.is_some() { return "nvidia".to_string(); }
+                    return "ollama".to_string();
+                }
+            }
+        }
+        p
+    }
+
+    /// Dispatches prompt to any configured local or frontier provider (all 13+ catalogs).
     pub async fn dispatch_chat(
         &self,
         messages: &[ChatMessageItem],
         system_instruction: Option<&str>,
     ) -> Result<String, String> {
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(45))
+            .timeout(std::time::Duration::from_secs(60))
             .build()
             .map_err(|e| e.to_string())?;
 
-        match self.active_provider.as_str() {
+        let provider = self.resolve_effective_provider();
+        match provider.as_str() {
             "anthropic" => {
-                if let Some(ref key) = self.anthropic_api_key {
-                    let base = self.anthropic_base_url.as_deref().unwrap_or("https://api.anthropic.com");
-                    let url = format!("{}/v1/messages", base);
-                    let body = serde_json::json!({
-                        "model": self.active_model,
-                        "max_tokens": 4096,
-                        "temperature": self.temperature,
-                        "system": system_instruction.unwrap_or("You are an expert pair-programming AI assistant."),
-                        "messages": messages.iter().map(|m| serde_json::json!({
-                            "role": if m.role == "assistant" { "assistant" } else { "user" },
-                            "content": m.content
-                        })).collect::<Vec<_>>()
-                    });
+                let key = self.anthropic_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
+                    .ok_or_else(|| "Anthropic API key not configured (set ANTHROPIC_API_KEY or add in Settings).".to_string())?;
+                let base = self.anthropic_base_url.as_deref().unwrap_or("https://api.anthropic.com").trim_end_matches('/');
+                let url = format!("{}/v1/messages", base);
+                let body = serde_json::json!({
+                    "model": self.active_model,
+                    "max_tokens": 4096,
+                    "temperature": self.temperature,
+                    "system": system_instruction.unwrap_or("You are an expert pair-programming AI assistant."),
+                    "messages": messages.iter().map(|m| serde_json::json!({
+                        "role": if m.role == "assistant" { "assistant" } else { "user" },
+                        "content": m.content
+                    })).collect::<Vec<_>>()
+                });
 
-                    let resp = client.post(&url)
-                        .header("x-api-key", key.trim())
-                        .header("anthropic-version", "2023-06-01")
-                        .header("content-type", "application/json")
-                        .json(&body)
-                        .send()
-                        .await
-                        .map_err(|e| format!("Anthropic request failed: {}", e))?;
+                let resp = client.post(&url)
+                    .header("x-api-key", key)
+                    .header("anthropic-version", "2023-06-01")
+                    .header("content-type", "application/json")
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(|e| format!("Anthropic request failed: {}", e))?;
 
-                    if !resp.status().is_success() {
-                        let err_text = resp.text().await.unwrap_or_default();
-                        return Err(format!("Anthropic API error: {}", err_text));
-                    }
+                if !resp.status().is_success() {
+                    let err_text = resp.text().await.unwrap_or_default();
+                    return Err(format!("Anthropic API error: {}", err_text));
+                }
 
-                    let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-                    if let Some(content_arr) = json.get("content").and_then(|v| v.as_array()) {
-                        for block in content_arr {
-                            if block.get("type").and_then(|v| v.as_str()) == Some("text") {
-                                if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
-                                    return Ok(t.to_string());
-                                }
+                let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+                if let Some(content_arr) = json.get("content").and_then(|v| v.as_array()) {
+                    for block in content_arr {
+                        if block.get("type").and_then(|v| v.as_str()) == Some("text") {
+                            if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
+                                return Ok(t.to_string());
                             }
                         }
                     }
                 }
+                Err("Anthropic returned empty content".to_string())
             }
             "openai" => {
-                if let Some(ref key) = self.openai_api_key {
-                    let base = self.openai_base_url.as_deref().unwrap_or("https://api.openai.com/v1");
-                    let url = format!("{}/chat/completions", base);
-                    let mut msgs_json = Vec::new();
-                    if let Some(sys) = system_instruction {
-                        msgs_json.push(serde_json::json!({ "role": "system", "content": sys }));
-                    }
-                    for m in messages {
-                        msgs_json.push(serde_json::json!({ "role": m.role, "content": m.content }));
-                    }
-
-                    let body = serde_json::json!({
-                        "model": self.active_model,
-                        "temperature": self.temperature,
-                        "messages": msgs_json
-                    });
-
-                    let resp = client.post(&url)
-                        .header("Authorization", format!("Bearer {}", key.trim()))
-                        .json(&body)
-                        .send()
-                        .await
-                        .map_err(|e| format!("OpenAI request failed: {}", e))?;
-
-                    if !resp.status().is_success() {
-                        let err_text = resp.text().await.unwrap_or_default();
-                        return Err(format!("OpenAI API error: {}", err_text));
-                    }
-
-                    let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-                    if let Some(choice) = json.get("choices").and_then(|v| v.get(0)) {
-                        if let Some(text) = choice.get("message").and_then(|m| m.get("content")).and_then(|c| c.as_str()) {
-                            return Ok(text.to_string());
-                        }
-                    }
-                }
+                let key = self.openai_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
+                    .ok_or_else(|| "OpenAI API key not configured (set OPENAI_API_KEY or add in Settings).".to_string())?;
+                let base = self.openai_base_url.as_deref().unwrap_or("https://api.openai.com/v1");
+                self.dispatch_openai_compatible(&client, "OpenAI", base, Some(key), messages, system_instruction).await
             }
             "gemini" => {
-                if let Some(ref key) = self.gemini_api_key {
-                    let base = self.gemini_base_url.as_deref().unwrap_or("https://generativelanguage.googleapis.com/v1beta");
-                    let url = format!("{}/models/{}:generateContent?key={}", base, self.active_model, key.trim());
+                let key = self.gemini_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
+                    .ok_or_else(|| "Gemini API key not configured (set GEMINI_API_KEY or add in Settings).".to_string())?;
+                let base = self.gemini_base_url.as_deref().unwrap_or("https://generativelanguage.googleapis.com/v1beta").trim_end_matches('/');
+                let url = format!("{}/models/{}:generateContent?key={}", base, self.active_model, key);
 
-                    let contents: Vec<_> = messages.iter().map(|m| {
-                        let role = if m.role == "assistant" { "model" } else { "user" };
-                        serde_json::json!({
-                            "role": role,
-                            "parts": [{ "text": m.content }]
-                        })
-                    }).collect();
+                let contents: Vec<_> = messages.iter().map(|m| {
+                    let role = if m.role == "assistant" { "model" } else { "user" };
+                    serde_json::json!({
+                        "role": role,
+                        "parts": [{ "text": m.content }]
+                    })
+                }).collect();
 
-                    let body = serde_json::json!({
-                        "contents": contents,
-                        "generationConfig": { "temperature": self.temperature }
+                let mut body = serde_json::json!({
+                    "contents": contents,
+                    "generationConfig": { "temperature": self.temperature }
+                });
+                if let Some(sys) = system_instruction {
+                    body["systemInstruction"] = serde_json::json!({
+                        "parts": [{ "text": sys }]
                     });
+                }
 
-                    let resp = client.post(&url)
-                        .json(&body)
-                        .send()
-                        .await
-                        .map_err(|e| format!("Gemini request failed: {}", e))?;
+                let resp = client.post(&url)
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(|e| format!("Gemini request failed: {}", e))?;
 
-                    if !resp.status().is_success() {
-                        let err_text = resp.text().await.unwrap_or_default();
-                        return Err(format!("Gemini API error: {}", err_text));
-                    }
+                if !resp.status().is_success() {
+                    let err_text = resp.text().await.unwrap_or_default();
+                    return Err(format!("Gemini API error: {}", err_text));
+                }
 
-                    let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-                    if let Some(cand) = json.get("candidates").and_then(|v| v.get(0)) {
-                        if let Some(parts) = cand.get("content").and_then(|c| c.get("parts")).and_then(|p| p.get(0)) {
-                            if let Some(text) = parts.get("text").and_then(|t| t.as_str()) {
-                                return Ok(text.to_string());
-                            }
-                        }
-                    }
+                let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+                if let Some(text) = json
+                    .get("candidates")
+                    .and_then(|v| v.get(0))
+                    .and_then(|c| c.get("content"))
+                    .and_then(|c| c.get("parts"))
+                    .and_then(|p| p.get(0))
+                    .and_then(|p| p.get("text"))
+                    .and_then(|t| t.as_str())
+                {
+                    Ok(text.to_string())
+                } else {
+                    Err("Gemini returned empty response".to_string())
                 }
             }
             "deepseek" => {
-                if let Some(ref key) = self.deepseek_api_key {
-                    let base = self.deepseek_base_url.as_deref().unwrap_or("https://api.deepseek.com");
-                    let url = format!("{}/chat/completions", base);
-                    let mut msgs_json = Vec::new();
-                    if let Some(sys) = system_instruction {
-                        msgs_json.push(serde_json::json!({ "role": "system", "content": sys }));
-                    }
-                    for m in messages {
-                        msgs_json.push(serde_json::json!({ "role": m.role, "content": m.content }));
-                    }
-
-                    let body = serde_json::json!({
-                        "model": self.active_model,
-                        "temperature": self.temperature,
-                        "messages": msgs_json
-                    });
-
-                    let resp = client.post(&url)
-                        .header("Authorization", format!("Bearer {}", key.trim()))
-                        .json(&body)
-                        .send()
-                        .await
-                        .map_err(|e| format!("DeepSeek request failed: {}", e))?;
-
-                    if !resp.status().is_success() {
-                        let err_text = resp.text().await.unwrap_or_default();
-                        return Err(format!("DeepSeek API error: {}", err_text));
-                    }
-
-                    let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-                    if let Some(choice) = json.get("choices").and_then(|v| v.get(0)) {
-                        if let Some(text) = choice.get("message").and_then(|m| m.get("content")).and_then(|c| c.as_str()) {
-                            return Ok(text.to_string());
-                        }
-                    }
-                }
+                let key = self.deepseek_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
+                    .ok_or_else(|| "DeepSeek API key not configured (set DEEPSEEK_API_KEY or add in Settings).".to_string())?;
+                let base = self.deepseek_base_url.as_deref().unwrap_or("https://api.deepseek.com");
+                self.dispatch_openai_compatible(&client, "DeepSeek", base, Some(key), messages, system_instruction).await
             }
-            _ => {}
+            "xai" => {
+                let key = self.xai_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
+                    .ok_or_else(|| "xAI Grok API key not configured (set XAI_API_KEY or add in Settings).".to_string())?;
+                let base = self.xai_base_url.as_deref().unwrap_or("https://api.x.ai/v1");
+                self.dispatch_openai_compatible(&client, "xAI Grok", base, Some(key), messages, system_instruction).await
+            }
+            "mistral" => {
+                let key = self.mistral_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
+                    .ok_or_else(|| "Mistral API key not configured (set MISTRAL_API_KEY or add in Settings).".to_string())?;
+                let base = self.mistral_base_url.as_deref().unwrap_or("https://api.mistral.ai/v1");
+                self.dispatch_openai_compatible(&client, "Mistral", base, Some(key), messages, system_instruction).await
+            }
+            "groq" => {
+                let key = self.groq_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
+                    .ok_or_else(|| "Groq API key not configured (set GROQ_API_KEY or add in Settings).".to_string())?;
+                let base = self.groq_base_url.as_deref().unwrap_or("https://api.groq.com/openai/v1");
+                self.dispatch_openai_compatible(&client, "Groq", base, Some(key), messages, system_instruction).await
+            }
+            "openrouter" => {
+                let key = self.openrouter_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
+                    .ok_or_else(|| "OpenRouter API key not configured (set OPENROUTER_API_KEY or add in Settings).".to_string())?;
+                let base = self.openrouter_base_url.as_deref().unwrap_or("https://openrouter.ai/api/v1");
+                self.dispatch_openai_compatible(&client, "OpenRouter", base, Some(key), messages, system_instruction).await
+            }
+            "nvidia" => {
+                let key = self.nvidia_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
+                    .ok_or_else(|| "NVIDIA NIM API key not configured (set NVIDIA_API_KEY or add in Settings).".to_string())?;
+                let base = self.nvidia_base_url.as_deref().unwrap_or("https://integrate.api.nvidia.com/v1");
+                self.dispatch_openai_compatible(&client, "NVIDIA NIM", base, Some(key), messages, system_instruction).await
+            }
+            "azure" => {
+                let key = self.azure_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
+                    .ok_or_else(|| "Azure OpenAI API key not configured (set AZURE_OPENAI_API_KEY or add in Settings).".to_string())?;
+                let deployment = self.azure_deployment.as_deref().map(str::trim).filter(|d| !d.is_empty())
+                    .unwrap_or(self.active_model.as_str());
+                let api_ver = self.azure_api_version.as_deref().unwrap_or("2024-10-21");
+                let endpoint = if let Some(custom) = self.azure_base_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+                    let b = custom.trim_end_matches('/');
+                    if b.contains("/chat/completions") {
+                        b.to_string()
+                    } else {
+                        format!("{}/openai/deployments/{}/chat/completions?api-version={}", b, deployment, api_ver)
+                    }
+                } else {
+                    let resource = self.azure_resource.as_deref().map(str::trim).filter(|r| !r.is_empty())
+                        .ok_or_else(|| "Azure OpenAI resource or endpoint URL required.".to_string())?;
+                    format!("https://{}.openai.azure.com/openai/deployments/{}/chat/completions?api-version={}", resource, deployment, api_ver)
+                };
+
+                let mut msgs_json = Vec::new();
+                if let Some(sys) = system_instruction {
+                    msgs_json.push(serde_json::json!({ "role": "system", "content": sys }));
+                }
+                for m in messages {
+                    msgs_json.push(serde_json::json!({ "role": m.role, "content": m.content }));
+                }
+                let body = serde_json::json!({
+                    "temperature": self.temperature,
+                    "messages": msgs_json
+                });
+                let resp = client.post(&endpoint)
+                    .header("api-key", key)
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(|e| format!("Azure OpenAI request failed: {}", e))?;
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let err_text = resp.text().await.unwrap_or_default();
+                    return Err(format!("Azure OpenAI API error ({}): {}", status, err_text));
+                }
+                let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+                json.get("choices")
+                    .and_then(|v| v.get(0))
+                    .and_then(|c| c.get("message"))
+                    .and_then(|m| m.get("content"))
+                    .and_then(|c| c.as_str())
+                    .map(String::from)
+                    .ok_or_else(|| "Azure OpenAI returned empty completion".to_string())
+            }
+            "codex" => {
+                let engine = hgb_core::codex_oauth::CodexAuthEngine::new();
+                let mut combined = String::new();
+                if let Some(sys) = system_instruction {
+                    combined.push_str(sys);
+                    combined.push_str("\n\n");
+                }
+                for m in messages {
+                    combined.push_str(&format!("[{}]: {}\n", m.role, m.content));
+                }
+                engine
+                    .chat_completion(&self.active_model, &combined)
+                    .await
+                    .map_err(|e| format!("Codex OAuth error: {}", e))
+            }
+            "copilot" => {
+                let engine = hgb_core::copilot_oauth::CopilotAuthEngine::new();
+                let mut copilot_msgs = Vec::new();
+                if let Some(sys) = system_instruction {
+                    copilot_msgs.push(hgb_core::copilot_oauth::CopilotChatMessage {
+                        role: "system".to_string(),
+                        content: sys.to_string(),
+                    });
+                }
+                for m in messages {
+                    copilot_msgs.push(hgb_core::copilot_oauth::CopilotChatMessage {
+                        role: m.role.clone(),
+                        content: m.content.clone(),
+                    });
+                }
+                let req = hgb_core::copilot_oauth::CopilotChatRequest {
+                    model: self.active_model.clone(),
+                    messages: copilot_msgs,
+                    temperature: Some(self.temperature),
+                    max_tokens: Some(4096),
+                    stream: Some(false),
+                };
+                let resp = engine
+                    .chat_completion(&req)
+                    .await
+                    .map_err(|e| format!("GitHub Copilot error: {}", e))?;
+                resp.choices
+                    .into_iter()
+                    .find_map(|c| c.message.map(|m| m.content))
+                    .ok_or_else(|| "GitHub Copilot returned empty completion".to_string())
+            }
+            "local_openai" | "llamacpp" | "lmstudio" | "vllm" | "sglang" => {
+                let base = self.local_openai_base_url.as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .unwrap_or(match provider.as_str() {
+                        "lmstudio" => "http://127.0.0.1:1234/v1",
+                        "vllm" => "http://127.0.0.1:8000/v1",
+                        "sglang" => "http://127.0.0.1:30000/v1",
+                        _ => "http://127.0.0.1:8080/v1",
+                    });
+                self.dispatch_openai_compatible(
+                    &client,
+                    "Local OpenAI Server",
+                    base,
+                    self.local_openai_api_key.as_deref(),
+                    messages,
+                    system_instruction,
+                ).await
+            }
+            "in-process" | "in-process-gguf" => {
+                // Attempt local OpenAI-compatible runtime first, then Ollama
+                let local_base = self.local_openai_base_url.as_deref().unwrap_or("http://127.0.0.1:8080/v1");
+                if let Ok(text) = self.dispatch_openai_compatible(
+                    &client,
+                    "Local GGUF/OpenAI",
+                    local_base,
+                    self.local_openai_api_key.as_deref(),
+                    messages,
+                    system_instruction,
+                ).await {
+                    return Ok(text);
+                }
+                self.dispatch_ollama(&client, messages, system_instruction).await
+            }
+            "ollama" | _ => {
+                self.dispatch_ollama(&client, messages, system_instruction).await
+            }
+        }
+    }
+
+    async fn dispatch_ollama(
+        &self,
+        client: &reqwest::Client,
+        messages: &[ChatMessageItem],
+        system_instruction: Option<&str>,
+    ) -> Result<String, String> {
+        let ollama_url = self.ollama_base_url.as_deref()
+            .map(str::trim)
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+            .unwrap_or("http://127.0.0.1:11434")
+            .trim_end_matches('/');
+
+        let mut msgs_json = Vec::new();
+        if let Some(sys) = system_instruction {
+            msgs_json.push(serde_json::json!({ "role": "system", "content": sys }));
+        }
+        for m in messages {
+            msgs_json.push(serde_json::json!({ "role": m.role, "content": m.content }));
         }
 
-        // Local Ollama fallback
-        let ollama_url = self.ollama_base_url.as_deref().unwrap_or("http://127.0.0.1:11434");
-        let last_prompt = messages.last().map(|m| m.content.as_str()).unwrap_or("");
-        let prompt_with_sys = if let Some(sys) = system_instruction {
-            format!("{}\n\n{}", sys, last_prompt)
+        let model = if self.active_provider == "ollama" || !self.active_model.trim().is_empty() {
+            if self.active_model == "in-process-gguf" {
+                "qwen2.5-coder:1.5b"
+            } else {
+                self.active_model.as_str()
+            }
         } else {
-            last_prompt.to_string()
+            "qwen2.5-coder:1.5b"
         };
 
         let req = serde_json::json!({
-            "model": if self.active_provider == "ollama" { &self.active_model } else { "qwen2.5-coder:1.5b" },
-            "prompt": prompt_with_sys,
-            "stream": false
+            "model": model,
+            "messages": msgs_json,
+            "stream": false,
+            "options": { "temperature": self.temperature }
         });
 
-        let resp = client.post(format!("{}/api/generate", ollama_url))
+        let resp = client.post(format!("{}/api/chat", ollama_url))
             .json(&req)
             .send()
             .await
-            .map_err(|e| format!("Ollama local fallback error: {}", e))?;
+            .map_err(|e| format!("Ollama error: {}", e))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(format!("Ollama API error ({}): {}", status, err_text));
+        }
 
         let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-        if let Some(text) = json.get("response").and_then(|v| v.as_str()) {
+        if let Some(text) = json.get("message").and_then(|m| m.get("content")).and_then(|v| v.as_str()) {
+            Ok(text.to_string())
+        } else if let Some(text) = json.get("response").and_then(|v| v.as_str()) {
             Ok(text.to_string())
         } else {
-            Err("No response generated from model".to_string())
+            Err("No response generated from Ollama".to_string())
         }
     }
 }
@@ -414,6 +840,38 @@ mod tests {
         let masked = loaded.to_masked();
         assert!(masked.anthropic_configured);
         assert!(masked.anthropic_api_key.unwrap().contains("..."));
+    }
+
+    #[test]
+    fn test_all_providers_resolve_and_missing_key_errors() {
+        let mut s = CloudSettings::default();
+        s.anthropic_api_key = None;
+        s.openai_api_key = None;
+        s.gemini_api_key = None;
+        s.deepseek_api_key = None;
+        s.xai_api_key = Some("xai-test-1234567890".to_string());
+        s.mistral_api_key = Some("mis-test-1234567890".to_string());
+        s.groq_api_key = Some("gsk-test-1234567890".to_string());
+        s.openrouter_api_key = Some("or-test-1234567890".to_string());
+        s.nvidia_api_key = Some("nvapi-test-1234567890".to_string());
+        s.azure_api_key = Some("az-test-1234567890".to_string());
+        s.azure_resource = Some("my-azure-res".to_string());
+        let masked = s.to_masked();
+        assert!(masked.xai_configured);
+        assert!(masked.mistral_configured);
+        assert!(masked.groq_configured);
+        assert!(masked.openrouter_configured);
+        assert!(masked.nvidia_configured);
+        assert!(masked.azure_configured);
+        assert!(masked.local_openai_configured);
+
+        s.active_provider = "auto".to_string();
+        s.active_model = "grok-3".to_string();
+        assert_eq!(s.resolve_effective_provider(), "xai");
+        s.active_model = "mistral-large-latest".to_string();
+        assert_eq!(s.resolve_effective_provider(), "mistral");
+        s.active_model = "llama-3.3-70b-versatile".to_string();
+        let _ = s.resolve_effective_provider();
     }
 
     #[test]

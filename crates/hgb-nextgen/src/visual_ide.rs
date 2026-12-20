@@ -1442,6 +1442,24 @@ impl VisualIdeServer {
         let mut cloud = state.cloud_settings.read().await.clone();
         if let Some(req_model) = payload.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
             cloud.active_model = req_model.to_string();
+            let (classified, _) = hgb_core::model_catalog::classify_model_provider(req_model);
+            match classified {
+                "anthropic" if cloud.anthropic_api_key.is_some() => cloud.active_provider = "anthropic".to_string(),
+                "openai" if cloud.openai_api_key.is_some() => cloud.active_provider = "openai".to_string(),
+                "gemini" if cloud.gemini_api_key.is_some() => cloud.active_provider = "gemini".to_string(),
+                "deepseek" if cloud.deepseek_api_key.is_some() => cloud.active_provider = "deepseek".to_string(),
+                "xai" if cloud.xai_api_key.is_some() => cloud.active_provider = "xai".to_string(),
+                "mistral" if cloud.mistral_api_key.is_some() => cloud.active_provider = "mistral".to_string(),
+                "groq" if cloud.groq_api_key.is_some() => cloud.active_provider = "groq".to_string(),
+                "openrouter" if cloud.openrouter_api_key.is_some() => cloud.active_provider = "openrouter".to_string(),
+                "nvidia" if cloud.nvidia_api_key.is_some() => cloud.active_provider = "nvidia".to_string(),
+                "codex" if crate::cloud_settings::CloudSettings::is_codex_authenticated() => cloud.active_provider = "codex".to_string(),
+                "copilot" if crate::cloud_settings::CloudSettings::is_copilot_authenticated() => cloud.active_provider = "copilot".to_string(),
+                "local-server" => cloud.active_provider = "local_openai".to_string(),
+                "in-process" | "gguf" => cloud.active_provider = "in-process".to_string(),
+                "ollama" => cloud.active_provider = "ollama".to_string(),
+                _ => {}
+            }
         }
         let ollama_base = resolved_ollama_base(&cloud);
 
@@ -2286,12 +2304,19 @@ impl VisualIdeServer {
             .filter_map(|v| v.get("id").and_then(|s| s.as_str()).map(String::from))
             .collect();
 
-        // Also expose frontier models unlocked via IDE UI cloud_settings
+        // Also expose frontier models unlocked via IDE UI cloud_settings or live OAuth tokens
         let ui_unlocks: &[(bool, &[hgb_core::FrontierModelSpec])] = &[
-            (cloud.anthropic_api_key.is_some(), hgb_core::model_catalog::FRONTIER_ANTHROPIC_MODELS),
-            (cloud.openai_api_key.is_some(), hgb_core::model_catalog::FRONTIER_OPENAI_MODELS),
-            (cloud.gemini_api_key.is_some(), hgb_core::model_catalog::FRONTIER_GEMINI_MODELS),
-            (cloud.deepseek_api_key.is_some(), hgb_core::model_catalog::FRONTIER_DEEPSEEK_MODELS),
+            (cloud.anthropic_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false), hgb_core::model_catalog::FRONTIER_ANTHROPIC_MODELS),
+            (cloud.openai_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false), hgb_core::model_catalog::FRONTIER_OPENAI_MODELS),
+            (cloud.gemini_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false), hgb_core::model_catalog::FRONTIER_GEMINI_MODELS),
+            (cloud.deepseek_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false), hgb_core::model_catalog::FRONTIER_DEEPSEEK_MODELS),
+            (cloud.xai_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false), hgb_core::model_catalog::FRONTIER_XAI_MODELS),
+            (cloud.mistral_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false), hgb_core::model_catalog::FRONTIER_MISTRAL_MODELS),
+            (cloud.groq_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false), hgb_core::model_catalog::FRONTIER_GROQ_MODELS),
+            (cloud.openrouter_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false), hgb_core::model_catalog::FRONTIER_OPENROUTER_MODELS),
+            (cloud.nvidia_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false), hgb_core::model_catalog::FRONTIER_NVIDIA_MODELS),
+            (crate::cloud_settings::CloudSettings::is_codex_authenticated(), hgb_core::model_catalog::FRONTIER_CODEX_MODELS),
+            (crate::cloud_settings::CloudSettings::is_copilot_authenticated(), hgb_core::model_catalog::FRONTIER_COPILOT_MODELS),
         ];
 
         for (enabled, specs) in ui_unlocks {
@@ -3015,6 +3040,24 @@ impl VisualIdeServer {
         let mut cloud = state.cloud_settings.read().await.clone();
         if let Some(req_model) = payload.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
             cloud.active_model = req_model.to_string();
+            let (classified, _) = hgb_core::model_catalog::classify_model_provider(req_model);
+            match classified {
+                "anthropic" if cloud.anthropic_api_key.is_some() => cloud.active_provider = "anthropic".to_string(),
+                "openai" if cloud.openai_api_key.is_some() => cloud.active_provider = "openai".to_string(),
+                "gemini" if cloud.gemini_api_key.is_some() => cloud.active_provider = "gemini".to_string(),
+                "deepseek" if cloud.deepseek_api_key.is_some() => cloud.active_provider = "deepseek".to_string(),
+                "xai" if cloud.xai_api_key.is_some() => cloud.active_provider = "xai".to_string(),
+                "mistral" if cloud.mistral_api_key.is_some() => cloud.active_provider = "mistral".to_string(),
+                "groq" if cloud.groq_api_key.is_some() => cloud.active_provider = "groq".to_string(),
+                "openrouter" if cloud.openrouter_api_key.is_some() => cloud.active_provider = "openrouter".to_string(),
+                "nvidia" if cloud.nvidia_api_key.is_some() => cloud.active_provider = "nvidia".to_string(),
+                "codex" if crate::cloud_settings::CloudSettings::is_codex_authenticated() => cloud.active_provider = "codex".to_string(),
+                "copilot" if crate::cloud_settings::CloudSettings::is_copilot_authenticated() => cloud.active_provider = "copilot".to_string(),
+                "local-server" => cloud.active_provider = "local_openai".to_string(),
+                "in-process" | "gguf" => cloud.active_provider = "in-process".to_string(),
+                "ollama" => cloud.active_provider = "ollama".to_string(),
+                _ => {}
+            }
         }
         let requested = cloud.active_model.clone();
 
@@ -3460,26 +3503,25 @@ impl VisualIdeServer {
     ) -> impl IntoResponse {
         let mut settings = state.cloud_settings.write().await;
         let mut updated = payload;
-        if let Some(ref k) = updated.anthropic_api_key {
-            if k.contains("...") {
-                updated.anthropic_api_key = settings.anthropic_api_key.clone();
+        let preserve_masked = |incoming: &mut Option<String>, existing: &Option<String>| {
+            if let Some(ref k) = incoming {
+                if k.contains("...") || k.trim() == "****" {
+                    *incoming = existing.clone();
+                }
             }
-        }
-        if let Some(ref k) = updated.openai_api_key {
-            if k.contains("...") {
-                updated.openai_api_key = settings.openai_api_key.clone();
-            }
-        }
-        if let Some(ref k) = updated.gemini_api_key {
-            if k.contains("...") {
-                updated.gemini_api_key = settings.gemini_api_key.clone();
-            }
-        }
-        if let Some(ref k) = updated.deepseek_api_key {
-            if k.contains("...") {
-                updated.deepseek_api_key = settings.deepseek_api_key.clone();
-            }
-        }
+        };
+        preserve_masked(&mut updated.anthropic_api_key, &settings.anthropic_api_key);
+        preserve_masked(&mut updated.openai_api_key, &settings.openai_api_key);
+        preserve_masked(&mut updated.gemini_api_key, &settings.gemini_api_key);
+        preserve_masked(&mut updated.deepseek_api_key, &settings.deepseek_api_key);
+        preserve_masked(&mut updated.xai_api_key, &settings.xai_api_key);
+        preserve_masked(&mut updated.mistral_api_key, &settings.mistral_api_key);
+        preserve_masked(&mut updated.groq_api_key, &settings.groq_api_key);
+        preserve_masked(&mut updated.openrouter_api_key, &settings.openrouter_api_key);
+        preserve_masked(&mut updated.nvidia_api_key, &settings.nvidia_api_key);
+        preserve_masked(&mut updated.azure_api_key, &settings.azure_api_key);
+        preserve_masked(&mut updated.local_openai_api_key, &settings.local_openai_api_key);
+
         if let Err(e) = updated.save_to_disk(None) {
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response();
         }
@@ -3491,19 +3533,63 @@ impl VisualIdeServer {
         State(state): State<Arc<Self>>,
         Json(payload): Json<TestModelPayload>,
     ) -> impl IntoResponse {
+        let t0 = Instant::now();
         let mut test_settings = {
             let current = state.cloud_settings.read().await;
             current.clone()
         };
-        test_settings.active_provider = payload.provider.clone();
-        test_settings.active_model = payload.model.clone();
+        let prov = payload.provider.trim().to_ascii_lowercase();
+        test_settings.active_provider = prov.clone();
+        if let Some(m) = payload.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            test_settings.active_model = m.to_string();
+        } else {
+            test_settings.active_model = match prov.as_str() {
+                "anthropic" => "claude-3-5-haiku-20241022",
+                "openai" => "gpt-4o-mini",
+                "gemini" => "gemini-2.5-flash",
+                "deepseek" => "deepseek-chat",
+                "xai" => "grok-3-mini",
+                "mistral" => "mistral-small-latest",
+                "groq" => "llama-3.3-70b-versatile",
+                "openrouter" => "openai/gpt-4o-mini",
+                "nvidia" => "meta/llama-3.3-70b-instruct",
+                "codex" => "gpt-5.4",
+                "copilot" => "gpt-4o",
+                "azure" => test_settings.azure_deployment.as_deref().unwrap_or("gpt-4o"),
+                _ => test_settings.active_model.as_str(),
+            }.to_string();
+        }
+        if let Some(ref url) = payload.base_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+            match prov.as_str() {
+                "anthropic" => test_settings.anthropic_base_url = Some((*url).to_string()),
+                "openai" => test_settings.openai_base_url = Some((*url).to_string()),
+                "gemini" => test_settings.gemini_base_url = Some((*url).to_string()),
+                "deepseek" => test_settings.deepseek_base_url = Some((*url).to_string()),
+                "xai" => test_settings.xai_base_url = Some((*url).to_string()),
+                "mistral" => test_settings.mistral_base_url = Some((*url).to_string()),
+                "groq" => test_settings.groq_base_url = Some((*url).to_string()),
+                "openrouter" => test_settings.openrouter_base_url = Some((*url).to_string()),
+                "nvidia" => test_settings.nvidia_base_url = Some((*url).to_string()),
+                "azure" => test_settings.azure_base_url = Some((*url).to_string()),
+                "local_openai" => test_settings.local_openai_base_url = Some((*url).to_string()),
+                "ollama" => test_settings.ollama_base_url = Some((*url).to_string()),
+                _ => {}
+            }
+        }
         if let Some(key) = payload.api_key {
-            if !key.contains("...") && !key.trim().is_empty() {
-                match payload.provider.as_str() {
+            if !key.contains("...") && key.trim() != "****" && !key.trim().is_empty() {
+                match prov.as_str() {
                     "anthropic" => test_settings.anthropic_api_key = Some(key),
                     "openai" => test_settings.openai_api_key = Some(key),
                     "gemini" => test_settings.gemini_api_key = Some(key),
                     "deepseek" => test_settings.deepseek_api_key = Some(key),
+                    "xai" => test_settings.xai_api_key = Some(key),
+                    "mistral" => test_settings.mistral_api_key = Some(key),
+                    "groq" => test_settings.groq_api_key = Some(key),
+                    "openrouter" => test_settings.openrouter_api_key = Some(key),
+                    "nvidia" => test_settings.nvidia_api_key = Some(key),
+                    "azure" => test_settings.azure_api_key = Some(key),
+                    "local_openai" => test_settings.local_openai_api_key = Some(key),
                     _ => {}
                 }
             }
@@ -3513,8 +3599,24 @@ impl VisualIdeServer {
             content: "Ping. Respond with OK.".to_string(),
         }];
         match test_settings.dispatch_chat(&msgs, Some("You are a connection test bot.")).await {
-            Ok(reply) => (StatusCode::OK, Json(serde_json::json!({ "success": true, "reply": reply.trim() }))).into_response(),
-            Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "success": false, "error": e }))).into_response(),
+            Ok(reply) => {
+                let latency_ms = t0.elapsed().as_millis() as u64;
+                (StatusCode::OK, Json(serde_json::json!({
+                    "success": true,
+                    "reply": reply.trim(),
+                    "message": format!("Connected ({})", test_settings.active_model),
+                    "latency_ms": latency_ms
+                }))).into_response()
+            }
+            Err(e) => {
+                let latency_ms = t0.elapsed().as_millis() as u64;
+                (StatusCode::OK, Json(serde_json::json!({
+                    "success": false,
+                    "error": e,
+                    "message": e,
+                    "latency_ms": latency_ms
+                }))).into_response()
+            }
         }
     }
 
@@ -4637,8 +4739,10 @@ pub struct AuthVerifyPayload {
 #[derive(Deserialize)]
 pub struct TestModelPayload {
     pub provider: String,
-    pub model: String,
+    #[serde(default)]
+    pub model: Option<String>,
     pub api_key: Option<String>,
+    pub base_url: Option<String>,
 }
 
 #[derive(Deserialize)]

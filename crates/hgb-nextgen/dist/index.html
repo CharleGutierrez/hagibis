@@ -2010,7 +2010,7 @@
             </div>
             <div style="display:flex; flex:1; min-height:430px; overflow:hidden;">
                 <!-- Left Nav Tabs -->
-                <div style="width:170px; background:#141416; border-right:1px solid #27272a; padding:10px 6px; display:flex; flex-direction:column; gap:4px;">
+                <div style="width:180px; background:#141416; border-right:1px solid #27272a; padding:10px 6px; display:flex; flex-direction:column; gap:3px; overflow-y:auto;">
                     <button class="settings-tab-btn active" id="cfg-nav-general" onclick="switchSettingsTab('general')">
                         <i class="fa fa-sliders" style="width:16px;"></i> General
                     </button>
@@ -2020,11 +2020,38 @@
                     <button class="settings-tab-btn" id="cfg-nav-openai" onclick="switchSettingsTab('openai')">
                         <i class="fa fa-brain" style="color:#10b981; width:16px;"></i> OpenAI
                     </button>
+                    <button class="settings-tab-btn" id="cfg-nav-codex" onclick="switchSettingsTab('codex')">
+                        <i class="fa fa-terminal" style="color:#34d399; width:16px;"></i> Codex (OAuth)
+                    </button>
+                    <button class="settings-tab-btn" id="cfg-nav-copilot" onclick="switchSettingsTab('copilot')">
+                        <i class="fa fa-code" style="color:#60a5fa; width:16px;"></i> Copilot (OAuth)
+                    </button>
                     <button class="settings-tab-btn" id="cfg-nav-gemini" onclick="switchSettingsTab('gemini')">
                         <i class="fa fa-gem" style="color:#38bdf8; width:16px;"></i> Google Gemini
                     </button>
                     <button class="settings-tab-btn" id="cfg-nav-deepseek" onclick="switchSettingsTab('deepseek')">
                         <i class="fa fa-rocket" style="color:#818cf8; width:16px;"></i> DeepSeek
+                    </button>
+                    <button class="settings-tab-btn" id="cfg-nav-xai" onclick="switchSettingsTab('xai')">
+                        <i class="fa fa-star" style="color:#f4f4f5; width:16px;"></i> xAI Grok
+                    </button>
+                    <button class="settings-tab-btn" id="cfg-nav-mistral" onclick="switchSettingsTab('mistral')">
+                        <i class="fa fa-wind" style="color:#fb923c; width:16px;"></i> Mistral AI
+                    </button>
+                    <button class="settings-tab-btn" id="cfg-nav-groq" onclick="switchSettingsTab('groq')">
+                        <i class="fa fa-gauge-high" style="color:#facc15; width:16px;"></i> Groq LPU
+                    </button>
+                    <button class="settings-tab-btn" id="cfg-nav-openrouter" onclick="switchSettingsTab('openrouter')">
+                        <i class="fa fa-route" style="color:#a78bfa; width:16px;"></i> OpenRouter
+                    </button>
+                    <button class="settings-tab-btn" id="cfg-nav-nvidia" onclick="switchSettingsTab('nvidia')">
+                        <i class="fa fa-microchip" style="color:#84cc16; width:16px;"></i> NVIDIA NIM
+                    </button>
+                    <button class="settings-tab-btn" id="cfg-nav-azure" onclick="switchSettingsTab('azure')">
+                        <i class="fa fa-cloud" style="color:#38bdf8; width:16px;"></i> Azure OpenAI
+                    </button>
+                    <button class="settings-tab-btn" id="cfg-nav-local_openai" onclick="switchSettingsTab('local_openai')">
+                        <i class="fa fa-desktop" style="color:#22d3ee; width:16px;"></i> Local OpenAI
                     </button>
                     <button class="settings-tab-btn" id="cfg-nav-ollama" onclick="switchSettingsTab('ollama')">
                         <i class="fa fa-server" style="color:#c084fc; width:16px;"></i> Local Ollama
@@ -2039,11 +2066,22 @@
                         <div class="settings-group">
                             <label class="settings-label">Primary Active LLM Provider</label>
                             <select id="cfg-active-provider" class="settings-input" style="cursor:pointer;">
+                                <option value="auto">Smart Auto-Route (Model-Aware Local/Frontier)</option>
                                 <option value="ollama">Ollama (Local Self-Hosted)</option>
-                                <option value="anthropic">Anthropic (Claude 3.5 Sonnet / Haiku / Opus)</option>
-                                <option value="openai">OpenAI (GPT-4o / GPT-4o Mini / o1)</option>
-                                <option value="gemini">Google Gemini (Gemini 1.5 Pro / Flash)</option>
-                                <option value="deepseek">DeepSeek (DeepSeek-V3 / DeepSeek-R1)</option>
+                                <option value="local_openai">Local OpenAI Server (llama.cpp / LM Studio / vLLM / SGLang)</option>
+                                <option value="in-process-gguf">In-Process GGUF (Local Fallback)</option>
+                                <option value="anthropic">Anthropic (Claude)</option>
+                                <option value="openai">OpenAI (GPT / o-series)</option>
+                                <option value="codex">OpenAI Codex (ChatGPT Web Auth OAuth)</option>
+                                <option value="copilot">GitHub Copilot (OAuth)</option>
+                                <option value="gemini">Google Gemini</option>
+                                <option value="deepseek">DeepSeek</option>
+                                <option value="xai">xAI Grok</option>
+                                <option value="mistral">Mistral AI</option>
+                                <option value="groq">Groq LPU</option>
+                                <option value="openrouter">OpenRouter Gateway</option>
+                                <option value="nvidia">NVIDIA NIM</option>
+                                <option value="azure">Azure OpenAI</option>
                             </select>
                             <span style="font-size:11px; color:#71717a;">The Visual IDE will route AI chat, inline edits (Ctrl+K), and composer calls to this provider.</span>
                         </div>
@@ -2147,6 +2185,201 @@
                         <div style="display:flex; align-items:center; gap:10px; margin-top:8px;">
                             <button class="btn btn-indigo" onclick="testCloudProvider('deepseek')"><i class="fa fa-plug"></i> Test Connection Ping</button>
                             <span id="cfg-deepseek-ping-result" style="font-size:12px;"></span>
+                        </div>
+                    </div>
+
+                    <!-- xAI Grok Tab -->
+                    <div id="cfg-panel-xai" style="display:none; flex-direction:column; gap:14px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center;">
+                            <div style="font-weight:700; font-size:14px; color:#f4f4f5;"><i class="fa fa-star"></i> xAI Grok</div>
+                            <span id="cfg-xai-status" class="badge" style="background:#27272a; color:#a1a1aa;">Not Configured</span>
+                        </div>
+                        <div class="settings-group">
+                            <label class="settings-label">xAI API Key</label>
+                            <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
+                                <input type="password" id="cfg-xai-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="xai-...">
+                                <button class="btn" type="button" onclick="togglePasswordVisibility('cfg-xai-key')"><i class="fa fa-eye"></i></button>
+                            </form>
+                        </div>
+                        <div class="settings-group">
+                            <label class="settings-label">Base URL</label>
+                            <input type="text" id="cfg-xai-url" class="settings-input" value="https://api.x.ai/v1">
+                        </div>
+                        <div style="display:flex; align-items:center; gap:10px; margin-top:8px;">
+                            <button class="btn btn-indigo" onclick="testCloudProvider('xai')"><i class="fa fa-plug"></i> Test Connection Ping</button>
+                            <span id="cfg-xai-ping-result" style="font-size:12px;"></span>
+                        </div>
+                    </div>
+
+                    <!-- Mistral AI Tab -->
+                    <div id="cfg-panel-mistral" style="display:none; flex-direction:column; gap:14px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center;">
+                            <div style="font-weight:700; font-size:14px; color:#fb923c;"><i class="fa fa-wind"></i> Mistral AI</div>
+                            <span id="cfg-mistral-status" class="badge" style="background:#27272a; color:#a1a1aa;">Not Configured</span>
+                        </div>
+                        <div class="settings-group">
+                            <label class="settings-label">Mistral API Key</label>
+                            <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
+                                <input type="password" id="cfg-mistral-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="...">
+                                <button class="btn" type="button" onclick="togglePasswordVisibility('cfg-mistral-key')"><i class="fa fa-eye"></i></button>
+                            </form>
+                        </div>
+                        <div class="settings-group">
+                            <label class="settings-label">Base URL</label>
+                            <input type="text" id="cfg-mistral-url" class="settings-input" value="https://api.mistral.ai/v1">
+                        </div>
+                        <div style="display:flex; align-items:center; gap:10px; margin-top:8px;">
+                            <button class="btn btn-indigo" onclick="testCloudProvider('mistral')"><i class="fa fa-plug"></i> Test Connection Ping</button>
+                            <span id="cfg-mistral-ping-result" style="font-size:12px;"></span>
+                        </div>
+                    </div>
+
+                    <!-- Groq LPU Tab -->
+                    <div id="cfg-panel-groq" style="display:none; flex-direction:column; gap:14px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center;">
+                            <div style="font-weight:700; font-size:14px; color:#facc15;"><i class="fa fa-gauge-high"></i> Groq LPU</div>
+                            <span id="cfg-groq-status" class="badge" style="background:#27272a; color:#a1a1aa;">Not Configured</span>
+                        </div>
+                        <div class="settings-group">
+                            <label class="settings-label">Groq API Key</label>
+                            <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
+                                <input type="password" id="cfg-groq-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="gsk_...">
+                                <button class="btn" type="button" onclick="togglePasswordVisibility('cfg-groq-key')"><i class="fa fa-eye"></i></button>
+                            </form>
+                        </div>
+                        <div class="settings-group">
+                            <label class="settings-label">Base URL</label>
+                            <input type="text" id="cfg-groq-url" class="settings-input" value="https://api.groq.com/openai/v1">
+                        </div>
+                        <div style="display:flex; align-items:center; gap:10px; margin-top:8px;">
+                            <button class="btn btn-indigo" onclick="testCloudProvider('groq')"><i class="fa fa-plug"></i> Test Connection Ping</button>
+                            <span id="cfg-groq-ping-result" style="font-size:12px;"></span>
+                        </div>
+                    </div>
+
+                    <!-- OpenRouter Tab -->
+                    <div id="cfg-panel-openrouter" style="display:none; flex-direction:column; gap:14px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center;">
+                            <div style="font-weight:700; font-size:14px; color:#a78bfa;"><i class="fa fa-route"></i> OpenRouter Gateway</div>
+                            <span id="cfg-openrouter-status" class="badge" style="background:#27272a; color:#a1a1aa;">Not Configured</span>
+                        </div>
+                        <div class="settings-group">
+                            <label class="settings-label">OpenRouter API Key</label>
+                            <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
+                                <input type="password" id="cfg-openrouter-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="sk-or-v1-...">
+                                <button class="btn" type="button" onclick="togglePasswordVisibility('cfg-openrouter-key')"><i class="fa fa-eye"></i></button>
+                            </form>
+                        </div>
+                        <div class="settings-group">
+                            <label class="settings-label">Base URL</label>
+                            <input type="text" id="cfg-openrouter-url" class="settings-input" value="https://openrouter.ai/api/v1">
+                        </div>
+                        <div style="display:flex; align-items:center; gap:10px; margin-top:8px;">
+                            <button class="btn btn-indigo" onclick="testCloudProvider('openrouter')"><i class="fa fa-plug"></i> Test Connection Ping</button>
+                            <span id="cfg-openrouter-ping-result" style="font-size:12px;"></span>
+                        </div>
+                    </div>
+
+                    <!-- NVIDIA NIM Tab -->
+                    <div id="cfg-panel-nvidia" style="display:none; flex-direction:column; gap:14px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center;">
+                            <div style="font-weight:700; font-size:14px; color:#84cc16;"><i class="fa fa-microchip"></i> NVIDIA NIM</div>
+                            <span id="cfg-nvidia-status" class="badge" style="background:#27272a; color:#a1a1aa;">Not Configured</span>
+                        </div>
+                        <div class="settings-group">
+                            <label class="settings-label">NVIDIA API Key</label>
+                            <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
+                                <input type="password" id="cfg-nvidia-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="nvapi-...">
+                                <button class="btn" type="button" onclick="togglePasswordVisibility('cfg-nvidia-key')"><i class="fa fa-eye"></i></button>
+                            </form>
+                        </div>
+                        <div class="settings-group">
+                            <label class="settings-label">Base URL</label>
+                            <input type="text" id="cfg-nvidia-url" class="settings-input" value="https://integrate.api.nvidia.com/v1">
+                        </div>
+                        <div style="display:flex; align-items:center; gap:10px; margin-top:8px;">
+                            <button class="btn btn-indigo" onclick="testCloudProvider('nvidia')"><i class="fa fa-plug"></i> Test Connection Ping</button>
+                            <span id="cfg-nvidia-ping-result" style="font-size:12px;"></span>
+                        </div>
+                    </div>
+
+                    <!-- Azure OpenAI Tab -->
+                    <div id="cfg-panel-azure" style="display:none; flex-direction:column; gap:14px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center;">
+                            <div style="font-weight:700; font-size:14px; color:#38bdf8;"><i class="fa fa-cloud"></i> Azure OpenAI</div>
+                            <span id="cfg-azure-status" class="badge" style="background:#27272a; color:#a1a1aa;">Not Configured</span>
+                        </div>
+                        <div class="settings-group">
+                            <label class="settings-label">Azure Resource Name</label>
+                            <input type="text" id="cfg-azure-resource" class="settings-input" placeholder="my-openai-resource">
+                        </div>
+                        <div class="settings-group">
+                            <label class="settings-label">Deployment ID</label>
+                            <input type="text" id="cfg-azure-deployment" class="settings-input" placeholder="gpt-4o">
+                        </div>
+                        <div class="settings-group">
+                            <label class="settings-label">Azure API Key</label>
+                            <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
+                                <input type="password" id="cfg-azure-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="...">
+                                <button class="btn" type="button" onclick="togglePasswordVisibility('cfg-azure-key')"><i class="fa fa-eye"></i></button>
+                            </form>
+                        </div>
+                        <div class="settings-group">
+                            <label class="settings-label">Custom Endpoint URL (Optional)</label>
+                            <input type="text" id="cfg-azure-url" class="settings-input" placeholder="https://my-resource.openai.azure.com">
+                        </div>
+                        <div style="display:flex; align-items:center; gap:10px; margin-top:8px;">
+                            <button class="btn btn-indigo" onclick="testCloudProvider('azure')"><i class="fa fa-plug"></i> Test Connection Ping</button>
+                            <span id="cfg-azure-ping-result" style="font-size:12px;"></span>
+                        </div>
+                    </div>
+
+                    <!-- Codex OAuth Tab -->
+                    <div id="cfg-panel-codex" style="display:none; flex-direction:column; gap:14px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center;">
+                            <div style="font-weight:700; font-size:14px; color:#34d399;"><i class="fa fa-terminal"></i> OpenAI Codex (ChatGPT Web Auth)</div>
+                            <span id="cfg-codex-status" class="badge" style="background:#27272a; color:#a1a1aa;">Not Authenticated</span>
+                        </div>
+                        <p style="font-size:12px; color:#a1a1aa;">Uses existing ChatGPT Web OAuth credentials from <code>~/.hgb/codex_auth.json</code> or <code>~/.codex/auth.json</code>. Authenticate via CLI: <code>hgb auth codex</code>.</p>
+                        <div style="display:flex; align-items:center; gap:10px; margin-top:8px;">
+                            <button class="btn btn-indigo" onclick="testCloudProvider('codex')"><i class="fa fa-plug"></i> Test Codex Dispatch</button>
+                            <span id="cfg-codex-ping-result" style="font-size:12px;"></span>
+                        </div>
+                    </div>
+
+                    <!-- GitHub Copilot OAuth Tab -->
+                    <div id="cfg-panel-copilot" style="display:none; flex-direction:column; gap:14px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center;">
+                            <div style="font-weight:700; font-size:14px; color:#60a5fa;"><i class="fa fa-code"></i> GitHub Copilot (OAuth)</div>
+                            <span id="cfg-copilot-status" class="badge" style="background:#27272a; color:#a1a1aa;">Not Authenticated</span>
+                        </div>
+                        <p style="font-size:12px; color:#a1a1aa;">Uses existing GitHub Copilot OAuth session managed by Hagibis. Authenticate via CLI: <code>hgb auth copilot</code>.</p>
+                        <div style="display:flex; align-items:center; gap:10px; margin-top:8px;">
+                            <button class="btn btn-indigo" onclick="testCloudProvider('copilot')"><i class="fa fa-plug"></i> Test Copilot Dispatch</button>
+                            <span id="cfg-copilot-ping-result" style="font-size:12px;"></span>
+                        </div>
+                    </div>
+
+                    <!-- Local OpenAI Server Tab -->
+                    <div id="cfg-panel-local_openai" style="display:none; flex-direction:column; gap:14px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center;">
+                            <div style="font-weight:700; font-size:14px; color:#22d3ee;"><i class="fa fa-desktop"></i> Local OpenAI-Compatible Server</div>
+                            <span id="cfg-local_openai-status" class="badge" style="background:#064e3b; color:#6ee7b7;">Local Runtime</span>
+                        </div>
+                        <div class="settings-group">
+                            <label class="settings-label">Server Base URL (llama.cpp :8080, LM Studio :1234, vLLM :8000, SGLang :30000)</label>
+                            <input type="text" id="cfg-local_openai-url" class="settings-input" value="http://127.0.0.1:8080/v1">
+                        </div>
+                        <div class="settings-group">
+                            <label class="settings-label">Optional API Key</label>
+                            <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
+                                <input type="password" id="cfg-local_openai-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="(optional)">
+                                <button class="btn" type="button" onclick="togglePasswordVisibility('cfg-local_openai-key')"><i class="fa fa-eye"></i></button>
+                            </form>
+                        </div>
+                        <div style="display:flex; align-items:center; gap:10px; margin-top:8px;">
+                            <button class="btn btn-indigo" onclick="testCloudProvider('local_openai')"><i class="fa fa-plug"></i> Test Connection Ping</button>
+                            <span id="cfg-local_openai-ping-result" style="font-size:12px;"></span>
                         </div>
                     </div>
 
@@ -4155,7 +4388,7 @@
         }
 
         function switchSettingsTab(tab) {
-            const tabs = ['general', 'anthropic', 'openai', 'gemini', 'deepseek', 'ollama'];
+            const tabs = ['general', 'anthropic', 'openai', 'codex', 'copilot', 'gemini', 'deepseek', 'xai', 'mistral', 'groq', 'openrouter', 'nvidia', 'azure', 'local_openai', 'ollama'];
             tabs.forEach(t => {
                 const btn = document.getElementById(`cfg-nav-${t}`);
                 const panel = document.getElementById(`cfg-panel-${t}`);
@@ -4258,6 +4491,36 @@
                     if (dsUrl) dsUrl.value = res.deepseek_base_url;
                 }
 
+                // Populate extra frontier / enterprise / OAuth / local providers
+                const setBadge = (id, ok, yesTxt = 'Configured', noTxt = 'Not Configured') => {
+                    const el = document.getElementById(id);
+                    if (!el) return;
+                    el.innerText = ok ? yesTxt : noTxt;
+                    el.style.background = ok ? '#064e3b' : '#27272a';
+                    el.style.color = ok ? '#6ee7b7' : '#a1a1aa';
+                };
+                ['xai', 'mistral', 'groq', 'openrouter', 'nvidia', 'azure', 'local_openai'].forEach(p => {
+                    setBadge(`cfg-${p}-status`, Boolean(res[`${p}_configured`]));
+                    if (res[`${p}_api_key`]) {
+                        const k = document.getElementById(`cfg-${p}-key`);
+                        if (k) k.value = res[`${p}_api_key`];
+                    }
+                    if (res[`${p}_base_url`]) {
+                        const u = document.getElementById(`cfg-${p}-url`);
+                        if (u) u.value = res[`${p}_base_url`];
+                    }
+                });
+                if (res.azure_resource) {
+                    const el = document.getElementById('cfg-azure-resource');
+                    if (el) el.value = res.azure_resource;
+                }
+                if (res.azure_deployment) {
+                    const el = document.getElementById('cfg-azure-deployment');
+                    if (el) el.value = res.azure_deployment;
+                }
+                setBadge('cfg-codex-status', Boolean(res.codex_configured), 'Authenticated', 'Not Authenticated');
+                setBadge('cfg-copilot-status', Boolean(res.copilot_configured), 'Authenticated', 'Not Authenticated');
+
                 // Populate Ollama
                 if (res.ollama_base_url) {
                     const olUrl = document.getElementById('cfg-ollama-url');
@@ -4278,20 +4541,11 @@
             let baseUrl = null;
             let model = null;
 
-            if (provider === 'anthropic') {
-                apiKey = document.getElementById('cfg-anthropic-key').value.trim();
-                baseUrl = document.getElementById('cfg-anthropic-url').value.trim();
-            } else if (provider === 'openai') {
-                apiKey = document.getElementById('cfg-openai-key').value.trim();
-                baseUrl = document.getElementById('cfg-openai-url').value.trim();
-            } else if (provider === 'gemini') {
-                apiKey = document.getElementById('cfg-gemini-key').value.trim();
-                baseUrl = document.getElementById('cfg-gemini-url').value.trim();
-            } else if (provider === 'deepseek') {
-                apiKey = document.getElementById('cfg-deepseek-key').value.trim();
-                baseUrl = document.getElementById('cfg-deepseek-url').value.trim();
-            } else if (provider === 'ollama') {
-                baseUrl = document.getElementById('cfg-ollama-url').value.trim();
+            if (provider === 'ollama') {
+                baseUrl = document.getElementById('cfg-ollama-url')?.value.trim();
+            } else if (provider !== 'codex' && provider !== 'copilot') {
+                apiKey = document.getElementById(`cfg-${provider}-key`)?.value.trim();
+                baseUrl = document.getElementById(`cfg-${provider}-url`)?.value.trim();
             }
 
             try {
@@ -4333,6 +4587,22 @@
                 gemini_base_url: document.getElementById('cfg-gemini-url')?.value.trim() || null,
                 deepseek_api_key: document.getElementById('cfg-deepseek-key')?.value.trim() || null,
                 deepseek_base_url: document.getElementById('cfg-deepseek-url')?.value.trim() || null,
+                xai_api_key: document.getElementById('cfg-xai-key')?.value.trim() || null,
+                xai_base_url: document.getElementById('cfg-xai-url')?.value.trim() || null,
+                mistral_api_key: document.getElementById('cfg-mistral-key')?.value.trim() || null,
+                mistral_base_url: document.getElementById('cfg-mistral-url')?.value.trim() || null,
+                groq_api_key: document.getElementById('cfg-groq-key')?.value.trim() || null,
+                groq_base_url: document.getElementById('cfg-groq-url')?.value.trim() || null,
+                openrouter_api_key: document.getElementById('cfg-openrouter-key')?.value.trim() || null,
+                openrouter_base_url: document.getElementById('cfg-openrouter-url')?.value.trim() || null,
+                nvidia_api_key: document.getElementById('cfg-nvidia-key')?.value.trim() || null,
+                nvidia_base_url: document.getElementById('cfg-nvidia-url')?.value.trim() || null,
+                azure_api_key: document.getElementById('cfg-azure-key')?.value.trim() || null,
+                azure_resource: document.getElementById('cfg-azure-resource')?.value.trim() || null,
+                azure_deployment: document.getElementById('cfg-azure-deployment')?.value.trim() || null,
+                azure_base_url: document.getElementById('cfg-azure-url')?.value.trim() || null,
+                local_openai_base_url: document.getElementById('cfg-local_openai-url')?.value.trim() || null,
+                local_openai_api_key: document.getElementById('cfg-local_openai-key')?.value.trim() || null,
                 ollama_base_url: document.getElementById('cfg-ollama-url')?.value.trim() || null
             };
 
