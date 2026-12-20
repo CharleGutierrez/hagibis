@@ -81,10 +81,52 @@ impl LspEngine {
             .unwrap_or(false)
     }
 
+    /// Defense-in-depth canonical containment check for LSP paths (handles `file://`, `%2e%2e`, symlinks, null bytes).
+    pub fn resolve_contained_path(&self, raw: &str) -> Option<PathBuf> {
+        let stripped = if let Some(rest) = raw.strip_prefix("file://") {
+            rest
+        } else if raw.contains("://") {
+            return None;
+        } else {
+            raw
+        };
+        if stripped.is_empty() || stripped.contains('\0') {
+            return None;
+        }
+        // Reject percent-encoded traversal/null smuggling and backslashes
+        let decoded = percent_decode_once(stripped)?;
+        if decoded.contains('\0') || decoded.contains('\\') {
+            return None;
+        }
+
+        let canonical_root = std::fs::canonicalize(&self.workspace_root).ok()?;
+        let candidate_path = Path::new(&decoded);
+        let joined = if candidate_path.is_absolute() {
+            candidate_path.to_path_buf()
+        } else {
+            canonical_root.join(candidate_path)
+        };
+        let canonical_target = std::fs::canonicalize(&joined).ok()?;
+        if !canonical_target.starts_with(&canonical_root) {
+            return None;
+        }
+        Some(canonical_target)
+    }
+
+    fn read_contained_limited(&self, raw: &str) -> Option<(PathBuf, String)> {
+        const MAX_LSP_FILE_BYTES: u64 = 2 * 1024 * 1024;
+        let full_path = self.resolve_contained_path(raw)?;
+        let meta = std::fs::metadata(&full_path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_LSP_FILE_BYTES {
+            return None;
+        }
+        let content = std::fs::read_to_string(&full_path).ok()?;
+        Some((full_path, content))
+    }
+
     /// Real AST-powered hover analysis using syn and source analysis
     pub fn analyze_hover(&self, req: &LspHoverRequest) -> Option<LspHoverResponse> {
-        let full_path = self.workspace_root.join(&req.path);
-        let content = std::fs::read_to_string(&full_path).ok()?;
+        let (_full_path, content) = self.read_contained_limited(&req.path)?;
         let lines: Vec<&str> = content.lines().collect();
 
         if req.line == 0 || req.line > lines.len() {
@@ -147,8 +189,7 @@ impl LspEngine {
 
     /// Real AST-powered jump-to-definition search across the workspace
     pub fn find_definition(&self, req: &LspDefinitionRequest) -> Option<LspDefinitionResponse> {
-        let full_path = self.workspace_root.join(&req.path);
-        let content = std::fs::read_to_string(&full_path).ok()?;
+        let (_full_path, content) = self.read_contained_limited(&req.path)?;
         let lines: Vec<&str> = content.lines().collect();
 
         if req.line == 0 || req.line > lines.len() {
@@ -158,10 +199,12 @@ impl LspEngine {
         let line_content = lines[req.line - 1];
         let word = extract_word_at_pos(line_content, req.character)?;
 
-        // Search workspace files for declarations: "fn <word>", "struct <word>", "enum <word>", "trait <word>"
+        // Search workspace files for declarations across Rust, Python, JS/TS, and Zig
         let decl_patterns = [
             format!("fn {} ", word),
             format!("fn {}(", word),
+            format!("async fn {} ", word),
+            format!("async fn {}(", word),
             format!("struct {} ", word),
             format!("struct {}{{", word),
             format!("enum {} ", word),
@@ -171,6 +214,12 @@ impl LspEngine {
             format!("const {} ", word),
             format!("let {} ", word),
             format!("let mut {} ", word),
+            format!("def {}(", word),
+            format!("class {}:", word),
+            format!("class {}(", word),
+            format!("function {}(", word),
+            format!("class {} ", word),
+            format!("const {} =", word),
         ];
 
         // Search in same file first
@@ -187,8 +236,14 @@ impl LspEngine {
             }
         }
 
-        // Search across other workspace files (recursively scanning src/ and crates/)
-        let search_dirs = [self.workspace_root.join("src"), self.workspace_root.join("crates")];
+        // Search across workspace root and key subdirectories
+        let search_dirs = [
+            self.workspace_root.join("src"),
+            self.workspace_root.join("crates"),
+            self.workspace_root.join("integrations"),
+            self.workspace_root.join("mojo"),
+            self.workspace_root.clone(),
+        ];
         for dir in &search_dirs {
             if dir.exists() {
                 if let Some(def) = self.search_dir_for_symbol(dir, &word, &decl_patterns) {
@@ -201,26 +256,42 @@ impl LspEngine {
     }
 
     fn search_dir_for_symbol(&self, dir: &Path, symbol: &str, patterns: &[String]) -> Option<LspDefinitionResponse> {
-        let mut stack = vec![dir.to_path_buf()];
+        let canonical_root = std::fs::canonicalize(&self.workspace_root).ok()?;
+        let mut stack = vec![(dir.to_path_buf(), 0usize)];
+        let mut visited_files = 0usize;
 
-        while let Some(current_dir) = stack.pop() {
+        while let Some((current_dir, depth)) = stack.pop() {
+            if depth > 6 || visited_files >= 800 {
+                continue;
+            }
             if let Ok(entries) = std::fs::read_dir(&current_dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if path.is_dir() {
+                    let Ok(ft) = entry.file_type() else { continue };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    if ft.is_dir() {
                         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                        if file_name != "target" && file_name != ".git" && file_name != "node_modules" {
-                            stack.push(path);
+                        if !crate::visual_ide::is_ignored_workspace_dir(file_name) {
+                            stack.push((path, depth + 1));
                         }
-                    } else if path.is_file() {
+                    } else if ft.is_file() {
                         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                        if ext == "rs" || ext == "zig" || ext == "js" || ext == "ts" || ext == "py" {
+                        if ext == "rs" || ext == "zig" || ext == "js" || ext == "ts" || ext == "py" || ext == "mojo" {
+                            if let Ok(meta) = entry.metadata() {
+                                if meta.len() > 2 * 1024 * 1024 {
+                                    continue;
+                                }
+                            }
+                            visited_files += 1;
                             if let Ok(content) = std::fs::read_to_string(&path) {
                                 for (line_idx, line) in content.lines().enumerate() {
                                     let trimmed = line.trim();
                                     for pat in patterns {
                                         if trimmed.contains(pat.as_str()) {
-                                            let rel = path.strip_prefix(&self.workspace_root).unwrap_or(&path);
+                                            let canon = std::fs::canonicalize(&path).unwrap_or(path.clone());
+                                            let rel = canon.strip_prefix(&canonical_root).unwrap_or(&path);
                                             return Some(LspDefinitionResponse {
                                                 uri: rel.to_string_lossy().to_string(),
                                                 line: line_idx + 1,
@@ -275,9 +346,8 @@ impl LspEngine {
             }
         }
 
-        // Add workspace identifiers from current file
-        let full_path = self.workspace_root.join(path);
-        if let Ok(content) = std::fs::read_to_string(&full_path) {
+        // Add workspace identifiers from current file (strictly contained inside workspace)
+        if let Some((_full_path, content)) = self.read_contained_limited(path) {
             for word in content.split(|c: char| !c.is_alphanumeric() && c != '_') {
                 if word.len() >= 3 && (prefix.is_empty() || word.starts_with(&prefix)) {
                     if !items.iter().any(|i| i.label == word) {
@@ -297,17 +367,40 @@ impl LspEngine {
     }
 }
 
+fn percent_decode_once(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 fn extract_word_at_pos(line: &str, character: usize) -> Option<String> {
     let chars: Vec<char> = line.chars().collect();
-    if chars.is_empty() || character == 0 || character > chars.len() {
+    if chars.is_empty() || character == 0 || character > chars.len() + 1 {
         return None;
     }
 
-    let idx = character.saturating_sub(1);
     let is_ident_char = |c: char| c.is_alphanumeric() || c == '_';
+    let mut idx = (character.saturating_sub(1)).min(chars.len() - 1);
 
+    // Handle cursor positioned immediately after an identifier (e.g., `hello|()`)
     if !is_ident_char(chars[idx]) {
-        return None;
+        if idx > 0 && is_ident_char(chars[idx - 1]) {
+            idx -= 1;
+        } else {
+            return None;
+        }
     }
 
     let mut start = idx;
@@ -381,6 +474,24 @@ impl UserSession {
         let completions = engine.get_completions("server.rs", "let session = User", 18);
         assert!(!completions.is_empty());
         assert!(completions.iter().any(|c| c.label == "UserSession"));
+
+        // Path traversal defense-in-depth
+        assert!(engine.resolve_contained_path("../../etc/passwd").is_none());
+        assert!(engine.resolve_contained_path("file:///etc/passwd").is_none());
+        assert!(engine.resolve_contained_path("%2e%2e/%2e%2e/etc/passwd").is_none());
+        assert!(engine.analyze_hover(&LspHoverRequest {
+            path: "../../etc/passwd".to_string(),
+            line: 1,
+            character: 1,
+        }).is_none());
+        let bad_comp = engine.get_completions("../../etc/passwd", "root", 4);
+        assert!(!bad_comp.iter().any(|c| c.detail.as_deref().unwrap_or("").contains("etc/passwd")));
+    }
+
+    #[test]
+    fn test_extract_word_at_pos_cursor_after_identifier() {
+        assert_eq!(extract_word_at_pos("hello()", 6).as_deref(), Some("hello"));
+        assert_eq!(extract_word_at_pos("hello", 6).as_deref(), Some("hello"));
     }
 }
 

@@ -1532,7 +1532,7 @@
                     </div>
                     <!-- Preview Screen Wrapper -->
                     <div id="preview-screen-wrapper" style="flex:1; display:flex; justify-content:center; align-items:stretch; background:#0e0e11; overflow:hidden; position:relative;">
-                        <iframe id="live-preview-iframe" src="about:blank" style="width:100%; height:100%; border:none; background:#ffffff; transition:width 0.2s ease;" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals"></iframe>
+                        <iframe id="live-preview-iframe" src="about:blank" style="width:100%; height:100%; border:none; background:#ffffff; transition:width 0.2s ease;" sandbox="allow-scripts allow-forms allow-modals"></iframe>
                     </div>
                 </div>
 
@@ -1832,6 +1832,10 @@
     <!-- 24px Modern Status Bar -->
     <footer class="status-bar" id="status-bar">
         <div class="status-bar-left">
+            <span class="status-bar-item" id="sb-server-health" onclick="pollServerHealth()" title="IDE Backend Health (Click to Refresh)" style="color:#10b981; cursor:pointer;">
+                <i class="fa fa-circle" id="sb-server-health-dot" style="font-size:8px; color:#10b981;"></i>
+                <span id="sb-server-health-text">Live</span>
+            </span>
             <span class="status-bar-item" onclick="openBranchManagerModal()" title="Git Branch (Click to Switch/Create)">
                 <i class="fa fa-code-branch" style="color:#38bdf8;"></i>
                 <span id="sb-branch-name">main</span>
@@ -1987,10 +1991,12 @@
             </div>
             <div style="padding:16px 20px;">
                 <p style="font-size:13px; color:#94a3b8; margin-bottom:14px;">This Hagibis Sovereign PWA Studio instance is protected by a remote auth token. Enter your security token to continue.</p>
-                <input type="password" id="auth-token-input" placeholder="Enter security token (e.g. hgb-...)" style="width:100%; padding:10px 12px; background:#1e293b; border:1px solid #334155; border-radius:6px; color:#f8fafc; font-family:monospace; font-size:13px; outline:none;" onkeydown="if(event.key==='Enter') verifyAndSubmitAuthToken();">
-                <div style="display:flex; justify-content:flex-end; gap:10px; margin-top:16px;">
-                    <button class="btn btn-primary" onclick="verifyAndSubmitAuthToken()" style="background:#0284c7; border-color:#0369a1; padding:8px 16px;"><i class="fa fa-unlock"></i> Unlock IDE</button>
-                </div>
+                <form autocomplete="off" onsubmit="event.preventDefault(); verifyAndSubmitAuthToken();">
+                    <input type="password" id="auth-token-input" autocomplete="off" placeholder="Enter security token (e.g. hgb-...)" style="width:100%; padding:10px 12px; background:#1e293b; border:1px solid #334155; border-radius:6px; color:#f8fafc; font-family:monospace; font-size:13px; outline:none;">
+                    <div style="display:flex; justify-content:flex-end; gap:10px; margin-top:16px;">
+                        <button class="btn btn-primary" type="submit" style="background:#0284c7; border-color:#0369a1; padding:8px 16px;"><i class="fa fa-unlock"></i> Unlock IDE</button>
+                    </div>
+                </form>
             </div>
         </div>
     </div>
@@ -2059,10 +2065,10 @@
                         </div>
                         <div class="settings-group">
                             <label class="settings-label">Anthropic API Key</label>
-                            <div style="display:flex; gap:6px;">
-                                <input type="password" id="cfg-anthropic-key" class="settings-input" style="flex:1;" placeholder="sk-ant-api03-...">
+                            <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
+                                <input type="password" id="cfg-anthropic-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="sk-ant-api03-...">
                                 <button class="btn" type="button" onclick="togglePasswordVisibility('cfg-anthropic-key')"><i class="fa fa-eye"></i></button>
-                            </div>
+                            </form>
                             <span style="font-size:11px; color:#71717a;">Keys are stored encrypted on local disk in ~/.hgb/credentials.json.</span>
                         </div>
                         <div class="settings-group">
@@ -2083,10 +2089,10 @@
                         </div>
                         <div class="settings-group">
                             <label class="settings-label">OpenAI API Key</label>
-                            <div style="display:flex; gap:6px;">
-                                <input type="password" id="cfg-openai-key" class="settings-input" style="flex:1;" placeholder="sk-proj-...">
+                            <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
+                                <input type="password" id="cfg-openai-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="sk-proj-...">
                                 <button class="btn" type="button" onclick="togglePasswordVisibility('cfg-openai-key')"><i class="fa fa-eye"></i></button>
-                            </div>
+                            </form>
                         </div>
                         <div class="settings-group">
                             <label class="settings-label">Base URL (API Endpoint)</label>
@@ -2106,10 +2112,10 @@
                         </div>
                         <div class="settings-group">
                             <label class="settings-label">Gemini API Key</label>
-                            <div style="display:flex; gap:6px;">
-                                <input type="password" id="cfg-gemini-key" class="settings-input" style="flex:1;" placeholder="AIzaSy...">
+                            <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
+                                <input type="password" id="cfg-gemini-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="AIzaSy...">
                                 <button class="btn" type="button" onclick="togglePasswordVisibility('cfg-gemini-key')"><i class="fa fa-eye"></i></button>
-                            </div>
+                            </form>
                         </div>
                         <div class="settings-group">
                             <label class="settings-label">Base URL (API Endpoint)</label>
@@ -2129,10 +2135,10 @@
                         </div>
                         <div class="settings-group">
                             <label class="settings-label">DeepSeek API Key</label>
-                            <div style="display:flex; gap:6px;">
-                                <input type="password" id="cfg-deepseek-key" class="settings-input" style="flex:1;" placeholder="sk-...">
+                            <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
+                                <input type="password" id="cfg-deepseek-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="sk-...">
                                 <button class="btn" type="button" onclick="togglePasswordVisibility('cfg-deepseek-key')"><i class="fa fa-eye"></i></button>
-                            </div>
+                            </form>
                         </div>
                         <div class="settings-group">
                             <label class="settings-label">Base URL (API Endpoint)</label>
@@ -2249,11 +2255,6 @@
         let currentRules = "";
 
         const isTauri = typeof window !== 'undefined' && window.__TAURI__ && window.__TAURI__.core;
-        const tauriBadgeEl = document.getElementById('tauri-badge');
-        if (tauriBadgeEl) {
-            tauriBadgeEl.innerText = 'AXUM + WEBSOCKET';
-            tauriBadgeEl.style.background = '#065f46';
-        }
 
         function escapeHtml(str) {
             return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -2540,7 +2541,7 @@
                 bar.innerHTML = `
                     <span class="crumb-item" onclick="loadWorkspace()"><i class="fa-solid fa-cube"></i> hagibis</span>
                     <i class="fa-solid fa-chevron-right crumb-sep"></i>
-                    <span class="crumb-item crumb-file" id="breadcrumb-file"><i class="fa-brands fa-rust"></i> Select a file...</span>
+                    <span class="crumb-item crumb-file"><i class="fa-brands fa-rust"></i> Select a file...</span>
                 `;
                 return;
             }
@@ -2943,6 +2944,17 @@
                     openAuthModal();
                     throw new Error('Authentication required');
                 }
+                if (!res.ok) {
+                    const errText = await res.text().catch(() => '');
+                    let errMsg = `HTTP ${res.status}`;
+                    try {
+                        const parsed = JSON.parse(errText);
+                        errMsg = parsed.error || parsed.message || errMsg;
+                    } catch (_) {
+                        if (errText) errMsg = errText.slice(0, 240);
+                    }
+                    throw new Error(errMsg);
+                }
                 if (cmd === 'read_file') return await res.text();
                 return await res.json();
             } catch (err) {
@@ -3081,15 +3093,27 @@
                                             character: position.column,
                                         });
                                         if (Array.isArray(items)) {
+                                            const kindMap = {
+                                                keyword: monaco.languages.CompletionItemKind.Keyword,
+                                                function: monaco.languages.CompletionItemKind.Function,
+                                                struct: monaco.languages.CompletionItemKind.Struct,
+                                                enum: monaco.languages.CompletionItemKind.Enum,
+                                                macro: monaco.languages.CompletionItemKind.Snippet,
+                                                identifier: monaco.languages.CompletionItemKind.Variable,
+                                            };
                                             return {
-                                                suggestions: items.map(item => ({
-                                                    label: item.label,
-                                                    kind: monaco.languages.CompletionItemKind.Keyword,
-                                                    detail: item.detail,
-                                                    documentation: item.documentation,
-                                                    insertText: item.insert_text,
-                                                    insertTextRules: monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet,
-                                                }))
+                                                suggestions: items.map(item => {
+                                                    const ins = item.insert_text || item.label;
+                                                    const isSnippet = typeof ins === 'string' && ins.includes('${');
+                                                    return {
+                                                        label: item.label,
+                                                        kind: kindMap[item.kind] || monaco.languages.CompletionItemKind.Text,
+                                                        detail: item.detail,
+                                                        documentation: item.documentation,
+                                                        insertText: ins,
+                                                        insertTextRules: isSnippet ? monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet : undefined,
+                                                    };
+                                                })
                                             };
                                         }
                                     } catch (err) { /* silent */ }
@@ -8864,8 +8888,11 @@ sim_out = execute_scenario("${scenario}")
                 if (chat && (chat.style.display === 'none' || (isCompactViewport() && !chat.classList.contains('drawer-open')))) {
                     toggleChatPanel();
                 }
-                const modeSel = document.getElementById('chat-mode-select');
-                if (modeSel) modeSel.value = 'agent';
+                const agentToggle = document.getElementById('agent-loop-mode');
+                if (agentToggle) {
+                    agentToggle.checked = true;
+                    agentToggle.dispatchEvent(new Event('change'));
+                }
                 const chatInput = document.getElementById('chat-input');
                 if (chatInput) chatInput.focus();
             } else if (action === 'composer') {
@@ -8903,6 +8930,32 @@ sim_out = execute_scenario("${scenario}")
         initFsWatcher();
         loadCloudSettingsIntoUi();
         discoverTests();
+        async function pollServerHealth() {
+            const dot = document.getElementById('sb-server-health-dot');
+            const text = document.getElementById('sb-server-health-text');
+            const item = document.getElementById('sb-server-health');
+            try {
+                const res = await fetch('/api/health', { cache: 'no-store' });
+                if (res.ok) {
+                    const data = await res.json();
+                    if (dot) dot.style.color = '#10b981';
+                    if (text) text.innerText = `Live`;
+                    if (item) {
+                        item.style.color = '#10b981';
+                        item.title = `IDE Backend Online (v${data.version || '?'}, uptime ${data.uptime_s ?? 0}s)`;
+                    }
+                    return;
+                }
+            } catch (_) {}
+            if (dot) dot.style.color = '#ef4444';
+            if (text) text.innerText = 'Offline';
+            if (item) {
+                item.style.color = '#ef4444';
+                item.title = 'IDE Backend Unreachable — run hgb ide to reconnect';
+            }
+        }
+        pollServerHealth();
+        setInterval(pollServerHealth, 20000);
         initServiceWorker();
         applyInitialUrlAction();
         window.HgbWasmKernel.init();

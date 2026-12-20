@@ -4121,7 +4121,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         return state.run_interactive().await.map_err(|e| Box::new(e) as Box<dyn std::error::Error>);
     }
 
-    if let Commands::Ide { path, pwa: _, web: _, port, no_open, token, generate_token } = command {
+    if let Commands::Ide { path, pwa, web, port, no_open, token, generate_token } = command {
+        if pwa && web {
+            eprintln!("Note: both --pwa and --web specified; serving unified PWA Studio.");
+        }
         let target_dir = path
             .as_ref()
             .map(|p| {
@@ -4140,7 +4143,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")));
 
         let mut server = hgb_nextgen::VisualIdeServer::new(port, target_dir.clone());
-        if let Some(t) = token {
+        let env_token = std::env::var("HGB_IDE_TOKEN").ok().filter(|t| !t.trim().is_empty());
+        if let Some(t) = token.or(env_token) {
             server = server.with_auth_token(Some(t));
         } else if generate_token {
             let gen = format!("hgb-{}", &uuid::Uuid::new_v4().to_string().replace("-", "")[..24]);

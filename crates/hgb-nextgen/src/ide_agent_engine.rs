@@ -408,7 +408,12 @@ impl IdeAgentEngine {
                 status: "planning".to_string(),
             });
 
-            // For each target file, synthesize code with local Ollama
+            // For each target file, synthesize code with local Ollama (honoring HGB_OLLAMA_URL)
+            let ollama_base = std::env::var("HGB_OLLAMA_URL")
+                .ok()
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
+            let ollama_gen_url = format!("{}/api/generate", ollama_base.trim_end_matches('/'));
             for plan in &mut current_plans {
                 let file_prompt = format!(
                     "Task: {}\nFile: {}\nOriginal Code:\n```\n{}\n```\nOutput ONLY the replacement code enclosed in ``` fenced block.",
@@ -422,7 +427,7 @@ impl IdeAgentEngine {
                 });
 
                 let mut code = String::new();
-                if let Ok(resp) = client.post("http://127.0.0.1:11434/api/generate")
+                if let Ok(resp) = client.post(&ollama_gen_url)
                     .json(&ollama_req)
                     .timeout(std::time::Duration::from_secs(30))
                     .send()
@@ -442,7 +447,7 @@ impl IdeAgentEngine {
                         "prompt": file_prompt,
                         "stream": false
                     });
-                    if let Ok(resp) = client.post("http://127.0.0.1:11434/api/generate")
+                    if let Ok(resp) = client.post(&ollama_gen_url)
                         .json(&fb_req)
                         .timeout(std::time::Duration::from_secs(20))
                         .send()
@@ -565,12 +570,18 @@ impl IdeAgentEngine {
     ) -> Result<McpToolCallResponse, String> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-        let mut child = tokio::process::Command::new("bash")
-            .arg("-c")
+        let mut cmd = tokio::process::Command::new("bash");
+        cmd.arg("-c")
             .arg(server_cmd)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn MCP server: {}", e))?;
 
@@ -697,7 +708,22 @@ impl IdeAgentEngine {
         match tokio::time::timeout(timeout_call, read_call_fut).await {
             Ok(Ok(res)) => Ok(res),
             _ => {
-                let out = child.wait_with_output().await.map_err(|e| e.to_string())?;
+                // Ensure orphaned grandchild processes in the process group are terminated on timeout
+                #[cfg(unix)]
+                if let Some(pid) = child.id() {
+                    let _ = tokio::process::Command::new("kill")
+                        .args(["-9", &format!("-{}", pid)])
+                        .output()
+                        .await;
+                }
+                let _ = child.kill().await;
+                let out = match tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    child.wait_with_output(),
+                ).await {
+                    Ok(Ok(o)) => o,
+                    _ => return Err("MCP tool call timed out".to_string()),
+                };
                 let stdout_str = String::from_utf8_lossy(&out.stdout).to_string();
                 let stderr_str = String::from_utf8_lossy(&out.stderr).to_string();
                 for line in stdout_str.lines() {

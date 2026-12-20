@@ -19,9 +19,115 @@ use std::time::Instant;
 use tokio::fs;
 
 static CHECKPOINT_MGR: OnceLock<Mutex<SwarmCheckpointManager>> = OnceLock::new();
+static SERVER_START_TIME: OnceLock<Instant> = OnceLock::new();
 
 fn get_checkpoint_mgr() -> &'static Mutex<SwarmCheckpointManager> {
     CHECKPOINT_MGR.get_or_init(|| Mutex::new(SwarmCheckpointManager::new()))
+}
+
+fn server_uptime_secs() -> u64 {
+    SERVER_START_TIME.get_or_init(Instant::now).elapsed().as_secs()
+}
+
+/// Validates and normalizes an Ollama base URL (only http:// or https://).
+fn resolved_ollama_base(settings: &crate::cloud_settings::CloudSettings) -> String {
+    settings
+        .ollama_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .unwrap_or("http://127.0.0.1:11434")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// Percent-decodes once, returning None on invalid %XX escapes.
+fn percent_decode_once(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Atomic USB/vfat-safe file write: creates parent dirs, writes same-dir temp file,
+/// syncs (ignoring EINVAL/EOPNOTSUPP on vfat), preserves Unix permissions if existing, and renames.
+async fn atomic_write_file(target: &Path, content: &[u8]) -> Result<(), std::io::Error> {
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let parent = target.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Target path has no parent directory")
+    })?;
+    fs::create_dir_all(parent).await?;
+
+    let existing_perms = fs::metadata(target).await.ok().map(|m| m.permissions());
+    let fname = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{}.hgb-tmp.{}.{}", fname, std::process::id(), seq));
+
+    let write_res = async {
+        use tokio::io::AsyncWriteExt;
+        let mut f = fs::File::create(&tmp_path).await?;
+        f.write_all(content).await?;
+        if let Err(e) = f.sync_all().await {
+            // vfat / USB mounts may return EINVAL (22) or EOPNOTSUPP (95) on fsync
+            if !matches!(e.raw_os_error(), Some(22) | Some(95)) {
+                return Err(e);
+            }
+        }
+        drop(f);
+        if let Some(perms) = existing_perms {
+            let _ = fs::set_permissions(&tmp_path, perms).await;
+        }
+        fs::rename(&tmp_path, target).await?;
+        Ok(())
+    }
+    .await;
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path).await;
+    }
+    write_res
+}
+
+fn is_valid_git_ref_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.contains('\0')
+        && !name.contains("..")
+}
+
+fn strip_code_fences(raw: &str) -> String {
+    if raw.contains("```") {
+        let parts: Vec<&str> = raw.split("```").collect();
+        if parts.len() >= 2 {
+            let code_part = parts[1];
+            let lines: Vec<&str> = code_part.lines().collect();
+            if let Some(first) = lines.first() {
+                let f = first.trim().to_ascii_lowercase();
+                if matches!(
+                    f.as_str(),
+                    "rust" | "rs" | "zig" | "js" | "javascript" | "ts" | "typescript" | "python" | "py" | "html" | "css" | "json" | "mojo" | "c" | "cpp"
+                ) {
+                    return lines[1..].join("\n");
+                }
+            }
+            return code_part.to_string();
+        }
+    }
+    raw.to_string()
 }
 
 #[derive(Clone)]
@@ -501,6 +607,7 @@ impl VisualIdeServer {
             .route("/sw.js", get(Self::serve_sw))
             .route("/icon.svg", get(Self::serve_icon))
             .route("/hgb_kernel.wasm", get(Self::serve_wasm_kernel))
+            .route("/api/health", get(Self::handle_health))
             .route("/api/wasm_kernel/health", get(Self::handle_wasm_kernel_health))
             .route("/ws/telemetry", get(Self::handle_telemetry_ws))
             .route("/api/cockpit/state", get(Self::handle_cockpit_state))
@@ -704,8 +811,11 @@ impl VisualIdeServer {
     pub fn inject_security_headers(headers: &mut axum::http::HeaderMap) {
         headers.insert(
             "Content-Security-Policy",
-            "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: ws: wss:;".parse().unwrap(),
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; font-src 'self' data: https://cdnjs.cloudflare.com; img-src 'self' data: blob:; connect-src 'self' ws: wss: https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; worker-src 'self' blob:; frame-src 'self' blob: data: http://127.0.0.1:* http://localhost:*; frame-ancestors 'none'; base-uri 'self'; object-src 'none';"
+                .parse()
+                .unwrap(),
         );
+        headers.insert("Referrer-Policy", "no-referrer".parse().unwrap());
         headers.insert("X-Content-Type-Options", "nosniff".parse().unwrap());
         headers.insert("X-Frame-Options", "DENY".parse().unwrap());
     }
@@ -782,6 +892,7 @@ impl VisualIdeServer {
         if path == "/"
             || path == "/cockpit"
             || path == "/hgb_kernel.wasm"
+            || path == "/api/health"
             || path == "/api/wasm_kernel/health"
             || path == "/manifest.json"
             || path == "/manifest.webmanifest"
@@ -952,6 +1063,19 @@ impl VisualIdeServer {
                 HGB_KERNEL_WASM.to_vec(),
             ).into_response()
         }
+    }
+
+    pub async fn handle_health() -> impl IntoResponse {
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ok",
+                "service": "hagibis-visual-ide",
+                "version": env!("CARGO_PKG_VERSION"),
+                "uptime_s": server_uptime_secs()
+            })),
+        )
+            .into_response()
     }
 
     pub async fn handle_wasm_kernel_health() -> impl IntoResponse {
@@ -1132,6 +1256,26 @@ impl VisualIdeServer {
         }
     }
 
+    /// Resolves and strictly confines an LSP path or `file://` URI inside `workspace_root`.
+    pub fn resolve_contained_lsp_path(&self, raw: &str) -> Result<PathBuf, String> {
+        let stripped = if let Some(rest) = raw.strip_prefix("file://") {
+            rest
+        } else if raw.contains("://") {
+            return Err(format!("Unsupported URI scheme in LSP path: '{}'", raw));
+        } else {
+            raw
+        };
+        if stripped.is_empty() || stripped.contains('\0') {
+            return Err("Invalid empty or null LSP path".to_string());
+        }
+        let decoded = percent_decode_once(stripped)
+            .ok_or_else(|| "Invalid percent-encoding in LSP path".to_string())?;
+        if decoded.contains('\0') || decoded.contains('\\') {
+            return Err("Forbidden character in LSP path".to_string());
+        }
+        self.verify_contained_path(Path::new(&decoded))
+    }
+
     async fn handle_get_file(
         State(state): State<Arc<Self>>,
         Query(query): Query<FileQuery>,
@@ -1140,8 +1284,23 @@ impl VisualIdeServer {
             Ok(p) => p,
             Err(e) => return (StatusCode::FORBIDDEN, e).into_response(),
         };
-        match fs::read_to_string(&target).await {
-            Ok(content) => (StatusCode::OK, content).into_response(),
+        match fs::read(&target).await {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(content) => (StatusCode::OK, content).into_response(),
+                Err(e) => {
+                    let size_bytes = e.into_bytes().len();
+                    (
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                        Json(serde_json::json!({
+                            "error": "binary_file",
+                            "message": "File is binary or non-UTF-8 and cannot be opened in text editor.",
+                            "is_binary": true,
+                            "size_bytes": size_bytes
+                        })),
+                    )
+                        .into_response()
+                }
+            },
             Err(e) => (StatusCode::NOT_FOUND, format!("Error reading file: {}", e)).into_response(),
         }
     }
@@ -1154,8 +1313,12 @@ impl VisualIdeServer {
             Ok(p) => p,
             Err(e) => return (StatusCode::FORBIDDEN, e).into_response(),
         };
-        match fs::write(&target, payload.content).await {
-            Ok(_) => (StatusCode::OK, Json(serde_json::json!({ "status": "saved", "path": payload.path }))).into_response(),
+        match atomic_write_file(&target, payload.content.as_bytes()).await {
+            Ok(_) => (
+                StatusCode::OK,
+                Json(serde_json::json!({ "status": "saved", "path": payload.path, "atomic": true })),
+            )
+                .into_response(),
             Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Error writing file: {}", e)).into_response(),
         }
     }
@@ -1276,11 +1439,30 @@ impl VisualIdeServer {
             prompt_clone
         };
 
-        let cloud = state.cloud_settings.read().await;
-        let msgs = vec![crate::cloud_settings::ChatMessageItem {
+        let mut cloud = state.cloud_settings.read().await.clone();
+        if let Some(req_model) = payload.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            cloud.active_model = req_model.to_string();
+        }
+        let ollama_base = resolved_ollama_base(&cloud);
+
+        let mut msgs: Vec<crate::cloud_settings::ChatMessageItem> = Vec::new();
+        if let Some(hist) = payload.history {
+            let start = hist.len().saturating_sub(30);
+            for m in hist.into_iter().skip(start) {
+                let role = match m.role.as_str() {
+                    "assistant" | "system" | "user" => m.role,
+                    _ => "user".to_string(),
+                };
+                msgs.push(crate::cloud_settings::ChatMessageItem {
+                    role,
+                    content: m.content,
+                });
+            }
+        }
+        msgs.push(crate::cloud_settings::ChatMessageItem {
             role: "user".to_string(),
             content: prompt_full.clone(),
-        }];
+        });
 
         match cloud.dispatch_chat(&msgs, Some("You are Hagibis Visual Copilot, an expert AI pair-programmer.")).await {
             Ok(text) => {
@@ -1292,13 +1474,24 @@ impl VisualIdeServer {
                 }))).into_response()
             }
             Err(e) => {
-                let client = reqwest::Client::new();
+                let client = SHARED_HTTP_CLIENT.get_or_init(|| {
+                    reqwest::Client::builder()
+                        .timeout(std::time::Duration::from_secs(30))
+                        .build()
+                        .unwrap_or_default()
+                });
+                let fallback_model = payload
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or("qwen2.5-coder:1.5b");
                 let fallback_req = serde_json::json!({
-                    "model": "qwen2.5-coder:1.5b",
+                    "model": fallback_model,
                     "prompt": format!("Task: {}\nProvide direct, surgical code corrections.", payload.prompt),
                     "stream": false
                 });
-                match client.post("http://127.0.0.1:11434/api/generate")
+                match client.post(format!("{}/api/generate", ollama_base))
                     .json(&fallback_req)
                     .timeout(std::time::Duration::from_secs(15))
                     .send()
@@ -1308,7 +1501,8 @@ impl VisualIdeServer {
                             let text = json.get("response").and_then(|v| v.as_str()).unwrap_or("No response content");
                             (StatusCode::OK, Json(serde_json::json!({
                                 "response": text,
-                                "model": "qwen2.5-coder:1.5b",
+                                "model": fallback_model,
+                                "provider": "ollama",
                                 "status": "success"
                             }))).into_response()
                         } else {
@@ -1566,57 +1760,52 @@ impl VisualIdeServer {
         }))).into_response()
     }
 
-    async fn handle_inline_edit(Json(payload): Json<InlineEditPayload>) -> impl IntoResponse {
-        let client = reqwest::Client::new();
+    async fn handle_inline_edit(State(state): State<Arc<Self>>, Json(payload): Json<InlineEditPayload>) -> impl IntoResponse {
+        let cloud = state.cloud_settings.read().await.clone();
         let prompt = format!(
             "File: {}\nContext:\n```\n{}\n```\nSelected Code to modify:\n```\n{}\n```\nInstruction: {}\nProvide ONLY the replacement code snippet directly, without explanations or commentary.",
             payload.path, payload.file_context, payload.selected_text, payload.instruction
         );
 
-        let ollama_req = serde_json::json!({
-            "model": "dynabook-coder:latest",
-            "prompt": prompt,
-            "stream": false
-        });
+        let msgs = vec![crate::cloud_settings::ChatMessageItem {
+            role: "user".to_string(),
+            content: prompt.clone(),
+        }];
 
-        let mut replacement = String::new();
-
-        if let Ok(resp) = client.post("http://127.0.0.1:11434/api/generate")
-            .json(&ollama_req)
-            .timeout(std::time::Duration::from_secs(30))
-            .send()
+        let mut replacement = cloud
+            .dispatch_chat(&msgs, Some("You are an expert code editor. Output ONLY replacement code."))
             .await
-        {
-            if let Ok(json) = resp.json::<serde_json::Value>().await {
-                if let Some(text) = json.get("response").and_then(|v| v.as_str()) {
-                    replacement = text.to_string();
+            .unwrap_or_default();
+
+        if replacement.is_empty() {
+            let ollama_base = resolved_ollama_base(&cloud);
+            let client = reqwest::Client::new();
+            let ollama_req = serde_json::json!({
+                "model": if !cloud.active_model.is_empty() { &cloud.active_model } else { "qwen2.5-coder:1.5b" },
+                "prompt": prompt,
+                "stream": false
+            });
+            if let Ok(resp) = client.post(format!("{}/api/generate", ollama_base))
+                .json(&ollama_req)
+                .timeout(std::time::Duration::from_secs(30))
+                .send()
+                .await
+            {
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    if let Some(text) = json.get("response").and_then(|v| v.as_str()) {
+                        replacement = text.to_string();
+                    }
                 }
             }
         }
 
         if replacement.is_empty() {
             return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
-                "error": "Local LLM failed to generate inline edit. Ensure Ollama is running ('ollama serve') and model is available."
+                "error": "AI model failed to generate inline edit. Configure a provider in Settings or start Ollama ('ollama serve')."
             }))).into_response();
         }
 
-        // Clean markdown fences
-        let clean = if replacement.contains("```") {
-            let parts: Vec<&str> = replacement.split("```").collect();
-            if parts.len() >= 2 {
-                let code_part = parts[1];
-                let lines: Vec<&str> = code_part.lines().collect();
-                if !lines.is_empty() && (lines[0].starts_with("rust") || lines[0].starts_with("zig") || lines[0].starts_with("js")) {
-                    lines[1..].join("\n")
-                } else {
-                    code_part.to_string()
-                }
-            } else {
-                replacement
-            }
-        } else {
-            replacement
-        };
+        let clean = strip_code_fences(&replacement);
 
         let (lines, metrics) = InlineDiffEngine::compute_inline_diff(&payload.selected_text, &clean);
         let ansi_terminal = InlineDiffEngine::render_ansi_inline_diff(&payload.selected_text, &clean);
@@ -1640,6 +1829,13 @@ impl VisualIdeServer {
             }
         }
 
+        let cloud = state.cloud_settings.read().await.clone();
+        let ollama_base = resolved_ollama_base(&cloud);
+        let active_model = if !cloud.active_model.is_empty() {
+            cloud.active_model.clone()
+        } else {
+            "qwen2.5-coder:1.5b".to_string()
+        };
         let mut file_plans = Vec::new();
         let client = reqwest::Client::new();
 
@@ -1650,33 +1846,22 @@ impl VisualIdeServer {
                 file_path, orig, payload.prompt
             );
 
-            let file_req = serde_json::json!({
-                "model": "dynabook-coder:latest",
-                "prompt": file_prompt,
-                "stream": false
-            });
-
-            let mut modif = String::new();
-            if let Ok(resp) = client.post("http://127.0.0.1:11434/api/generate")
-                .json(&file_req)
-                .timeout(std::time::Duration::from_secs(30))
-                .send()
+            let msgs = vec![crate::cloud_settings::ChatMessageItem {
+                role: "user".to_string(),
+                content: file_prompt.clone(),
+            }];
+            let mut modif = cloud
+                .dispatch_chat(&msgs, Some("You are Hagibis Composer. Output ONLY updated code in markdown fences."))
                 .await
-            {
-                if let Ok(json) = resp.json::<serde_json::Value>().await {
-                    if let Some(text) = json.get("response").and_then(|v| v.as_str()) {
-                        modif = text.to_string();
-                    }
-                }
-            }
+                .unwrap_or_default();
 
             if modif.is_empty() {
                 let fb_req = serde_json::json!({
-                    "model": "qwen2.5-coder:1.5b",
+                    "model": &active_model,
                     "prompt": file_prompt,
                     "stream": false
                 });
-                if let Ok(resp) = client.post("http://127.0.0.1:11434/api/generate")
+                if let Ok(resp) = client.post(format!("{}/api/generate", ollama_base))
                     .json(&fb_req)
                     .timeout(std::time::Duration::from_secs(20))
                     .send()
@@ -1690,24 +1875,11 @@ impl VisualIdeServer {
                 }
             }
 
-            let clean_modif = if modif.contains("```") {
-                let parts: Vec<&str> = modif.split("```").collect();
-                if parts.len() >= 2 {
-                    let code_part = parts[1];
-                    let lines: Vec<&str> = code_part.lines().collect();
-                    if !lines.is_empty() && (lines[0].starts_with("rust") || lines[0].starts_with("zig") || lines[0].starts_with("js") || lines[0].starts_with("ts") || lines[0].starts_with("python")) {
-                        lines[1..].join("\n")
-                    } else {
-                        code_part.to_string()
-                    }
-                } else {
-                    modif
-                }
-            } else if !modif.is_empty() {
-                modif
+            let clean_modif = if !modif.is_empty() {
+                strip_code_fences(&modif)
             } else {
                 return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
-                    "error": format!("Local LLM failed to generate updates for '{}'. Ensure Ollama is running ('ollama serve').", file_path)
+                    "error": format!("AI model failed to generate updates for '{}'. Configure a provider in Settings or start Ollama ('ollama serve').", file_path)
                 }))).into_response();
             };
 
@@ -1722,7 +1894,7 @@ impl VisualIdeServer {
         (StatusCode::OK, Json(serde_json::json!({
             "summary": format!("Composer plan generated for {} file(s)", file_plans.len()),
             "files": file_plans,
-            "model": "dynabook-coder:latest"
+            "model": active_model
         }))).into_response()
     }
 
@@ -2356,13 +2528,23 @@ impl VisualIdeServer {
         }
 
         let compiled_re = if is_regex {
-            match regex::RegexBuilder::new(&query).case_insensitive(!case_sensitive).build() {
+            match regex::RegexBuilder::new(&query)
+                .case_insensitive(!case_sensitive)
+                .size_limit(1 << 20)
+                .dfa_size_limit(1 << 20)
+                .build()
+            {
                 Ok(r) => r,
                 Err(e) => return (StatusCode::BAD_REQUEST, format!("Invalid regex: {}", e)).into_response(),
             }
         } else {
             let escaped = regex::escape(&query);
-            match regex::RegexBuilder::new(&escaped).case_insensitive(!case_sensitive).build() {
+            match regex::RegexBuilder::new(&escaped)
+                .case_insensitive(!case_sensitive)
+                .size_limit(1 << 20)
+                .dfa_size_limit(1 << 20)
+                .build()
+            {
                 Ok(r) => r,
                 Err(e) => return (StatusCode::BAD_REQUEST, format!("Regex build error: {}", e)).into_response(),
             }
@@ -2445,13 +2627,23 @@ impl VisualIdeServer {
         }
 
         let compiled_re = if is_regex {
-            match regex::RegexBuilder::new(&query).case_insensitive(!case_sensitive).build() {
+            match regex::RegexBuilder::new(&query)
+                .case_insensitive(!case_sensitive)
+                .size_limit(1 << 20)
+                .dfa_size_limit(1 << 20)
+                .build()
+            {
                 Ok(r) => r,
                 Err(e) => return (StatusCode::BAD_REQUEST, format!("Invalid regex: {}", e)).into_response(),
             }
         } else {
             let escaped = regex::escape(&query);
-            match regex::RegexBuilder::new(&escaped).case_insensitive(!case_sensitive).build() {
+            match regex::RegexBuilder::new(&escaped)
+                .case_insensitive(!case_sensitive)
+                .size_limit(1 << 20)
+                .dfa_size_limit(1 << 20)
+                .build()
+            {
                 Ok(r) => r,
                 Err(e) => return (StatusCode::BAD_REQUEST, format!("Regex build error: {}", e)).into_response(),
             }
@@ -2512,11 +2704,11 @@ impl VisualIdeServer {
             })).into_response();
         }
 
-        // Automatic Time-Travel Checkpoint snapshot
+        // Automatic Time-Travel Checkpoint snapshot (recover cleanly if mutex poisoned)
         let target_paths_str: Vec<String> = files_to_modify.iter().map(|(p, _, _)| p.to_string_lossy().to_string()).collect();
         let checkpoint_label = format!("Pre-global replace: '{}' -> '{}'", query, replacement);
         let ckpt_id = {
-            let mut mgr = get_checkpoint_mgr().lock().unwrap();
+            let mut mgr = get_checkpoint_mgr().lock().unwrap_or_else(|e| e.into_inner());
             for f in &target_paths_str {
                 let _ = mgr.snapshot_file(&PathBuf::from(f));
             }
@@ -2527,9 +2719,10 @@ impl VisualIdeServer {
         let mut modified_list = Vec::new();
         let mut total_replacements = 0;
         for (path, new_content, count) in files_to_modify {
-            let _ = fs::write(&path, &new_content).await;
-            modified_list.push(path.to_string_lossy().to_string());
-            total_replacements += count;
+            if atomic_write_file(&path, new_content.as_bytes()).await.is_ok() {
+                modified_list.push(path.to_string_lossy().to_string());
+                total_replacements += count;
+            }
         }
 
         (StatusCode::OK, Json(GlobalReplaceResult {
@@ -2560,7 +2753,7 @@ impl VisualIdeServer {
         }
 
         let branch_out = tokio::process::Command::new("git")
-            .args(["branch", "--show-current"])
+            .args(["symbolic-ref", "--short", "-q", "HEAD"])
             .current_dir(base)
             .output()
             .await;
@@ -2568,9 +2761,22 @@ impl VisualIdeServer {
         let branch = match branch_out {
             Ok(ref out) if out.status.success() => {
                 let b = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if b.is_empty() { "main".into() } else { b }
+                if b.is_empty() { "HEAD".into() } else { b }
             }
-            _ => "main".into(),
+            _ => {
+                let sha_out = tokio::process::Command::new("git")
+                    .args(["rev-parse", "--short", "HEAD"])
+                    .current_dir(base)
+                    .output()
+                    .await;
+                match sha_out {
+                    Ok(ref out) if out.status.success() => {
+                        let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        if sha.is_empty() { "(detached)".into() } else { format!("detached@{}", sha) }
+                    }
+                    _ => "(unborn)".into(),
+                }
+            }
         };
 
         let mut staged = Vec::new();
@@ -2771,11 +2977,26 @@ impl VisualIdeServer {
                     .output()
                     .await;
                 let commit_hash = hash_out.ok().map(|h| String::from_utf8_lossy(&h.stdout).trim().to_string()).unwrap_or_default();
+                let files_out = tokio::process::Command::new("git")
+                    .args(["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"])
+                    .current_dir(&state.workspace_root)
+                    .output()
+                    .await;
+                let files_changed = files_out
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .lines()
+                            .filter(|l| !l.trim().is_empty())
+                            .count()
+                    })
+                    .unwrap_or(0);
                 (StatusCode::OK, Json(GitCommitResult {
                     success: true,
                     commit_hash,
                     summary: stdout.lines().next().unwrap_or(clean_msg).to_string(),
-                    files_changed: 1,
+                    files_changed,
                 })).into_response()
             }
             Ok(out) => (StatusCode::BAD_REQUEST, format!("Commit failed: {}", String::from_utf8_lossy(&out.stderr))).into_response(),
@@ -2783,8 +3004,7 @@ impl VisualIdeServer {
         }
     }
 
-    async fn handle_chat_stream(Json(payload): Json<ChatPayload>) -> impl IntoResponse {
-        let client = reqwest::Client::new();
+    async fn handle_chat_stream(State(state): State<Arc<Self>>, Json(payload): Json<ChatPayload>) -> impl IntoResponse {
         let prompt_clone = payload.prompt.clone();
         let prompt_full = if let Some(ctx) = payload.context {
             format!("Code Context:\n```\n{}\n```\n\nTask: {}\nProvide direct, surgical code corrections.", ctx, prompt_clone)
@@ -2792,23 +3012,65 @@ impl VisualIdeServer {
             prompt_clone
         };
 
-        let requested = payload.model.unwrap_or_else(|| "dynabook-coder:latest".to_string());
+        let mut cloud = state.cloud_settings.read().await.clone();
+        if let Some(req_model) = payload.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            cloud.active_model = req_model.to_string();
+        }
+        let requested = cloud.active_model.clone();
 
-        let mut messages = Vec::new();
+        let mut messages: Vec<crate::cloud_settings::ChatMessageItem> = Vec::new();
         if let Some(hist) = payload.history {
-            for m in hist {
-                messages.push(serde_json::json!({ "role": m.role, "content": m.content }));
+            let start = hist.len().saturating_sub(30);
+            for m in hist.into_iter().skip(start) {
+                let role = match m.role.as_str() {
+                    "assistant" | "system" | "user" => m.role,
+                    _ => "user".to_string(),
+                };
+                messages.push(crate::cloud_settings::ChatMessageItem {
+                    role,
+                    content: m.content,
+                });
             }
         }
-        messages.push(serde_json::json!({ "role": "user", "content": prompt_full }));
+        messages.push(crate::cloud_settings::ChatMessageItem {
+            role: "user".to_string(),
+            content: prompt_full.clone(),
+        });
+
+        // First honor configured cloud/provider settings
+        if cloud.active_provider != "ollama" {
+            match cloud.dispatch_chat(&messages, Some("You are Hagibis Visual Copilot, an expert AI pair-programmer.")).await {
+                Ok(text) => {
+                    return (StatusCode::OK, Json(serde_json::json!({
+                        "response": text,
+                        "model": requested,
+                        "provider": cloud.active_provider,
+                        "status": "success"
+                    }))).into_response();
+                }
+                Err(e) => {
+                    return (StatusCode::OK, Json(serde_json::json!({
+                        "response": format!("Provider '{}' error: {}", cloud.active_provider, e),
+                        "status": "error"
+                    }))).into_response();
+                }
+            }
+        }
+
+        let ollama_base = resolved_ollama_base(&cloud);
+        let client = reqwest::Client::new();
+        let ollama_msgs: Vec<serde_json::Value> = messages
+            .iter()
+            .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
+            .collect();
 
         let ollama_req = serde_json::json!({
             "model": requested,
-            "messages": messages,
+            "messages": ollama_msgs,
             "stream": false
         });
 
-        match client.post("http://127.0.0.1:11434/api/chat")
+        match client.post(format!("{}/api/chat", ollama_base))
             .json(&ollama_req)
             .timeout(std::time::Duration::from_secs(90))
             .send()
@@ -2820,6 +3082,7 @@ impl VisualIdeServer {
                     (StatusCode::OK, Json(serde_json::json!({
                         "response": text,
                         "model": requested,
+                        "provider": "ollama",
                         "status": "success"
                     }))).into_response()
                 } else {
@@ -2889,29 +3152,38 @@ impl VisualIdeServer {
         (StatusCode::OK, Json(telemetry))
     }
 
-    // --- Phase 1: Real LSP Handlers ---
+    // --- Phase 1: Real LSP Handlers (Strictly Workspace-Confined) ---
     async fn handle_lsp_hover(
         State(state): State<Arc<Self>>,
         Json(payload): Json<crate::lsp_engine::LspHoverRequest>,
     ) -> impl IntoResponse {
+        if let Err(e) = state.resolve_contained_lsp_path(&payload.path) {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": e }))).into_response();
+        }
         let hover = state.lsp.analyze_hover(&payload);
-        (StatusCode::OK, Json(hover))
+        (StatusCode::OK, Json(hover)).into_response()
     }
 
     async fn handle_lsp_definition(
         State(state): State<Arc<Self>>,
         Json(payload): Json<crate::lsp_engine::LspDefinitionRequest>,
     ) -> impl IntoResponse {
+        if let Err(e) = state.resolve_contained_lsp_path(&payload.path) {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": e }))).into_response();
+        }
         let def = state.lsp.find_definition(&payload);
-        (StatusCode::OK, Json(def))
+        (StatusCode::OK, Json(def)).into_response()
     }
 
     async fn handle_lsp_completion(
         State(state): State<Arc<Self>>,
         Json(payload): Json<LspCompletionPayload>,
     ) -> impl IntoResponse {
+        if let Err(e) = state.resolve_contained_lsp_path(&payload.path) {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": e }))).into_response();
+        }
         let completions = state.lsp.get_completions(&payload.path, &payload.line_content, payload.character);
-        (StatusCode::OK, Json(completions))
+        (StatusCode::OK, Json(completions)).into_response()
     }
 
     async fn handle_lsp_ws(
@@ -2959,19 +3231,27 @@ impl VisualIdeServer {
                                 .and_then(|c| c.as_u64())
                                 .unwrap_or(0) as usize + 1;
 
-                            let hover = state.lsp.analyze_hover(&crate::lsp_engine::LspHoverRequest {
-                                path: path.replace("file://", ""),
-                                line,
-                                character,
-                            });
-
-                            serde_json::json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": hover.map(|h| serde_json::json!({
-                                    "contents": { "kind": "markdown", "value": h.contents }
-                                }))
-                            })
+                            match state.resolve_contained_lsp_path(path) {
+                                Ok(contained) => {
+                                    let hover = state.lsp.analyze_hover(&crate::lsp_engine::LspHoverRequest {
+                                        path: contained.to_string_lossy().to_string(),
+                                        line,
+                                        character,
+                                    });
+                                    serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": hover.map(|h| serde_json::json!({
+                                            "contents": { "kind": "markdown", "value": h.contents }
+                                        }))
+                                    })
+                                }
+                                Err(e) => serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": -32001, "message": e }
+                                }),
+                            }
                         }
                         "textDocument/definition" => {
                             let path = val.get("params")
@@ -2990,23 +3270,31 @@ impl VisualIdeServer {
                                 .and_then(|c| c.as_u64())
                                 .unwrap_or(0) as usize + 1;
 
-                            let def = state.lsp.find_definition(&crate::lsp_engine::LspDefinitionRequest {
-                                path: path.replace("file://", ""),
-                                line,
-                                character,
-                            });
-
-                            serde_json::json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": def.map(|d| serde_json::json!({
-                                    "uri": format!("file://{}", d.uri),
-                                    "range": {
-                                        "start": { "line": d.line.saturating_sub(1), "character": d.character.saturating_sub(1) },
-                                        "end": { "line": d.line.saturating_sub(1), "character": d.character }
-                                    }
-                                }))
-                            })
+                            match state.resolve_contained_lsp_path(path) {
+                                Ok(contained) => {
+                                    let def = state.lsp.find_definition(&crate::lsp_engine::LspDefinitionRequest {
+                                        path: contained.to_string_lossy().to_string(),
+                                        line,
+                                        character,
+                                    });
+                                    serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": def.map(|d| serde_json::json!({
+                                            "uri": format!("file://{}", d.uri),
+                                            "range": {
+                                                "start": { "line": d.line.saturating_sub(1), "character": d.character.saturating_sub(1) },
+                                                "end": { "line": d.line.saturating_sub(1), "character": d.character }
+                                            }
+                                        }))
+                                    })
+                                }
+                                Err(e) => serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": -32001, "message": e }
+                                }),
+                            }
                         }
                         _ => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": null }),
                     };
@@ -3063,6 +3351,11 @@ impl VisualIdeServer {
         Json(payload): Json<DapLaunchPayload>,
     ) -> impl IntoResponse {
         let prog = payload.program.unwrap_or_default();
+        if !prog.trim().is_empty() {
+            if let Err(e) = state.verify_contained_path(Path::new(&prog)) {
+                return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": e }))).into_response();
+            }
+        }
         let args = payload.args.unwrap_or_default();
         match state.dap.launch_target(&prog, &args).await {
             Ok(status) => (StatusCode::OK, Json(serde_json::to_value(status).unwrap())).into_response(),
@@ -3484,13 +3777,37 @@ impl VisualIdeServer {
         State(state): State<Arc<Self>>,
         Json(req): Json<GitBranchCheckoutReq>,
     ) -> impl IntoResponse {
+        let branch = req.branch.trim();
+        if !is_valid_git_ref_name(branch) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "success": false,
+                    "error": "Invalid branch name"
+                })),
+            ).into_response();
+        }
+        let check_ref = tokio::process::Command::new("git")
+            .args(["check-ref-format", "--branch", branch])
+            .current_dir(&state.workspace_root)
+            .output()
+            .await;
+        if !matches!(check_ref, Ok(ref o) if o.status.success()) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "success": false,
+                    "error": format!("Invalid git branch ref: '{}'", branch)
+                })),
+            ).into_response();
+        }
+
         let mut cmd = tokio::process::Command::new("git");
         cmd.current_dir(&state.workspace_root);
-
         if req.create_new {
-            cmd.args(["checkout", "-b", &req.branch]);
+            cmd.args(["switch", "-c", branch]);
         } else {
-            cmd.args(["checkout", &req.branch]);
+            cmd.args(["switch", branch]);
         }
 
         match cmd.output().await {
@@ -3502,42 +3819,60 @@ impl VisualIdeServer {
                     if ok { StatusCode::OK } else { StatusCode::BAD_REQUEST },
                     Json(serde_json::json!({
                         "success": ok,
-                        "branch": req.branch,
+                        "branch": branch,
                         "output": format!("{}{}", stdout, stderr)
                     })),
                 ).into_response()
             }
             Err(e) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("Git checkout command failed: {}", e) })),
+                Json(serde_json::json!({ "error": format!("Git switch command failed: {}", e) })),
             ).into_response(),
         }
     }
 
     async fn handle_git_conflicts(State(state): State<Arc<Self>>) -> impl IntoResponse {
+        const MAX_DEPTH: usize = 8;
+        const MAX_FILE_BYTES: u64 = 1024 * 1024;
         let mut conflict_files = Vec::new();
-        let mut stack = vec![state.workspace_root.clone()];
+        let mut stack = vec![(state.workspace_root.clone(), 0usize)];
 
-        while let Some(dir) = stack.pop() {
+        while let Some((dir, depth)) = stack.pop() {
+            if depth > MAX_DEPTH {
+                continue;
+            }
             if let Ok(mut entries) = fs::read_dir(&dir).await {
                 while let Ok(Some(entry)) = entries.next_entry().await {
                     let path = entry.path();
                     let name = entry.file_name().to_string_lossy().to_string();
-                    if name.starts_with('.') || name == "target" || name == "node_modules" {
+                    if is_ignored_workspace_dir(&name) {
                         continue;
                     }
-                    if let Ok(ft) = entry.file_type().await {
-                        if ft.is_symlink() {
-                            continue;
-                        }
+                    let Ok(ft) = entry.file_type().await else { continue };
+                    if ft.is_symlink() {
+                        continue;
                     }
-                    if path.is_dir() {
-                        stack.push(path);
-                    } else if path.is_file() {
-                        if let Ok(content) = fs::read_to_string(&path).await {
-                            if content.contains("<<<<<<<") && content.contains(">>>>>>>") && content.contains("=======") {
-                                if let Ok(rel) = path.strip_prefix(&state.workspace_root) {
-                                    conflict_files.push(rel.to_string_lossy().to_string());
+                    if ft.is_dir() {
+                        stack.push((path, depth + 1));
+                    } else if ft.is_file() {
+                        if let Ok(meta) = entry.metadata().await {
+                            if meta.len() > MAX_FILE_BYTES {
+                                continue;
+                            }
+                        }
+                        if let Ok(bytes) = fs::read(&path).await {
+                            let sample_len = bytes.len().min(8192);
+                            if bytes[..sample_len].contains(&0u8) {
+                                continue;
+                            }
+                            if let Ok(content) = String::from_utf8(bytes) {
+                                let has_start = content.lines().any(|l| l.starts_with("<<<<<<< "));
+                                let has_mid = content.lines().any(|l| l == "=======");
+                                let has_end = content.lines().any(|l| l.starts_with(">>>>>>> "));
+                                if has_start && has_mid && has_end {
+                                    if let Ok(rel) = path.strip_prefix(&state.workspace_root) {
+                                        conflict_files.push(rel.to_string_lossy().to_string());
+                                    }
                                 }
                             }
                         }
@@ -3568,9 +3903,9 @@ impl VisualIdeServer {
             ).into_response(),
         };
 
-        // Snapshot checkpoint before resolving
+        // Snapshot checkpoint before resolving (recover cleanly if mutex poisoned)
         {
-            let mut mgr = get_checkpoint_mgr().lock().unwrap();
+            let mut mgr = get_checkpoint_mgr().lock().unwrap_or_else(|e| e.into_inner());
             let _ = mgr.snapshot_file(&full_path);
         }
 
@@ -3611,7 +3946,7 @@ impl VisualIdeServer {
         }
 
         let result_text = resolved_lines.join("\n");
-        match fs::write(&full_path, &result_text).await {
+        match atomic_write_file(&full_path, result_text.as_bytes()).await {
             Ok(_) => (
                 StatusCode::OK,
                 Json(serde_json::json!({
@@ -3642,7 +3977,7 @@ impl VisualIdeServer {
         } else if cargo_toml.exists() {
             fs::metadata(&cargo_toml).await.and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH)
         } else {
-            std::time::SystemTime::now()
+            fs::metadata(workspace_root).await.and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH)
         };
 
         // If cache valid and populated, return immediately (< 0.2ms)
@@ -3691,7 +4026,7 @@ impl VisualIdeServer {
                                                 let fn_name = nlt.split_whitespace().find(|w| !w.starts_with("fn") && !w.starts_with("async") && !w.starts_with("pub")).unwrap_or("test");
                                                 let clean_name = fn_name.trim_end_matches("()").split('(').next().unwrap_or("test");
                                                 let item_id = format!("{}::{}", rel, clean_name);
-                                                if !tests.iter().any(|t| t.id == item_id || t.name == clean_name) {
+                                                if !tests.iter().any(|t| t.id == item_id) {
                                                     tests.push(TestCaseItem {
                                                         id: item_id,
                                                         name: clean_name.to_string(),
@@ -3793,31 +4128,127 @@ impl VisualIdeServer {
         Json(payload): Json<RunTestsPayload>,
     ) -> impl IntoResponse {
         let start = std::time::Instant::now();
-        let mut cmd = tokio::process::Command::new("cargo");
-        cmd.arg("test");
+        let framework = payload
+            .framework
+            .as_deref()
+            .unwrap_or("cargo")
+            .trim()
+            .to_ascii_lowercase();
 
-        if let Some(ref t_id) = payload.test_id {
-            let test_target = if t_id.contains("::") {
-                t_id.split("::").last().unwrap_or(t_id)
-            } else {
-                t_id.as_str()
-            };
-            cmd.arg(test_target);
-        } else if let Some(ref filter) = payload.filter {
-            cmd.arg(filter);
+        // Validate test_id/filter against leading '-' argument injection
+        let safe_target = payload
+            .test_id
+            .as_deref()
+            .map(|t_id| {
+                if t_id.contains("::") {
+                    t_id.split("::").last().unwrap_or(t_id)
+                } else {
+                    t_id
+                }
+            })
+            .or(payload.filter.as_deref());
+        if let Some(arg) = safe_target {
+            if arg.starts_with('-') || arg.contains('\0') {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "success": false,
+                        "error": format!("Invalid test selector: '{}'", arg)
+                    })),
+                )
+                    .into_response();
+            }
         }
 
-        cmd.args(["--", "--nocapture"]);
-        cmd.current_dir(&state.workspace_root);
+        let mut cmd = match framework.as_str() {
+            "pytest" | "python" => {
+                let mut c = tokio::process::Command::new("pytest");
+                if let Some(t) = payload.test_id.as_deref() {
+                    c.arg("-k").arg(safe_target.unwrap_or(t));
+                } else if let Some(f) = payload.filter.as_deref() {
+                    c.arg("-k").arg(f);
+                }
+                c
+            }
+            "zig" => {
+                let mut c = tokio::process::Command::new("zig");
+                c.arg("build").arg("test");
+                c
+            }
+            _ => {
+                let mut c = tokio::process::Command::new("cargo");
+                c.arg("test");
+                if let Some(t) = safe_target {
+                    c.arg(t);
+                }
+                c.args(["--", "--nocapture"]);
+                c
+            }
+        };
 
-        let output = cmd.output().await;
+        cmd.current_dir(&state.workspace_root)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
+                    "success": false,
+                    "error": format!("Failed to spawn test runner ({}): {}", framework, e)
+                }))).into_response();
+            }
+        };
+
+        const TEST_TIMEOUT_SECS: u64 = 120;
+        let child_pid = child.id();
+        let output = match tokio::time::timeout(
+            std::time::Duration::from_secs(TEST_TIMEOUT_SECS),
+            child.wait_with_output(),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                #[cfg(unix)]
+                if let Some(pid) = child_pid {
+                    let _ = tokio::process::Command::new("kill")
+                        .args(["-9", &format!("-{}", pid)])
+                        .output()
+                        .await;
+                }
+                return (
+                    StatusCode::REQUEST_TIMEOUT,
+                    Json(RunTestsResponse {
+                        success: false,
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        passed: 0,
+                        failed: 1,
+                        ignored: 0,
+                        output: format!("Test run timed out after {} seconds", TEST_TIMEOUT_SECS),
+                        failures: vec![TestFailureItem {
+                            test_id: safe_target.unwrap_or("all").to_string(),
+                            message: "Test execution timed out".to_string(),
+                            file: None,
+                            line: None,
+                        }],
+                    }),
+                )
+                    .into_response();
+            }
+        };
         let duration_ms = start.elapsed().as_millis() as u64;
 
         match output {
             Ok(out) => {
-                let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-                let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-                let combined = format!("{}\n{}", stdout, stderr);
+                let raw_stdout = String::from_utf8_lossy(&out.stdout);
+                let raw_stderr = String::from_utf8_lossy(&out.stderr);
+                let combined = Self::sanitize_terminal_output(&format!("{}\n{}", raw_stdout, raw_stderr));
                 let success = out.status.success();
 
                 let mut passed = 0u32;
@@ -3915,8 +4346,11 @@ impl VisualIdeServer {
     // Phase 8B: In-IDE Live Web Preview & Responsive Browser Canvas Handlers
     // =========================================================================
 
-    async fn handle_preview_ports(State(_state): State<Arc<Self>>) -> impl IntoResponse {
-        let candidate_ports = [3000, 3001, 5173, 8080, 8000, 4173, 8081, 4000, 5000, 1234, 4200, 9000];
+    async fn handle_preview_ports(State(state): State<Arc<Self>>) -> impl IntoResponse {
+        let mut candidate_ports = vec![3000, 3001, 5173, 8080, 8000, 4173, 8081, 8085, 8998, 4000, 5000, 1234, 4200, 9000];
+        if state.port > 0 && !candidate_ports.contains(&state.port) {
+            candidate_ports.push(state.port);
+        }
         let mut active_ports = Vec::new();
 
         for &port in &candidate_ports {
@@ -3929,9 +4363,14 @@ impl VisualIdeServer {
             }
         }
 
-        let recommended_port = active_ports.iter().find(|&&p| p != 4173).copied().unwrap_or_else(|| {
-            if active_ports.contains(&4173) { 4173 } else { 3000 }
-        });
+        let ide_port = state.port;
+        let recommended_port = active_ports
+            .iter()
+            .find(|&&p| p != ide_port && p != 4173)
+            .copied()
+            .unwrap_or_else(|| {
+                if active_ports.contains(&ide_port) { ide_port } else { 3000 }
+            });
         let recommended_url = format!("http://127.0.0.1:{}", recommended_port);
 
         (StatusCode::OK, Json(serde_json::json!({
@@ -4671,15 +5110,119 @@ mod tests {
         assert!(!VisualIdeServer::is_allowed_origin("http://127.0.0.1:9999", 4173)); // Port mismatch
         assert!(!VisualIdeServer::is_allowed_origin("null", 4173));
 
-        // Check security headers injection
+        // Check security headers injection (scoped CSP + no-referrer token protection)
         let mut headers = axum::http::HeaderMap::new();
         VisualIdeServer::inject_security_headers(&mut headers);
-        assert_eq!(
-            headers.get("Content-Security-Policy").unwrap(),
-            "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: ws: wss:;"
-        );
+        let csp = headers.get("Content-Security-Policy").unwrap().to_str().unwrap();
+        assert!(csp.contains("default-src 'self'"));
+        assert!(csp.contains("https://cdnjs.cloudflare.com"));
+        assert!(csp.contains("https://cdn.jsdelivr.net"));
+        assert!(csp.contains("'wasm-unsafe-eval'"));
+        assert!(csp.contains("worker-src 'self' blob:"));
+        assert!(csp.contains("frame-ancestors 'none'"));
+        assert!(csp.contains("object-src 'none'"));
+        assert_eq!(headers.get("Referrer-Policy").unwrap(), "no-referrer");
         assert_eq!(headers.get("X-Content-Type-Options").unwrap(), "nosniff");
         assert_eq!(headers.get("X-Frame-Options").unwrap(), "DENY");
+    }
+
+    #[tokio::test]
+    async fn test_lsp_and_dap_path_traversal_blocked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Arc::new(VisualIdeServer::new(4179, tmp.path().to_path_buf()));
+
+        let hover_resp = VisualIdeServer::handle_lsp_hover(
+            State(server.clone()),
+            Json(crate::lsp_engine::LspHoverRequest {
+                path: "../../etc/passwd".to_string(),
+                line: 1,
+                character: 1,
+            }),
+        ).await.into_response();
+        assert_eq!(hover_resp.status(), StatusCode::FORBIDDEN);
+
+        let def_resp = VisualIdeServer::handle_lsp_definition(
+            State(server.clone()),
+            Json(crate::lsp_engine::LspDefinitionRequest {
+                path: "file:///etc/passwd".to_string(),
+                line: 1,
+                character: 1,
+            }),
+        ).await.into_response();
+        assert_eq!(def_resp.status(), StatusCode::FORBIDDEN);
+
+        let comp_resp = VisualIdeServer::handle_lsp_completion(
+            State(server.clone()),
+            Json(LspCompletionPayload {
+                path: "%2e%2e/%2e%2e/etc/passwd".to_string(),
+                line_content: "root".to_string(),
+                character: 4,
+            }),
+        ).await.into_response();
+        assert_eq!(comp_resp.status(), StatusCode::FORBIDDEN);
+
+        let dap_resp = VisualIdeServer::handle_dap_launch(
+            State(server.clone()),
+            Json(DapLaunchPayload {
+                program: Some("/bin/sh".to_string()),
+                args: Some(vec![]),
+            }),
+        ).await.into_response();
+        assert_eq!(dap_resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn test_atomic_save_binary_get_health_and_git_ref_validation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Arc::new(VisualIdeServer::new(4180, tmp.path().to_path_buf()));
+
+        // Health endpoint
+        let h_resp = VisualIdeServer::handle_health().await.into_response();
+        assert_eq!(h_resp.status(), StatusCode::OK);
+
+        // Atomic save creates missing nested parent dirs
+        let save_resp = VisualIdeServer::handle_save_file(
+            State(server.clone()),
+            Json(SavePayload {
+                path: "nested/dir/saved.txt".to_string(),
+                content: "atomic ok".to_string(),
+            }),
+        ).await.into_response();
+        assert_eq!(save_resp.status(), StatusCode::OK);
+        assert_eq!(
+            tokio::fs::read_to_string(tmp.path().join("nested/dir/saved.txt")).await.unwrap(),
+            "atomic ok"
+        );
+
+        // Binary file returns 415 Unsupported Media Type
+        let bin_path = tmp.path().join("blob.bin");
+        tokio::fs::write(&bin_path, &[0xffu8, 0xfe, 0x00, 0x01]).await.unwrap();
+        let bin_resp = VisualIdeServer::handle_get_file(
+            State(server.clone()),
+            Query(FileQuery { path: "blob.bin".to_string() }),
+        ).await.into_response();
+        assert_eq!(bin_resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        // Git branch checkout rejects flag injection
+        let bad_branch = VisualIdeServer::handle_git_branch_checkout(
+            State(server.clone()),
+            Json(GitBranchCheckoutReq {
+                branch: "--orphan".to_string(),
+                create_new: false,
+            }),
+        ).await.into_response();
+        assert_eq!(bad_branch.status(), StatusCode::BAD_REQUEST);
+
+        // Test runner rejects flag injection
+        let bad_test = VisualIdeServer::handle_tests_run(
+            State(server),
+            Json(RunTestsPayload {
+                test_id: Some("--help".to_string()),
+                filter: None,
+                framework: Some("cargo".to_string()),
+            }),
+        ).await.into_response();
+        assert_eq!(bad_test.status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]

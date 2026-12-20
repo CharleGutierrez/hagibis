@@ -135,7 +135,36 @@ impl DapEngine {
                 return Err("No binary specified and no target/debug/hgb found. Build project first.".into());
             }
         } else {
-            self.workspace_root.join(program)
+            let canonical_root = std::fs::canonicalize(&self.workspace_root)
+                .unwrap_or_else(|_| self.workspace_root.clone());
+            let candidate = PathBuf::from(program);
+            let joined = if candidate.is_absolute() {
+                candidate
+            } else {
+                canonical_root.join(candidate)
+            };
+            // Reject parent traversal components and symlink escapes outside workspace
+            if joined.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                return Err(format!("DAP target path traversal forbidden: '{}'", program));
+            }
+            if joined.exists() {
+                let canon_target = std::fs::canonicalize(&joined)
+                    .map_err(|e| format!("Failed to resolve DAP target '{}': {}", program, e))?;
+                if !canon_target.starts_with(&canonical_root) {
+                    return Err(format!(
+                        "DAP target '{}' resolves outside workspace root",
+                        program
+                    ));
+                }
+                canon_target
+            } else if !joined.starts_with(&canonical_root) {
+                return Err(format!(
+                    "DAP target '{}' is outside workspace root",
+                    program
+                ));
+            } else {
+                joined
+            }
         };
 
         let all_bps = {
@@ -350,6 +379,16 @@ mod tests {
 
         let stopped = engine.stop_session().await;
         assert_eq!(stopped.state, DapExecutionState::Idle);
+    }
+
+    #[tokio::test]
+    async fn test_dap_launch_rejects_path_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = DapEngine::new(tmp.path().to_path_buf());
+        let err = engine.launch_target("../../bin/sh", &[]).await.unwrap_err();
+        assert!(err.contains("forbidden"));
+        let err_abs = engine.launch_target("/bin/sh", &[]).await.unwrap_err();
+        assert!(err_abs.contains("outside workspace root"));
     }
 }
 
