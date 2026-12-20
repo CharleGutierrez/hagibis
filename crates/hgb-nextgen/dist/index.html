@@ -530,15 +530,34 @@
         @media (max-width: 640px) {
             :root { --activity-width: 36px; }
             .mobile-hide { display: none !important; }
+            header {
+                padding: 0 6px;
+                gap: 4px;
+            }
+            .logo-box {
+                gap: 4px;
+                min-width: 0;
+            }
+            .logo-title {
+                font-size: 11px;
+                letter-spacing: 0;
+            }
+            .logo-box #pwa-status-badge {
+                display: none !important;
+            }
             .header-actions {
+                flex: 1;
+                min-width: 0;
+                max-width: none;
+                justify-content: flex-end;
                 overflow-x: auto;
-                max-width: calc(100vw - 88px);
-                gap: 4px !important;
+                gap: 2px !important;
                 scrollbar-width: none;
             }
             .header-actions .btn {
-                padding: 3px 6px !important;
+                padding: 3px 5px !important;
                 font-size: 11px !important;
+                flex-shrink: 0;
             }
             .header-actions .btn-text,
             .header-actions .btn-text-optional {
@@ -4814,7 +4833,7 @@
                     modified: plan.modified_content,
                 });
                 renderDiff(diffData);
-                document.getElementById('side-view-container').innerText = diffData.side_by_side;
+                renderSideBySideDiff(diffData.side_by_side);
                 switchView('diff');
             } catch (err) {
                 toast.error('Diff error: ' + err);
@@ -4867,6 +4886,86 @@
             }
         }
 
+        function stripAnsiCodes(str) {
+            return String(str || '').replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
+        }
+
+        function renderSideBySideDiff(rawText) {
+            const sideBox = document.getElementById('side-view-container');
+            if (!sideBox) return;
+            const raw = String(rawText || '');
+            if (!stripAnsiCodes(raw).trim()) {
+                sideBox.innerHTML = '<div style="padding:18px; color:#a1a1aa; font-family:system-ui,sans-serif;">No side-by-side changes for this file yet.</div>';
+                return;
+            }
+            const ansiRe = /\x1b\[([0-9;]*)m/g;
+            const frag = document.createDocumentFragment();
+            let lastIdx = 0;
+            let currentStyle = '';
+            let match;
+            while ((match = ansiRe.exec(raw)) !== null) {
+                if (match.index > lastIdx) {
+                    const chunk = stripAnsiCodes(raw.slice(lastIdx, match.index));
+                    if (chunk) {
+                        if (currentStyle) {
+                            const span = document.createElement('span');
+                            span.style.cssText = currentStyle;
+                            span.textContent = chunk;
+                            frag.appendChild(span);
+                        } else {
+                            frag.appendChild(document.createTextNode(chunk));
+                        }
+                    }
+                }
+                const codes = match[1].split(';').map(n => parseInt(n, 10));
+                if (codes.length === 0 || (codes.length === 1 && (isNaN(codes[0]) || codes[0] === 0))) {
+                    currentStyle = '';
+                } else {
+                    const styles = [];
+                    for (let i = 0; i < codes.length; i++) {
+                        const c = codes[i];
+                        if (c === 1) styles.push('font-weight:700');
+                        else if (c === 2) styles.push('opacity:0.75');
+                        else if (c === 38 && codes[i + 1] === 2 && i + 4 < codes.length) {
+                            const r = Math.min(255, Math.max(0, codes[i + 2] || 0));
+                            const g = Math.min(255, Math.max(0, codes[i + 3] || 0));
+                            const b = Math.min(255, Math.max(0, codes[i + 4] || 0));
+                            styles.push(`color:rgb(${r},${g},${b})`);
+                            i += 4;
+                        } else if (c === 48 && codes[i + 1] === 2 && i + 4 < codes.length) {
+                            const r = Math.min(255, Math.max(0, codes[i + 2] || 0));
+                            const g = Math.min(255, Math.max(0, codes[i + 3] || 0));
+                            const b = Math.min(255, Math.max(0, codes[i + 4] || 0));
+                            styles.push(`background-color:rgb(${r},${g},${b})`);
+                            i += 4;
+                        } else if (c === 31) styles.push('color:#f87171');
+                        else if (c === 32) styles.push('color:#4ade80');
+                        else if (c === 33) styles.push('color:#fbbf24');
+                        else if (c === 34) styles.push('color:#60a5fa');
+                        else if (c === 36) styles.push('color:#22d3ee');
+                        else if (c === 90) styles.push('color:#71717a');
+                    }
+                    if (styles.length) currentStyle = styles.join(';');
+                }
+                lastIdx = ansiRe.lastIndex;
+            }
+            if (lastIdx < raw.length) {
+                const tail = stripAnsiCodes(raw.slice(lastIdx));
+                if (tail) {
+                    if (currentStyle) {
+                        const span = document.createElement('span');
+                        span.style.cssText = currentStyle;
+                        span.textContent = tail;
+                        frag.appendChild(span);
+                    } else {
+                        frag.appendChild(document.createTextNode(tail));
+                    }
+                }
+            }
+            sideBox.innerHTML = '';
+            sideBox.appendChild(frag);
+        }
+
         // Switch View
         function switchView(view) {
             const editorBox = document.getElementById('monaco-root');
@@ -4910,7 +5009,7 @@
                         apiInvoke('compute_diff', { original: tab.originalContent || '', modified: getEditorContent() })
                             .then((res) => {
                                 if (res && res.side_by_side) {
-                                    sideBox.textContent = res.side_by_side;
+                                    renderSideBySideDiff(res.side_by_side);
                                 } else {
                                     sideBox.innerHTML = '<div style="padding:18px; color:#a1a1aa; font-family:system-ui,sans-serif;">No side-by-side changes for this file yet.</div>';
                                 }
@@ -4962,7 +5061,7 @@
             try {
                 const diffData = await apiInvoke('compute_diff', { original: tab.originalContent, modified });
                 renderDiff(diffData);
-                document.getElementById('side-view-container').innerText = diffData.side_by_side;
+                renderSideBySideDiff(diffData.side_by_side);
                 switchView('diff');
             } catch (err) {
                 toast.error('Diff calculation failed: ' + err);
@@ -5757,7 +5856,7 @@
                     modified: speculativeContent
                 });
                 renderDiff(diffData);
-                document.getElementById('side-view-container').innerText = diffData.side_by_side;
+                renderSideBySideDiff(diffData.side_by_side);
                 switchView('diff');
             } catch (err) {
                 toast.error('Diff error: ' + err);
