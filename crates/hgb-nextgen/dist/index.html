@@ -488,6 +488,25 @@
         }
         @media (max-width: 950px) {
             .header-center { display: none; }
+            .logo-box {
+                min-width: 0;
+            }
+            .logo-box #pwa-status-badge {
+                display: none !important;
+            }
+            .header-actions {
+                flex: 1;
+                min-width: 0;
+                max-width: none;
+                justify-content: flex-end;
+                overflow-x: auto;
+                gap: 4px !important;
+                scrollbar-width: none;
+            }
+            .header-actions .btn {
+                padding: 4px 6px !important;
+                flex-shrink: 0;
+            }
             :root {
                 --activity-width: 38px;
                 --sidebar-width: 260px;
@@ -2887,7 +2906,8 @@
                     label: 'Manual Checkpoint from Command Palette',
                     files: openTabs.map(t => t.path),
                 });
-                toast.success(`Created Blake3 checkpoint: ${id}`);
+                const ckptId = (id && typeof id === 'object') ? (id.checkpoint_id || id.id || JSON.stringify(id)) : id;
+                toast.success(`Created Blake3 checkpoint: ${ckptId}`);
             } catch (e) {
                 toast.error('Checkpoint creation failed: ' + e);
             }
@@ -3622,7 +3642,7 @@
                     return;
                 }
                 const latest = ckpts[ckpts.length - 1];
-                if (!confirm(`Revert workspace files to checkpoint "${latest.label}" (ID: ${latest.id})?`)) {
+                if (!(await hgbConfirm(`Revert workspace files to checkpoint "${latest.label}" (ID: ${latest.id})?`, { title: 'Rollback Checkpoint', confirmLabel: 'Revert Files', danger: true }))) {
                     return;
                 }
                 const report = await apiInvoke('rollback_checkpoint', { checkpoint_id: latest.id });
@@ -5233,7 +5253,7 @@
 
         async function deleteCurrentChatSession() {
             if (!activeChatSession) return;
-            if (!confirm(`Delete chat thread "${activeChatSession.title}"?`)) return;
+            if (!(await hgbConfirm(`Delete chat thread "${activeChatSession.title}"?`, { title: 'Delete Thread', confirmLabel: 'Delete', danger: true }))) return;
             try {
                 await apiInvoke('delete_chat_session', { session_id: activeChatSession.id, root_path: null });
                 chatSessions = chatSessions.filter(s => s.id !== activeChatSession.id);
@@ -5702,11 +5722,17 @@
                         history: historyForBackend
                     });
                 } else {
-                    const apiBase = (window.location.protocol === 'file:' || !window.location.host) ? 'http://127.0.0.1:5173' : '';
+                    const apiBase = (window.location.protocol === 'file:' || !window.location.host) ? 'http://127.0.0.1:4173' : '';
                     try {
+                        const streamHeaders = { 'Content-Type': 'application/json' };
+                        const authToken = getAuthToken();
+                        if (authToken) {
+                            streamHeaders['Authorization'] = 'Bearer ' + authToken;
+                            streamHeaders['x-hgb-token'] = authToken;
+                        }
                         const res = await fetch(apiBase + '/api/chat_stream', {
                             method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
+                            headers: streamHeaders,
                             body: JSON.stringify({
                                 prompt: resolvedPrompt,
                                 context: getEditorContent(),
@@ -5714,6 +5740,9 @@
                                 history: historyForBackend
                             })
                         });
+                        if (res.status === 401) {
+                            openAuthModal();
+                        }
 
                         if (res.ok && res.body) {
                             const reader = res.body.getReader();
@@ -6150,7 +6179,7 @@
                 toast.warn('Please enter a search query to replace.');
                 return;
             }
-            if (!confirm(`Are you sure you want to replace all occurrences of "${query}" with "${replacement}" across the workspace?\n\n(A Blake3 atomic checkpoint will be created automatically for 1-click rollback)`)) {
+            if (!(await hgbConfirm(`Are you sure you want to replace all occurrences of "${query}" with "${replacement}" across the workspace?\n\n(A Blake3 atomic checkpoint will be created automatically for 1-click rollback)`, { title: 'Workspace Replace All', confirmLabel: 'Replace All' }))) {
                 return;
             }
 
@@ -6415,10 +6444,10 @@
         }
 
         async function promptCreateFile() {
-            const name = prompt('Enter new file name or path (e.g. src/new_module.rs):');
-            if (!name) return;
+            const name = await hgbPrompt('Enter new file name or path (e.g. src/new_module.rs):', '', { title: 'New File', placeholder: 'src/new_module.rs', confirmLabel: 'Create' });
+            if (!name || !name.trim()) return;
             try {
-                await apiInvoke('create_file', { path: name });
+                await apiInvoke('create_file', { path: name.trim() });
                 await loadWorkspace();
                 openFile(name);
                 toast.success(`Created file ${name}`);
@@ -6428,10 +6457,10 @@
         }
 
         async function promptCreateFolder() {
-            const name = prompt('Enter new directory path (e.g. tests/unit):');
-            if (!name) return;
+            const name = await hgbPrompt('Enter new directory path (e.g. tests/unit):', '', { title: 'New Folder', placeholder: 'tests/unit', confirmLabel: 'Create' });
+            if (!name || !name.trim()) return;
             try {
-                await apiInvoke('create_folder', { path: name });
+                await apiInvoke('create_folder', { path: name.trim() });
                 await loadWorkspace();
                 toast.success(`Created folder ${name}`);
             } catch (err) {
@@ -6441,7 +6470,7 @@
 
         async function promptDeleteEntry(path, e) {
             e.stopPropagation();
-            if (!confirm(`Are you sure you want to delete ${path}?`)) return;
+            if (!(await hgbConfirm(`Are you sure you want to delete ${path}?`, { title: 'Delete Entry', confirmLabel: 'Delete', danger: true }))) return;
             try {
                 await apiInvoke('delete_entry', { path });
                 const tabIdx = openTabs.findIndex(t => t.path === path);
@@ -7233,7 +7262,7 @@
 
         // Phase 5: Multi-Agent Parallel Git Worktrees Swarm
         async function promptSpawnSwarmWorker() {
-            const prompt = window.prompt("Enter autonomous Swarm Agent task / goal:\n(e.g., 'Refactor error handling in worktree_swarm.rs')", "");
+            const prompt = await hgbPrompt("Enter autonomous Swarm Agent task / goal:\n(e.g., 'Refactor error handling in worktree_swarm.rs')", "", { title: 'Spawn Swarm Worker', placeholder: 'Describe autonomous task...', confirmLabel: 'Spawn' });
             if (!prompt || !prompt.trim()) return;
             const branch_name = "worker-" + Math.floor(Math.random() * 10000);
             try {
@@ -9384,6 +9413,92 @@ sim_out = execute_scenario("${scenario}")
                 item.title = 'IDE Backend Unreachable — run hgb ide to reconnect';
             }
         }
+        function showHgbDialog({ title = 'Confirm', message = '', isPrompt = false, defaultValue = '', placeholder = '', confirmLabel = 'OK', cancelLabel = 'Cancel', danger = false } = {}) {
+            return new Promise((resolve) => {
+                const existing = document.getElementById('hgb-dialog-overlay');
+                if (existing) existing.remove();
+                const overlay = document.createElement('div');
+                overlay.id = 'hgb-dialog-overlay';
+                overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.68);z-index:10000;display:flex;align-items:center;justify-content:center;padding:16px;';
+                const box = document.createElement('div');
+                box.setAttribute('role', 'dialog');
+                box.setAttribute('aria-modal', 'true');
+                box.style.cssText = 'width:min(440px,100%);background:#18181b;border:1px solid #3f3f46;border-radius:10px;box-shadow:0 20px 50px rgba(0,0,0,0.75);overflow:hidden;font-family:system-ui,sans-serif;color:#f4f4f5;';
+                const hdr = document.createElement('div');
+                hdr.style.cssText = 'padding:11px 14px;background:#141416;border-bottom:1px solid #27272a;font-size:13px;font-weight:700;display:flex;justify-content:space-between;align-items:center;';
+                const titleEl = document.createElement('span');
+                titleEl.textContent = title;
+                hdr.appendChild(titleEl);
+                const body = document.createElement('div');
+                body.style.cssText = 'padding:14px;display:flex;flex-direction:column;gap:10px;';
+                const msgEl = document.createElement('div');
+                msgEl.style.cssText = 'font-size:12px;color:#d4d4d8;line-height:1.5;white-space:pre-wrap;word-break:break-word;';
+                msgEl.textContent = message;
+                body.appendChild(msgEl);
+                let inputEl = null;
+                if (isPrompt) {
+                    inputEl = document.createElement('input');
+                    inputEl.type = 'text';
+                    inputEl.value = defaultValue;
+                    inputEl.placeholder = placeholder;
+                    inputEl.style.cssText = 'width:100%;box-sizing:border-box;padding:8px 10px;background:#09090b;border:1px solid #3f3f46;border-radius:6px;color:#f4f4f5;font-size:12px;outline:none;';
+                    inputEl.addEventListener('focus', () => { inputEl.style.borderColor = '#22d3ee'; });
+                    inputEl.addEventListener('blur', () => { inputEl.style.borderColor = '#3f3f46'; });
+                    body.appendChild(inputEl);
+                }
+                const footer = document.createElement('div');
+                footer.style.cssText = 'padding:10px 14px;background:#141416;border-top:1px solid #27272a;display:flex;justify-content:flex-end;gap:8px;';
+                const cancelBtn = document.createElement('button');
+                cancelBtn.type = 'button';
+                cancelBtn.className = 'btn btn-sm';
+                cancelBtn.textContent = cancelLabel;
+                const okBtn = document.createElement('button');
+                okBtn.type = 'button';
+                okBtn.className = danger ? 'btn btn-sm' : 'btn btn-sm btn-primary';
+                if (danger) {
+                    okBtn.style.cssText = 'background:#991b1b;border-color:#dc2626;color:#fef2f2;';
+                }
+                okBtn.textContent = confirmLabel;
+                let settled = false;
+                const finish = (val) => {
+                    if (settled) return;
+                    settled = true;
+                    document.removeEventListener('keydown', onKey);
+                    overlay.remove();
+                    resolve(val);
+                };
+                const onKey = (ev) => {
+                    if (ev.key === 'Escape') {
+                        ev.preventDefault();
+                        finish(isPrompt ? null : false);
+                    } else if (ev.key === 'Enter' && (!isPrompt || document.activeElement === inputEl)) {
+                        ev.preventDefault();
+                        finish(isPrompt ? inputEl.value : true);
+                    }
+                };
+                cancelBtn.addEventListener('click', () => finish(isPrompt ? null : false));
+                okBtn.addEventListener('click', () => finish(isPrompt ? inputEl.value : true));
+                overlay.addEventListener('click', (ev) => { if (ev.target === overlay) finish(isPrompt ? null : false); });
+                document.addEventListener('keydown', onKey);
+                footer.appendChild(cancelBtn);
+                footer.appendChild(okBtn);
+                box.appendChild(hdr);
+                box.appendChild(body);
+                box.appendChild(footer);
+                overlay.appendChild(box);
+                document.body.appendChild(overlay);
+                setTimeout(() => { (inputEl || okBtn).focus(); }, 0);
+            });
+        }
+
+        function hgbConfirm(message, opts = {}) {
+            return showHgbDialog({ ...opts, message, isPrompt: false });
+        }
+
+        function hgbPrompt(message, defaultValue = '', opts = {}) {
+            return showHgbDialog({ ...opts, message, defaultValue, isPrompt: true });
+        }
+
         pollServerHealth();
         setInterval(pollServerHealth, 20000);
         initServiceWorker();

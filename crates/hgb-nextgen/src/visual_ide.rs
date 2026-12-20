@@ -4082,15 +4082,47 @@ impl VisualIdeServer {
             fs::metadata(workspace_root).await.and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH)
         };
 
+        // Helper: detect primary workspace test framework instead of hardcoding "cargo"
+        fn detect_workspace_framework(root: &Path, tests: &[TestCaseItem]) -> &'static str {
+            if !tests.is_empty() {
+                let first = tests[0].framework.as_str();
+                if tests.iter().all(|t| t.framework == first) {
+                    return match first {
+                        "cargo" => "cargo",
+                        "zig" => "zig",
+                        "pytest" => "pytest",
+                        "node" => "node",
+                        _ => "mixed",
+                    };
+                }
+                return "mixed";
+            }
+            if root.join("Cargo.toml").exists() {
+                "cargo"
+            } else if root.join("build.zig").exists() {
+                "zig"
+            } else if root.join("pyproject.toml").exists()
+                || root.join("pytest.ini").exists()
+                || root.join("requirements.txt").exists()
+            {
+                "pytest"
+            } else if root.join("package.json").exists() {
+                "node"
+            } else {
+                "unknown"
+            }
+        }
+
         // If cache valid and populated, return immediately (< 0.2ms)
         {
             let cache = state.test_cache.read().await;
             if let Some((cached_mtime, ref cached_tests)) = *cache {
                 if current_mtime <= cached_mtime && !cached_tests.is_empty() {
+                    let framework = detect_workspace_framework(workspace_root, cached_tests);
                     return (
                         StatusCode::OK,
                         Json(serde_json::json!({
-                            "framework": "cargo",
+                            "framework": framework,
                             "count": cached_tests.len(),
                             "tests": cached_tests,
                             "cached": true
@@ -4102,7 +4134,7 @@ impl VisualIdeServer {
 
         let mut tests = Vec::new();
 
-        // 1. Walk directory for source-level test discovery (matching #[test], #[tokio::test], test "...", def test_)
+        // 1. Walk directory for source-level test discovery (Rust, Zig, Python, JS/TS)
         async fn scan_dir_for_tests(dir: &Path, base: &Path, tests: &mut Vec<TestCaseItem>, depth: usize) {
             if depth > 4 { return; }
             if let Ok(mut entries) = fs::read_dir(dir).await {
@@ -4115,9 +4147,11 @@ impl VisualIdeServer {
                         }
                     } else if p.is_file() {
                         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-                        if ext == "rs" || ext == "zig" || ext == "py" || ext == "js" || ext == "ts" {
+                        let is_js_ts = matches!(ext, "js" | "ts" | "mjs" | "cjs" | "jsx" | "tsx");
+                        if ext == "rs" || ext == "zig" || ext == "py" || is_js_ts {
                             if let Ok(content) = fs::read_to_string(&p).await {
                                 let rel = p.strip_prefix(base).unwrap_or(&p).to_string_lossy().to_string();
+                                let before_count = tests.len();
                                 for (idx, line) in content.lines().enumerate() {
                                     let trimmed = line.trim();
                                     if ext == "rs" && (trimmed.starts_with("#[test]") || trimmed.starts_with("#[tokio::test]")) {
@@ -4163,6 +4197,49 @@ impl VisualIdeServer {
                                                 file: rel.clone(),
                                                 line: idx + 1,
                                                 framework: "pytest".to_string(),
+                                            });
+                                        }
+                                    } else if is_js_ts {
+                                        let rest_opt = trimmed
+                                            .strip_prefix("test(")
+                                            .or_else(|| trimmed.strip_prefix("it("))
+                                            .or_else(|| trimmed.strip_prefix("test.only("))
+                                            .or_else(|| trimmed.strip_prefix("it.only("));
+                                        if let Some(rest) = rest_opt {
+                                            let quote = rest.chars().next();
+                                            if matches!(quote, Some('\'' | '"' | '`')) {
+                                                let q = quote.unwrap();
+                                                if let Some(t_name) = rest[1..].split(q).next() {
+                                                    if !t_name.trim().is_empty() {
+                                                        let item_id = format!("{}::{}", rel, t_name);
+                                                        if !tests.iter().any(|t| t.id == item_id) {
+                                                            tests.push(TestCaseItem {
+                                                                id: item_id,
+                                                                name: t_name.to_string(),
+                                                                file: rel.clone(),
+                                                                line: idx + 1,
+                                                                framework: "node".to_string(),
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // Fallback for standalone JS/TS test files using assert/expect without it()/test()
+                                if is_js_ts && tests.len() == before_count {
+                                    let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                                    let looks_like_test_file = fname.contains(".test.") || fname.contains(".spec.") || fname.starts_with("test_");
+                                    if looks_like_test_file && (content.contains("assert") || content.contains("expect(")) {
+                                        let item_id = rel.clone();
+                                        if !tests.iter().any(|t| t.id == item_id) {
+                                            tests.push(TestCaseItem {
+                                                id: item_id,
+                                                name: fname.to_string(),
+                                                file: rel.clone(),
+                                                line: 1,
+                                                framework: "node".to_string(),
                                             });
                                         }
                                     }
@@ -4217,8 +4294,9 @@ impl VisualIdeServer {
             *cache = Some((current_mtime, tests.clone()));
         }
 
+        let framework = detect_workspace_framework(workspace_root, &tests);
         (StatusCode::OK, Json(serde_json::json!({
-            "framework": "cargo",
+            "framework": framework,
             "count": tests.len(),
             "tests": tests,
             "cached": false
@@ -5027,6 +5105,32 @@ mod tests {
             }),
         ).await.into_response();
         assert_eq!(run_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_visual_ide_tests_discover_detects_node_and_js_tests() {
+        let tmp = std::env::temp_dir().join(format!("hgb_test_disc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("tests")).unwrap();
+        std::fs::write(tmp.join("package.json"), r#"{"name":"demo"}"#).unwrap();
+        std::fs::write(
+            tmp.join("tests").join("math.test.js"),
+            "const assert = require('assert');\nassert.strictEqual(1 + 1, 2);\n",
+        ).unwrap();
+        std::fs::write(
+            tmp.join("tests").join("suite.spec.ts"),
+            "it('adds numbers', () => {});\ntest(\"subtracts\", () => {});\n",
+        ).unwrap();
+
+        let server = Arc::new(VisualIdeServer::new(4173, tmp.clone()));
+        let resp = VisualIdeServer::handle_tests_discover(State(server)).await.into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert_eq!(json["framework"], "node");
+        assert_eq!(json["count"], 3);
     }
 
     #[tokio::test]
