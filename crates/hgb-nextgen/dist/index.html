@@ -532,12 +532,20 @@
             .mobile-hide { display: none !important; }
             .header-actions {
                 overflow-x: auto;
-                max-width: calc(100vw - 90px);
+                max-width: calc(100vw - 88px);
                 gap: 4px !important;
                 scrollbar-width: none;
             }
+            .header-actions .btn {
+                padding: 3px 6px !important;
+                font-size: 11px !important;
+            }
+            .header-actions .btn-text,
+            .header-actions .btn-text-optional {
+                display: none !important;
+            }
             .header-actions #model-select {
-                max-width: 96px !important;
+                display: none !important;
             }
             .mode-tabs {
                 overflow-x: auto;
@@ -3488,7 +3496,7 @@
                         selected_model: getSelectedModel(),
                         last_active_view: 'editor'
                     };
-                    await apiInvoke('save_workspace_session', { session });
+                    await apiInvoke('save_workspace_session', session);
                 } catch (e) {
                     console.warn('Session auto-save notice:', e);
                 }
@@ -3983,17 +3991,22 @@
                 const sessionList = await apiInvoke('terminal_sessions');
                 if (sessionList && sessionList.length > 0) {
                     for (const s of sessionList) {
-                        if (!ptySessions.has(s.id)) {
-                            setupPtySessionTab(s.id, s.name);
+                        const sid = s.id || s.session_id;
+                        const sname = s.title || s.name || sid;
+                        if (sid && !ptySessions.has(sid)) {
+                            setupPtySessionTab(sid, sname);
                         }
                     }
                     if (!activePtySessionId || !ptySessions.has(activePtySessionId)) {
-                        switchTerminalSession(sessionList[0].id);
+                        const firstId = sessionList[0].id || sessionList[0].session_id;
+                        if (firstId) switchTerminalSession(firstId);
                     }
                 } else {
-                    const newSess = await apiInvoke('terminal_session_new', { name: 'bash-1' });
-                    setupPtySessionTab(newSess.session_id, newSess.name);
-                    switchTerminalSession(newSess.session_id);
+                    const newSess = await apiInvoke('terminal_session_new', { title: 'bash-1' });
+                    const sid = newSess.id || newSess.session_id;
+                    const sname = newSess.title || newSess.name || 'bash-1';
+                    setupPtySessionTab(sid, sname);
+                    switchTerminalSession(sid);
                 }
             } catch (err) {
                 console.warn('Multi-session PTY init notice:', err);
@@ -4007,10 +4020,12 @@
         async function createNewTerminalTab() {
             try {
                 const count = ptySessions.size + 1;
-                const newSess = await apiInvoke('terminal_session_new', { name: `bash-${count}` });
-                setupPtySessionTab(newSess.session_id, newSess.name);
-                switchTerminalSession(newSess.session_id);
-                toast.success(`Spawned new persistent PTY terminal [${newSess.name}]`);
+                const newSess = await apiInvoke('terminal_session_new', { title: `bash-${count}` });
+                const sid = newSess.id || newSess.session_id;
+                const sname = newSess.title || newSess.name || `bash-${count}`;
+                setupPtySessionTab(sid, sname);
+                switchTerminalSession(sid);
+                toast.success(`Spawned new persistent PTY terminal [${sname}]`);
             } catch (err) {
                 toast.error('Failed to create terminal session: ' + err);
             }
@@ -4889,6 +4904,24 @@
                 sideBox.style.display = 'block';
                 const b = document.getElementById('mode-side');
                 if (b) b.classList.add('active');
+                if (!sideBox.innerText.trim()) {
+                    if (activeTabIdx >= 0 && openTabs[activeTabIdx]) {
+                        const tab = openTabs[activeTabIdx];
+                        apiInvoke('compute_diff', { original: tab.originalContent || '', modified: getEditorContent() })
+                            .then((res) => {
+                                if (res && res.side_by_side) {
+                                    sideBox.textContent = res.side_by_side;
+                                } else {
+                                    sideBox.innerHTML = '<div style="padding:18px; color:#a1a1aa; font-family:system-ui,sans-serif;">No side-by-side changes for this file yet.</div>';
+                                }
+                            })
+                            .catch(() => {
+                                sideBox.innerHTML = '<div style="padding:18px; color:#a1a1aa; font-family:system-ui,sans-serif;">Open a modified file and click Diff to inspect side-by-side changes.</div>';
+                            });
+                    } else {
+                        sideBox.innerHTML = '<div style="padding:18px; color:#a1a1aa; font-family:system-ui,sans-serif;">Open a file in the explorer to view side-by-side diffs.</div>';
+                    }
+                }
             } else if (view === 'composer') {
                 compBox.style.display = 'block';
                 const b = document.getElementById('mode-composer');
@@ -7861,17 +7894,21 @@
                 }
 
                 let html = '';
-                stashes.forEach(s => {
+                stashes.forEach((s, idx) => {
+                    const stashLabel = s.id || s.index || `stash@{${idx}}`;
+                    const stashMsg = s.description || s.message || stashLabel;
+                    const match = String(stashLabel).match(/(\d+)/);
+                    const numericIdx = match ? parseInt(match[1], 10) : idx;
                     html += `
                     <div style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; background:#141416; border:1px solid #27272a; border-radius:5px; margin-bottom:5px;">
                         <div style="display:flex; flex-direction:column; gap:2px; overflow:hidden; flex:1; margin-right:8px;">
-                            <span style="font-size:11px; font-weight:700; color:#f59e0b; font-family:monospace;">${escapeHtml(s.index)}</span>
-                            <span style="font-size:12px; color:#f4f4f5; text-overflow:ellipsis; overflow:hidden; white-space:nowrap;">${escapeHtml(s.message)}</span>
+                            <span style="font-size:11px; font-weight:700; color:#f59e0b; font-family:monospace;">${escapeHtml(String(stashLabel))}</span>
+                            <span style="font-size:12px; color:#f4f4f5; text-overflow:ellipsis; overflow:hidden; white-space:nowrap;">${escapeHtml(String(stashMsg))}</span>
                         </div>
                         <div style="display:flex; gap:4px;">
-                            <button class="btn btn-sm btn-primary" onclick="handleStashAction('apply', '${escapeHtml(s.index)}')" title="Apply Stash"><i class="fa fa-check"></i> Apply</button>
-                            <button class="btn btn-sm btn-indigo" onclick="handleStashAction('pop', '${escapeHtml(s.index)}')" title="Pop Stash"><i class="fa fa-arrow-up-from-bracket"></i> Pop</button>
-                            <button class="btn btn-sm" style="color:#ef4444;" onclick="handleStashAction('drop', '${escapeHtml(s.index)}')" title="Drop Stash"><i class="fa fa-trash"></i></button>
+                            <button class="btn btn-sm btn-primary" onclick="handleStashAction('apply', ${numericIdx})" title="Apply Stash"><i class="fa fa-check"></i> Apply</button>
+                            <button class="btn btn-sm btn-indigo" onclick="handleStashAction('pop', ${numericIdx})" title="Pop Stash"><i class="fa fa-arrow-up-from-bracket"></i> Pop</button>
+                            <button class="btn btn-sm" style="color:#ef4444;" onclick="handleStashAction('drop', ${numericIdx})" title="Drop Stash"><i class="fa fa-trash"></i></button>
                         </div>
                     </div>`;
                 });
@@ -7887,7 +7924,7 @@
             const msg = inp ? inp.value.trim() : '';
 
             try {
-                await apiInvoke('git_stash_action', { action: 'push', message: msg || null });
+                await apiInvoke('git_stash_action', { action: 'create', message: msg || null });
                 if (inp) inp.value = '';
                 toast.success('Working changes stashed successfully!');
                 await loadGitStashes();
@@ -7899,8 +7936,12 @@
 
         async function handleStashAction(action, index) {
             try {
-                await apiInvoke('git_stash_action', { action, index });
-                toast.success(`Stash ${action} succeeded for ${index}!`);
+                const numericIdx = (typeof index === 'number' && Number.isFinite(index))
+                    ? index
+                    : parseInt(String(index ?? '0').replace(/\D+/g, ''), 10);
+                const payload = Number.isFinite(numericIdx) ? { action, index: numericIdx } : { action };
+                await apiInvoke('git_stash_action', payload);
+                toast.success(`Stash ${action} succeeded for stash@{${Number.isFinite(numericIdx) ? numericIdx : 0}}!`);
                 await loadGitStashes();
                 refreshGitStatus();
             } catch (err) {
@@ -8262,11 +8303,7 @@
             for (let i = 0; i < iterations; i++) {
                 const t0 = performance.now();
                 try {
-                    await fetch('/api/diff', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ original: sampleA, modified: sampleB })
-                    });
+                    await apiInvoke('compute_diff', { original: sampleA, modified: sampleB });
                 } catch (_) {}
                 const t1 = performance.now();
                 httpTimes.push(t1 - t0);
