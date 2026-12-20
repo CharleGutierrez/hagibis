@@ -4255,6 +4255,10 @@ When you need to execute an action or gather info, emit:
 ```
 Otherwise, answer directly with high precision.";
 
+    // Track real API/network failures from authenticated providers so we never
+    // mislead an authenticated user with "No active model provider credentials discovered."
+    let mut last_provider_err: Option<(&'static str, String)> = None;
+
     // 2. Anthropic Claude Provider (Claude 5.5 / Fable 5.2 / 4.x / 3.7 / 3.5 Sonnet / Haiku / Opus)
     let (cockpit_provider_key, _) = hgb_core::classify_model_provider(&model_pill);
     let is_anthropic_model = cockpit_provider_key == "anthropic";
@@ -4327,7 +4331,7 @@ Otherwise, answer directly with high precision.";
                     };
                 }
                 Err(err) => {
-                    let _ = err;
+                    last_provider_err = Some(("Anthropic", err.to_string()));
                 }
             }
         }
@@ -4423,7 +4427,7 @@ Otherwise, answer directly with high precision.";
                 };
             }
             Err(err) => {
-                let _ = err;
+                last_provider_err = Some(("OpenAI-Compatible", err.to_string()));
             }
         }
     }
@@ -4581,7 +4585,7 @@ Otherwise, answer directly with high precision.";
                     };
                 }
                 Err(err) => {
-                    let _ = err;
+                    last_provider_err = Some(("Ollama", err.to_string()));
                 }
             }
         }
@@ -4653,14 +4657,38 @@ Otherwise, answer directly with high precision.";
                 };
             }
             Err(err) => {
-                let _ = err;
+                last_provider_err = Some(("Google Gemini", err.to_string()));
             }
         }
     }
 
-    // 6. Standalone Local Fallback with Diagnostic Guidance
+    // 6. Real Provider Error Report OR Standalone Local Fallback
     let elapsed = (Utc::now().timestamp_millis() - start_time).max(1) as u64;
     let approx_tokens = (prompt.len() / 4).max(1) as u64;
+    if let Some((provider_name, err_detail)) = last_provider_err {
+        let cred_status = hgb_core::GeminiProvider::credential_status();
+        let output = format!(
+            "[ERROR] {} request failed for model '{}'\n\
+Credential Status: {}\n\
+Details: {}\n\n\
+Try switching models with `/model gemini-3-flash` or `/model gemini-2.5-flash`, or run `hgb doctor` to inspect provider health.",
+            provider_name, model_pill, cred_status, err_detail
+        );
+        let log_msg = format!("[PROVIDER_ERR] {} failed for '{}': {}", provider_name, model_pill, err_detail);
+        return PromptExecutionResult {
+            node_id,
+            model: model_pill,
+            prompt,
+            output,
+            tokens_used: approx_tokens,
+            duration_ms: elapsed,
+            tool_call: None,
+            is_error: true,
+            error_msg: Some(err_detail),
+            log_msg,
+        };
+    }
+
     let fallback_output = format!(
         "Prompt recorded in Cockpit Dag:\n\"{}\"\n\n\
 [INFO] No active model provider credentials discovered.\n\

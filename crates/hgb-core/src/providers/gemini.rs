@@ -181,6 +181,8 @@ struct CloudCodeGeminiPayload<'a> {
 #[derive(Deserialize, Debug)]
 struct GeminiPartResponse {
     text: Option<String>,
+    #[serde(default)]
+    thought: Option<bool>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -207,18 +209,26 @@ impl HgbProvider for GeminiProvider {
     }
 
     async fn complete(&self, prompt: &str, model: Option<&str>) -> Result<String> {
-        let model_name = Self::sanitize_model(model);
-        match self.complete_single(prompt, &model_name).await {
+        let sanitized = Self::sanitize_model(model);
+        let primary = self.effective_model_for_auth(&sanitized);
+        match self.complete_single(prompt, &primary).await {
             Ok(res) => Ok(res),
-            Err(err) => {
-                let err_msg = err.to_string();
-                // Check if Google returned 503 or MODEL_CAPACITY_EXHAUSTED
-                if (err_msg.contains("503") || err_msg.contains("MODEL_CAPACITY_EXHAUSTED") || err_msg.contains("capacity available"))
-                    && model_name != "gemini-2.5-flash"
-                {
-                    self.complete_single(prompt, "gemini-2.5-flash").await
+            Err(primary_err) => {
+                let err_msg = primary_err.to_string();
+                if Self::should_retry_with_fallback(&err_msg) {
+                    let mut last_err = primary_err;
+                    for &fallback in self.fallback_models() {
+                        if fallback == primary {
+                            continue;
+                        }
+                        match self.complete_single(prompt, fallback).await {
+                            Ok(res) => return Ok(res),
+                            Err(err) => last_err = err,
+                        }
+                    }
+                    Err(last_err)
                 } else {
-                    Err(err)
+                    Err(primary_err)
                 }
             }
         }
@@ -226,6 +236,72 @@ impl HgbProvider for GeminiProvider {
 }
 
 impl GeminiProvider {
+    /// Normalize a sanitized model ID for the active authentication transport.
+    /// Google AI Studio (`ApiKey`) uses `-preview` IDs, while the Google OAuth
+    /// Cloud Code endpoint (`daily-cloudcode-pa`) serves bare IDs such as `gemini-3-flash`.
+    fn effective_model_for_auth(&self, sanitized: &str) -> String {
+        match &self.auth {
+            GeminiAuth::ApiKey(_) => sanitized.to_string(),
+            GeminiAuth::OAuth(_) => {
+                let stripped = sanitized.strip_prefix("models/").unwrap_or(sanitized);
+                match stripped {
+                    "gemini-3-flash-preview" => "gemini-3-flash".to_string(),
+                    other => other.to_string(),
+                }
+            }
+        }
+    }
+
+    fn fallback_models(&self) -> &'static [&'static str] {
+        match &self.auth {
+            GeminiAuth::OAuth(_) => &["gemini-3-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash"],
+            GeminiAuth::ApiKey(_) => &["gemini-2.5-flash"],
+        }
+    }
+
+    fn should_retry_with_fallback(err_msg: &str) -> bool {
+        err_msg.contains("404")
+            || err_msg.contains("NOT_FOUND")
+            || err_msg.contains("Requested entity was not found")
+            || err_msg.contains("503")
+            || err_msg.contains("MODEL_CAPACITY_EXHAUSTED")
+            || err_msg.contains("capacity available")
+            || err_msg.contains("429")
+            || err_msg.contains("RESOURCE_EXHAUSTED")
+            || err_msg.contains("400")
+            || err_msg.contains("INVALID_ARGUMENT")
+    }
+
+    fn extract_response_text(resp_json: GeminiOuterResponse) -> Option<String> {
+        let candidates = resp_json
+            .candidates
+            .or_else(|| resp_json.response.and_then(|r| r.candidates))?;
+        let first_cand = candidates.into_iter().next()?;
+        let parts = first_cand.content?.parts?;
+
+        let non_thought: Vec<String> = parts
+            .iter()
+            .filter(|p| p.thought != Some(true))
+            .filter_map(|p| p.text.as_deref())
+            .filter(|t| !t.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if !non_thought.is_empty() {
+            return Some(non_thought.join("\n"));
+        }
+
+        let all_text: Vec<String> = parts
+            .into_iter()
+            .filter_map(|p| p.text)
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !all_text.is_empty() {
+            Some(all_text.join("\n"))
+        } else {
+            None
+        }
+    }
+
     async fn complete_single(&self, prompt: &str, model_name: &str) -> Result<String> {
         let contents = vec![ContentMessage {
             role: "user".to_string(),
@@ -291,26 +367,8 @@ impl GeminiProvider {
             .await
             .map_err(|e| HgbError::Serialization(format!("Failed to parse Gemini response: {e}")))?;
 
-        // Check top-level candidates or nested response.candidates
-        let candidates = resp_json
-            .candidates
-            .or_else(|| resp_json.response.and_then(|r| r.candidates));
-
-        if let Some(cands) = candidates {
-            if let Some(first_cand) = cands.into_iter().next() {
-                if let Some(cnt) = first_cand.content {
-                    if let Some(parts) = cnt.parts {
-                        let text: String = parts
-                            .into_iter()
-                            .filter_map(|p| p.text)
-                            .collect::<Vec<String>>()
-                            .join("\n");
-                        if !text.is_empty() {
-                            return Ok(text);
-                        }
-                    }
-                }
-            }
+        if let Some(text) = Self::extract_response_text(resp_json) {
+            return Ok(text);
         }
 
         Err(HgbError::Execution("No output content returned by Gemini".to_string()))
@@ -323,7 +381,37 @@ impl GeminiProvider {
         images: &[crate::glance::ImagePayload],
         model: Option<&str>,
     ) -> Result<String> {
-        let model_name = Self::sanitize_model(model);
+        let sanitized = Self::sanitize_model(model);
+        let primary = self.effective_model_for_auth(&sanitized);
+        match self.complete_multimodal_single(prompt, images, &primary).await {
+            Ok(res) => Ok(res),
+            Err(primary_err) => {
+                let err_msg = primary_err.to_string();
+                if Self::should_retry_with_fallback(&err_msg) {
+                    let mut last_err = primary_err;
+                    for &fallback in self.fallback_models() {
+                        if fallback == primary {
+                            continue;
+                        }
+                        match self.complete_multimodal_single(prompt, images, fallback).await {
+                            Ok(res) => return Ok(res),
+                            Err(err) => last_err = err,
+                        }
+                    }
+                    Err(last_err)
+                } else {
+                    Err(primary_err)
+                }
+            }
+        }
+    }
+
+    async fn complete_multimodal_single(
+        &self,
+        prompt: &str,
+        images: &[crate::glance::ImagePayload],
+        model_name: &str,
+    ) -> Result<String> {
         let mut parts = Vec::new();
 
         // 1. Add image inline parts
@@ -371,7 +459,7 @@ impl GeminiProvider {
                 let u = "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent".to_string();
                 let payload = CloudCodeGeminiPayload {
                     project: "",
-                    model: &model_name,
+                    model: model_name,
                     request: StandardGeminiPayload { contents },
                 };
                 let body = serde_json::to_string(&payload)
@@ -403,27 +491,59 @@ impl GeminiProvider {
             .await
             .map_err(|e| HgbError::Serialization(format!("Failed to parse Gemini response: {e}")))?;
 
-        let candidates = resp_json
-            .candidates
-            .or_else(|| resp_json.response.and_then(|r| r.candidates));
-
-        if let Some(cands) = candidates {
-            if let Some(first_cand) = cands.into_iter().next() {
-                if let Some(cnt) = first_cand.content {
-                    if let Some(parts) = cnt.parts {
-                        let text: String = parts
-                            .into_iter()
-                            .filter_map(|p| p.text)
-                            .collect::<Vec<String>>()
-                            .join("\n");
-                        if !text.is_empty() {
-                            return Ok(text);
-                        }
-                    }
-                }
-            }
+        if let Some(text) = Self::extract_response_text(resp_json) {
+            return Ok(text);
         }
 
         Err(HgbError::Execution("No output content returned by Gemini multimodal model".to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth_normalizes_preview_model_and_prefixes() {
+        let oauth_prov = GeminiProvider::new_with_oauth(GeminiOAuthManager::new());
+        assert_eq!(oauth_prov.effective_model_for_auth("gemini-3-flash-preview"), "gemini-3-flash");
+        assert_eq!(oauth_prov.effective_model_for_auth("models/gemini-2.5-flash"), "gemini-2.5-flash");
+
+        let key_prov = GeminiProvider::new_with_api_key("test-key");
+        assert_eq!(key_prov.effective_model_for_auth("gemini-3-flash-preview"), "gemini-3-flash-preview");
+    }
+
+    #[test]
+    fn fallback_triggers_on_404_and_503_but_not_401() {
+        assert!(GeminiProvider::should_retry_with_fallback(
+            "Gemini API returned HTTP 404 Not Found: Requested entity was not found."
+        ));
+        assert!(GeminiProvider::should_retry_with_fallback(
+            "Gemini API returned HTTP 503: MODEL_CAPACITY_EXHAUSTED"
+        ));
+        assert!(!GeminiProvider::should_retry_with_fallback(
+            "Gemini API returned HTTP 401 Unauthorized: Invalid Credentials"
+        ));
+    }
+
+    #[test]
+    fn extract_response_text_skips_thought_parts() {
+        let payload = r#"{
+            "response": {
+                "candidates": [{
+                    "content": {
+                        "parts": [
+                            {"thought": true, "text": "internal chain of thought"},
+                            {"thought": false, "text": "Hello from Hagibis"}
+                        ]
+                    }
+                }]
+            }
+        }"#;
+        let parsed: GeminiOuterResponse = serde_json::from_str(payload).unwrap();
+        assert_eq!(
+            GeminiProvider::extract_response_text(parsed).as_deref(),
+            Some("Hello from Hagibis")
+        );
     }
 }
