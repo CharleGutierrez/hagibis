@@ -958,6 +958,41 @@ HGB_EXPORT int32_t hgb_mojo_pid_stage_telemetry_sample(
     double action_code
 );
 
+/* Guarded reference-counted zero-copy Arrow/FlatBuffers view (v2.3 Hardened) */
+typedef struct HgbRefCountedView {
+    HgbByteSpan span;
+    uint32_t ref_count;
+    uint32_t imm_borrows;
+    uint32_t mut_locked;
+    uint32_t sealed_immutable;
+} HgbRefCountedView;
+
+HGB_EXPORT int32_t hgb_mojo_arrow_view_init_ref(
+    HgbRefCountedView* view,
+    const uint8_t* ptr,
+    size_t len,
+    uint32_t alignment,
+    uint32_t seal_immutable
+);
+HGB_EXPORT int32_t hgb_mojo_arrow_view_acquire_ref(HgbRefCountedView* view, uint32_t* out_refs);
+HGB_EXPORT int32_t hgb_mojo_arrow_view_release_ref(HgbRefCountedView* view, uint32_t* out_refs);
+HGB_EXPORT int32_t hgb_mojo_arrow_view_borrow_imm(
+    HgbRefCountedView* view,
+    size_t min_len,
+    HgbByteSpan* out_span,
+    HgbFfiError* out_err
+);
+HGB_EXPORT int32_t hgb_mojo_arrow_view_borrow_mut_check(
+    const HgbRefCountedView* view,
+    HgbFfiError* out_err
+);
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(HgbArrowRingControlHeader) == 128u, "HgbArrowRingControlHeader must be 128 bytes");
+_Static_assert(_Alignof(HgbArrowRingControlHeader) == 64u, "HgbArrowRingControlHeader must be 64-byte aligned");
+_Static_assert(sizeof(HgbRefCountedView) == 40u, "HgbRefCountedView ABI size mismatch");
+#endif
+
 /* ---------- Power Automate & Oracle APEX Bridge (`libhgb_mojo_power_apex.so`) */
 HGB_EXPORT double hgb_mojo_apex_fibonacci_backoff_ms(
     int32_t attempt,

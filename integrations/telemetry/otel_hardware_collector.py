@@ -2262,3 +2262,85 @@ class AsyncBatchedTelemetrySink:
                 "ring": self.ring.stats(),
                 "mmap": self.mmap_stager.stats() if self.mmap_stager is not None else None,
             }
+
+
+class LockFreeMetricsRing:
+    """Single-producer fixed-slot metrics ring eliminating jitter under thermal/power bursts.
+
+    Stores `(ts_ns, temp_c, power_w, mem_psi_pct, load_norm)` tuples in a pre-allocated
+    power-of-two array and flags overshoot when consecutive samples exceed thresholds.
+    """
+
+    def __init__(
+        self,
+        capacity: int = 1024,
+        *,
+        thermal_limit_c: float = 78.0,
+        power_limit_w: float = 15.0,
+        psi_limit_pct: float = 10.0,
+    ) -> None:
+        # Round up to next power of two for branchless bitmask indexing.
+        cap = 16
+        target = max(16, int(capacity))
+        while cap < target:
+            cap <<= 1
+        self.capacity = cap
+        self._mask = cap - 1
+        self._slots: List[Optional[Tuple[int, float, float, float, float]]] = [None] * cap
+        self._seq = 0
+        self._read_seq = 0
+        self.thermal_limit_c = float(thermal_limit_c)
+        self.power_limit_w = float(power_limit_w)
+        self.psi_limit_pct = float(psi_limit_pct)
+        self.burst_overshoots = 0
+
+    def push_metric(
+        self,
+        temp_c: float,
+        power_w: float,
+        mem_psi_pct: float,
+        load_norm: float,
+        *,
+        ts_ns: Optional[int] = None,
+    ) -> bool:
+        t = time.time_ns() if ts_ns is None else int(ts_ns)
+        seq = self._seq
+        self._slots[seq & self._mask] = (t, float(temp_c), float(power_w), float(mem_psi_pct), float(load_norm))
+        self._seq = seq + 1
+        overshoot = (
+            temp_c >= self.thermal_limit_c
+            or power_w >= self.power_limit_w
+            or mem_psi_pct >= self.psi_limit_pct
+        )
+        if overshoot:
+            self.burst_overshoots += 1
+        return overshoot
+
+    def drain_metrics(self, max_items: int = 128) -> List[Tuple[int, float, float, float, float]]:
+        out: List[Tuple[int, float, float, float, float]] = []
+        avail_start = max(self._read_seq, self._seq - self.capacity)
+        end = min(self._seq, avail_start + max(1, int(max_items)))
+        for idx in range(avail_start, end):
+            slot = self._slots[idx & self._mask]
+            if slot is not None:
+                out.append(slot)
+        self._read_seq = end
+        return out
+
+    def check_burst_overshoot(self, window: int = 4) -> Dict[str, Any]:
+        w = max(1, min(int(window), self.capacity))
+        start = max(0, self._seq - w)
+        recent = [self._slots[i & self._mask] for i in range(start, self._seq)]
+        vals = [r for r in recent if r is not None]
+        if not vals:
+            return {"overshoot": False, "max_temp_c": 0.0, "max_power_w": 0.0, "burst_overshoots": self.burst_overshoots}
+        max_temp = max(r[1] for r in vals)
+        max_pwr = max(r[2] for r in vals)
+        max_psi = max(r[3] for r in vals)
+        return {
+            "overshoot": max_temp >= self.thermal_limit_c or max_pwr >= self.power_limit_w or max_psi >= self.psi_limit_pct,
+            "max_temp_c": max_temp,
+            "max_power_w": max_pwr,
+            "max_psi_pct": max_psi,
+            "burst_overshoots": self.burst_overshoots,
+        }

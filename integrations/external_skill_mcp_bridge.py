@@ -97,6 +97,25 @@ def is_non_posix_vfat_mount(path: Path | str) -> bool:
     return detect_filesystem_type(path) in NON_POSIX_FS_TYPES
 
 
+def verify_external_skill_zero_trust(
+    skill_name: str,
+    arguments: Mapping[str, Any],
+    *,
+    secret: Optional[bytes] = None,
+    strict: Optional[bool] = None,
+) -> bool:
+    """Enforces signed policy manifest, HMAC envelope, and capability token on external skill calls."""
+    from integrations.zero_trust_mcp import verify_mcp_invocation_zero_trust
+
+    return verify_mcp_invocation_zero_trust(
+        tool_name=skill_name,
+        arguments=arguments,
+        policy_path=_REPO_ROOT / "deploy" / "policy" / "unified_sandbox_policy.toml",
+        secret=secret,
+        strict=strict,
+    )
+
+
 @dataclass(frozen=True)
 class SanitizedSkillTool:
     qualified_name: str

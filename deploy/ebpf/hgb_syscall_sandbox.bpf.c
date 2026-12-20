@@ -648,4 +648,36 @@ int hgb_tp_sched_exec_audit(struct hgb_tp_sched_exec *ctx) {
     return 0;
 }
 
+/* Kernel-layer PID thermal/pressure governance thresholds (zero userspace hop) */
+struct hgb_pid_governor_state {
+    __u32 thermal_limit_mc;   /* millidegrees C, e.g. 78000 = 78.0C */
+    __u32 mem_psi_limit_bps;  /* basis points, e.g. 1000 = 10.00% */
+    __s32 last_control_u_milli;
+    __u32 throttle_active;
+    __u64 burst_triggers;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct hgb_pid_governor_state);
+} hgb_pid_governor_map SEC(".maps");
+
+static __always_inline __attribute__((unused)) int hgb_kernel_eval_thermal_trigger(__u32 temp_mc, __u32 psi_bps) {
+    __u32 key = 0;
+    struct hgb_pid_governor_state *st = hgb_bpf_map_lookup_elem(&hgb_pid_governor_map, &key);
+    if (!st) {
+        return 0;
+    }
+    if ((st->thermal_limit_mc > 0U && temp_mc >= st->thermal_limit_mc) ||
+        (st->mem_psi_limit_bps > 0U && psi_bps >= st->mem_psi_limit_bps)) {
+        __sync_fetch_and_add(&st->burst_triggers, 1ULL);
+        st->throttle_active = 1U;
+        return 1;
+    }
+    st->throttle_active = 0U;
+    return 0;
+}
+
 char LICENSE[] SEC("license") = "Dual MIT/GPL";

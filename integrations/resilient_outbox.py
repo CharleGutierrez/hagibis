@@ -298,7 +298,10 @@ class PersistentTransactionalOutbox:
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL,
                 next_attempt_at_ms INTEGER NOT NULL DEFAULT 0,
-                last_error TEXT NOT NULL DEFAULT ''
+                last_error TEXT NOT NULL DEFAULT '',
+                lease_owner TEXT NOT NULL DEFAULT '',
+                lease_token TEXT NOT NULL DEFAULT '',
+                lease_expires_at_ms INTEGER NOT NULL DEFAULT 0
             );
             CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_active_idem
                 ON outbox_messages (idempotency_key)
@@ -319,6 +322,38 @@ class PersistentTransactionalOutbox:
             """
         )
         self._conn.commit()
+        self._ensure_lease_columns()
+
+    def _ensure_lease_columns(self) -> None:
+        """Idempotently migrates older outbox databases with distributed lease columns."""
+        existing = {
+            str(r[1])
+            for r in self._conn.execute("PRAGMA table_info(outbox_messages);").fetchall()
+        }
+        migrations = (
+            ("lease_owner", "ALTER TABLE outbox_messages ADD COLUMN lease_owner TEXT NOT NULL DEFAULT '';"),
+            ("lease_token", "ALTER TABLE outbox_messages ADD COLUMN lease_token TEXT NOT NULL DEFAULT '';"),
+            ("lease_expires_at_ms", "ALTER TABLE outbox_messages ADD COLUMN lease_expires_at_ms INTEGER NOT NULL DEFAULT 0;"),
+        )
+        changed = False
+        for col, ddl in migrations:
+            if col not in existing:
+                self._conn.execute(ddl)
+                changed = True
+        if changed:
+            self._conn.commit()
+
+    def _run_with_busy_retry(self, fn: Any, *, max_retries: int = 5) -> Any:
+        """Retries transient SQLite BUSY/LOCKED errors with jittered exponential backoff."""
+        for attempt in range(max_retries + 1):
+            try:
+                return fn()
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if attempt >= max_retries or ("locked" not in msg and "busy" not in msg):
+                    raise
+                delay_ms = compute_exponential_backoff_ms(attempt + 1, base_ms=5.0, max_ms=120.0, jitter_ratio=0.35)
+                time.sleep(delay_ms / 1000.0)
 
     def _append_event(self, record: Dict[str, Any]) -> None:
         if self.event_bus_path is None:
@@ -385,10 +420,15 @@ class PersistentTransactionalOutbox:
         self._conn.execute(
             """
             UPDATE outbox_messages
-            SET status = 'PENDING', updated_at_ms = ?
-            WHERE status = 'IN_FLIGHT' AND updated_at_ms <= ?
+            SET status = 'PENDING', updated_at_ms = ?,
+                lease_owner = '', lease_token = '', lease_expires_at_ms = 0
+            WHERE status = 'IN_FLIGHT'
+              AND (
+                    (lease_expires_at_ms > 0 AND lease_expires_at_ms <= ?)
+                    OR (lease_expires_at_ms = 0 AND updated_at_ms <= ?)
+                  )
             """,
-            (now_ms, cutoff),
+            (now_ms, now_ms, cutoff),
         )
 
     def get_idempotent_result(self, idempotency_key: str) -> Optional[Dict[str, Any]]:
@@ -859,51 +899,109 @@ class PersistentTransactionalOutbox:
         *,
         respect_backoff: bool = True,
         now_ms: Optional[int] = None,
+        lease_owner: str = "",
+        lease_duration_ms: Optional[int] = None,
     ) -> List[OutboxRecord]:
         """Atomically leases due PENDING rows as IN_FLIGHT for exclusive replay."""
         self._drain_ring()
         eff_now = time.time_ns() // 1_000_000 if now_ms is None else int(now_ms)
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE;")
-            try:
-                self._recover_expired_leases_locked(eff_now)
-                backoff_clause = "AND next_attempt_at_ms <= ?" if respect_backoff else ""
-                params: List[Any] = [OutboxStatus.PENDING.value]
-                if channel:
-                    chan_clause = "AND channel = ?"
-                    params.append(channel)
-                else:
-                    chan_clause = ""
-                if respect_backoff:
-                    params.append(eff_now)
-                params.append(max(1, int(max_batch)))
+        eff_lease_ms = max(100, int(lease_duration_ms)) if lease_duration_ms is not None else self.in_flight_lease_ms
+        lease_exp = eff_now + eff_lease_ms
+        owner_val = str(lease_owner or f"worker-{threading.get_ident()}")
 
-                rows = self._conn.execute(
-                    f"""
-                    SELECT op_id, idempotency_key, channel, operation, entity_id, payload_json,
-                           status, attempts, max_attempts, created_at_ms, updated_at_ms,
-                           next_attempt_at_ms, last_error
-                    FROM outbox_messages
-                    WHERE status = ? {chan_clause} {backoff_clause}
-                    ORDER BY seq ASC LIMIT ?
+        def _tx() -> List[OutboxRecord]:
+            with self._lock:
+                self._conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    self._recover_expired_leases_locked(eff_now)
+                    backoff_clause = "AND next_attempt_at_ms <= ?" if respect_backoff else ""
+                    params: List[Any] = [OutboxStatus.PENDING.value]
+                    if channel:
+                        chan_clause = "AND channel = ?"
+                        params.append(channel)
+                    else:
+                        chan_clause = ""
+                    if respect_backoff:
+                        params.append(eff_now)
+                    params.append(max(1, int(max_batch)))
+
+                    rows = self._conn.execute(
+                        f"""
+                        SELECT op_id, idempotency_key, channel, operation, entity_id, payload_json,
+                               status, attempts, max_attempts, created_at_ms, updated_at_ms,
+                               next_attempt_at_ms, last_error
+                        FROM outbox_messages
+                        WHERE status = ? {chan_clause} {backoff_clause}
+                        ORDER BY seq ASC LIMIT ?
+                        """,
+                        tuple(params),
+                    ).fetchall()
+                    claimed: List[OutboxRecord] = []
+                    for r in rows:
+                        rec = self._row_to_record(r)
+                        token = uuid.uuid4().hex
+                        cur = self._conn.execute(
+                            """
+                            UPDATE outbox_messages
+                            SET status = 'IN_FLIGHT',
+                                updated_at_ms = ?,
+                                lease_owner = ?,
+                                lease_token = ?,
+                                lease_expires_at_ms = ?
+                            WHERE op_id = ? AND status = 'PENDING'
+                            """,
+                            (eff_now, owner_val, token, lease_exp, rec.op_id),
+                        )
+                        if cur.rowcount == 1:
+                            rec.status = OutboxStatus.IN_FLIGHT.value
+                            rec.updated_at_ms = eff_now
+                            claimed.append(rec)
+                    self._conn.commit()
+                    return claimed
+                except Exception:
+                    self._conn.rollback()
+                    raise
+
+        return self._run_with_busy_retry(_tx)
+
+    def get_active_lease(self, op_id: str) -> Optional[Dict[str, Any]]:
+        """Returns active distributed lease metadata for `op_id`, if held."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT status, lease_owner, lease_token, lease_expires_at_ms FROM outbox_messages WHERE op_id = ?",
+                (op_id,),
+            ).fetchone()
+            if not row or row[0] != OutboxStatus.IN_FLIGHT.value:
+                return None
+            return {
+                "op_id": op_id,
+                "lease_owner": str(row[1]),
+                "lease_token": str(row[2]),
+                "lease_expires_at_ms": int(row[3]),
+            }
+
+    def release_lease(self, op_id: str, lease_token: str) -> bool:
+        """Releases an IN_FLIGHT lease back to PENDING only if `lease_token` matches."""
+        now_ms = time.time_ns() // 1_000_000
+
+        def _tx() -> bool:
+            with self._lock:
+                cur = self._conn.execute(
+                    """
+                    UPDATE outbox_messages
+                    SET status = 'PENDING',
+                        updated_at_ms = ?,
+                        lease_owner = '',
+                        lease_token = '',
+                        lease_expires_at_ms = 0
+                    WHERE op_id = ? AND status = 'IN_FLIGHT' AND lease_token = ?
                     """,
-                    tuple(params),
-                ).fetchall()
-                claimed: List[OutboxRecord] = []
-                for r in rows:
-                    rec = self._row_to_record(r)
-                    self._conn.execute(
-                        "UPDATE outbox_messages SET status = 'IN_FLIGHT', updated_at_ms = ? WHERE op_id = ?",
-                        (eff_now, rec.op_id),
-                    )
-                    rec.status = OutboxStatus.IN_FLIGHT.value
-                    rec.updated_at_ms = eff_now
-                    claimed.append(rec)
+                    (now_ms, op_id, lease_token),
+                )
                 self._conn.commit()
-                return claimed
-            except Exception:
-                self._conn.rollback()
-                raise
+                return cur.rowcount == 1
+
+        return bool(self._run_with_busy_retry(_tx))
 
     def mark_delivered(
         self,

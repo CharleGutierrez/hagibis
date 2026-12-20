@@ -469,6 +469,19 @@ class AntigravityHagibisMcpBridge:
             tool_name = str(params.get("name") or "")
             arguments = params.get("arguments") or {}
             try:
+                from integrations.zero_trust_mcp import (
+                    NonceReplayGuard,
+                    verify_mcp_invocation_zero_trust,
+                )
+
+                if not hasattr(self, "_mcp_replay_guard"):
+                    self._mcp_replay_guard = NonceReplayGuard()
+                verify_mcp_invocation_zero_trust(
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    policy_path=_REPO_ROOT / "deploy" / "policy" / "unified_sandbox_policy.toml",
+                    replay_guard=self._mcp_replay_guard,
+                )
                 payload = self.call_tool(tool_name, arguments)
                 return {
                     "jsonrpc": "2.0",

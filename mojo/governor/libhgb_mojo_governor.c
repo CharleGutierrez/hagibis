@@ -1223,3 +1223,123 @@ HGB_EXPORT int32_t hgb_mojo_validate_flatbuf_view_result(
     hgb_set_error(out_err, HGB_FFI_OK, "OK");
     return HGB_FFI_OK;
 }
+
+/* ============================================================================
+ * Guarded Reference-Counted Zero-Copy Arrow/FlatBuffers Views (v2.3 Hardened)
+ * ============================================================================ */
+
+HGB_EXPORT int32_t hgb_mojo_arrow_view_init_ref(
+    HgbRefCountedView* view,
+    const uint8_t* ptr,
+    size_t len,
+    uint32_t alignment,
+    uint32_t seal_immutable
+) {
+    if (!view) {
+        return HGB_FFI_ERR_NULL_PTR;
+    }
+    int32_t rc = hgb_check_span_common(
+        ptr, len, alignment, (uint32_t)HGB_FFI_OWNERSHIP_BORROWED_IMM, 1u, alignment, 0
+    );
+    if (rc != 0) {
+        memset(view, 0, sizeof(*view));
+        return rc;
+    }
+    view->span.ptr = ptr;
+    view->span.len = len;
+    view->span.alignment = alignment;
+    view->span.ownership = (uint32_t)HGB_FFI_OWNERSHIP_BORROWED_IMM;
+    view->ref_count = 1u;
+    view->imm_borrows = 0u;
+    view->mut_locked = 0u;
+    view->sealed_immutable = seal_immutable ? 1u : 0u;
+    return HGB_FFI_OK;
+}
+
+HGB_EXPORT int32_t hgb_mojo_arrow_view_acquire_ref(HgbRefCountedView* view, uint32_t* out_refs) {
+    if (!view || !view->span.ptr || view->ref_count == 0u) {
+        return HGB_FFI_ERR_USE_AFTER_RELEASE;
+    }
+    uint32_t prev = __atomic_load_n(&view->ref_count, __ATOMIC_ACQUIRE);
+    while (prev > 0u && prev < UINT32_MAX) {
+        if (__atomic_compare_exchange_n(
+                &view->ref_count, &prev, prev + 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (out_refs) {
+                *out_refs = prev + 1u;
+            }
+            return HGB_FFI_OK;
+        }
+    }
+    return HGB_FFI_ERR_USE_AFTER_RELEASE;
+}
+
+HGB_EXPORT int32_t hgb_mojo_arrow_view_release_ref(HgbRefCountedView* view, uint32_t* out_refs) {
+    if (!view) {
+        return HGB_FFI_ERR_NULL_PTR;
+    }
+    uint32_t prev = __atomic_load_n(&view->ref_count, __ATOMIC_ACQUIRE);
+    if (prev == 0u) {
+        return HGB_FFI_ERR_USE_AFTER_RELEASE;
+    }
+    uint32_t next = __atomic_sub_fetch(&view->ref_count, 1u, __ATOMIC_ACQ_REL);
+    if (next == 0u) {
+        view->span.ptr = NULL;
+        view->span.len = 0u;
+        view->imm_borrows = 0u;
+        view->mut_locked = 0u;
+    }
+    if (out_refs) {
+        *out_refs = next;
+    }
+    return HGB_FFI_OK;
+}
+
+HGB_EXPORT int32_t hgb_mojo_arrow_view_borrow_imm(
+    HgbRefCountedView* view,
+    size_t min_len,
+    HgbByteSpan* out_span,
+    HgbFfiError* out_err
+) {
+    if (!view || !out_span) {
+        hgb_set_error(out_err, HGB_FFI_ERR_NULL_PTR, "view/out_span is null");
+        return HGB_FFI_ERR_NULL_PTR;
+    }
+    if (__atomic_load_n(&view->ref_count, __ATOMIC_ACQUIRE) == 0u || !view->span.ptr) {
+        hgb_set_error(out_err, HGB_FFI_ERR_USE_AFTER_RELEASE, "arrow view already released");
+        return HGB_FFI_ERR_USE_AFTER_RELEASE;
+    }
+    if (__atomic_load_n(&view->mut_locked, __ATOMIC_ACQUIRE) != 0u) {
+        hgb_set_error(out_err, HGB_FFI_ERR_MUT_REQUIRED, "arrow view exclusively locked for mutation");
+        return HGB_FFI_ERR_MUT_REQUIRED;
+    }
+    int32_t rc = hgb_mojo_validate_byte_span(&view->span, min_len, view->span.alignment);
+    if (rc != 0) {
+        hgb_set_error(out_err, rc, hgb_mojo_status_name(rc));
+        return rc;
+    }
+    __atomic_add_fetch(&view->imm_borrows, 1u, __ATOMIC_ACQ_REL);
+    *out_span = view->span;
+    hgb_set_error(out_err, HGB_FFI_OK, "OK");
+    return HGB_FFI_OK;
+}
+
+HGB_EXPORT int32_t hgb_mojo_arrow_view_borrow_mut_check(
+    const HgbRefCountedView* view,
+    HgbFfiError* out_err
+) {
+    if (!view || __atomic_load_n(&view->ref_count, __ATOMIC_ACQUIRE) == 0u || !view->span.ptr) {
+        hgb_set_error(out_err, HGB_FFI_ERR_USE_AFTER_RELEASE, "arrow view inactive or released");
+        return HGB_FFI_ERR_USE_AFTER_RELEASE;
+    }
+    if (view->sealed_immutable != 0u) {
+        hgb_set_error(out_err, HGB_FFI_ERR_MUT_REQUIRED, "arrow view is sealed immutable");
+        return HGB_FFI_ERR_MUT_REQUIRED;
+    }
+    if (__atomic_load_n(&view->ref_count, __ATOMIC_ACQUIRE) > 1u ||
+        __atomic_load_n(&view->imm_borrows, __ATOMIC_ACQUIRE) > 0u) {
+        hgb_set_error(out_err, HGB_FFI_ERR_MUT_REQUIRED, "cannot mutate view with active shared borrows");
+        return HGB_FFI_ERR_MUT_REQUIRED;
+    }
+    hgb_set_error(out_err, HGB_FFI_OK, "OK");
+    return HGB_FFI_OK;
+}

@@ -195,6 +195,66 @@ pub fn checked_vector_dot_product(
     Ok(out)
 }
 
+/// Immutable, reference-counted zero-copy memory view shared safely across Wasm/Host borders.
+#[derive(Debug, Clone)]
+pub struct GuardedZeroCopyView {
+    backing: std::sync::Arc<[u8]>,
+    offset: usize,
+    len: usize,
+    alignment: usize,
+}
+
+impl GuardedZeroCopyView {
+    /// Seals raw bytes into an immutable `Arc<[u8]>` view validated against capability bounds.
+    pub fn seal_from_slice(
+        data: &[u8],
+        token: &WasmCapabilityToken,
+        secret: &[u8],
+        offset: usize,
+        len: usize,
+        alignment: usize,
+    ) -> Result<Self, String> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        token.verify(secret, now)?;
+        if !token.allow_read {
+            return Err("Capability token denies read access for zero-copy view".to_string());
+        }
+        if alignment == 0 || !alignment.is_power_of_two() || (offset & (alignment - 1)) != 0 {
+            return Err(format!("Invalid offset {offset} for required alignment {alignment}"));
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| "Zero-copy view offset + len overflow".to_string())?;
+        if end > data.len() {
+            return Err(format!("Zero-copy view [{offset}..{end}) exceeds backing length {}", data.len()));
+        }
+        if offset < token.allowed_mem_start || end > token.allowed_mem_end {
+            return Err("Zero-copy view outside capability-authorized bounds".to_string());
+        }
+        Ok(Self {
+            backing: std::sync::Arc::from(data),
+            offset,
+            len,
+            alignment,
+        })
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.backing[self.offset..self.offset + self.len]
+    }
+
+    pub fn ref_count(&self) -> usize {
+        std::sync::Arc::strong_count(&self.backing)
+    }
+
+    pub fn alignment(&self) -> usize {
+        self.alignment
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
