@@ -574,7 +574,12 @@
                 scrollbar-width: none;
             }
             .header-actions .btn {
-                padding: 3px 5px !important;
+                padding: 4px 5px !important;
+                min-width: 26px;
+                min-height: 26px;
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
                 font-size: 11px !important;
                 flex-shrink: 0;
             }
@@ -5636,7 +5641,7 @@
                 toast.info(`Resolving conflict via '${strategy}' strategy...`);
                 await apiInvoke('git_conflicts_resolve', {
                     path: currentConflictedFile,
-                    strategy: strategy
+                    resolution: strategy
                 });
                 
                 hideConflictBanner();

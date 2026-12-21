@@ -4007,6 +4007,25 @@ impl VisualIdeServer {
             ).into_response(),
         };
 
+        // Validate resolution strategy before mutating anything (accept Git aliases ours/theirs)
+        let normalized_resolution = match req.resolution.trim().to_ascii_lowercase().as_str() {
+            "current" | "ours" => "current",
+            "incoming" | "theirs" => "incoming",
+            "both" => "both",
+            other => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!(
+                            "Invalid resolution '{}'. Expected 'current'/'ours', 'incoming'/'theirs', or 'both'.",
+                            other
+                        )
+                    })),
+                )
+                    .into_response();
+            }
+        };
+
         // Snapshot checkpoint before resolving (recover cleanly if mutex poisoned)
         {
             let mut mgr = get_checkpoint_mgr().lock().unwrap_or_else(|e| e.into_inner());
@@ -4030,13 +4049,14 @@ impl VisualIdeServer {
             } else if in_conflict && line.starts_with(">>>>>>>") {
                 in_conflict = false;
                 in_incoming = false;
-                match req.resolution.as_str() {
+                match normalized_resolution {
                     "current" => resolved_lines.extend(current_block.drain(..)),
                     "incoming" => resolved_lines.extend(incoming_block.drain(..)),
-                    "both" | _ => {
+                    "both" => {
                         resolved_lines.extend(current_block.drain(..));
                         resolved_lines.extend(incoming_block.drain(..));
                     }
+                    _ => unreachable!(),
                 }
             } else if in_conflict {
                 if in_incoming {
@@ -4056,7 +4076,7 @@ impl VisualIdeServer {
                 Json(serde_json::json!({
                     "success": true,
                     "path": req.path,
-                    "resolution": req.resolution
+                    "resolution": normalized_resolution
                 })),
             ).into_response(),
             Err(e) => (
@@ -4355,6 +4375,30 @@ impl VisualIdeServer {
             "zig" => {
                 let mut c = tokio::process::Command::new("zig");
                 c.arg("build").arg("test");
+                c
+            }
+            "node" | "js" | "ts" | "jest" | "vitest" | "npm" => {
+                let mut c = tokio::process::Command::new("node");
+                c.arg("--test");
+                if let Some(t_id) = payload.test_id.as_deref() {
+                    let file_part = t_id.split("::").next().unwrap_or(t_id);
+                    if !file_part.is_empty() && !file_part.starts_with('-') && !file_part.contains('\0') {
+                        if let Ok(safe_file) = state.verify_contained_path(Path::new(file_part)) {
+                            if safe_file.is_file() {
+                                c.arg(safe_file);
+                            }
+                        }
+                    }
+                    if let Some((_, test_name)) = t_id.split_once("::") {
+                        if !test_name.is_empty() && !test_name.starts_with('-') && !test_name.contains('\0') {
+                            c.arg("--test-name-pattern").arg(test_name);
+                        }
+                    }
+                } else if let Some(f) = payload.filter.as_deref() {
+                    if !f.is_empty() && !f.starts_with('-') && !f.contains('\0') {
+                        c.arg("--test-name-pattern").arg(f);
+                    }
+                }
                 c
             }
             _ => {
@@ -4801,6 +4845,7 @@ pub struct GitBranchCheckoutReq {
 #[derive(Deserialize)]
 pub struct GitConflictResolveReq {
     pub path: String,
+    #[serde(alias = "strategy")]
     pub resolution: String,
 }
 
@@ -5133,6 +5178,58 @@ mod tests {
 
         assert_eq!(json["framework"], "node");
         assert_eq!(json["count"], 3);
+    }
+
+    #[tokio::test]
+    async fn test_git_conflict_resolve_aliases_and_rejects_invalid() {
+        let tmp = std::env::temp_dir().join(format!("hgb_conflict_res_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let file = tmp.join("app.js");
+        let conflicted = "<<<<<<< HEAD\nconst X = 'main';\n=======\nconst X = 'side';\n>>>>>>> side\n";
+        std::fs::write(&file, conflicted).unwrap();
+
+        let server = Arc::new(VisualIdeServer::new(4173, tmp.clone()));
+
+        // Invalid resolution must return HTTP 400 and leave file untouched
+        let bad = VisualIdeServer::handle_git_conflicts_resolve(
+            State(server.clone()),
+            Json(GitConflictResolveReq {
+                path: "app.js".to_string(),
+                resolution: "bogus".to_string(),
+            }),
+        ).await.into_response();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), conflicted);
+
+        // "ours" must keep only current block (not both!)
+        let ours = VisualIdeServer::handle_git_conflicts_resolve(
+            State(server.clone()),
+            Json(GitConflictResolveReq {
+                path: "app.js".to_string(),
+                resolution: "ours".to_string(),
+            }),
+        ).await.into_response();
+        assert_eq!(ours.status(), StatusCode::OK);
+        let after_ours = std::fs::read_to_string(&file).unwrap();
+        assert!(after_ours.contains("const X = 'main';"));
+        assert!(!after_ours.contains("const X = 'side';"));
+
+        // "theirs" must keep only incoming block
+        std::fs::write(&file, conflicted).unwrap();
+        let theirs = VisualIdeServer::handle_git_conflicts_resolve(
+            State(server),
+            Json(GitConflictResolveReq {
+                path: "app.js".to_string(),
+                resolution: "theirs".to_string(),
+            }),
+        ).await.into_response();
+        assert_eq!(theirs.status(), StatusCode::OK);
+        let after_theirs = std::fs::read_to_string(&file).unwrap();
+        assert!(!after_theirs.contains("const X = 'main';"));
+        assert!(after_theirs.contains("const X = 'side';"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]
