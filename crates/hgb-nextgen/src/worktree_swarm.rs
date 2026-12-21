@@ -111,37 +111,107 @@ impl WorktreeSwarmManager {
                 }
             }
 
-            let test_res = tokio::process::Command::new("cargo")
-                .arg("check")
-                .current_dir(&worktree_dir_clone)
-                .output()
-                .await;
-
-            let (status, test_out) = match test_res {
-                Ok(out) if out.status.success() => {
-                    (
+            // Project-aware verification (avoid running `cargo check` on non-Rust repos
+            // and keep build artifacts out of the isolated worktree).
+            let (status, test_out) = if worktree_dir_clone.join("Cargo.toml").exists() {
+                let target_dir = std::env::temp_dir().join(format!("hgb-swarm-target-{}", task_id_clone));
+                let test_res = tokio::process::Command::new("cargo")
+                    .arg("check")
+                    .arg("--target-dir")
+                    .arg(&target_dir)
+                    .current_dir(&worktree_dir_clone)
+                    .output()
+                    .await;
+                let _ = std::fs::remove_dir_all(&target_dir);
+                match test_res {
+                    Ok(out) if out.status.success() => (
                         SwarmTaskStatus::Passed,
                         format!(
-                            "Prompt: \"{}\"\n✔ cargo check passed cleanly in isolated worktree",
+                            "Prompt: \"{}\"\nWorktree prepared for manual/agent edits.\n✔ cargo check passed cleanly in isolated worktree (no automatic code edits applied).",
                             prompt_clone
                         ),
-                    )
-                }
-                Ok(out) => {
-                    let err = String::from_utf8_lossy(&out.stderr);
-                    (
+                    ),
+                    Ok(out) => {
+                        let err = String::from_utf8_lossy(&out.stderr);
+                        (
+                            SwarmTaskStatus::Failed,
+                            format!(
+                                "Prompt: \"{}\"\ncargo check failed: {}",
+                                prompt_clone,
+                                err.trim()
+                            ),
+                        )
+                    }
+                    Err(e) => (
                         SwarmTaskStatus::Failed,
-                        format!(
-                            "Prompt: \"{}\"\ncargo check failed: {}",
-                            prompt_clone,
-                            err.trim()
-                        ),
-                    )
+                        format!("Prompt: \"{}\"\nExecution error: {}", prompt_clone, e),
+                    ),
                 }
-                Err(e) => (
-                    SwarmTaskStatus::Failed,
-                    format!("Prompt: \"{}\"\nExecution error: {}", prompt_clone, e),
-                ),
+            } else if worktree_dir_clone.join("package.json").exists() {
+                let test_res = tokio::process::Command::new("node")
+                    .arg("--test")
+                    .current_dir(&worktree_dir_clone)
+                    .output()
+                    .await;
+                match test_res {
+                    Ok(out) if out.status.success() => (
+                        SwarmTaskStatus::Passed,
+                        format!(
+                            "Prompt: \"{}\"\nWorktree prepared for manual/agent edits.\n✔ node --test passed cleanly in isolated worktree (no automatic code edits applied).",
+                            prompt_clone
+                        ),
+                    ),
+                    Ok(out) => {
+                        let err = String::from_utf8_lossy(&out.stderr);
+                        let stdout = String::from_utf8_lossy(&out.stdout);
+                        let detail = if err.trim().is_empty() { stdout.trim() } else { err.trim() };
+                        (
+                            SwarmTaskStatus::Failed,
+                            format!("Prompt: \"{}\"\nnode --test failed: {}", prompt_clone, detail),
+                        )
+                    }
+                    Err(e) => (
+                        SwarmTaskStatus::Failed,
+                        format!("Prompt: \"{}\"\nnode not available in PATH: {}", prompt_clone, e),
+                    ),
+                }
+            } else if worktree_dir_clone.join("pyproject.toml").exists()
+                || worktree_dir_clone.join("pytest.ini").exists()
+                || worktree_dir_clone.join("requirements.txt").exists()
+            {
+                let test_res = tokio::process::Command::new("python3")
+                    .args(["-m", "compileall", "-q", "."])
+                    .current_dir(&worktree_dir_clone)
+                    .output()
+                    .await;
+                match test_res {
+                    Ok(out) if out.status.success() => (
+                        SwarmTaskStatus::Passed,
+                        format!(
+                            "Prompt: \"{}\"\nWorktree prepared for manual/agent edits.\n✔ python3 compileall passed cleanly in isolated worktree (no automatic code edits applied).",
+                            prompt_clone
+                        ),
+                    ),
+                    Ok(out) => {
+                        let err = String::from_utf8_lossy(&out.stderr);
+                        (
+                            SwarmTaskStatus::Failed,
+                            format!("Prompt: \"{}\"\npython3 compileall failed: {}", prompt_clone, err.trim()),
+                        )
+                    }
+                    Err(e) => (
+                        SwarmTaskStatus::Failed,
+                        format!("Prompt: \"{}\"\nExecution error: {}", prompt_clone, e),
+                    ),
+                }
+            } else {
+                (
+                    SwarmTaskStatus::Passed,
+                    format!(
+                        "Prompt: \"{}\"\nIsolated worktree created. No supported check manifest (Cargo.toml/package.json/pyproject.toml) detected — no automatic code edits applied.",
+                        prompt_clone
+                    ),
+                )
             };
 
             // Worker step 2: Obtain real diff summary
@@ -197,11 +267,22 @@ impl WorktreeSwarmManager {
                         .await;
                     match short_status {
                         Ok(out) if out.status.success() => {
-                            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                            if s.is_empty() {
+                            let stdout_str = String::from_utf8_lossy(&out.stdout);
+                            let cleaned: String = stdout_str
+                                .lines()
+                                .map(|l| l.trim())
+                                .filter(|l| {
+                                    !l.is_empty()
+                                        && !l.ends_with("target/")
+                                        && !l.ends_with("Cargo.lock")
+                                        && !l.contains(".hgb/")
+                                })
+                                .collect::<Vec<&str>>()
+                                .join("\n");
+                            if cleaned.is_empty() {
                                 "Zero modifications".to_string()
                             } else {
-                                s
+                                cleaned
                             }
                         }
                         _ => "Zero modifications".to_string(),
@@ -229,17 +310,7 @@ impl WorktreeSwarmManager {
             (t.branch.clone(), t.worktree_path.clone())
         };
 
-        // 1. Remove worktree
-        let _ = tokio::process::Command::new("git")
-            .arg("worktree")
-            .arg("remove")
-            .arg("--force")
-            .arg(&worktree_path)
-            .current_dir(&self.workspace_root)
-            .output()
-            .await;
-
-        // 2. Merge branch into main
+        // 1. Merge branch into current HEAD FIRST so a failed/conflicted merge never destroys the worktree!
         let merge_out = tokio::process::Command::new("git")
             .arg("merge")
             .arg("--no-ff")
@@ -253,10 +324,24 @@ impl WorktreeSwarmManager {
 
         if !merge_out.status.success() {
             let err = String::from_utf8_lossy(&merge_out.stderr);
-            return Err(format!("Merge failed: {}", err));
+            return Err(format!(
+                "Merge failed (worktree preserved at {}): {}",
+                worktree_path,
+                err.trim()
+            ));
         }
 
-        // 3. Delete worktree branch
+        // 2. Remove worktree only after merge succeeds
+        let _ = tokio::process::Command::new("git")
+            .arg("worktree")
+            .arg("remove")
+            .arg("--force")
+            .arg(&worktree_path)
+            .current_dir(&self.workspace_root)
+            .output()
+            .await;
+
+        // 3. Delete worktree branch after successful merge
         let _ = tokio::process::Command::new("git")
             .arg("branch")
             .arg("-d")
@@ -333,6 +418,44 @@ mod tests {
         assert_eq!(task.prompt, "Fix memory leak in buffer");
         assert_eq!(task.diff_summary, "Zero modifications");
         assert!(task.test_output.unwrap().contains("Fix memory leak in buffer"));
+    }
+
+    #[tokio::test]
+    async fn test_merge_worktree_preserves_worktree_on_conflict() {
+        let tmp = std::env::temp_dir().join(format!("hgb_swarm_conflict_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let run_git = |cwd: &std::path::Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .status()
+                .expect("git must succeed");
+            assert!(status.success(), "git {:?} failed", args);
+        };
+        run_git(&tmp, &["init", "-q", "-b", "main"]);
+        run_git(&tmp, &["config", "user.name", "Test"]);
+        run_git(&tmp, &["config", "user.email", "t@local"]);
+        std::fs::write(tmp.join("file.txt"), "base\n").unwrap();
+        run_git(&tmp, &["add", "file.txt"]);
+        run_git(&tmp, &["commit", "-q", "-m", "base"]);
+
+        let mgr = WorktreeSwarmManager::new(tmp.clone());
+        let task = mgr.spawn_worktree_task("Conflict test", "edit file").await.unwrap();
+        let wt = PathBuf::from(&task.worktree_path);
+
+        // Diverge both worktree and main on the same line
+        std::fs::write(wt.join("file.txt"), "worker change\n").unwrap();
+        run_git(&wt, &["commit", "-qa", "-m", "worker"]);
+        std::fs::write(tmp.join("file.txt"), "main change\n").unwrap();
+        run_git(&tmp, &["commit", "-qa", "-m", "main"]);
+
+        let res = mgr.merge_worktree_task(&task.id).await;
+        assert!(res.is_err(), "conflicted merge must return Err");
+        assert!(wt.exists(), "worktree MUST be preserved when merge fails");
+
+        let _ = std::process::Command::new("git").args(["merge", "--abort"]).current_dir(&tmp).status();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

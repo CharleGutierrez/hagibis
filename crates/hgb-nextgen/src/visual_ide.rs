@@ -3382,6 +3382,13 @@ impl VisualIdeServer {
         State(state): State<Arc<Self>>,
         Json(payload): Json<ToggleBreakpointPayload>,
     ) -> impl IntoResponse {
+        if let Err(e) = state.verify_contained_path(Path::new(&payload.file)) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response();
+        }
         let bp = state.dap.toggle_breakpoint(&payload.file, payload.line).await;
         (StatusCode::OK, Json(bp)).into_response()
     }
@@ -3403,7 +3410,7 @@ impl VisualIdeServer {
         }
         let args = payload.args.unwrap_or_default();
         match state.dap.launch_target(&prog, &args).await {
-            Ok(status) => (StatusCode::OK, Json(serde_json::to_value(status).unwrap())).into_response(),
+            Ok(status) => (StatusCode::OK, Json(status)).into_response(),
             Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e }))).into_response(),
         }
     }
@@ -3438,8 +3445,15 @@ impl VisualIdeServer {
         State(state): State<Arc<Self>>,
         Json(payload): Json<SwarmSpawnPayload>,
     ) -> impl IntoResponse {
+        if payload.title.trim().is_empty() && payload.prompt.trim().is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Swarm task title or prompt is required" })),
+            )
+                .into_response();
+        }
         match state.swarm.spawn_worktree_task(&payload.title, &payload.prompt).await {
-            Ok(task) => (StatusCode::OK, Json(serde_json::to_value(task).unwrap())).into_response(),
+            Ok(task) => (StatusCode::OK, Json(task)).into_response(),
             Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response(),
         }
     }
@@ -4228,9 +4242,7 @@ impl VisualIdeServer {
                                             .or_else(|| trimmed.strip_prefix("test.only("))
                                             .or_else(|| trimmed.strip_prefix("it.only("));
                                         if let Some(rest) = rest_opt {
-                                            let quote = rest.chars().next();
-                                            if matches!(quote, Some('\'' | '"' | '`')) {
-                                                let q = quote.unwrap();
+                                            if let Some(q @ ('\'' | '"' | '`')) = rest.chars().next() {
                                                 if let Some(t_name) = rest[1..].split(q).next() {
                                                     if !t_name.trim().is_empty() {
                                                         let item_id = format!("{}::{}", rel, t_name);
@@ -5228,6 +5240,36 @@ mod tests {
         let after_theirs = std::fs::read_to_string(&file).unwrap();
         assert!(!after_theirs.contains("const X = 'main';"));
         assert!(after_theirs.contains("const X = 'side';"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_dap_toggle_breakpoint_blocks_path_traversal() {
+        let tmp = std::env::temp_dir().join(format!("hgb_dap_bp_sec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::write(tmp.join("src").join("main.rs"), "fn main() {}\n").unwrap();
+
+        let server = Arc::new(VisualIdeServer::new(4173, tmp.clone()));
+
+        let blocked = VisualIdeServer::handle_dap_toggle_breakpoint(
+            State(server.clone()),
+            Json(ToggleBreakpointPayload {
+                file: "../../etc/passwd".to_string(),
+                line: 1,
+            }),
+        ).await.into_response();
+        assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+
+        let allowed = VisualIdeServer::handle_dap_toggle_breakpoint(
+            State(server),
+            Json(ToggleBreakpointPayload {
+                file: "src/main.rs".to_string(),
+                line: 1,
+            }),
+        ).await.into_response();
+        assert_eq!(allowed.status(), StatusCode::OK);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
