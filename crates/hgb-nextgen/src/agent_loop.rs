@@ -279,12 +279,55 @@ impl AgentLoopEngine {
                     }
                 };
 
-                let output = tokio::process::Command::new("bash")
-                    .arg("-c")
+                const AGENT_BASH_TIMEOUT_SECS: u64 = 60;
+                let mut cmd = tokio::process::Command::new("bash");
+                cmd.arg("-c")
                     .arg(cmd_str)
                     .current_dir(&self.workspace_root)
-                    .output()
-                    .await;
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .kill_on_drop(true);
+                #[cfg(unix)]
+                {
+                    cmd.process_group(0);
+                }
+
+                let child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return ToolResult {
+                            call_id: call.id.clone(),
+                            output: format!("Execution failed: {}", e),
+                            is_error: true,
+                        }
+                    }
+                };
+                let child_pid = child.id();
+                let output = match tokio::time::timeout(
+                    std::time::Duration::from_secs(AGENT_BASH_TIMEOUT_SECS),
+                    child.wait_with_output(),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => {
+                        #[cfg(unix)]
+                        if let Some(pid) = child_pid {
+                            let pgid = format!("-{}", pid);
+                            let _ = std::process::Command::new("kill")
+                                .args(["-KILL", &pgid])
+                                .status();
+                        }
+                        return ToolResult {
+                            call_id: call.id.clone(),
+                            output: format!(
+                                "Execution timed out after {}s and process group was terminated.",
+                                AGENT_BASH_TIMEOUT_SECS
+                            ),
+                            is_error: true,
+                        };
+                    }
+                };
 
                 match output {
                     Ok(out) => {

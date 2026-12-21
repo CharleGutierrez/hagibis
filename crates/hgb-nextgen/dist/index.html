@@ -4874,7 +4874,7 @@
         async function acceptAllComposer() {
             if (!window.currentComposerPlans) return;
             try {
-                await apiInvoke('commit_composer_plan', { plans: window.currentComposerPlans });
+                await apiInvoke('commit_composer_plan', window.currentComposerPlans);
                 toast.success('All files successfully committed to disk!');
                 switchView('editor');
                 loadWorkspace();

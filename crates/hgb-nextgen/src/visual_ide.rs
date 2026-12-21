@@ -2203,7 +2203,14 @@ impl VisualIdeServer {
         }))).into_response()
     }
 
-    async fn handle_composer_commit(State(state): State<Arc<Self>>, Json(plans): Json<Vec<ComposerFilePlan>>) -> impl IntoResponse {
+    async fn handle_composer_commit(
+        State(state): State<Arc<Self>>,
+        Json(req): Json<ComposerCommitRequest>,
+    ) -> impl IntoResponse {
+        let plans = match req {
+            ComposerCommitRequest::Array(v) => v,
+            ComposerCommitRequest::Wrapped { plans } => plans,
+        };
         let mut verified_plans = Vec::with_capacity(plans.len());
         for plan in plans {
             let target = match state.verify_contained_path(Path::new(&plan.path)) {
@@ -2285,7 +2292,15 @@ impl VisualIdeServer {
         };
         match res {
             Ok(report) => (StatusCode::OK, Json(report)).into_response(),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            Err(e) => {
+                let msg = e.to_string();
+                let status = if msg.to_ascii_lowercase().contains("not found") {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+                (status, msg).into_response()
+            }
         }
     }
 
@@ -3827,8 +3842,14 @@ impl VisualIdeServer {
         State(state): State<Arc<Self>>,
         Json(req): Json<TerminalSessionNewReq>,
     ) -> impl IntoResponse {
-        let meta = state.pty.create_session(req.title).await;
-        (StatusCode::OK, Json(meta)).into_response()
+        match state.pty.try_create_session(req.title).await {
+            Ok(meta) => (StatusCode::OK, Json(meta)).into_response(),
+            Err(msg) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response(),
+        }
     }
 
     async fn handle_terminal_session_kill(
@@ -4855,6 +4876,13 @@ pub struct GitBranchCheckoutReq {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+pub enum ComposerCommitRequest {
+    Array(Vec<ComposerFilePlan>),
+    Wrapped { plans: Vec<ComposerFilePlan> },
+}
+
+#[derive(Deserialize)]
 pub struct GitConflictResolveReq {
     pub path: String,
     #[serde(alias = "strategy")]
@@ -5270,6 +5298,46 @@ mod tests {
             }),
         ).await.into_response();
         assert_eq!(allowed.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_rollback_unknown_id_returns_404_and_composer_accepts_both_shapes() {
+        let rb = VisualIdeServer::handle_rollback(Json(RollbackPayload {
+            checkpoint_id: Some("does-not-exist-unit-999".to_string()),
+        })).await.into_response();
+        assert_eq!(rb.status(), StatusCode::NOT_FOUND);
+
+        let tmp = std::env::temp_dir().join(format!("hgb_comp_req_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let server = Arc::new(VisualIdeServer::new(4173, tmp.clone()));
+
+        let trav = VisualIdeServer::handle_composer_commit(
+            State(server.clone()),
+            Json(ComposerCommitRequest::Wrapped {
+                plans: vec![ComposerFilePlan {
+                    path: "../../etc/pwned".to_string(),
+                    original_content: String::new(),
+                    modified_content: "x".to_string(),
+                    explanation: "test".to_string(),
+                }],
+            }),
+        ).await.into_response();
+        assert_eq!(trav.status(), StatusCode::FORBIDDEN);
+
+        let ok = VisualIdeServer::handle_composer_commit(
+            State(server),
+            Json(ComposerCommitRequest::Array(vec![ComposerFilePlan {
+                path: "hello.txt".to_string(),
+                original_content: String::new(),
+                modified_content: "world\n".to_string(),
+                explanation: "create".to_string(),
+            }])),
+        ).await.into_response();
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(std::fs::read_to_string(tmp.join("hello.txt")).unwrap(), "world\n");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

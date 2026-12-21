@@ -10,6 +10,7 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+pub const MAX_PTY_SESSIONS: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -46,6 +47,33 @@ impl PtyManager {
         let mut list: Vec<PtySessionMeta> = lock.values().cloned().collect();
         list.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
         list
+    }
+
+    /// Register a new terminal session while enforcing MAX_PTY_SESSIONS.
+    pub async fn try_create_session(&self, title: Option<String>) -> Result<PtySessionMeta, String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let mut lock = self.sessions.write().await;
+        if lock.len() >= MAX_PTY_SESSIONS {
+            return Err(format!(
+                "Maximum active terminal sessions ({}) reached. Close an existing terminal tab first.",
+                MAX_PTY_SESSIONS
+            ));
+        }
+        let next_idx = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        let id = format!("term-{}", next_idx);
+        let session_title = title.unwrap_or_else(|| format!("Terminal {}", next_idx));
+
+        let meta = PtySessionMeta {
+            id: id.clone(),
+            title: session_title,
+            created_at: now,
+        };
+        lock.insert(id, meta.clone());
+        Ok(meta)
     }
 
     /// Register a new terminal session
