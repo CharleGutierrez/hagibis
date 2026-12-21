@@ -2791,7 +2791,17 @@ impl VisualIdeServer {
         };
 
         if !status_success {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "Not a git repository or git command failed").into_response();
+            return (
+                StatusCode::OK,
+                Json(GitStatusSummary {
+                    branch: String::new(),
+                    is_clean: true,
+                    staged: Vec::new(),
+                    unstaged: Vec::new(),
+                    untracked: Vec::new(),
+                }),
+            )
+                .into_response();
         }
 
         let branch_out = tokio::process::Command::new("git")
@@ -2906,7 +2916,15 @@ impl VisualIdeServer {
 
         match output {
             Ok(out) if out.status.success() => (StatusCode::OK, Json(serde_json::json!({ "status": "staged", "path": payload.path }))).into_response(),
-            Ok(out) => (StatusCode::INTERNAL_SERVER_ERROR, String::from_utf8_lossy(&out.stderr).to_string()).into_response(),
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).to_string();
+                let code = if err.to_ascii_lowercase().contains("not a git repository") {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+                (code, err).into_response()
+            }
             Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         }
     }
@@ -3469,7 +3487,14 @@ impl VisualIdeServer {
         }
         match state.swarm.spawn_worktree_task(&payload.title, &payload.prompt).await {
             Ok(task) => (StatusCode::OK, Json(task)).into_response(),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response(),
+            Err(e) => {
+                let code = if e.to_ascii_lowercase().contains("not a git repository") {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+                (code, Json(serde_json::json!({ "error": e }))).into_response()
+            }
         }
     }
 
@@ -4822,7 +4847,15 @@ impl VisualIdeServer {
 
         match cmd.output().await {
             Ok(out) if out.status.success() => (StatusCode::OK, Json(serde_json::json!({ "success": true, "action": payload.action }))).into_response(),
-            Ok(out) => (StatusCode::INTERNAL_SERVER_ERROR, String::from_utf8_lossy(&out.stderr).to_string()).into_response(),
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).to_string();
+                let code = if err.to_ascii_lowercase().contains("not a git repository") {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+                (code, err).into_response()
+            }
             Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         }
     }

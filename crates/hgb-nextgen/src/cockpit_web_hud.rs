@@ -854,7 +854,12 @@ const COCKPIT_HTML: &str = r#"<!DOCTYPE html>
       function addEvent(tag, severity, text) {
         const div = document.createElement('div');
         const color = severity === 'CRITICAL' ? 'var(--danger)' : severity === 'WARNING' ? 'var(--warning)' : severity === 'SUCCESS' ? 'var(--success)' : 'var(--accent)';
-        div.innerHTML = `<span style="font-weight:700; color:${color};">[${tag}]</span> ${text}`;
+        const badge = document.createElement('span');
+        badge.style.fontWeight = '700';
+        badge.style.color = color;
+        badge.textContent = `[${String(tag ?? '')}]`;
+        div.appendChild(badge);
+        div.appendChild(document.createTextNode(' ' + String(text ?? '')));
         eventsFeed.appendChild(div);
         eventsFeed.scrollTop = eventsFeed.scrollHeight;
       }

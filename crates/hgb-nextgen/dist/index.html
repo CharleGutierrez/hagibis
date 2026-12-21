@@ -4052,7 +4052,7 @@
                 });
                 container.appendChild(frag);
             } catch (err) {
-                container.innerHTML = `<div style="padding:14px; color:#ef4444; text-align:center;">Search error: ${err}</div>`;
+                container.innerHTML = `<div style="padding:14px; color:#ef4444; text-align:center;">Search error: ${escapeHtml(err)}</div>`;
             }
         }
 
@@ -4655,14 +4655,14 @@
 
                 if (statusEl) {
                     if (res.success) {
-                        statusEl.innerHTML = `<span style="color:#10b981; font-weight:600;"><i class="fa fa-circle-check"></i> ${res.message} (${res.latency_ms}ms)</span>`;
+                        statusEl.innerHTML = `<span style="color:#10b981; font-weight:600;"><i class="fa fa-circle-check"></i> ${escapeHtml(res.message)} (${Number(res.latency_ms) || 0}ms)</span>`;
                     } else {
-                        statusEl.innerHTML = `<span style="color:#ef4444; font-weight:500;"><i class="fa fa-circle-xmark"></i> ${res.message}</span>`;
+                        statusEl.innerHTML = `<span style="color:#ef4444; font-weight:500;"><i class="fa fa-circle-xmark"></i> ${escapeHtml(res.message)}</span>`;
                     }
                 }
             } catch (err) {
                 if (statusEl) {
-                    statusEl.innerHTML = `<span style="color:#ef4444;"><i class="fa fa-circle-xmark"></i> Ping error: ${err}</span>`;
+                    statusEl.innerHTML = `<span style="color:#ef4444;"><i class="fa fa-circle-xmark"></i> Ping error: ${escapeHtml(err)}</span>`;
                 }
             }
         }
@@ -4718,7 +4718,7 @@
                 }, 600);
             } catch (err) {
                 if (statusLabel) {
-                    statusLabel.innerHTML = `<span style="color:#ef4444;"><i class="fa fa-circle-xmark"></i> Save failed: ${err}</span>`;
+                    statusLabel.innerHTML = `<span style="color:#ef4444;"><i class="fa fa-circle-xmark"></i> Save failed: ${escapeHtml(err)}</span>`;
                 }
                 toast.error('Failed to save settings: ' + err);
             }
@@ -4820,7 +4820,7 @@
                     }
                     resBox.innerHTML = html;
                 } catch (err) {
-                    resBox.innerHTML = `<div style="color:#ef4444;">Autonomous Agent Error: ${err}</div>`;
+                    resBox.innerHTML = `<div style="color:#ef4444;">Autonomous Agent Error: ${escapeHtml(err)}</div>`;
                 }
                 return;
             }
@@ -4865,7 +4865,7 @@
                 resBox.innerHTML = html;
                 window.currentComposerPlans = res.files;
             } catch (err) {
-                resBox.innerHTML = `<div style="color:#ef4444;">Composer Error: ${err}</div>`;
+                resBox.innerHTML = `<div style="color:#ef4444;">Composer Error: ${escapeHtml(err)}</div>`;
             }
         }
 
@@ -5534,7 +5534,7 @@
                     }
                 } catch (err) {
                     bodyEl.classList.remove('typing-cursor');
-                    bodyEl.innerHTML = `<span style="color:#ef4444;"><i class="fa fa-circle-exclamation"></i> Agent Loop Error: ${err}</span>`;
+                    bodyEl.innerHTML = `<span style="color:#ef4444;"><i class="fa fa-circle-exclamation"></i> Agent Loop Error: ${escapeHtml(err)}</span>`;
                     finished = true;
                 }
             }
@@ -5581,7 +5581,7 @@
                 }
                 list.innerHTML = html;
             } catch (err) {
-                if (list) list.innerHTML = `<div style="padding:14px; color:#ef4444; text-align:center;">Failed to list branches: ${err}</div>`;
+                if (list) list.innerHTML = `<div style="padding:14px; color:#ef4444; text-align:center;">Failed to list branches: ${escapeHtml(err)}</div>`;
             }
         }
 
@@ -5833,7 +5833,7 @@
                 }
             } catch (err) {
                 if (activeStreamElement) {
-                    activeStreamElement.innerHTML = `<div style="color:#ef4444;">Error: ${err}</div>`;
+                    activeStreamElement.innerHTML = `<div style="color:#ef4444;">Error: ${escapeHtml(err)}</div>`;
                 }
                 isCopilotStreaming = false;
             }
@@ -6730,7 +6730,7 @@
             if (!editorInstanceSplit) return;
             if (activeTabIdx >= 0) {
                 const tab = openTabs[activeTabIdx];
-                document.getElementById('split-filename').innerHTML = `<i class="fa fa-file-code"></i> ${tab.name} (Split View)`;
+                document.getElementById('split-filename').innerHTML = `<i class="fa fa-file-code"></i> ${escapeHtml(tab.name)} (Split View)`;
                 editorInstanceSplit.setValue(tab.content);
                 monaco.editor.setModelLanguage(editorInstanceSplit.getModel(), tab.lang);
             }
@@ -6803,7 +6803,7 @@
                     problemsList.innerHTML = html;
                 }
             } catch (err) {
-                problemsList.innerHTML = `<div style="padding:14px; color:#ef4444;">Diagnostics error: ${err}</div>`;
+                problemsList.innerHTML = `<div style="padding:14px; color:#ef4444;">Diagnostics error: ${escapeHtml(err)}</div>`;
             }
         }
 
@@ -7045,7 +7045,7 @@
                 workspaceSymbolsCache = await apiInvoke('get_workspace_symbols');
                 renderSymbolsList(workspaceSymbolsCache);
             } catch (err) {
-                resBox.innerHTML = `<div style="padding:14px; color:#ef4444; text-align:center;">Failed to extract symbols: ${err}</div>`;
+                resBox.innerHTML = `<div style="padding:14px; color:#ef4444; text-align:center;">Failed to extract symbols: ${escapeHtml(err)}</div>`;
             }
         }
 
@@ -7497,7 +7497,7 @@
                 });
                 container.innerHTML = html;
             } catch (err) {
-                container.innerHTML = `<div style="color:#ef4444; font-size:12px; text-align:center; padding:16px;">Failed to load swarm tasks: ${err}</div>`;
+                container.innerHTML = `<div style="color:#ef4444; font-size:12px; text-align:center; padding:16px;">Failed to load swarm tasks: ${escapeHtml(err)}</div>`;
             }
         }
 
@@ -8166,7 +8166,7 @@
 
                 container.innerHTML = html;
             } catch (err) {
-                container.innerHTML = `<div style="color:#ef4444; padding:16px; text-align:center;">Failed to load DAG history: ${err}</div>`;
+                container.innerHTML = `<div style="color:#ef4444; padding:16px; text-align:center;">Failed to load DAG history: ${escapeHtml(err)}</div>`;
             }
         }
 
@@ -8220,7 +8220,7 @@
 
                 container.innerHTML = html;
             } catch (err) {
-                container.innerHTML = `<div style="color:#ef4444; padding:14px; text-align:center;">Failed to load stashes: ${err}</div>`;
+                container.innerHTML = `<div style="color:#ef4444; padding:14px; text-align:center;">Failed to load stashes: ${escapeHtml(err)}</div>`;
             }
         }
 
