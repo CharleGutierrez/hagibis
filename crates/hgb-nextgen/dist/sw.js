@@ -1,6 +1,6 @@
 // 🪽 Hagibis Sovereign PWA Studio Service Worker (Resilient Per-Asset Precache & Offline Fallbacks)
-const CACHE_NAME = 'hgb-pwa-v13';
-const CDN_CACHE_NAME = 'hgb-pwa-cdn-v13';
+const CACHE_NAME = 'hgb-pwa-v14';
+const CDN_CACHE_NAME = 'hgb-pwa-cdn-v14';
 const MAX_CACHE_ENTRIES = 160;
 
 const LOCAL_SHELL_ASSETS = [

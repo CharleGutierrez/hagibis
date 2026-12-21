@@ -2546,7 +2546,12 @@
         const isTauri = typeof window !== 'undefined' && window.__TAURI__ && window.__TAURI__.core;
 
         function escapeHtml(str) {
-            return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            return String(str ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
         }
 
         // Modern Non-Blocking Toast Notification System
@@ -3723,8 +3728,21 @@
             openTabs.forEach((tab, idx) => {
                 const tabEl = document.createElement('div');
                 tabEl.className = 'file-tab' + (idx === activeTabIdx ? ' active' : '');
-                const dot = tab.isDirty ? '<span style="color:#f59e0b; font-weight:bold;">● </span>' : '';
-                tabEl.innerHTML = `${dot}<span>${tab.name}</span><span class="tab-close" onclick="closeTab(${idx}, event)">×</span>`;
+                if (tab.isDirty) {
+                    const dot = document.createElement('span');
+                    dot.style.cssText = 'color:#f59e0b; font-weight:bold;';
+                    dot.textContent = '● ';
+                    tabEl.appendChild(dot);
+                }
+                const nameSpan = document.createElement('span');
+                nameSpan.textContent = tab.name;
+                nameSpan.title = tab.path || tab.name;
+                tabEl.appendChild(nameSpan);
+                const closeSpan = document.createElement('span');
+                closeSpan.className = 'tab-close';
+                closeSpan.textContent = '×';
+                closeSpan.addEventListener('click', (event) => closeTab(idx, event));
+                tabEl.appendChild(closeSpan);
                 tabEl.onclick = () => switchTab(idx);
                 container.appendChild(tabEl);
             });
@@ -4009,15 +4027,30 @@
                     container.innerHTML = '<div style="padding:14px; color:#71717a; text-align:center;">No matches found.</div>';
                     return;
                 }
-                let html = '';
+                container.innerHTML = '';
+                const frag = document.createDocumentFragment();
                 res.matches.forEach(m => {
                     const fname = m.path.split('/').pop();
-                    html += `<div class="modal-item" onclick="openFile('${m.path}'); closeSearchModal();">
-                        <span><strong>${fname}</strong>:${m.line_number} <span style="color:#a1a1aa; margin-left:8px;">${escapeHtml(m.line_content)}</span></span>
-                        <span style="color:#06b6d4; font-size:11px;">Open</span>
-                    </div>`;
+                    const row = document.createElement('div');
+                    row.className = 'modal-item';
+                    row.addEventListener('click', () => { openFile(m.path); closeSearchModal(); });
+                    const left = document.createElement('span');
+                    const strong = document.createElement('strong');
+                    strong.textContent = fname;
+                    left.appendChild(strong);
+                    left.appendChild(document.createTextNode(`:${m.line_number} `));
+                    const lineSpan = document.createElement('span');
+                    lineSpan.style.cssText = 'color:#a1a1aa; margin-left:8px;';
+                    lineSpan.textContent = m.line_content;
+                    left.appendChild(lineSpan);
+                    const right = document.createElement('span');
+                    right.style.cssText = 'color:#06b6d4; font-size:11px;';
+                    right.textContent = 'Open';
+                    row.appendChild(left);
+                    row.appendChild(right);
+                    frag.appendChild(row);
                 });
-                container.innerHTML = html;
+                container.appendChild(frag);
             } catch (err) {
                 container.innerHTML = `<div style="padding:14px; color:#ef4444; text-align:center;">Search error: ${err}</div>`;
             }
@@ -6084,24 +6117,40 @@
                         container.innerHTML = '<div style="padding:14px; color:#71717a; text-align:center; font-size:12px;">No semantic matches found</div>';
                         return;
                     }
-                    let html = '';
+                    container.innerHTML = '';
+                    const frag = document.createDocumentFragment();
                     hits.forEach(h => {
                         const fname = h.file_path.split('/').pop();
                         const relPath = h.file_path.includes('/') ? h.file_path.slice(h.file_path.indexOf('/') + 1) : h.file_path;
                         const scorePct = (h.similarity_score * 100).toFixed(1);
-                        const snippet = escapeHtml(h.snippet.slice(0, 180));
-                        html += `
-                        <div class="search-match-file" onclick="jumpToSearchMatch('${h.file_path}', ${h.start_line}, 0)">
-                            <span title="${h.file_path}"><i class="fa fa-brain" style="color:#38bdf8; margin-right:4px;"></i> ${fname} <span class="badge" style="background:#083344; color:#38bdf8; font-size:10px;">${scorePct}%</span></span>
-                            <span style="font-size:10px; color:#71717a;">${escapeHtml(relPath)}:${h.start_line}</span>
-                        </div>
-                        <div class="search-match-line" onclick="jumpToSearchMatch('${h.file_path}', ${h.start_line}, 0)" style="font-family:monospace; font-size:11px; white-space:pre-wrap; color:#cbd5e1; padding:4px 8px;">
-                            ${snippet}
-                        </div>`;
+                        const fileRow = document.createElement('div');
+                        fileRow.className = 'search-match-file';
+                        fileRow.addEventListener('click', () => jumpToSearchMatch(h.file_path, h.start_line, 0));
+                        const left = document.createElement('span');
+                        left.title = h.file_path;
+                        left.innerHTML = `<i class="fa fa-brain" style="color:#38bdf8; margin-right:4px;"></i> `;
+                        left.appendChild(document.createTextNode(fname + ' '));
+                        const badge = document.createElement('span');
+                        badge.className = 'badge';
+                        badge.style.cssText = 'background:#083344; color:#38bdf8; font-size:10px;';
+                        badge.textContent = `${scorePct}%`;
+                        left.appendChild(badge);
+                        const right = document.createElement('span');
+                        right.style.cssText = 'font-size:10px; color:#71717a;';
+                        right.textContent = `${relPath}:${h.start_line}`;
+                        fileRow.appendChild(left);
+                        fileRow.appendChild(right);
+                        const snippetRow = document.createElement('div');
+                        snippetRow.className = 'search-match-line';
+                        snippetRow.style.cssText = 'font-family:monospace; font-size:11px; white-space:pre-wrap; color:#cbd5e1; padding:4px 8px;';
+                        snippetRow.textContent = String(h.snippet || '').slice(0, 180);
+                        snippetRow.addEventListener('click', () => jumpToSearchMatch(h.file_path, h.start_line, 0));
+                        frag.appendChild(fileRow);
+                        frag.appendChild(snippetRow);
                     });
-                    container.innerHTML = html;
+                    container.appendChild(frag);
                 } catch (e) {
-                    container.innerHTML = `<div style="padding:14px; color:#ef4444; text-align:center; font-size:12px;">Semantic search error: ${e}</div>`;
+                    container.innerHTML = `<div style="padding:14px; color:#ef4444; text-align:center; font-size:12px;">Semantic search error: ${escapeHtml(e)}</div>`;
                 }
                 return;
             }
@@ -6127,25 +6176,45 @@
                     byFile[m.file_path].push(m);
                 });
 
-                let html = '';
+                container.innerHTML = '';
+                const frag = document.createDocumentFragment();
                 for (const [filePath, fileMatches] of Object.entries(byFile)) {
                     const fname = filePath.split('/').pop();
                     const relPath = filePath.includes('/') ? filePath.slice(filePath.indexOf('/') + 1) : filePath;
-                    html += `<div class="search-match-file" onclick="openFile('${filePath}')">
-                        <span title="${filePath}"><i class="fa fa-file-code"></i> ${fname} <span style="font-size:10px; color:#a1a1aa;">(${fileMatches.length})</span></span>
-                        <span style="font-size:10px; color:#71717a;">${escapeHtml(relPath)}</span>
-                    </div>`;
+                    const fileRow = document.createElement('div');
+                    fileRow.className = 'search-match-file';
+                    fileRow.addEventListener('click', () => openFile(filePath));
+                    const left = document.createElement('span');
+                    left.title = filePath;
+                    left.innerHTML = '<i class="fa fa-file-code"></i> ';
+                    left.appendChild(document.createTextNode(fname + ' '));
+                    const countSpan = document.createElement('span');
+                    countSpan.style.cssText = 'font-size:10px; color:#a1a1aa;';
+                    countSpan.textContent = `(${fileMatches.length})`;
+                    left.appendChild(countSpan);
+                    const right = document.createElement('span');
+                    right.style.cssText = 'font-size:10px; color:#71717a;';
+                    right.textContent = relPath;
+                    fileRow.appendChild(left);
+                    fileRow.appendChild(right);
+                    frag.appendChild(fileRow);
                     fileMatches.forEach(m => {
-                        const highlighted = highlightMatchSnippet(m.line_content, m.matched_text);
-                        html += `<div class="search-match-line" onclick="jumpToSearchMatch('${m.file_path}', ${m.line_number}, ${m.start_col})">
-                            <span style="color:#71717a; margin-right:6px;">${m.line_number}:</span>
-                            <span>${highlighted}</span>
-                        </div>`;
+                        const lineRow = document.createElement('div');
+                        lineRow.className = 'search-match-line';
+                        lineRow.addEventListener('click', () => jumpToSearchMatch(m.file_path, m.line_number, m.start_col));
+                        const lnSpan = document.createElement('span');
+                        lnSpan.style.cssText = 'color:#71717a; margin-right:6px;';
+                        lnSpan.textContent = `${m.line_number}:`;
+                        const hlSpan = document.createElement('span');
+                        hlSpan.innerHTML = highlightMatchSnippet(m.line_content, m.matched_text);
+                        lineRow.appendChild(lnSpan);
+                        lineRow.appendChild(hlSpan);
+                        frag.appendChild(lineRow);
                     });
                 }
-                container.innerHTML = html;
+                container.appendChild(frag);
             } catch (e) {
-                container.innerHTML = `<div style="padding:14px; color:#ef4444; text-align:center; font-size:12px;">Search error: ${e}</div>`;
+                container.innerHTML = `<div style="padding:14px; color:#ef4444; text-align:center; font-size:12px;">Search error: ${escapeHtml(e)}</div>`;
             }
         }
 
@@ -6290,16 +6359,36 @@
                 const badgeCls = item.status_code === 'M' ? 'git-badge-m' : (item.status_code === 'A' ? 'git-badge-a' : (item.status_code === 'D' ? 'git-badge-d' : 'git-badge-u'));
                 const actionIcon = isStaged ? 'fa-minus' : 'fa-plus';
                 const actionTitle = isStaged ? 'Unstage' : 'Stage';
-                const actionFn = isStaged ? `unstageGitPath('${item.path}')` : `stageGitPath('${item.path}')`;
 
-                row.innerHTML = `
-                    <span class="git-status-badge ${badgeCls}">${item.status_code}</span>
-                    <span class="git-item-path" title="${item.path}">${item.path}</span>
-                    <div class="git-item-actions">
-                        <i class="fa fa-code-compare git-action-btn" title="Preview Diff" onclick="event.stopPropagation(); previewGitFileDiff('${item.path}')"></i>
-                        <i class="fa ${actionIcon} git-action-btn" title="${actionTitle}" onclick="event.stopPropagation(); ${actionFn}"></i>
-                    </div>
-                `;
+                const badge = document.createElement('span');
+                badge.className = `git-status-badge ${badgeCls}`;
+                badge.textContent = item.status_code;
+                const pathSpan = document.createElement('span');
+                pathSpan.className = 'git-item-path';
+                pathSpan.title = item.path;
+                pathSpan.textContent = item.path;
+                const actions = document.createElement('div');
+                actions.className = 'git-item-actions';
+                const diffBtn = document.createElement('i');
+                diffBtn.className = 'fa fa-code-compare git-action-btn';
+                diffBtn.title = 'Preview Diff';
+                diffBtn.addEventListener('click', (event) => {
+                    event.stopPropagation();
+                    previewGitFileDiff(item.path);
+                });
+                const stageBtn = document.createElement('i');
+                stageBtn.className = `fa ${actionIcon} git-action-btn`;
+                stageBtn.title = actionTitle;
+                stageBtn.addEventListener('click', (event) => {
+                    event.stopPropagation();
+                    if (isStaged) unstageGitPath(item.path);
+                    else stageGitPath(item.path);
+                });
+                actions.appendChild(diffBtn);
+                actions.appendChild(stageBtn);
+                row.appendChild(badge);
+                row.appendChild(pathSpan);
+                row.appendChild(actions);
                 row.onclick = () => previewGitFileDiff(item.path);
                 container.appendChild(row);
             });
@@ -6408,7 +6497,18 @@
                 item.className = 'tree-item';
                 if (node.is_dir) {
                     const isExpanded = depth === 0 && (node.name === 'crates' || node.name === 'src');
-                    item.innerHTML = `<i class="fa ${isExpanded ? 'fa-folder-open' : 'fa-folder'} tree-folder"></i> <span>${escapeHtml(node.name)}</span><i class="fa fa-trash tree-del-btn" title="Delete folder" onclick="promptDeleteEntry('${escapeHtml(node.path)}', event)"></i>`;
+                    const fIcon = document.createElement('i');
+                    fIcon.className = `fa ${isExpanded ? 'fa-folder-open' : 'fa-folder'} tree-folder`;
+                    const nameSpan = document.createElement('span');
+                    nameSpan.textContent = node.name;
+                    const delBtn = document.createElement('i');
+                    delBtn.className = 'fa fa-trash tree-del-btn';
+                    delBtn.title = 'Delete folder';
+                    delBtn.addEventListener('click', (event) => promptDeleteEntry(node.path, event));
+                    item.appendChild(fIcon);
+                    item.appendChild(document.createTextNode(' '));
+                    item.appendChild(nameSpan);
+                    item.appendChild(delBtn);
                     const childBox = document.createElement('div');
                     childBox.style.paddingLeft = '14px';
                     childBox.style.display = isExpanded ? 'block' : 'none';
@@ -6439,7 +6539,18 @@
                     fragment.appendChild(childBox);
                 } else {
                     const icon = getFileIcon(node.name);
-                    item.innerHTML = `<i class="${icon} tree-file"></i> <span>${escapeHtml(node.name)}</span><i class="fa fa-trash tree-del-btn" title="Delete file" onclick="promptDeleteEntry('${escapeHtml(node.path)}', event)"></i>`;
+                    const fileIcon = document.createElement('i');
+                    fileIcon.className = `${icon} tree-file`;
+                    const nameSpan = document.createElement('span');
+                    nameSpan.textContent = node.name;
+                    const delBtn = document.createElement('i');
+                    delBtn.className = 'fa fa-trash tree-del-btn';
+                    delBtn.title = 'Delete file';
+                    delBtn.addEventListener('click', (event) => promptDeleteEntry(node.path, event));
+                    item.appendChild(fileIcon);
+                    item.appendChild(document.createTextNode(' '));
+                    item.appendChild(nameSpan);
+                    item.appendChild(delBtn);
                     item.onclick = (e) => {
                         e.stopPropagation();
                         document.querySelectorAll('.tree-item').forEach(el => el.classList.remove('active'));
@@ -6960,7 +7071,8 @@
                 container.innerHTML = '<div style="padding:14px; color:#71717a; text-align:center;">No symbols matched.</div>';
                 return;
             }
-            let html = '';
+            container.innerHTML = '';
+            const frag = document.createDocumentFragment();
             list.slice(0, 100).forEach(s => {
                 const fname = s.file_path.split('/').pop();
                 let icon = 'fa-code';
@@ -6968,20 +7080,36 @@
                 else if (s.kind === 'enum') icon = 'fa-tags';
                 else if (s.kind === 'trait') icon = 'fa-shield-halved';
 
-                html += `
-                <div class="modal-item" onclick="jumpToSymbol('${s.file_path}', ${s.line_number})">
-                    <div style="display:flex; align-items:center; gap:8px;">
-                        <i class="fa ${icon}" style="color:#06b6d4;"></i>
-                        <span style="font-weight:700;">${escapeHtml(s.name)}</span>
-                        <span class="badge" style="background:#27272a; color:#a1a1aa; font-size:10px;">${s.kind}</span>
-                        <span style="color:#71717a; font-size:11px;">${escapeHtml(s.signature || '')}</span>
-                    </div>
-                    <div style="color:#06b6d4; font-size:11px;">
-                        ${fname}:${s.line_number}
-                    </div>
-                </div>`;
+                const row = document.createElement('div');
+                row.className = 'modal-item';
+                row.addEventListener('click', () => jumpToSymbol(s.file_path, s.line_number));
+                const left = document.createElement('div');
+                left.style.cssText = 'display:flex; align-items:center; gap:8px;';
+                const ic = document.createElement('i');
+                ic.className = `fa ${icon}`;
+                ic.style.color = '#06b6d4';
+                const nameEl = document.createElement('span');
+                nameEl.style.fontWeight = '700';
+                nameEl.textContent = s.name;
+                const kindEl = document.createElement('span');
+                kindEl.className = 'badge';
+                kindEl.style.cssText = 'background:#27272a; color:#a1a1aa; font-size:10px;';
+                kindEl.textContent = s.kind;
+                const sigEl = document.createElement('span');
+                sigEl.style.cssText = 'color:#71717a; font-size:11px;';
+                sigEl.textContent = s.signature || '';
+                left.appendChild(ic);
+                left.appendChild(nameEl);
+                left.appendChild(kindEl);
+                left.appendChild(sigEl);
+                const right = document.createElement('div');
+                right.style.cssText = 'color:#06b6d4; font-size:11px;';
+                right.textContent = `${fname}:${s.line_number}`;
+                row.appendChild(left);
+                row.appendChild(right);
+                frag.appendChild(row);
             });
-            container.innerHTML = html;
+            container.appendChild(frag);
         }
 
         async function jumpToSymbol(filePath, line) {
@@ -7119,20 +7247,42 @@
                 if (cachedBreakpoints.length === 0) {
                     bpList.innerHTML = '<div style="color:#64748b; font-style:italic;">Click editor gutter to toggle breakpoints</div>';
                 } else {
-                    let html = '';
+                    bpList.innerHTML = '';
+                    const bpFrag = document.createDocumentFragment();
                     cachedBreakpoints.forEach(bp => {
                         const fname = bp.file_path.split('/').pop();
-                        html += `
-                        <div style="display:flex; justify-content:space-between; align-items:center; padding:3px 0; border-bottom:1px solid #1e293b; cursor:pointer;" onclick="openFile('${bp.file_path}').then(() => { if (editorInstance) { editorInstance.revealLineInCenter(${bp.line}); editorInstance.setPosition({ lineNumber:${bp.line}, column:1 }); } })">
-                            <div style="display:flex; align-items:center; gap:6px;">
-                                <span style="color:#ef4444; font-size:10px;">●</span>
-                                <span style="color:#e2e8f0; font-weight:600;">${fname}</span>
-                                <span style="color:#64748b; font-size:11px;">:${bp.line}</span>
-                            </div>
-                            <span style="font-size:10px; color:#38bdf8;">${bp.enabled ? 'Active' : 'Disabled'}</span>
-                        </div>`;
+                        const row = document.createElement('div');
+                        row.style.cssText = 'display:flex; justify-content:space-between; align-items:center; padding:3px 0; border-bottom:1px solid #1e293b; cursor:pointer;';
+                        row.addEventListener('click', () => {
+                            openFile(bp.file_path).then(() => {
+                                if (editorInstance) {
+                                    editorInstance.revealLineInCenter(bp.line);
+                                    editorInstance.setPosition({ lineNumber: bp.line, column: 1 });
+                                }
+                            });
+                        });
+                        const left = document.createElement('div');
+                        left.style.cssText = 'display:flex; align-items:center; gap:6px;';
+                        const dot = document.createElement('span');
+                        dot.style.cssText = 'color:#ef4444; font-size:10px;';
+                        dot.textContent = '●';
+                        const nameEl = document.createElement('span');
+                        nameEl.style.cssText = 'color:#e2e8f0; font-weight:600;';
+                        nameEl.textContent = fname;
+                        const lnEl = document.createElement('span');
+                        lnEl.style.cssText = 'color:#64748b; font-size:11px;';
+                        lnEl.textContent = `:${bp.line}`;
+                        left.appendChild(dot);
+                        left.appendChild(nameEl);
+                        left.appendChild(lnEl);
+                        const stateEl = document.createElement('span');
+                        stateEl.style.cssText = 'font-size:10px; color:#38bdf8;';
+                        stateEl.textContent = bp.enabled ? 'Active' : 'Disabled';
+                        row.appendChild(left);
+                        row.appendChild(stateEl);
+                        bpFrag.appendChild(row);
                     });
-                    bpList.innerHTML = html;
+                    bpList.appendChild(bpFrag);
                 }
             }
 
@@ -7233,16 +7383,33 @@
                     if (!status.frames || status.frames.length === 0) {
                         stackList.innerHTML = '<div style="color:#64748b; font-style:italic;">No active frames</div>';
                     } else {
-                        let html = '';
+                        stackList.innerHTML = '';
+                        const sFrag = document.createDocumentFragment();
                         status.frames.forEach((f, idx) => {
                             const fname = f.file_path ? f.file_path.split('/').pop() : 'unknown';
-                            html += `
-                            <div style="padding:4px 0; border-bottom:1px solid #1e293b; cursor:pointer;" onclick="${f.file_path ? `openFile('${f.file_path}').then(() => { if (editorInstance) { editorInstance.revealLineInCenter(${f.line}); editorInstance.setPosition({ lineNumber:${f.line}, column:1 }); } })` : ''}">
-                                <div style="color:#38bdf8; font-weight:600;">#${idx} ${escapeHtml(f.function_name)}</div>
-                                <div style="font-size:10px; color:#94a3b8;">${fname}:${f.line}</div>
-                            </div>`;
+                            const row = document.createElement('div');
+                            row.style.cssText = 'padding:4px 0; border-bottom:1px solid #1e293b; cursor:pointer;';
+                            if (f.file_path) {
+                                row.addEventListener('click', () => {
+                                    openFile(f.file_path).then(() => {
+                                        if (editorInstance) {
+                                            editorInstance.revealLineInCenter(f.line);
+                                            editorInstance.setPosition({ lineNumber: f.line, column: 1 });
+                                        }
+                                    });
+                                });
+                            }
+                            const top = document.createElement('div');
+                            top.style.cssText = 'color:#38bdf8; font-weight:600;';
+                            top.textContent = `#${idx} ${f.function_name}`;
+                            const bot = document.createElement('div');
+                            bot.style.cssText = 'font-size:10px; color:#94a3b8;';
+                            bot.textContent = `${fname}:${f.line}`;
+                            row.appendChild(top);
+                            row.appendChild(bot);
+                            sFrag.appendChild(row);
                         });
-                        stackList.innerHTML = html;
+                        stackList.appendChild(sFrag);
                     }
                 }
 
@@ -7545,7 +7712,7 @@
 
                 html += `
                 <div style="margin-bottom:8px;">
-                    <div style="font-size:11px; font-weight:600; color:#cbd5e1; display:flex; align-items:center; justify-content:space-between; padding:3px 4px; background:#18181b; border-radius:4px; margin-bottom:2px; cursor:pointer;" onclick="openFile('${escapeHtml(file)}')">
+                    <div style="font-size:11px; font-weight:600; color:#cbd5e1; display:flex; align-items:center; justify-content:space-between; padding:3px 4px; background:#18181b; border-radius:4px; margin-bottom:2px; cursor:pointer;" data-open-file="${escapeHtml(file)}" onclick="openFile(this.dataset.openFile)">
                         <span style="display:flex; align-items:center; gap:5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
                             <i class="fa fa-file-code" style="color:#0284c7; font-size:11px;"></i>
                             <span>${escapeHtml(fileName)}</span>
