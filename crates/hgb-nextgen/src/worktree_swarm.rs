@@ -55,6 +55,18 @@ impl WorktreeSwarmManager {
         let branch_name = format!("swarm/{}", task_id);
         let worktree_dir = self.workspace_root.join(".hgb").join("worktrees").join(&task_id);
 
+        // Verify HEAD exists before creating .hgb/worktrees/ (avoids orphan dirs on 0-commit repos)
+        let head_ok = tokio::process::Command::new("git")
+            .args(["rev-parse", "--verify", "HEAD"])
+            .current_dir(&self.workspace_root)
+            .output()
+            .await
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !head_ok {
+            return Err("Not a valid git repository with an initial commit (HEAD missing).".to_string());
+        }
+
         // Ensure parent directory exists
         if let Some(parent) = worktree_dir.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -74,6 +86,7 @@ impl WorktreeSwarmManager {
             .map_err(|e| format!("Failed to execute git worktree: {}", e))?;
 
         if !output.status.success() {
+            let _ = std::fs::remove_dir_all(&worktree_dir);
             let err_msg = String::from_utf8_lossy(&output.stderr);
             return Err(format!("git worktree add failed: {}", err_msg));
         }
@@ -193,10 +206,16 @@ impl WorktreeSwarmManager {
                         ),
                     ),
                     Ok(out) => {
-                        let err = String::from_utf8_lossy(&out.stderr);
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        let stdout = String::from_utf8_lossy(&out.stdout);
+                        let detail = [stderr.trim(), stdout.trim()]
+                            .into_iter()
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" | ");
                         (
                             SwarmTaskStatus::Failed,
-                            format!("Prompt: \"{}\"\npython3 compileall failed: {}", prompt_clone, err.trim()),
+                            format!("Prompt: \"{}\"\npython3 compileall failed: {}", prompt_clone, detail),
                         )
                     }
                     Err(e) => (

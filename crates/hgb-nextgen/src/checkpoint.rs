@@ -123,21 +123,36 @@ impl SwarmCheckpointManager {
             return Ok(());
         }
 
-        if p.exists() && p.is_file() {
-            let mut file = File::open(&p)?;
-            let mut buf = Vec::new();
-            file.read_to_end(&mut buf)?;
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if meta.file_type().is_symlink() {
+                return Err(HgbError::InvalidInput(format!(
+                    "Refusing to snapshot symlink: {}",
+                    p.display()
+                )));
+            }
+            if meta.is_file() {
+                const MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
+                if meta.len() > MAX_SNAPSHOT_BYTES {
+                    return Err(HgbError::InvalidInput(format!(
+                        "File exceeds snapshot size limit (16 MB): {}",
+                        p.display()
+                    )));
+                }
+                let mut file = File::open(&p)?;
+                let mut buf = Vec::new();
+                file.read_to_end(&mut buf)?;
 
-            let mut h = Hasher::new();
-            h.update(&buf);
-            let hash = h.finalize().to_hex().to_string();
+                let mut h = Hasher::new();
+                h.update(&buf);
+                let hash = h.finalize().to_hex().to_string();
 
-            self.pending_snapshots.insert(p.clone(), FileSnapshotState {
-                path: p,
-                hash,
-                original_content: Some(buf),
-                existed_before: true,
-            });
+                self.pending_snapshots.insert(p.clone(), FileSnapshotState {
+                    path: p,
+                    hash,
+                    original_content: Some(buf),
+                    existed_before: true,
+                });
+            }
         } else {
             self.pending_snapshots.insert(p.clone(), FileSnapshotState {
                 path: p,
@@ -208,6 +223,11 @@ impl SwarmCheckpointManager {
         let mut files_deleted = Vec::new();
 
         for (path, snap) in &ckpt.file_snapshots {
+            if let Ok(meta) = fs::symlink_metadata(path) {
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+            }
             if snap.existed_before {
                 if let Some(ref content) = snap.original_content {
                     if let Some(parent) = path.parent() {

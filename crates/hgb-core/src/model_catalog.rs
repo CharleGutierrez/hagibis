@@ -965,7 +965,13 @@ pub fn classify_model_provider(model_id: &str) -> (&'static str, &'static str) {
     if lower.starts_with("local/") {
         return ("local-server", "Local OpenAI-Compatible Inference Server");
     }
-    if lower.starts_with("openrouter/") || lower.starts_with("anthropic/") || lower.starts_with("openai/") || lower.starts_with("google/") || lower.starts_with("meta-llama/") {
+    if lower.starts_with("openrouter/")
+        || lower.starts_with("anthropic/")
+        || lower.starts_with("openai/")
+        || lower.starts_with("google/")
+        || lower.starts_with("meta-llama/")
+        || lower.starts_with("deepseek/")
+    {
         return ("openrouter", "OpenRouter Unified Gateway");
     }
     if lower.starts_with("nvidia/") || lower.starts_with("meta/") {

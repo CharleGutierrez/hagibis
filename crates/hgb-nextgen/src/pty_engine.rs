@@ -124,14 +124,17 @@ impl PtyManager {
     ) {
         let sid = session_id.unwrap_or_else(|| format!("default-{}", NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed)));
 
-        // Reject duplicate active WebSocket connections for the same session ID
+        // Atomically reserve session slot in active_kills BEFORE opening PTY (eliminates TOCTOU race)
+        let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<()>();
         {
-            let kills = self.active_kills.read().await;
+            let mut kills = self.active_kills.write().await;
             if kills.contains_key(&sid) {
+                drop(kills);
                 let _ = socket.send(Message::Text(format!("Session '{}' already has an active PTY connection.\r\n", sid))).await;
                 let _ = socket.close().await;
                 return;
             }
+            kills.insert(sid.clone(), kill_tx);
         }
 
         // Enforce MAX_PTY_SESSIONS inside handle_websocket as well as HTTP session creation
@@ -140,6 +143,7 @@ impl PtyManager {
             if !lock.contains_key(&sid) {
                 if lock.len() >= MAX_PTY_SESSIONS {
                     drop(lock);
+                    self.active_kills.write().await.remove(&sid);
                     let _ = socket.send(Message::Text(format!("Maximum active terminal sessions ({}) reached.\r\n", MAX_PTY_SESSIONS))).await;
                     let _ = socket.close().await;
                     return;
@@ -216,11 +220,6 @@ impl PtyManager {
         };
 
         let master_mutex = Arc::new(Mutex::new(pair.master));
-        let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<()>();
-        {
-            let mut kills = self.active_kills.write().await;
-            kills.insert(sid.clone(), kill_tx);
-        }
         let (mut ws_sender, mut ws_receiver) = socket.split();
 
         // Background thread to read raw PTY bytes and send over channel
@@ -293,6 +292,9 @@ impl PtyManager {
                                         });
                                     }
                                 }
+                            } else if text.trim_start().starts_with("{\"type\"") || text.trim_start().starts_with("{ \"type\"") {
+                                // Drop malformed PTY control frames instead of typing raw JSON into the shell
+                                continue;
                             } else if tx_in.send(text.into_bytes()).await.is_err() {
                                 break;
                             }

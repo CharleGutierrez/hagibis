@@ -325,6 +325,8 @@ pub struct InlineEditPayload {
     pub selected_text: String,
     pub file_context: String,
     pub instruction: String,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -339,6 +341,8 @@ pub struct ComposerFilePlan {
 pub struct ComposerPayload {
     pub prompt: String,
     pub files: Vec<String>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -357,6 +361,8 @@ pub struct TabCompletionPayload {
     pub path: String,
     pub prefix: String,
     pub suffix: String,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -380,6 +386,8 @@ pub struct AutonomousAgentPayload {
     pub files: Vec<String>,
     pub verify_command: Option<String>,
     pub max_iterations: Option<usize>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -788,8 +796,8 @@ impl VisualIdeServer {
                 || ((segs[0] & 0xfe00) == 0xfc00)
                 // Link-local unicast (fe80::/10)
                 || ((segs[0] & 0xffc0) == 0xfe80)
-                // NAT64 well-known prefix (64:ff9b::/96)
-                || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0)
+                // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+                || (segs[0] == 0x0064 && segs[1] == 0xff9b && ((segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0) || segs[2] == 0x0001))
                 // 6to4 (2002::/16) and Teredo (2001:0000::/32)
                 || segs[0] == 0x2002
                 || (segs[0] == 0x2001 && segs[1] == 0x0000)
@@ -1447,6 +1455,38 @@ impl VisualIdeServer {
         }
     }
 
+    fn apply_requested_model(cloud: &mut crate::cloud_settings::CloudSettings, req_model: Option<&str>) {
+        let Some(req_model) = req_model.map(str::trim).filter(|m| !m.is_empty()) else {
+            return;
+        };
+        let (classified, _) = hgb_core::model_catalog::classify_model_provider(req_model);
+        let lower = req_model.to_ascii_lowercase();
+        let is_explicit_local = lower.starts_with("ollama/") || lower.starts_with("local/") || lower == "in-process-gguf" || lower.ends_with(".gguf");
+        let is_explicit_direct_frontier = matches!(
+            classified,
+            "gemini" | "anthropic" | "openai" | "codex" | "deepseek" | "xai" | "mistral" | "groq" | "nvidia"
+        ) && !req_model.contains('/');
+        let preserve_router = match cloud.active_provider.as_str() {
+            "openrouter" => !is_explicit_local && !is_explicit_direct_frontier,
+            "azure" => !is_explicit_local && !req_model.starts_with("ollama/") && !req_model.starts_with("gemini-") && !req_model.starts_with("claude-"),
+            "local_openai" => !is_explicit_direct_frontier && !req_model.starts_with("ollama/"),
+            _ => false,
+        };
+        cloud.active_model = req_model.to_string();
+        if !preserve_router {
+            match classified {
+                "anthropic" | "openai" | "gemini" | "deepseek" | "xai" | "mistral" | "groq"
+                | "openrouter" | "nvidia" | "codex" | "copilot" => {
+                    cloud.active_provider = classified.to_string();
+                }
+                "local-server" => cloud.active_provider = "local_openai".to_string(),
+                "in-process" | "gguf" => cloud.active_provider = "in-process".to_string(),
+                "ollama" => cloud.active_provider = "ollama".to_string(),
+                _ => {}
+            }
+        }
+    }
+
     async fn handle_chat(State(state): State<Arc<Self>>, Json(payload): Json<ChatPayload>) -> impl IntoResponse {
         let prompt_clone = payload.prompt.clone();
         let prompt_full = if let Some(ctx) = payload.context {
@@ -1456,23 +1496,7 @@ impl VisualIdeServer {
         };
 
         let mut cloud = state.cloud_settings.read().await.clone();
-        if let Some(req_model) = payload.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-            let preserve_router = matches!(cloud.active_provider.as_str(), "openrouter" | "azure" | "local_openai");
-            cloud.active_model = req_model.to_string();
-            if !preserve_router {
-                let (classified, _) = hgb_core::model_catalog::classify_model_provider(req_model);
-                match classified {
-                    "anthropic" | "openai" | "gemini" | "deepseek" | "xai" | "mistral" | "groq"
-                    | "openrouter" | "nvidia" | "codex" | "copilot" => {
-                        cloud.active_provider = classified.to_string();
-                    }
-                    "local-server" => cloud.active_provider = "local_openai".to_string(),
-                    "in-process" | "gguf" => cloud.active_provider = "in-process".to_string(),
-                    "ollama" => cloud.active_provider = "ollama".to_string(),
-                    _ => {}
-                }
-            }
-        }
+        Self::apply_requested_model(&mut cloud, payload.model.as_deref());
         let ollama_base = resolved_ollama_base(&cloud);
 
         let mut msgs: Vec<crate::cloud_settings::ChatMessageItem> = Vec::new();
@@ -1517,12 +1541,21 @@ impl VisualIdeServer {
                         .build()
                         .unwrap_or_default()
                 });
-                let fallback_model = payload
-                    .model
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|m| !m.is_empty())
-                    .unwrap_or("qwen2.5-coder:1.5b");
+                let fallback_model = {
+                    let raw = payload
+                        .model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty())
+                        .unwrap_or("qwen2.5-coder:1.5b");
+                    if raw == "in-process-gguf" {
+                        "qwen2.5-coder:1.5b"
+                    } else if let Some(rest) = raw.strip_prefix("ollama/") {
+                        rest
+                    } else {
+                        raw
+                    }
+                };
                 let fallback_req = serde_json::json!({
                     "model": fallback_model,
                     "prompt": format!("Task: {}\nProvide direct, surgical code corrections.", payload.prompt),
@@ -1818,7 +1851,8 @@ impl VisualIdeServer {
     }
 
     async fn handle_inline_edit(State(state): State<Arc<Self>>, Json(payload): Json<InlineEditPayload>) -> impl IntoResponse {
-        let cloud = state.cloud_settings.read().await.clone();
+        let mut cloud = state.cloud_settings.read().await.clone();
+        Self::apply_requested_model(&mut cloud, payload.model.as_deref());
         let prompt = format!(
             "File: {}\nContext:\n```\n{}\n```\nSelected Code to modify:\n```\n{}\n```\nInstruction: {}\nProvide ONLY the replacement code snippet directly, without explanations or commentary.",
             payload.path, payload.file_context, payload.selected_text, payload.instruction
@@ -1886,7 +1920,8 @@ impl VisualIdeServer {
             }
         }
 
-        let cloud = state.cloud_settings.read().await.clone();
+        let mut cloud = state.cloud_settings.read().await.clone();
+        Self::apply_requested_model(&mut cloud, payload.model.as_deref());
         let ollama_base = resolved_ollama_base(&cloud);
         let active_model = if !cloud.active_model.is_empty() {
             cloud.active_model.clone()
@@ -1959,7 +1994,8 @@ impl VisualIdeServer {
         State(state): State<Arc<Self>>,
         Json(payload): Json<TabCompletionPayload>,
     ) -> impl IntoResponse {
-        let cloud = state.cloud_settings.read().await.clone();
+        let mut cloud = state.cloud_settings.read().await.clone();
+        Self::apply_requested_model(&mut cloud, payload.model.as_deref());
         let ollama_base = resolved_ollama_base(&cloud);
         let client = reqwest::Client::new();
         let fim_prompt = format!("<|fim_prefix|>{}<|fim_suffix|>{}<|fim_middle|>", payload.prefix, payload.suffix);
@@ -2398,6 +2434,41 @@ impl VisualIdeServer {
             (crate::cloud_settings::CloudSettings::is_codex_authenticated(), hgb_core::model_catalog::FRONTIER_CODEX_MODELS),
             (crate::cloud_settings::CloudSettings::is_copilot_authenticated(), hgb_core::model_catalog::FRONTIER_COPILOT_MODELS),
         ];
+
+        // Expose Azure deployment & local OpenAI server when configured in CloudSettings
+        if cloud.azure_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+            && (cloud.azure_resource.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+                || cloud.azure_base_url.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false))
+        {
+            let dep = cloud.azure_deployment.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("gpt-4o");
+            if seen.insert(format!("azure/{}", dep)) {
+                list.push(serde_json::json!({
+                    "id": dep,
+                    "name": format!("Azure OpenAI ({})", dep),
+                    "provider": "Azure OpenAI",
+                    "provider_id": "azure",
+                    "is_local": false,
+                    "is_available": true,
+                    "context_window": 128000,
+                    "tier": "enterprise",
+                }));
+            }
+        }
+        if let Some(local_url) = cloud.local_openai_base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let local_id = "local/openai/default";
+            if seen.insert(local_id.to_string()) {
+                list.push(serde_json::json!({
+                    "id": local_id,
+                    "name": format!("Local OpenAI ({})", local_url),
+                    "provider": "Local OpenAI-Compatible",
+                    "provider_id": "local_openai",
+                    "is_local": true,
+                    "is_available": true,
+                    "context_window": 32768,
+                    "tier": "local",
+                }));
+            }
+        }
 
         for (enabled, specs) in ui_unlocks {
             if *enabled {
@@ -3136,23 +3207,7 @@ impl VisualIdeServer {
         };
 
         let mut cloud = state.cloud_settings.read().await.clone();
-        if let Some(req_model) = payload.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-            let preserve_router = matches!(cloud.active_provider.as_str(), "openrouter" | "azure" | "local_openai");
-            cloud.active_model = req_model.to_string();
-            if !preserve_router {
-                let (classified, _) = hgb_core::model_catalog::classify_model_provider(req_model);
-                match classified {
-                    "anthropic" | "openai" | "gemini" | "deepseek" | "xai" | "mistral" | "groq"
-                    | "openrouter" | "nvidia" | "codex" | "copilot" => {
-                        cloud.active_provider = classified.to_string();
-                    }
-                    "local-server" => cloud.active_provider = "local_openai".to_string(),
-                    "in-process" | "gguf" => cloud.active_provider = "in-process".to_string(),
-                    "ollama" => cloud.active_provider = "ollama".to_string(),
-                    _ => {}
-                }
-            }
-        }
+        Self::apply_requested_model(&mut cloud, payload.model.as_deref());
         let requested = cloud.active_model.clone();
 
         let mut messages: Vec<crate::cloud_settings::ChatMessageItem> = Vec::new();
@@ -3195,6 +3250,16 @@ impl VisualIdeServer {
         }
 
         let ollama_base = resolved_ollama_base(&cloud);
+        let ollama_model = {
+            let raw = requested.trim();
+            if raw.is_empty() || raw == "in-process-gguf" {
+                "qwen2.5-coder:1.5b"
+            } else if let Some(rest) = raw.strip_prefix("ollama/") {
+                rest
+            } else {
+                raw
+            }
+        };
         let client = reqwest::Client::new();
         let ollama_msgs: Vec<serde_json::Value> = messages
             .iter()
@@ -3202,9 +3267,10 @@ impl VisualIdeServer {
             .collect();
 
         let ollama_req = serde_json::json!({
-            "model": requested,
+            "model": ollama_model,
             "messages": ollama_msgs,
-            "stream": false
+            "stream": false,
+            "options": { "temperature": cloud.temperature }
         });
 
         match client.post(format!("{}/api/chat", ollama_base))
@@ -3547,7 +3613,12 @@ impl VisualIdeServer {
         match state.swarm.spawn_worktree_task(&payload.title, &payload.prompt).await {
             Ok(task) => (StatusCode::OK, Json(task)).into_response(),
             Err(e) => {
-                let code = if e.to_ascii_lowercase().contains("not a git repository") {
+                let low = e.to_ascii_lowercase();
+                let code = if low.contains("not a git repository")
+                    || low.contains("not a valid git repository")
+                    || low.contains("head missing")
+                    || low.contains("invalid reference: head")
+                {
                     StatusCode::BAD_REQUEST
                 } else {
                     StatusCode::INTERNAL_SERVER_ERROR
@@ -3713,6 +3784,8 @@ impl VisualIdeServer {
                 "codex" => "gpt-5.4",
                 "copilot" => "gpt-4o",
                 "azure" => test_settings.azure_deployment.as_deref().unwrap_or("gpt-4o"),
+                "ollama" | "in-process" | "in-process-gguf" => "qwen2.5-coder:1.5b",
+                "local_openai" => "local-model",
                 _ => test_settings.active_model.as_str(),
             }.to_string();
         }
@@ -3861,7 +3934,8 @@ impl VisualIdeServer {
         }];
 
         // Clone CloudSettings and drop read lock BEFORE awaiting network dispatch
-        let cloud = state.cloud_settings.read().await.clone();
+        let mut cloud = state.cloud_settings.read().await.clone();
+        Self::apply_requested_model(&mut cloud, req.model.as_deref());
         match cloud.dispatch_chat(&msgs, Some(&system_prompt)).await {
             Ok(resp) => {
                 if let Some(call) = crate::agent_loop::AgentLoopEngine::parse_tool_call(&resp) {
@@ -3995,7 +4069,8 @@ impl VisualIdeServer {
         }];
 
         // Clone CloudSettings and drop read lock BEFORE awaiting network dispatch
-        let cloud = state.cloud_settings.read().await.clone();
+        let mut cloud = state.cloud_settings.read().await.clone();
+        Self::apply_requested_model(&mut cloud, req.model.as_deref());
         let raw_gen = match cloud.dispatch_chat(&msgs, Some("You are an expert AI code editor. Return only revised code in markdown fences.")).await {
             Ok(txt) => {
                 if txt.contains("```") {
@@ -4020,8 +4095,8 @@ impl VisualIdeServer {
                 }
             }
             Err(e) => return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("LLM failed: {}", e) })),
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("AI model failed to generate inline edit: {}", e) })),
             ).into_response(),
         };
         let gen_code = if let Some(sel) = selection {
@@ -4092,7 +4167,7 @@ impl VisualIdeServer {
         match out {
             Ok(output) => {
                 let stdout = String::from_utf8_lossy(&output.stdout);
-                let mut current = "main".to_string();
+                let mut current = String::new();
                 let mut branches = Vec::new();
                 let mut remotes = Vec::new();
 
@@ -4102,7 +4177,7 @@ impl VisualIdeServer {
                         continue;
                     }
                     let is_cur = trimmed.starts_with('*');
-                    let name = trimmed.trim_start_matches('*').trim();
+                    let name = trimmed.trim_start_matches(['*', '+']).trim();
 
                     if name.starts_with("(HEAD detached")
                         || name.starts_with("(no branch")
@@ -4259,11 +4334,24 @@ impl VisualIdeServer {
             Ok(p) => p,
             Err(e) => return (StatusCode::FORBIDDEN, e).into_response(),
         };
-        let content = match fs::read_to_string(&full_path).await {
-            Ok(c) => c,
+        let raw_bytes = match fs::read(&full_path).await {
+            Ok(b) => b,
             Err(e) => return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": format!("Cannot read file: {}", e) })),
+            ).into_response(),
+        };
+        if raw_bytes.contains(&0) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Refusing to resolve merge markers in a binary file." })),
+            ).into_response();
+        }
+        let content = match String::from_utf8(raw_bytes) {
+            Ok(c) => c,
+            Err(_) => return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Refusing to resolve merge markers in a non-UTF-8 file." })),
             ).into_response(),
         };
 
@@ -4286,43 +4374,54 @@ impl VisualIdeServer {
             }
         };
 
-        // Snapshot checkpoint before resolving (recover cleanly if mutex poisoned)
-        {
-            let mut mgr = get_checkpoint_mgr().lock().unwrap_or_else(|e| e.into_inner());
-            let _ = mgr.snapshot_file(&full_path);
-            let mut states = HashMap::new();
-            states.insert(req.path.clone(), "conflict_pre_resolve".to_string());
-            let mut mem = HashMap::new();
-            mem.insert("resolution".to_string(), normalized_resolution.to_string());
-            let _ = mgr.create_checkpoint(&format!("Resolve conflict: {}", req.path), states, mem);
-        }
-
+        let line_sep = if content.contains("\r\n") { "\r\n" } else { "\n" };
         let had_trailing_newline = content.ends_with('\n');
         let mut resolved_lines = Vec::new();
         let mut in_conflict = false;
         let mut in_base = false;
         let mut in_incoming = false;
+        let mut saw_sep = false;
         let mut current_block = Vec::new();
         let mut incoming_block = Vec::new();
 
         for line in content.lines() {
             if line.starts_with("<<<<<<<") {
+                if in_conflict {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": "Nested conflict markers detected; resolve manually to prevent data loss." })),
+                    ).into_response();
+                }
                 in_conflict = true;
                 in_base = false;
                 in_incoming = false;
+                saw_sep = false;
                 current_block.clear();
                 incoming_block.clear();
             } else if in_conflict && line.starts_with("|||||||") {
-                // Skip diff3 base section
                 in_base = true;
                 in_incoming = false;
             } else if in_conflict && line.starts_with("=======") {
+                if saw_sep {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": "Malformed conflict block (duplicate separator); resolve manually." })),
+                    ).into_response();
+                }
                 in_base = false;
                 in_incoming = true;
+                saw_sep = true;
             } else if in_conflict && line.starts_with(">>>>>>>") {
+                if !saw_sep {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": "Malformed conflict block (missing =======); resolve manually." })),
+                    ).into_response();
+                }
                 in_conflict = false;
                 in_base = false;
                 in_incoming = false;
+                saw_sep = false;
                 match normalized_resolution {
                     "current" => resolved_lines.extend(current_block.drain(..)),
                     "incoming" => resolved_lines.extend(incoming_block.drain(..)),
@@ -4345,9 +4444,27 @@ impl VisualIdeServer {
             }
         }
 
-        let mut result_text = resolved_lines.join("\n");
-        if had_trailing_newline && !result_text.ends_with('\n') {
-            result_text.push('\n');
+        if in_conflict {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Unclosed conflict marker detected; resolve manually to prevent data loss." })),
+            ).into_response();
+        }
+
+        // Snapshot checkpoint before mutating disk (recover cleanly if mutex poisoned)
+        {
+            let mut mgr = get_checkpoint_mgr().lock().unwrap_or_else(|e| e.into_inner());
+            let _ = mgr.snapshot_file(&full_path);
+            let mut states = HashMap::new();
+            states.insert(req.path.clone(), "conflict_pre_resolve".to_string());
+            let mut mem = HashMap::new();
+            mem.insert("resolution".to_string(), normalized_resolution.to_string());
+            let _ = mgr.create_checkpoint(&format!("Resolve conflict: {}", req.path), states, mem);
+        }
+
+        let mut result_text = resolved_lines.join(line_sep);
+        if had_trailing_newline && !result_text.ends_with(line_sep) {
+            result_text.push_str(line_sep);
         }
         match atomic_write_file(&full_path, result_text.as_bytes()).await {
             Ok(_) => (
@@ -4376,16 +4493,18 @@ impl VisualIdeServer {
         let workspace_root = &state.workspace_root;
         let force_refresh = params.get("refresh").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
 
-        // Check Cargo manifest mtime for cache validation
+        // Only use Cargo manifest mtime cache when Cargo manifest exists; otherwise bypass cache so subdir edits show immediately
         let cargo_lock = workspace_root.join("Cargo.lock");
         let cargo_toml = workspace_root.join("Cargo.toml");
+        let has_cargo = cargo_lock.exists() || cargo_toml.exists();
         let current_mtime = if cargo_lock.exists() {
             fs::metadata(&cargo_lock).await.and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH)
         } else if cargo_toml.exists() {
             fs::metadata(&cargo_toml).await.and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH)
         } else {
-            fs::metadata(workspace_root).await.and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+            std::time::SystemTime::now()
         };
+        let force_refresh = force_refresh || !has_cargo;
 
         // Helper: detect primary workspace test framework instead of hardcoding "cargo"
         fn detect_workspace_framework(root: &Path, tests: &[TestCaseItem]) -> &'static str {
@@ -5097,6 +5216,8 @@ impl VisualIdeServer {
 pub struct AgentStepRequest {
     pub prompt: String,
     pub auto_approve: Option<bool>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -5121,6 +5242,8 @@ pub struct InlineEditStreamRequest {
     pub path: String,
     pub instruction: String,
     pub selection: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -5350,6 +5473,7 @@ mod tests {
         let resp = VisualIdeServer::handle_composer(State(server), Json(ComposerPayload {
             prompt: "Add logging statement".to_string(),
             files: vec![path.clone()],
+            model: None,
         })).await;
 
         let (parts, _body) = resp.into_response().into_parts();

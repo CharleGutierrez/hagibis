@@ -808,8 +808,11 @@ impl IdeAgentEngine {
                 }
                 if !stdout_str.is_empty() {
                     Ok(McpToolCallResponse {
-                        result: serde_json::json!({ "stdout": stdout_str }),
-                        is_error: false,
+                        result: serde_json::json!({
+                            "error": format!("MCP tool '{}' timed out without valid JSON-RPC response", tool_name),
+                            "stdout": stdout_str
+                        }),
+                        is_error: true,
                     })
                 } else if !stderr_str.is_empty() {
                     Ok(McpToolCallResponse {

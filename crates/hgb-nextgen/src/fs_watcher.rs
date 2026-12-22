@@ -45,39 +45,40 @@ impl WorkspaceFsWatcher {
                     };
 
                     for path in event.paths {
-                        let path_str = path.to_string_lossy();
-                        if path_str.contains("/.git/")
-                            || path_str.contains("/target/")
-                            || path_str.contains("/node_modules/")
-                            || path_str.contains("/.bun/")
-                            || path_str.contains("/.cache/")
-                            || path_str.contains("/.cargo/")
-                            || path_str.contains("/.rustup/")
-                            || path_str.contains("/.npm/")
-                            || path_str.contains("/.gemini/")
-                            || path_str.contains("/.local/")
-                            || path_str.contains("/.config/")
-                            || path_str.contains("/.vscode/")
-                            || path_str.contains("/.idea/")
-                            || path_str.contains("/.turbo/")
-                            || path_str.contains("/.next/")
-                            || path_str.contains("/.nuxt/")
-                            || path_str.contains("/venv/")
-                            || path_str.contains("/.venv/")
-                            || path_str.contains("/__pycache__/")
-                            || path_str.contains("/.hgb/")
-                            || path_str.contains("/.hgb_swarm/")
-                            || path_str.contains("/.hgb_snapshots/")
-                            || path_str.ends_with('~')
-                            || path_str.ends_with(".swp")
-                        {
-                            continue;
-                        }
-
                         let rel = path
                             .strip_prefix(&root)
                             .map(|p| p.to_string_lossy().to_string())
                             .unwrap_or_else(|_| path.to_string_lossy().to_string());
+                        // Filter on the workspace-relative path so ancestor dirs like `/tmp/.../target/myproj`
+                        // never silence real workspace events.
+                        let rel_norm = format!("/{}/", rel.trim_matches('/'));
+                        if rel_norm.contains("/.git/")
+                            || rel_norm.contains("/target/")
+                            || rel_norm.contains("/node_modules/")
+                            || rel_norm.contains("/.bun/")
+                            || rel_norm.contains("/.cache/")
+                            || rel_norm.contains("/.cargo/")
+                            || rel_norm.contains("/.rustup/")
+                            || rel_norm.contains("/.npm/")
+                            || rel_norm.contains("/.gemini/")
+                            || rel_norm.contains("/.local/")
+                            || rel_norm.contains("/.config/")
+                            || rel_norm.contains("/.vscode/")
+                            || rel_norm.contains("/.idea/")
+                            || rel_norm.contains("/.turbo/")
+                            || rel_norm.contains("/.next/")
+                            || rel_norm.contains("/.nuxt/")
+                            || rel_norm.contains("/venv/")
+                            || rel_norm.contains("/.venv/")
+                            || rel_norm.contains("/__pycache__/")
+                            || rel_norm.contains("/.hgb/")
+                            || rel_norm.contains("/.hgb_swarm/")
+                            || rel_norm.contains("/.hgb_snapshots/")
+                            || rel.ends_with('~')
+                            || rel.ends_with(".swp")
+                        {
+                            continue;
+                        }
 
                         let change = FsChangeEvent {
                             kind: kind_str.to_string(),

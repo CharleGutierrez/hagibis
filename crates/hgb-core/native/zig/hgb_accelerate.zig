@@ -353,7 +353,10 @@ fn myers_ses_generic(
 
     const max_d = a_len + b_len;
     const stride = 2 * max_d + 1;
+    // Guard against O((N+M)^2) OOM on huge diffs (cap at 2M cells ≈ 16 MB)
+    if (max_d > 1000) return false;
     const total_cells = (max_d + 1) * stride;
+    if (total_cells > 2_000_000) return false;
 
     var stack_buf: [32768]isize = undefined;
     var heap_buf: ?[]isize = null;

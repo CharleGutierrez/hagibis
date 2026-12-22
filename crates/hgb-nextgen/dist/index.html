@@ -522,11 +522,15 @@
                 z-index: 250;
                 box-shadow: 8px 0 28px rgba(0, 0, 0, 0.78);
                 transform: translateX(-110%);
-                transition: transform 0.18s ease;
+                visibility: hidden;
+                pointer-events: none;
+                transition: transform 0.18s ease, visibility 0.18s ease;
             }
             .sidebar.drawer-open {
                 display: flex !important;
                 transform: translateX(0);
+                visibility: visible;
+                pointer-events: auto;
             }
             .chat-panel {
                 position: fixed !important;
@@ -537,11 +541,15 @@
                 z-index: 250;
                 box-shadow: -8px 0 28px rgba(0, 0, 0, 0.78);
                 transform: translateX(110%);
-                transition: transform 0.18s ease;
+                visibility: hidden;
+                pointer-events: none;
+                transition: transform 0.18s ease, visibility 0.18s ease;
             }
             .chat-panel.drawer-open {
                 display: flex !important;
                 transform: translateX(0);
+                visibility: visible;
+                pointer-events: auto;
             }
             .cockpit-main-grid { grid-template-columns: 1fr !important; }
             .cockpit-workbench-grid { grid-template-columns: 1fr !important; }
@@ -895,9 +903,10 @@
         .crumb-action-btn:hover { color: #fff; background: #27272a; }
 
         /* Modern 24px Status Bar */
-        .status-bar { height: 24px; background: #09090b; border-top: 1px solid var(--border-color); display: flex; align-items: center; justify-content: space-between; padding: 0 10px; font-size: 11px; user-select: none; z-index: 30; color: #a1a1aa; flex-shrink: 0; }
-        .status-bar-left, .status-bar-right { display: flex; align-items: center; gap: 12px; }
-        .status-bar-item { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; padding: 2px 6px; border-radius: 3px; transition: all 0.1s; }
+        .status-bar { height: 24px; background: #09090b; border-top: 1px solid var(--border-color); display: flex; align-items: center; justify-content: space-between; padding: 0 10px; font-size: 11px; user-select: none; z-index: 30; color: #a1a1aa; flex-shrink: 0; white-space: nowrap; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+        .status-bar::-webkit-scrollbar { display: none; }
+        .status-bar-left, .status-bar-right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+        .status-bar-item { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; padding: 2px 6px; border-radius: 3px; transition: all 0.1s; flex-shrink: 0; }
         .status-bar-item:hover { background: #1f1f23; color: #fff; }
         .status-pill-zig { background: #2e1065; color: #d8b4fe; border: 1px solid #581c87; font-weight: 600; }
         .status-pill-zig:hover { background: #3b0764; color: #f3e8ff; }
@@ -2033,6 +2042,7 @@
             <div style="padding:10px 14px; background:#141416; border-top:1px solid #27272a; display:flex; justify-content:space-between; align-items:center; font-size:11px; color:#71717a;">
                 <span>Press <strong style="color:#fff;">?</strong> anywhere outside text editors to open this cheatsheet</span>
                 <button class="btn btn-primary" onclick="closeShortcutsModal()">Close</button>
+            </div>
         </div>
     </div>
 
@@ -2066,7 +2076,7 @@
             </div>
             <div style="display:flex; flex:1; min-height:430px; overflow:hidden;">
                 <!-- Left Nav Tabs -->
-                <div style="width:180px; background:#141416; border-right:1px solid #27272a; padding:10px 6px; display:flex; flex-direction:column; gap:3px; overflow-y:auto;">
+                <div style="width:min(180px, 36vw); flex-shrink:0; background:#141416; border-right:1px solid #27272a; padding:10px 6px; display:flex; flex-direction:column; gap:3px; overflow-y:auto;">
                     <button class="settings-tab-btn active" id="cfg-nav-general" onclick="switchSettingsTab('general')">
                         <i class="fa fa-sliders" style="width:16px;"></i> General
                     </button>
@@ -2163,7 +2173,7 @@
                                 <input type="password" id="cfg-anthropic-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="sk-ant-api03-...">
                                 <button class="btn" type="button" aria-label="Toggle API key visibility" title="Show/Hide API key" onclick="togglePasswordVisibility('cfg-anthropic-key')"><i class="fa fa-eye"></i></button>
                             </form>
-                            <span style="font-size:11px; color:#71717a;">Keys are stored encrypted on local disk in ~/.hgb/credentials.json.</span>
+                            <span style="font-size:11px; color:#71717a;">Keys are stored locally in ~/.hgb/credentials.json (0600 file / 0700 dir permissions, plaintext JSON).</span>
                         </div>
                         <div class="settings-group">
                             <label class="settings-label">Base URL (API Endpoint)</label>
@@ -3589,6 +3599,11 @@
                         switchTab(idx);
                     }
                 }
+                const restoredSel = document.getElementById('model-select');
+                const restoredBadge = document.getElementById('sb-model-badge');
+                if (restoredSel && restoredBadge && restoredSel.value) {
+                    restoredBadge.innerText = restoredSel.value.split(':')[0];
+                }
             } catch (e) {
                 console.warn('Restore session notice:', e);
             }
@@ -3623,10 +3638,13 @@
                 models.forEach(m => {
                     const opt = document.createElement('option');
                     opt.value = m.id;
-                    opt.text = m.name;
+                    opt.text = (m.is_available === false) ? `${m.name} (not configured)` : m.name;
                     sel.appendChild(opt);
                 });
-                if (prev && Array.from(sel.options).some(o => o.value === prev)) {
+                const savedModel = (typeof currentCloudSettings === 'object' && currentCloudSettings && currentCloudSettings.active_model) ? currentCloudSettings.active_model : null;
+                if (savedModel && Array.from(sel.options).some(o => o.value === savedModel)) {
+                    sel.value = savedModel;
+                } else if (prev && Array.from(sel.options).some(o => o.value === prev)) {
                     sel.value = prev;
                 }
                 const badge = document.getElementById('sb-model-badge');
@@ -3638,13 +3656,19 @@
 
         function getSelectedModel() {
             const sel = document.getElementById('model-select');
-            return (sel && sel.value) ? sel.value : 'dynabook-coder:latest';
+            return (sel && sel.value) ? sel.value : 'qwen2.5-coder:1.5b';
         }
 
         function handleModelChange() {
             const sel = document.getElementById('model-select');
             const badge = document.getElementById('sb-model-badge');
             if (badge && sel && sel.value) badge.innerText = sel.value.split(':')[0];
+            if (sel && sel.value) {
+                const chosen = sel.value;
+                if (currentCloudSettings && typeof currentCloudSettings === 'object') {
+                    currentCloudSettings.active_model = chosen;
+                }
+            }
             debounceSaveSession();
         }
 
@@ -3840,6 +3864,7 @@
                         path: tab.path,
                         selection: selection || null,
                         instruction: prompt,
+                        model: getSelectedModel(),
                     });
 
                     const speculative = (diffData && typeof diffData.speculative === 'string')
@@ -3868,10 +3893,9 @@
                         diff_lines: rawLines,
                     };
 
-                    // Apply full content temporarily to Monaco with diff decorations
-                    if (editorInstance && typeof monaco !== 'undefined') {
-                        setEditorContent(activeGhostDiff.full_content, tab.lang);
-                        
+                    // Apply full content temporarily to Monaco or fallback textarea
+                    setEditorContent(activeGhostDiff.full_content, tab.lang);
+                    if (editorInstance && typeof monaco !== 'undefined' && !isUsingFallback) {
                         // Compute Monaco decorations for additions
                         const newDecorations = [];
                         let lineNo = 1;
@@ -4275,6 +4299,13 @@
                 }
             });
             const active = ptySessions.get(id);
+            const badge = document.getElementById('pty-status-badge');
+            if (badge && active) {
+                const isOpen = Boolean(active.ws && active.ws.readyState === WebSocket.OPEN);
+                badge.innerText = isOpen ? 'PTY Online' : 'PTY Closed';
+                badge.style.background = isOpen ? '#064e3b' : '#27272a';
+                badge.style.color = isOpen ? '#6ee7b7' : '#a1a1aa';
+            }
             if (active && active.fitAddon) {
                 setTimeout(() => {
                     try {
@@ -4710,13 +4741,24 @@
                 baseUrl = document.getElementById(`cfg-${provider}-url`)?.value.trim();
             }
 
+            const testPayload = {
+                provider,
+                api_key: apiKey || undefined,
+                base_url: baseUrl || undefined,
+                model: model || undefined
+            };
+            if (provider === 'azure') {
+                const dep = document.getElementById('cfg-azure-deployment')?.value.trim();
+                const resName = document.getElementById('cfg-azure-resource')?.value.trim();
+                const apiVer = document.getElementById('cfg-azure-api-version')?.value.trim();
+                if (dep) testPayload.model = dep;
+                if (!baseUrl && resName) {
+                    testPayload.base_url = `https://${resName}.openai.azure.com/openai/deployments/${encodeURIComponent(dep || 'gpt-4o')}/chat/completions?api-version=${encodeURIComponent(apiVer || '2024-10-21')}`;
+                }
+            }
+
             try {
-                const res = await apiInvoke('test_cloud_settings', {
-                    provider,
-                    api_key: apiKey || undefined,
-                    base_url: baseUrl || undefined,
-                    model: model || undefined
-                });
+                const res = await apiInvoke('test_cloud_settings', testPayload);
 
                 if (statusEl) {
                     if (res.success) {
@@ -5508,18 +5550,19 @@
             let currentFile = (activeTabIdx >= 0 && openTabs[activeTabIdx]) ? openTabs[activeTabIdx].path : null;
 
             const bubbleId = 'agent_bubble_' + Date.now();
-            const bubbleHtml = `<div class="chat-bubble chat-ai" id="${bubbleId}">
+            const bubbleEl = document.createElement('div');
+            bubbleEl.className = 'chat-bubble chat-ai';
+            bubbleEl.id = bubbleId;
+            bubbleEl.innerHTML = `
                 <div style="display:flex; align-items:center; gap:6px; margin-bottom:6px; font-size:11px; color:#38bdf8; font-weight:700;">
                     <i class="fa fa-robot"></i> Devin Autonomous Agent
                     <span class="badge" style="background:#083344; color:#22d3ee; font-size:9px;">Tool Loop</span>
                 </div>
                 <div class="agent-timeline" id="${bubbleId}_timeline"></div>
-                <div class="stream-body typing-cursor" style="margin-top:6px;">Thinking and analyzing tools...</div>
-            </div>`;
-            chatStream.innerHTML += bubbleHtml;
+                <div class="stream-body typing-cursor" style="margin-top:6px;">Thinking and analyzing tools...</div>`;
+            chatStream.appendChild(bubbleEl);
             chatStream.scrollTop = chatStream.scrollHeight;
 
-            const bubbleEl = document.getElementById(bubbleId);
             const timelineEl = document.getElementById(`${bubbleId}_timeline`);
             const bodyEl = bubbleEl.querySelector('.stream-body');
 
@@ -5608,11 +5651,11 @@
 
                         if (toolName === 'file_write' || toolName === 'file_patch') {
                             loadWorkspace();
-                            if (activeTabIdx >= 0 && openTabs[activeTabIdx]) {
-                                const activePath = openTabs[activeTabIdx].path;
-                                apiInvoke('read_file', { path: activePath }).then(c => {
+                            if (activeTabIdx >= 0 && openTabs[activeTabIdx] && !openTabs[activeTabIdx].isDirty) {
+                                const activeTab = openTabs[activeTabIdx];
+                                apiInvoke('read_file', { path: activeTab.path }).then(c => {
                                     const txt = (c && typeof c.content === 'string') ? c.content : c;
-                                    if (typeof txt === 'string') setEditorContent(txt, openTabs[activeTabIdx].lang);
+                                    if (typeof txt === 'string' && !activeTab.isDirty) setEditorContent(txt, activeTab.lang);
                                 }).catch(_ => {});
                             }
                         }
@@ -6265,7 +6308,8 @@
                     const frag = document.createDocumentFragment();
                     hits.forEach(h => {
                         const fname = h.file_path.split('/').pop();
-                        const relPath = h.file_path.includes('/') ? h.file_path.slice(h.file_path.indexOf('/') + 1) : h.file_path;
+                        const parts = h.file_path.split('/');
+                        const relPath = h.file_path.startsWith('/') ? parts.slice(-Math.min(3, parts.length)).join('/') : h.file_path;
                         const rawScore = (typeof h.score === 'number') ? h.score : (typeof h.similarity_score === 'number' ? h.similarity_score : 0);
                         const scorePct = (rawScore * 100).toFixed(1);
                         const fileRow = document.createElement('div');
@@ -6325,7 +6369,8 @@
                 const frag = document.createDocumentFragment();
                 for (const [filePath, fileMatches] of Object.entries(byFile)) {
                     const fname = filePath.split('/').pop();
-                    const relPath = filePath.includes('/') ? filePath.slice(filePath.indexOf('/') + 1) : filePath;
+                    const parts = filePath.split('/');
+                    const relPath = filePath.startsWith('/') ? parts.slice(-Math.min(3, parts.length)).join('/') : filePath;
                     const fileRow = document.createElement('div');
                     fileRow.className = 'search-match-file';
                     fileRow.addEventListener('click', () => openFile(filePath));
@@ -6455,8 +6500,12 @@
                     if (navBadge) navBadge.style.display = 'none';
                     const actBadge = document.getElementById('act-git-badge');
                     if (actBadge) actBadge.style.display = 'none';
-                    const list = document.getElementById('git-changes-list');
-                    if (list) list.innerHTML = '<div style="padding:12px; color:#71717a; text-align:center; font-size:12px;">Not a Git repository</div>';
+                    const stagedEl = document.getElementById('git-staged-list');
+                    if (stagedEl) stagedEl.innerHTML = '';
+                    const unstagedEl = document.getElementById('git-unstaged-list');
+                    if (unstagedEl) unstagedEl.innerHTML = '<div style="padding:12px; color:#71717a; text-align:center; font-size:12px;">Not a Git repository</div>';
+                    const untrackedEl = document.getElementById('git-untracked-list');
+                    if (untrackedEl) untrackedEl.innerHTML = '';
                     return;
                 }
                 currentGitStatus = status;
@@ -7968,16 +8017,40 @@
             updateMonacoTestGlyphs();
 
             try {
-                const defaultFw = (discoveredWorkspaceTests.length > 0 && discoveredWorkspaceTests[0].framework) ? discoveredWorkspaceTests[0].framework : 'cargo';
-                const res = await apiInvoke('tests_run', { test_id: null, framework: defaultFw });
-                testRunResults = res;
+                const uniqueFrameworks = Array.from(new Set(
+                    discoveredWorkspaceTests.map(t => t.framework || 'cargo')
+                ));
+                if (uniqueFrameworks.length === 0) uniqueFrameworks.push('cargo');
 
-                // Mark passed / failed (respecting overall res.success)
-                const failedIds = new Set((res.failures || []).map(f => f.test_id));
-                const overallOk = Boolean(res.success) && (res.failed || 0) === 0;
-                discoveredWorkspaceTests.forEach(t => {
-                    t.status = failedIds.has(t.id) ? 'failed' : (overallOk ? 'passed' : 'failed');
-                });
+                let totalPassed = 0;
+                let totalFailed = 0;
+                let totalDuration = 0;
+                const allFailures = [];
+
+                for (const fw of uniqueFrameworks) {
+                    const res = await apiInvoke('tests_run', { test_id: null, framework: fw });
+                    totalPassed += (res.passed || 0);
+                    totalFailed += (res.failed || 0);
+                    totalDuration += (res.duration_ms || 0);
+                    const fwFailures = res.failures || [];
+                    allFailures.push(...fwFailures);
+                    const fwFailedIds = new Set(fwFailures.map(f => f.test_id));
+                    const fwOk = Boolean(res.success) && (res.failed || 0) === 0;
+                    discoveredWorkspaceTests.forEach(t => {
+                        if ((t.framework || 'cargo') === fw) {
+                            t.status = fwFailedIds.has(t.id) ? 'failed' : (fwOk ? 'passed' : 'failed');
+                        }
+                    });
+                }
+
+                const res = {
+                    success: totalFailed === 0,
+                    passed: totalPassed,
+                    failed: totalFailed,
+                    duration_ms: totalDuration,
+                    failures: allFailures
+                };
+                testRunResults = res;
 
                 // Update metrics bar
                 const passedStat = document.getElementById('tests-passed-stat');
@@ -8342,8 +8415,9 @@
                 let html = '';
                 commits.forEach((c, idx) => {
                     const dagInfo = dagNodes[idx] || { x: 0, color_idx: 0 };
-                    const trackColor = trackColors[dagInfo.color_idx % trackColors.length];
-                    const laneDots = dagNodes.length > 0 ? ("  ".repeat(dagInfo.x) + "● ") : (c.graph_prefix || c.graph || '*');
+                    const trackColor = trackColors[(Number(dagInfo.color_idx) || 0) % trackColors.length];
+                    const safeX = Math.min(16, Math.max(0, Number(dagInfo.x) || 0));
+                    const laneDots = dagNodes.length > 0 ? ("  ".repeat(safeX) + "● ") : (c.graph_prefix || c.graph || '*');
                     const refsBadge = c.refs ? `<span class="badge" style="background:#083344; color:#22d3ee; font-size:10px; margin-left:6px;"><i class="fa fa-code-branch"></i> ${escapeHtml(c.refs)}</span>` : '';
 
                     html += `
@@ -8683,14 +8757,15 @@
                     const nodes = [];
 
                     for (let i = 0; i < nodeCount; i++) {
-                        const noff = nodesPtr + i * 52;
+                        // Zig DagNodeOutput is 56 bytes (active_lanes_mask at +52)
+                        const noff = nodesPtr + i * 56;
                         nodes.push({
                             hash_id: view.getUint32(noff, true),
                             x: view.getUint32(noff + 4, true),
                             y: view.getUint32(noff + 8, true),
                             color_idx: view.getUint32(noff + 12, true),
                             num_parents: view.getUint32(noff + 16, true),
-                            active_lanes_mask: view.getUint32(noff + 48, true),
+                            active_lanes_mask: view.getUint32(noff + 52, true),
                         });
                     }
 
@@ -8916,7 +8991,7 @@
                 else if (severity === 'WARNING') { tagColor = '#f59e0b'; bgBadge = 'rgba(245, 158, 11, 0.2)'; }
                 else if (severity === 'SUCCESS') { tagColor = '#10b981'; bgBadge = 'rgba(16, 185, 129, 0.2)'; }
 
-                div.innerHTML = `<span class="badge" style="background:${bgBadge}; color:${tagColor}; font-size:9px; padding:1px 4px; border-radius:3px; flex-shrink:0;">${tag}</span> <span style="color:#e4e4e7;">${text}</span>`;
+                div.innerHTML = `<span class="badge" style="background:${bgBadge}; color:${tagColor}; font-size:9px; padding:1px 4px; border-radius:3px; flex-shrink:0;">${escapeHtml(tag)}</span> <span style="color:#e4e4e7;">${escapeHtml(text)}</span>`;
                 eventsContainer.appendChild(div);
                 eventsContainer.scrollTop = eventsContainer.scrollHeight;
             }

@@ -438,8 +438,14 @@ impl CloudSettings {
             msgs_json.push(serde_json::json!({ "role": m.role, "content": m.content }));
         }
 
+        let raw_model = self.active_model.trim();
+        let stripped_model = if let Some(rest) = raw_model.strip_prefix("local/") {
+            rest.split_once('/').map(|(_, id)| id).unwrap_or(rest)
+        } else {
+            raw_model
+        };
         let body = serde_json::json!({
-            "model": self.active_model,
+            "model": stripped_model,
             "temperature": self.temperature,
             "messages": msgs_json
         });
@@ -485,18 +491,18 @@ impl CloudSettings {
         if p == "auto" || p.is_empty() {
             let (classified, _) = hgb_core::model_catalog::classify_model_provider(&self.active_model);
             match classified {
-                "anthropic" if self.anthropic_api_key.is_some() => return "anthropic".to_string(),
-                "openai" if self.openai_api_key.is_some() => return "openai".to_string(),
-                "gemini" if self.gemini_api_key.is_some() => return "gemini".to_string(),
-                "deepseek" if self.deepseek_api_key.is_some() => return "deepseek".to_string(),
-                "xai" if self.xai_api_key.is_some() => return "xai".to_string(),
-                "mistral" if self.mistral_api_key.is_some() => return "mistral".to_string(),
-                "groq" if self.groq_api_key.is_some() => return "groq".to_string(),
-                "openrouter" if self.openrouter_api_key.is_some() => return "openrouter".to_string(),
-                "nvidia" if self.nvidia_api_key.is_some() => return "nvidia".to_string(),
-                "codex" if Self::is_codex_authenticated() => return "codex".to_string(),
-                "copilot" if Self::is_copilot_authenticated() => return "copilot".to_string(),
-                "azure" if self.azure_api_key.is_some() => return "azure".to_string(),
+                "anthropic" => return "anthropic".to_string(),
+                "openai" => return "openai".to_string(),
+                "gemini" => return "gemini".to_string(),
+                "deepseek" => return "deepseek".to_string(),
+                "xai" => return "xai".to_string(),
+                "mistral" => return "mistral".to_string(),
+                "groq" => return "groq".to_string(),
+                "openrouter" => return "openrouter".to_string(),
+                "nvidia" => return "nvidia".to_string(),
+                "codex" => return "codex".to_string(),
+                "copilot" => return "copilot".to_string(),
+                "azure" => return "azure".to_string(),
                 "local-server" | "local_openai" => return "local_openai".to_string(),
                 "in-process" | "gguf" => return "in-process".to_string(),
                 "ollama" => return "ollama".to_string(),
@@ -837,14 +843,13 @@ impl CloudSettings {
             msgs_json.push(serde_json::json!({ "role": m.role, "content": m.content }));
         }
 
-        let model = if self.active_provider == "ollama" || !self.active_model.trim().is_empty() {
-            if self.active_model == "in-process-gguf" {
-                "qwen2.5-coder:1.5b"
-            } else {
-                self.active_model.as_str()
-            }
-        } else {
+        let raw_model = self.active_model.trim();
+        let model = if raw_model.is_empty() || raw_model == "in-process-gguf" {
             "qwen2.5-coder:1.5b"
+        } else if let Some(rest) = raw_model.strip_prefix("ollama/") {
+            rest
+        } else {
+            raw_model
         };
 
         let req = serde_json::json!({

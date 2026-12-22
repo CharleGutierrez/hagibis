@@ -163,7 +163,10 @@ impl DapEngine {
                     program
                 ));
             } else {
-                joined
+                return Err(format!(
+                    "DAP target binary '{}' does not exist",
+                    program
+                ));
             }
         };
 
@@ -265,6 +268,10 @@ impl DapEngine {
         if let Some(ref mut line) = session.current_line {
             *line += 1;
         }
+        let new_line = session.current_line.unwrap_or(1);
+        if let Some(frame) = session.frames.first_mut() {
+            frame.line = new_line;
+        }
 
         session.stop_reason = Some("step_into".to_string());
         self.get_status_from_inner(&session).await
@@ -273,6 +280,9 @@ impl DapEngine {
     /// Continue execution until next breakpoint or termination
     pub async fn continue_exec(&self) -> DapSessionStatus {
         let mut session = self.session_state.lock().await;
+        if session.state != DapExecutionState::Stopped {
+            return self.get_status_from_inner(&session).await;
+        }
         let all_bps = {
             let bps = self.breakpoints.lock().await;
             bps.values().flatten().cloned().collect::<Vec<_>>()
@@ -367,7 +377,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_dap_step_over_and_stop() {
-        let engine = DapEngine::new(PathBuf::from("/tmp/test_workspace"));
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("test_bin"), b"stub").unwrap();
+        let engine = DapEngine::new(tmp.path().to_path_buf());
         engine.toggle_breakpoint("src/lib.rs", 10).await;
 
         let status = engine.launch_target("test_bin", &[]).await.expect("launch");
@@ -376,9 +388,16 @@ mod tests {
 
         let stepped = engine.step_over().await;
         assert_eq!(stepped.current_line, Some(11));
+        assert_eq!(stepped.frames[0].line, 11);
+
+        let stepped_in = engine.step_into().await;
+        assert_eq!(stepped_in.current_line, Some(12));
+        assert_eq!(stepped_in.frames[0].line, 12);
 
         let stopped = engine.stop_session().await;
         assert_eq!(stopped.state, DapExecutionState::Idle);
+        let cont_idle = engine.continue_exec().await;
+        assert_eq!(cont_idle.state, DapExecutionState::Idle);
     }
 
     #[tokio::test]

@@ -966,8 +966,23 @@ Guidelines:
 
         let candidate = self.workspace_root.join(&normalized);
 
-        // Filesystem canonicalization check: verify target or existing ancestor resolves within workspace root
-        if candidate.exists() {
+        // Filesystem canonicalization check: inspect symlink_metadata FIRST so dangling symlinks cannot escape
+        if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+            if meta.file_type().is_symlink() {
+                let canonical_cand = candidate.canonicalize().map_err(|_| {
+                    format!(
+                        "Path traversal attempt detected: dangling symlink '{}' is forbidden",
+                        rel
+                    )
+                })?;
+                if !canonical_cand.starts_with(&canonical_root) {
+                    return Err(format!(
+                        "Path traversal attempt detected: path '{}' escapes workspace root via symlink",
+                        rel
+                    ));
+                }
+                return Ok(canonical_cand);
+            }
             let canonical_cand = candidate
                 .canonicalize()
                 .map_err(|e| format!("Failed to canonicalize path '{}': {}", candidate.display(), e))?;
@@ -977,11 +992,19 @@ Guidelines:
                     rel
                 ));
             }
-            Ok(candidate)
+            Ok(canonical_cand)
         } else {
-            // Target file does not exist yet; verify lowest existing ancestor directory
+            // Target file does not exist yet; verify no ancestor is a dangling symlink and lowest existing ancestor stays inside root
             let mut ancestor = candidate.as_path();
             while !ancestor.exists() {
+                if let Ok(meta) = std::fs::symlink_metadata(ancestor) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "Path traversal attempt detected: dangling symlink '{}' is forbidden",
+                            rel
+                        ));
+                    }
+                }
                 match ancestor.parent() {
                     Some(p) => ancestor = p,
                     None => break,
@@ -1224,5 +1247,24 @@ mod tests {
             !engine.is_auto_approve(),
             "denying a tool call with allow_all=true must NOT enable auto_approve"
         );
+    }
+
+    #[tokio::test]
+    async fn test_dangling_symlink_escape_blocked() {
+        let ws = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let target = outside.path().join("escaped.txt");
+        let link = ws.path().join("dangling_out");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let engine = AgentLoopEngine::new(ws.path().to_path_buf());
+        let call = ToolCall {
+            id: "c_sym".to_string(),
+            name: "file_write".to_string(),
+            arguments: serde_json::json!({ "path": "dangling_out", "content": "pwn" }),
+        };
+        let res = engine.execute_tool(&call).await;
+        assert!(res.is_error);
+        assert!(!target.exists(), "dangling symlink must NOT create file outside workspace");
     }
 }

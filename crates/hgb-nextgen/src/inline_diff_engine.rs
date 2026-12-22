@@ -229,38 +229,65 @@ impl InlineDiffEngine {
             b_idx = match_b + 1;
         }
 
-        // Remaining tail deletions
-        while a_idx < orig_lines.len() {
-            let old_l = orig_lines[a_idx];
-            diff_lines.push(InlineDiffLine {
-                kind: DiffOpKind::Deletion,
-                old_line_num: Some(a_idx + 1),
-                new_line_num: None,
-                content: old_l.to_string(),
-                spans: vec![InlineDiffSpan {
+        // Remaining tail lines: pair equal-length replacement blocks for intra-line spans
+        let tail_del_len = orig_lines.len().saturating_sub(a_idx);
+        let tail_ins_len = mod_lines.len().saturating_sub(b_idx);
+        if tail_del_len > 0 && tail_ins_len > 0 && tail_del_len == tail_ins_len {
+            for k in 0..tail_del_len {
+                let old_l = orig_lines[a_idx + k];
+                let new_l = mod_lines[b_idx + k];
+                let (del_spans, ins_spans) = compute_intra_line_spans(old_l, new_l);
+                diff_lines.push(InlineDiffLine {
                     kind: DiffOpKind::Deletion,
-                    text: old_l.to_string(),
-                }],
-            });
-            deleted_count += 1;
-            a_idx += 1;
-        }
-
-        // Remaining tail insertions
-        while b_idx < mod_lines.len() {
-            let new_l = mod_lines[b_idx];
-            diff_lines.push(InlineDiffLine {
-                kind: DiffOpKind::Insertion,
-                old_line_num: None,
-                new_line_num: Some(b_idx + 1),
-                content: new_l.to_string(),
-                spans: vec![InlineDiffSpan {
+                    old_line_num: Some(a_idx + k + 1),
+                    new_line_num: None,
+                    content: old_l.to_string(),
+                    spans: del_spans,
+                });
+                deleted_count += 1;
+                diff_lines.push(InlineDiffLine {
                     kind: DiffOpKind::Insertion,
-                    text: new_l.to_string(),
-                }],
-            });
-            added_count += 1;
-            b_idx += 1;
+                    old_line_num: None,
+                    new_line_num: Some(b_idx + k + 1),
+                    content: new_l.to_string(),
+                    spans: ins_spans,
+                });
+                added_count += 1;
+            }
+        } else {
+            // Remaining tail deletions
+            while a_idx < orig_lines.len() {
+                let old_l = orig_lines[a_idx];
+                diff_lines.push(InlineDiffLine {
+                    kind: DiffOpKind::Deletion,
+                    old_line_num: Some(a_idx + 1),
+                    new_line_num: None,
+                    content: old_l.to_string(),
+                    spans: vec![InlineDiffSpan {
+                        kind: DiffOpKind::Deletion,
+                        text: old_l.to_string(),
+                    }],
+                });
+                deleted_count += 1;
+                a_idx += 1;
+            }
+
+            // Remaining tail insertions
+            while b_idx < mod_lines.len() {
+                let new_l = mod_lines[b_idx];
+                diff_lines.push(InlineDiffLine {
+                    kind: DiffOpKind::Insertion,
+                    old_line_num: None,
+                    new_line_num: Some(b_idx + 1),
+                    content: new_l.to_string(),
+                    spans: vec![InlineDiffSpan {
+                        kind: DiffOpKind::Insertion,
+                        text: new_l.to_string(),
+                    }],
+                });
+                added_count += 1;
+                b_idx += 1;
+            }
         }
 
         let elapsed_us = t0.elapsed().as_micros() as u64;
@@ -422,16 +449,29 @@ fn hash_str(s: &str) -> u64 {
 
 
 
-/// Compute character-level intra-line difference spans via native Zig Myers character kernel
+/// Compute character-level intra-line difference spans using Unicode scalar codepoints
+/// (avoids UTF-8 byte-index vs char-index corruption on accented chars, emoji, and CJK).
 fn compute_intra_line_spans(old_line: &str, new_line: &str) -> (Vec<InlineDiffSpan>, Vec<InlineDiffSpan>) {
-    let items = hgb_core::zig_accelerate::inline_diff_chars(old_line, new_line);
+    let old_chars: Vec<char> = old_line.chars().collect();
+    let new_chars: Vec<char> = new_line.chars().collect();
     let mut del_spans = Vec::new();
     let mut ins_spans = Vec::new();
 
-    let old_chars: Vec<char> = old_line.chars().collect();
-    let new_chars: Vec<char> = new_line.chars().collect();
+    if old_chars.len() + new_chars.len() > 512 {
+        if !old_line.is_empty() {
+            del_spans.push(InlineDiffSpan { kind: DiffOpKind::Deletion, text: old_line.to_string() });
+        }
+        if !new_line.is_empty() {
+            ins_spans.push(InlineDiffSpan { kind: DiffOpKind::Insertion, text: new_line.to_string() });
+        }
+        return (del_spans, ins_spans);
+    }
 
-    for item in items {
+    let old_u64: Vec<u64> = old_chars.iter().map(|c| *c as u64).collect();
+    let new_u64: Vec<u64> = new_chars.iter().map(|c| *c as u64).collect();
+    let edits = hgb_core::zig_accelerate::inline_diff_ses(&old_u64, &new_u64);
+
+    for item in edits {
         match item.op {
             hgb_core::zig_accelerate::InlineEditOp::Equal => {
                 if let Some(&ch) = old_chars.get(item.a_idx) {
@@ -539,5 +579,20 @@ mod tests {
         assert!(out.ends_with('…'));
         let short = truncate_pad("🦀", 5);
         assert_eq!(short.chars().count(), 5);
+    }
+
+    #[test]
+    fn test_utf8_intra_line_and_single_line_diff() {
+        let (lines, _) = InlineDiffEngine::compute_inline_diff("café old value", "café new value");
+        assert_eq!(lines.len(), 2);
+        let ins_text: String = lines[1].spans.iter().map(|s| s.text.as_str()).collect();
+        let del_text: String = lines[0].spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(del_text, "café old value");
+        assert_eq!(ins_text, "café new value");
+
+        let (cjk, _) = InlineDiffEngine::compute_inline_diff("日本語のテスト旧", "日本語のテスト新");
+        let cjk_ins: String = cjk[1].spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(cjk_ins, "日本語のテスト新");
+        assert!(cjk[1].spans.iter().any(|s| s.kind == DiffOpKind::Insertion));
     }
 }
