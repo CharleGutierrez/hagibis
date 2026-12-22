@@ -783,8 +783,9 @@ impl VisualIdeServer {
                 || octets[0] >= 240
                 || ipv4.is_broadcast()
                 || ipv4.is_unspecified()
-                // Shared address space CGNAT (100.64.0.0/10)
+                // Shared address space CGNAT (100.64.0.0/10) & IETF Protocol Assignments (192.0.0.0/24)
                 || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
             }
             std::net::IpAddr::V6(ipv6) => {
                 let segs = ipv6.segments();
@@ -798,11 +799,15 @@ impl VisualIdeServer {
                 || ((segs[0] & 0xffc0) == 0xfe80)
                 // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
                 || (segs[0] == 0x0064 && segs[1] == 0xff9b && ((segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0) || segs[2] == 0x0001))
+                // Discard-only (100::/64) and Site-local (fec0::/10)
+                || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+                || ((segs[0] & 0xffc0) == 0xfec0)
                 // 6to4 (2002::/16) and Teredo (2001:0000::/32)
                 || segs[0] == 0x2002
                 || (segs[0] == 0x2001 && segs[1] == 0x0000)
-                // IPv4-compatible IPv6 (::w.x.y.z)
+                // IPv4-translated IPv6 (::ffff:0:w.x.y.z)
                 || (segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0)
+                || (segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0xffff && segs[5] == 0)
                 // IPv4-mapped IPv6
                 || if let Some(ipv4) = ipv6.to_ipv4_mapped() {
                     Self::is_restricted_ssrf_ip(std::net::IpAddr::V4(ipv4))
@@ -822,11 +827,11 @@ impl VisualIdeServer {
         }
         match parsed.host_str() {
             Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1") => {
-                if let Some(port) = parsed.port() {
-                    port == server_port || server_port == 0
-                } else {
-                    true
+                if server_port == 0 {
+                    return true;
                 }
+                let effective_port = parsed.port_or_known_default().unwrap_or(0);
+                effective_port == server_port
             }
             _ => false,
         }
@@ -1205,15 +1210,35 @@ impl VisualIdeServer {
                 ))
             }
         } else {
-            // Check for dangling symlinks along any prefix and verify canonical ancestor stays inside workspace_root
+            // Iteratively follow multi-hop dangling symlinks (up to 40 hops, detecting cycles)
+            // so chains like hop1 -> hop2 -> /outside/pwn.txt are ALWAYS rejected with 403.
+            const MAX_SYMLOOP_HOPS: usize = 40;
             let mut ancestor = normalized.clone();
             let mut sub_parts = Vec::new();
             while !ancestor.exists() {
                 if let Ok(meta) = std::fs::symlink_metadata(&ancestor) {
                     if meta.file_type().is_symlink() {
-                        if let Ok(link_target) = std::fs::read_link(&ancestor) {
+                        let mut cur = ancestor.clone();
+                        let mut visited = std::collections::HashSet::new();
+                        for hop in 0..=MAX_SYMLOOP_HOPS {
+                            if hop == MAX_SYMLOOP_HOPS || !visited.insert(cur.clone()) {
+                                return Err(format!(
+                                    "Path traversal forbidden: symlink loop or excessive hops at {:?}",
+                                    ancestor
+                                ));
+                            }
+                            let cur_meta = match std::fs::symlink_metadata(&cur) {
+                                Ok(m) => m,
+                                Err(_) => break,
+                            };
+                            if !cur_meta.file_type().is_symlink() {
+                                break;
+                            }
+                            let link_target = std::fs::read_link(&cur).map_err(|_| {
+                                format!("Path traversal forbidden: unreadable symlink {:?}", cur)
+                            })?;
                             let resolved_link = if link_target.is_relative() {
-                                ancestor.parent().unwrap_or(&canonical_root).join(link_target)
+                                cur.parent().unwrap_or(&canonical_root).join(link_target)
                             } else {
                                 link_target
                             };
@@ -1233,11 +1258,7 @@ impl VisualIdeServer {
                                     ancestor, canonical_root
                                 ));
                             }
-                        } else {
-                            return Err(format!(
-                                "Path traversal forbidden: unreadable symlink {:?}",
-                                ancestor
-                            ));
+                            cur = norm_link;
                         }
                     }
                 }
@@ -1691,28 +1712,42 @@ impl VisualIdeServer {
                         }
                     }
                     Some('P') => {
-                        // DCS sequence: ESC P ... ESC \
+                        // DCS sequence: ESC P ... ESC \ (flush body without ESC P if unclosed at EOF)
                         chars.next(); // consume 'P'
+                        let mut buf = String::new();
+                        let mut closed = false;
                         while let Some(next_c) = chars.next() {
                             if next_c == '\x1b' && chars.peek() == Some(&'\\') {
                                 chars.next();
+                                closed = true;
                                 break;
                             }
+                            buf.push(next_c);
+                        }
+                        if !closed {
+                            out.push_str(&buf);
                         }
                     }
                     Some('_') | Some('^') => {
                         // APC / PM sequence: ESC _ ... ESC \ or ESC ^ ... ESC \
                         chars.next();
+                        let mut buf = String::new();
+                        let mut closed = false;
                         while let Some(next_c) = chars.next() {
                             if next_c == '\x1b' && chars.peek() == Some(&'\\') {
                                 chars.next();
+                                closed = true;
                                 break;
                             }
+                            buf.push(next_c);
+                        }
+                        if !closed {
+                            out.push_str(&buf);
                         }
                     }
                     Some('[') => {
                         // CSI sequence: ESC [ ... final_byte
-                        // Strip dangerous terminal interrogation sequences (e.g. 6n, c, R)
+                        // Strip dangerous terminal interrogation sequences (e.g. 6n, c, R, t)
                         let mut csi_seq = String::from("\x1b[");
                         chars.next(); // consume '['
                         let mut is_unsafe_csi = false;
@@ -1720,7 +1755,7 @@ impl VisualIdeServer {
                             chars.next();
                             csi_seq.push(next_c);
                             if next_c >= '@' && next_c <= '~' {
-                                if next_c == 'n' || next_c == 'c' || next_c == 'R' {
+                                if next_c == 'n' || next_c == 'c' || next_c == 'R' || next_c == 't' {
                                     is_unsafe_csi = true;
                                 }
                                 break;
@@ -1863,16 +1898,36 @@ impl VisualIdeServer {
             content: prompt.clone(),
         }];
 
-        let mut replacement = cloud
+        let mut replacement = match cloud
             .dispatch_chat(&msgs, Some("You are an expert code editor. Output ONLY replacement code."))
             .await
-            .unwrap_or_default();
+        {
+            Ok(txt) => txt,
+            Err(e) => {
+                if !matches!(cloud.active_provider.as_str(), "ollama" | "in-process" | "auto") {
+                    return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({
+                        "error": e,
+                        "provider": cloud.active_provider,
+                        "model": cloud.active_model
+                    }))).into_response();
+                }
+                String::new()
+            }
+        };
 
         if replacement.is_empty() {
             let ollama_base = resolved_ollama_base(&cloud);
             let client = reqwest::Client::new();
+            let raw_m = cloud.active_model.trim();
+            let fb_model = if raw_m.is_empty() || raw_m == "in-process-gguf" {
+                "qwen2.5-coder:1.5b"
+            } else if let Some(rest) = raw_m.strip_prefix("ollama/") {
+                rest
+            } else {
+                raw_m
+            };
             let ollama_req = serde_json::json!({
-                "model": if !cloud.active_model.is_empty() { &cloud.active_model } else { "qwen2.5-coder:1.5b" },
+                "model": fb_model,
                 "prompt": prompt,
                 "stream": false
             });
@@ -1942,14 +1997,36 @@ impl VisualIdeServer {
                 role: "user".to_string(),
                 content: file_prompt.clone(),
             }];
-            let mut modif = cloud
+            let mut modif = match cloud
                 .dispatch_chat(&msgs, Some("You are Hagibis Composer. Output ONLY updated code in markdown fences."))
                 .await
-                .unwrap_or_default();
+            {
+                Ok(txt) => txt,
+                Err(e) => {
+                    if !matches!(cloud.active_provider.as_str(), "ollama" | "in-process" | "auto") {
+                        return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({
+                            "error": e,
+                            "provider": cloud.active_provider,
+                            "model": cloud.active_model
+                        }))).into_response();
+                    }
+                    String::new()
+                }
+            };
 
             if modif.is_empty() {
+                let fb_model = {
+                    let raw_m = active_model.trim();
+                    if raw_m.is_empty() || raw_m == "in-process-gguf" {
+                        "qwen2.5-coder:1.5b"
+                    } else if let Some(rest) = raw_m.strip_prefix("ollama/") {
+                        rest
+                    } else {
+                        raw_m
+                    }
+                };
                 let fb_req = serde_json::json!({
-                    "model": &active_model,
+                    "model": fb_model,
                     "prompt": file_prompt,
                     "stream": false
                 });
@@ -2456,6 +2533,8 @@ impl VisualIdeServer {
         }
         if let Some(local_url) = cloud.local_openai_base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let local_id = "local/openai/default";
+            let local_configured = cloud.local_openai_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+                || (local_url != "http://127.0.0.1:8080/v1" && local_url != "http://localhost:8080/v1");
             if seen.insert(local_id.to_string()) {
                 list.push(serde_json::json!({
                     "id": local_id,
@@ -2463,7 +2542,7 @@ impl VisualIdeServer {
                     "provider": "Local OpenAI-Compatible",
                     "provider_id": "local_openai",
                     "is_local": true,
-                    "is_available": true,
+                    "is_available": local_configured,
                     "context_window": 32768,
                     "tier": "local",
                 }));
@@ -3823,6 +3902,18 @@ impl VisualIdeServer {
             };
             let existing_norm = existing_url.unwrap_or("").trim().trim_end_matches('/');
             let new_norm = url.trim_end_matches('/');
+            let matches_default_azure = prov == "azure"
+                && test_settings.azure_base_url.is_none()
+                && test_settings
+                    .azure_resource
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    .map(|r| {
+                        let expected_prefix = format!("https://{}.openai.azure.com/", r);
+                        new_norm.starts_with(&expected_prefix)
+                    })
+                    .unwrap_or(false);
             let has_stored_key = match prov.as_str() {
                 "anthropic" => test_settings.anthropic_api_key.is_some(),
                 "openai" => test_settings.openai_api_key.is_some(),
@@ -3837,7 +3928,7 @@ impl VisualIdeServer {
                 "local_openai" => test_settings.local_openai_api_key.is_some(),
                 _ => false,
             };
-            if new_norm != existing_norm && has_stored_key && !supplied_fresh_key {
+            if new_norm != existing_norm && !matches_default_azure && has_stored_key && !supplied_fresh_key {
                 let msg = "Refusing to send stored API key to a modified base URL. Supply an explicit API key to test a custom endpoint.";
                 return (
                     StatusCode::BAD_REQUEST,
@@ -4254,13 +4345,18 @@ impl VisualIdeServer {
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 let ok = out.status.success();
+                let combined = format!("{}{}", stdout, stderr);
+                let mut obj = serde_json::json!({
+                    "success": ok,
+                    "branch": branch,
+                    "output": combined
+                });
+                if !ok {
+                    obj["error"] = serde_json::json!(combined.trim());
+                }
                 (
                     if ok { StatusCode::OK } else { StatusCode::BAD_REQUEST },
-                    Json(serde_json::json!({
-                        "success": ok,
-                        "branch": branch,
-                        "output": format!("{}{}", stdout, stderr)
-                    })),
+                    Json(obj),
                 ).into_response()
             }
             Err(e) => (
@@ -4398,10 +4494,10 @@ impl VisualIdeServer {
                 saw_sep = false;
                 current_block.clear();
                 incoming_block.clear();
-            } else if in_conflict && line.starts_with("|||||||") {
+            } else if in_conflict && !saw_sep && line.starts_with("|||||||") {
                 in_base = true;
                 in_incoming = false;
-            } else if in_conflict && line.starts_with("=======") {
+            } else if in_conflict && line.trim_end() == "=======" {
                 if saw_sep {
                     return (
                         StatusCode::BAD_REQUEST,
@@ -4504,7 +4600,11 @@ impl VisualIdeServer {
         } else {
             std::time::SystemTime::now()
         };
-        let force_refresh = force_refresh || !has_cargo;
+        let has_non_cargo = workspace_root.join("package.json").exists()
+            || workspace_root.join("build.zig").exists()
+            || workspace_root.join("pyproject.toml").exists()
+            || workspace_root.join("pytest.ini").exists();
+        let force_refresh = force_refresh || !has_cargo || has_non_cargo;
 
         // Helper: detect primary workspace test framework instead of hardcoding "cargo"
         fn detect_workspace_framework(root: &Path, tests: &[TestCaseItem]) -> &'static str {
@@ -4921,6 +5021,32 @@ impl VisualIdeServer {
                                 line: None,
                             });
                         }
+                    } else if let Some(rest) = trimmed.strip_prefix("ℹ pass ") {
+                        if let Ok(n) = rest.trim().parse::<u32>() { passed = passed.max(n); }
+                    } else if let Some(rest) = trimmed.strip_prefix("ℹ fail ") {
+                        if let Ok(n) = rest.trim().parse::<u32>() { failed = failed.max(n); }
+                    } else if let Some(rest) = trimmed.strip_prefix("ℹ skipped ") {
+                        if let Ok(n) = rest.trim().parse::<u32>() { ignored = ignored.max(n); }
+                    } else if let Some(rest) = trimmed.strip_prefix("✖ ") {
+                        let name = rest.split(" (").next().unwrap_or(rest).trim();
+                        if !name.is_empty() && name != "failing tests:" {
+                            failures.push(TestFailureItem {
+                                test_id: name.to_string(),
+                                message: "Node test failure".to_string(),
+                                file: None,
+                                line: None,
+                            });
+                        }
+                    } else if (trimmed.contains(" passed") || trimmed.contains(" failed")) && trimmed.starts_with(|c: char| c.is_ascii_digit()) && !trimmed.starts_with("test ") {
+                        // pytest summary e.g. "2 passed, 1 failed in 0.12s"
+                        for part in trimmed.split(',') {
+                            let p = part.trim();
+                            if p.contains("passed") {
+                                if let Some(n) = p.split_whitespace().next().and_then(|s| s.parse::<u32>().ok()) { passed = passed.max(n); }
+                            } else if p.contains("failed") {
+                                if let Some(n) = p.split_whitespace().next().and_then(|s| s.parse::<u32>().ok()) { failed = failed.max(n); }
+                            }
+                        }
                     }
                 }
 
@@ -5020,7 +5146,7 @@ impl VisualIdeServer {
 
     async fn handle_git_history(State(state): State<Arc<Self>>) -> impl IntoResponse {
         let output = tokio::process::Command::new("git")
-            .args(["log", "-n", "40", "--graph", "--format=format:GIT_SEP%H|%h|%p|%an|%ae|%ar|%d|%s"])
+            .args(["log", "-n", "40", "--graph", "--format=format:GIT_SEP%H|%h|%P|%an|%ae|%ar|%d|%s"])
             .current_dir(&state.workspace_root)
             .output()
             .await;
@@ -6205,5 +6331,47 @@ mod tests {
             .collect();
         assert!(names.contains(&"fn_alpha"), "got {:?}", names);
         assert!(names.contains(&"async_beta"), "got {:?}", names);
+    }
+
+    #[tokio::test]
+    async fn test_two_hop_dangling_symlink_and_conflict_incoming_pipes() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let esc = outside.path().join("pwn.txt");
+        let hop2 = ws.path().join("hop2");
+        let hop1 = ws.path().join("hop1");
+        std::os::unix::fs::symlink(&esc, &hop2).unwrap();
+        std::os::unix::fs::symlink(&hop2, &hop1).unwrap();
+
+        let server = Arc::new(VisualIdeServer::new(4173, ws.path().to_path_buf()));
+        assert!(server.verify_contained_path(Path::new("hop1")).is_err());
+
+        // Portless origin must not bypass non-default port
+        assert!(!VisualIdeServer::is_allowed_origin("http://127.0.0.1", 4173));
+        assert!(!VisualIdeServer::is_allowed_origin("http://localhost", 4173));
+        assert!(VisualIdeServer::is_allowed_origin("http://127.0.0.1:4173", 4173));
+
+        // New SSRF vectors blocked
+        assert!(VisualIdeServer::is_restricted_ssrf_ip("::ffff:0:127.0.0.1".parse().unwrap()));
+        assert!(VisualIdeServer::is_restricted_ssrf_ip("64:ff9b:1::1".parse().unwrap()));
+        assert!(VisualIdeServer::is_restricted_ssrf_ip("fec0::1".parse().unwrap()));
+        assert!(VisualIdeServer::is_restricted_ssrf_ip("100::1".parse().unwrap()));
+
+        // Conflict incoming block containing ||||||| and ================ must survive verbatim
+        let cf = ws.path().join("incoming.txt");
+        std::fs::write(
+            &cf,
+            "<<<<<<< HEAD\nours\n=======\nline1\n||||||| divider\n================\nline2_survives\n>>>>>>> side\n",
+        ).unwrap();
+        let resp = VisualIdeServer::handle_git_conflicts_resolve(
+            State(server),
+            Json(GitConflictResolveReq {
+                path: "incoming.txt".to_string(),
+                resolution: "incoming".to_string(),
+            }),
+        ).await.into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let got = std::fs::read_to_string(&cf).unwrap();
+        assert_eq!(got, "line1\n||||||| divider\n================\nline2_survives\n");
     }
 }

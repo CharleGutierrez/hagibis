@@ -395,10 +395,16 @@ impl IdeAgentEngine {
                 let mut cur = joined.clone();
                 let mut tail = Vec::new();
                 while !cur.exists() {
+                    if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                        if meta.file_type().is_symlink() {
+                            return Err(format!("Refusing to traverse dangling symlink: {}", f));
+                        }
+                    }
                     if let Some(name) = cur.file_name() {
                         tail.push(name.to_os_string());
                     }
                     if let Some(parent) = cur.parent() {
+                        if parent == cur { break; }
                         cur = parent.to_path_buf();
                     } else {
                         break;
@@ -442,6 +448,7 @@ impl IdeAgentEngine {
         let files = safe_files;
 
         let mut success = false;
+        let mut any_model_output = false;
         let mut last_error_log = String::new();
 
         for iter in 1..=max_iters {
@@ -523,6 +530,7 @@ impl IdeAgentEngine {
                 }
 
                 let clean = if code.contains("```") {
+                    any_model_output = true;
                     let parts: Vec<&str> = code.split("```").collect();
                     if parts.len() >= 2 {
                         let inner = parts[1];
@@ -541,6 +549,7 @@ impl IdeAgentEngine {
                         code
                     }
                 } else if !code.is_empty() {
+                    any_model_output = true;
                     code
                 } else {
                     plan.original_content.clone()
@@ -617,7 +626,9 @@ impl IdeAgentEngine {
             final_diffs.push(plan.clone());
         }
 
-        let final_status = if success {
+        let final_status = if !any_model_output {
+            "model_unavailable".to_string()
+        } else if success {
             "verified_success".to_string()
         } else {
             "max_iterations_reached".to_string()
@@ -746,8 +757,10 @@ impl IdeAgentEngine {
         let _ = stdin.flush().await;
         drop(stdin);
 
-        // 4. Await tools/call response
+        // 4. Await tools/call response while preserving non-JSON stdout emitted before timeout
         let timeout_call = std::time::Duration::from_secs(10);
+        let collected_stdout = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let collected_ref = collected_stdout.clone();
         let read_call_fut = async {
             while let Ok(Some(line)) = reader.next_line().await {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
@@ -765,6 +778,8 @@ impl IdeAgentEngine {
                             });
                         }
                     }
+                } else {
+                    collected_ref.lock().await.push(line);
                 }
             }
             Err("EOF reached without valid tool response".to_string())
@@ -773,50 +788,25 @@ impl IdeAgentEngine {
         match tokio::time::timeout(timeout_call, read_call_fut).await {
             Ok(Ok(res)) => Ok(res),
             _ => {
-                // Ensure orphaned grandchild processes in the process group are terminated on timeout
+                // Forcefully kill entire process group (and direct PID) synchronously on timeout
                 #[cfg(unix)]
                 if let Some(pid) = child.id() {
-                    let _ = tokio::process::Command::new("kill")
-                        .args(["-9", &format!("-{}", pid)])
-                        .output()
-                        .await;
+                    let _ = std::process::Command::new("kill")
+                        .args(["-KILL", &format!("-{}", pid)])
+                        .status();
                 }
                 let _ = child.kill().await;
-                let out = match tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    child.wait_with_output(),
-                ).await {
-                    Ok(Ok(o)) => o,
-                    _ => return Err("MCP tool call timed out".to_string()),
-                };
-                let stdout_str = String::from_utf8_lossy(&out.stdout).to_string();
-                let stderr_str = String::from_utf8_lossy(&out.stderr).to_string();
-                for line in stdout_str.lines() {
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
-                        if val.get("result").is_some() {
-                            return Ok(McpToolCallResponse {
-                                result: val["result"].clone(),
-                                is_error: false,
-                            });
-                        } else if val.get("error").is_some() {
-                            return Ok(McpToolCallResponse {
-                                result: val["error"].clone(),
-                                is_error: true,
-                            });
-                        }
-                    }
-                }
-                if !stdout_str.is_empty() {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    child.wait(),
+                ).await;
+                let captured = collected_stdout.lock().await.join("\n");
+                if !captured.is_empty() {
                     Ok(McpToolCallResponse {
                         result: serde_json::json!({
                             "error": format!("MCP tool '{}' timed out without valid JSON-RPC response", tool_name),
-                            "stdout": stdout_str
+                            "stdout": captured
                         }),
-                        is_error: true,
-                    })
-                } else if !stderr_str.is_empty() {
-                    Ok(McpToolCallResponse {
-                        result: serde_json::json!({ "error": stderr_str }),
                         is_error: true,
                     })
                 } else {

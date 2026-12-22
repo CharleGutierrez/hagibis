@@ -521,7 +521,7 @@
                 width: min(280px, calc(100vw - var(--activity-width) - 12px)) !important;
                 z-index: 250;
                 box-shadow: 8px 0 28px rgba(0, 0, 0, 0.78);
-                transform: translateX(-110%);
+                transform: translateX(-125%);
                 visibility: hidden;
                 pointer-events: none;
                 transition: transform 0.18s ease, visibility 0.18s ease;
@@ -843,7 +843,9 @@
         }
 
         /* Phase 2: Problems & Diagnostics Drawer */
-        .drawer-tabs { display: flex; align-items: center; background: #141416; border-bottom: 1px solid var(--border-color); }
+        .drawer-tabs { display: flex; align-items: center; background: #141416; border-bottom: 1px solid var(--border-color); overflow-x: auto; white-space: nowrap; scrollbar-width: none; }
+        .drawer-tabs::-webkit-scrollbar { display: none; }
+        .drawer-tabs > * { flex-shrink: 0; }
         .drawer-tab { padding: 6px 14px; font-size: 11px; font-weight: 600; color: #a1a1aa; cursor: pointer; border-bottom: 2px solid transparent; }
         .drawer-tab.active { color: #fff; border-bottom-color: var(--accent-cyan); background: #18181b; }
         .problems-list { flex: 1; overflow-y: auto; padding: 6px 12px; font-family: "JetBrains Mono", monospace; font-size: 12px; }
@@ -1814,7 +1816,7 @@
 
             <!-- Bottom Multi-Tab Drawer (Terminal & Diagnostics) -->
             <div class="terminal-panel" id="terminal-drawer">
-                <div class="drawer-tabs" ondblclick="toggleMaximizeTerminal()">
+                <div class="drawer-tabs" ondblclick="if (event.target === event.currentTarget) toggleMaximizeTerminal()">
                     <div class="drawer-tab active" id="tab-term-btn" onclick="switchDrawerTab('term')"><i class="fa fa-terminal"></i> Terminal</div>
                     <div id="term-sessions-tabs" style="display:flex; align-items:center; gap:4px; margin-left:4px;"></div>
                     <button class="btn" style="padding:1px 6px; font-size:10px; margin-left:3px;" onclick="createNewTerminalTab()" title="New PTY Terminal Session"><i class="fa fa-plus"></i></button>
@@ -1831,9 +1833,7 @@
                     </div>
                 </div>
                 <div id="drawer-term-content" style="display:flex; flex-direction:column; flex:1; height:calc(100% - 28px); min-height:0; position:relative; overflow:hidden;">
-                    <div id="xterm-sessions-wrapper" style="flex:1; width:100%; height:100%; min-height:0; background:#09090b; position:relative; overflow:hidden;">
-                        <div id="xterm-container" style="width:100%; height:100%; min-height:0; padding:4px 6px; overflow:hidden;"></div>
-                    </div>
+                    <div id="xterm-sessions-wrapper" style="flex:1; width:100%; height:100%; min-height:0; background:#09090b; position:relative; overflow:hidden;"></div>
                     <div class="terminal-output" id="terminal-output" style="display:none;">// Terminal Ready. Enter bash command below.</div>
                     <div class="terminal-input-row" style="background:#141416; border-top:1px solid #27272a;">
                         <span class="term-prompt" style="color:#06b6d4; font-weight:700;">PTY $</span>
@@ -1863,8 +1863,8 @@
                     </select>
                 </div>
                 <div style="display:flex; align-items:center; gap:4px;">
-                    <button class="btn" style="padding:2px 6px; font-size:10px;" onclick="createNewChatSession()" title="New Thread"><i class="fa fa-plus"></i></button>
-                    <button class="btn" style="padding:2px 6px; font-size:10px; color:#ef4444;" onclick="deleteCurrentChatSession()" title="Delete Thread"><i class="fa fa-trash"></i></button>
+                    <button class="btn" style="padding:2px 6px; font-size:10px;" aria-label="New Thread" onclick="createNewChatSession()" title="New Thread"><i class="fa fa-plus"></i></button>
+                    <button class="btn" style="padding:2px 6px; font-size:10px; color:#ef4444;" aria-label="Delete Thread" onclick="deleteCurrentChatSession()" title="Delete Thread"><i class="fa fa-trash"></i></button>
                     <span style="font-size:10px; color:#10b981;" id="model-badge">dynabook-coder</span>
                 </div>
             </div>
@@ -2170,7 +2170,7 @@
                         <div class="settings-group">
                             <label class="settings-label">Anthropic API Key</label>
                             <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
-                                <input type="password" id="cfg-anthropic-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="sk-ant-api03-...">
+                                <input type="password" id="cfg-anthropic-key" autocomplete="new-password" class="settings-input" style="flex:1; min-width:0;" placeholder="sk-ant-api03-...">
                                 <button class="btn" type="button" aria-label="Toggle API key visibility" title="Show/Hide API key" onclick="togglePasswordVisibility('cfg-anthropic-key')"><i class="fa fa-eye"></i></button>
                             </form>
                             <span style="font-size:11px; color:#71717a;">Keys are stored locally in ~/.hgb/credentials.json (0600 file / 0700 dir permissions, plaintext JSON).</span>
@@ -2194,7 +2194,7 @@
                         <div class="settings-group">
                             <label class="settings-label">OpenAI API Key</label>
                             <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
-                                <input type="password" id="cfg-openai-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="sk-proj-...">
+                                <input type="password" id="cfg-openai-key" autocomplete="new-password" class="settings-input" style="flex:1; min-width:0;" placeholder="sk-proj-...">
                                 <button class="btn" type="button" aria-label="Toggle API key visibility" title="Show/Hide API key" onclick="togglePasswordVisibility('cfg-openai-key')"><i class="fa fa-eye"></i></button>
                             </form>
                         </div>
@@ -2217,7 +2217,7 @@
                         <div class="settings-group">
                             <label class="settings-label">Gemini API Key</label>
                             <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
-                                <input type="password" id="cfg-gemini-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="AIzaSy...">
+                                <input type="password" id="cfg-gemini-key" autocomplete="new-password" class="settings-input" style="flex:1; min-width:0;" placeholder="AIzaSy...">
                                 <button class="btn" type="button" aria-label="Toggle API key visibility" title="Show/Hide API key" onclick="togglePasswordVisibility('cfg-gemini-key')"><i class="fa fa-eye"></i></button>
                             </form>
                         </div>
@@ -2240,7 +2240,7 @@
                         <div class="settings-group">
                             <label class="settings-label">DeepSeek API Key</label>
                             <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
-                                <input type="password" id="cfg-deepseek-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="sk-...">
+                                <input type="password" id="cfg-deepseek-key" autocomplete="new-password" class="settings-input" style="flex:1; min-width:0;" placeholder="sk-...">
                                 <button class="btn" type="button" aria-label="Toggle API key visibility" title="Show/Hide API key" onclick="togglePasswordVisibility('cfg-deepseek-key')"><i class="fa fa-eye"></i></button>
                             </form>
                         </div>
@@ -2263,7 +2263,7 @@
                         <div class="settings-group">
                             <label class="settings-label">xAI API Key</label>
                             <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
-                                <input type="password" id="cfg-xai-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="xai-...">
+                                <input type="password" id="cfg-xai-key" autocomplete="new-password" class="settings-input" style="flex:1; min-width:0;" placeholder="xai-...">
                                 <button class="btn" type="button" aria-label="Toggle API key visibility" title="Show/Hide API key" onclick="togglePasswordVisibility('cfg-xai-key')"><i class="fa fa-eye"></i></button>
                             </form>
                         </div>
@@ -2286,7 +2286,7 @@
                         <div class="settings-group">
                             <label class="settings-label">Mistral API Key</label>
                             <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
-                                <input type="password" id="cfg-mistral-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="...">
+                                <input type="password" id="cfg-mistral-key" autocomplete="new-password" class="settings-input" style="flex:1; min-width:0;" placeholder="...">
                                 <button class="btn" type="button" aria-label="Toggle API key visibility" title="Show/Hide API key" onclick="togglePasswordVisibility('cfg-mistral-key')"><i class="fa fa-eye"></i></button>
                             </form>
                         </div>
@@ -2309,7 +2309,7 @@
                         <div class="settings-group">
                             <label class="settings-label">Groq API Key</label>
                             <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
-                                <input type="password" id="cfg-groq-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="gsk_...">
+                                <input type="password" id="cfg-groq-key" autocomplete="new-password" class="settings-input" style="flex:1; min-width:0;" placeholder="gsk_...">
                                 <button class="btn" type="button" aria-label="Toggle API key visibility" title="Show/Hide API key" onclick="togglePasswordVisibility('cfg-groq-key')"><i class="fa fa-eye"></i></button>
                             </form>
                         </div>
@@ -2332,7 +2332,7 @@
                         <div class="settings-group">
                             <label class="settings-label">OpenRouter API Key</label>
                             <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
-                                <input type="password" id="cfg-openrouter-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="sk-or-v1-...">
+                                <input type="password" id="cfg-openrouter-key" autocomplete="new-password" class="settings-input" style="flex:1; min-width:0;" placeholder="sk-or-v1-...">
                                 <button class="btn" type="button" aria-label="Toggle API key visibility" title="Show/Hide API key" onclick="togglePasswordVisibility('cfg-openrouter-key')"><i class="fa fa-eye"></i></button>
                             </form>
                         </div>
@@ -2355,7 +2355,7 @@
                         <div class="settings-group">
                             <label class="settings-label">NVIDIA API Key</label>
                             <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
-                                <input type="password" id="cfg-nvidia-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="nvapi-...">
+                                <input type="password" id="cfg-nvidia-key" autocomplete="new-password" class="settings-input" style="flex:1; min-width:0;" placeholder="nvapi-...">
                                 <button class="btn" type="button" aria-label="Toggle API key visibility" title="Show/Hide API key" onclick="togglePasswordVisibility('cfg-nvidia-key')"><i class="fa fa-eye"></i></button>
                             </form>
                         </div>
@@ -2390,7 +2390,7 @@
                         <div class="settings-group">
                             <label class="settings-label">Azure API Key</label>
                             <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
-                                <input type="password" id="cfg-azure-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="...">
+                                <input type="password" id="cfg-azure-key" autocomplete="new-password" class="settings-input" style="flex:1; min-width:0;" placeholder="...">
                                 <button class="btn" type="button" aria-label="Toggle API key visibility" title="Show/Hide API key" onclick="togglePasswordVisibility('cfg-azure-key')"><i class="fa fa-eye"></i></button>
                             </form>
                         </div>
@@ -2443,7 +2443,7 @@
                         <div class="settings-group">
                             <label class="settings-label">Optional API Key</label>
                             <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
-                                <input type="password" id="cfg-local_openai-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="(optional)">
+                                <input type="password" id="cfg-local_openai-key" autocomplete="new-password" class="settings-input" style="flex:1; min-width:0;" placeholder="(optional)">
                                 <button class="btn" type="button" aria-label="Toggle API key visibility" title="Show/Hide API key" onclick="togglePasswordVisibility('cfg-local_openai-key')"><i class="fa fa-eye"></i></button>
                             </form>
                         </div>
@@ -2948,10 +2948,10 @@
         function fitAllTerminals() {
             if (typeof ptySessions !== 'undefined') {
                 for (const [_, sess] of ptySessions) {
-                    if (sess && sess.fitAddon && sess.term) {
+                    if (sess && sess.fitAddon && sess.term && sess.containerEl && sess.containerEl.offsetParent !== null) {
                         try {
                             sess.fitAddon.fit();
-                            if (sess.ws && sess.ws.readyState === WebSocket.OPEN) {
+                            if (sess.ws && sess.ws.readyState === WebSocket.OPEN && sess.term.cols > 0 && sess.term.rows > 0) {
                                 sess.ws.send(JSON.stringify({ type: 'resize', cols: sess.term.cols, rows: sess.term.rows }));
                             }
                         } catch (_) {}
@@ -3948,6 +3948,7 @@
             tab.content = activeGhostDiff.full_content;
             tab.originalContent = activeGhostDiff.full_content;
             tab.isDirty = false;
+            setEditorContent(activeGhostDiff.full_content, tab.lang);
             activeGhostDiff = null;
 
             renderTabs();
@@ -4044,6 +4045,13 @@
                     commitTabOverlay();
                 } else if (e.key === 'Escape' && speculativeContent) {
                     discardOverlay();
+                } else if (e.key === 'Escape') {
+                    ['shortcuts-modal', 'settings-modal', 'git-branch-modal', 'git-history-modal', 'git-stash-modal', 'search-modal', 'symbols-modal'].forEach(mid => {
+                        const el = document.getElementById(mid);
+                        if (el && getComputedStyle(el).display !== 'none') {
+                            el.style.display = 'none';
+                        }
+                    });
                 } else if (e.key === '?' && !isInputActive) {
                     e.preventDefault();
                     openShortcutsModal();
@@ -4171,12 +4179,7 @@
 
             const sessionContainer = document.createElement('div');
             sessionContainer.id = `xterm-container-${id}`;
-            sessionContainer.style.width = '100%';
-            sessionContainer.style.height = '100%';
-            sessionContainer.style.minHeight = '0';
-            sessionContainer.style.padding = '4px 6px';
-            sessionContainer.style.overflow = 'hidden';
-            sessionContainer.style.display = 'none';
+            sessionContainer.style.cssText = 'position:absolute; inset:0; width:100%; height:100%; min-height:0; padding:4px 6px; overflow:hidden; display:none;';
             wrapper.appendChild(sessionContainer);
 
             let term = null;
@@ -4235,17 +4238,24 @@
                 ws = new WebSocket(wsUrl);
                 ws.binaryType = 'arraybuffer';
                 ws.onopen = () => {
-                    const badge = document.getElementById('pty-status-badge');
-                    if (badge) {
-                        badge.innerText = 'PTY Online';
-                        badge.style.background = '#064e3b';
-                        badge.style.color = '#6ee7b7';
+                    if (activePtySessionId === id) {
+                        const badge = document.getElementById('pty-status-badge');
+                        if (badge) {
+                            badge.innerText = 'PTY Online';
+                            badge.style.background = '#064e3b';
+                            badge.style.color = '#6ee7b7';
+                        }
                     }
-                    if (fitAddon && term) {
-                        try { fitAddon.fit(); } catch (_) {}
-                        ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+                    if (fitAddon && term && sessionContainer.offsetParent !== null) {
+                        try {
+                            fitAddon.fit();
+                            if (term.cols > 0 && term.rows > 0) {
+                                ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+                            }
+                        } catch (_) {}
                     }
                 };
+                const fallbackDecoder = new TextDecoder('utf-8');
                 ws.onmessage = (e) => {
                     const payload = (e.data instanceof ArrayBuffer) ? new Uint8Array(e.data) : e.data;
                     if (term) {
@@ -4253,7 +4263,7 @@
                     } else {
                         const fallbackTermOut = document.getElementById('terminal-output');
                         if (fallbackTermOut) {
-                            const text = (payload instanceof Uint8Array) ? new TextDecoder().decode(payload) : String(payload);
+                            const text = (payload instanceof Uint8Array) ? fallbackDecoder.decode(payload, { stream: true }) : String(payload);
                             fallbackTermOut.innerText += text;
                             fallbackTermOut.scrollTop = fallbackTermOut.scrollHeight;
                         }
@@ -4268,11 +4278,13 @@
                     }
                 };
                 ws.onerror = () => {
-                    const badge = document.getElementById('pty-status-badge');
-                    if (badge) {
-                        badge.innerText = 'PTY Error';
-                        badge.style.background = '#450a0a';
-                        badge.style.color = '#fca5a5';
+                    if (activePtySessionId === id) {
+                        const badge = document.getElementById('pty-status-badge');
+                        if (badge) {
+                            badge.innerText = 'PTY Error';
+                            badge.style.background = '#450a0a';
+                            badge.style.color = '#fca5a5';
+                        }
                     }
                 };
                 if (term) {
@@ -4372,12 +4384,24 @@
             });
         }
 
-        function restartPtyTerminal() {
-            if (activePtySessionId) {
+        async function restartPtyTerminal() {
+            if (activePtySessionId && ptySessions.has(activePtySessionId)) {
                 const sess = ptySessions.get(activePtySessionId);
-                if (sess && sess.term) sess.term.clear();
+                const deadId = activePtySessionId;
+                const oldName = sess.name || 'bash';
+                try { if (sess.ws) sess.ws.close(); } catch (_) {}
+                try { if (sess.term) sess.term.dispose(); } catch (_) {}
+                if (sess.containerEl && sess.containerEl.parentNode) {
+                    sess.containerEl.parentNode.removeChild(sess.containerEl);
+                }
+                ptySessions.delete(deadId);
+                await apiInvoke('terminal_session_kill', { session_id: deadId }).catch(() => {});
+                setupPtySessionTab(deadId, oldName);
+                switchTerminalSession(deadId);
+                toast.info(`PTY shell [${oldName}] restarted.`);
+                return;
             }
-            initPtyTerminal(true);
+            await initPtyTerminal(true);
             toast.info('PTY Shell processes refreshed.');
         }
 
@@ -5871,7 +5895,10 @@
             const isAgentLoop = document.getElementById('agent-loop-mode')?.checked || false;
             if (isAgentLoop) {
                 const chatStream = document.getElementById('chat-stream');
-                chatStream.innerHTML += `<div class="chat-bubble chat-user">${escapeHtml(text)}</div>`;
+                const userEl = document.createElement('div');
+                userEl.className = 'chat-bubble chat-user';
+                userEl.textContent = text;
+                chatStream.appendChild(userEl);
                 chatStream.scrollTop = chatStream.scrollHeight;
                 if (activeChatSession) {
                     activeChatSession.messages.push({
@@ -5885,7 +5912,10 @@
             }
 
             const chatStream = document.getElementById('chat-stream');
-            chatStream.innerHTML += `<div class="chat-bubble chat-user">${escapeHtml(text)}</div>`;
+            const userEl = document.createElement('div');
+            userEl.className = 'chat-bubble chat-user';
+            userEl.textContent = text;
+            chatStream.appendChild(userEl);
             chatStream.scrollTop = chatStream.scrollHeight;
 
             if (activeChatSession) {
@@ -5902,10 +5932,15 @@
             }
 
             const bubbleId = 'bubble_' + Date.now();
-            const bubbleHtml = `<div class="chat-bubble chat-ai" id="${bubbleId}"><div class="stream-body typing-cursor"></div></div>`;
-            chatStream.innerHTML += bubbleHtml;
+            const aiEl = document.createElement('div');
+            aiEl.className = 'chat-bubble chat-ai';
+            aiEl.id = bubbleId;
+            const bodyDiv = document.createElement('div');
+            bodyDiv.className = 'stream-body typing-cursor';
+            aiEl.appendChild(bodyDiv);
+            chatStream.appendChild(aiEl);
             chatStream.scrollTop = chatStream.scrollHeight;
-            activeStreamElement = document.getElementById(bubbleId);
+            activeStreamElement = aiEl;
             activeStreamAccumulator = "";
             isCopilotStreaming = true;
 
@@ -8033,12 +8068,27 @@
                     totalFailed += (res.failed || 0);
                     totalDuration += (res.duration_ms || 0);
                     const fwFailures = res.failures || [];
-                    allFailures.push(...fwFailures);
-                    const fwFailedIds = new Set(fwFailures.map(f => f.test_id));
+                    if (fwFailures.length === 0 && !res.success) {
+                        allFailures.push({
+                            test_id: `${fw} suite`,
+                            message: (res.stderr || res.stdout || res.output || 'Test command failed without detailed failure entries').slice(0, 1000)
+                        });
+                    } else {
+                        allFailures.push(...fwFailures);
+                    }
+                    const fwFailedIds = new Set();
+                    fwFailures.forEach(f => {
+                        fwFailedIds.add(f.test_id);
+                        if (typeof f.test_id === 'string' && f.test_id.includes('::')) {
+                            fwFailedIds.add(f.test_id.split('::').pop());
+                        }
+                    });
                     const fwOk = Boolean(res.success) && (res.failed || 0) === 0;
                     discoveredWorkspaceTests.forEach(t => {
                         if ((t.framework || 'cargo') === fw) {
-                            t.status = fwFailedIds.has(t.id) ? 'failed' : (fwOk ? 'passed' : 'failed');
+                            const bare = t.id.includes('::') ? t.id.split('::').pop() : t.id;
+                            const isFailed = fwFailedIds.has(t.id) || fwFailedIds.has(t.name) || fwFailedIds.has(bare);
+                            t.status = isFailed ? 'failed' : (fwOk ? 'passed' : 'failed');
                         }
                     });
                 }

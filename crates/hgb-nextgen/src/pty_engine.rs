@@ -34,6 +34,16 @@ pub struct PtyManager {
     active_kills: Arc<RwLock<HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
 }
 
+fn is_valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+const STALE_UNCONNECTED_SESSION_SECS: u64 = 300;
+
 impl PtyManager {
     pub fn new(workspace_root: PathBuf) -> Self {
         Self {
@@ -43,8 +53,25 @@ impl PtyManager {
         }
     }
 
+    /// Reap HTTP-created sessions that never attached a WebSocket within STALE_UNCONNECTED_SESSION_SECS
+    async fn reap_stale_sessions(&self) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let active_ids: std::collections::HashSet<String> = {
+            let kills = self.active_kills.read().await;
+            kills.keys().cloned().collect()
+        };
+        let mut lock = self.sessions.write().await;
+        lock.retain(|id, meta| {
+            active_ids.contains(id) || now.saturating_sub(meta.created_at) <= STALE_UNCONNECTED_SESSION_SECS
+        });
+    }
+
     /// List all currently active terminal sessions
     pub async fn list_sessions(&self) -> Vec<PtySessionMeta> {
+        self.reap_stale_sessions().await;
         let lock = self.sessions.read().await;
         let mut list: Vec<PtySessionMeta> = lock.values().cloned().collect();
         list.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
@@ -53,6 +80,7 @@ impl PtyManager {
 
     /// Register a new terminal session while enforcing MAX_PTY_SESSIONS.
     pub async fn try_create_session(&self, title: Option<String>) -> Result<PtySessionMeta, String> {
+        self.reap_stale_sessions().await;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -122,7 +150,16 @@ impl PtyManager {
         working_dir: Option<PathBuf>,
         session_id: Option<String>,
     ) {
-        let sid = session_id.unwrap_or_else(|| format!("default-{}", NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed)));
+        let sid = match session_id {
+            Some(raw) if is_valid_session_id(&raw) => raw,
+            Some(_) => {
+                let _ = socket.send(Message::Text("Invalid session_id (allowed: 1-64 chars of [a-zA-Z0-9_-]).\r\n".to_string())).await;
+                let _ = socket.close().await;
+                return;
+            }
+            None => format!("default-{}", NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed)),
+        };
+        self.reap_stale_sessions().await;
 
         // Atomically reserve session slot in active_kills BEFORE opening PTY (eliminates TOCTOU race)
         let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<()>();
@@ -202,6 +239,8 @@ impl PtyManager {
         let mut writer = match pair.master.take_writer() {
             Ok(w) => w,
             Err(e) => {
+                let _ = child.kill();
+                let _ = tokio::task::spawn_blocking(move || { let _ = child.wait(); }).await;
                 let (mut sender, _) = socket.split();
                 let _ = sender.send(Message::Text(format!("Failed to take PTY writer: {}", e))).await;
                 self.remove_session(&sid).await;
@@ -212,6 +251,8 @@ impl PtyManager {
         let mut reader = match pair.master.try_clone_reader() {
             Ok(r) => r,
             Err(e) => {
+                let _ = child.kill();
+                let _ = tokio::task::spawn_blocking(move || { let _ = child.wait(); }).await;
                 let (mut sender, _) = socket.split();
                 let _ = sender.send(Message::Text(format!("Failed to clone PTY reader: {}", e))).await;
                 self.remove_session(&sid).await;
@@ -285,15 +326,20 @@ impl PtyManager {
                                         }
                                         let m = master_resize.lock().await;
                                         let _ = m.resize(PtySize {
-                                            rows,
-                                            cols,
+                                            rows: rows.min(200),
+                                            cols: cols.min(500),
                                             pixel_width: 0,
                                             pixel_height: 0,
                                         });
                                     }
                                 }
-                            } else if text.trim_start().starts_with("{\"type\"") || text.trim_start().starts_with("{ \"type\"") {
-                                // Drop malformed PTY control frames instead of typing raw JSON into the shell
+                            } else if text.trim_start().starts_with('{')
+                                && serde_json::from_str::<serde_json::Value>(&text)
+                                    .ok()
+                                    .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(|s| matches!(s, "resize" | "input")))
+                                    .unwrap_or(false)
+                            {
+                                // Drop malformed PTY resize/input control frames instead of typing raw JSON into the shell
                                 continue;
                             } else if tx_in.send(text.into_bytes()).await.is_err() {
                                 break;
@@ -311,14 +357,26 @@ impl PtyManager {
             }
         }
 
+        // Kill entire process group so HUP-ignoring grandchildren don't hold the PTY slave open
+        #[cfg(unix)]
+        if let Some(pid) = child.process_id() {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &format!("-{}", pid)])
+                .status();
+        }
         let _ = child.kill();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = child.wait();
-        }).await;
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            tokio::task::spawn_blocking(move || {
+                let _ = child.wait();
+            }),
+        )
+        .await;
         drop(tx_in);
         forward_task.abort();
-        let _ = read_handle.await;
-        let _ = write_handle.await;
+        // Bound reader/writer join so detached setsid grandchildren can never leak the slot
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), read_handle).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), write_handle).await;
 
         // Clean up kill handle and session metadata upon disconnect
         {
