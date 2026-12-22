@@ -695,6 +695,8 @@ impl IdeAgentEngine {
         // Check if server responds to initialize or directly provides output
         let mut mcp_initialized = false;
         let timeout_init = std::time::Duration::from_millis(3000);
+        let collected_stdout = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let collected_init_ref = collected_stdout.clone();
 
         let read_init_fut = async {
             while let Ok(Some(line)) = reader.next_line().await {
@@ -719,6 +721,8 @@ impl IdeAgentEngine {
                             });
                         }
                     }
+                } else {
+                    collected_init_ref.lock().await.push(line);
                 }
             }
             None
@@ -759,7 +763,6 @@ impl IdeAgentEngine {
 
         // 4. Await tools/call response while preserving non-JSON stdout emitted before timeout
         let timeout_call = std::time::Duration::from_secs(10);
-        let collected_stdout = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
         let collected_ref = collected_stdout.clone();
         let read_call_fut = async {
             while let Ok(Some(line)) = reader.next_line().await {

@@ -3885,6 +3885,55 @@ impl VisualIdeServer {
                     })),
                 ).into_response();
             }
+            if !matches!(prov.as_str(), "ollama" | "local_openai") {
+                let parsed = match reqwest::Url::parse(url) {
+                    Ok(u) => u,
+                    Err(_) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "success": false,
+                                "error": "Invalid base URL",
+                                "message": "Invalid base URL"
+                            })),
+                        ).into_response();
+                    }
+                };
+                let host = parsed.host_str().unwrap_or("").trim().to_ascii_lowercase();
+                let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+                let mut ssrf_blocked = host.is_empty()
+                    || host == "localhost"
+                    || host.ends_with(".local")
+                    || host.ends_with(".internal");
+                if !ssrf_blocked {
+                    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+                        if Self::is_restricted_ssrf_ip(ip) {
+                            ssrf_blocked = true;
+                        }
+                    } else {
+                        let port = parsed.port_or_known_default().unwrap_or(443);
+                        if let Ok(addrs) = tokio::net::lookup_host(format!("{}:{}", unbracketed, port)).await {
+                            for addr in addrs {
+                                if Self::is_restricted_ssrf_ip(addr.ip()) {
+                                    ssrf_blocked = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if ssrf_blocked {
+                    let msg = "Blocked restricted/private IP or local host for cloud provider base URL.";
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "success": false,
+                            "error": msg,
+                            "message": msg
+                        })),
+                    ).into_response();
+                }
+            }
             let existing_url = match prov.as_str() {
                 "anthropic" => test_settings.anthropic_base_url.as_deref(),
                 "openai" => test_settings.openai_base_url.as_deref(),
@@ -6278,7 +6327,7 @@ mod tests {
             cs.openai_base_url = Some("https://api.openai.com/v1".to_string());
         }
         let resp = VisualIdeServer::handle_test_cloud_settings(
-            State(server),
+            State(server.clone()),
             Json(TestModelPayload {
                 provider: "openai".to_string(),
                 model: None,
@@ -6289,6 +6338,27 @@ mod tests {
         .await
         .into_response();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        for blocked_url in [
+            "http://[::ffff:127.0.0.1]:8080/",
+            "http://[64:ff9b:1::1]:8080/",
+            "http://[fec0::1]:8080/",
+            "http://[100::1]:8080/",
+            "http://localhost:8080/",
+        ] {
+            let r = VisualIdeServer::handle_test_cloud_settings(
+                State(server.clone()),
+                Json(TestModelPayload {
+                    provider: "openai".to_string(),
+                    model: None,
+                    api_key: Some("sk-fresh-test-key".to_string()),
+                    base_url: Some(blocked_url.to_string()),
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "expected 400 for {}", blocked_url);
+        }
     }
 
     #[tokio::test]

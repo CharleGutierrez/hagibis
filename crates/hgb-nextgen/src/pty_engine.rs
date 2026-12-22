@@ -44,6 +44,63 @@ fn is_valid_session_id(id: &str) -> bool {
 
 const STALE_UNCONNECTED_SESSION_SECS: u64 = 300;
 
+#[cfg(unix)]
+fn parse_proc_stat_session(stat: &str) -> Option<u32> {
+    let close_paren = stat.rfind(')')?;
+    let tail = stat.get(close_paren + 1..)?;
+    // Fields after ')' are: state(0), ppid(1), pgrp(2), session(3)
+    tail.split_whitespace().nth(3)?.parse::<u32>().ok()
+}
+
+#[cfg(unix)]
+fn kill_pty_session_processes(leader_pid: u32) {
+    let self_pid = std::process::id();
+    if leader_pid == 0 || leader_pid == self_pid {
+        return;
+    }
+
+    // Snapshot session members before killing leader (while leader SID is live)
+    let leader_sid = std::fs::read_to_string(format!("/proc/{}/stat", leader_pid))
+        .ok()
+        .and_then(|s| parse_proc_stat_session(&s));
+    let mut pids: Vec<String> = Vec::new();
+    if leader_sid == Some(leader_pid) {
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                let Ok(pid) = name.parse::<u32>() else {
+                    continue;
+                };
+                if pid == 0 || pid == self_pid {
+                    continue;
+                }
+                if let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", pid)) {
+                    if parse_proc_stat_session(&stat) == Some(leader_pid) {
+                        pids.push(pid.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // Terminate the shell's own process group
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &format!("-{}", leader_pid)])
+        .status();
+
+    // Also reap job-controlled background grandchildren that switched PGID while keeping SID == leader_pid
+    if !pids.is_empty() {
+        let mut cmd = std::process::Command::new("kill");
+        cmd.arg("-KILL");
+        for p in &pids {
+            cmd.arg(p);
+        }
+        let _ = cmd.status();
+    }
+}
+
 impl PtyManager {
     pub fn new(workspace_root: PathBuf) -> Self {
         Self {
@@ -357,12 +414,10 @@ impl PtyManager {
             }
         }
 
-        // Kill entire process group so HUP-ignoring grandchildren don't hold the PTY slave open
+        // Kill entire PTY session (including job-controlled background grandchildren with their own PGID)
         #[cfg(unix)]
         if let Some(pid) = child.process_id() {
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", &format!("-{}", pid)])
-                .status();
+            kill_pty_session_processes(pid);
         }
         let _ = child.kill();
         let _ = tokio::time::timeout(
@@ -451,5 +506,12 @@ mod tests {
         let ids: Vec<_> = list.into_iter().map(|s| s.id).collect();
         assert!(ids.contains(&s2.id));
         assert!(ids.contains(&s3.id));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_parse_proc_stat_session_with_spaces_in_comm() {
+        let sample = "793022 (my weird (proc)) S 964 793022 793003 34816 793022 4194304";
+        assert_eq!(parse_proc_stat_session(sample), Some(793003));
     }
 }
