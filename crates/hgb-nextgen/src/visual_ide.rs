@@ -757,6 +757,8 @@ impl VisualIdeServer {
                 let octets = ipv4.octets();
                 // Loopback (127.0.0.0/8)
                 ipv4.is_loopback()
+                // "This host on this network" (0.0.0.0/8)
+                || octets[0] == 0
                 // RFC1918 Private ranges:
                 // 10.0.0.0/8
                 || octets[0] == 10
@@ -766,21 +768,33 @@ impl VisualIdeServer {
                 || (octets[0] == 192 && octets[1] == 168)
                 // Link-local / Cloud metadata (169.254.0.0/16, including 169.254.169.254)
                 || (octets[0] == 169 && octets[1] == 254)
-                // Broadcast / Unspecified / Special
+                // Benchmarking (198.18.0.0/15)
+                || (octets[0] == 198 && (18..=19).contains(&octets[1]))
+                // Multicast (224.0.0.0/4), Reserved (240.0.0.0/4), Broadcast / Unspecified
+                || ipv4.is_multicast()
+                || octets[0] >= 240
                 || ipv4.is_broadcast()
                 || ipv4.is_unspecified()
                 // Shared address space CGNAT (100.64.0.0/10)
                 || (octets[0] == 100 && (64..=127).contains(&octets[1]))
             }
             std::net::IpAddr::V6(ipv6) => {
-                // Loopback (::1)
+                let segs = ipv6.segments();
+                // Loopback (::1), Unspecified (::), Multicast (ff00::/8)
                 ipv6.is_loopback()
-                // Unspecified (::)
                 || ipv6.is_unspecified()
+                || ipv6.is_multicast()
                 // Unique local address (fc00::/7)
-                || ((ipv6.segments()[0] & 0xfe00) == 0xfc00)
+                || ((segs[0] & 0xfe00) == 0xfc00)
                 // Link-local unicast (fe80::/10)
-                || ((ipv6.segments()[0] & 0xffc0) == 0xfe80)
+                || ((segs[0] & 0xffc0) == 0xfe80)
+                // NAT64 well-known prefix (64:ff9b::/96)
+                || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0)
+                // 6to4 (2002::/16) and Teredo (2001:0000::/32)
+                || segs[0] == 0x2002
+                || (segs[0] == 0x2001 && segs[1] == 0x0000)
+                // IPv4-compatible IPv6 (::w.x.y.z)
+                || (segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0)
                 // IPv4-mapped IPv6
                 || if let Some(ipv4) = ipv6.to_ipv4_mapped() {
                     Self::is_restricted_ssrf_ip(std::net::IpAddr::V4(ipv4))
@@ -1052,7 +1066,7 @@ impl VisualIdeServer {
                 [
                     (axum::http::header::CONTENT_TYPE, "application/wasm"),
                     (axum::http::header::CONTENT_ENCODING, "gzip"),
-                    (axum::http::header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+                    (axum::http::header::CACHE_CONTROL, "no-cache"),
                 ],
                 gzip_data.clone(),
             ).into_response()
@@ -1060,7 +1074,7 @@ impl VisualIdeServer {
             (
                 [
                     (axum::http::header::CONTENT_TYPE, "application/wasm"),
-                    (axum::http::header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+                    (axum::http::header::CACHE_CONTROL, "no-cache"),
                 ],
                 HGB_KERNEL_WASM.to_vec(),
             ).into_response()
@@ -1443,24 +1457,20 @@ impl VisualIdeServer {
 
         let mut cloud = state.cloud_settings.read().await.clone();
         if let Some(req_model) = payload.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            let preserve_router = matches!(cloud.active_provider.as_str(), "openrouter" | "azure" | "local_openai");
             cloud.active_model = req_model.to_string();
-            let (classified, _) = hgb_core::model_catalog::classify_model_provider(req_model);
-            match classified {
-                "anthropic" if cloud.anthropic_api_key.is_some() => cloud.active_provider = "anthropic".to_string(),
-                "openai" if cloud.openai_api_key.is_some() => cloud.active_provider = "openai".to_string(),
-                "gemini" if cloud.gemini_api_key.is_some() => cloud.active_provider = "gemini".to_string(),
-                "deepseek" if cloud.deepseek_api_key.is_some() => cloud.active_provider = "deepseek".to_string(),
-                "xai" if cloud.xai_api_key.is_some() => cloud.active_provider = "xai".to_string(),
-                "mistral" if cloud.mistral_api_key.is_some() => cloud.active_provider = "mistral".to_string(),
-                "groq" if cloud.groq_api_key.is_some() => cloud.active_provider = "groq".to_string(),
-                "openrouter" if cloud.openrouter_api_key.is_some() => cloud.active_provider = "openrouter".to_string(),
-                "nvidia" if cloud.nvidia_api_key.is_some() => cloud.active_provider = "nvidia".to_string(),
-                "codex" if crate::cloud_settings::CloudSettings::is_codex_authenticated() => cloud.active_provider = "codex".to_string(),
-                "copilot" if crate::cloud_settings::CloudSettings::is_copilot_authenticated() => cloud.active_provider = "copilot".to_string(),
-                "local-server" => cloud.active_provider = "local_openai".to_string(),
-                "in-process" | "gguf" => cloud.active_provider = "in-process".to_string(),
-                "ollama" => cloud.active_provider = "ollama".to_string(),
-                _ => {}
+            if !preserve_router {
+                let (classified, _) = hgb_core::model_catalog::classify_model_provider(req_model);
+                match classified {
+                    "anthropic" | "openai" | "gemini" | "deepseek" | "xai" | "mistral" | "groq"
+                    | "openrouter" | "nvidia" | "codex" | "copilot" => {
+                        cloud.active_provider = classified.to_string();
+                    }
+                    "local-server" => cloud.active_provider = "local_openai".to_string(),
+                    "in-process" | "gguf" => cloud.active_provider = "in-process".to_string(),
+                    "ollama" => cloud.active_provider = "ollama".to_string(),
+                    _ => {}
+                }
             }
         }
         let ollama_base = resolved_ollama_base(&cloud);
@@ -1494,6 +1504,13 @@ impl VisualIdeServer {
                 }))).into_response()
             }
             Err(e) => {
+                if !matches!(cloud.active_provider.as_str(), "ollama" | "in-process" | "auto") {
+                    return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({
+                        "error": e,
+                        "provider": cloud.active_provider,
+                        "model": cloud.active_model
+                    }))).into_response();
+                }
                 let client = SHARED_HTTP_CLIENT.get_or_init(|| {
                     reqwest::Client::builder()
                         .timeout(std::time::Duration::from_secs(30))
@@ -1717,11 +1734,16 @@ impl VisualIdeServer {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
 
         let child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to spawn command: {}", e)).into_response(),
         };
+        let child_pid = child.id();
 
         const TERMINAL_TIMEOUT_SECS: u64 = 60;
         match tokio::time::timeout(std::time::Duration::from_secs(TERMINAL_TIMEOUT_SECS), child.wait_with_output()).await {
@@ -1739,6 +1761,12 @@ impl VisualIdeServer {
             }
             Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Process execution error: {}", e)).into_response(),
             Err(_) => {
+                #[cfg(unix)]
+                if let Some(pid) = child_pid {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-KILL", &format!("-{}", pid)])
+                        .status();
+                }
                 (
                     StatusCode::REQUEST_TIMEOUT,
                     Json(serde_json::json!({
@@ -1763,13 +1791,22 @@ impl VisualIdeServer {
         ];
 
         for (rel, source) in candidates {
-            let p = state.workspace_root.join(rel);
-            if p.is_file() {
-                if let Ok(c) = fs::read_to_string(&p).await {
-                    return (StatusCode::OK, Json(serde_json::json!({
-                        "rules": c,
-                        "source": source
-                    }))).into_response();
+            let raw = state.workspace_root.join(rel);
+            if let Ok(meta) = std::fs::symlink_metadata(&raw) {
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+            if let Ok(p) = state.verify_contained_path(Path::new(rel)) {
+                if p.is_file() {
+                    if let Ok(c) = fs::read_to_string(&p).await {
+                        return (StatusCode::OK, Json(serde_json::json!({
+                            "rules": c,
+                            "source": source
+                        }))).into_response();
+                    }
                 }
             }
         }
@@ -1918,7 +1955,12 @@ impl VisualIdeServer {
         }))).into_response()
     }
 
-    async fn handle_tab_completion(Json(payload): Json<TabCompletionPayload>) -> impl IntoResponse {
+    async fn handle_tab_completion(
+        State(state): State<Arc<Self>>,
+        Json(payload): Json<TabCompletionPayload>,
+    ) -> impl IntoResponse {
+        let cloud = state.cloud_settings.read().await.clone();
+        let ollama_base = resolved_ollama_base(&cloud);
         let client = reqwest::Client::new();
         let fim_prompt = format!("<|fim_prefix|>{}<|fim_suffix|>{}<|fim_middle|>", payload.prefix, payload.suffix);
 
@@ -1934,7 +1976,7 @@ impl VisualIdeServer {
             }
         });
 
-        if let Ok(resp) = client.post("http://127.0.0.1:11434/api/generate")
+        if let Ok(resp) = client.post(format!("{}/api/generate", ollama_base))
             .json(&ollama_req)
             .timeout(std::time::Duration::from_millis(4000))
             .send()
@@ -1986,14 +2028,23 @@ impl VisualIdeServer {
             ];
             let mut matched = false;
             for (rel, src_name) in candidates {
-                let p = state.workspace_root.join(rel);
-                if p.is_file() {
-                    if let Ok(c) = fs::read_to_string(&p).await {
-                        let rules_ctx = format!("\n[Project Rules ({})]:\n{}\n", src_name, c);
-                        expanded = expanded.replace("@rules", &rules_ctx).replace("@Rules", &rules_ctx);
-                        sources.push(src_name.to_string());
-                        matched = true;
-                        break;
+                let raw = state.workspace_root.join(rel);
+                if let Ok(meta) = std::fs::symlink_metadata(&raw) {
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+                if let Ok(p) = state.verify_contained_path(Path::new(rel)) {
+                    if p.is_file() {
+                        if let Ok(c) = fs::read_to_string(&p).await {
+                            let rules_ctx = format!("\n[Project Rules ({})]:\n{}\n", src_name, c);
+                            expanded = expanded.replace("@rules", &rules_ctx).replace("@Rules", &rules_ctx);
+                            sources.push(src_name.to_string());
+                            matched = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -2057,13 +2108,18 @@ impl VisualIdeServer {
                 if let Ok(mut entries) = fs::read_dir(&state.workspace_root).await {
                     while let Ok(Some(entry)) = entries.next_entry().await {
                         let path = entry.path();
-                        if path.is_file() {
-                            if let Ok(content) = fs::read_to_string(&path).await {
-                                for (idx, line) in content.lines().enumerate() {
-                                    if line.to_lowercase().contains(&kw_lower) {
-                                        snippet_summary.push_str(&format!("{}:L{} -> {}\n", path.display(), idx + 1, line.trim()));
-                                        break;
-                                    }
+                        let ft = match entry.file_type().await {
+                            Ok(ft) => ft,
+                            Err(_) => continue,
+                        };
+                        if ft.is_symlink() || !ft.is_file() {
+                            continue;
+                        }
+                        if let Ok(content) = fs::read_to_string(&path).await {
+                            for (idx, line) in content.lines().enumerate() {
+                                if line.to_lowercase().contains(&kw_lower) {
+                                    snippet_summary.push_str(&format!("{}:L{} -> {}\n", path.display(), idx + 1, line.trim()));
+                                    break;
                                 }
                             }
                         }
@@ -2146,22 +2202,29 @@ impl VisualIdeServer {
                 };
 
                 let mut is_blocked = false;
-                let mut has_addr = false;
+                let mut pinned_addr: Option<std::net::SocketAddr> = None;
                 for addr in resolved_addrs {
-                    has_addr = true;
                     if Self::is_restricted_ssrf_ip(addr.ip()) {
                         is_blocked = true;
                         break;
                     }
+                    if pinned_addr.is_none() {
+                        pinned_addr = Some(addr);
+                    }
                 }
 
-                if is_blocked || !has_addr {
+                let Some(safe_addr) = pinned_addr else {
+                    continue;
+                };
+                if is_blocked {
                     continue;
                 }
 
+                // Pin DNS resolution to the validated IP to prevent DNS rebinding TOCTOU
                 let client = match reqwest::Client::builder()
                     .timeout(std::time::Duration::from_secs(6))
                     .redirect(reqwest::redirect::Policy::none())
+                    .resolve(host_str, safe_addr)
                     .build()
                 {
                     Ok(c) => c,
@@ -3074,24 +3137,20 @@ impl VisualIdeServer {
 
         let mut cloud = state.cloud_settings.read().await.clone();
         if let Some(req_model) = payload.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            let preserve_router = matches!(cloud.active_provider.as_str(), "openrouter" | "azure" | "local_openai");
             cloud.active_model = req_model.to_string();
-            let (classified, _) = hgb_core::model_catalog::classify_model_provider(req_model);
-            match classified {
-                "anthropic" if cloud.anthropic_api_key.is_some() => cloud.active_provider = "anthropic".to_string(),
-                "openai" if cloud.openai_api_key.is_some() => cloud.active_provider = "openai".to_string(),
-                "gemini" if cloud.gemini_api_key.is_some() => cloud.active_provider = "gemini".to_string(),
-                "deepseek" if cloud.deepseek_api_key.is_some() => cloud.active_provider = "deepseek".to_string(),
-                "xai" if cloud.xai_api_key.is_some() => cloud.active_provider = "xai".to_string(),
-                "mistral" if cloud.mistral_api_key.is_some() => cloud.active_provider = "mistral".to_string(),
-                "groq" if cloud.groq_api_key.is_some() => cloud.active_provider = "groq".to_string(),
-                "openrouter" if cloud.openrouter_api_key.is_some() => cloud.active_provider = "openrouter".to_string(),
-                "nvidia" if cloud.nvidia_api_key.is_some() => cloud.active_provider = "nvidia".to_string(),
-                "codex" if crate::cloud_settings::CloudSettings::is_codex_authenticated() => cloud.active_provider = "codex".to_string(),
-                "copilot" if crate::cloud_settings::CloudSettings::is_copilot_authenticated() => cloud.active_provider = "copilot".to_string(),
-                "local-server" => cloud.active_provider = "local_openai".to_string(),
-                "in-process" | "gguf" => cloud.active_provider = "in-process".to_string(),
-                "ollama" => cloud.active_provider = "ollama".to_string(),
-                _ => {}
+            if !preserve_router {
+                let (classified, _) = hgb_core::model_catalog::classify_model_provider(req_model);
+                match classified {
+                    "anthropic" | "openai" | "gemini" | "deepseek" | "xai" | "mistral" | "groq"
+                    | "openrouter" | "nvidia" | "codex" | "copilot" => {
+                        cloud.active_provider = classified.to_string();
+                    }
+                    "local-server" => cloud.active_provider = "local_openai".to_string(),
+                    "in-process" | "gguf" => cloud.active_provider = "in-process".to_string(),
+                    "ollama" => cloud.active_provider = "ollama".to_string(),
+                    _ => {}
+                }
             }
         }
         let requested = cloud.active_model.clone();
@@ -3537,11 +3596,17 @@ impl VisualIdeServer {
             w.subscribe()
         };
         ws.on_upgrade(move |mut socket| async move {
-            while let Ok(event) = rx.recv().await {
-                if let Ok(json) = serde_json::to_string(&event) {
-                    if socket.send(Message::Text(json)).await.is_err() {
-                        break;
+            loop {
+                match rx.recv().await {
+                    Ok(event) => {
+                        if let Ok(json) = serde_json::to_string(&event) {
+                            if socket.send(Message::Text(json)).await.is_err() {
+                                break;
+                            }
+                        }
                     }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         })
@@ -3559,6 +3624,42 @@ impl VisualIdeServer {
     ) -> impl IntoResponse {
         let mut settings = state.cloud_settings.write().await;
         let mut updated = payload;
+        let is_masked = |opt: &Option<String>| -> bool {
+            opt.as_deref().map(|k| k.contains("...") || k.trim() == "****").unwrap_or(false)
+        };
+        let norm_url = |u: &Option<String>| -> String {
+            u.as_deref().unwrap_or("").trim().trim_end_matches('/').to_string()
+        };
+        let check_base_change = |label: &str, new_key: &Option<String>, old_key: &Option<String>, new_url: &Option<String>, old_url: &Option<String>| -> Result<(), String> {
+            let url_str = norm_url(new_url);
+            if !url_str.is_empty() && !url_str.starts_with("http://") && !url_str.starts_with("https://") {
+                return Err(format!("{} base URL must start with http:// or https://", label));
+            }
+            if is_masked(new_key) && old_key.is_some() && url_str != norm_url(old_url) {
+                return Err(format!(
+                    "Refusing to send stored {} API key to a modified base URL. Please re-enter the API key.",
+                    label
+                ));
+            }
+            Ok(())
+        };
+        for check in [
+            check_base_change("Anthropic", &updated.anthropic_api_key, &settings.anthropic_api_key, &updated.anthropic_base_url, &settings.anthropic_base_url),
+            check_base_change("OpenAI", &updated.openai_api_key, &settings.openai_api_key, &updated.openai_base_url, &settings.openai_base_url),
+            check_base_change("Gemini", &updated.gemini_api_key, &settings.gemini_api_key, &updated.gemini_base_url, &settings.gemini_base_url),
+            check_base_change("DeepSeek", &updated.deepseek_api_key, &settings.deepseek_api_key, &updated.deepseek_base_url, &settings.deepseek_base_url),
+            check_base_change("xAI", &updated.xai_api_key, &settings.xai_api_key, &updated.xai_base_url, &settings.xai_base_url),
+            check_base_change("Mistral", &updated.mistral_api_key, &settings.mistral_api_key, &updated.mistral_base_url, &settings.mistral_base_url),
+            check_base_change("Groq", &updated.groq_api_key, &settings.groq_api_key, &updated.groq_base_url, &settings.groq_base_url),
+            check_base_change("OpenRouter", &updated.openrouter_api_key, &settings.openrouter_api_key, &updated.openrouter_base_url, &settings.openrouter_base_url),
+            check_base_change("NVIDIA", &updated.nvidia_api_key, &settings.nvidia_api_key, &updated.nvidia_base_url, &settings.nvidia_base_url),
+            check_base_change("Azure", &updated.azure_api_key, &settings.azure_api_key, &updated.azure_base_url, &settings.azure_base_url),
+            check_base_change("Local OpenAI", &updated.local_openai_api_key, &settings.local_openai_api_key, &updated.local_openai_base_url, &settings.local_openai_base_url),
+        ] {
+            if let Err(msg) = check {
+                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))).into_response();
+            }
+        }
         let preserve_masked = |incoming: &mut Option<String>, existing: &Option<String>| {
             if let Some(ref k) = incoming {
                 if k.contains("...") || k.trim() == "****" {
@@ -3615,20 +3716,78 @@ impl VisualIdeServer {
                 _ => test_settings.active_model.as_str(),
             }.to_string();
         }
-        if let Some(ref url) = payload.base_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+        let supplied_fresh_key = payload
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty() && !k.contains("...") && *k != "****")
+            .is_some();
+        if let Some(url) = payload.base_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "success": false,
+                        "error": "Base URL must start with http:// or https://",
+                        "message": "Base URL must start with http:// or https://"
+                    })),
+                ).into_response();
+            }
+            let existing_url = match prov.as_str() {
+                "anthropic" => test_settings.anthropic_base_url.as_deref(),
+                "openai" => test_settings.openai_base_url.as_deref(),
+                "gemini" => test_settings.gemini_base_url.as_deref(),
+                "deepseek" => test_settings.deepseek_base_url.as_deref(),
+                "xai" => test_settings.xai_base_url.as_deref(),
+                "mistral" => test_settings.mistral_base_url.as_deref(),
+                "groq" => test_settings.groq_base_url.as_deref(),
+                "openrouter" => test_settings.openrouter_base_url.as_deref(),
+                "nvidia" => test_settings.nvidia_base_url.as_deref(),
+                "azure" => test_settings.azure_base_url.as_deref(),
+                "local_openai" => test_settings.local_openai_base_url.as_deref(),
+                "ollama" => test_settings.ollama_base_url.as_deref(),
+                _ => None,
+            };
+            let existing_norm = existing_url.unwrap_or("").trim().trim_end_matches('/');
+            let new_norm = url.trim_end_matches('/');
+            let has_stored_key = match prov.as_str() {
+                "anthropic" => test_settings.anthropic_api_key.is_some(),
+                "openai" => test_settings.openai_api_key.is_some(),
+                "gemini" => test_settings.gemini_api_key.is_some(),
+                "deepseek" => test_settings.deepseek_api_key.is_some(),
+                "xai" => test_settings.xai_api_key.is_some(),
+                "mistral" => test_settings.mistral_api_key.is_some(),
+                "groq" => test_settings.groq_api_key.is_some(),
+                "openrouter" => test_settings.openrouter_api_key.is_some(),
+                "nvidia" => test_settings.nvidia_api_key.is_some(),
+                "azure" => test_settings.azure_api_key.is_some(),
+                "local_openai" => test_settings.local_openai_api_key.is_some(),
+                _ => false,
+            };
+            if new_norm != existing_norm && has_stored_key && !supplied_fresh_key {
+                let msg = "Refusing to send stored API key to a modified base URL. Supply an explicit API key to test a custom endpoint.";
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "success": false,
+                        "error": msg,
+                        "message": msg
+                    })),
+                ).into_response();
+            }
             match prov.as_str() {
-                "anthropic" => test_settings.anthropic_base_url = Some((*url).to_string()),
-                "openai" => test_settings.openai_base_url = Some((*url).to_string()),
-                "gemini" => test_settings.gemini_base_url = Some((*url).to_string()),
-                "deepseek" => test_settings.deepseek_base_url = Some((*url).to_string()),
-                "xai" => test_settings.xai_base_url = Some((*url).to_string()),
-                "mistral" => test_settings.mistral_base_url = Some((*url).to_string()),
-                "groq" => test_settings.groq_base_url = Some((*url).to_string()),
-                "openrouter" => test_settings.openrouter_base_url = Some((*url).to_string()),
-                "nvidia" => test_settings.nvidia_base_url = Some((*url).to_string()),
-                "azure" => test_settings.azure_base_url = Some((*url).to_string()),
-                "local_openai" => test_settings.local_openai_base_url = Some((*url).to_string()),
-                "ollama" => test_settings.ollama_base_url = Some((*url).to_string()),
+                "anthropic" => test_settings.anthropic_base_url = Some(url.to_string()),
+                "openai" => test_settings.openai_base_url = Some(url.to_string()),
+                "gemini" => test_settings.gemini_base_url = Some(url.to_string()),
+                "deepseek" => test_settings.deepseek_base_url = Some(url.to_string()),
+                "xai" => test_settings.xai_base_url = Some(url.to_string()),
+                "mistral" => test_settings.mistral_base_url = Some(url.to_string()),
+                "groq" => test_settings.groq_base_url = Some(url.to_string()),
+                "openrouter" => test_settings.openrouter_base_url = Some(url.to_string()),
+                "nvidia" => test_settings.nvidia_base_url = Some(url.to_string()),
+                "azure" => test_settings.azure_base_url = Some(url.to_string()),
+                "local_openai" => test_settings.local_openai_base_url = Some(url.to_string()),
+                "ollama" => test_settings.ollama_base_url = Some(url.to_string()),
                 _ => {}
             }
         }
@@ -3701,10 +3860,21 @@ impl VisualIdeServer {
             content: prompt_with_system,
         }];
 
-        let cloud = state.cloud_settings.read().await;
+        // Clone CloudSettings and drop read lock BEFORE awaiting network dispatch
+        let cloud = state.cloud_settings.read().await.clone();
         match cloud.dispatch_chat(&msgs, Some(&system_prompt)).await {
             Ok(resp) => {
                 if let Some(call) = crate::agent_loop::AgentLoopEngine::parse_tool_call(&resp) {
+                    let thought_text = if let Some(start) = resp.find("```tool_call") {
+                        let rest = &resp[start + 12..];
+                        if let Some(end) = rest.find("```") {
+                            format!("{}{}", &resp[..start], &rest[end + 3..]).trim().to_string()
+                        } else {
+                            resp[..start].trim().to_string()
+                        }
+                    } else {
+                        resp.trim().to_string()
+                    };
                     if state.agent_loop.requires_approval(&call.name) {
                         let pending = state.agent_loop.register_pending_approval(&call).await;
                         (
@@ -3719,7 +3889,7 @@ impl VisualIdeServer {
                                 "arguments": pending.arguments,
                                 "tool_arguments": serde_json::to_string_pretty(&pending.arguments).unwrap_or_default(),
                                 "description": pending.description,
-                                "thought": resp.replace(&format!("```tool_call\n{}\n```", serde_json::to_string_pretty(&call.arguments).unwrap_or_default()), "").trim()
+                                "thought": thought_text
                             })),
                         ).into_response()
                     } else {
@@ -3732,7 +3902,7 @@ impl VisualIdeServer {
                                 "tool": call.name,
                                 "output": res.output,
                                 "is_error": res.is_error,
-                                "thought": resp.trim()
+                                "thought": thought_text
                             })),
                         ).into_response()
                     }
@@ -3806,24 +3976,38 @@ impl VisualIdeServer {
             Err(_) => String::new(),
         };
 
-        let prompt = format!(
-            "Instruction: {}\nTarget file: {}\nOriginal code:\n```\n{}\n```\nProvide ONLY the fully revised code inside a single ``` fenced code block.",
-            req.instruction, req.path, orig_content
-        );
+        let selection = req.selection.as_deref().filter(|s| !s.is_empty());
+        let prompt = if let Some(sel) = selection {
+            format!(
+                "Instruction: {}\nTarget file: {}\nFull file context:\n```\n{}\n```\nSelected snippet to replace:\n```\n{}\n```\nProvide ONLY the replacement snippet for the selected code inside a single ``` fenced code block.",
+                req.instruction, req.path, orig_content, sel
+            )
+        } else {
+            format!(
+                "Instruction: {}\nTarget file: {}\nOriginal code:\n```\n{}\n```\nProvide ONLY the fully revised code inside a single ``` fenced code block.",
+                req.instruction, req.path, orig_content
+            )
+        };
 
         let msgs = vec![crate::cloud_settings::ChatMessageItem {
             role: "user".to_string(),
             content: prompt,
         }];
 
-        let cloud = state.cloud_settings.read().await;
-        let gen_code = match cloud.dispatch_chat(&msgs, Some("You are an expert AI code editor. Return only revised code in markdown fences.")).await {
+        // Clone CloudSettings and drop read lock BEFORE awaiting network dispatch
+        let cloud = state.cloud_settings.read().await.clone();
+        let raw_gen = match cloud.dispatch_chat(&msgs, Some("You are an expert AI code editor. Return only revised code in markdown fences.")).await {
             Ok(txt) => {
                 if txt.contains("```") {
                     let parts: Vec<&str> = txt.split("```").collect();
                     if parts.len() >= 2 {
                         let lines: Vec<&str> = parts[1].lines().collect();
-                        if !lines.is_empty() && (lines[0].starts_with("rust") || lines[0].starts_with("zig") || lines[0].starts_with("js") || lines[0].starts_with("ts") || lines[0].starts_with("python") || lines[0].starts_with("html")) {
+                        let first = lines.first().map(|l| l.trim()).unwrap_or("");
+                        if !lines.is_empty()
+                            && !first.is_empty()
+                            && first.len() <= 20
+                            && first.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '#'))
+                        {
                             lines[1..].join("\n")
                         } else {
                             parts[1].to_string()
@@ -3839,6 +4023,15 @@ impl VisualIdeServer {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": format!("LLM failed: {}", e) })),
             ).into_response(),
+        };
+        let gen_code = if let Some(sel) = selection {
+            if orig_content.contains(sel) {
+                orig_content.replacen(sel, &raw_gen, 1)
+            } else {
+                raw_gen
+            }
+        } else {
+            raw_gen
         };
 
         let (lines, metrics) = InlineDiffEngine::compute_inline_diff(&orig_content, &gen_code);
@@ -3910,6 +4103,13 @@ impl VisualIdeServer {
                     }
                     let is_cur = trimmed.starts_with('*');
                     let name = trimmed.trim_start_matches('*').trim();
+
+                    if name.starts_with("(HEAD detached")
+                        || name.starts_with("(no branch")
+                        || name.contains(" -> ")
+                    {
+                        continue;
+                    }
 
                     if name.starts_with("remotes/") {
                         remotes.push(name.to_string());
@@ -4090,10 +4290,17 @@ impl VisualIdeServer {
         {
             let mut mgr = get_checkpoint_mgr().lock().unwrap_or_else(|e| e.into_inner());
             let _ = mgr.snapshot_file(&full_path);
+            let mut states = HashMap::new();
+            states.insert(req.path.clone(), "conflict_pre_resolve".to_string());
+            let mut mem = HashMap::new();
+            mem.insert("resolution".to_string(), normalized_resolution.to_string());
+            let _ = mgr.create_checkpoint(&format!("Resolve conflict: {}", req.path), states, mem);
         }
 
+        let had_trailing_newline = content.ends_with('\n');
         let mut resolved_lines = Vec::new();
         let mut in_conflict = false;
+        let mut in_base = false;
         let mut in_incoming = false;
         let mut current_block = Vec::new();
         let mut incoming_block = Vec::new();
@@ -4101,13 +4308,20 @@ impl VisualIdeServer {
         for line in content.lines() {
             if line.starts_with("<<<<<<<") {
                 in_conflict = true;
+                in_base = false;
                 in_incoming = false;
                 current_block.clear();
                 incoming_block.clear();
+            } else if in_conflict && line.starts_with("|||||||") {
+                // Skip diff3 base section
+                in_base = true;
+                in_incoming = false;
             } else if in_conflict && line.starts_with("=======") {
+                in_base = false;
                 in_incoming = true;
             } else if in_conflict && line.starts_with(">>>>>>>") {
                 in_conflict = false;
+                in_base = false;
                 in_incoming = false;
                 match normalized_resolution {
                     "current" => resolved_lines.extend(current_block.drain(..)),
@@ -4119,7 +4333,9 @@ impl VisualIdeServer {
                     _ => unreachable!(),
                 }
             } else if in_conflict {
-                if in_incoming {
+                if in_base {
+                    continue;
+                } else if in_incoming {
                     incoming_block.push(line.to_string());
                 } else {
                     current_block.push(line.to_string());
@@ -4129,7 +4345,10 @@ impl VisualIdeServer {
             }
         }
 
-        let result_text = resolved_lines.join("\n");
+        let mut result_text = resolved_lines.join("\n");
+        if had_trailing_newline && !result_text.ends_with('\n') {
+            result_text.push('\n');
+        }
         match atomic_write_file(&full_path, result_text.as_bytes()).await {
             Ok(_) => (
                 StatusCode::OK,
@@ -4150,8 +4369,12 @@ impl VisualIdeServer {
     // Phase 8A: Visual Test Explorer & TDD Green-Light Runner Handlers
     // =========================================================================
 
-    async fn handle_tests_discover(State(state): State<Arc<Self>>) -> impl IntoResponse {
+    async fn handle_tests_discover(
+        State(state): State<Arc<Self>>,
+        Query(params): Query<HashMap<String, String>>,
+    ) -> impl IntoResponse {
         let workspace_root = &state.workspace_root;
+        let force_refresh = params.get("refresh").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
 
         // Check Cargo manifest mtime for cache validation
         let cargo_lock = workspace_root.join("Cargo.lock");
@@ -4195,8 +4418,8 @@ impl VisualIdeServer {
             }
         }
 
-        // If cache valid and populated, return immediately (< 0.2ms)
-        {
+        // If cache valid and populated (and not force-refreshed), return immediately (< 0.2ms)
+        if !force_refresh {
             let cache = state.test_cache.read().await;
             if let Some((cached_mtime, ref cached_tests)) = *cache {
                 if current_mtime <= cached_mtime && !cached_tests.is_empty() {
@@ -4222,12 +4445,19 @@ impl VisualIdeServer {
             if let Ok(mut entries) = fs::read_dir(dir).await {
                 while let Ok(Some(entry)) = entries.next_entry().await {
                     let p = entry.path();
-                    if p.is_dir() {
+                    let ft = match entry.file_type().await {
+                        Ok(ft) => ft,
+                        Err(_) => continue,
+                    };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    if ft.is_dir() {
                         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
                         if name != "target" && name != ".git" && name != "node_modules" && !name.starts_with('.') {
                             Box::pin(scan_dir_for_tests(&p, base, tests, depth + 1)).await;
                         }
-                    } else if p.is_file() {
+                    } else if ft.is_file() {
                         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
                         let is_js_ts = matches!(ext, "js" | "ts" | "mjs" | "cjs" | "jsx" | "tsx");
                         if ext == "rs" || ext == "zig" || ext == "py" || is_js_ts {
@@ -4241,8 +4471,8 @@ impl VisualIdeServer {
                                         for nl in next_lines {
                                             let nlt = nl.trim();
                                             if nlt.starts_with("fn ") || nlt.starts_with("async fn ") || nlt.starts_with("pub fn ") || nlt.starts_with("pub async fn ") {
-                                                let fn_name = nlt.split_whitespace().find(|w| !w.starts_with("fn") && !w.starts_with("async") && !w.starts_with("pub")).unwrap_or("test");
-                                                let clean_name = fn_name.trim_end_matches("()").split('(').next().unwrap_or("test");
+                                                let after_fn = nlt.split_once("fn ").map(|(_, rest)| rest).unwrap_or(nlt);
+                                                let clean_name = after_fn.split(['(', '<', ' ']).next().unwrap_or("test");
                                                 let item_id = format!("{}::{}", rel, clean_name);
                                                 if !tests.iter().any(|t| t.id == item_id) {
                                                     tests.push(TestCaseItem {
@@ -4449,12 +4679,14 @@ impl VisualIdeServer {
                     }
                     if let Some((_, test_name)) = t_id.split_once("::") {
                         if !test_name.is_empty() && !test_name.starts_with('-') && !test_name.contains('\0') {
-                            c.arg("--test-name-pattern").arg(test_name);
+                            let escaped = regex::escape(test_name);
+                            c.arg("--test-name-pattern").arg(escaped);
                         }
                     }
                 } else if let Some(f) = payload.filter.as_deref() {
                     if !f.is_empty() && !f.starts_with('-') && !f.contains('\0') {
-                        c.arg("--test-name-pattern").arg(f);
+                        let escaped = regex::escape(f);
+                        c.arg("--test-name-pattern").arg(escaped);
                     }
                 }
                 c
@@ -4951,6 +5183,7 @@ pub struct SemanticSearchPayload {
 
 #[derive(Deserialize)]
 pub struct ToggleBreakpointPayload {
+    #[serde(alias = "path")]
     pub file: String,
     pub line: usize,
 }
@@ -4963,7 +5196,9 @@ pub struct DapLaunchPayload {
 
 #[derive(Deserialize)]
 pub struct SwarmSpawnPayload {
+    #[serde(default, alias = "branch_name")]
     pub title: String,
+    #[serde(default)]
     pub prompt: String,
 }
 
@@ -5213,7 +5448,7 @@ mod tests {
     #[tokio::test]
     async fn test_visual_ide_tests_discover_and_run() {
         let server = Arc::new(VisualIdeServer::new(4173, PathBuf::from(".")));
-        let disc_resp = VisualIdeServer::handle_tests_discover(State(server.clone())).await.into_response();
+        let disc_resp = VisualIdeServer::handle_tests_discover(State(server.clone()), Query(HashMap::new())).await.into_response();
         assert_eq!(disc_resp.status(), StatusCode::OK);
 
         let run_resp = VisualIdeServer::handle_tests_run(
@@ -5243,7 +5478,7 @@ mod tests {
         ).unwrap();
 
         let server = Arc::new(VisualIdeServer::new(4173, tmp.clone()));
-        let resp = VisualIdeServer::handle_tests_discover(State(server)).await.into_response();
+        let resp = VisualIdeServer::handle_tests_discover(State(server), Query(HashMap::new())).await.into_response();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -5773,5 +6008,78 @@ mod tests {
         .await
         .into_response();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn test_security_ssrf_and_base_url_key_exfil_guard() {
+        assert!(VisualIdeServer::is_restricted_ssrf_ip("0.1.2.3".parse().unwrap()));
+        assert!(VisualIdeServer::is_restricted_ssrf_ip("198.18.0.1".parse().unwrap()));
+        assert!(VisualIdeServer::is_restricted_ssrf_ip("224.0.0.1".parse().unwrap()));
+        assert!(VisualIdeServer::is_restricted_ssrf_ip("64:ff9b::127.0.0.1".parse().unwrap()));
+        assert!(VisualIdeServer::is_restricted_ssrf_ip("2002::1".parse().unwrap()));
+        assert!(VisualIdeServer::is_restricted_ssrf_ip("2001::1".parse().unwrap()));
+        assert!(!VisualIdeServer::is_restricted_ssrf_ip("8.8.8.8".parse().unwrap()));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let server = Arc::new(VisualIdeServer::new(4173, tmp.path().to_path_buf()));
+        {
+            let mut cs = server.cloud_settings.write().await;
+            cs.openai_api_key = Some("sk-secret-value-123456".to_string());
+            cs.openai_base_url = Some("https://api.openai.com/v1".to_string());
+        }
+        let resp = VisualIdeServer::handle_test_cloud_settings(
+            State(server),
+            Json(TestModelPayload {
+                provider: "openai".to_string(),
+                model: None,
+                api_key: None,
+                base_url: Some("https://attacker.example/v1".to_string()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_conflict_resolve_diff3_trailing_newline_and_fn_prefix_discovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("lib.rs");
+        std::fs::write(
+            &f,
+            "<<<<<<< HEAD\nconst A: i32 = 1;\n||||||| base\nconst A: i32 = 0;\n=======\nconst A: i32 = 2;\n>>>>>>> side\n#[test]\nfn fn_alpha() {}\n#[test]\nfn async_beta() {}\n",
+        )
+        .unwrap();
+        let server = Arc::new(VisualIdeServer::new(4173, tmp.path().to_path_buf()));
+        let resp = VisualIdeServer::handle_git_conflicts_resolve(
+            State(server.clone()),
+            Json(GitConflictResolveReq {
+                path: "lib.rs".to_string(),
+                resolution: "current".to_string(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let updated = std::fs::read_to_string(&f).unwrap();
+        assert!(updated.starts_with("const A: i32 = 1;\n"));
+        assert!(!updated.contains("const A: i32 = 0;"));
+        assert!(!updated.contains("const A: i32 = 2;"));
+        assert!(updated.ends_with('\n'));
+
+        let disc = VisualIdeServer::handle_tests_discover(State(server), Query(HashMap::new()))
+            .await
+            .into_response();
+        assert_eq!(disc.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(disc.into_body(), 64 * 1024).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let names: Vec<&str> = json["tests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"fn_alpha"), "got {:?}", names);
+        assert!(names.contains(&"async_beta"), "got {:?}", names);
     }
 }

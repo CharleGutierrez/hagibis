@@ -183,7 +183,11 @@ impl IdeAgentEngine {
                 if name == "target" || name == ".git" || name == ".hgb" || name == "node_modules" {
                     continue;
                 }
-                if entry.file_type().await?.is_dir() {
+                let ft = entry.file_type().await?;
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
                     Box::pin(scan_dir(&p, root_base, out)).await?;
                 } else {
                     let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
@@ -369,16 +373,73 @@ impl IdeAgentEngine {
         let mut final_diffs = Vec::new();
         let mut current_plans: Vec<AgentFilePlan> = Vec::new();
 
-        // 1. Snapshot original contents
+        let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let mut originally_existed: Vec<bool> = Vec::new();
+        let mut resolved_paths: Vec<std::path::PathBuf> = Vec::new();
+        let mut safe_files: Vec<String> = Vec::new();
+
+        // 1. Validate containment and snapshot original contents
         for f in &files {
-            let orig = fs::read_to_string(f).await.unwrap_or_default();
+            let candidate = Path::new(f);
+            let joined = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                canon_root.join(candidate)
+            };
+            let resolved = if joined.exists() {
+                match std::fs::canonicalize(&joined) {
+                    Ok(c) => c,
+                    Err(_) => return Err(format!("Cannot canonicalize path: {}", f)),
+                }
+            } else {
+                let mut cur = joined.clone();
+                let mut tail = Vec::new();
+                while !cur.exists() {
+                    if let Some(name) = cur.file_name() {
+                        tail.push(name.to_os_string());
+                    }
+                    if let Some(parent) = cur.parent() {
+                        cur = parent.to_path_buf();
+                    } else {
+                        break;
+                    }
+                }
+                let mut base = std::fs::canonicalize(&cur).unwrap_or(cur);
+                for seg in tail.into_iter().rev() {
+                    base.push(seg);
+                }
+                base
+            };
+            if !resolved.starts_with(&canon_root) {
+                return Err(format!("Path escapes workspace root: {}", f));
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&resolved) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("Refusing to modify symlink: {}", f));
+                }
+            }
+            let existed = resolved.is_file();
+            let orig = if existed {
+                fs::read_to_string(&resolved).await.unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let display_path = resolved
+                .strip_prefix(&canon_root)
+                .unwrap_or(&resolved)
+                .to_string_lossy()
+                .to_string();
+            originally_existed.push(existed);
+            resolved_paths.push(resolved);
+            safe_files.push(display_path.clone());
             current_plans.push(AgentFilePlan {
-                path: f.clone(),
+                path: display_path.clone(),
                 original_content: orig.clone(),
                 modified_content: orig,
-                explanation: format!("Initial state for {}", f),
+                explanation: format!("Initial state for {}", display_path),
             });
         }
+        let files = safe_files;
 
         let mut success = false;
         let mut last_error_log = String::new();
@@ -414,7 +475,7 @@ impl IdeAgentEngine {
                 .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
                 .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
             let ollama_gen_url = format!("{}/api/generate", ollama_base.trim_end_matches('/'));
-            for plan in &mut current_plans {
+            for (idx, plan) in current_plans.iter_mut().enumerate() {
                 let file_prompt = format!(
                     "Task: {}\nFile: {}\nOriginal Code:\n```\n{}\n```\nOutput ONLY the replacement code enclosed in ``` fenced block.",
                     prompt, plan.path, plan.original_content
@@ -466,7 +527,12 @@ impl IdeAgentEngine {
                     if parts.len() >= 2 {
                         let inner = parts[1];
                         let lines: Vec<&str> = inner.lines().collect();
-                        if !lines.is_empty() && (lines[0].starts_with("rust") || lines[0].starts_with("zig") || lines[0].starts_with("js")) {
+                        let first = lines.first().map(|l| l.trim()).unwrap_or("");
+                        if !lines.is_empty()
+                            && !first.is_empty()
+                            && first.len() <= 20
+                            && first.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '#'))
+                        {
                             lines[1..].join("\n")
                         } else {
                             inner.to_string()
@@ -481,8 +547,8 @@ impl IdeAgentEngine {
                 };
 
                 plan.modified_content = clean;
-                // Temporarily write to disk to test
-                let _ = fs::write(&plan.path, &plan.modified_content).await;
+                // Temporarily write to disk to test (using validated canonical path)
+                let _ = fs::write(&resolved_paths[idx], &plan.modified_content).await;
             }
 
             // Step B: Run Verification Command under Landlock LSM Jail
@@ -542,8 +608,12 @@ impl IdeAgentEngine {
         }
 
         // Revert temporary disk writes back to original so user can review and explicitly commit
-        for plan in &current_plans {
-            let _ = fs::write(&plan.path, &plan.original_content).await;
+        for (idx, plan) in current_plans.iter().enumerate() {
+            if originally_existed.get(idx).copied().unwrap_or(false) {
+                let _ = fs::write(&resolved_paths[idx], &plan.original_content).await;
+            } else {
+                let _ = fs::remove_file(&resolved_paths[idx]).await;
+            }
             final_diffs.push(plan.clone());
         }
 
@@ -613,7 +683,7 @@ impl IdeAgentEngine {
 
         // Check if server responds to initialize or directly provides output
         let mut mcp_initialized = false;
-        let timeout_init = std::time::Duration::from_millis(800);
+        let timeout_init = std::time::Duration::from_millis(3000);
 
         let read_init_fut = async {
             while let Ok(Some(line)) = reader.next_line().await {
@@ -637,11 +707,6 @@ impl IdeAgentEngine {
                                 is_error: true,
                             });
                         }
-                    } else if val.get("result").is_some() {
-                        return Some(McpToolCallResponse {
-                            result: val["result"].clone(),
-                            is_error: false,
-                        });
                     }
                 }
             }
@@ -686,7 +751,7 @@ impl IdeAgentEngine {
         let read_call_fut = async {
             while let Ok(Some(line)) = reader.next_line().await {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
-                    if val.get("id").and_then(|id| id.as_i64()) == Some(2) || val.get("result").is_some() {
+                    if val.get("id").and_then(|id| id.as_i64()) == Some(2) {
                         if let Some(res) = val.get("result") {
                             let is_err = res.get("isError").and_then(|b| b.as_bool()).unwrap_or(false);
                             return Ok(McpToolCallResponse {
@@ -753,8 +818,8 @@ impl IdeAgentEngine {
                     })
                 } else {
                     Ok(McpToolCallResponse {
-                        result: serde_json::json!({ "status": "executed", "tool": tool_name }),
-                        is_error: false,
+                        result: serde_json::json!({ "error": format!("MCP tool '{}' timed out without producing output", tool_name) }),
+                        is_error: true,
                     })
                 }
             }

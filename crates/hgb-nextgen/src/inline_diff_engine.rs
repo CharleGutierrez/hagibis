@@ -404,10 +404,13 @@ impl InlineDiffEngine {
 }
 
 fn truncate_pad(s: &str, width: usize) -> String {
-    if s.len() > width {
-        format!("{}…", &s[..width.saturating_sub(1)])
+    let char_count = s.chars().count();
+    if char_count > width {
+        let truncated: String = s.chars().take(width.saturating_sub(1)).collect();
+        format!("{}…", truncated)
     } else {
-        format!("{:width$}", s, width = width)
+        let pad = " ".repeat(width.saturating_sub(char_count));
+        format!("{}{}", s, pad)
     }
 }
 
@@ -526,5 +529,15 @@ mod tests {
         let sbs = InlineDiffEngine::render_side_by_side(a, b, 40);
         assert!(sbs.contains("ORIGINAL"));
         assert!(sbs.contains("MODIFIED"));
+    }
+
+    #[test]
+    fn test_truncate_pad_utf8_no_panic() {
+        let s = "héllo🚀world✨test";
+        let out = truncate_pad(s, 6);
+        assert_eq!(out.chars().count(), 6);
+        assert!(out.ends_with('…'));
+        let short = truncate_pad("🦀", 5);
+        assert_eq!(short.chars().count(), 5);
     }
 }

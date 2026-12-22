@@ -1,7 +1,8 @@
 // 🪽 Hagibis Sovereign PWA Studio Service Worker (Resilient Per-Asset Precache & Offline Fallbacks)
-const CACHE_NAME = 'hgb-pwa-v15';
-const CDN_CACHE_NAME = 'hgb-pwa-cdn-v15';
+const CACHE_NAME = 'hgb-pwa-v16';
+const CDN_CACHE_NAME = 'hgb-pwa-cdn-v16';
 const MAX_CACHE_ENTRIES = 160;
+const MAX_SHELL_CACHE_ENTRIES = 120;
 
 const LOCAL_SHELL_ASSETS = [
     '/',
@@ -104,8 +105,10 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
     const url = new URL(event.request.url);
 
-    // Bypass caching for dynamic Axum API routes, WebSockets, or mutations
+    // Bypass caching for dynamic Axum API routes, WebSockets, token-bearing URLs, or mutations
     if (
+        !url.protocol.startsWith('http') ||
+        url.searchParams.has('token') ||
         url.pathname.startsWith('/api/') ||
         url.pathname.startsWith('/ws/') ||
         url.pathname.startsWith('/cockpit/ws') ||
@@ -169,13 +172,17 @@ self.addEventListener('fetch', (event) => {
         return;
     }
 
-    // Strategy C: Network-first with cache fallback for HTML shell & local routes
+    // Strategy C: Network-first with cache fallback for HTML shell & same-origin local routes
+    if (url.origin !== self.location.origin) {
+        return;
+    }
     event.respondWith((async () => {
         const shellCache = await caches.open(CACHE_NAME);
         try {
             const networkResp = await fetch(event.request);
             if (networkResp && networkResp.ok) {
                 await shellCache.put(event.request, networkResp.clone());
+                trimCache(CACHE_NAME, MAX_SHELL_CACHE_ENTRIES);
             }
             return networkResp;
         } catch (_) {

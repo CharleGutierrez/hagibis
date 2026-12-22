@@ -214,16 +214,14 @@ impl WorktreeSwarmManager {
                 )
             };
 
-            // Worker step 2: Obtain real diff summary
-            // Attempt `git diff --stat HEAD~1`. If `HEAD~1` does not exist (e.g., initial or shallow commit),
-            // fall back to `git diff --stat` or `git status --short`. If no changes were produced, return "Zero modifications".
-            let head1_diff = tokio::process::Command::new("git")
-                .args(["diff", "--stat", "HEAD~1"])
+            // Worker step 2: Obtain real diff summary against HEAD (never HEAD~1, which leaks prior commits)
+            let head_diff = tokio::process::Command::new("git")
+                .args(["diff", "--stat", "HEAD"])
                 .current_dir(&worktree_dir_clone)
                 .output()
                 .await;
 
-            let diff_candidate = match head1_diff {
+            let diff_candidate = match head_diff {
                 Ok(out) if out.status.success() => {
                     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
                     if s.is_empty() {
@@ -304,11 +302,28 @@ impl WorktreeSwarmManager {
 
     /// Merges an isolated worktree branch back into current HEAD and removes worktree directory
     pub async fn merge_worktree_task(&self, task_id: &str) -> Result<String, String> {
-        let (branch, worktree_path) = {
+        let (branch, worktree_path, status) = {
             let tasks = self.tasks.lock().await;
             let t = tasks.get(task_id).ok_or_else(|| format!("Task {} not found", task_id))?;
-            (t.branch.clone(), t.worktree_path.clone())
+            (t.branch.clone(), t.worktree_path.clone(), t.status.clone())
         };
+
+        if status != SwarmTaskStatus::Passed {
+            return Err(format!(
+                "Cannot merge task {} in state {:?} (only 'passed' tasks can be merged)",
+                task_id, status
+            ));
+        }
+
+        let current_branch = tokio::process::Command::new("git")
+            .args(["branch", "--show-current"])
+            .current_dir(&self.workspace_root)
+            .output()
+            .await
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "HEAD".to_string());
 
         // 1. Merge branch into current HEAD FIRST so a failed/conflicted merge never destroys the worktree!
         let merge_out = tokio::process::Command::new("git")
@@ -324,10 +339,15 @@ impl WorktreeSwarmManager {
 
         if !merge_out.status.success() {
             let err = String::from_utf8_lossy(&merge_out.stderr);
+            let out = String::from_utf8_lossy(&merge_out.stdout);
+            let detail = [err.trim(), out.trim()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" | ");
             return Err(format!(
                 "Merge failed (worktree preserved at {}): {}",
-                worktree_path,
-                err.trim()
+                worktree_path, detail
             ));
         }
 
@@ -357,7 +377,7 @@ impl WorktreeSwarmManager {
             }
         }
 
-        Ok(format!("Successfully merged branch {} into main", branch))
+        Ok(format!("Successfully merged branch {} into {}", branch, current_branch))
     }
 
     /// Lists all active and completed swarm tasks

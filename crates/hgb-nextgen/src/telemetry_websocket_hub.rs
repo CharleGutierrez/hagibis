@@ -1455,6 +1455,14 @@ impl TelemetryWebSocketHub {
                 "/health",
                 get(|| async { "{\"status\":\"ok\",\"service\":\"telemetry_hub\"}" }),
             )
+            .layer(axum::middleware::from_fn_with_state(
+                self.clone(),
+                Self::auth_middleware,
+            ))
+            .layer(axum::middleware::from_fn_with_state(
+                self.clone(),
+                Self::cors_middleware,
+            ))
             .with_state(self)
     }
 
@@ -1564,6 +1572,7 @@ impl TelemetryWebSocketHub {
             path,
             "/"
                 | "/cockpit"
+                | "/cockpit/legacy"
                 | "/manifest.json"
                 | "/manifest.webmanifest"
                 | "/sw.js"
@@ -1796,6 +1805,7 @@ self.addEventListener('fetch', (event) => {
   if (
     event.request.method !== 'GET' ||
     url.origin !== self.location.origin ||
+    url.searchParams.has('token') ||
     url.pathname.startsWith('/api/') ||
     url.pathname.startsWith('/ws/') ||
     url.pathname.startsWith('/cockpit/ws')

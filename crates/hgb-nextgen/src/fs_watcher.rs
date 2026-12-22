@@ -65,6 +65,7 @@ impl WorkspaceFsWatcher {
                             || path_str.contains("/venv/")
                             || path_str.contains("/.venv/")
                             || path_str.contains("/__pycache__/")
+                            || path_str.contains("/.hgb/")
                             || path_str.contains("/.hgb_swarm/")
                             || path_str.contains("/.hgb_snapshots/")
                             || path_str.ends_with('~')

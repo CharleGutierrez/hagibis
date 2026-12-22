@@ -552,9 +552,21 @@ impl AgentLoopEngine {
                             if name.starts_with('.') || name == "target" || name == "node_modules" {
                                 continue;
                             }
-                            if path.is_dir() {
+                            let ft = match entry.file_type().await {
+                                Ok(ft) => ft,
+                                Err(_) => continue,
+                            };
+                            if ft.is_symlink() {
+                                continue;
+                            }
+                            if ft.is_dir() {
                                 stack.push(path);
-                            } else if path.is_file() {
+                            } else if ft.is_file() {
+                                if let Ok(meta) = fs::metadata(&path).await {
+                                    if meta.len() > 256 * 1024 {
+                                        continue;
+                                    }
+                                }
                                 if let Ok(text) = fs::read_to_string(&path).await {
                                     for (idx, line) in text.lines().enumerate() {
                                         if line.contains(query) {
@@ -705,7 +717,20 @@ impl AgentLoopEngine {
             created_at: now,
         };
 
+        const MAX_PENDING_APPROVALS: usize = 128;
+        const APPROVAL_TTL_SECS: u64 = 900;
         let mut lock = self.pending_approvals.lock().await;
+        // Prune expired approvals and cap table size
+        lock.retain(|_, v| now.saturating_sub(v.created_at) <= APPROVAL_TTL_SECS);
+        if lock.len() >= MAX_PENDING_APPROVALS {
+            if let Some(oldest_key) = lock
+                .iter()
+                .min_by_key(|(_, v)| v.created_at)
+                .map(|(k, _)| k.clone())
+            {
+                lock.remove(&oldest_key);
+            }
+        }
         // Index strictly by server-generated cryptographically random approval token
         lock.insert(approval_token.clone(), pending.clone());
 
@@ -714,6 +739,17 @@ impl AgentLoopEngine {
 
     /// Handles a user response to an approval request with high-entropy token requirement and single-consumption enforcement
     pub async fn resolve_approval(&self, token: &str, approved: bool, allow_all: bool) -> Result<ToolResult, String> {
+        self.resolve_approval_for_session(token, approved, allow_all, None).await
+    }
+
+    /// Handles a user response to an approval request with optional session binding verification
+    pub async fn resolve_approval_for_session(
+        &self,
+        token: &str,
+        approved: bool,
+        allow_all: bool,
+        session_id: Option<&str>,
+    ) -> Result<ToolResult, String> {
         // Enforce high-entropy token requirement: reject predictable model call.ids
         if !token.starts_with("appr_") {
             return Err(format!(
@@ -745,6 +781,23 @@ impl AgentLoopEngine {
             consumed.insert(pending.approval_token.clone());
         }
 
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if now.saturating_sub(pending.created_at) > 900 {
+            return Err(format!("Approval token '{}' has expired", pending.approval_token));
+        }
+
+        if let Some(expected_session) = session_id {
+            if !expected_session.is_empty() && pending.session_id != expected_session {
+                return Err(format!(
+                    "Security violation: Approval token '{}' does not belong to this session",
+                    pending.approval_token
+                ));
+            }
+        }
+
         // Verify payload immutability against original registered hash
         let current_arg_bytes = serde_json::to_vec(&pending.arguments).unwrap_or_default();
         let current_hash = {
@@ -760,16 +813,36 @@ impl AgentLoopEngine {
             ));
         }
 
-        if allow_all {
-            self.set_auto_approve(true);
-        }
-
         if !approved {
             return Ok(ToolResult {
                 call_id: pending.call_id,
                 output: "Action rejected by user.".to_string(),
                 is_error: true,
             });
+        }
+
+        // Re-verify target path hash against current canonical path resolution before executing
+        if let Some(ref registered_path_hash) = pending.target_path_hash {
+            let raw_path = pending.arguments.get("path")
+                .or_else(|| pending.arguments.get("target_dir"))
+                .or_else(|| pending.arguments.get("target_file"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Security violation: Approved target path missing".to_string())?;
+            let resolved = self.resolve_path(raw_path)
+                .map_err(|e| format!("Security violation: Target path no longer contained: {}", e))?;
+            let mut hasher = sha2::Sha256::new();
+            sha2::Digest::update(&mut hasher, resolved.to_string_lossy().as_bytes());
+            let current_path_hash = hex::encode(sha2::Digest::finalize(hasher));
+            if &current_path_hash != registered_path_hash {
+                return Err(format!(
+                    "Security violation: Target path hash mismatch for token '{}'",
+                    pending.approval_token
+                ));
+            }
+        }
+
+        if allow_all {
+            self.set_auto_approve(true);
         }
 
         let call = ToolCall {
@@ -1128,5 +1201,28 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(!tracker.contains("appr_token_1"));
         assert_eq!(tracker.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_reject_with_allow_all_does_not_enable_auto_approve() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = AgentLoopEngine::new(tmp.path().to_path_buf());
+        assert!(!engine.is_auto_approve());
+
+        let call = ToolCall {
+            id: "call_deny_1".to_string(),
+            name: "bash_run".to_string(),
+            arguments: serde_json::json!({ "command": "echo hi" }),
+        };
+        let pending = engine.register_pending_approval(&call).await;
+        let res = engine
+            .resolve_approval(&pending.approval_token, false, true)
+            .await
+            .expect("reject ok");
+        assert!(res.is_error);
+        assert!(
+            !engine.is_auto_approve(),
+            "denying a tool call with allow_all=true must NOT enable auto_approve"
+        );
     }
 }

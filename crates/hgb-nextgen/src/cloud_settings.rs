@@ -159,12 +159,57 @@ pub struct CloudSettingsMasked {
 fn mask_key(key: Option<&String>) -> Option<String> {
     key.map(|k| {
         let trimmed = k.trim();
-        if trimmed.len() <= 8 {
+        let chars: Vec<char> = trimmed.chars().collect();
+        if chars.len() <= 8 {
             "****".to_string()
         } else {
-            format!("{}...{}", &trimmed[..4], &trimmed[trimmed.len() - 4..])
+            let prefix: String = chars[..4].iter().collect();
+            let suffix: String = chars[chars.len() - 4..].iter().collect();
+            format!("{}...{}", prefix, suffix)
         }
     })
+}
+
+fn validate_http_base_url(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err(format!("{} base URL must start with http:// or https://", label));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn percent_encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn is_valid_azure_resource(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 63
+        && !raw.starts_with('-')
+        && !raw.ends_with('-')
+        && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn sanitize_http_error(err: &str) -> String {
+    if let Some(idx) = err.find("?key=") {
+        let rest = &err[idx + 5..];
+        let end = rest.find(|c: char| c.is_whitespace() || c == ')' || c == '\'' || c == '"' || c == '&').unwrap_or(rest.len());
+        return format!("{}?key=[REDACTED]{}", &err[..idx], &rest[end..]);
+    }
+    if let Some(idx) = err.find("&key=") {
+        let rest = &err[idx + 5..];
+        let end = rest.find(|c: char| c.is_whitespace() || c == ')' || c == '\'' || c == '"' || c == '&').unwrap_or(rest.len());
+        return format!("{}&key=[REDACTED]{}", &err[..idx], &rest[end..]);
+    }
+    err.to_string()
 }
 
 impl CloudSettings {
@@ -412,7 +457,7 @@ impl CloudSettings {
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("{} request failed: {}", provider_label, e))?;
+            .map_err(|e| format!("{} request failed: {}", provider_label, sanitize_http_error(&e.to_string())))?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -490,7 +535,10 @@ impl CloudSettings {
             "anthropic" => {
                 let key = self.anthropic_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
                     .ok_or_else(|| "Anthropic API key not configured (set ANTHROPIC_API_KEY or add in Settings).".to_string())?;
-                let base = self.anthropic_base_url.as_deref().unwrap_or("https://api.anthropic.com").trim_end_matches('/');
+                let base = validate_http_base_url(
+                    self.anthropic_base_url.as_deref().unwrap_or("https://api.anthropic.com"),
+                    "Anthropic",
+                )?;
                 let url = format!("{}/v1/messages", base);
                 let body = serde_json::json!({
                     "model": self.active_model,
@@ -510,7 +558,7 @@ impl CloudSettings {
                     .json(&body)
                     .send()
                     .await
-                    .map_err(|e| format!("Anthropic request failed: {}", e))?;
+                    .map_err(|e| format!("Anthropic request failed: {}", sanitize_http_error(&e.to_string())))?;
 
                 if !resp.status().is_success() {
                     let err_text = resp.text().await.unwrap_or_default();
@@ -538,8 +586,12 @@ impl CloudSettings {
             "gemini" => {
                 let key = self.gemini_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
                     .ok_or_else(|| "Gemini API key not configured (set GEMINI_API_KEY or add in Settings).".to_string())?;
-                let base = self.gemini_base_url.as_deref().unwrap_or("https://generativelanguage.googleapis.com/v1beta").trim_end_matches('/');
-                let url = format!("{}/models/{}:generateContent?key={}", base, self.active_model, key);
+                let base = validate_http_base_url(
+                    self.gemini_base_url.as_deref().unwrap_or("https://generativelanguage.googleapis.com/v1beta"),
+                    "Gemini",
+                )?;
+                let encoded_model = percent_encode_component(self.active_model.trim());
+                let url = format!("{}/models/{}:generateContent", base, encoded_model);
 
                 let contents: Vec<_> = messages.iter().map(|m| {
                     let role = if m.role == "assistant" { "model" } else { "user" };
@@ -560,10 +612,11 @@ impl CloudSettings {
                 }
 
                 let resp = client.post(&url)
+                    .header("x-goog-api-key", key)
                     .json(&body)
                     .send()
                     .await
-                    .map_err(|e| format!("Gemini request failed: {}", e))?;
+                    .map_err(|e| format!("Gemini request failed: {}", sanitize_http_error(&e.to_string())))?;
 
                 if !resp.status().is_success() {
                     let err_text = resp.text().await.unwrap_or_default();
@@ -624,19 +677,26 @@ impl CloudSettings {
             "azure" => {
                 let key = self.azure_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
                     .ok_or_else(|| "Azure OpenAI API key not configured (set AZURE_OPENAI_API_KEY or add in Settings).".to_string())?;
-                let deployment = self.azure_deployment.as_deref().map(str::trim).filter(|d| !d.is_empty())
-                    .unwrap_or(self.active_model.as_str());
-                let api_ver = self.azure_api_version.as_deref().unwrap_or("2024-10-21");
+                let deployment = percent_encode_component(
+                    self.azure_deployment.as_deref().map(str::trim).filter(|d| !d.is_empty())
+                        .unwrap_or(self.active_model.as_str())
+                );
+                let api_ver = percent_encode_component(
+                    self.azure_api_version.as_deref().map(str::trim).filter(|v| !v.is_empty()).unwrap_or("2024-10-21")
+                );
                 let endpoint = if let Some(custom) = self.azure_base_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
-                    let b = custom.trim_end_matches('/');
+                    let b = validate_http_base_url(custom, "Azure OpenAI")?;
                     if b.contains("/chat/completions") {
-                        b.to_string()
+                        b
                     } else {
                         format!("{}/openai/deployments/{}/chat/completions?api-version={}", b, deployment, api_ver)
                     }
                 } else {
                     let resource = self.azure_resource.as_deref().map(str::trim).filter(|r| !r.is_empty())
                         .ok_or_else(|| "Azure OpenAI resource or endpoint URL required.".to_string())?;
+                    if !is_valid_azure_resource(resource) {
+                        return Err("Azure OpenAI resource name must be a valid DNS label (letters, digits, hyphens).".to_string());
+                    }
                     format!("https://{}.openai.azure.com/openai/deployments/{}/chat/completions?api-version={}", resource, deployment, api_ver)
                 };
 
@@ -656,7 +716,7 @@ impl CloudSettings {
                     .json(&body)
                     .send()
                     .await
-                    .map_err(|e| format!("Azure OpenAI request failed: {}", e))?;
+                    .map_err(|e| format!("Azure OpenAI request failed: {}", sanitize_http_error(&e.to_string())))?;
                 if !resp.status().is_success() {
                     let status = resp.status();
                     let err_text = resp.text().await.unwrap_or_default();
@@ -911,5 +971,21 @@ mod tests {
             let file_mode = file_meta.permissions().mode() & 0o777;
             assert_eq!(file_mode, 0o600, "Credentials file permissions must be 0600");
         }
+    }
+
+    #[test]
+    fn test_mask_key_utf8_and_validators() {
+        let emoji_key = "🔑🚀✨🔥💎🎉🌟🎯🌈".to_string();
+        let masked = mask_key(Some(&emoji_key)).unwrap();
+        assert_eq!(masked, "🔑🚀✨🔥...🎉🌟🎯🌈");
+        assert!(is_valid_azure_resource("my-azure-resource-1"));
+        assert!(!is_valid_azure_resource("-bad"));
+        assert!(!is_valid_azure_resource("bad.host/path"));
+        assert_eq!(
+            sanitize_http_error("GET https://example.com/m?key=secret123&x=1 failed"),
+            "GET https://example.com/m?key=[REDACTED]&x=1 failed"
+        );
+        assert!(validate_http_base_url("file:///etc/passwd", "Test").is_err());
+        assert!(validate_http_base_url("https://api.example.com/", "Test").is_ok());
     }
 }

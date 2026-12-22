@@ -56,11 +56,9 @@ impl SemanticCodebaseIndex {
         let mut dirs = vec![self.workspace_root.clone()];
         let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
 
-        if let Ok(canon_root) = std::fs::canonicalize(&self.workspace_root) {
-            visited_dirs.insert(canon_root);
-        } else {
-            visited_dirs.insert(self.workspace_root.clone());
-        }
+        let canon_root = std::fs::canonicalize(&self.workspace_root)
+            .unwrap_or_else(|_| self.workspace_root.clone());
+        visited_dirs.insert(canon_root.clone());
 
         let mut file_count = 0usize;
 
@@ -76,31 +74,37 @@ impl SemanticCodebaseIndex {
                         Err(_) => continue,
                     };
 
-                    // Prevent directory symlink loops and recursion cycles
-                    if file_type.is_symlink() && path.is_dir() {
+                    // Skip all symlinks to prevent workspace escape and loops
+                    if file_type.is_symlink() {
                         continue;
                     }
 
-                    if path.is_dir() {
+                    if file_type.is_dir() {
                         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                         if name != "target" && name != ".git" && name != "node_modules" && !name.starts_with('.') {
                             if let Ok(canon_path) = std::fs::canonicalize(&path) {
-                                if visited_dirs.insert(canon_path) {
+                                if canon_path.starts_with(&canon_root) && visited_dirs.insert(canon_path) {
                                     dirs.push(path);
                                 }
                             }
                         }
-                    } else if path.is_file() {
+                    } else if file_type.is_file() {
                         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                        if matches!(ext, "rs" | "zig" | "toml" | "json" | "js" | "ts" | "py" | "md" | "c" | "cpp" | "h") {
+                        if matches!(ext, "rs" | "zig" | "toml" | "json" | "js" | "jsx" | "ts" | "tsx" | "py" | "md" | "c" | "cpp" | "h" | "html" | "css" | "go" | "mojo") {
+                            let canon_file = match std::fs::canonicalize(&path) {
+                                Ok(c) if c.starts_with(&canon_root) => c,
+                                _ => continue,
+                            };
                             // Skip files larger than 256KB to avoid massive RAM allocations on 8GB machines
-                            if let Ok(meta) = entry.metadata() {
+                            if let Ok(meta) = std::fs::metadata(&canon_file) {
                                 if meta.len() > 256 * 1024 {
                                     continue;
                                 }
+                            } else {
+                                continue;
                             }
-                            if let Ok(content) = std::fs::read_to_string(&path) {
-                                let rel = path.strip_prefix(&self.workspace_root).unwrap_or(&path);
+                            if let Ok(content) = std::fs::read_to_string(&canon_file) {
+                                let rel = canon_file.strip_prefix(&canon_root).unwrap_or(&canon_file);
                                 let file_chunks = chunk_file_content(&rel.to_string_lossy(), &content);
                                 let remaining = self.max_chunks.saturating_sub(all_chunks.len());
                                 if remaining > 0 {

@@ -31,6 +31,7 @@ pub struct PtySessionMeta {
 pub struct PtyManager {
     workspace_root: PathBuf,
     sessions: Arc<RwLock<HashMap<String, PtySessionMeta>>>,
+    active_kills: Arc<RwLock<HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
 }
 
 impl PtyManager {
@@ -38,6 +39,7 @@ impl PtyManager {
         Self {
             workspace_root,
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            active_kills: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -97,24 +99,51 @@ impl PtyManager {
         meta
     }
 
-    /// Remove a terminal session
+    /// Remove a terminal session and signal any active PTY websocket to terminate its shell
     pub async fn remove_session(&self, session_id: &str) -> bool {
-        let mut lock = self.sessions.write().await;
-        lock.remove(session_id).is_some()
+        let removed_meta = {
+            let mut lock = self.sessions.write().await;
+            lock.remove(session_id).is_some()
+        };
+        let kill_tx = {
+            let mut kills = self.active_kills.write().await;
+            kills.remove(session_id)
+        };
+        if let Some(tx) = kill_tx {
+            let _ = tx.send(());
+            return true;
+        }
+        removed_meta
     }
 
     pub async fn handle_websocket(
         self: Arc<Self>,
-        socket: WebSocket,
+        mut socket: WebSocket,
         working_dir: Option<PathBuf>,
         session_id: Option<String>,
     ) {
-        let sid = session_id.unwrap_or_else(|| "default".to_string());
+        let sid = session_id.unwrap_or_else(|| format!("default-{}", NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed)));
 
-        // Ensure session metadata exists
+        // Reject duplicate active WebSocket connections for the same session ID
+        {
+            let kills = self.active_kills.read().await;
+            if kills.contains_key(&sid) {
+                let _ = socket.send(Message::Text(format!("Session '{}' already has an active PTY connection.\r\n", sid))).await;
+                let _ = socket.close().await;
+                return;
+            }
+        }
+
+        // Enforce MAX_PTY_SESSIONS inside handle_websocket as well as HTTP session creation
         {
             let mut lock = self.sessions.write().await;
             if !lock.contains_key(&sid) {
+                if lock.len() >= MAX_PTY_SESSIONS {
+                    drop(lock);
+                    let _ = socket.send(Message::Text(format!("Maximum active terminal sessions ({}) reached.\r\n", MAX_PTY_SESSIONS))).await;
+                    let _ = socket.close().await;
+                    return;
+                }
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -187,6 +216,11 @@ impl PtyManager {
         };
 
         let master_mutex = Arc::new(Mutex::new(pair.master));
+        let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<()>();
+        {
+            let mut kills = self.active_kills.write().await;
+            kills.insert(sid.clone(), kill_tx);
+        }
         let (mut ws_sender, mut ws_receiver) = socket.split();
 
         // Background thread to read raw PTY bytes and send over channel
@@ -216,61 +250,81 @@ impl PtyManager {
             }
         });
 
-        // WebSocket transmitter task
-        let forward_task = tokio::spawn(async move {
+        // WebSocket transmitter task (sends Close frame on PTY EOF)
+        let mut forward_task = tokio::spawn(async move {
             while let Some(data) = rx_out.recv().await {
                 if ws_sender.send(Message::Binary(data)).await.is_err() {
                     break;
                 }
             }
+            let _ = ws_sender.send(Message::Close(None)).await;
         });
 
-        // Incoming keystrokes & resizes from client
+        // Incoming keystrokes & resizes from client, bounded by PTY EOF and explicit kill handle
         let master_resize = master_mutex.clone();
-        while let Some(msg_res) = ws_receiver.next().await {
-            match msg_res {
-                Ok(Message::Text(text)) => {
-                    if let Ok(ctrl) = serde_json::from_str::<PtyClientMessage>(&text) {
-                        match ctrl {
-                            PtyClientMessage::Input { data } => {
-                                if tx_in.send(data.into_bytes()).await.is_err() {
-                                    break;
+        loop {
+            tokio::select! {
+                _ = &mut kill_rx => {
+                    break;
+                }
+                _ = &mut forward_task => {
+                    break;
+                }
+                next_msg = ws_receiver.next() => {
+                    match next_msg {
+                        Some(Ok(Message::Text(text))) => {
+                            if let Ok(ctrl) = serde_json::from_str::<PtyClientMessage>(&text) {
+                                match ctrl {
+                                    PtyClientMessage::Input { data } => {
+                                        if tx_in.send(data.into_bytes()).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    PtyClientMessage::Resize { cols, rows } => {
+                                        if cols == 0 || rows == 0 {
+                                            continue;
+                                        }
+                                        let m = master_resize.lock().await;
+                                        let _ = m.resize(PtySize {
+                                            rows,
+                                            cols,
+                                            pixel_width: 0,
+                                            pixel_height: 0,
+                                        });
+                                    }
                                 }
-                            }
-                            PtyClientMessage::Resize { cols, rows } => {
-                                let m = master_resize.lock().await;
-                                let _ = m.resize(PtySize {
-                                    rows,
-                                    cols,
-                                    pixel_width: 0,
-                                    pixel_height: 0,
-                                });
+                            } else if tx_in.send(text.into_bytes()).await.is_err() {
+                                break;
                             }
                         }
-                    } else {
-                        if tx_in.send(text.into_bytes()).await.is_err() {
-                            break;
+                        Some(Ok(Message::Binary(bin))) => {
+                            if tx_in.send(bin).await.is_err() {
+                                break;
+                            }
                         }
+                        Some(Ok(Message::Close(_))) | None => break,
+                        _ => {}
                     }
                 }
-                Ok(Message::Binary(bin)) => {
-                    if tx_in.send(bin).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(Message::Close(_)) => break,
-                _ => {}
             }
         }
 
         let _ = child.kill();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = child.wait();
+        }).await;
         drop(tx_in);
         forward_task.abort();
         let _ = read_handle.await;
         let _ = write_handle.await;
 
-        // Clean up session from self.sessions upon disconnect
-        self.remove_session(&sid).await;
+        // Clean up kill handle and session metadata upon disconnect
+        {
+            let mut kills = self.active_kills.write().await;
+            kills.remove(&sid);
+        }
+        let mut lock = self.sessions.write().await;
+        lock.remove(&sid);
     }
 }
 

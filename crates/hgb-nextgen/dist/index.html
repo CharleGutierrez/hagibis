@@ -2374,6 +2374,10 @@
                             <input type="text" id="cfg-azure-deployment" class="settings-input" placeholder="gpt-4o">
                         </div>
                         <div class="settings-group">
+                            <label class="settings-label">API Version</label>
+                            <input type="text" id="cfg-azure-api-version" class="settings-input" placeholder="2024-10-21">
+                        </div>
+                        <div class="settings-group">
                             <label class="settings-label">Azure API Key</label>
                             <form autocomplete="off" onsubmit="return false;" style="display:flex; gap:6px;">
                                 <input type="password" id="cfg-azure-key" autocomplete="new-password" class="settings-input" style="flex:1;" placeholder="...">
@@ -3787,8 +3791,10 @@
             try {
                 await apiInvoke('save_file', { path: tab.path, content });
                 tab.originalContent = content;
-                tab.content = content;
-                tab.isDirty = false;
+                if (getEditorContent() === content) {
+                    tab.content = content;
+                    tab.isDirty = false;
+                }
                 renderTabs();
                 updateGitGutter(tab.path);
                 refreshDiagnosticsForFile(tab.path);
@@ -3825,25 +3831,41 @@
                 closeCtrlK();
 
                 const tab = openTabs[activeTabIdx];
-                const selected = getSelectedText() || getEditorContent();
+                const selection = getSelectedText() || '';
+                const currentBuffer = getEditorContent();
                 toast.info('Computing Cursor Ghost Diff...');
 
                 try {
                     const diffData = await apiInvoke('inline_edit_stream', {
                         path: tab.path,
-                        selected_text: selected,
-                        file_context: getEditorContent(),
+                        selection: selection || null,
                         instruction: prompt,
-                        model: getSelectedModel(),
                     });
+
+                    const speculative = (diffData && typeof diffData.speculative === 'string')
+                        ? diffData.speculative
+                        : (diffData && typeof diffData.full_content === 'string')
+                            ? diffData.full_content
+                            : (diffData && typeof diffData.replacement === 'string')
+                                ? diffData.replacement
+                                : null;
+                    if (speculative === null) {
+                        throw new Error('Server returned empty speculative edit');
+                    }
+
+                    const rawLines = Array.isArray(diffData.lines)
+                        ? diffData.lines
+                        : Array.isArray(diffData.diff_lines)
+                            ? diffData.diff_lines
+                            : [];
 
                     activeGhostDiff = {
                         path: tab.path,
-                        original: getEditorContent(),
-                        replacement: diffData.replacement,
-                        full_content: diffData.full_content || diffData.replacement,
-                        metrics: diffData.metrics,
-                        diff_lines: diffData.diff_lines || [],
+                        original: (typeof diffData.original === 'string') ? diffData.original : currentBuffer,
+                        replacement: speculative,
+                        full_content: speculative,
+                        metrics: diffData.metrics || { added_lines: 0, deleted_lines: 0 },
+                        diff_lines: rawLines,
                     };
 
                     // Apply full content temporarily to Monaco with diff decorations
@@ -3854,7 +3876,8 @@
                         const newDecorations = [];
                         let lineNo = 1;
                         for (const dl of activeGhostDiff.diff_lines) {
-                            if (dl.tag === 'Add') {
+                            const kind = dl.kind || dl.tag;
+                            if (kind === 'Insertion' || kind === 'Add') {
                                 newDecorations.push({
                                     range: new monaco.Range(lineNo, 1, lineNo, 1),
                                     options: {
@@ -3864,7 +3887,7 @@
                                     }
                                 });
                                 lineNo++;
-                            } else if (dl.tag === 'Equal') {
+                            } else if (kind === 'Equal') {
                                 lineNo++;
                             }
                         }
@@ -3872,14 +3895,16 @@
                     }
 
                     // Display floating toolbar
+                    const added = activeGhostDiff.metrics.added_lines || 0;
+                    const deleted = activeGhostDiff.metrics.deleted_lines || 0;
                     const metricsEl = document.getElementById('ghost-diff-metrics');
-                    if (metricsEl && diffData.metrics) {
-                        metricsEl.innerText = `+${diffData.metrics.added_lines} / -${diffData.metrics.deleted_lines}`;
+                    if (metricsEl) {
+                        metricsEl.innerText = `+${added} / -${deleted}`;
                     }
                     const floatWidget = document.getElementById('floating-diff-widget');
                     if (floatWidget) floatWidget.style.display = 'flex';
 
-                    toast.success(`Ghost diff ready (+${diffData.metrics ? diffData.metrics.added_lines : 0}/-${diffData.metrics ? diffData.metrics.deleted_lines : 0}). Press [Tab] to Accept or [Esc] to Reject.`);
+                    toast.success(`Ghost diff ready (+${added}/-${deleted}). Press [Tab] to Accept or [Esc] to Reject.`);
                 } catch (err) {
                     toast.error('Inline Edit Error: ' + err);
                 }
@@ -3925,7 +3950,14 @@
         // Global Keybindings
         function bindGlobalShortcuts() {
             window.addEventListener('keydown', (e) => {
-                const isInputActive = ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName);
+                const activeEl = document.activeElement;
+                const isInputActive = Boolean(
+                    activeEl && (
+                        ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName) ||
+                        activeEl.isContentEditable
+                    )
+                );
+                const isMonacoFocused = Boolean(editorInstance && typeof editorInstance.hasTextFocus === 'function' && editorInstance.hasTextFocus());
 
                 if (((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'p' || e.key === 'P')) || e.key === 'F1') {
                     e.preventDefault();
@@ -3951,7 +3983,7 @@
                 } else if ((e.ctrlKey || e.metaKey) && (e.key === 'i' || e.key === 'I')) {
                     e.preventDefault();
                     switchView('composer');
-                } else if ((e.ctrlKey || e.metaKey) && (e.key === 'd' || e.key === 'D')) {
+                } else if ((e.ctrlKey || e.metaKey) && (e.key === 'd' || e.key === 'D') && !isMonacoFocused && !isInputActive) {
                     e.preventDefault();
                     triggerDiff();
                 } else if ((e.ctrlKey || e.metaKey) && (e.key === 'p' || e.key === 'P')) {
@@ -3977,13 +4009,13 @@
                         editorInstance.updateOptions({ wordWrap: next });
                         toast.info(`Editor Word Wrap: ${next.toUpperCase()}`);
                     }
-                } else if (e.key === 'Tab' && activeGhostDiff) {
+                } else if (e.key === 'Tab' && activeGhostDiff && !isInputActive) {
                     e.preventDefault();
                     acceptGhostDiff();
                 } else if (e.key === 'Escape' && activeGhostDiff) {
                     e.preventDefault();
                     rejectGhostDiff();
-                } else if (e.key === 'Tab' && speculativeContent) {
+                } else if (e.key === 'Tab' && speculativeContent && !isInputActive && !isMonacoFocused) {
                     e.preventDefault();
                     commitTabOverlay();
                 } else if (e.key === 'Escape' && speculativeContent) {
@@ -4177,6 +4209,7 @@
             let ws = null;
             try {
                 ws = new WebSocket(wsUrl);
+                ws.binaryType = 'arraybuffer';
                 ws.onopen = () => {
                     const badge = document.getElementById('pty-status-badge');
                     if (badge) {
@@ -4190,14 +4223,24 @@
                     }
                 };
                 ws.onmessage = (e) => {
+                    const payload = (e.data instanceof ArrayBuffer) ? new Uint8Array(e.data) : e.data;
                     if (term) {
-                        term.write(e.data);
+                        term.write(payload);
                     } else {
                         const fallbackTermOut = document.getElementById('terminal-output');
                         if (fallbackTermOut) {
-                            fallbackTermOut.innerText += e.data;
+                            const text = (payload instanceof Uint8Array) ? new TextDecoder().decode(payload) : String(payload);
+                            fallbackTermOut.innerText += text;
                             fallbackTermOut.scrollTop = fallbackTermOut.scrollHeight;
                         }
+                    }
+                };
+                ws.onclose = () => {
+                    const badge = document.getElementById('pty-status-badge');
+                    if (badge && activePtySessionId === id) {
+                        badge.innerText = 'PTY Closed';
+                        badge.style.background = '#27272a';
+                        badge.style.color = '#a1a1aa';
                     }
                 };
                 ws.onerror = () => {
@@ -4284,8 +4327,16 @@
                 const tabEl = document.createElement('div');
                 tabEl.className = `term-session-tab ${isActive ? 'active' : ''}`;
                 tabEl.onclick = () => switchTerminalSession(id);
-                tabEl.innerHTML = `<span><i class="fa fa-terminal" style="font-size:9px;"></i> ${escapeHtml(sess.name)}</span>
-                    <span class="term-session-close" onclick="killTerminalSession('${id}', event)" title="Close Terminal Session">&times;</span>`;
+                const labelSpan = document.createElement('span');
+                labelSpan.innerHTML = '<i class="fa fa-terminal" style="font-size:9px;"></i> ';
+                labelSpan.appendChild(document.createTextNode(sess.name));
+                const closeSpan = document.createElement('span');
+                closeSpan.className = 'term-session-close';
+                closeSpan.title = 'Close Terminal Session';
+                closeSpan.innerHTML = '&times;';
+                closeSpan.addEventListener('click', (ev) => killTerminalSession(id, ev));
+                tabEl.appendChild(labelSpan);
+                tabEl.appendChild(closeSpan);
                 tabsContainer.appendChild(tabEl);
             });
         }
@@ -4345,10 +4396,13 @@
         }
 
         function runTermQuick(cmd) {
-            if (ptyWs && ptyWs.readyState === WebSocket.OPEN) {
-                ptyWs.send(JSON.stringify({ type: 'input', data: cmd + '\n' }));
+            const activeSess = activePtySessionId ? ptySessions.get(activePtySessionId) : null;
+            if (activeSess && activeSess.ws && activeSess.ws.readyState === WebSocket.OPEN) {
+                activeSess.ws.send(JSON.stringify({ type: 'input', data: cmd + '\n' }));
+                if (activeSess.term) activeSess.term.focus();
             } else {
-                document.getElementById('term-input').value = cmd;
+                const inp = document.getElementById('term-input');
+                if (inp) inp.value = cmd;
                 execTermCommand();
             }
         }
@@ -4359,9 +4413,10 @@
             if (!cmd) return;
             input.value = '';
 
-            if (ptyWs && ptyWs.readyState === WebSocket.OPEN) {
-                ptyWs.send(JSON.stringify({ type: 'input', data: cmd + '\n' }));
-                if (ptyTerm) ptyTerm.focus();
+            const activeSess = activePtySessionId ? ptySessions.get(activePtySessionId) : null;
+            if (activeSess && activeSess.ws && activeSess.ws.readyState === WebSocket.OPEN) {
+                activeSess.ws.send(JSON.stringify({ type: 'input', data: cmd + '\n' }));
+                if (activeSess.term) activeSess.term.focus();
                 return;
             }
 
@@ -4413,7 +4468,9 @@
                     try {
                         const data = JSON.parse(event.data);
                         const kind = data.kind;
-                        const paths = data.paths || [];
+                        const paths = Array.isArray(data.paths)
+                            ? data.paths
+                            : (typeof data.path === 'string' && data.path ? [data.path] : []);
 
                         // 1. If file created, deleted, or renamed -> debounce refresh explorer tree and git status
                         if (kind === 'create' || kind === 'remove' || kind === 'rename') {
@@ -4615,6 +4672,14 @@
                     const el = document.getElementById('cfg-azure-deployment');
                     if (el) el.value = res.azure_deployment;
                 }
+                const azVer = document.getElementById('cfg-azure-api-version');
+                if (azVer) azVer.value = res.azure_api_version || '';
+                ['anthropic', 'openai', 'gemini', 'deepseek', 'xai', 'mistral', 'groq', 'openrouter', 'nvidia', 'azure', 'local_openai'].forEach(p => {
+                    if (!res[`${p}_api_key`]) {
+                        const k = document.getElementById(`cfg-${p}-key`);
+                        if (k) k.value = '';
+                    }
+                });
                 setBadge('cfg-codex-status', Boolean(res.codex_configured), 'Authenticated', 'Not Authenticated');
                 setBadge('cfg-copilot-status', Boolean(res.copilot_configured), 'Authenticated', 'Not Authenticated');
 
@@ -4697,6 +4762,7 @@
                 azure_api_key: document.getElementById('cfg-azure-key')?.value.trim() || null,
                 azure_resource: document.getElementById('cfg-azure-resource')?.value.trim() || null,
                 azure_deployment: document.getElementById('cfg-azure-deployment')?.value.trim() || null,
+                azure_api_version: document.getElementById('cfg-azure-api-version')?.value.trim() || null,
                 azure_base_url: document.getElementById('cfg-azure-url')?.value.trim() || null,
                 local_openai_base_url: document.getElementById('cfg-local_openai-url')?.value.trim() || null,
                 local_openai_api_key: document.getElementById('cfg-local_openai-key')?.value.trim() || null,
@@ -4792,8 +4858,8 @@
                         html += `
                         <div class="agent-step-card">
                             <div class="agent-step-header">
-                                <span style="color:#60a5fa;">Step ${s.step_number}: ${escapeHtml(s.action)}</span>
-                                <span class="badge" style="background:${stepSuccess ? '#064e3b' : '#7f1d1d'}; color:${stepSuccess ? '#34d399' : '#f87171'};">${s.status}</span>
+                                <span style="color:#60a5fa;">Step ${Number(s.step_number) || 0}: ${escapeHtml(s.action)}</span>
+                                <span class="badge" style="background:${stepSuccess ? '#064e3b' : '#7f1d1d'}; color:${stepSuccess ? '#34d399' : '#f87171'};">${escapeHtml(s.status)}</span>
                             </div>
                             <div class="agent-step-thought">${escapeHtml(s.thought)}</div>
                             ${s.command_output ? `<div class="agent-step-output">${escapeHtml(s.command_output)}</div>` : ''}
@@ -4807,7 +4873,7 @@
                             const fname = f.path.split('/').pop();
                             html += `<div style="background:#111827; padding:10px 14px; border-radius:6px; border:1px solid #1f2937; margin-bottom:8px; display:flex; justify-content:space-between; align-items:center;">
                                 <div>
-                                    <span style="font-weight:700; color:#60a5fa;">${fname}</span>
+                                    <span style="font-weight:700; color:#60a5fa;">${escapeHtml(fname)}</span>
                                     <div style="font-size:11px; color:#9ca3af;">${escapeHtml(f.explanation)}</div>
                                 </div>
                                 <div style="display:flex; gap:6px;">
@@ -4853,7 +4919,7 @@
                     const fname = f.path.split('/').pop();
                     html += `<div style="background:#111827; padding:10px 14px; border-radius:6px; border:1px solid #1f2937; margin-bottom:8px; display:flex; justify-content:space-between; align-items:center;">
                         <div>
-                            <span style="font-weight:700; color:#60a5fa;">${fname}</span>
+                            <span style="font-weight:700; color:#60a5fa;">${escapeHtml(fname)}</span>
                             <div style="font-size:11px; color:#9ca3af;">${escapeHtml(f.explanation)}</div>
                         </div>
                         <div style="display:flex; gap:6px;">
@@ -5337,21 +5403,37 @@
 
             displayList.forEach(m => {
                 if (m.role === 'user') {
-                    stream.innerHTML += `<div class="chat-bubble chat-user">${escapeHtml(m.content)}</div>`;
+                    const userBubble = document.createElement('div');
+                    userBubble.className = 'chat-bubble chat-user';
+                    userBubble.textContent = m.content;
+                    stream.appendChild(userBubble);
                 } else {
-                    let bubbleHtml = `<div class="chat-bubble chat-ai"><div>${escapeHtml(m.content)}</div>`;
+                    const aiBubble = document.createElement('div');
+                    aiBubble.className = 'chat-bubble chat-ai';
+                    const textDiv = document.createElement('div');
+                    textDiv.textContent = m.content;
+                    aiBubble.appendChild(textDiv);
                     const code = extractCodeBlock(m.content);
                     if (code) {
-                        bubbleHtml += `
-                            <div class="chat-snippet-box">${escapeHtml(code)}</div>
-                            <div class="chat-actions-row">
-                                <button class="btn btn-green" onclick="setSpeculativeAndDiff('${escapeJsString(code)}')"><i class="fa fa-code-compare"></i> Preview Diff</button>
-                                <button class="btn btn-primary" onclick="setSpeculativeAndCommit('${escapeJsString(code)}')"><i class="fa fa-check"></i> Accept Edit [Tab]</button>
-                            </div>
-                        `;
+                        const snippet = document.createElement('div');
+                        snippet.className = 'chat-snippet-box';
+                        snippet.textContent = code;
+                        aiBubble.appendChild(snippet);
+                        const actions = document.createElement('div');
+                        actions.className = 'chat-actions-row';
+                        const diffBtn = document.createElement('button');
+                        diffBtn.className = 'btn btn-green';
+                        diffBtn.innerHTML = '<i class="fa fa-code-compare"></i> Preview Diff';
+                        diffBtn.addEventListener('click', () => setSpeculativeAndDiff(code));
+                        const acceptBtn = document.createElement('button');
+                        acceptBtn.className = 'btn btn-primary';
+                        acceptBtn.innerHTML = '<i class="fa fa-check"></i> Accept Edit [Tab]';
+                        acceptBtn.addEventListener('click', () => setSpeculativeAndCommit(code));
+                        actions.appendChild(diffBtn);
+                        actions.appendChild(acceptBtn);
+                        aiBubble.appendChild(actions);
                     }
-                    bubbleHtml += `</div>`;
-                    stream.innerHTML += bubbleHtml;
+                    stream.appendChild(aiBubble);
                 }
             });
             stream.scrollTop = stream.scrollHeight;
@@ -5419,6 +5501,8 @@
         }
 
         async function runAutonomousAgentLoop(userPrompt) {
+            if (isCopilotStreaming) return;
+            isCopilotStreaming = true;
             const chatStream = document.getElementById('chat-stream');
             let isAutoApprove = document.getElementById('agent-auto-approve')?.checked || false;
             let currentFile = (activeTabIdx >= 0 && openTabs[activeTabIdx]) ? openTabs[activeTabIdx].path : null;
@@ -5443,6 +5527,7 @@
             const maxSteps = 15;
             let finished = false;
 
+            try {
             while (!finished && stepIdx < maxSteps) {
                 stepIdx++;
                 isAutoApprove = document.getElementById('agent-auto-approve')?.checked || false;
@@ -5456,26 +5541,45 @@
                         model: getSelectedModel()
                     });
 
+                    const isApprovalReq = (stepRes.type === 'tool_approval_required' || stepRes.requires_approval) && (stepRes.approval_id || stepRes.approval_token);
+                    const isToolExec = (stepRes.type === 'tool_executed' || stepRes.tool_executed);
+                    const isDone = (stepRes.type === 'message' && stepRes.is_final) || Boolean(stepRes.is_finished);
+                    const toolName = stepRes.tool_name || stepRes.tool || '';
+                    const toolArgs = stepRes.tool_arguments || (stepRes.arguments ? JSON.stringify(stepRes.arguments, null, 2) : '');
+                    const toolOutput = stepRes.output ?? stepRes.tool_result ?? '(No output)';
+                    const thought = stepRes.thought || stepRes.agent_message || '';
+                    const approvalId = stepRes.approval_id || stepRes.approval_token || '';
+
                     // 1. If approval required, pause and await user decision
-                    if (stepRes.requires_approval && stepRes.approval_id) {
+                    if (isApprovalReq) {
                         bodyEl.classList.remove('typing-cursor');
-                        bodyEl.innerText = stepRes.agent_message || 'Agent requested tool execution permission:';
+                        bodyEl.innerText = thought || 'Agent requested tool execution permission:';
                         
                         const appCard = document.createElement('div');
-                        appCard.id = `approval-card-${stepRes.approval_id}`;
+                        appCard.id = `approval-card-${approvalId}`;
                         appCard.className = 'agent-approval-card';
-                        appCard.innerHTML = `
-                            <div class="agent-approval-header">
-                                <span><i class="fa fa-shield-halved"></i> Tool Permission Gate: <strong>${escapeHtml(stepRes.tool_name || '')}</strong></span>
-                                <span class="badge" style="background:#78350f; color:#fef3c7;">Approval Required</span>
-                            </div>
-                            <div class="agent-approval-details">${escapeHtml(stepRes.tool_arguments || '')}</div>
-                            <div style="display:flex; gap:6px; margin-top:4px;">
-                                <button class="btn btn-green" style="padding:2px 8px; font-size:11px;" onclick="handleToolApproval('${stepRes.approval_id}', true, false)"><i class="fa fa-check"></i> Allow Once</button>
-                                <button class="btn btn-indigo" style="padding:2px 8px; font-size:11px;" onclick="handleToolApproval('${stepRes.approval_id}', true, true)"><i class="fa fa-bolt"></i> Allow All</button>
-                                <button class="btn" style="padding:2px 8px; font-size:11px; color:#ef4444; border-color:#ef4444;" onclick="handleToolApproval('${stepRes.approval_id}', false, false)"><i class="fa fa-xmark"></i> Deny</button>
-                            </div>
-                        `;
+                        const hdr = document.createElement('div');
+                        hdr.className = 'agent-approval-header';
+                        hdr.innerHTML = `<span><i class="fa fa-shield-halved"></i> Tool Permission Gate: <strong>${escapeHtml(toolName)}</strong></span><span class="badge" style="background:#78350f; color:#fef3c7;">Approval Required</span>`;
+                        const det = document.createElement('div');
+                        det.className = 'agent-approval-details';
+                        det.textContent = toolArgs;
+                        const btnRow = document.createElement('div');
+                        btnRow.style.cssText = 'display:flex; gap:6px; margin-top:4px;';
+                        const mkBtn = (cls, style, html, approved, allowAll) => {
+                            const b = document.createElement('button');
+                            b.className = cls;
+                            b.style.cssText = style;
+                            b.innerHTML = html;
+                            b.addEventListener('click', () => handleToolApproval(approvalId, approved, allowAll));
+                            return b;
+                        };
+                        btnRow.appendChild(mkBtn('btn btn-green', 'padding:2px 8px; font-size:11px;', '<i class="fa fa-check"></i> Allow Once', true, false));
+                        btnRow.appendChild(mkBtn('btn btn-indigo', 'padding:2px 8px; font-size:11px;', '<i class="fa fa-bolt"></i> Allow All', true, true));
+                        btnRow.appendChild(mkBtn('btn', 'padding:2px 8px; font-size:11px; color:#ef4444; border-color:#ef4444;', '<i class="fa fa-xmark"></i> Deny', false, false));
+                        appCard.appendChild(hdr);
+                        appCard.appendChild(det);
+                        appCard.appendChild(btnRow);
                         timelineEl.appendChild(appCard);
                         chatStream.scrollTop = chatStream.scrollHeight;
 
@@ -5488,55 +5592,60 @@
                     }
 
                     // 2. Render tool execution output card
-                    if (stepRes.tool_executed) {
+                    if (isToolExec) {
                         const toolCard = document.createElement('div');
                         toolCard.className = 'agent-tool-card';
                         const toggleId = `tool_out_${Date.now()}_${stepIdx}`;
                         toolCard.innerHTML = `
-                            <div class="agent-tool-header" onclick="document.getElementById('${toggleId}').style.display = (document.getElementById('${toggleId}').style.display === 'none' ? 'block' : 'none')">
-                                <span><i class="fa fa-wrench"></i> Tool Executed: <strong>${escapeHtml(stepRes.tool_name || '')}</strong></span>
+                            <div class="agent-tool-header" onclick="const el=document.getElementById('${toggleId}'); if(el) el.style.display = (el.style.display === 'none' ? 'block' : 'none')">
+                                <span><i class="fa fa-wrench"></i> Tool Executed: <strong>${escapeHtml(toolName)}</strong></span>
                                 <span style="font-size:10px; color:#10b981;">Result Available <i class="fa fa-chevron-down" style="font-size:9px;"></i></span>
                             </div>
-                            <div class="agent-tool-output" id="${toggleId}" style="display:none;">${escapeHtml(stepRes.tool_result || '(No output)')}</div>
+                            <div class="agent-tool-output" id="${toggleId}" style="display:none;">${escapeHtml(toolOutput)}</div>
                         `;
                         timelineEl.appendChild(toolCard);
                         chatStream.scrollTop = chatStream.scrollHeight;
 
-                        if (stepRes.tool_name === 'file_write' || stepRes.tool_name === 'file_patch') {
+                        if (toolName === 'file_write' || toolName === 'file_patch') {
                             loadWorkspace();
                             if (activeTabIdx >= 0 && openTabs[activeTabIdx]) {
                                 const activePath = openTabs[activeTabIdx].path;
                                 apiInvoke('read_file', { path: activePath }).then(c => {
-                                    setEditorContent(c, openTabs[activeTabIdx].lang);
+                                    const txt = (c && typeof c.content === 'string') ? c.content : c;
+                                    if (typeof txt === 'string') setEditorContent(txt, openTabs[activeTabIdx].lang);
                                 }).catch(_ => {});
                             }
                         }
                     }
 
                     // 3. Check if loop is finished
-                    if (stepRes.is_finished) {
+                    if (isDone) {
                         finished = true;
                         bodyEl.classList.remove('typing-cursor');
-                        bodyEl.innerText = stepRes.final_answer || stepRes.agent_message || 'Task completed successfully.';
+                        const finalMsg = stepRes.content || stepRes.final_answer || thought || 'Task completed successfully.';
+                        bodyEl.innerText = finalMsg;
                         
                         if (activeChatSession) {
                             activeChatSession.messages.push({
                                 id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
                                 role: 'assistant',
-                                content: `[Devin Loop (${stepIdx} steps)] ${stepRes.final_answer || stepRes.agent_message || ''}`,
+                                content: `[Devin Loop (${stepIdx} steps)] ${finalMsg}`,
                                 timestamp_utc: new Date().toISOString()
                             });
                             apiInvoke('save_chat_session', { session: activeChatSession, root_path: null }).catch(_ => {});
                         }
                         toast.success(`Devin Agent loop finished in ${stepIdx} steps!`);
-                    } else if (stepRes.agent_message) {
-                        bodyEl.innerText = stepRes.agent_message;
+                    } else if (thought) {
+                        bodyEl.innerText = thought;
                     }
                 } catch (err) {
                     bodyEl.classList.remove('typing-cursor');
                     bodyEl.innerHTML = `<span style="color:#ef4444;"><i class="fa fa-circle-exclamation"></i> Agent Loop Error: ${escapeHtml(err)}</span>`;
                     finished = true;
                 }
+            }
+            } finally {
+                isCopilotStreaming = false;
             }
 
             bodyEl.classList.remove('typing-cursor');
@@ -5571,15 +5680,30 @@
                     return;
                 }
 
-                let html = '';
+                list.innerHTML = '';
+                const bFrag = document.createDocumentFragment();
                 for (const b of currentGitBranches) {
                     const isCur = (b === current);
-                    html += `<div class="branch-list-item ${isCur ? 'current' : ''}" onclick="switchGitBranch('${escapeHtml(b)}')">
-                        <span><i class="fa fa-${isCur ? 'check' : 'code-branch'}" style="color:${isCur ? '#22d3ee' : '#71717a'}; margin-right:6px;"></i> ${escapeHtml(b)}</span>
-                        ${isCur ? '<span class="badge" style="background:#083344; color:#22d3ee; font-size:9px;">Active</span>' : '<span style="font-size:11px; color:#a1a1aa;">Checkout</span>'}
-                    </div>`;
+                    const row = document.createElement('div');
+                    row.className = `branch-list-item ${isCur ? 'current' : ''}`;
+                    row.addEventListener('click', () => switchGitBranch(b));
+                    const left = document.createElement('span');
+                    left.innerHTML = `<i class="fa fa-${isCur ? 'check' : 'code-branch'}" style="color:${isCur ? '#22d3ee' : '#71717a'}; margin-right:6px;"></i> `;
+                    left.appendChild(document.createTextNode(b));
+                    row.appendChild(left);
+                    const right = document.createElement('span');
+                    if (isCur) {
+                        right.className = 'badge';
+                        right.style.cssText = 'background:#083344; color:#22d3ee; font-size:9px;';
+                        right.textContent = 'Active';
+                    } else {
+                        right.style.cssText = 'font-size:11px; color:#a1a1aa;';
+                        right.textContent = 'Checkout';
+                    }
+                    row.appendChild(right);
+                    bFrag.appendChild(row);
                 }
-                list.innerHTML = html;
+                list.appendChild(bFrag);
             } catch (err) {
                 if (list) list.innerHTML = `<div style="padding:14px; color:#ef4444; text-align:center;">Failed to list branches: ${escapeHtml(err)}</div>`;
             }
@@ -5596,7 +5720,7 @@
                 toast.info(`Checking out branch: ${branchName}...`);
                 const res = await apiInvoke('git_branch_checkout', { branch: branchName, create_new: false });
                 closeBranchManagerModal();
-                toast.success(`Switched to branch: ${res.current_branch}`);
+                toast.success(`Switched to branch: ${res.branch || res.current_branch || branchName}`);
                 await refreshGitStatus();
                 loadWorkspace();
             } catch (err) {
@@ -5615,7 +5739,7 @@
                 toast.info(`Creating and checking out branch: ${name}...`);
                 const res = await apiInvoke('git_branch_checkout', { branch: name, create_new: true });
                 closeBranchManagerModal();
-                toast.success(`Created & checked out branch: ${res.current_branch}`);
+                toast.success(`Created & checked out branch: ${res.branch || res.current_branch || name}`);
                 await refreshGitStatus();
                 loadWorkspace();
             } catch (err) {
@@ -5783,6 +5907,15 @@
                         });
                         if (res.status === 401) {
                             openAuthModal();
+                            if (activeStreamElement) {
+                                const bodyEl = activeStreamElement.querySelector('.stream-body');
+                                if (bodyEl) {
+                                    bodyEl.classList.remove('typing-cursor');
+                                    bodyEl.innerText = 'Authentication required. Please enter your session token.';
+                                }
+                            }
+                            isCopilotStreaming = false;
+                            return;
                         }
 
                         if (res.ok && res.body) {
@@ -5886,7 +6019,7 @@
                 apiInvoke('save_chat_session', { session: activeChatSession, root_path: null }).catch(e => console.warn('Save chat turn notice:', e));
             }
 
-            const code = extractCodeBlock(fullText);
+            const code = extractCodeBlock(displayText);
             if (code) {
                 speculativeContent = code;
                 activeStreamElement.innerHTML += `
@@ -5916,7 +6049,17 @@
         }
 
         function escapeJsString(str) {
-            return str.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '\\"').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
+            return String(str)
+                .replace(/\\/g, '\\\\')
+                .replace(/'/g, "\\'")
+                .replace(/"/g, '\\x22')
+                .replace(/</g, '\\x3c')
+                .replace(/>/g, '\\x3e')
+                .replace(/&/g, '\\x26')
+                .replace(/\n/g, '\\n')
+                .replace(/\r/g, '\\r')
+                .replace(/\u2028/g, '\\u2028')
+                .replace(/\u2029/g, '\\u2029');
         }
 
         async function previewSpeculativeDiff() {
@@ -6111,8 +6254,9 @@
                 try {
                     const res = await apiInvoke('semantic_search', { query, limit: 20 });
                     summary.style.display = 'block';
-                    const hits = res.results || [];
-                    summary.innerHTML = `<span><strong>${hits.length}</strong> semantic matches (Indexed: <strong>${res.indexed_files || 0}</strong> chunks)</span>`;
+                    const hits = Array.isArray(res) ? res : (res && Array.isArray(res.results) ? res.results : []);
+                    const indexedCount = Array.isArray(res) ? hits.length : (res?.indexed_files || 0);
+                    summary.innerHTML = `<span><strong>${hits.length}</strong> semantic matches (Indexed: <strong>${indexedCount}</strong> chunks)</span>`;
                     if (hits.length === 0) {
                         container.innerHTML = '<div style="padding:14px; color:#71717a; text-align:center; font-size:12px;">No semantic matches found</div>';
                         return;
@@ -6122,7 +6266,8 @@
                     hits.forEach(h => {
                         const fname = h.file_path.split('/').pop();
                         const relPath = h.file_path.includes('/') ? h.file_path.slice(h.file_path.indexOf('/') + 1) : h.file_path;
-                        const scorePct = (h.similarity_score * 100).toFixed(1);
+                        const rawScore = (typeof h.score === 'number') ? h.score : (typeof h.similarity_score === 'number' ? h.similarity_score : 0);
+                        const scorePct = (rawScore * 100).toFixed(1);
                         const fileRow = document.createElement('div');
                         fileRow.className = 'search-match-file';
                         fileRow.addEventListener('click', () => jumpToSearchMatch(h.file_path, h.start_line, 0));
@@ -6296,7 +6441,24 @@
         async function refreshGitStatus() {
             try {
                 const status = await apiInvoke('get_git_status', { root_path: null });
-                if (!status || !status.branch) return;
+                if (!status || !status.branch) {
+                    currentGitStatus = null;
+                    const badge = document.getElementById('git-branch-badge');
+                    if (badge) badge.innerHTML = `<i class="fa fa-code-branch"></i> No repo`;
+                    const sbBranch = document.getElementById('sb-branch-name');
+                    if (sbBranch) sbBranch.innerText = 'no-git';
+                    ['git-staged-count', 'git-unstaged-count', 'git-untracked-count'].forEach(id => {
+                        const el = document.getElementById(id);
+                        if (el) el.innerText = '0';
+                    });
+                    const navBadge = document.getElementById('git-badge-count');
+                    if (navBadge) navBadge.style.display = 'none';
+                    const actBadge = document.getElementById('act-git-badge');
+                    if (actBadge) actBadge.style.display = 'none';
+                    const list = document.getElementById('git-changes-list');
+                    if (list) list.innerHTML = '<div style="padding:12px; color:#71717a; text-align:center; font-size:12px;">Not a Git repository</div>';
+                    return;
+                }
                 currentGitStatus = status;
 
                 const badge = document.getElementById('git-branch-badge');
@@ -6623,10 +6785,10 @@
                 const diag = await apiInvoke('get_diagnostics');
                 const footer = document.getElementById('diag-footer');
                 footer.innerHTML = `
-                    <div title="${diag.myers_ses}"><i class="fa fa-microchip"></i> SIMD: ${diag.myers_ses}</div>
-                    <div title="${diag.landlock_confinement}"><i class="fa fa-shield-halved"></i> LSM: ${diag.landlock_confinement}</div>
-                    <div title="${diag.local_llm}"><i class="fa fa-brain"></i> LLM: ${diag.local_llm}</div>
-                    <div><i class="fa fa-memory"></i> RAM: ${diag.memory_resident}</div>
+                    <div title="${escapeHtml(diag.myers_ses)}"><i class="fa fa-microchip"></i> SIMD: ${escapeHtml(diag.myers_ses)}</div>
+                    <div title="${escapeHtml(diag.landlock_confinement)}"><i class="fa fa-shield-halved"></i> LSM: ${escapeHtml(diag.landlock_confinement)}</div>
+                    <div title="${escapeHtml(diag.local_llm)}"><i class="fa fa-brain"></i> LLM: ${escapeHtml(diag.local_llm)}</div>
+                    <div><i class="fa fa-memory"></i> RAM: ${escapeHtml(diag.memory_resident)}</div>
                 `;
             } catch (err) {
                 console.warn('Diagnostics telemetry failed:', err);
@@ -6791,8 +6953,8 @@
                             <div style="display:flex; align-items:flex-start; gap:8px;">
                                 <i class="fa ${icon} ${colorClass}" style="margin-top:2px;"></i>
                                 <div>
-                                    <span style="font-weight:700;" class="${colorClass}">${d.level.toUpperCase()}</span>
-                                    ${d.code ? `<span class="badge" style="background:#27272a; color:#a1a1aa; margin-left:6px;">${d.code}</span>` : ''}
+                                    <span style="font-weight:700;" class="${colorClass}">${escapeHtml((d.level || 'info').toUpperCase())}</span>
+                                    ${d.code ? `<span class="badge" style="background:#27272a; color:#a1a1aa; margin-left:6px;">${escapeHtml(d.code)}</span>` : ''}
                                     <div style="color:#f4f4f5; margin-top:2px;">${escapeHtml(d.message)}</div>
                                     <div style="font-size:11px; color:#71717a; margin-top:2px;">Line ${d.primary_line_start || 1}, Col ${d.primary_col_start || 1}</div>
                                 </div>
@@ -7218,12 +7380,13 @@
                 toast.warn('Please open a file to set breakpoints.');
                 return;
             }
-            const path = openTabs[activeTabIdx].path;
+            const file = openTabs[activeTabIdx].path;
             try {
-                const res = await apiInvoke('dap_toggle_breakpoint', { path, line });
-                cachedBreakpoints = res.breakpoints || [];
+                const res = await apiInvoke('dap_toggle_breakpoint', { file, line });
+                const allBps = await apiInvoke('dap_get_breakpoints');
+                cachedBreakpoints = Array.isArray(allBps) ? allBps : (allBps?.breakpoints || []);
                 renderGutterBreakpoints();
-                toast.info((res.action === 'added' ? 'Added' : 'Removed') + ` breakpoint at line ${line}`);
+                toast.info((res && res.verified ? 'Added' : 'Toggled') + ` breakpoint at line ${line}`);
             } catch (err) {
                 toast.error('Failed to toggle breakpoint: ' + err);
             }
@@ -7233,7 +7396,7 @@
             if (!cachedBreakpoints || cachedBreakpoints.length === 0) {
                 try {
                     const res = await apiInvoke('dap_get_breakpoints');
-                    cachedBreakpoints = res.breakpoints || [];
+                    cachedBreakpoints = Array.isArray(res) ? res : (res?.breakpoints || []);
                 } catch (e) {
                     cachedBreakpoints = [];
                 }
@@ -7250,11 +7413,12 @@
                     bpList.innerHTML = '';
                     const bpFrag = document.createDocumentFragment();
                     cachedBreakpoints.forEach(bp => {
-                        const fname = bp.file_path.split('/').pop();
+                        const bpFile = bp.file || bp.file_path || '';
+                        const fname = bpFile.split('/').pop();
                         const row = document.createElement('div');
                         row.style.cssText = 'display:flex; justify-content:space-between; align-items:center; padding:3px 0; border-bottom:1px solid #1e293b; cursor:pointer;';
                         row.addEventListener('click', () => {
-                            openFile(bp.file_path).then(() => {
+                            if (bpFile) openFile(bpFile).then(() => {
                                 if (editorInstance) {
                                     editorInstance.revealLineInCenter(bp.line);
                                     editorInstance.setPosition({ lineNumber: bp.line, column: 1 });
@@ -7277,7 +7441,8 @@
                         left.appendChild(lnEl);
                         const stateEl = document.createElement('span');
                         stateEl.style.cssText = 'font-size:10px; color:#38bdf8;';
-                        stateEl.textContent = bp.enabled ? 'Active' : 'Disabled';
+                        const isActive = (typeof bp.verified === 'boolean') ? bp.verified : Boolean(bp.enabled);
+                        stateEl.textContent = isActive ? 'Active' : 'Disabled';
                         row.appendChild(left);
                         row.appendChild(stateEl);
                         bpFrag.appendChild(row);
@@ -7289,7 +7454,11 @@
             // Monaco editor decorations
             if (editorInstance && !isUsingFallback && activeTabIdx >= 0 && openTabs[activeTabIdx]) {
                 const curPath = openTabs[activeTabIdx].path;
-                const fileBps = cachedBreakpoints.filter(b => b.file_path === curPath && b.enabled);
+                const fileBps = cachedBreakpoints.filter(b => {
+                    const bf = b.file || b.file_path || '';
+                    const isActive = (typeof b.verified === 'boolean') ? b.verified : Boolean(b.enabled);
+                    return bf === curPath && isActive;
+                });
                 const newDecorations = fileBps.map(b => ({
                     range: new monaco.Range(b.line, 1, b.line, 1),
                     options: {
@@ -7362,15 +7531,16 @@
                 const stackList = document.getElementById('dap-stack-list');
                 const varsList = document.getElementById('dap-vars-list');
 
+                const st = String(status.state || 'idle').toLowerCase();
                 if (badge) {
-                    badge.innerText = status.state || 'IDLE';
-                    if (status.state === 'RUNNING') {
+                    badge.innerText = st.toUpperCase();
+                    if (st === 'running') {
                         badge.style.background = '#065f46';
                         badge.style.color = '#34d399';
-                    } else if (status.state === 'STOPPED') {
+                    } else if (st === 'stopped') {
                         badge.style.background = '#78350f';
                         badge.style.color = '#fbbf24';
-                    } else if (status.state === 'TERMINATED') {
+                    } else if (st === 'exited' || st === 'terminated') {
                         badge.style.background = '#450a0a';
                         badge.style.color = '#f87171';
                     } else {
@@ -7386,12 +7556,14 @@
                         stackList.innerHTML = '';
                         const sFrag = document.createDocumentFragment();
                         status.frames.forEach((f, idx) => {
-                            const fname = f.file_path ? f.file_path.split('/').pop() : 'unknown';
+                            const fPath = f.file || f.file_path || '';
+                            const fName = f.name || f.function_name || 'frame';
+                            const fname = fPath ? fPath.split('/').pop() : 'unknown';
                             const row = document.createElement('div');
                             row.style.cssText = 'padding:4px 0; border-bottom:1px solid #1e293b; cursor:pointer;';
-                            if (f.file_path) {
+                            if (fPath) {
                                 row.addEventListener('click', () => {
-                                    openFile(f.file_path).then(() => {
+                                    openFile(fPath).then(() => {
                                         if (editorInstance) {
                                             editorInstance.revealLineInCenter(f.line);
                                             editorInstance.setPosition({ lineNumber: f.line, column: 1 });
@@ -7401,7 +7573,7 @@
                             }
                             const top = document.createElement('div');
                             top.style.cssText = 'color:#38bdf8; font-weight:600;';
-                            top.textContent = `#${idx} ${f.function_name}`;
+                            top.textContent = `#${idx} ${fName}`;
                             const bot = document.createElement('div');
                             bot.style.cssText = 'font-size:10px; color:#94a3b8;';
                             bot.textContent = `${fname}:${f.line}`;
@@ -7414,18 +7586,19 @@
                 }
 
                 if (varsList) {
-                    if (!status.scopes || status.scopes.length === 0) {
+                    const flatVars = Array.isArray(status.variables)
+                        ? status.variables
+                        : (Array.isArray(status.scopes) ? status.scopes.flatMap(sc => sc.variables || []) : []);
+                    if (flatVars.length === 0) {
                         varsList.innerHTML = '<div style="color:#64748b; font-style:italic;">Variables inspect on pause</div>';
                     } else {
                         let html = '';
-                        status.scopes.forEach(sc => {
-                            sc.variables.forEach(v => {
-                                html += `
-                                <div style="padding:3px 0; border-bottom:1px solid #1e293b; display:flex; justify-content:space-between; align-items:center;">
-                                    <span style="color:#a78bfa; font-weight:600;">${escapeHtml(v.name)}</span>
-                                    <span style="color:#34d399; font-size:11px;">${escapeHtml(v.value)} <span style="color:#64748b; font-size:9px;">(${escapeHtml(v.var_type)})</span></span>
-                                </div>`;
-                            });
+                        flatVars.forEach(v => {
+                            html += `
+                            <div style="padding:3px 0; border-bottom:1px solid #1e293b; display:flex; justify-content:space-between; align-items:center;">
+                                <span style="color:#a78bfa; font-weight:600;">${escapeHtml(v.name)}</span>
+                                <span style="color:#34d399; font-size:11px;">${escapeHtml(v.value)} <span style="color:#64748b; font-size:9px;">(${escapeHtml(v.type_name || v.var_type || '')})</span></span>
+                            </div>`;
                         });
                         varsList.innerHTML = html;
                     }
@@ -7441,10 +7614,10 @@
         async function promptSpawnSwarmWorker() {
             const prompt = await hgbPrompt("Enter autonomous Swarm Agent task / goal:\n(e.g., 'Refactor error handling in worktree_swarm.rs')", "", { title: 'Spawn Swarm Worker', placeholder: 'Describe autonomous task...', confirmLabel: 'Spawn' });
             if (!prompt || !prompt.trim()) return;
-            const branch_name = "worker-" + Math.floor(Math.random() * 10000);
+            const title = "worker-" + Math.floor(Math.random() * 10000);
             try {
-                toast.info(`Spawning Swarm worker on isolated worktree branch ${branch_name}...`);
-                await apiInvoke('swarm_spawn', { branch_name, prompt });
+                toast.info(`Spawning Swarm worker on isolated worktree branch ${title}...`);
+                await apiInvoke('swarm_spawn', { title, prompt });
                 toast.success(`Swarm worker spawned!`);
                 refreshSwarmTasks();
             } catch (err) {
@@ -7457,45 +7630,56 @@
             if (!container) return;
             try {
                 const res = await apiInvoke('swarm_tasks');
-                const tasks = res.tasks || [];
+                const tasks = Array.isArray(res) ? res : (res?.tasks || []);
                 if (tasks.length === 0) {
                     container.innerHTML = '<div style="color:#64748b; font-size:12px; text-align:center; padding:16px;">No active swarm worktrees. Click + Spawn to launch parallel branch workers.</div>';
                     return;
                 }
-                let html = '';
+                container.innerHTML = '';
+                const tFrag = document.createDocumentFragment();
                 tasks.forEach(t => {
+                    const st = String(t.status || 'queued').toLowerCase();
+                    const taskId = t.id || t.task_id || '';
+                    const branch = t.branch || t.branch_name || taskId;
+                    const diffSummary = t.diff_summary || t.diff_stat || '0 files';
+                    const passed = st === 'passed' || st === 'ready_to_merge' || Boolean(t.verification_passed);
                     let statusColor = '#38bdf8';
                     let statusBg = '#083344';
-                    if (t.status === 'ready_to_merge') {
+                    if (st === 'passed' || st === 'ready_to_merge') {
                         statusColor = '#4ade80';
                         statusBg = '#064e3b';
-                    } else if (t.status === 'merged') {
+                    } else if (st === 'merged') {
                         statusColor = '#a78bfa';
                         statusBg = '#2e1065';
-                    } else if (t.status === 'error') {
+                    } else if (st === 'failed' || st === 'error') {
                         statusColor = '#f87171';
                         statusBg = '#450a0a';
                     }
 
-                    const canMerge = t.status === 'ready_to_merge';
-                    html += `
-                    <div style="background:#18181b; border:1px solid #27272a; border-radius:6px; padding:10px; display:flex; flex-direction:column; gap:6px;">
+                    const canMerge = st === 'passed' || st === 'ready_to_merge';
+                    const card = document.createElement('div');
+                    card.style.cssText = 'background:#18181b; border:1px solid #27272a; border-radius:6px; padding:10px; display:flex; flex-direction:column; gap:6px;';
+                    card.innerHTML = `
                         <div style="display:flex; justify-content:space-between; align-items:center;">
-                            <span style="font-weight:700; color:#f4f4f5; font-size:12px; font-family:monospace;"><i class="fa fa-code-branch" style="color:#a855f7; margin-right:4px;"></i>${escapeHtml(t.branch_name)}</span>
-                            <span class="badge" style="background:${statusBg}; color:${statusColor}; font-size:10px; text-transform:uppercase;">${t.status}</span>
+                            <span style="font-weight:700; color:#f4f4f5; font-size:12px; font-family:monospace;"><i class="fa fa-code-branch" style="color:#a855f7; margin-right:4px;"></i>${escapeHtml(branch)}</span>
+                            <span class="badge" style="background:${statusBg}; color:${statusColor}; font-size:10px; text-transform:uppercase;">${escapeHtml(st)}</span>
                         </div>
-                        <div style="font-size:11px; color:#a1a1aa; line-height:1.4;">${escapeHtml(t.prompt)}</div>
+                        <div style="font-size:11px; color:#a1a1aa; line-height:1.4;">${escapeHtml(t.prompt || '')}</div>
                         <div style="display:flex; justify-content:space-between; align-items:center; font-size:10px; color:#71717a; border-top:1px solid #27272a; padding-top:6px; margin-top:2px;">
-                            <span><i class="fa fa-shield-check" style="color:${t.verification_passed ? '#4ade80' : '#f87171'}; margin-right:3px;"></i>${t.verification_passed ? 'Checks Passed' : 'Pending Verification'}</span>
-                            <span style="font-family:monospace; color:#cbd5e1;">${escapeHtml(t.diff_stat || '0 files')}</span>
-                        </div>
-                        ${canMerge ? `
-                        <button class="btn btn-primary" style="margin-top:4px; justify-content:center; padding:4px 8px; font-size:11px; background:#059669; border-color:#047857;" onclick="mergeSwarmTask('${t.task_id}')">
-                            <i class="fa fa-code-merge"></i> Safe Merge & Clean Worktree
-                        </button>` : ''}
-                    </div>`;
+                            <span><i class="fa fa-shield-check" style="color:${passed ? '#4ade80' : '#f87171'}; margin-right:3px;"></i>${passed ? 'Checks Passed' : 'Pending Verification'}</span>
+                            <span style="font-family:monospace; color:#cbd5e1;">${escapeHtml(diffSummary)}</span>
+                        </div>`;
+                    if (canMerge && taskId) {
+                        const mBtn = document.createElement('button');
+                        mBtn.className = 'btn btn-primary';
+                        mBtn.style.cssText = 'margin-top:4px; justify-content:center; padding:4px 8px; font-size:11px; background:#059669; border-color:#047857;';
+                        mBtn.innerHTML = '<i class="fa fa-code-merge"></i> Safe Merge & Clean Worktree';
+                        mBtn.addEventListener('click', () => mergeSwarmTask(taskId));
+                        card.appendChild(mBtn);
+                    }
+                    tFrag.appendChild(card);
                 });
-                container.innerHTML = html;
+                container.appendChild(tFrag);
             } catch (err) {
                 container.innerHTML = `<div style="color:#ef4444; font-size:12px; text-align:center; padding:16px;">Failed to load swarm tasks: ${escapeHtml(err)}</div>`;
             }
@@ -7732,15 +7916,15 @@
                     else if (status === 'running') icon = '<i class="fa fa-spinner fa-spin" style="color:#f59e0b;"></i>';
 
                     html += `
-                    <div class="test-tree-item ${status}" onclick="handleTestItemClick('${escapeHtml(t.id)}')">
+                    <div class="test-tree-item ${escapeHtml(status)}" data-test-id="${escapeHtml(t.id)}" onclick="handleTestItemClick(this.dataset.testId)">
                         <div style="display:flex; align-items:center; gap:6px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1;">
                             ${icon}
                             <span style="color:#e4e4e7; font-family:monospace; font-size:11px;" title="${escapeHtml(t.name)}">${escapeHtml(t.name)}</span>
-                            <span style="color:#71717a; font-size:10px;">:${t.line}</span>
+                            <span style="color:#71717a; font-size:10px;">:${Number(t.line) || 1}</span>
                         </div>
                         <div style="display:flex; align-items:center; gap:4px;">
-                            ${status === 'failed' ? `<button class="btn btn-sm btn-indigo" style="padding:1px 5px; font-size:9px;" onclick="event.stopPropagation(); triggerAiTestFix('${escapeHtml(t.id)}');" title="AI Fix Test"><i class="fa fa-wand-magic-sparkles"></i> Fix</button>` : ''}
-                            <button class="btn btn-sm" style="padding:1px 5px; font-size:9px;" onclick="event.stopPropagation(); runSingleTest('${escapeHtml(t.id)}');" title="Run this test"><i class="fa fa-play" style="font-size:9px;"></i></button>
+                            ${status === 'failed' ? `<button class="btn btn-sm btn-indigo" style="padding:1px 5px; font-size:9px;" data-test-id="${escapeHtml(t.id)}" onclick="event.stopPropagation(); triggerAiTestFix(this.dataset.testId);" title="AI Fix Test"><i class="fa fa-wand-magic-sparkles"></i> Fix</button>` : ''}
+                            <button class="btn btn-sm" style="padding:1px 5px; font-size:9px;" data-test-id="${escapeHtml(t.id)}" onclick="event.stopPropagation(); runSingleTest(this.dataset.testId);" title="Run this test"><i class="fa fa-play" style="font-size:9px;"></i></button>
                         </div>
                     </div>`;
                 });
@@ -7784,13 +7968,15 @@
             updateMonacoTestGlyphs();
 
             try {
-                const res = await apiInvoke('tests_run', { test_id: null });
+                const defaultFw = (discoveredWorkspaceTests.length > 0 && discoveredWorkspaceTests[0].framework) ? discoveredWorkspaceTests[0].framework : 'cargo';
+                const res = await apiInvoke('tests_run', { test_id: null, framework: defaultFw });
                 testRunResults = res;
 
-                // Mark passed / failed
+                // Mark passed / failed (respecting overall res.success)
                 const failedIds = new Set((res.failures || []).map(f => f.test_id));
+                const overallOk = Boolean(res.success) && (res.failed || 0) === 0;
                 discoveredWorkspaceTests.forEach(t => {
-                    t.status = failedIds.has(t.id) ? 'failed' : 'passed';
+                    t.status = failedIds.has(t.id) ? 'failed' : (overallOk ? 'passed' : 'failed');
                 });
 
                 // Update metrics bar
@@ -7844,8 +8030,8 @@
             updateMonacoTestGlyphs();
 
             try {
-                const res = await apiInvoke('tests_run', { test_id: testId });
-                const failed = (res.failures || []).some(f => f.test_id === testId);
+                const res = await apiInvoke('tests_run', { test_id: testId, framework: test.framework || 'cargo' });
+                const failed = !res.success || (res.failures || []).some(f => f.test_id === testId);
                 test.status = failed ? 'failed' : 'passed';
 
                 if (failed && res.failures && res.failures.length > 0) {
@@ -7870,7 +8056,9 @@
                 toast.info('No failed tests to re-run.');
                 return;
             }
-            await runAllTests();
+            for (const t of failedTests) {
+                await runSingleTest(t.id);
+            }
         }
 
         function showFailureInspector(failure) {
@@ -7907,7 +8095,12 @@
 
             toast.info(`AI Synthesizing test fix for ${testId}...`);
             try {
-                const res = await apiInvoke('tests_ai_fix', { test_id: testId, error_output: errorOutput });
+            const testObj = discoveredWorkspaceTests.find(t => t.id === testId);
+            const res = await apiInvoke('tests_ai_fix', {
+                test_id: testId,
+                file_path: testObj ? testObj.file : undefined,
+                error_output: errorOutput
+            });
                 
                 // Switch to Composer and pre-fill prompt
                 switchView('composer');
@@ -8059,8 +8252,16 @@
         function openPreviewExternal() {
             const inp = document.getElementById('preview-url-input');
             const url = inp ? inp.value.trim() : livePreviewCurrentUrl;
-            if (url && url !== 'about:blank') {
-                window.open(url, '_blank');
+            if (!url || url === 'about:blank') return;
+            try {
+                const parsed = new URL(url, window.location.origin);
+                if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+                    toast.error('Only http:// and https:// URLs can be opened externally.');
+                    return;
+                }
+                window.open(parsed.href, '_blank', 'noopener,noreferrer');
+            } catch (_) {
+                toast.error('Invalid preview URL.');
             }
         }
 
@@ -8142,7 +8343,7 @@
                 commits.forEach((c, idx) => {
                     const dagInfo = dagNodes[idx] || { x: 0, color_idx: 0 };
                     const trackColor = trackColors[dagInfo.color_idx % trackColors.length];
-                    const laneDots = dagNodes.length > 0 ? ("  ".repeat(dagInfo.x) + "● ") : (c.graph || '*');
+                    const laneDots = dagNodes.length > 0 ? ("  ".repeat(dagInfo.x) + "● ") : (c.graph_prefix || c.graph || '*');
                     const refsBadge = c.refs ? `<span class="badge" style="background:#083344; color:#22d3ee; font-size:10px; margin-left:6px;"><i class="fa fa-code-branch"></i> ${escapeHtml(c.refs)}</span>` : '';
 
                     html += `
@@ -8150,12 +8351,12 @@
                         <div style="display:flex; align-items:center; justify-content:space-between;">
                             <div style="display:flex; align-items:center; gap:6px;">
                                 <span class="dag-graph-line" style="color:${trackColor}; font-weight:bold;">${escapeHtml(laneDots)}</span>
-                                <span style="font-family:monospace; color:#38bdf8; font-weight:700; font-size:11px;">${escapeHtml(c.hash || '').substring(0, 7)}</span>
+                                <span style="font-family:monospace; color:#38bdf8; font-weight:700; font-size:11px;">${escapeHtml(c.short_hash || (c.hash || '').substring(0, 7))}</span>
                                 ${refsBadge}
                             </div>
                             <div style="font-size:10px; color:#71717a;">
-                                <span>${escapeHtml(c.author || '')}</span> · 
-                                <span>${escapeHtml(c.relative_time || '')}</span>
+                                <span>${escapeHtml(c.author_name || c.author || '')}</span> · 
+                                <span>${escapeHtml(c.date || c.relative_time || '')}</span>
                             </div>
                         </div>
                         <div style="font-size:12px; color:#f4f4f5; margin-left:16px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
@@ -9022,19 +9223,48 @@ sim_out = execute_scenario("${scenario}")
                 if (adapters.length === 0) {
                     rackEl.innerHTML = '<div class="cockpit-sub">No active Hot-WASM adapters yet. Click Hot-Swap WASM to deploy or wait for daemon telemetry.</div>';
                 } else {
-                    rackEl.innerHTML = adapters.map(a => `
-                        <div class="cockpit-card" style="padding:8px 10px;">
-                            <div class="cockpit-card-title">
-                                <span style="color:#38bdf8; font-weight:700;">${escapeHtmlText(a.id)}</span>
-                                <span class="badge">v${Number(a.generation || 1)}</span>
-                            </div>
-                            <div class="cockpit-sub">Role: ${escapeHtmlText(a.role)} | In-Flight: ${Number(a.in_flight || 0)} | Zero-Drop: ${Number(a.swaps_zero_drop || 0)}</div>
-                            <div class="cockpit-controls-bar" style="margin-top:4px;">
-                                <button type="button" class="btn btn-sm" aria-label="Hot-Swap ${escapeHtmlText(a.id)}" onclick="cockpitSendControl({action:'hot_swap_adapter', adapter_id:'${escapeHtmlText(a.id)}', role:'${escapeHtmlText(a.role)}'})">Swap v${Number(a.generation || 1) + 1}</button>
-                                <button type="button" class="btn btn-sm" aria-label="Rollback ${escapeHtmlText(a.id)}" onclick="cockpitSendControl({action:'rollback_adapter', adapter_id:'${escapeHtmlText(a.id)}'})">Rollback</button>
-                            </div>
-                        </div>
-                    `).join('');
+                    rackEl.innerHTML = '';
+                    const aFrag = document.createDocumentFragment();
+                    adapters.forEach(a => {
+                        const card = document.createElement('div');
+                        card.className = 'cockpit-card';
+                        card.style.padding = '8px 10px';
+                        const title = document.createElement('div');
+                        title.className = 'cockpit-card-title';
+                        const idSpan = document.createElement('span');
+                        idSpan.style.cssText = 'color:#38bdf8; font-weight:700;';
+                        idSpan.textContent = a.id || '';
+                        const genSpan = document.createElement('span');
+                        genSpan.className = 'badge';
+                        genSpan.textContent = `v${Number(a.generation || 1)}`;
+                        title.appendChild(idSpan);
+                        title.appendChild(genSpan);
+                        const sub = document.createElement('div');
+                        sub.className = 'cockpit-sub';
+                        sub.textContent = `Role: ${a.role || ''} | In-Flight: ${Number(a.in_flight || 0)} | Zero-Drop: ${Number(a.swaps_zero_drop || 0)}`;
+                        const bar = document.createElement('div');
+                        bar.className = 'cockpit-controls-bar';
+                        bar.style.marginTop = '4px';
+                        const swapBtn = document.createElement('button');
+                        swapBtn.type = 'button';
+                        swapBtn.className = 'btn btn-sm';
+                        swapBtn.setAttribute('aria-label', `Hot-Swap ${a.id || ''}`);
+                        swapBtn.textContent = `Swap v${Number(a.generation || 1) + 1}`;
+                        swapBtn.addEventListener('click', () => cockpitSendControl({ action: 'hot_swap_adapter', adapter_id: a.id, role: a.role }));
+                        const rbBtn = document.createElement('button');
+                        rbBtn.type = 'button';
+                        rbBtn.className = 'btn btn-sm';
+                        rbBtn.setAttribute('aria-label', `Rollback ${a.id || ''}`);
+                        rbBtn.textContent = 'Rollback';
+                        rbBtn.addEventListener('click', () => cockpitSendControl({ action: 'rollback_adapter', adapter_id: a.id }));
+                        bar.appendChild(swapBtn);
+                        bar.appendChild(rbBtn);
+                        card.appendChild(title);
+                        card.appendChild(sub);
+                        card.appendChild(bar);
+                        aFrag.appendChild(card);
+                    });
+                    rackEl.appendChild(aFrag);
                 }
             }
 
