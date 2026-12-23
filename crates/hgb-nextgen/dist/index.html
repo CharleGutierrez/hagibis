@@ -1082,6 +1082,12 @@
                 <button type="button" class="activity-btn" id="act-btn-sim" aria-label="Agent Loop Simulator" onclick="handleActivityClick('sim')" title="Autonomous Agent Loop Simulator (Pyodide WASM)" style="color:#38bdf8;">
                     <i class="fa fa-microchip"></i>
                 </button>
+                <button type="button" class="activity-btn" id="act-btn-security" aria-label="eBPF Security and Time-Machine" onclick="handleActivityClick('security')" title="eBPF Policy Editor & Checkpoint Time-Machine" style="color:#f59e0b;">
+                    <i class="fa fa-shield-halved"></i>
+                </button>
+                <button type="button" class="activity-btn" id="act-btn-plugins" aria-label="WASM and WIT Plugins" onclick="handleActivityClick('plugins')" title="WASM / WIT Component Plugins" style="color:#a78bfa;">
+                    <i class="fa fa-puzzle-piece"></i>
+                </button>
                 <button type="button" class="activity-btn" id="act-btn-mcp" aria-label="MCP Tools Runner" onclick="openMcpModal()" title="MCP Tools Runner">
                     <i class="fa fa-plug"></i>
                 </button>
@@ -1480,6 +1486,83 @@
                     </div>
                 </div>
             </div>
+
+            <!-- View 8: eBPF Policy Matrix & Checkpoint Time-Machine -->
+            <div class="sidebar-view" id="sidebar-view-security" style="display:none; flex-direction:column;">
+                <div class="sidebar-header">
+                    <div style="display:flex; align-items:center; gap:6px;">
+                        <span>eBPF &amp; Rollback</span>
+                        <span id="ebpf-elf-badge" class="badge" style="background:#451a03; color:#fde68a; font-size:10px;">Probing</span>
+                    </div>
+                    <div class="sidebar-actions">
+                        <i class="fa fa-rotate-right" onclick="refreshSecurityAndTimeMachine()" title="Refresh eBPF & Checkpoints"></i>
+                    </div>
+                </div>
+                <div style="padding:10px; overflow-y:auto; flex:1; display:flex; flex-direction:column; gap:10px;">
+                    <div style="background:#141416; border:1px solid #27272a; border-radius:6px; padding:8px; font-size:11px;">
+                        <div style="display:flex; justify-content:space-between; margin-bottom:6px;">
+                            <strong style="color:#fbbf24;">Syscall Sandbox Policy</strong>
+                            <span id="ebpf-daemon-sync-badge" style="color:#94a3b8; font-size:10px;">local</span>
+                        </div>
+                        <label style="display:block; color:#a1a1aa; font-size:10px; margin-bottom:3px;">Enforcement Mode</label>
+                        <select id="ebpf-enforce-mode" style="width:100%; background:#09090b; border:1px solid #3f3f46; color:#f4f4f5; padding:4px 6px; border-radius:4px; font-size:11px; margin-bottom:6px;">
+                            <option value="EnforceEperm">Enforce EPERM (Recommended)</option>
+                            <option value="EnforceKill">Enforce SIGKILL</option>
+                            <option value="Audit">Audit Log Only</option>
+                            <option value="Disabled">Disabled</option>
+                        </select>
+                        <div style="display:grid; grid-template-columns:1fr 1fr; gap:4px; margin-bottom:6px; font-size:11px;">
+                            <label><input type="checkbox" id="ebpf-deny-imds" checked> Deny IMDS SSRF</label>
+                            <label><input type="checkbox" id="ebpf-deny-ptrace" checked> Deny ptrace</label>
+                            <label><input type="checkbox" id="ebpf-deny-mounts" checked> Deny priv mounts</label>
+                            <label><input type="checkbox" id="ebpf-deny-kmod" checked> Deny kernel mod</label>
+                            <label><input type="checkbox" id="ebpf-audit-exec" checked> Audit exec</label>
+                            <label><input type="checkbox" id="ebpf-dyn-map-only"> Dynamic map only</label>
+                        </div>
+                        <input type="text" id="ebpf-allowed-syscalls" placeholder="Allowed syscalls (comma-sep nr)" style="width:100%; background:#09090b; border:1px solid #3f3f46; color:#f4f4f5; padding:4px 6px; border-radius:4px; font-size:10px; margin-bottom:6px;">
+                        <button type="button" class="btn btn-primary" onclick="applyEbpfPolicyFromUi()" style="width:100%; justify-content:center; font-size:11px;"><i class="fa fa-shield-halved"></i> Apply Live eBPF Policy</button>
+                        <div id="ebpf-caps-summary" style="margin-top:6px; font-size:10px; color:#94a3b8;"></div>
+                    </div>
+
+                    <div style="background:#141416; border:1px solid #27272a; border-radius:6px; padding:8px; font-size:11px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                            <strong style="color:#38bdf8;">Checkpoint Time-Machine</strong>
+                            <button type="button" class="btn" style="padding:2px 6px; font-size:10px;" onclick="triggerManualCheckpoint()"><i class="fa fa-plus"></i> Snap</button>
+                        </div>
+                        <div id="security-checkpoints-list" style="display:flex; flex-direction:column; gap:6px; max-height:220px; overflow-y:auto;">
+                            <div style="color:#71717a;">Click refresh to load checkpoints.</div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- View 9: WASM / WIT Plugin Registry -->
+            <div class="sidebar-view" id="sidebar-view-plugins" style="display:none; flex-direction:column;">
+                <div class="sidebar-header">
+                    <div style="display:flex; align-items:center; gap:6px;">
+                        <span>WASM Plugins</span>
+                        <span id="wit-contract-badge" class="badge" style="background:#2e1065; color:#ddd6fe; font-size:10px;">WIT 0.2</span>
+                    </div>
+                    <div class="sidebar-actions">
+                        <i class="fa fa-arrows-rotate" onclick="reloadWasmPlugins()" title="Trigger Hot-Reload"></i>
+                        <i class="fa fa-rotate-right" onclick="refreshWasmPlugins()" title="Refresh Plugin List"></i>
+                    </div>
+                </div>
+                <div style="padding:10px; overflow-y:auto; flex:1; display:flex; flex-direction:column; gap:8px;">
+                    <div style="background:#141416; border:1px solid #27272a; border-radius:6px; padding:8px; font-size:11px;">
+                        <input type="text" id="wasm-plugin-name-input" placeholder="Plugin name (e.g. calculator)" style="width:100%; background:#09090b; border:1px solid #3f3f46; color:#f4f4f5; padding:4px 6px; border-radius:4px; font-size:11px; margin-bottom:4px;">
+                        <div style="display:flex; gap:4px; margin-bottom:6px;">
+                            <input type="text" id="wasm-plugin-fn-input" placeholder="fn (add)" style="flex:1; background:#09090b; border:1px solid #3f3f46; color:#f4f4f5; padding:4px 6px; border-radius:4px; font-size:11px;">
+                            <input type="text" id="wasm-plugin-args-input" placeholder="args (6,7)" style="flex:1; background:#09090b; border:1px solid #3f3f46; color:#f4f4f5; padding:4px 6px; border-radius:4px; font-size:11px;">
+                        </div>
+                        <button type="button" class="btn btn-green" onclick="execWasmPluginFromUi()" style="width:100%; justify-content:center; font-size:11px;"><i class="fa fa-play"></i> Run WASM Plugin (Arrow/eBPF)</button>
+                    </div>
+                    <div id="wasm-plugins-list" style="display:flex; flex-direction:column; gap:6px;">
+                        <div style="color:#71717a; font-size:11px;">No WASM plugins loaded yet.</div>
+                    </div>
+                    <pre id="wasm-plugin-output" style="background:#09090b; border:1px solid #27272a; border-radius:4px; padding:6px; font-size:10px; color:#a7f3d0; max-height:130px; overflow:auto; margin:0; display:none;"></pre>
+                </div>
+            </div>
         </div>
 
         <!-- Draggable Resizer between Sidebar and Editor -->
@@ -1670,6 +1753,16 @@
                             <div id="cockpit-wit-val" class="cockpit-metric">0 Components</div>
                             <div id="cockpit-wit-sub" class="cockpit-sub">Last: none | Wasm: 0 B</div>
                         </div>
+                        <div class="cockpit-card">
+                            <div class="cockpit-card-title"><span>Host Pressure &amp; Lib Parity</span><span id="cockpit-mojo-deleted-badge" class="badge" style="font-size:9px;">0 Deleted</span></div>
+                            <div id="cockpit-psi-val" class="cockpit-metric">0.0% / 0.0%</div>
+                            <div id="cockpit-psi-sub" class="cockpit-sub">MGLRU TTL: 1000ms | Safe Workers: 2</div>
+                        </div>
+                        <div class="cockpit-card">
+                            <div class="cockpit-card-title"><span>eBPF Syscall Guard</span><span id="cockpit-ebpf-mode-badge" class="badge" style="font-size:9px;">EnforceEperm</span></div>
+                            <div id="cockpit-ebpf-val" class="cockpit-metric">0 Checks / 0 Kills</div>
+                            <div id="cockpit-ebpf-sub" class="cockpit-sub">IMDS Blocks: 0 | 100ms Preempt: 0 | <a href="#" onclick="triggerRollback(); return false;" style="color:#fca5a5;">Rollback Latest</a></div>
+                        </div>
                     </div>
 
                     <div class="cockpit-main-grid">
@@ -1822,6 +1915,7 @@
                     <button class="btn" style="padding:1px 6px; font-size:10px; margin-left:3px;" onclick="createNewTerminalTab()" title="New PTY Terminal Session"><i class="fa fa-plus"></i></button>
                     <span id="pty-status-badge" class="badge" style="background:#064e3b; color:#6ee7b7; font-size:10px; padding:1px 6px; margin-left:4px;">PTY</span>
                     <div class="drawer-tab" id="tab-problems-btn" onclick="switchDrawerTab('problems')"><i class="fa fa-triangle-exclamation"></i> Problems (<span id="problems-count">0</span>)</div>
+                    <div class="drawer-tab" id="tab-traces-btn" onclick="switchDrawerTab('traces')"><i class="fa fa-wave-square"></i> OTel &amp; HW (<span id="traces-count">0</span>)</div>
                     <div style="margin-left:auto; display:flex; gap:8px; align-items:center; padding-right:10px;">
                         <button class="btn btn-primary" style="padding:2px 7px; font-size:10px;" onclick="refreshDiagnostics()"><i class="fa fa-rotate-right"></i> Check Cargo</button>
                         <button class="btn" style="padding:2px 6px; font-size:10px;" onclick="restartPtyTerminal()" title="Restart PTY Shell Process"><i class="fa fa-rotate"></i> Restart</button>
@@ -1845,6 +1939,17 @@
                 <div id="drawer-problems-content" style="display:none; flex-direction:column; flex:1; height:calc(100% - 28px); overflow-y:auto;">
                     <div class="problems-list" id="problems-list">
                         <div style="padding:14px; color:#71717a; text-align:center;">No compiler diagnostics. Click 'Check Cargo' to inspect.</div>
+                    </div>
+                </div>
+                <div id="drawer-traces-content" style="display:none; flex-direction:column; flex:1; height:calc(100% - 28px); overflow-y:auto; padding:8px 12px; gap:6px;">
+                    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:11px;">
+                        <button type="button" class="btn btn-primary" style="padding:2px 8px; font-size:10px;" onclick="refreshOtelCorrelatedTraces()"><i class="fa fa-rotate-right"></i> Sync OTel + HW</button>
+                        <label style="display:flex; align-items:center; gap:4px; color:#cbd5e1;"><input type="checkbox" id="otel-errors-only" onchange="refreshOtelCorrelatedTraces()"> Errors Only</label>
+                        <input type="text" id="otel-span-filter" placeholder="Filter span (mcp, rollback, ebpf...)" onkeydown="if(event.key==='Enter') refreshOtelCorrelatedTraces()" style="background:#09090b; border:1px solid #3f3f46; color:#f4f4f5; padding:2px 8px; border-radius:4px; font-size:11px; width:190px;">
+                        <span id="otel-hw-correlation-bar" style="margin-left:auto; color:#38bdf8; font-family:monospace; font-size:10px;">CPU: --°C | PSI: --% | Deleted Libs: 0</span>
+                    </div>
+                    <div id="otel-traces-list" style="display:flex; flex-direction:column; gap:4px; font-size:11px; font-family:monospace;">
+                        <div style="color:#71717a;">Click 'Sync OTel + HW' to correlate spans with live hardware metrics.</div>
                     </div>
                 </div>
             </div>
@@ -2625,6 +2730,9 @@
             { id: 'zig_telemetry', label: 'Zig: Benchmark Zig Myers SES & SIMD Hardware', shortcut: 'Ctrl+Shift+Z', icon: 'fa-bolt', action: () => { handleActivityClick('zig'); benchmarkZigEngine(); } },
             { id: 'checkpoint_create', label: 'Time-Travel: Create Blake3 Checkpoint Snapshot', shortcut: '', icon: 'fa-clock-rotate-left', action: () => triggerManualCheckpoint() },
             { id: 'checkpoint_rollback', label: 'Time-Travel: 1-Click Atomic Rollback to Checkpoint', shortcut: '', icon: 'fa-rotate-left', action: () => triggerRollback() },
+            { id: 'security_plane', label: 'Security: Open eBPF Policy & Checkpoint Time-Machine', shortcut: '', icon: 'fa-shield-halved', action: () => handleActivityClick('security') },
+            { id: 'wasm_plugins', label: 'Plugins: Open WASM / WIT Plugin Registry', shortcut: '', icon: 'fa-puzzle-piece', action: () => handleActivityClick('plugins') },
+            { id: 'otel_traces', label: 'Observability: Open Correlated OTel Traces & Hardware Drawer', shortcut: '', icon: 'fa-wave-square', action: () => { const d=document.getElementById('terminal-drawer'); if(d) d.style.display='flex'; switchDrawerTab('traces'); } },
             { id: 'mcp_tools', label: 'Tools: Open MCP Subprocess Runner', shortcut: '', icon: 'fa-plug', action: () => openMcpModal() },
             { id: 'rules', label: 'Workspace: View Project Rules (.hgb/rules.md)', shortcut: '', icon: 'fa-scroll', action: () => showRules() },
             { id: 'shortcuts', label: 'Help: Keyboard Shortcuts Cheatsheet', shortcut: '?', icon: 'fa-circle-question', action: () => openShortcutsModal() },
@@ -3245,6 +3353,13 @@
                 'git_stash_action': ['/api/git/stash_action', 'POST', args],
                 'cockpit_state': ['/api/cockpit/state', 'GET'],
                 'cockpit_control': ['/api/cockpit/control', 'POST', args],
+                'otel_correlated': [`/api/otel/correlated?errors_only=${args.errors_only ? 'true' : 'false'}&filter=${encodeURIComponent(args.filter || '')}`, 'GET'],
+                'ebpf_status': ['/api/ebpf/status', 'GET'],
+                'ebpf_policy': ['/api/ebpf/policy', 'POST', args],
+                'checkpoint_diff': [`/api/checkpoints/${encodeURIComponent(args.id || '')}/diff`, 'GET'],
+                'wasm_plugins_list': ['/api/plugins/wasm', 'GET'],
+                'wasm_plugins_reload': ['/api/plugins/wasm/reload', 'POST', args],
+                'wasm_plugins_exec': ['/api/plugins/wasm/exec', 'POST', args],
             };
             const config = routeMap[cmd];
             if (!config) throw new Error('Unknown command: ' + cmd);
@@ -6308,6 +6423,8 @@
             const testsView = document.getElementById('sidebar-view-tests');
             const swarmView = document.getElementById('sidebar-view-swarm');
             const simView = document.getElementById('sidebar-view-sim');
+            const secView = document.getElementById('sidebar-view-security');
+            const plugView = document.getElementById('sidebar-view-plugins');
 
             const btnFiles = document.getElementById('tab-nav-files');
             const btnSearch = document.getElementById('tab-nav-search');
@@ -6328,6 +6445,8 @@
             if (testsView) testsView.style.display = 'none';
             if (swarmView) swarmView.style.display = 'none';
             if (simView) simView.style.display = 'none';
+            if (secView) secView.style.display = 'none';
+            if (plugView) plugView.style.display = 'none';
 
             // Synchronize Activity Bar
             document.querySelectorAll('.activity-btn').forEach(b => b.classList.remove('active'));
@@ -6369,6 +6488,12 @@
             } else if (tab === 'sim') {
                 if (simView) simView.style.display = 'flex';
                 if (btnSim) btnSim.classList.add('active');
+            } else if (tab === 'security') {
+                if (secView) secView.style.display = 'flex';
+                refreshSecurityAndTimeMachine();
+            } else if (tab === 'plugins') {
+                if (plugView) plugView.style.display = 'flex';
+                refreshWasmPlugins();
             }
         }
 
@@ -7228,20 +7353,245 @@
         function switchDrawerTab(tab) {
             const termBtn = document.getElementById('tab-term-btn');
             const probBtn = document.getElementById('tab-problems-btn');
+            const traceBtn = document.getElementById('tab-traces-btn');
             const termContent = document.getElementById('drawer-term-content');
             const probContent = document.getElementById('drawer-problems-content');
+            const traceContent = document.getElementById('drawer-traces-content');
+
+            [termBtn, probBtn, traceBtn].filter(Boolean).forEach(b => b.classList.remove('active'));
+            [termContent, probContent, traceContent].filter(Boolean).forEach(c => c.style.display = 'none');
 
             if (tab === 'term') {
-                termBtn.classList.add('active');
-                probBtn.classList.remove('active');
-                termContent.style.display = 'flex';
-                probContent.style.display = 'none';
+                if (termBtn) termBtn.classList.add('active');
+                if (termContent) termContent.style.display = 'flex';
+            } else if (tab === 'traces') {
+                if (traceBtn) traceBtn.classList.add('active');
+                if (traceContent) traceContent.style.display = 'flex';
+                refreshOtelCorrelatedTraces();
             } else {
-                termBtn.classList.remove('active');
-                probBtn.classList.add('active');
-                termContent.style.display = 'none';
-                probContent.style.display = 'flex';
+                if (probBtn) probBtn.classList.add('active');
+                if (probContent) probContent.style.display = 'flex';
                 refreshDiagnostics();
+            }
+        }
+
+        async function refreshSecurityAndTimeMachine() {
+            try {
+                const st = await apiInvoke('ebpf_status');
+                const badge = document.getElementById('ebpf-elf-badge');
+                if (badge) {
+                    const ok = Boolean(st?.verified_elf);
+                    badge.textContent = ok ? 'ELF VERIFIED' : 'UNVERIFIED';
+                    badge.style.background = ok ? '#064e3b' : '#450a0a';
+                    badge.style.color = ok ? '#6ee7b7' : '#fecaca';
+                }
+                const syncBadge = document.getElementById('ebpf-daemon-sync-badge');
+                if (syncBadge) syncBadge.textContent = st?.daemon_events?.daemon_connected ? 'hgbd LIVE' : 'local';
+                const pol = st?.policy || {};
+                const modeSel = document.getElementById('ebpf-enforce-mode');
+                if (modeSel && pol.enforce_mode) modeSel.value = pol.enforce_mode;
+                const setCb = (id, v) => { const el = document.getElementById(id); if (el && typeof v === 'boolean') el.checked = v; };
+                setCb('ebpf-deny-imds', pol.deny_imds_ssrf);
+                setCb('ebpf-deny-ptrace', pol.deny_ptrace);
+                setCb('ebpf-deny-mounts', pol.deny_priv_mounts);
+                setCb('ebpf-deny-kmod', pol.deny_kernel_mod);
+                setCb('ebpf-audit-exec', pol.audit_all_exec);
+                setCb('ebpf-dyn-map-only', pol.dynamic_map_only);
+                const capsEl = document.getElementById('ebpf-caps-summary');
+                if (capsEl) {
+                    const kc = st?.kernel_capabilities || {};
+                    const delCount = Array.isArray(st?.deleted_mojo_libs) ? st.deleted_mojo_libs.length : 0;
+                    capsEl.textContent = `Seccomp: ${kc.seccomp_supported ? 'YES' : 'NO'} | BPF-LSM: ${kc.bpf_lsm_enabled ? 'YES' : 'NO'} | Deleted Libs: ${delCount}`;
+                }
+
+                const ckpts = await apiInvoke('get_checkpoints');
+                const listEl = document.getElementById('security-checkpoints-list');
+                if (listEl) {
+                    if (!Array.isArray(ckpts) || ckpts.length === 0) {
+                        listEl.innerHTML = '<div style="color:#71717a;">No checkpoints captured yet.</div>';
+                    } else {
+                        listEl.innerHTML = ckpts.slice().reverse().map(c => `
+                            <div style="background:#09090b; border:1px solid #27272a; border-radius:4px; padding:6px;">
+                                <div style="display:flex; justify-content:space-between; color:#e4e4e7;">
+                                    <strong>${escapeHtml(c.label || c.id)}</strong>
+                                    <span style="color:#38bdf8;">${c.files_count || 0} files</span>
+                                </div>
+                                <div style="font-size:10px; color:#71717a; margin:2px 0;">${escapeHtml(c.id)}</div>
+                                <div style="display:flex; gap:4px; margin-top:4px;">
+                                    <button type="button" class="btn" style="flex:1; font-size:10px; padding:2px 6px;" onclick="previewCheckpointDiff('${escapeHtml(c.id)}')">Preview Diff</button>
+                                    <button type="button" class="btn btn-green" style="flex:1; font-size:10px; padding:2px 6px;" onclick="restoreCheckpointById('${escapeHtml(c.id)}')">Restore</button>
+                                </div>
+                            </div>
+                        `).join('');
+                    }
+                }
+            } catch (e) {
+                toast.error('Security/Checkpoint refresh failed: ' + (e.message || e));
+            }
+        }
+
+        async function applyEbpfPolicyFromUi() {
+            const rawAllowed = (document.getElementById('ebpf-allowed-syscalls')?.value || '')
+                .split(',')
+                .map(s => parseInt(s.trim(), 10))
+                .filter(n => !Number.isNaN(n) && n >= 0);
+            const payload = {
+                enforce_mode: document.getElementById('ebpf-enforce-mode')?.value || 'EnforceEperm',
+                deny_imds_ssrf: Boolean(document.getElementById('ebpf-deny-imds')?.checked),
+                deny_ptrace: Boolean(document.getElementById('ebpf-deny-ptrace')?.checked),
+                deny_priv_mounts: Boolean(document.getElementById('ebpf-deny-mounts')?.checked),
+                deny_kernel_mod: Boolean(document.getElementById('ebpf-deny-kmod')?.checked),
+                deny_nested_bpf: false,
+                audit_all_exec: Boolean(document.getElementById('ebpf-audit-exec')?.checked),
+                dynamic_map_only: Boolean(document.getElementById('ebpf-dyn-map-only')?.checked),
+                edge_case_audit_only: false,
+                custom_allowed_syscalls: rawAllowed,
+                custom_denied_syscalls: [],
+            };
+            try {
+                const res = await apiInvoke('ebpf_policy', payload);
+                toast.success(`eBPF policy applied (${(res.denied_syscalls || []).length} syscalls blocked)`);
+                refreshSecurityAndTimeMachine();
+            } catch (e) {
+                toast.error('eBPF policy apply failed: ' + (e.message || e));
+            }
+        }
+
+        async function previewCheckpointDiff(id) {
+            try {
+                const data = await apiInvoke('checkpoint_diff', { id });
+                const first = (data?.files || [])[0];
+                if (!first) {
+                    toast.info('Checkpoint has no file diffs against workspace.');
+                    return;
+                }
+                renderDiff(first);
+                toast.info(`Previewing checkpoint ${id} (${data.files.length} file(s))`);
+            } catch (e) {
+                toast.error('Checkpoint diff failed: ' + (e.message || e));
+            }
+        }
+
+        async function restoreCheckpointById(id) {
+            try {
+                await apiInvoke('rollback_checkpoint', { checkpoint_id: id });
+                toast.success(`Restored checkpoint ${id}`);
+                await loadWorkspace();
+                if (activeTabIdx >= 0 && openTabs[activeTabIdx]) await openFile(openTabs[activeTabIdx].path);
+                refreshSecurityAndTimeMachine();
+            } catch (e) {
+                toast.error('Rollback failed: ' + (e.message || e));
+            }
+        }
+
+        async function refreshWasmPlugins() {
+            try {
+                const data = await apiInvoke('wasm_plugins_list');
+                const witBadge = document.getElementById('wit-contract-badge');
+                if (witBadge) witBadge.textContent = data?.wit_contract ? `WIT ${data.wit_contract.exported_functions}fn OK` : 'WIT ERR';
+                const listEl = document.getElementById('wasm-plugins-list');
+                const plugins = data?.plugins || [];
+                if (listEl) {
+                    listEl.innerHTML = plugins.length === 0
+                        ? '<div style="color:#71717a; font-size:11px;">No .wasm or .wit plugins in plugins/wasm or .hgb/plugins/wasm.</div>'
+                        : plugins.map(p => `
+                            <div style="background:#141416; border:1px solid #27272a; border-radius:4px; padding:6px; font-size:11px;">
+                                <div style="display:flex; justify-content:space-between;">
+                                    <strong style="color:#ddd6fe;">${escapeHtml(p.name)}</strong>
+                                    <span class="badge" style="font-size:9px;">${escapeHtml(p.dir)}</span>
+                                </div>
+                                <div style="font-size:10px; color:#94a3b8; margin-top:2px;">${escapeHtml(p.file)} (${p.capabilities ? 'caps loaded' : 'default caps'})</div>
+                                <button type="button" class="btn" style="margin-top:4px; width:100%; font-size:10px; padding:2px 6px;" onclick="const el=document.getElementById('wasm-plugin-name-input'); if(el) el.value='${escapeHtml(p.name)}'; execWasmPluginFromUi();">Run ${escapeHtml(p.name)}</button>
+                            </div>
+                        `).join('');
+                }
+                plugins.forEach(p => {
+                    const cmds = p?.manifest?.ide_contributions?.commands || [];
+                    cmds.forEach(c => {
+                        if (c?.label && !COMMANDS.some(existing => existing.id === `plugin_${p.name}_${c.label}`)) {
+                            COMMANDS.push({
+                                id: `plugin_${p.name}_${c.label}`,
+                                label: `Plugin (${p.name}): ${c.label}`,
+                                shortcut: '',
+                                icon: 'fa-puzzle-piece',
+                                action: () => {
+                                    const el = document.getElementById('wasm-plugin-name-input');
+                                    if (el) el.value = p.name;
+                                    handleActivityClick('plugins');
+                                },
+                            });
+                        }
+                    });
+                });
+            } catch (e) {
+                toast.error('WASM plugins refresh failed: ' + (e.message || e));
+            }
+        }
+
+        async function reloadWasmPlugins() {
+            try {
+                const res = await apiInvoke('wasm_plugins_reload', {});
+                toast.success(res.mode === 'workspace_scan_only' ? 'Rescanned WASM plugins' : 'Hot-reloaded WASM plugins');
+                refreshWasmPlugins();
+            } catch (e) {
+                toast.error('Reload failed: ' + (e.message || e));
+            }
+        }
+
+        async function execWasmPluginFromUi() {
+            const plugin = (document.getElementById('wasm-plugin-name-input')?.value || '').trim();
+            if (!plugin) {
+                toast.warn('Enter a WASM plugin name first');
+                return;
+            }
+            const fnName = (document.getElementById('wasm-plugin-fn-input')?.value || '').trim() || null;
+            const scalar_args = (document.getElementById('wasm-plugin-args-input')?.value || '')
+                .split(',')
+                .map(s => parseFloat(s.trim()))
+                .filter(n => !Number.isNaN(n));
+            try {
+                const res = await apiInvoke('wasm_plugins_exec', { plugin, function: fnName, scalar_args, arrow_read_vector: [], arrow_write_len: 0, require_ebpf: true });
+                const out = document.getElementById('wasm-plugin-output');
+                if (out) {
+                    out.style.display = 'block';
+                    out.textContent = JSON.stringify(res, null, 2);
+                }
+                toast.success(`Executed ${plugin}`);
+            } catch (e) {
+                toast.error('WASM exec failed: ' + (e.message || e));
+            }
+        }
+
+        async function refreshOtelCorrelatedTraces() {
+            try {
+                const errors_only = Boolean(document.getElementById('otel-errors-only')?.checked);
+                const filter = (document.getElementById('otel-span-filter')?.value || '').trim();
+                const data = await apiInvoke('otel_correlated', { errors_only, filter });
+                const spans = data?.spans || [];
+                const cnt = document.getElementById('traces-count');
+                if (cnt) cnt.textContent = String(spans.length);
+                const hw = data?.hardware || {};
+                const delCount = Array.isArray(data?.deleted_mojo_libs) ? data.deleted_mojo_libs.length : 0;
+                const bar = document.getElementById('otel-hw-correlation-bar');
+                if (bar) {
+                    const psi = Number(hw?.psi_memory?.some?.avg10 || 0).toFixed(2);
+                    const temp = Number(hw?.cpu_pkg_temp_c || 0).toFixed(1);
+                    bar.textContent = `CPU: ${temp}°C | PSI: ${psi}% | RAM: ${hw?.memory_available_mb || 0}/${hw?.memory_total_mb || 0}MB | Deleted Libs: ${delCount}`;
+                }
+                const listEl = document.getElementById('otel-traces-list');
+                if (listEl) {
+                    listEl.innerHTML = spans.length === 0
+                        ? '<div style="color:#71717a;">No OTel spans recorded yet (run tools, rollbacks, or eBPF updates).</div>'
+                        : spans.map(s => {
+                            const isErr = s.status_code !== 'STATUS_CODE_OK';
+                            return `<div style="display:flex; justify-content:space-between; background:#09090b; border-left:3px solid ${isErr ? '#ef4444' : '#10b981'}; padding:4px 8px; border-radius:3px;">
+                                <span><strong>${escapeHtml(s.name)}</strong> <span style="color:#71717a;">[${escapeHtml((s.trace_id || '').slice(0, 8))}]</span></span>
+                                <span style="color:${isErr ? '#fca5a5' : '#6ee7b7'};">${Number(s.duration_ms || 0).toFixed(1)} ms</span>
+                            </div>`;
+                        }).join('');
+                }
+            } catch (e) {
+                toast.error('OTel correlation failed: ' + (e.message || e));
             }
         }
 
@@ -9435,6 +9785,22 @@ sim_out = execute_scenario("${scenario}")
             const hystLow = typeof ph.hyst_lower_deadband === 'number' ? ph.hyst_lower_deadband : 0.35;
             const hystLead = document.getElementById('cockpit-hyst-lead-badge');
             if (hystLead) hystLead.textContent = `${Math.round(ph.lead_time_ms || 500)}ms`;
+
+            const hp = packet.hardware_pressure || {};
+            const es = packet.ebpf_safety || {};
+            const psiEl = document.getElementById('cockpit-psi-val');
+            if (psiEl) psiEl.textContent = `${Number(hp.psi_mem_some_avg10 || packet.memory_psi_avg10 || 0).toFixed(2)}% / ${Number(hp.psi_mem_full_avg10 || 0).toFixed(2)}%`;
+            const psiSub = document.getElementById('cockpit-psi-sub');
+            if (psiSub) psiSub.textContent = `MGLRU TTL: ${packet.mglru_min_ttl_ms || 1000}ms | Safe Workers: ${hp.recommended_concurrency || 2}`;
+            const delBadge = document.getElementById('cockpit-mojo-deleted-badge');
+            if (delBadge) delBadge.textContent = `${hp.deleted_mojo_libs_count || 0} Deleted`;
+
+            const ebpfMode = document.getElementById('cockpit-ebpf-mode-badge');
+            if (ebpfMode) ebpfMode.textContent = es.enforce_mode || 'EnforceEperm';
+            const ebpfVal = document.getElementById('cockpit-ebpf-val');
+            if (ebpfVal) ebpfVal.textContent = `${es.total_checks || 0} Checks / ${es.kill_hits || 0} Kills`;
+            const ebpfSub = document.getElementById('cockpit-ebpf-sub');
+            if (ebpfSub) ebpfSub.innerHTML = `IMDS Blocks: ${es.connect4_imds_blocks || 0} | 100ms Preempt: ${es.homeostatic_100ms_preemptions || 0} | <a href="#" onclick="triggerRollback(); return false;" style="color:#fca5a5;">Rollback Latest</a>`;
             const hystProb = document.getElementById('cockpit-hyst-prob-val');
             if (hystProb) hystProb.textContent = `${((ph.online_fail_prob || 0) * 100).toFixed(1)}% / ${((ph.online_spike_prob || 0) * 100).toFixed(1)}%`;
             const hystSub = document.getElementById('cockpit-hyst-sub');

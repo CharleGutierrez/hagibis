@@ -1680,6 +1680,25 @@ pub enum HgbRequest {
         #[serde(default)]
         job_id: Option<String>,
     },
+    /// Query active eBPF syscall sandbox policy and verified ELF telemetry
+    EbpfPolicyGet,
+    /// Apply updated eBPF syscall sandbox policy and custom allow/cgroup rules
+    EbpfPolicyApply {
+        policy: crate::ebpf_syscall_sandbox::EbpfSyscallPolicy,
+        #[serde(default)]
+        allowed_syscalls: Vec<u32>,
+        #[serde(default)]
+        cgroup_rules: Vec<(u64, u32, u32)>,
+    },
+    /// Tail recent eBPF sandbox ringbuf events and counters
+    EbpfEventsTail {
+        #[serde(default = "default_twenty")]
+        limit: usize,
+    },
+    /// Sample full Dynatune hardware telemetry (PSI, MGLRU, per-core frequencies, battery)
+    HardwareCompleteTelemetry,
+    /// Inspect `/proc/self/maps` for stale deleted Mojo shared libraries
+    DeletedMojoMapsCheck,
 }
 
 impl HgbRequest {
@@ -1698,7 +1717,8 @@ impl HgbRequest {
             | HgbRequest::FirecrackerProvision { .. }
             | HgbRequest::FirecrackerExec { .. }
             | HgbRequest::FirecrackerTeardown { .. }
-            | HgbRequest::StudioApplyPatch { .. } => true,
+            | HgbRequest::StudioApplyPatch { .. }
+            | HgbRequest::EbpfPolicyApply { .. } => true,
             HgbRequest::Enveloped { inner, .. } => inner.is_mutation(),
             _ => false,
         }
@@ -2435,6 +2455,20 @@ pub enum HgbResponse {
     },
     /// Status list of background Antigravity daemon workflows
     AgyJobReport(Vec<crate::antigravity_cli_bridge::AgyBackgroundJobStatus>),
+    /// eBPF syscall sandbox policy update & verification receipt
+    EbpfPolicyReport(crate::ebpf_syscall_sandbox::EbpfPolicyUpdateReport),
+    /// eBPF sandbox counters and recent ringbuf event tail
+    EbpfEventsReport {
+        counters: crate::ebpf_syscall_sandbox::EbpfSandboxCounters,
+        events: Vec<crate::ebpf_syscall_sandbox::EbpfRingEventDto>,
+    },
+    /// Complete host Dynatune hardware telemetry sample
+    HardwareCompleteTelemetryResult(crate::dynatune_bridge::CompleteHardwareTelemetry),
+    /// Stale `(deleted)` `libhgb_mojo*.so` mappings from `/proc/<pid>/maps`
+    DeletedMojoMapsResult {
+        pid: u32,
+        deleted_mappings: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

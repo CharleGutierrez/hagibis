@@ -163,6 +163,23 @@ pub struct CockpitWasmState {
     pub swarm_npu_allocated_pct: f64,
     pub swarm_npu_reserved_pct: f64,
 
+    // Panel 7: Unified eBPF Syscall Sandbox, PSI/MGLRU Pressure & Rollback Guard
+    pub psi_mem_some_avg10: f64,
+    pub psi_mem_full_avg10: f64,
+    pub psi_cpu_some_avg10: f64,
+    pub ebpf_elf_verified: bool,
+    pub ebpf_enforce_mode: String,
+    pub ebpf_deny_imds_ssrf: bool,
+    pub ebpf_deny_ptrace: bool,
+    pub ebpf_deny_priv_mounts: bool,
+    pub ebpf_total_checks: u64,
+    pub ebpf_kill_hits: u64,
+    pub ebpf_imds_blocks: u64,
+    pub ebpf_homeostatic_preemptions: u64,
+    pub ebpf_wasm_mem_violations: u64,
+    pub ebpf_last_event_summary: String,
+    pub deleted_mojo_libs_count: u64,
+
     pub last_rendered_html: String,
 }
 
@@ -380,6 +397,22 @@ impl CockpitWasmState {
             swarm_budget_guardrail_state: "NOMINAL".to_string(),
             swarm_npu_allocated_pct: 62.0,
             swarm_npu_reserved_pct: 10.0,
+
+            psi_mem_some_avg10: 0.05,
+            psi_mem_full_avg10: 0.0,
+            psi_cpu_some_avg10: 0.1,
+            ebpf_elf_verified: true,
+            ebpf_enforce_mode: "EnforceEperm".to_string(),
+            ebpf_deny_imds_ssrf: true,
+            ebpf_deny_ptrace: true,
+            ebpf_deny_priv_mounts: true,
+            ebpf_total_checks: 0,
+            ebpf_kill_hits: 0,
+            ebpf_imds_blocks: 0,
+            ebpf_homeostatic_preemptions: 0,
+            ebpf_wasm_mem_violations: 0,
+            ebpf_last_event_summary: "Standby (ELF verified)".to_string(),
+            deleted_mojo_libs_count: 0,
 
             last_rendered_html: String::new(),
         }
@@ -954,6 +987,56 @@ impl CockpitWasmState {
             }
         }
 
+        if let Some(hp) = val.get("hardware_pressure") {
+            if let Some(v) = hp.get_f64("psi_mem_some_avg10") {
+                self.psi_mem_some_avg10 = v.max(0.0);
+            }
+            if let Some(v) = hp.get_f64("psi_mem_full_avg10") {
+                self.psi_mem_full_avg10 = v.max(0.0);
+            }
+            if let Some(v) = hp.get_f64("psi_cpu_some_avg10") {
+                self.psi_cpu_some_avg10 = v.max(0.0);
+            }
+            if let Some(c) = hp.get_u64("deleted_mojo_libs_count") {
+                self.deleted_mojo_libs_count = c;
+            }
+        }
+        if let Some(es) = val.get("ebpf_safety") {
+            if let Some(v) = es.get_bool("elf_verified") {
+                self.ebpf_elf_verified = v;
+            }
+            if let Some(s) = es.get_str("enforce_mode") {
+                self.ebpf_enforce_mode = s.to_string();
+            }
+            if let Some(v) = es.get_bool("deny_imds_ssrf") {
+                self.ebpf_deny_imds_ssrf = v;
+            }
+            if let Some(v) = es.get_bool("deny_ptrace") {
+                self.ebpf_deny_ptrace = v;
+            }
+            if let Some(v) = es.get_bool("deny_priv_mounts") {
+                self.ebpf_deny_priv_mounts = v;
+            }
+            if let Some(v) = es.get_u64("total_checks") {
+                self.ebpf_total_checks = v;
+            }
+            if let Some(v) = es.get_u64("kill_hits") {
+                self.ebpf_kill_hits = v;
+            }
+            if let Some(v) = es.get_u64("connect4_imds_blocks") {
+                self.ebpf_imds_blocks = v;
+            }
+            if let Some(v) = es.get_u64("homeostatic_100ms_preemptions") {
+                self.ebpf_homeostatic_preemptions = v;
+            }
+            if let Some(v) = es.get_u64("wasm_mem_violations") {
+                self.ebpf_wasm_mem_violations = v;
+            }
+            if let Some(s) = es.get_str("last_event_summary") {
+                self.ebpf_last_event_summary = s.to_string();
+            }
+        }
+
         if swarm_arr.is_some() || guard.is_some() {
             let tok_ratio = self.swarm_total_tokens_used as f64
                 / self.swarm_total_token_budget.max(1) as f64;
@@ -1084,6 +1167,7 @@ impl CockpitWasmState {
         self.render_pid_hysteresis_panel(out);
         self.render_office365_panel(out);
         self.render_agent_swarm_panel(out);
+        self.render_ebpf_safety_panel(out);
         out.push_str("</div>\n</div>\n");
     }
 
@@ -1550,6 +1634,64 @@ impl CockpitWasmState {
         }
         out.push_str("</div>\n</section>\n");
     }
+
+    fn render_ebpf_safety_panel(&self, out: &mut String) {
+        let mode_badge = if self.ebpf_kill_hits > 0 || self.ebpf_wasm_mem_violations > 0 {
+            "badge-crit"
+        } else if self.ebpf_enforce_mode.eq_ignore_ascii_case("Audit") {
+            "badge-warn"
+        } else {
+            "badge-ok"
+        };
+        let psi_bar_w = ((self.psi_mem_some_avg10.clamp(0.0, 100.0) / 100.0) * 230.0).max(4.0);
+        let blk_bar_w = (((self.ebpf_imds_blocks + self.ebpf_kill_hits) as f64).min(50.0) / 50.0 * 230.0).max(4.0);
+        let _ = write!(
+            out,
+            "<section class=\"panel\" id=\"panel-ebpf-safety\">\n\
+            <div class=\"panel-hd\">\
+            <span class=\"panel-title\">7. eBPF SYSCALL GUARD · PSI/MGLRU · ROLLBACK</span>\
+            <span class=\"badge {mb}\">{mode}</span>\
+            </div>\n\
+            <svg class=\"chart\" viewBox=\"0 0 360 92\">\n\
+            <rect x=\"4\" y=\"4\" width=\"352\" height=\"84\" rx=\"4\" fill=\"#070c16\" stroke=\"#1a2538\"/>\n\
+            <text x=\"12\" y=\"28\" class=\"svg-lbl\" fill=\"#94a3b8\">PSI MEM {ps:.2}%</text>\n\
+            <rect x=\"108\" y=\"16\" width=\"230\" height=\"15\" rx=\"3\" fill=\"#111c2d\"/>\n\
+            <rect x=\"108\" y=\"16\" width=\"{pw:.1}\" height=\"15\" rx=\"3\" fill=\"#38bdf8\"/>\n\
+            <text x=\"12\" y=\"56\" class=\"svg-lbl\" fill=\"#94a3b8\">BPF BLOCKS {bl}</text>\n\
+            <rect x=\"108\" y=\"44\" width=\"230\" height=\"15\" rx=\"3\" fill=\"#111c2d\"/>\n\
+            <rect x=\"108\" y=\"44\" width=\"{bw:.1}\" height=\"15\" rx=\"3\" fill=\"#f59e0b\"/>\n\
+            <text x=\"12\" y=\"78\" class=\"svg-lbl\" fill=\"#94a3b8\">ELF:{ev} · IMDS:{imds} · PTRACE:{pt} · 100ms:{hp} · DEL:{del}</text>\n\
+            </svg>\n\
+            <div class=\"kv-row\">\
+            <div class=\"kv\"><span>Checks/Kills</span><b>{chk}/{kil}</b></div>\
+            <div class=\"kv\"><span>PSI Full</span><b>{pf:.2}%</b></div>\
+            <div class=\"kv\"><span>MGLRU TTL</span><b>{ttl}ms</b></div>\
+            </div>\n\
+            <div class=\"hgb-actions\" style=\"margin-top:6px;\">\
+            <button class=\"btn\" data-action=\"apply_ebpf_policy\" data-mode=\"audit\">eBPF Audit</button>\
+            <button class=\"btn btn-accent\" data-action=\"apply_ebpf_policy\" data-mode=\"enforce_eperm\">eBPF Strict</button>\
+            <button class=\"btn btn-warn\" data-action=\"ebpf_quarantine_rollback\">Quarantine Rollback</button>\
+            </div>\n\
+            <div class=\"meta\" style=\"margin-top:4px;\">{sum}</div>\n\
+            </section>\n",
+            mb = mode_badge,
+            mode = escape_html(&self.ebpf_enforce_mode),
+            ps = self.psi_mem_some_avg10,
+            pw = psi_bar_w,
+            bl = self.ebpf_imds_blocks + self.ebpf_kill_hits,
+            bw = blk_bar_w,
+            ev = if self.ebpf_elf_verified { "OK" } else { "NO" },
+            imds = if self.ebpf_deny_imds_ssrf { "ON" } else { "OFF" },
+            pt = if self.ebpf_deny_ptrace { "ON" } else { "OFF" },
+            hp = self.ebpf_homeostatic_preemptions,
+            del = self.deleted_mojo_libs_count,
+            chk = self.ebpf_total_checks,
+            kil = self.ebpf_kill_hits,
+            pf = self.psi_mem_full_avg10,
+            ttl = self.mglru_min_ttl_ms,
+            sum = escape_html(&self.ebpf_last_event_summary),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1964,5 +2106,38 @@ mod tests {
         }
         let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 100.0;
         assert!(avg_ms < 10.0, "cockpit frame render avg {}ms exceeds 10ms SLA", avg_ms);
+    }
+
+    #[test]
+    fn test_ebpf_safety_panel_ingestion_and_under_10ms() {
+        let mut st = CockpitWasmState::new();
+        let payload = r#"{
+            "hardware_pressure": {
+                "psi_mem_some_avg10": 3.25,
+                "psi_mem_full_avg10": 0.40,
+                "deleted_mojo_libs_count": 0
+            },
+            "ebpf_safety": {
+                "elf_verified": true,
+                "enforce_mode": "EnforceKill",
+                "deny_imds_ssrf": true,
+                "deny_ptrace": true,
+                "deny_priv_mounts": true,
+                "total_checks": 42,
+                "kill_hits": 1,
+                "connect4_imds_blocks": 3,
+                "homeostatic_100ms_preemptions": 2,
+                "last_event_summary": "Blocked connect4 IMDS 169.254.169.254"
+            }
+        }"#;
+        let mut scratch = String::with_capacity(24_576);
+        let t0 = std::time::Instant::now();
+        st.ingest_json(payload).expect("ingest ebpf panel");
+        st.render_dashboard_into(&mut scratch);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(elapsed_ms < 10.0, "panel 7 render exceeded 10ms: {}ms", elapsed_ms);
+        assert!(scratch.contains("panel-ebpf-safety"));
+        assert!(scratch.contains("EnforceKill"));
+        assert!(scratch.contains("Blocked connect4 IMDS"));
     }
 }

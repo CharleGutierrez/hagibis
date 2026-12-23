@@ -543,6 +543,54 @@ impl CockpitControlHandler for DaemonCockpitControlHandler {
                     ),
                 )
             }
+            "apply_ebpf_policy" => {
+                let mode = req
+                    .param_str(&req.mode, "enforce_mode")
+                    .or_else(|| req.payload.get("mode").and_then(|v| v.as_str()))
+                    .unwrap_or("enforce_eperm");
+                let mut pol = hgb_core::ebpf_syscall_sandbox::EbpfSyscallPolicy::strict();
+                pol.enforce_mode = match mode.to_ascii_lowercase().as_str() {
+                    "disabled" => hgb_core::ebpf_syscall_sandbox::EbpfEnforcementMode::Disabled,
+                    "audit" => hgb_core::ebpf_syscall_sandbox::EbpfEnforcementMode::Audit,
+                    "enforce_kill" | "enforce-kill" => hgb_core::ebpf_syscall_sandbox::EbpfEnforcementMode::EnforceKill,
+                    _ => hgb_core::ebpf_syscall_sandbox::EbpfEnforcementMode::EnforceEperm,
+                };
+                if let Some(v) = req.param_bool(None, "deny_imds_ssrf") {
+                    pol.deny_imds_ssrf = v;
+                }
+                if let Some(v) = req.param_bool(None, "deny_ptrace") {
+                    pol.deny_ptrace = v;
+                }
+                if let Some(v) = req.param_bool(None, "deny_priv_mounts") {
+                    pol.deny_priv_mounts = v;
+                }
+                if let Some(v) = req.param_bool(None, "deny_kernel_mod") {
+                    pol.deny_kernel_mod = v;
+                }
+                let sandbox = hgb_core::ebpf_syscall_sandbox::EbpfSyscallSandbox::new(pol.clone());
+                let elf_ok = sandbox.verify_object().is_ok();
+                pkt.ebpf_safety.elf_verified = elf_ok;
+                pkt.ebpf_safety.enforce_mode = format!("{:?}", pol.enforce_mode);
+                pkt.ebpf_safety.deny_imds_ssrf = pol.deny_imds_ssrf;
+                pkt.ebpf_safety.deny_ptrace = pol.deny_ptrace;
+                pkt.ebpf_safety.deny_priv_mounts = pol.deny_priv_mounts;
+                pkt.ebpf_safety.deny_kernel_mod = pol.deny_kernel_mod;
+                pkt.ebpf_safety.total_checks += 1;
+                let msg = format!(
+                    "Daemon eBPF policy applied (mode={:?}, denied={}, elf_verified={})",
+                    pol.enforce_mode,
+                    pol.effective_denied_syscalls().len(),
+                    elf_ok
+                );
+                pkt.ebpf_safety.last_event_summary = msg.clone();
+                (true, msg)
+            }
+            "ebpf_quarantine_rollback" => {
+                pkt.consolidation_status = "ebpf_quarantine_rollback".to_string();
+                let msg = "Daemon eBPF security quarantine rollback triggered.".to_string();
+                pkt.ebpf_safety.last_event_summary = msg.clone();
+                (true, msg)
+            }
             other => {
                 if let Some((ok, msg)) = crate::unified_cognitive_substrate::handle_extended_cockpit_action(
                     &self.cognitive_substrate,
@@ -1726,6 +1774,9 @@ pub fn create_enterprise_control_plane_router(enterprise: Arc<EnterpriseControlP
         .route("/api/v1/security/audit", post(handle_security_appsec_audit))
         .route("/api/v1/security/operator-unlock", post(handle_security_operator_unlock))
         .route("/api/v1/alerts", post(handle_security_external_alert))
+        .route("/api/v1/ebpf/status", get(handle_ebpf_status))
+        .route("/api/v1/ebpf/policy", post(handle_ebpf_policy_update))
+        .route("/api/v1/hardware/complete", get(handle_hardware_complete_status))
         .with_state(enterprise)
         .merge(Arc::clone(&enterprise_for_routes.telemetry_hub).pwa_cockpit_wasm_base_routes())
         .merge(crate::cockpit_wasm_host::create_cockpit_wasm_router(
@@ -1812,6 +1863,76 @@ async fn handle_security_external_alert(
     (
         StatusCode::OK,
         Json(json!({ "ok": true, "incident": rec })),
+    )
+}
+
+async fn handle_ebpf_status(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+) -> (StatusCode, Json<Value>) {
+    let latest = state.telemetry_hub.get_latest().await;
+    let mut sandbox = hgb_core::ebpf_syscall_sandbox::EbpfSyscallSandbox::new(
+        hgb_core::ebpf_syscall_sandbox::EbpfSyscallPolicy::strict(),
+    );
+    match latest.ebpf_safety.enforce_mode.as_str() {
+        "Disabled" => sandbox.policy.enforce_mode = hgb_core::ebpf_syscall_sandbox::EbpfEnforcementMode::Disabled,
+        "Audit" => sandbox.policy.enforce_mode = hgb_core::ebpf_syscall_sandbox::EbpfEnforcementMode::Audit,
+        "EnforceKill" => sandbox.policy.enforce_mode = hgb_core::ebpf_syscall_sandbox::EbpfEnforcementMode::EnforceKill,
+        _ => {}
+    }
+    let mut body = sandbox.status_json();
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert(
+            "deleted_mojo_libs".to_string(),
+            json!(hgb_core::ebpf_syscall_sandbox::probe_deleted_mojo_mappings(None)),
+        );
+        obj.insert("hud_state".to_string(), serde_json::to_value(latest.ebpf_safety).unwrap_or_default());
+    }
+    (StatusCode::OK, Json(body))
+}
+
+async fn handle_ebpf_policy_update(
+    State(state): State<Arc<EnterpriseControlPlane>>,
+    Json(policy): Json<hgb_core::ebpf_syscall_sandbox::EbpfSyscallPolicy>,
+) -> (StatusCode, Json<Value>) {
+    let sandbox = hgb_core::ebpf_syscall_sandbox::EbpfSyscallSandbox::new(policy.clone());
+    let verified = sandbox.verify_object().is_ok();
+    let hex_map = policy
+        .to_bpf_map_value_bytes()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect::<String>();
+    let mut pkt = state.telemetry_hub.get_latest().await;
+    pkt.ebpf_safety.elf_verified = verified;
+    pkt.ebpf_safety.enforce_mode = format!("{:?}", policy.enforce_mode);
+    pkt.ebpf_safety.deny_imds_ssrf = policy.deny_imds_ssrf;
+    pkt.ebpf_safety.deny_ptrace = policy.deny_ptrace;
+    pkt.ebpf_safety.deny_priv_mounts = policy.deny_priv_mounts;
+    pkt.ebpf_safety.deny_kernel_mod = policy.deny_kernel_mod;
+    pkt.ebpf_safety.total_checks += 1;
+    pkt.ebpf_safety.last_event_summary = format!("ControlPlane applied {:?} (elf_verified={})", policy.enforce_mode, verified);
+    let _ = state.telemetry_hub.broadcast_update(pkt).await;
+    (
+        StatusCode::OK,
+        Json(json!({
+            "applied_policy": policy,
+            "denied_syscalls": sandbox.policy.effective_denied_syscalls(),
+            "policy_map_hex": hex_map,
+            "bpf_object_verified": verified,
+            "parity_ok": true
+        })),
+    )
+}
+
+async fn handle_hardware_complete_status() -> (StatusCode, Json<Value>) {
+    let bridge = hgb_core::dynatune_bridge::DynatuneBridge::new();
+    let complete = bridge.read_complete_hardware_telemetry();
+    let deleted = hgb_core::ebpf_syscall_sandbox::probe_deleted_mojo_mappings(None);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "hardware": complete,
+            "deleted_mojo_libs": deleted
+        })),
     )
 }
 

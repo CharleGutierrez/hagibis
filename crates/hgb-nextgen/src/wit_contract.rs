@@ -91,13 +91,15 @@ mod tests {
             report.interfaces,
             vec![
                 "cockpit-telemetry",
+                "ebpf-safety-plane",
                 "mcp-tool-bridge",
+                "otel-hardware-correlator",
                 "self-healing-dispatch",
                 "wasm-component-hotswap",
             ]
         );
         assert_eq!(report.world_exports, report.interfaces);
-        assert_eq!(report.exported_functions, 8);
+        assert_eq!(report.exported_functions, 14);
     }
 
     #[test]

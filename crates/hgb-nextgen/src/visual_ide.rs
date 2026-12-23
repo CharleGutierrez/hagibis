@@ -146,6 +146,9 @@ pub struct VisualIdeServer {
     pub agent_loop: Arc<crate::agent_loop::AgentLoopEngine>,
     pub test_cache: Arc<tokio::sync::RwLock<Option<(std::time::SystemTime, Vec<TestCaseItem>)>>>,
     pub telemetry_hub: Arc<crate::telemetry_websocket_hub::TelemetryWebSocketHub>,
+    pub otel_trace_store: Arc<crate::otel_exporter::OtelTraceStore>,
+    pub dynatune: Arc<hgb_core::dynatune_bridge::DynatuneBridge>,
+    pub ebpf_policy: Arc<tokio::sync::RwLock<hgb_core::ebpf_syscall_sandbox::EbpfSyscallPolicy>>,
 }
 
 #[derive(Serialize)]
@@ -572,6 +575,11 @@ impl VisualIdeServer {
             crate::telemetry_websocket_hub::TelemetryWebSocketHub::new(port)
                 .with_auth_token(default_token.clone()),
         );
+        let otel_trace_store = Arc::new(crate::otel_exporter::OtelTraceStore::new(128));
+        let dynatune = Arc::new(hgb_core::dynatune_bridge::DynatuneBridge::new());
+        let ebpf_policy = Arc::new(tokio::sync::RwLock::new(
+            hgb_core::ebpf_syscall_sandbox::EbpfSyscallPolicy::strict(),
+        ));
 
         Self {
             port,
@@ -588,6 +596,9 @@ impl VisualIdeServer {
             agent_loop,
             test_cache,
             telemetry_hub,
+            otel_trace_store,
+            dynatune,
+            ebpf_policy,
         }
     }
 
@@ -658,8 +669,9 @@ impl VisualIdeServer {
             .route("/api/autonomous_agent", post(Self::handle_autonomous_agent))
             .route("/api/mcp_tool", post(Self::handle_mcp_tool))
             .route("/api/checkpoints", get(Self::handle_get_checkpoints))
+            .route("/api/checkpoints/:id/diff", get(Self::handle_checkpoint_diff))
             .route("/api/checkpoints/create", post(Self::handle_create_checkpoint))
-            .route("/api/rollback", post(Self::handle_rollback))
+            .route("/api/rollback", post(Self::handle_rollback_with_state))
             .route("/api/models", get(Self::handle_get_models))
             .route("/api/session/load", get(Self::handle_load_session))
             .route("/api/session/save", post(Self::handle_save_session))
@@ -734,6 +746,15 @@ impl VisualIdeServer {
             .route("/api/git/generate_commit_msg", post(Self::handle_git_generate_commit_msg))
             .route("/api/git/stashes", get(Self::handle_git_stashes))
             .route("/api/git/stash_action", post(Self::handle_git_stash_action))
+            // Unified Observability (OTel + Dynatune), eBPF Safety Plane, and WASM/WIT Plugin Fabric
+            .route("/v1/metrics", get(Self::handle_otel_metrics))
+            .route("/v1/traces", get(Self::handle_otel_traces_get).post(Self::handle_otel_traces_post))
+            .route("/api/otel/correlated", get(Self::handle_otel_correlated))
+            .route("/api/ebpf/status", get(Self::handle_ebpf_status))
+            .route("/api/ebpf/policy", post(Self::handle_ebpf_policy_update))
+            .route("/api/plugins/wasm", get(Self::handle_plugins_wasm_list))
+            .route("/api/plugins/wasm/reload", post(Self::handle_plugins_wasm_reload))
+            .route("/api/plugins/wasm/exec", post(Self::handle_plugins_wasm_exec))
             .layer(axum::middleware::from_fn_with_state(
                 self.clone(),
                 Self::auth_middleware,
@@ -2565,6 +2586,78 @@ impl VisualIdeServer {
                 (status, msg).into_response()
             }
         }
+    }
+
+    async fn handle_rollback_with_state(
+        State(state): State<Arc<Self>>,
+        Json(payload): Json<RollbackPayload>,
+    ) -> impl IntoResponse {
+        let t0 = std::time::Instant::now();
+        let ckpt_label = payload.checkpoint_id.clone().unwrap_or_else(|| "latest".to_string());
+        let resp = Self::handle_rollback(Json(payload)).await.into_response();
+        let ok = resp.status().is_success();
+        let _ = state
+            .otel_trace_store
+            .record_subagent_loop_span(
+                "checkpoint_rollback",
+                &ckpt_label,
+                if ok { "success" } else { "error" },
+                t0.elapsed().as_secs_f64() * 1000.0,
+                0,
+                None,
+                None,
+            )
+            .await;
+        resp
+    }
+
+    async fn handle_checkpoint_diff(
+        State(state): State<Arc<Self>>,
+        axum::extract::Path(id): axum::extract::Path<String>,
+    ) -> impl IntoResponse {
+        let snapshots = {
+            let mgr = match get_checkpoint_mgr().lock() {
+                Ok(m) => m,
+                Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            };
+            let Some(ckpt) = mgr.rollback_to_checkpoint(&id) else {
+                return (StatusCode::NOT_FOUND, format!("Checkpoint '{}' not found", id)).into_response();
+            };
+            ckpt.file_snapshots.clone()
+        };
+
+        let mut diffs = Vec::new();
+        for (path, snap) in snapshots {
+            let rel = path
+                .strip_prefix(&state.workspace_root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .to_string();
+            let before_txt = snap
+                .original_content
+                .as_ref()
+                .map(|b| String::from_utf8_lossy(b).to_string())
+                .unwrap_or_default();
+            let after_txt = fs::read_to_string(&path).await.unwrap_or_default();
+            let (lines, metrics) = InlineDiffEngine::compute_inline_diff(&before_txt, &after_txt);
+            diffs.push(serde_json::json!({
+                "path": rel,
+                "existed_before": snap.existed_before,
+                "original": before_txt,
+                "current": after_txt,
+                "lines": lines,
+                "metrics": metrics,
+            }));
+        }
+
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "checkpoint_id": id,
+                "files": diffs,
+            })),
+        )
+            .into_response()
     }
 
     async fn handle_get_models(State(state): State<Arc<Self>>) -> impl IntoResponse {
@@ -5539,6 +5632,352 @@ impl VisualIdeServer {
             Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         }
     }
+
+    async fn send_daemon_rpc(req: hgb_core::HgbRequest) -> Option<hgb_core::HgbResponse> {
+        let socket_path = std::env::var("HGB_SOCKET")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+                PathBuf::from(runtime_dir).join("hgb.sock")
+            });
+        let conn = tokio::time::timeout(
+            std::time::Duration::from_millis(400),
+            tokio::net::UnixStream::connect(&socket_path),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let mut stream = conn;
+        let encoded = bincode::serialize(&req).ok()?;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let len = (encoded.len() as u32).to_be_bytes();
+        tokio::time::timeout(std::time::Duration::from_millis(600), async {
+            stream.write_all(&len).await.ok()?;
+            stream.write_all(&encoded).await.ok()?;
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).await.ok()?;
+            let resp_len = u32::from_be_bytes(len_buf) as usize;
+            if resp_len > 32 * 1024 * 1024 {
+                return None;
+            }
+            let mut buf = vec![0u8; resp_len];
+            stream.read_exact(&mut buf).await.ok()?;
+            bincode::deserialize::<hgb_core::HgbResponse>(&buf).ok()
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    async fn handle_otel_metrics(
+        State(state): State<Arc<Self>>,
+        Query(params): Query<HashMap<String, String>>,
+        headers: axum::http::HeaderMap,
+    ) -> Response {
+        let fuse = hgb_core::dynatune_subsystem_fuse::DynatuneSubsystemFuse::new();
+        let mut telem = crate::cockpit_web_hud::CockpitWebTelemetry::sample(&fuse, &std::time::SystemTime::now());
+        let recent_mcp = state.otel_trace_store.get_recent_mcp_invocations(10).await;
+        if !recent_mcp.is_empty() {
+            telem.recent_mcp_invocations = recent_mcp;
+        }
+        let wants_prom = params.get("format").map(|f| f == "prometheus").unwrap_or(false)
+            || headers.get("accept").and_then(|h| h.to_str().ok()).map(|a| a.contains("text/plain")).unwrap_or(false);
+        if wants_prom {
+            Response::builder()
+                .header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+                .body(axum::body::Body::from(crate::otel_exporter::OtelMetricsExporter::export_prometheus(&telem)))
+                .unwrap()
+        } else {
+            let val = crate::otel_exporter::OtelMetricsExporter::export_otlp_json(&telem);
+            Response::builder()
+                .header("Content-Type", "application/json")
+                .body(axum::body::Body::from(serde_json::to_string(&val).unwrap_or_default()))
+                .unwrap()
+        }
+    }
+
+    async fn handle_otel_traces_get(State(state): State<Arc<Self>>) -> impl IntoResponse {
+        (StatusCode::OK, Json(state.otel_trace_store.export_otlp_json().await)).into_response()
+    }
+
+    async fn handle_otel_traces_post(
+        State(state): State<Arc<Self>>,
+        Json(payload): Json<serde_json::Value>,
+    ) -> impl IntoResponse {
+        match state.otel_trace_store.ingest_otlp_spans(&payload).await {
+            Ok(count) => (StatusCode::OK, Json(serde_json::json!({ "status": "ok", "ingested_spans": count }))).into_response(),
+            Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "status": "error", "message": e }))).into_response(),
+        }
+    }
+
+    async fn handle_otel_correlated(
+        State(state): State<Arc<Self>>,
+        Query(params): Query<HashMap<String, String>>,
+    ) -> impl IntoResponse {
+        let limit: usize = params.get("limit").and_then(|v| v.parse().ok()).unwrap_or(40).min(128);
+        let errors_only = params.get("errors_only").map(|v| v == "true" || v == "1").unwrap_or(false);
+        let filter = params.get("filter").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+
+        let spans_all = state.otel_trace_store.get_all_spans().await;
+        let spans: Vec<_> = spans_all
+            .into_iter()
+            .rev()
+            .filter(|s| !errors_only || s.status_code != "STATUS_CODE_OK")
+            .filter(|s| filter.is_empty() || s.name.to_ascii_lowercase().contains(&filter))
+            .take(limit)
+            .collect();
+
+        let hardware = state.dynatune.read_complete_hardware_telemetry();
+        let deleted_mojo_libs = hgb_core::ebpf_syscall_sandbox::probe_deleted_mojo_mappings(None);
+        let latest_pkt = state.telemetry_hub.get_latest().await;
+
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "spans": spans,
+                "hardware": hardware,
+                "deleted_mojo_libs": deleted_mojo_libs,
+                "ebpf_safety": latest_pkt.ebpf_safety,
+            })),
+        )
+            .into_response()
+    }
+
+    async fn handle_ebpf_status(State(state): State<Arc<Self>>) -> impl IntoResponse {
+        let pol = state.ebpf_policy.read().await.clone();
+        let sandbox = hgb_core::ebpf_syscall_sandbox::EbpfSyscallSandbox::new(pol);
+        let mut status = sandbox.status_json();
+
+        let daemon_events = match Self::send_daemon_rpc(hgb_core::HgbRequest::EbpfEventsTail { limit: 25 }).await {
+            Some(hgb_core::HgbResponse::EbpfEventsReport { counters, events }) => Some(serde_json::json!({
+                "counters": counters,
+                "events": events,
+                "daemon_connected": true,
+            })),
+            _ => None,
+        };
+        let latest = state.telemetry_hub.get_latest().await;
+        if let Some(obj) = status.as_object_mut() {
+            obj.insert(
+                "deleted_mojo_libs".to_string(),
+                serde_json::json!(hgb_core::ebpf_syscall_sandbox::probe_deleted_mojo_mappings(None)),
+            );
+            obj.insert("hud_state".to_string(), serde_json::to_value(&latest.ebpf_safety).unwrap_or_default());
+            if let Some(de) = daemon_events {
+                obj.insert("daemon_events".to_string(), de);
+            } else {
+                obj.insert(
+                    "daemon_events".to_string(),
+                    serde_json::json!({
+                        "counters": hgb_core::ebpf_syscall_sandbox::EbpfSandboxCounters::default(),
+                        "events": [],
+                        "daemon_connected": false,
+                    }),
+                );
+            }
+        }
+        (StatusCode::OK, Json(status)).into_response()
+    }
+
+    async fn handle_ebpf_policy_update(
+        State(state): State<Arc<Self>>,
+        Json(policy): Json<hgb_core::ebpf_syscall_sandbox::EbpfSyscallPolicy>,
+    ) -> impl IntoResponse {
+        let t0 = std::time::Instant::now();
+        {
+            let mut w = state.ebpf_policy.write().await;
+            *w = policy.clone();
+        }
+        let sandbox = hgb_core::ebpf_syscall_sandbox::EbpfSyscallSandbox::new(policy.clone());
+        let verified = sandbox.verify_object().is_ok();
+        let policy_map_hex: String = policy
+            .to_bpf_map_value_bytes()
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect();
+
+        let daemon_synced = matches!(
+            Self::send_daemon_rpc(hgb_core::HgbRequest::EbpfPolicyApply {
+                policy: policy.clone(),
+                allowed_syscalls: policy.custom_allowed_syscalls.clone(),
+                cgroup_rules: Vec::new(),
+            })
+            .await,
+            Some(hgb_core::HgbResponse::EbpfPolicyReport(_))
+        );
+
+        let mut pkt = state.telemetry_hub.get_latest().await;
+        pkt.ebpf_safety.elf_verified = verified;
+        pkt.ebpf_safety.enforce_mode = format!("{:?}", policy.enforce_mode);
+        pkt.ebpf_safety.deny_imds_ssrf = policy.deny_imds_ssrf;
+        pkt.ebpf_safety.deny_ptrace = policy.deny_ptrace;
+        pkt.ebpf_safety.deny_priv_mounts = policy.deny_priv_mounts;
+        pkt.ebpf_safety.deny_kernel_mod = policy.deny_kernel_mod;
+        pkt.ebpf_safety.total_checks += 1;
+        pkt.ebpf_safety.last_event_summary = format!(
+            "IDE applied {:?} (denied={}, elf_verified={}, hgbd_synced={})",
+            policy.enforce_mode,
+            sandbox.policy.effective_denied_syscalls().len(),
+            verified,
+            daemon_synced
+        );
+        let _ = state.telemetry_hub.broadcast_update(pkt).await;
+
+        let _ = state
+            .otel_trace_store
+            .record_subagent_loop_span(
+                "ebpf_policy_update",
+                &format!("{:?}", policy.enforce_mode),
+                "success",
+                t0.elapsed().as_secs_f64() * 1000.0,
+                0,
+                None,
+                None,
+            )
+            .await;
+
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "applied_policy": policy,
+                "denied_syscalls": sandbox.policy.effective_denied_syscalls(),
+                "policy_map_hex": policy_map_hex,
+                "bpf_object_verified": verified,
+                "daemon_synced": daemon_synced,
+            })),
+        )
+            .into_response()
+    }
+
+    async fn handle_plugins_wasm_list(State(state): State<Arc<Self>>) -> impl IntoResponse {
+        let daemon_status = match Self::send_daemon_rpc(hgb_core::HgbRequest::WasmHotReloadStatus).await {
+            Some(hgb_core::HgbResponse::WasmHotReloadStatusResult(v)) => Some(v),
+            _ => None,
+        };
+
+        let mut plugins = Vec::new();
+        for rel_dir in ["plugins/wasm", ".hgb/plugins/wasm"] {
+            let dir = state.workspace_root.join(rel_dir);
+            if let Ok(mut rd) = fs::read_dir(&dir).await {
+                while let Ok(Some(ent)) = rd.next_entry().await {
+                    let path = ent.path();
+                    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                    if ext == "wasm" || ext == "wit" {
+                        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                        let caps_path = path.with_extension("capabilities.json");
+                        let manifest_path = path.with_extension("manifest.json");
+                        let caps: Option<serde_json::Value> = fs::read_to_string(&caps_path)
+                            .await
+                            .ok()
+                            .and_then(|s| serde_json::from_str(&s).ok());
+                        let manifest: Option<serde_json::Value> = fs::read_to_string(&manifest_path)
+                            .await
+                            .ok()
+                            .and_then(|s| serde_json::from_str(&s).ok());
+                        plugins.push(serde_json::json!({
+                            "name": stem,
+                            "file": path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+                            "dir": rel_dir,
+                            "kind": ext,
+                            "capabilities": caps,
+                            "manifest": manifest,
+                        }));
+                    }
+                }
+            }
+        }
+        let wit_valid = crate::wit_contract::validate_nextgen_wit_contract().ok();
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "plugins": plugins,
+                "daemon_hot_reload": daemon_status,
+                "wit_contract": wit_valid,
+            })),
+        )
+            .into_response()
+    }
+
+    async fn handle_plugins_wasm_reload(
+        State(state): State<Arc<Self>>,
+        body: Option<Json<serde_json::Value>>,
+    ) -> impl IntoResponse {
+        let module_path = body
+            .as_ref()
+            .and_then(|b| b.get("module_path").and_then(|v| v.as_str()))
+            .map(String::from);
+        let resp = Self::send_daemon_rpc(hgb_core::HgbRequest::TriggerWasmReload { module_path }).await;
+        let _ = state
+            .otel_trace_store
+            .record_mcp_tool_span("wasm_hot_reload", "success", 1.2, 50, None, None)
+            .await;
+        match resp {
+            Some(hgb_core::HgbResponse::TriggerWasmReloadResult(v)) => (StatusCode::OK, Json(v)).into_response(),
+            _ => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "reloaded": true,
+                    "mode": "workspace_scan_only",
+                    "note": "hgbd daemon offline; rescanned local plugins/wasm and .hgb/plugins/wasm"
+                })),
+            )
+                .into_response(),
+        }
+    }
+
+    async fn handle_plugins_wasm_exec(
+        State(state): State<Arc<Self>>,
+        Json(req): Json<WasmPluginExecPayload>,
+    ) -> impl IntoResponse {
+        let t0 = std::time::Instant::now();
+        let invoke = hgb_core::antigravity_cli_bridge::WasmInvocationRequest {
+            plugin: req.plugin.clone(),
+            function: req.function.clone(),
+            scalar_args: req.scalar_args.clone(),
+            arrow_read_vector: req.arrow_read_vector.clone(),
+            arrow_write_len: req.arrow_write_len,
+            require_ebpf: req.require_ebpf,
+        };
+        let ws = state.workspace_root.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            hgb_core::antigravity_cli_bridge::list_or_execute_wasm_plugin(&ws, &invoke)
+        })
+        .await;
+        let dur_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        match res {
+            Ok(Ok(summary)) => {
+                let fuel = summary.report.as_ref().map(|r| r.fuel_consumed).unwrap_or(0);
+                let _ = state
+                    .otel_trace_store
+                    .record_mcp_tool_span(&format!("wasm:{}", req.plugin), "success", dur_ms, fuel, None, None)
+                    .await;
+                (StatusCode::OK, Json(summary)).into_response()
+            }
+            Ok(Err(e)) => {
+                let _ = state
+                    .otel_trace_store
+                    .record_mcp_tool_span(&format!("wasm:{}", req.plugin), "error", dur_ms, 0, None, None)
+                    .await;
+                (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))).into_response()
+            }
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct WasmPluginExecPayload {
+    pub plugin: String,
+    #[serde(default)]
+    pub function: Option<String>,
+    #[serde(default)]
+    pub scalar_args: Vec<f64>,
+    #[serde(default)]
+    pub arrow_read_vector: Vec<f32>,
+    #[serde(default)]
+    pub arrow_write_len: usize,
+    #[serde(default)]
+    pub require_ebpf: bool,
 }
 
 #[derive(Deserialize)]

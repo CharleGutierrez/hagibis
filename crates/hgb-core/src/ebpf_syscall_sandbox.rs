@@ -79,6 +79,12 @@ pub struct EbpfSyscallPolicy {
     pub deny_kernel_mod: bool,
     pub deny_nested_bpf: bool,
     pub audit_all_exec: bool,
+    #[serde(default)]
+    pub dynamic_map_only: bool,
+    #[serde(default)]
+    pub edge_case_audit_only: bool,
+    #[serde(default)]
+    pub custom_allowed_syscalls: Vec<u32>,
     pub custom_denied_syscalls: Vec<u32>,
 }
 
@@ -99,6 +105,9 @@ impl EbpfSyscallPolicy {
             deny_kernel_mod: true,
             deny_nested_bpf: false,
             audit_all_exec: true,
+            dynamic_map_only: false,
+            edge_case_audit_only: false,
+            custom_allowed_syscalls: Vec::new(),
             custom_denied_syscalls: Vec::new(),
         }
     }
@@ -112,9 +121,9 @@ impl EbpfSyscallPolicy {
         }
     }
 
-    /// Packs the policy into the exact 24-byte C ABI `struct hgb_sandbox_policy` layout
+    /// Packs the policy into the exact 32-byte C ABI `struct hgb_sandbox_policy` layout (`8 x __u32`)
     /// consumed by `hgb_policy_map` in `deploy/ebpf/hgb_syscall_sandbox.bpf.c`.
-    pub fn to_bpf_map_value_bytes(&self) -> [u8; 24] {
+    pub fn to_bpf_map_value_bytes(&self) -> [u8; 32] {
         let mode_val: u32 = match self.enforce_mode {
             EbpfEnforcementMode::Disabled => 0,
             EbpfEnforcementMode::Audit => 1,
@@ -127,8 +136,10 @@ impl EbpfSyscallPolicy {
             u32::from(self.deny_priv_mounts),
             u32::from(self.deny_kernel_mod),
             u32::from(self.audit_all_exec),
+            u32::from(self.dynamic_map_only),
+            u32::from(self.edge_case_audit_only),
         ];
-        let mut out = [0u8; 24];
+        let mut out = [0u8; 32];
         for (idx, word) in words.iter().enumerate() {
             out[idx * 4..(idx + 1) * 4].copy_from_slice(&word.to_le_bytes());
         }
@@ -157,6 +168,9 @@ impl EbpfSyscallPolicy {
         }
         for &nr in &self.custom_denied_syscalls {
             set.insert(nr);
+        }
+        for &nr in &self.custom_allowed_syscalls {
+            set.remove(&nr);
         }
         set.into_iter().collect()
     }
@@ -324,6 +338,61 @@ pub struct KernelEbpfCapabilityProbe {
     pub seccomp_supported: bool,
     pub bpftool_available: bool,
     pub active_lsms: Vec<String>,
+}
+
+/// Mirror of `hgb_sandbox_counters[0..11]` in `deploy/ebpf/hgb_syscall_sandbox.bpf.c`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EbpfSandboxCounters {
+    pub total_checks: u64,
+    pub audit_hits: u64,
+    pub kill_hits: u64,
+    pub connect4_imds_blocks: u64,
+    pub connect6_imds_blocks: u64,
+    pub exec_events: u64,
+    pub ringbuf_drops: u64,
+    pub homeostatic_preemptions: u64,
+    pub dynamic_allowlist_hits: u64,
+    pub edge_case_audit_fallbacks: u64,
+    pub wasm_mem_violations: u64,
+}
+
+/// Mirror of `struct hgb_sandbox_event` emitted via `hgb_sandbox_events` ringbuf.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EbpfRingEventDto {
+    pub timestamp_ns: u64,
+    pub cgroup_id: u64,
+    pub pid: u32,
+    pub uid: u32,
+    pub syscall_nr: u32,
+    pub action: u32,
+    pub ip4_be: u32,
+    pub port_be: u16,
+    pub enforce_mode: u16,
+    pub comm: String,
+    #[serde(default)]
+    pub correlated_trace_id: Option<String>,
+}
+
+/// Verification and serialization receipt returned after updating `EbpfSyscallPolicy`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EbpfPolicyUpdateReport {
+    pub applied_policy: EbpfSyscallPolicy,
+    pub denied_syscalls: Vec<u32>,
+    pub policy_map_hex: String,
+    pub bpf_object_verified: bool,
+    pub parity_ok: bool,
+}
+
+/// Inspect `/proc/<pid>/maps` for stale `(deleted)` Mojo/Hagibis shared libraries (`hgb_deleted_libs` parity).
+pub fn probe_deleted_mojo_mappings(pid: Option<u32>) -> Vec<String> {
+    let target = pid.map(|p| p.to_string()).unwrap_or_else(|| "self".to_string());
+    let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/maps", target)) else {
+        return Vec::new();
+    };
+    maps.lines()
+        .filter(|line| line.contains("libhgb_mojo") && line.contains("(deleted)"))
+        .map(|line| line.trim().to_string())
+        .collect()
 }
 
 fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16> {

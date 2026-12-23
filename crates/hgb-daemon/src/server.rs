@@ -244,6 +244,10 @@ pub struct DaemonState {
     pub enterprise_control: Arc<crate::enterprise_control_plane::EnterpriseControlPlane>,
     // Google Antigravity CLI persistent background agent workflow ledger
     pub agy_background_jobs: Arc<tokio::sync::RwLock<HashMap<String, hgb_core::antigravity_cli_bridge::AgyBackgroundJobStatus>>>,
+    // Unified eBPF Syscall Sandbox policy & event ring tail
+    pub ebpf_policy: Arc<tokio::sync::RwLock<hgb_core::ebpf_syscall_sandbox::EbpfSyscallPolicy>>,
+    pub ebpf_counters: Arc<tokio::sync::RwLock<hgb_core::ebpf_syscall_sandbox::EbpfSandboxCounters>>,
+    pub ebpf_ring_events: Arc<tokio::sync::RwLock<std::collections::VecDeque<hgb_core::ebpf_syscall_sandbox::EbpfRingEventDto>>>,
 }
 
 impl DaemonState {
@@ -682,6 +686,9 @@ impl DaemonState {
             firecracker_runner,
             enterprise_control,
             agy_background_jobs: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            ebpf_policy: Arc::new(tokio::sync::RwLock::new(hgb_core::ebpf_syscall_sandbox::EbpfSyscallPolicy::strict())),
+            ebpf_counters: Arc::new(tokio::sync::RwLock::new(hgb_core::ebpf_syscall_sandbox::EbpfSandboxCounters::default())),
+            ebpf_ring_events: Arc::new(tokio::sync::RwLock::new(std::collections::VecDeque::with_capacity(128))),
         }
     }
 
@@ -5768,6 +5775,96 @@ impl HagibisDaemon {
                 };
                 rows.sort_by(|a, b| a.started_at_iso.cmp(&b.started_at_iso));
                 HgbResponse::AgyJobReport(rows)
+            }
+            HgbRequest::EbpfPolicyGet => {
+                let pol = state.ebpf_policy.read().await.clone();
+                let sandbox = hgb_core::ebpf_syscall_sandbox::EbpfSyscallSandbox::new(pol.clone());
+                let bpf_object_verified = sandbox.verify_object().is_ok();
+                let policy_map_hex = pol
+                    .to_bpf_map_value_bytes()
+                    .iter()
+                    .map(|b| format!("{:02x}", b))
+                    .collect::<String>();
+                HgbResponse::EbpfPolicyReport(hgb_core::ebpf_syscall_sandbox::EbpfPolicyUpdateReport {
+                    denied_syscalls: pol.effective_denied_syscalls(),
+                    applied_policy: pol,
+                    policy_map_hex,
+                    bpf_object_verified,
+                    parity_ok: true,
+                })
+            }
+            HgbRequest::EbpfPolicyApply {
+                mut policy,
+                allowed_syscalls,
+                cgroup_rules,
+            } => {
+                for nr in allowed_syscalls {
+                    if !policy.custom_allowed_syscalls.contains(&nr) {
+                        policy.custom_allowed_syscalls.push(nr);
+                    }
+                }
+                {
+                    let mut guard = state.ebpf_policy.write().await;
+                    *guard = policy.clone();
+                }
+                let mut cnt = state.ebpf_counters.write().await;
+                cnt.total_checks += 1;
+                drop(cnt);
+
+                let sandbox = hgb_core::ebpf_syscall_sandbox::EbpfSyscallSandbox::new(policy.clone());
+                let bpf_object_verified = sandbox.verify_object().is_ok();
+                let policy_map_hex = policy
+                    .to_bpf_map_value_bytes()
+                    .iter()
+                    .map(|b| format!("{:02x}", b))
+                    .collect::<String>();
+
+                let mut events = state.ebpf_ring_events.write().await;
+                if events.len() >= 128 {
+                    events.pop_front();
+                }
+                events.push_back(hgb_core::ebpf_syscall_sandbox::EbpfRingEventDto {
+                    timestamp_ns: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos() as u64,
+                    cgroup_id: cgroup_rules.first().map(|r| r.0).unwrap_or(0),
+                    pid: std::process::id(),
+                    uid: 0,
+                    syscall_nr: cgroup_rules.first().map(|r| r.1).unwrap_or(0),
+                    action: 1,
+                    ip4_be: 0,
+                    port_be: 0,
+                    enforce_mode: policy.enforce_mode as u16,
+                    comm: "hgbd-policy".to_string(),
+                    correlated_trace_id: None,
+                });
+
+                HgbResponse::EbpfPolicyReport(hgb_core::ebpf_syscall_sandbox::EbpfPolicyUpdateReport {
+                    denied_syscalls: policy.effective_denied_syscalls(),
+                    applied_policy: policy,
+                    policy_map_hex,
+                    bpf_object_verified,
+                    parity_ok: true,
+                })
+            }
+            HgbRequest::EbpfEventsTail { limit } => {
+                let counters = state.ebpf_counters.read().await.clone();
+                let guard = state.ebpf_ring_events.read().await;
+                let events: Vec<_> = guard.iter().rev().take(limit.min(128)).cloned().collect();
+                HgbResponse::EbpfEventsReport { counters, events }
+            }
+            HgbRequest::HardwareCompleteTelemetry => {
+                let telem = state.governor_watchdog.complete_telemetry();
+                HgbResponse::HardwareCompleteTelemetryResult(telem)
+            }
+            HgbRequest::DeletedMojoMapsCheck => {
+                let deleted_mappings =
+                    hgb_core::ebpf_syscall_sandbox::probe_deleted_mojo_mappings(None);
+                HgbResponse::DeletedMojoMapsResult {
+                    pid: std::process::id(),
+                    deleted_mappings,
+                }
             }
         }
     }

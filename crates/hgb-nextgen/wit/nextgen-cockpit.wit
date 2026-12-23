@@ -150,10 +150,91 @@ interface self-healing-dispatch {
     trigger-healing: func(req: self-healing-request) -> result<self-healing-receipt, string>;
 }
 
+/// Kernel eBPF Syscall Sandbox Policy, Live Telemetry & Checkpoint Rollback Correlation
+interface ebpf-safety-plane {
+    enum ebpf-enforce-mode {
+        disabled,
+        audit,
+        enforce-kill,
+        enforce-eperm,
+    }
+
+    record ebpf-policy-snapshot {
+        enforce-mode: ebpf-enforce-mode,
+        deny-imds-ssrf: bool,
+        deny-ptrace: bool,
+        deny-priv-mounts: bool,
+        deny-kernel-mod: bool,
+        deny-nested-bpf: bool,
+        audit-all-exec: bool,
+        dynamic-map-only: bool,
+        edge-case-audit-only: bool,
+        custom-allowed-syscalls: list<u32>,
+        custom-denied-syscalls: list<u32>,
+        bpf-object-blake3: string,
+    }
+
+    record ebpf-sandbox-event-view {
+        timestamp-ns: u64,
+        cgroup-id: u64,
+        pid: u32,
+        uid: u32,
+        syscall-nr: u32,
+        action: u32,
+        comm: string,
+        correlated-trace-id: option<string>,
+        suggested-checkpoint-id: option<string>,
+    }
+
+    record checkpoint-rollback-receipt {
+        checkpoint-id: string,
+        files-restored: list<string>,
+        duration-ms: u64,
+        trigger-trace-id: option<string>,
+    }
+
+    get-ebpf-policy: func() -> result<ebpf-policy-snapshot, string>;
+    apply-ebpf-policy: func(policy: ebpf-policy-snapshot) -> result<ebpf-policy-snapshot, string>;
+    poll-ebpf-events: func(limit: u32) -> result<list<ebpf-sandbox-event-view>, string>;
+    rollback-to-checkpoint: func(checkpoint-id: string, trace-id: option<string>) -> result<checkpoint-rollback-receipt, string>;
+}
+
+/// Hardware PSI/MGLRU/Thermal + OpenTelemetry Span Correlation Plane
+interface otel-hardware-correlator {
+    record hardware-pressure-frame {
+        timestamp-epoch-ms: u64,
+        cpu-pkg-temp-c: f64,
+        active-governor: string,
+        active-epp: string,
+        cpu-frequencies-mhz: list<u32>,
+        psi-mem-some-avg10: f64,
+        psi-mem-full-avg10: f64,
+        mglru-min-ttl-ms: u64,
+        recommended-concurrency: u32,
+        deleted-mojo-libs-count: u32,
+    }
+
+    record correlated-span-summary {
+        trace-id: string,
+        span-id: string,
+        name: string,
+        duration-ms: f64,
+        status-code: string,
+        cpu-temp-at-end-c: f64,
+        psi-mem-at-end: f64,
+        ebpf-events-in-window: u32,
+    }
+
+    sample-hardware-pressure: func() -> result<hardware-pressure-frame, string>;
+    query-correlated-spans: func(limit: u32, only-errors: bool) -> list<correlated-span-summary>;
+}
+
 /// World exported by Hagibis NextGen WASI 0.2 Control Plane & Cockpit Component
 world nextgen-cockpit-runtime {
     export cockpit-telemetry;
     export mcp-tool-bridge;
     export wasm-component-hotswap;
     export self-healing-dispatch;
+    export ebpf-safety-plane;
+    export otel-hardware-correlator;
 }

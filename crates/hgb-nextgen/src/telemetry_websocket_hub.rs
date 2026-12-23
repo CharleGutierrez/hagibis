@@ -289,6 +289,36 @@ pub struct IntentToWitHudState {
     pub last_wasm_bytes: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct HardwarePressureHudState {
+    pub psi_mem_some_avg10: f64,
+    pub psi_mem_full_avg10: f64,
+    pub psi_cpu_some_avg10: f64,
+    pub cpu_frequencies_mhz: Vec<u32>,
+    pub battery_discharge_mw: Option<f64>,
+    pub recommended_concurrency: usize,
+    pub deleted_mojo_libs_count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct EbpfSafetyHudState {
+    pub elf_verified: bool,
+    pub enforce_mode: String,
+    pub deny_imds_ssrf: bool,
+    pub deny_ptrace: bool,
+    pub deny_priv_mounts: bool,
+    pub deny_kernel_mod: bool,
+    pub total_checks: u64,
+    pub kill_hits: u64,
+    pub connect4_imds_blocks: u64,
+    pub homeostatic_100ms_preemptions: u64,
+    pub wasm_mem_violations: u64,
+    pub recent_events_count: usize,
+    pub last_event_summary: String,
+}
+
 /// Comprehensive telemetry packet broadcasted over WebSockets to Cockpit PWA clients
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -330,6 +360,10 @@ pub struct TelemetryBroadcastPacket {
     pub cpu_governor_override: Option<String>,
     #[serde(default)]
     pub circuit_override_active: bool,
+    #[serde(default)]
+    pub hardware_pressure: HardwarePressureHudState,
+    #[serde(default)]
+    pub ebpf_safety: EbpfSafetyHudState,
 }
 
 impl Default for TelemetryBroadcastPacket {
@@ -360,6 +394,8 @@ impl Default for TelemetryBroadcastPacket {
             intent_to_wit: IntentToWitHudState::default(),
             cpu_governor_override: None,
             circuit_override_active: false,
+            hardware_pressure: HardwarePressureHudState::default(),
+            ebpf_safety: EbpfSafetyHudState::default(),
         }
     }
 }
@@ -1084,6 +1120,56 @@ impl CockpitControlHandler for DefaultCockpitControlHandler {
                     packet.intent_to_wit.compiled_components
                 );
                 push_thought(&mut packet, "IntentToWitCompiler", msg.clone(), "ok");
+                (true, msg)
+            }
+            "apply_ebpf_policy" => {
+                let mode = req
+                    .param_str(&req.mode, "enforce_mode")
+                    .or_else(|| req.payload.get("mode").and_then(|v| v.as_str()))
+                    .unwrap_or("enforce_eperm");
+                let mut pol = hgb_core::ebpf_syscall_sandbox::EbpfSyscallPolicy::strict();
+                pol.enforce_mode = match mode.to_ascii_lowercase().as_str() {
+                    "disabled" => hgb_core::ebpf_syscall_sandbox::EbpfEnforcementMode::Disabled,
+                    "audit" => hgb_core::ebpf_syscall_sandbox::EbpfEnforcementMode::Audit,
+                    "enforce_kill" | "enforce-kill" => hgb_core::ebpf_syscall_sandbox::EbpfEnforcementMode::EnforceKill,
+                    _ => hgb_core::ebpf_syscall_sandbox::EbpfEnforcementMode::EnforceEperm,
+                };
+                if let Some(v) = req.param_bool(None, "deny_imds_ssrf") {
+                    pol.deny_imds_ssrf = v;
+                }
+                if let Some(v) = req.param_bool(None, "deny_ptrace") {
+                    pol.deny_ptrace = v;
+                }
+                if let Some(v) = req.param_bool(None, "deny_priv_mounts") {
+                    pol.deny_priv_mounts = v;
+                }
+                if let Some(v) = req.param_bool(None, "deny_kernel_mod") {
+                    pol.deny_kernel_mod = v;
+                }
+                let sandbox = hgb_core::ebpf_syscall_sandbox::EbpfSyscallSandbox::new(pol.clone());
+                let elf_verified = sandbox.verify_object().is_ok();
+                packet.ebpf_safety.elf_verified = elf_verified;
+                packet.ebpf_safety.enforce_mode = format!("{:?}", pol.enforce_mode);
+                packet.ebpf_safety.deny_imds_ssrf = pol.deny_imds_ssrf;
+                packet.ebpf_safety.deny_ptrace = pol.deny_ptrace;
+                packet.ebpf_safety.deny_priv_mounts = pol.deny_priv_mounts;
+                packet.ebpf_safety.deny_kernel_mod = pol.deny_kernel_mod;
+                packet.ebpf_safety.total_checks += 1;
+                let msg = format!(
+                    "Policy applied ({:?}, denied_syscalls={}, elf_verified={})",
+                    pol.enforce_mode,
+                    pol.effective_denied_syscalls().len(),
+                    elf_verified
+                );
+                packet.ebpf_safety.last_event_summary = msg.clone();
+                push_thought(&mut packet, "EbpfSafetyPlane", msg.clone(), "ok");
+                (true, msg)
+            }
+            "ebpf_quarantine_rollback" => {
+                packet.consolidation_status = "ebpf_quarantine_rollback".to_string();
+                let msg = "Triggered eBPF security quarantine rollback check.".to_string();
+                packet.ebpf_safety.last_event_summary = msg.clone();
+                push_thought(&mut packet, "EbpfSafetyPlane", msg.clone(), "ok");
                 (true, msg)
             }
             "execute_tiered_task" => {
