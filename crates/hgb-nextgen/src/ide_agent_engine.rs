@@ -509,6 +509,51 @@ impl IdeAgentEngine {
                 .or_else(|| std::env::var("HGB_OLLAMA_URL").ok().filter(|u| u.starts_with("http://") || u.starts_with("https://")))
                 .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
             let ollama_gen_url = format!("{}/api/generate", ollama_base.trim_end_matches('/'));
+            if current_plans.is_empty() {
+                let mut plan_summary = String::new();
+                if let Some(cloud) = cloud_opt {
+                    let msgs = vec![crate::cloud_settings::ChatMessageItem {
+                        role: "user".to_string(),
+                        content: prompt.clone(),
+                    }];
+                    if let Ok(resp_txt) = cloud
+                        .dispatch_chat(&msgs, Some("You are an autonomous software engineering agent. Provide a concise, actionable step plan."))
+                        .await
+                    {
+                        plan_summary = resp_txt;
+                    }
+                }
+                if plan_summary.is_empty() {
+                    let ollama_model = cloud_opt
+                        .map(|c| c.active_model.as_str())
+                        .filter(|m| !m.trim().is_empty())
+                        .unwrap_or("dynabook-coder:latest");
+                    let ollama_req = serde_json::json!({
+                        "model": ollama_model,
+                        "prompt": prompt,
+                        "stream": false
+                    });
+                    if let Ok(resp) = client.post(&ollama_gen_url)
+                        .json(&ollama_req)
+                        .timeout(std::time::Duration::from_secs(30))
+                        .send()
+                        .await
+                    {
+                        if let Ok(json) = resp.json::<serde_json::Value>().await {
+                            if let Some(text) = json.get("response").and_then(|v| v.as_str()) {
+                                plan_summary = text.to_string();
+                            }
+                        }
+                    }
+                }
+                if !plan_summary.is_empty() {
+                    any_model_output = true;
+                    if let Some(last) = steps.last_mut() {
+                        last.thought = plan_summary;
+                        last.status = "success".to_string();
+                    }
+                }
+            }
             for (idx, plan) in current_plans.iter_mut().enumerate() {
                 let file_prompt = format!(
                     "Task: {}\nFile: {}\nOriginal Code:\n```\n{}\n```\nOutput ONLY the replacement code enclosed in ``` fenced block.",

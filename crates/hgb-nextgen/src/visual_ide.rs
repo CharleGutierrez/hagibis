@@ -340,6 +340,7 @@ pub struct ComposerFilePlan {
 #[derive(Deserialize)]
 pub struct ComposerPayload {
     pub prompt: String,
+    #[serde(default)]
     pub files: Vec<String>,
     #[serde(default)]
     pub model: Option<String>,
@@ -358,9 +359,12 @@ pub struct RenamePayload {
 
 #[derive(Deserialize)]
 pub struct TabCompletionPayload {
+    #[serde(default)]
     pub path: String,
     pub prefix: String,
     pub suffix: String,
+    #[serde(default)]
+    pub lang: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
 }
@@ -383,8 +387,11 @@ pub struct DiagnosticsPayload {
 #[derive(Deserialize)]
 pub struct AutonomousAgentPayload {
     pub task: String,
+    #[serde(default)]
     pub files: Vec<String>,
+    #[serde(default)]
     pub verify_command: Option<String>,
+    #[serde(default)]
     pub max_iterations: Option<usize>,
     #[serde(default)]
     pub model: Option<String>,
@@ -394,12 +401,14 @@ pub struct AutonomousAgentPayload {
 pub struct McpToolPayload {
     pub server_cmd: String,
     pub tool_name: String,
+    #[serde(default)]
     pub arguments: serde_json::Value,
 }
 
 #[derive(Deserialize)]
 pub struct CreateCheckpointPayload {
     pub label: String,
+    #[serde(default)]
     pub files: Vec<String>,
 }
 

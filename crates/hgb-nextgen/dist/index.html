@@ -3897,7 +3897,8 @@
             if (e.key === 'Escape') {
                 closeCtrlK();
             } else if (e.key === 'Enter') {
-                const prompt = e.target.value.trim();
+                const inputEl = (e && e.target) || document.getElementById('ctrl-k-input');
+                const prompt = (inputEl && typeof inputEl.value === 'string' ? inputEl.value : '').trim();
                 if (!prompt || activeTabIdx < 0) return;
                 closeCtrlK();
 
@@ -4957,6 +4958,7 @@
                         files: activeFiles,
                         verify_command: verifyCmd,
                         max_iterations: maxIter,
+                        model: getSelectedModel(),
                     });
 
                     const isSuccess = report.final_status === 'verified_success';
