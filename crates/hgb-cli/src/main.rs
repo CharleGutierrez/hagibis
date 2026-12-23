@@ -4151,19 +4151,24 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
 
         let server_handle = tokio::spawn(async move {
             if let Err(e) = server.run().await {
-                eprintln!("PWA Studio Server error: {}", e);
-                return Err(e);
+                let msg = e.to_string();
+                eprintln!("PWA Studio Server error: {}", msg);
+                return Err(msg);
             }
-            Ok::<(), anyhow::Error>(())
+            Ok::<(), String>(())
         });
 
         // Verify the port bound cleanly before announcing readiness or spawning Chromium
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
         if server_handle.is_finished() {
-            if let Ok(Err(e)) = server_handle.await {
-                return Err(e);
+            if let Ok(Err(msg)) = server_handle.await {
+                return Err(msg.into());
             }
-            anyhow::bail!("PWA Studio Server exited prematurely while binding port {}", port);
+            return Err(format!(
+                "PWA Studio Server exited prematurely while binding port {}",
+                port
+            )
+            .into());
         }
 
         let url = if let Some(ref t) = active_token {
@@ -5067,11 +5072,12 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::DesktopIde { port, browser } => {
             println!("{}", "🪽 Hagibis Sovereign Desktop IDE Launcher".cyan().bold());
             if !desktop_ide::DesktopIdeLauncher::probe_server_reachable(port) {
-                anyhow::bail!(
+                return Err(format!(
                     "No Hagibis IDE server is listening on 127.0.0.1:{}. Start it first with `hgb ide --port {} --no-open`.",
                     port,
                     port
-                );
+                )
+                .into());
             }
             let mut cfg = desktop_ide::DesktopLaunchConfig::default();
             cfg.port = port;
