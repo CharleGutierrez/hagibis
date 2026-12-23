@@ -5673,7 +5673,7 @@ impl VisualIdeServer {
         State(state): State<Arc<Self>>,
         Query(params): Query<HashMap<String, String>>,
         headers: axum::http::HeaderMap,
-    ) -> Response {
+    ) -> axum::response::Response {
         let fuse = hgb_core::dynatune_subsystem_fuse::DynatuneSubsystemFuse::new();
         let mut telem = crate::cockpit_web_hud::CockpitWebTelemetry::sample(&fuse, &std::time::SystemTime::now());
         let recent_mcp = state.otel_trace_store.get_recent_mcp_invocations(10).await;
@@ -5683,13 +5683,13 @@ impl VisualIdeServer {
         let wants_prom = params.get("format").map(|f| f == "prometheus").unwrap_or(false)
             || headers.get("accept").and_then(|h| h.to_str().ok()).map(|a| a.contains("text/plain")).unwrap_or(false);
         if wants_prom {
-            Response::builder()
+            axum::response::Response::builder()
                 .header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
                 .body(axum::body::Body::from(crate::otel_exporter::OtelMetricsExporter::export_prometheus(&telem)))
                 .unwrap()
         } else {
             let val = crate::otel_exporter::OtelMetricsExporter::export_otlp_json(&telem);
-            Response::builder()
+            axum::response::Response::builder()
                 .header("Content-Type", "application/json")
                 .body(axum::body::Body::from(serde_json::to_string(&val).unwrap_or_default()))
                 .unwrap()
@@ -5900,9 +5900,14 @@ impl VisualIdeServer {
 
     async fn handle_plugins_wasm_reload(
         State(state): State<Arc<Self>>,
-        body: Option<Json<serde_json::Value>>,
+        body: axum::body::Bytes,
     ) -> impl IntoResponse {
-        let module_path = body
+        let parsed: Option<serde_json::Value> = if body.is_empty() {
+            None
+        } else {
+            serde_json::from_slice(&body).ok()
+        };
+        let module_path = parsed
             .as_ref()
             .and_then(|b| b.get("module_path").and_then(|v| v.as_str()))
             .map(String::from);
