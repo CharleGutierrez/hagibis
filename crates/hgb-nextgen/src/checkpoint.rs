@@ -203,6 +203,11 @@ impl SwarmCheckpointManager {
             file_snapshots,
             state_hash,
         };
+        const MAX_CHECKPOINTS: usize = 32;
+        if self.checkpoints.len() >= MAX_CHECKPOINTS {
+            let overflow = self.checkpoints.len() + 1 - MAX_CHECKPOINTS;
+            self.checkpoints.drain(0..overflow);
+        }
         self.checkpoints.push(ckpt.clone());
         ckpt
     }

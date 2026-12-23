@@ -592,7 +592,9 @@ impl VisualIdeServer {
     pub fn with_bind_addr(mut self, addr: IpAddr) -> Self {
         self.bind_addr = addr;
         if !addr.is_loopback() && self.auth_token.is_none() {
-            self.auth_token = Some(uuid::Uuid::new_v4().to_string());
+            let tok = Some(uuid::Uuid::new_v4().to_string());
+            self.telemetry_hub.try_set_auth_token(tok.clone());
+            self.auth_token = tok;
         }
         self
     }
@@ -1079,7 +1081,7 @@ impl VisualIdeServer {
                 [
                     (axum::http::header::CONTENT_TYPE, "application/wasm"),
                     (axum::http::header::CONTENT_ENCODING, "gzip"),
-                    (axum::http::header::CACHE_CONTROL, "no-cache"),
+                    (axum::http::header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
                 ],
                 gzip_data.clone(),
             ).into_response()
@@ -1087,7 +1089,7 @@ impl VisualIdeServer {
             (
                 [
                     (axum::http::header::CONTENT_TYPE, "application/wasm"),
-                    (axum::http::header::CACHE_CONTROL, "no-cache"),
+                    (axum::http::header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
                 ],
                 HGB_KERNEL_WASM.to_vec(),
             ).into_response()
@@ -1329,6 +1331,20 @@ impl VisualIdeServer {
             Ok(p) => p,
             Err(e) => return (StatusCode::FORBIDDEN, e).into_response(),
         };
+        const MAX_EDITOR_FILE_BYTES: u64 = 8 * 1024 * 1024;
+        if let Ok(meta) = fs::metadata(&target).await {
+            if meta.len() > MAX_EDITOR_FILE_BYTES {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(serde_json::json!({
+                        "error": "file_too_large",
+                        "message": format!("File exceeds 8 MiB editor cap ({} bytes).", meta.len()),
+                        "size_bytes": meta.len()
+                    })),
+                )
+                    .into_response();
+            }
+        }
         match fs::read(&target).await {
             Ok(bytes) => match String::from_utf8(bytes) {
                 Ok(content) => (StatusCode::OK, content).into_response(),
@@ -1376,10 +1392,20 @@ impl VisualIdeServer {
             Ok(p) => p,
             Err(e) => return (StatusCode::FORBIDDEN, e).into_response(),
         };
+        if fs::try_exists(&target).await.unwrap_or(false) {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "file_exists",
+                    "message": format!("File already exists: {}", payload.path)
+                })),
+            )
+                .into_response();
+        }
         if let Some(parent) = target.parent() {
             let _ = fs::create_dir_all(parent).await;
         }
-        match fs::write(&target, "").await {
+        match atomic_write_file(&target, b"").await {
             Ok(_) => (StatusCode::OK, Json(serde_json::json!({ "status": "created", "path": payload.path }))).into_response(),
             Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Error creating file: {}", e)).into_response(),
         }
@@ -1466,7 +1492,7 @@ impl VisualIdeServer {
         overlay.set_speculative_content(&payload.speculative);
         let committed = overlay.commit_tab_acceptance();
 
-        match fs::write(&target, &committed).await {
+        match atomic_write_file(&target, committed.as_bytes()).await {
             Ok(_) => (StatusCode::OK, Json(serde_json::json!({
                 "status": "committed",
                 "path": payload.path,
@@ -1482,7 +1508,7 @@ impl VisualIdeServer {
         };
         let (classified, _) = hgb_core::model_catalog::classify_model_provider(req_model);
         let lower = req_model.to_ascii_lowercase();
-        let is_explicit_local = lower.starts_with("ollama/") || lower.starts_with("local/") || lower == "in-process-gguf" || lower.ends_with(".gguf");
+        let is_explicit_local = lower.starts_with("ollama/") || lower.starts_with("local/") || lower == "in-process-gguf" || lower.starts_with("gguf/") || lower.ends_with(".gguf");
         let is_explicit_direct_frontier = matches!(
             classified,
             "gemini" | "anthropic" | "openai" | "codex" | "deepseek" | "xai" | "mistral" | "groq" | "nvidia"
@@ -1491,6 +1517,9 @@ impl VisualIdeServer {
             "openrouter" => !is_explicit_local && !is_explicit_direct_frontier,
             "azure" => !is_explicit_local && !req_model.starts_with("ollama/") && !req_model.starts_with("gemini-") && !req_model.starts_with("claude-"),
             "local_openai" => !is_explicit_direct_frontier && !req_model.starts_with("ollama/"),
+            "copilot" => !is_explicit_local && matches!(classified, "anthropic" | "openai" | "codex" | "copilot"),
+            "codex" => !is_explicit_local && matches!(classified, "openai" | "codex"),
+            "openai" => !is_explicit_local && matches!(classified, "openai" | "codex") && cloud.openai_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
             _ => false,
         };
         cloud.active_model = req_model.to_string();
@@ -1498,7 +1527,14 @@ impl VisualIdeServer {
             match classified {
                 "anthropic" | "openai" | "gemini" | "deepseek" | "xai" | "mistral" | "groq"
                 | "openrouter" | "nvidia" | "codex" | "copilot" => {
-                    cloud.active_provider = classified.to_string();
+                    if classified == "codex"
+                        && !crate::cloud_settings::CloudSettings::is_codex_authenticated()
+                        && cloud.openai_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+                    {
+                        cloud.active_provider = "openai".to_string();
+                    } else {
+                        cloud.active_provider = classified.to_string();
+                    }
                 }
                 "local-server" => cloud.active_provider = "local_openai".to_string(),
                 "in-process" | "gguf" => cloud.active_provider = "in-process".to_string(),
@@ -2073,12 +2109,43 @@ impl VisualIdeServer {
     ) -> impl IntoResponse {
         let mut cloud = state.cloud_settings.read().await.clone();
         Self::apply_requested_model(&mut cloud, payload.model.as_deref());
-        let ollama_base = resolved_ollama_base(&cloud);
-        let client = reqwest::Client::new();
+        let effective_provider = cloud.resolve_effective_provider();
+        let active_model = cloud.active_model.clone();
         let fim_prompt = format!("<|fim_prefix|>{}<|fim_suffix|>{}<|fim_middle|>", payload.prefix, payload.suffix);
 
+        if effective_provider != "ollama" {
+            let msgs = vec![crate::cloud_settings::ChatMessageItem {
+                role: "user".to_string(),
+                content: format!(
+                    "Complete the code cleanly at the cursor (<CURSOR>). Return ONLY the completion text, no markdown fences.\nPrefix:\n{}\n<CURSOR>\nSuffix:\n{}",
+                    payload.prefix, payload.suffix
+                ),
+            }];
+            if let Ok(text) = cloud
+                .dispatch_chat(&msgs, Some("You are an inline code completion engine. Output only raw code continuation."))
+                .await
+            {
+                let clean = strip_code_fences(&text).trim_end().to_string();
+                if !clean.is_empty() {
+                    return (StatusCode::OK, Json(serde_json::json!({
+                        "completion": clean,
+                        "model": active_model,
+                        "provider": effective_provider
+                    }))).into_response();
+                }
+            }
+        }
+
+        let ollama_base = resolved_ollama_base(&cloud);
+        let client = SHARED_HTTP_CLIENT.get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .build()
+                .unwrap_or_default()
+        });
+        let ollama_model = active_model.strip_prefix("ollama/").unwrap_or(&active_model);
         let ollama_req = serde_json::json!({
-            "model": "qwen2.5-coder:1.5b",
+            "model": if ollama_model.is_empty() || ollama_model == "in-process-gguf" { "qwen2.5-coder:1.5b" } else { ollama_model },
             "prompt": fim_prompt,
             "raw": true,
             "stream": false,
@@ -2101,7 +2168,8 @@ impl VisualIdeServer {
                     if !trimmed.is_empty() {
                         return (StatusCode::OK, Json(serde_json::json!({
                             "completion": trimmed,
-                            "model": "qwen2.5-coder:1.5b (FIM)"
+                            "model": format!("{} (FIM)", ollama_model),
+                            "provider": "ollama"
                         }))).into_response();
                     }
                 }
@@ -2411,12 +2479,22 @@ impl VisualIdeServer {
             let committed = overlay.commit_tab_acceptance();
             let bytes = committed.len();
 
-            if fs::write(&target, &committed).await.is_ok() {
-                results.push(serde_json::json!({
+            match atomic_write_file(&target, committed.as_bytes()).await {
+                Ok(_) => results.push(serde_json::json!({
                     "status": "committed",
                     "path": plan.path,
                     "bytes": bytes
-                }));
+                })),
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({
+                            "error": format!("Failed to commit '{}': {}", plan.path, e),
+                            "committed": results
+                        })),
+                    )
+                        .into_response();
+                }
             }
         }
         (StatusCode::OK, Json(results)).into_response()
@@ -2494,7 +2572,11 @@ impl VisualIdeServer {
         let mut list = inventory.to_ide_json();
         let mut seen: std::collections::HashSet<String> = list
             .iter()
-            .filter_map(|v| v.get("id").and_then(|s| s.as_str()).map(String::from))
+            .filter_map(|v| {
+                let id = v.get("id").and_then(|s| s.as_str())?;
+                let pid = v.get("provider_id").and_then(|s| s.as_str()).unwrap_or("");
+                Some(format!("{}:{}", pid, id))
+            })
             .collect();
 
         // Also expose frontier models unlocked via IDE UI cloud_settings or live OAuth tokens
@@ -2535,7 +2617,7 @@ impl VisualIdeServer {
             let local_id = "local/openai/default";
             let local_configured = cloud.local_openai_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
                 || (local_url != "http://127.0.0.1:8080/v1" && local_url != "http://localhost:8080/v1");
-            if seen.insert(local_id.to_string()) {
+            if seen.insert(format!("local_openai:{}", local_id)) {
                 list.push(serde_json::json!({
                     "id": local_id,
                     "name": format!("Local OpenAI ({})", local_url),
@@ -2552,7 +2634,7 @@ impl VisualIdeServer {
         for (enabled, specs) in ui_unlocks {
             if *enabled {
                 for s in *specs {
-                    if seen.insert(s.id.to_string()) {
+                    if seen.insert(format!("{}:{}", s.provider_id, s.id)) {
                         list.push(serde_json::json!({
                             "id": s.id,
                             "name": s.display_name,
@@ -2641,12 +2723,15 @@ impl VisualIdeServer {
                 return (StatusCode::FORBIDDEN, e).into_response();
             }
         }
-        match crate::ide_agent_engine::IdeAgentEngine::run_autonomous_agent(
+        let mut cloud = state.cloud_settings.read().await.clone();
+        Self::apply_requested_model(&mut cloud, payload.model.as_deref());
+        match crate::ide_agent_engine::IdeAgentEngine::run_autonomous_agent_with_cloud(
             &payload.task,
             payload.files,
             payload.verify_command,
             payload.max_iterations.unwrap_or(3),
             &state.workspace_root,
+            Some(&cloud),
         ).await {
             Ok(report) => (StatusCode::OK, Json(report)).into_response(),
             Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
@@ -3288,6 +3373,7 @@ impl VisualIdeServer {
         let mut cloud = state.cloud_settings.read().await.clone();
         Self::apply_requested_model(&mut cloud, payload.model.as_deref());
         let requested = cloud.active_model.clone();
+        let effective_provider = cloud.resolve_effective_provider();
 
         let mut messages: Vec<crate::cloud_settings::ChatMessageItem> = Vec::new();
         if let Some(hist) = payload.history {
@@ -3308,75 +3394,36 @@ impl VisualIdeServer {
             content: prompt_full.clone(),
         });
 
-        // First honor configured cloud/provider settings
-        if cloud.active_provider != "ollama" {
-            match cloud.dispatch_chat(&messages, Some("You are Hagibis Visual Copilot, an expert AI pair-programmer.")).await {
-                Ok(text) => {
-                    return (StatusCode::OK, Json(serde_json::json!({
-                        "response": text,
-                        "model": requested,
-                        "provider": cloud.active_provider,
-                        "status": "success"
-                    }))).into_response();
-                }
-                Err(e) => {
-                    return (StatusCode::OK, Json(serde_json::json!({
-                        "response": format!("Provider '{}' error: {}", cloud.active_provider, e),
-                        "status": "error"
-                    }))).into_response();
-                }
+        match cloud.dispatch_chat(&messages, Some("You are Hagibis Visual Copilot, an expert AI pair-programmer.")).await {
+            Ok(text) => {
+                // Stream response as text/event-stream or chunked text stream
+                let payload_text = text.clone();
+                let stream = futures_util::stream::iter(
+                    payload_text
+                        .as_bytes()
+                        .chunks(128)
+                        .map(|c| Ok::<_, std::convert::Infallible>(axum::body::Bytes::copy_from_slice(c)))
+                        .collect::<Vec<_>>(),
+                );
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(axum::http::header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                    .header(axum::http::header::CACHE_CONTROL, "no-cache")
+                    .header("X-Hgb-Provider", effective_provider)
+                    .header("X-Hgb-Model", requested)
+                    .body(axum::body::Body::from_stream(stream))
+                    .unwrap_or_else(|_| (StatusCode::OK, text).into_response())
             }
-        }
-
-        let ollama_base = resolved_ollama_base(&cloud);
-        let ollama_model = {
-            let raw = requested.trim();
-            if raw.is_empty() || raw == "in-process-gguf" {
-                "qwen2.5-coder:1.5b"
-            } else if let Some(rest) = raw.strip_prefix("ollama/") {
-                rest
-            } else {
-                raw
-            }
-        };
-        let client = reqwest::Client::new();
-        let ollama_msgs: Vec<serde_json::Value> = messages
-            .iter()
-            .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
-            .collect();
-
-        let ollama_req = serde_json::json!({
-            "model": ollama_model,
-            "messages": ollama_msgs,
-            "stream": false,
-            "options": { "temperature": cloud.temperature }
-        });
-
-        match client.post(format!("{}/api/chat", ollama_base))
-            .json(&ollama_req)
-            .timeout(std::time::Duration::from_secs(90))
-            .send()
-            .await
-        {
-            Ok(resp) => {
-                if let Ok(json) = resp.json::<serde_json::Value>().await {
-                    let text = json.get("message").and_then(|m| m.get("content")).and_then(|v| v.as_str()).unwrap_or("No content");
-                    (StatusCode::OK, Json(serde_json::json!({
-                        "response": text,
-                        "model": requested,
-                        "provider": "ollama",
-                        "status": "success"
-                    }))).into_response()
-                } else {
-                    (StatusCode::OK, Json(serde_json::json!({ "response": "Error parsing output", "status": "error" }))).into_response()
-                }
-            }
-            Err(e) => {
-                (StatusCode::OK, Json(serde_json::json!({
-                    "response": format!("Inference service unreachable: {}", e),
-                    "status": "offline"
-                }))).into_response()
-            }
+            Err(e) => (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({
+                    "error": e,
+                    "provider": effective_provider,
+                    "model": requested,
+                    "status": "error"
+                })),
+            )
+                .into_response(),
         }
     }
 
@@ -3569,6 +3616,47 @@ impl VisualIdeServer {
                                                 "end": { "line": d.line.saturating_sub(1), "character": d.character }
                                             }
                                         }))
+                                    })
+                                }
+                                Err(e) => serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": -32001, "message": e }
+                                }),
+                            }
+                        }
+                        "textDocument/completion" => {
+                            let path = val.get("params")
+                                .and_then(|p| p.get("textDocument"))
+                                .and_then(|t| t.get("uri"))
+                                .and_then(|u| u.as_str())
+                                .unwrap_or("");
+                            let line = val.get("params")
+                                .and_then(|p| p.get("position"))
+                                .and_then(|pos| pos.get("line"))
+                                .and_then(|l| l.as_u64())
+                                .unwrap_or(0) as usize;
+                            let character = val.get("params")
+                                .and_then(|p| p.get("position"))
+                                .and_then(|pos| pos.get("character"))
+                                .and_then(|c| c.as_u64())
+                                .unwrap_or(0) as usize;
+
+                            match state.resolve_contained_lsp_path(path) {
+                                Ok(contained) => {
+                                    let line_content = std::fs::read_to_string(&contained)
+                                        .ok()
+                                        .and_then(|c| c.lines().nth(line).map(String::from))
+                                        .unwrap_or_default();
+                                    let items = state.lsp.get_completions(
+                                        &contained.to_string_lossy(),
+                                        &line_content,
+                                        character,
+                                    );
+                                    serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": items
                                     })
                                 }
                                 Err(e) => serde_json::json!({
@@ -4066,12 +4154,29 @@ impl VisualIdeServer {
         }
 
         let system_prompt = state.agent_loop.build_agent_system_prompt();
-        let prompt_with_system = format!("User Request: {}", req.prompt);
+        let active_ctx = req
+            .active_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|f| format!("\n[Active Editor File]: {}", f))
+            .unwrap_or_default();
+        let prompt_with_system = format!("User Request: {}{}", req.prompt, active_ctx);
 
-        let msgs = vec![crate::cloud_settings::ChatMessageItem {
+        let mut msgs = vec![crate::cloud_settings::ChatMessageItem {
             role: "user".to_string(),
             content: prompt_with_system,
         }];
+        if let Some(hist) = req.history {
+            let start = hist.len().saturating_sub(16);
+            for h in hist.into_iter().skip(start) {
+                let role = match h.role.as_str() {
+                    "assistant" | "system" | "user" => h.role,
+                    _ => "user".to_string(),
+                };
+                msgs.push(crate::cloud_settings::ChatMessageItem { role, content: h.content });
+            }
+        }
 
         // Clone CloudSettings and drop read lock BEFORE awaiting network dispatch
         let mut cloud = state.cloud_settings.read().await.clone();
@@ -4830,15 +4935,23 @@ impl VisualIdeServer {
         }
         scan_dir_for_tests(workspace_root, workspace_root, &mut tests, 0).await;
 
-        // 2. Run cargo test -- --list for accurate Rust unit/integration test names
+        // 2. Run cargo test -- --list with strict timeout and job cap to protect 8GB / 2-core laptops
         if workspace_root.join("Cargo.toml").exists() {
-            let output = tokio::process::Command::new("cargo")
-                .args(["test", "--", "--list"])
+            let mut cmd = tokio::process::Command::new("cargo");
+            cmd.args(["test", "-j", "2", "--", "--list"])
                 .current_dir(workspace_root)
-                .output()
-                .await;
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                cmd.output(),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok());
 
-            if let Ok(out) = output {
+            if let Some(out) = output {
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 for line in stdout.lines() {
                     let trimmed = line.trim();
@@ -5145,8 +5258,19 @@ impl VisualIdeServer {
             file_content.chars().take(4000).collect::<String>()
         );
 
+        let cloud = state.cloud_settings.read().await.clone();
+        let msgs = vec![crate::cloud_settings::ChatMessageItem {
+            role: "user".to_string(),
+            content: prompt.clone(),
+        }];
+        let ai_fix = cloud
+            .dispatch_chat(&msgs, Some("You are an expert TDD debugging assistant. Explain root cause briefly and provide the minimal code fix."))
+            .await
+            .ok();
+
         (StatusCode::OK, Json(serde_json::json!({
             "prompt": prompt,
+            "ai_fix": ai_fix,
             "test_id": payload.test_id,
             "file_path": payload.file_path,
         }))).into_response()
@@ -5300,7 +5424,28 @@ impl VisualIdeServer {
         let first_file = stat_text.lines().next().and_then(|l| l.split('|').next()).map(|s| s.trim()).unwrap_or("files");
         let file_basename = std::path::Path::new(first_file).file_name().and_then(|n| n.to_str()).unwrap_or("workspace");
 
-        let commit_msg = format!("{}({}): update {} and related components", prefix, scope, file_basename);
+        let heuristic_msg = format!("{}({}): update {} and related components", prefix, scope, file_basename);
+
+        let cloud = state.cloud_settings.read().await.clone();
+        let ai_prompt = format!(
+            "Write a single-line Conventional Commit message (no quotes, <=72 chars) for this git diff:\nStat:\n{}\nDiff snippet:\n{}",
+            stat_text.chars().take(800).collect::<String>(),
+            diff_text.chars().take(2500).collect::<String>()
+        );
+        let msgs = vec![crate::cloud_settings::ChatMessageItem {
+            role: "user".to_string(),
+            content: ai_prompt,
+        }];
+        let commit_msg = match cloud
+            .dispatch_chat(&msgs, Some("Return ONLY a single-line conventional commit message."))
+            .await
+        {
+            Ok(raw) => {
+                let first_line = raw.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().trim_matches('`').trim_matches('"');
+                if first_line.is_empty() { heuristic_msg } else { first_line.chars().take(120).collect() }
+            }
+            Err(_) => heuristic_msg,
+        };
 
         (StatusCode::OK, Json(serde_json::json!({
             "commit_message": commit_msg,
@@ -5393,6 +5538,10 @@ pub struct AgentStepRequest {
     pub auto_approve: Option<bool>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub active_file: Option<String>,
+    #[serde(default)]
+    pub history: Option<Vec<crate::cloud_settings::ChatMessageItem>>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]

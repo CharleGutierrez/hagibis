@@ -4149,11 +4149,22 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let active_token = server.auth_token.clone();
 
-        tokio::spawn(async move {
+        let server_handle = tokio::spawn(async move {
             if let Err(e) = server.run().await {
                 eprintln!("PWA Studio Server error: {}", e);
+                return Err(e);
             }
+            Ok::<(), anyhow::Error>(())
         });
+
+        // Verify the port bound cleanly before announcing readiness or spawning Chromium
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        if server_handle.is_finished() {
+            if let Ok(Err(e)) = server_handle.await {
+                return Err(e);
+            }
+            anyhow::bail!("PWA Studio Server exited prematurely while binding port {}", port);
+        }
 
         let url = if let Some(ref t) = active_token {
             format!("http://127.0.0.1:{}?token={}", port, t)
@@ -4192,6 +4203,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             for bin in &chromium_bins {
                 let mut cmd = std::process::Command::new(bin);
                 cmd.arg(&app_arg)
+                    .arg("--renderer-process-limit=2")
+                    .arg("--js-flags=--max-old-space-size=512")
+                    .arg("--disable-background-timer-throttling")
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null());
@@ -5052,6 +5066,13 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::DesktopIde { port, browser } => {
             println!("{}", "🪽 Hagibis Sovereign Desktop IDE Launcher".cyan().bold());
+            if !desktop_ide::DesktopIdeLauncher::probe_server_reachable(port) {
+                anyhow::bail!(
+                    "No Hagibis IDE server is listening on 127.0.0.1:{}. Start it first with `hgb ide --port {} --no-open`.",
+                    port,
+                    port
+                );
+            }
             let mut cfg = desktop_ide::DesktopLaunchConfig::default();
             cfg.port = port;
             cfg.custom_browser = browser;

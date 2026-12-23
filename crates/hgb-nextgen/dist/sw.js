@@ -186,7 +186,7 @@ self.addEventListener('fetch', (event) => {
             }
             return networkResp;
         } catch (_) {
-            const cached = await shellCache.match(event.request);
+            const cached = await shellCache.match(event.request, { ignoreSearch: true });
             if (cached) return cached;
             if (event.request.headers.get('accept')?.includes('text/html')) {
                 const rootCached = await shellCache.match('/');

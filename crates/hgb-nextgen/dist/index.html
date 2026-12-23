@@ -18,8 +18,8 @@
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.min.css">
     <script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.min.js"></script>
-    <!-- Pyodide in-browser WebAssembly Python Simulation Runner -->
-    <script src="https://cdn.jsdelivr.net/pyodide/v0.26.2/full/pyodide.js"></script>
+    <!-- Pyodide in-browser WebAssembly Python Simulation Runner (deferred so it never blocks first paint) -->
+    <script defer src="https://cdn.jsdelivr.net/pyodide/v0.26.2/full/pyodide.js"></script>
     <style>
         :root {
             --bg-dark: #121214;
@@ -2599,6 +2599,7 @@
             error(msg, duration) { this.show(msg, 'error', duration || 4500); },
             info(msg, duration) { this.show(msg, 'info', duration); },
             warn(msg, duration) { this.show(msg, 'warn', duration); },
+            warning(msg, duration) { this.show(msg, 'warn', duration); },
         };
         window.toast = toast;
 
@@ -2979,13 +2980,16 @@
         function closeMobileDrawers() {
             const sidebar = document.getElementById('sidebar');
             const chat = document.getElementById('chat-panel') || document.querySelector('.chat-panel');
+            const compact = isCompactViewport();
             if (sidebar) {
                 sidebar.classList.remove('drawer-open');
-                if (isCompactViewport()) sidebar.style.display = 'none';
+                if (compact) sidebar.style.display = 'none';
+                else if (sidebar.style.display === 'none') sidebar.style.display = 'flex';
             }
             if (chat) {
                 chat.classList.remove('drawer-open');
-                if (isCompactViewport()) chat.style.display = 'none';
+                if (compact) chat.style.display = 'none';
+                else if (chat.style.display === 'none') chat.style.display = 'flex';
             }
             syncMobileDrawerBackdrop();
         }
@@ -3120,16 +3124,30 @@
                 return;
             }
             if (sidebar) {
-                if (activeSidebarTab === tab && sidebar.style.display !== 'none') {
-                    sidebar.style.display = 'none';
-                    if (resizer) resizer.style.display = 'none';
-                    document.querySelectorAll('.activity-btn').forEach(b => b.classList.remove('active'));
-                    if (editorInstance) editorInstance.layout();
-                    if (editorInstanceSplit) editorInstanceSplit.layout();
-                    return;
+                if (isCompactViewport()) {
+                    const willOpen = !(activeSidebarTab === tab && sidebar.classList.contains('drawer-open'));
+                    closeMobileDrawers();
+                    if (willOpen) {
+                        sidebar.style.display = 'flex';
+                        sidebar.classList.add('drawer-open');
+                    } else {
+                        document.querySelectorAll('.activity-btn').forEach(b => b.classList.remove('active'));
+                        syncMobileDrawerBackdrop();
+                        return;
+                    }
+                    syncMobileDrawerBackdrop();
+                } else {
+                    if (activeSidebarTab === tab && sidebar.style.display !== 'none') {
+                        sidebar.style.display = 'none';
+                        if (resizer) resizer.style.display = 'none';
+                        document.querySelectorAll('.activity-btn').forEach(b => b.classList.remove('active'));
+                        if (editorInstance) editorInstance.layout();
+                        if (editorInstanceSplit) editorInstanceSplit.layout();
+                        return;
+                    }
+                    sidebar.style.display = 'flex';
+                    if (resizer) resizer.style.display = 'block';
                 }
-                sidebar.style.display = 'flex';
-                if (resizer) resizer.style.display = 'block';
             }
             activeSidebarTab = tab;
             switchSidebarTab(tab);
@@ -3649,6 +3667,8 @@
                 }
                 const badge = document.getElementById('sb-model-badge');
                 if (badge && sel.value) badge.innerText = sel.value.split(':')[0];
+                const chatModelBadge = document.getElementById('model-badge');
+                if (chatModelBadge && sel.value) chatModelBadge.innerText = sel.value.split(':')[0];
             } catch (e) {
                 console.warn('Failed to probe models:', e);
             }
@@ -3662,9 +3682,12 @@
         function handleModelChange() {
             const sel = document.getElementById('model-select');
             const badge = document.getElementById('sb-model-badge');
-            if (badge && sel && sel.value) badge.innerText = sel.value.split(':')[0];
+            const chatModelBadge = document.getElementById('model-badge');
             if (sel && sel.value) {
                 const chosen = sel.value;
+                const shortLabel = chosen.split(':')[0];
+                if (badge) badge.innerText = shortLabel;
+                if (chatModelBadge) chatModelBadge.innerText = shortLabel;
                 if (currentCloudSettings && typeof currentCloudSettings === 'object') {
                     currentCloudSettings.active_model = chosen;
                 }
@@ -3708,9 +3731,22 @@
             }
         }
 
+        function normalizePathKey(p) {
+            return String(p || '').replace(/\\/g, '/').replace(/^\.\//, '');
+        }
+
+        function isSameFilePath(a, b) {
+            const na = normalizePathKey(a);
+            const nb = normalizePathKey(b);
+            if (!na || !nb) return false;
+            return na === nb || na.endsWith('/' + nb) || nb.endsWith('/' + na);
+        }
+
         // Multi-Tab Management
         async function openFile(path, line = null) {
-            const existingIdx = openTabs.findIndex(t => t.path === path);
+            const cleanPath = String(path || '').trim();
+            if (!cleanPath) return;
+            const existingIdx = openTabs.findIndex(t => isSameFilePath(t.path, cleanPath));
             if (existingIdx >= 0) {
                 switchTab(existingIdx);
                 if (line && editorInstance) {
@@ -3722,14 +3758,14 @@
                 return;
             }
             try {
-                const content = await apiInvoke('read_file', { path });
-                const name = path.split('/').pop();
+                const content = await apiInvoke('read_file', { path: cleanPath });
+                const name = cleanPath.split('/').pop();
                 const ext = name.split('.').pop();
                 const langMap = { rs: 'rust', zig: 'zig', js: 'javascript', ts: 'typescript', json: 'json', md: 'markdown', toml: 'ini', py: 'python', c: 'c', cpp: 'cpp' };
                 const lang = langMap[ext] || 'plaintext';
 
                 openTabs.push({
-                    path,
+                    path: cleanPath,
                     name,
                     content,
                     originalContent: content,
@@ -3809,7 +3845,10 @@
         }
 
         async function saveActiveFile() {
-            if (activeTabIdx < 0) return;
+            if (activeTabIdx < 0) {
+                toast.info('Open a file first before saving.');
+                return;
+            }
             const tab = openTabs[activeTabIdx];
             const content = getEditorContent();
             try {
@@ -3835,6 +3874,10 @@
         let ghostDiffDecorations = [];
 
         function triggerInlineCtrlK() {
+            if (activeTabIdx < 0) {
+                toast.info('Open a file first to run Surgical Inline Edit (Ctrl+K).');
+                return;
+            }
             const widget = document.getElementById('ctrl-k-widget');
             widget.style.display = 'flex';
             const input = document.getElementById('ctrl-k-input');
@@ -3847,6 +3890,10 @@
         }
 
         async function handleCtrlKKeyDown(e) {
+            const mentionDd = document.getElementById('mention-dropdown');
+            if (mentionDd && mentionDd.style.display === 'flex' && (e.key === 'Enter' || e.key === 'Escape')) {
+                return;
+            }
             if (e.key === 'Escape') {
                 closeCtrlK();
             } else if (e.key === 'Enter') {
@@ -4396,8 +4443,11 @@
                 }
                 ptySessions.delete(deadId);
                 await apiInvoke('terminal_session_kill', { session_id: deadId }).catch(() => {});
-                setupPtySessionTab(deadId, oldName);
-                switchTerminalSession(deadId);
+                await new Promise(r => setTimeout(r, 150));
+                const fresh = await apiInvoke('terminal_session_new', { title: oldName }).catch(() => null);
+                const nextId = (fresh && fresh.id) ? fresh.id : `${deadId}_r${Date.now().toString(36).slice(-4)}`;
+                setupPtySessionTab(nextId, oldName);
+                switchTerminalSession(nextId);
                 toast.info(`PTY shell [${oldName}] restarted.`);
                 return;
             }
@@ -4839,12 +4889,14 @@
             if (statusLabel) statusLabel.innerHTML = '<span style="color:#38bdf8;"><i class="fa fa-spinner fa-spin"></i> Saving...</span>';
 
             try {
-                await apiInvoke('update_cloud_settings', payload);
+                const updatedSettings = await apiInvoke('update_cloud_settings', payload);
+                currentCloudSettings = (updatedSettings && typeof updatedSettings === 'object') ? updatedSettings : { ...payload };
                 if (statusLabel) {
                     statusLabel.innerHTML = '<span style="color:#10b981;"><i class="fa fa-check"></i> Saved successfully to ~/.hgb/credentials.json</span>';
                 }
                 toast.success('Cloud model credentials and dispatcher settings saved!');
                 await loadAvailableModels();
+                handleModelChange();
                 setTimeout(() => {
                     closeSettingsModal();
                 }, 600);
@@ -4861,12 +4913,16 @@
             const chat = document.getElementById('chat-panel') || document.querySelector('.chat-panel');
             const resizer = document.getElementById('resizer-chat');
             const btn = document.getElementById('act-btn-chat');
-            if (chat && chat.style.display === 'none') {
-                chat.style.display = 'flex';
-                if (resizer) resizer.style.display = 'block';
-                if (btn) btn.classList.add('active');
-                if (editorInstance) editorInstance.layout();
-                if (editorInstanceSplit) editorInstanceSplit.layout();
+            if (chat && (chat.style.display === 'none' || (isCompactViewport() && !chat.classList.contains('drawer-open')))) {
+                if (isCompactViewport()) {
+                    toggleChatPanel();
+                } else {
+                    chat.style.display = 'flex';
+                    if (resizer) resizer.style.display = 'block';
+                    if (btn) btn.classList.add('active');
+                    if (editorInstance) editorInstance.layout();
+                    if (editorInstanceSplit) editorInstanceSplit.layout();
+                }
             }
             const chatInput = document.getElementById('chat-input');
             chatInput.value = `Fix terminal compiler/runtime error:\n\`\`\`\n${lastTermStderr}\n\`\`\``;
@@ -5063,6 +5119,10 @@
             try {
                 const res = await apiInvoke('load_project_rules');
                 toast.info(`Project rules loaded from ${res.source}`);
+                const chat = document.getElementById('chat-panel') || document.querySelector('.chat-panel');
+                if (chat && (chat.style.display === 'none' || (isCompactViewport() && !chat.classList.contains('drawer-open')))) {
+                    toggleChatPanel();
+                }
                 const stream = document.getElementById('chat-stream');
                 if (stream) {
                     const bubble = document.createElement('div');
@@ -5159,6 +5219,8 @@
         // Switch View
         function switchView(view) {
             const editorBox = document.getElementById('monaco-root');
+            const splitWrap = document.getElementById('monaco-split-wrapper');
+            const splitRoot = document.getElementById('monaco-split-root');
             const fallbackBox = document.getElementById('fallback-editor');
             const diffBox = document.getElementById('diff-view-container');
             const sideBox = document.getElementById('side-view-container');
@@ -5173,13 +5235,17 @@
             compBox.style.display = 'none';
             if (previewBox) previewBox.style.display = 'none';
             if (cockpitBox) cockpitBox.style.display = 'none';
+            if (splitWrap) splitWrap.style.display = 'none';
+            if (splitRoot) splitRoot.style.display = 'none';
             if (isUsingFallback) fallbackBox.style.display = 'none';
             else editorBox.style.display = 'none';
 
             if (view === 'editor') {
+                if (splitWrap) splitWrap.style.display = 'flex';
                 if (isUsingFallback) fallbackBox.style.display = 'block';
                 else {
                     editorBox.style.display = 'block';
+                    if (splitRoot) splitRoot.style.display = isSplitOpen ? 'flex' : 'none';
                     if (editorInstance) editorInstance.layout();
                     if (editorInstanceSplit && isSplitOpen) editorInstanceSplit.layout();
                 }
@@ -5234,7 +5300,10 @@
 
         // Myers SES Diff Rendering
         async function triggerDiff() {
-            if (activeTabIdx < 0) return;
+            if (activeTabIdx < 0) {
+                toast.info('Open a file first to compute Myers SES Diff.');
+                return;
+            }
             const tab = openTabs[activeTabIdx];
             const modified = getEditorContent();
 
@@ -5308,21 +5377,30 @@
         }
 
         function acceptDiffToEditor() {
-            if (window.currentInlineEditReplacement !== undefined && activeTabIdx >= 0) {
+            if (activeTabIdx >= 0) {
                 const tab = openTabs[activeTabIdx];
                 const currentFull = getEditorContent();
-                let newContent = window.currentInlineEditReplacement;
-                if (window.currentInlineEditSelected && window.currentInlineEditSelected !== currentFull) {
-                    newContent = currentFull.replace(window.currentInlineEditSelected, window.currentInlineEditReplacement);
+                if (window.currentInlineEditReplacement !== undefined) {
+                    let newContent = window.currentInlineEditReplacement;
+                    if (window.currentInlineEditSelected && window.currentInlineEditSelected !== currentFull) {
+                        newContent = currentFull.replace(window.currentInlineEditSelected, window.currentInlineEditReplacement);
+                    }
+                    setEditorContent(newContent, tab.lang);
+                    tab.content = newContent;
+                    tab.isDirty = true;
+                    window.currentInlineEditReplacement = undefined;
+                    renderTabs();
+                } else if (speculativeContent) {
+                    setEditorContent(speculativeContent, tab.lang);
+                    tab.content = speculativeContent;
+                    tab.isDirty = true;
+                    speculativeContent = "";
+                    const pill = document.getElementById('speculative-pill');
+                    if (pill) pill.style.display = 'none';
+                    renderTabs();
                 }
-                setEditorContent(newContent, tab.lang);
-                tab.content = newContent;
-                tab.isDirty = true;
-                renderTabs();
-                switchView('editor');
-            } else {
-                switchView('editor');
             }
+            switchView('editor');
         }
 
         function discardDiff() {
@@ -5387,8 +5465,18 @@
             });
         }
 
+        function cancelPendingAgentApproval() {
+            if (pendingApprovalResolver) {
+                const resolve = pendingApprovalResolver;
+                pendingApprovalResolver = null;
+                resolve(null);
+            }
+            isCopilotStreaming = false;
+        }
+
         async function handleSelectChatSession(sessionId) {
             if (!sessionId) return;
+            cancelPendingAgentApproval();
             try {
                 activeChatSession = await apiInvoke('load_chat_session', { session_id: sessionId, root_path: null });
                 renderActiveChatMessages();
@@ -5398,6 +5486,7 @@
         }
 
         async function createNewChatSession() {
+            cancelPendingAgentApproval();
             try {
                 const newSess = await apiInvoke('create_chat_session', {
                     title: 'New Conversation',
@@ -5593,6 +5682,7 @@
             let stepIdx = 0;
             const maxSteps = 15;
             let finished = false;
+            const loopHistory = [];
 
             try {
             while (!finished && stepIdx < maxSteps) {
@@ -5605,15 +5695,16 @@
                         step_idx: stepIdx,
                         auto_approve: isAutoApprove,
                         active_file: currentFile,
-                        model: getSelectedModel()
+                        model: getSelectedModel(),
+                        history: loopHistory.slice(-16)
                     });
 
                     const isApprovalReq = (stepRes.type === 'tool_approval_required' || stepRes.requires_approval) && (stepRes.approval_id || stepRes.approval_token);
-                    const isToolExec = (stepRes.type === 'tool_executed' || stepRes.tool_executed);
+                    let isToolExec = (stepRes.type === 'tool_executed' || stepRes.tool_executed);
                     const isDone = (stepRes.type === 'message' && stepRes.is_final) || Boolean(stepRes.is_finished);
                     const toolName = stepRes.tool_name || stepRes.tool || '';
                     const toolArgs = stepRes.tool_arguments || (stepRes.arguments ? JSON.stringify(stepRes.arguments, null, 2) : '');
-                    const toolOutput = stepRes.output ?? stepRes.tool_result ?? '(No output)';
+                    let toolOutput = stepRes.output ?? stepRes.tool_result ?? '(No output)';
                     const thought = stepRes.thought || stepRes.agent_message || '';
                     const approvalId = stepRes.approval_id || stepRes.approval_token || '';
 
@@ -5650,16 +5741,30 @@
                         timelineEl.appendChild(appCard);
                         chatStream.scrollTop = chatStream.scrollHeight;
 
-                        await new Promise(resolve => {
+                        const approvalOutcome = await new Promise(resolve => {
                             pendingApprovalResolver = resolve;
                         });
+                        if (!approvalOutcome) {
+                            finished = true;
+                            break;
+                        }
+                        isToolExec = true;
+                        toolOutput = approvalOutcome.output ?? (approvalOutcome.approved ? 'Tool executed' : 'Tool denied by user');
 
                         bodyEl.classList.add('typing-cursor');
                         bodyEl.innerText = 'Executing approved tool...';
                     }
 
-                    // 2. Render tool execution output card
+                    // 2. Render tool execution output card & feed result back into loopHistory
                     if (isToolExec) {
+                        loopHistory.push({
+                            role: 'assistant',
+                            content: `${thought ? thought + '\n' : ''}Called tool ${toolName}(${toolArgs})`
+                        });
+                        loopHistory.push({
+                            role: 'user',
+                            content: `Tool Result (${toolName}):\n${String(toolOutput).slice(0, 4000)}`
+                        });
                         const toolCard = document.createElement('div');
                         toolCard.className = 'agent-tool-card';
                         const toggleId = `tool_out_${Date.now()}_${stepIdx}`;
@@ -6165,7 +6270,7 @@
                     original: tab.originalContent,
                     speculative: speculativeContent
                 });
-                setEditorContent(speculativeContent);
+                setEditorContent(speculativeContent, tab.lang);
                 tab.originalContent = speculativeContent;
                 tab.content = speculativeContent;
                 tab.isDirty = false;
@@ -6719,6 +6824,19 @@
 
         async function previewGitFileDiff(filePath) {
             await openFile(filePath);
+            try {
+                const gitDiff = await apiInvoke('get_file_git_diff', { path: filePath });
+                if (gitDiff && Array.isArray(gitDiff.hunks) && gitDiff.hunks.length > 0) {
+                    const hunkLines = gitDiff.hunks.flatMap(h => h.lines || []);
+                    const original = hunkLines.filter(l => !l.startsWith('+')).map(l => l.startsWith('-') ? l.slice(1) : l).join('\n');
+                    const modified = hunkLines.filter(l => !l.startsWith('-')).map(l => l.startsWith('+') ? l.slice(1) : l).join('\n');
+                    const diffData = await apiInvoke('compute_diff', { original, modified });
+                    renderDiff(diffData);
+                    renderSideBySideDiff(diffData.side_by_side);
+                    switchView('diff');
+                    return;
+                }
+            } catch (_) {}
             await triggerDiff();
         }
 
@@ -6962,6 +7080,19 @@
                         stopRenderingLineAfter: 3000,
                         maxTokenizationLineLength: 10000,
                     });
+                    editorInstanceSplit.onDidChangeModelContent(() => {
+                        if (activeTabIdx >= 0 && openTabs[activeTabIdx]) {
+                            const val = editorInstanceSplit.getValue();
+                            if (openTabs[activeTabIdx].content !== val) {
+                                openTabs[activeTabIdx].content = val;
+                                openTabs[activeTabIdx].isDirty = true;
+                                if (editorInstance && editorInstance.getValue() !== val) {
+                                    editorInstance.setValue(val);
+                                }
+                                renderTabs();
+                            }
+                        }
+                    });
                 }
                 loadActiveIntoSplit();
             } else {
@@ -7013,14 +7144,20 @@
 
                 if (editorInstance && !isUsingFallback && typeof monaco !== 'undefined') {
                     const model = editorInstance.getModel();
-                    const markers = activeDiagnostics.map(d => ({
-                        severity: d.level === 'error' ? monaco.MarkerSeverity.Error : monaco.MarkerSeverity.Warning,
-                        message: d.message + (d.code ? ` [${d.code}]` : ''),
-                        startLineNumber: d.primary_line_start || 1,
-                        startColumn: d.primary_col_start || 1,
-                        endLineNumber: d.primary_line_end || d.primary_line_start || 1,
-                        endColumn: d.primary_col_end || 80,
-                    }));
+                    const markers = activeDiagnostics.map(d => {
+                        const lStart = d.line_start ?? d.primary_line_start ?? 1;
+                        const cStart = d.column_start ?? d.primary_col_start ?? 1;
+                        const lEnd = d.line_end ?? d.primary_line_end ?? lStart;
+                        const cEnd = d.column_end ?? d.primary_col_end ?? 80;
+                        return {
+                            severity: d.level === 'error' ? monaco.MarkerSeverity.Error : monaco.MarkerSeverity.Warning,
+                            message: d.message + (d.code ? ` [${d.code}]` : ''),
+                            startLineNumber: lStart,
+                            startColumn: cStart,
+                            endLineNumber: lEnd,
+                            endColumn: cEnd,
+                        };
+                    });
                     monaco.editor.setModelMarkers(model, 'cargo_lsp', markers);
                 }
 
@@ -7032,15 +7169,17 @@
                         const isErr = d.level === 'error';
                         const colorClass = isErr ? 'problem-err' : 'problem-warn';
                         const icon = isErr ? 'fa-circle-xmark' : 'fa-triangle-exclamation';
+                        const lStart = d.line_start ?? d.primary_line_start ?? 1;
+                        const cStart = d.column_start ?? d.primary_col_start ?? 1;
                         html += `
-                        <div class="problem-item" onclick="jumpToDiagnostic(${d.primary_line_start || 1}, ${d.primary_col_start || 1})">
+                        <div class="problem-item" onclick="jumpToDiagnostic(${lStart}, ${cStart})">
                             <div style="display:flex; align-items:flex-start; gap:8px;">
                                 <i class="fa ${icon} ${colorClass}" style="margin-top:2px;"></i>
                                 <div>
                                     <span style="font-weight:700;" class="${colorClass}">${escapeHtml((d.level || 'info').toUpperCase())}</span>
                                     ${d.code ? `<span class="badge" style="background:#27272a; color:#a1a1aa; margin-left:6px;">${escapeHtml(d.code)}</span>` : ''}
                                     <div style="color:#f4f4f5; margin-top:2px;">${escapeHtml(d.message)}</div>
-                                    <div style="font-size:11px; color:#71717a; margin-top:2px;">Line ${d.primary_line_start || 1}, Col ${d.primary_col_start || 1}</div>
+                                    <div style="font-size:11px; color:#71717a; margin-top:2px;">Line ${lStart}, Col ${cStart}</div>
                                 </div>
                             </div>
                             <button class="btn btn-primary" style="padding:2px 8px; font-size:10px;" onclick="event.stopPropagation(); autoFixDiagnostic(${idx})"><i class="fa fa-wrench"></i> Fix</button>
@@ -7067,15 +7206,20 @@
             const chat = document.getElementById('chat-panel') || document.querySelector('.chat-panel');
             const resizer = document.getElementById('resizer-chat');
             const btn = document.getElementById('act-btn-chat');
-            if (chat && chat.style.display === 'none') {
-                chat.style.display = 'flex';
-                if (resizer) resizer.style.display = 'block';
-                if (btn) btn.classList.add('active');
-                if (editorInstance) editorInstance.layout();
-                if (editorInstanceSplit) editorInstanceSplit.layout();
+            if (chat && (chat.style.display === 'none' || (isCompactViewport() && !chat.classList.contains('drawer-open')))) {
+                if (isCompactViewport()) {
+                    toggleChatPanel();
+                } else {
+                    chat.style.display = 'flex';
+                    if (resizer) resizer.style.display = 'block';
+                    if (btn) btn.classList.add('active');
+                    if (editorInstance) editorInstance.layout();
+                    if (editorInstanceSplit) editorInstanceSplit.layout();
+                }
             }
+            const lStart = d.line_start ?? d.primary_line_start ?? 1;
             const chatInput = document.getElementById('chat-input');
-            chatInput.value = `Fix rustc compiler diagnostic on line ${d.primary_line_start}:\n[${d.level}] ${d.message}\n${d.rendered || ''}`;
+            chatInput.value = `Fix compiler diagnostic on line ${lStart}:\n[${d.level}] ${d.message}\n${d.rendered || ''}`;
             sendPrompt();
         }
 
@@ -7432,7 +7576,8 @@
                 return;
             }
             try {
-                const res = await fetch('/api/auth/verify', {
+                const apiBase = (window.location.protocol === 'file:' || !window.location.host) ? 'http://127.0.0.1:4173' : '';
+                const res = await fetch(`${apiBase}/api/auth/verify`, {
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/json',
@@ -7447,6 +7592,12 @@
                     toast.success('Authentication verified! Session authorized.');
                     closeAuthModal();
                     loadWorkspace();
+                    loadDiagnostics();
+                    loadCloudSettingsIntoUi().then(() => loadAvailableModels().then(restoreWorkspaceSession));
+                    initChatSessions();
+                    refreshGitStatus();
+                    refreshZigTelemetry();
+                    initFsWatcher();
                 } else {
                     toast.error('Invalid security token: ' + (data.error || 'Access denied'));
                 }
@@ -8098,7 +8249,8 @@
                     passed: totalPassed,
                     failed: totalFailed,
                     duration_ms: totalDuration,
-                    failures: allFailures
+                    failures: allFailures,
+                    output: Object.values(byFramework).length > 0 ? allFailures.map(f => f.message).join('\n') : ''
                 };
                 testRunResults = res;
 
@@ -8156,9 +8308,13 @@
                 const res = await apiInvoke('tests_run', { test_id: testId, framework: test.framework || 'cargo' });
                 const failed = !res.success || (res.failures || []).some(f => f.test_id === testId);
                 test.status = failed ? 'failed' : 'passed';
-
-                if (failed && res.failures && res.failures.length > 0) {
-                    showFailureInspector(res.failures[0]);
+                if (failed) {
+                    const failEntry = (res.failures && res.failures.length > 0)
+                        ? res.failures[0]
+                        : { test_id: testId, message: (res.output || 'Test execution failed').slice(0, 1200) };
+                    testRunResults.failures = [failEntry];
+                    testRunResults.output = res.output || '';
+                    showFailureInspector(failEntry);
                     toast.error(`Test ${test.name} failed!`);
                 } else {
                     toast.success(`Test ${test.name} passed! (${res.duration_ms}ms)`);
@@ -8193,7 +8349,8 @@
 
             nameEl.innerText = failure.test_id || 'Test Failure';
             let detail = failure.message || '';
-            if (failure.stdout) detail += '\n\n' + failure.stdout;
+            const extraOut = failure.stdout || (testRunResults && testRunResults.output) || '';
+            if (extraOut && !detail.includes(extraOut)) detail += '\n\n' + extraOut.slice(0, 1500);
             msgEl.innerText = detail || 'Assertion failure occurred.';
             inspector.style.display = 'block';
         }
@@ -8206,7 +8363,7 @@
 
         async function triggerAiTestFixActive() {
             if (!activeFailedTestDetail) {
-                toast.warning('No failing test selected for AI fix.');
+                toast.warn('No failing test selected for AI fix.');
                 return;
             }
             await triggerAiTestFix(activeFailedTestDetail.test_id);
@@ -8214,7 +8371,7 @@
 
         async function triggerAiTestFix(testId) {
             const failure = (testRunResults.failures || []).find(f => f.test_id === testId) || activeFailedTestDetail;
-            const errorOutput = failure ? (failure.message + '\n' + (failure.stdout || '')) : 'Test failed with assertion error.';
+            const errorOutput = failure ? (failure.message + '\n' + (failure.stdout || testRunResults.output || '')) : 'Test failed with assertion error.';
 
             toast.info(`AI Synthesizing test fix for ${testId}...`);
             try {
@@ -9096,6 +9253,24 @@ def execute_scenario(name):
         events.append(("HEALING_RECOVERED", "SUCCESS", "Socket handles reset; all queues drained safely"))
         lines.append("[✔] System healed completely from chaos perturbation.")
 
+    elif "hybrid_router" in name:
+        lines.append("[*] Dispatching Hybrid Tiered Execution Router...")
+        metrics["freq"] = 2800
+        metrics["temp"] = 47.0
+        metrics["queue"] = 2
+        events.append(("WASM_FAST_PATH", "INFO", "Low-risk AST lint routed to Hot-WASM pool (0.42ms)"))
+        events.append(("MICROVM_ESCALATE", "WARNING", "Capability 'exec' escalated to Firecracker MicroVM"))
+        lines.append("[+] WASM <1ms + Firecracker MicroVM isolation verified.")
+        metrics["queue"] = 0
+
+    elif "superpowers" in name:
+        lines.append("[*] Running 125 Sovereign Superpowers Micro-Benchmark...")
+        metrics["freq"] = 3100
+        metrics["temp"] = 50.2
+        events.append(("PBFT_QUORUM", "SUCCESS", "Federated PBFT (3f+1) quorum committed view 4 seq 12"))
+        events.append(("MYERS_SIMD", "INFO", "Zig AVX2 Myers SES diff latency: 2.1 us"))
+        lines.append("[✔] Superpowers benchmark completed: 125/125 invariants verified.")
+
     else:
         lines.append("[*] Executing Dynatune hardware scaling pass...")
         metrics["freq"] = 3000
@@ -9126,20 +9301,32 @@ sim_out = execute_scenario("${scenario}")
                         document.getElementById('pwa-sim-queue').textContent = pyRes.metrics.queue + ' Tasks';
                     }
                 } else {
-                    // Local JavaScript simulation fallback
-                    term.textContent += "[Native Engine] Executing client simulation...\n";
-                    appendEvent("FAULT_INJECTED", "WARNING", "Detected synthetic latency spike");
-                    term.textContent += "[!] Injected fault: latency regression p99 > 80ms\n";
-                    await new Promise(r => setTimeout(r, 100));
-                    appendEvent("DYNATUNE_ESCALATE", "INFO", "Dynatune scaled frequency to 3.2 GHz");
-                    term.textContent += "[+] Dynatune governor switched to performance\n";
-                    document.getElementById('pwa-sim-freq').textContent = '3.20 GHz';
-                    document.getElementById('pwa-sim-temp').textContent = '51.5°C';
-                    await new Promise(r => setTimeout(r, 100));
-                    appendEvent("FIRST_GREEN_VERIFIED", "SUCCESS", "RAM CoW OverlaySandbox tests passed in 4.1ms");
-                    term.textContent += "[✔] First-Green verification PASSED (4.1ms)\n";
-                    appendEvent("HOT_RELOAD_COMMITTED", "SUCCESS", "State committed to microkernel memory");
-                    term.textContent += "[✔] Closed-Loop Self-Healing verified successfully.\n";
+                    // Local JavaScript simulation fallback honoring selected scenario
+                    term.textContent += `[Native Engine] Executing client simulation (${scenario})...\n`;
+                    if (scenario.includes('hybrid_router')) {
+                        appendEvent("WASM_FAST_PATH", "INFO", "AST lint dispatched to Hot-WASM (<1ms)");
+                        appendEvent("MICROVM_ESCALATE", "WARNING", "Untrusted exec capability escalated to MicroVM");
+                        document.getElementById('pwa-sim-freq').textContent = '2.80 GHz';
+                        document.getElementById('pwa-sim-temp').textContent = '47.0°C';
+                    } else if (scenario.includes('superpowers')) {
+                        appendEvent("PBFT_QUORUM", "SUCCESS", "Federated PBFT (3f+1) quorum committed");
+                        appendEvent("MYERS_SIMD", "INFO", "Zig Myers SES diff verified");
+                        document.getElementById('pwa-sim-freq').textContent = '3.10 GHz';
+                        document.getElementById('pwa-sim-temp').textContent = '50.2°C';
+                    } else {
+                        appendEvent("FAULT_INJECTED", "WARNING", `Detected synthetic fault in ${scenario}`);
+                        term.textContent += "[!] Injected fault: latency regression p99 > 80ms\n";
+                        await new Promise(r => setTimeout(r, 80));
+                        appendEvent("DYNATUNE_ESCALATE", "INFO", "Dynatune scaled frequency to 3.2 GHz");
+                        term.textContent += "[+] Dynatune governor switched to performance\n";
+                        document.getElementById('pwa-sim-freq').textContent = '3.20 GHz';
+                        document.getElementById('pwa-sim-temp').textContent = '51.5°C';
+                        await new Promise(r => setTimeout(r, 80));
+                        appendEvent("FIRST_GREEN_VERIFIED", "SUCCESS", "RAM CoW OverlaySandbox tests passed in 4.1ms");
+                        term.textContent += "[✔] First-Green verification PASSED (4.1ms)\n";
+                        appendEvent("HOT_RELOAD_COMMITTED", "SUCCESS", "State committed to microkernel memory");
+                        term.textContent += "[✔] Closed-Loop Self-Healing verified successfully.\n";
+                    }
                     document.getElementById('pwa-sim-queue').textContent = '0 Tasks';
                 }
                 toast.success('Simulation completed successfully!');
@@ -9627,16 +9814,27 @@ sim_out = execute_scenario("${scenario}")
             return { sx: w / 2 + x1 * scale, sy: h / 2 + y2 * scale, z: z2, scale };
         }
 
+        let cockpitLastFrameTs = 0;
         function renderCockpit3dFrame(t) {
             const container = document.getElementById('cockpit-container');
             const canvas = document.getElementById('cockpit-3d-canvas');
-            if (container && container.style.display !== 'none' && canvas) {
+            const isLowSpec = document.body && document.body.classList && document.body.classList.contains('low-spec-mode');
+            const isReduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+            const visible = Boolean(container && container.style.display !== 'none' && !document.hidden);
+            if (!visible) {
+                cockpitState.rafId = null;
+                return;
+            }
+            const minFrameMs = isLowSpec ? 100 : 33; // 10fps in 8GB lean mode, 30fps normal
+            if (canvas && (!cockpitLastFrameTs || (t - cockpitLastFrameTs) >= minFrameMs)) {
+                cockpitLastFrameTs = t || performance.now();
                 const ctx = canvas.getContext('2d');
                 if (ctx) {
                     const rect = canvas.getBoundingClientRect();
-                    if (rect.width > 0 && (canvas.width !== Math.floor(rect.width) || canvas.height !== Math.floor(rect.height))) {
-                        canvas.width = Math.floor(rect.width);
-                        canvas.height = Math.floor(rect.height);
+                    const rw = Math.floor(rect.width), rh = Math.floor(rect.height);
+                    if (rw > 0 && (canvas.width !== rw || canvas.height !== rh)) {
+                        canvas.width = rw;
+                        canvas.height = rh;
                     }
                     const w = canvas.width || 620, h = canvas.height || 300;
                     ctx.clearRect(0, 0, w, h);
@@ -9690,7 +9888,7 @@ sim_out = execute_scenario("${scenario}")
                         ctx.fillText(n.id, n.sx + r + 5, n.sy + 3);
                     });
 
-                    if (!cockpitState.dragging) cockpitState.camYaw += 0.0025;
+                    if (!cockpitState.dragging && !isReduced) cockpitState.camYaw += 0.0025;
                 }
             }
             cockpitState.rafId = requestAnimationFrame(renderCockpit3dFrame);
@@ -9702,9 +9900,10 @@ sim_out = execute_scenario("${scenario}")
             const ctx = canvas.getContext('2d');
             if (!ctx) return;
             const rect = canvas.getBoundingClientRect();
-            if (rect.width > 0) {
-                canvas.width = Math.floor(rect.width);
-                canvas.height = Math.floor(rect.height);
+            const rw = Math.floor(rect.width), rh = Math.floor(rect.height);
+            if (rw > 0 && (canvas.width !== rw || canvas.height !== rh)) {
+                canvas.width = rw;
+                canvas.height = rh;
             }
             const w = canvas.width || 420, h = canvas.height || 180;
             ctx.clearRect(0, 0, w, h);
@@ -9845,7 +10044,9 @@ sim_out = execute_scenario("${scenario}")
                         }
                     });
                 }
+            }
 
+            if (!cockpitState.rafId) {
                 cockpitState.rafId = requestAnimationFrame(renderCockpit3dFrame);
             }
             refreshCockpitState();
@@ -9911,7 +10112,7 @@ sim_out = execute_scenario("${scenario}")
         initAccessibilityAndDrawers();
         loadWorkspace();
         loadDiagnostics();
-        loadAvailableModels().then(restoreWorkspaceSession);
+        loadCloudSettingsIntoUi().then(() => loadAvailableModels().then(restoreWorkspaceSession));
         initMentionSystem();
         initChatSessions();
         refreshGitStatus();
@@ -9919,8 +10120,18 @@ sim_out = execute_scenario("${scenario}")
         updateBreadcrumbs(null);
         initPtyTerminal();
         initFsWatcher();
-        loadCloudSettingsIntoUi();
-        discoverTests();
+        // Defer discoverTests() to avoid heavy `cargo test -- --list` on 2-core startup; auto-triggers on Tests tab open.
+        const chatInputEl = document.getElementById('chat-input');
+        if (chatInputEl) {
+            chatInputEl.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                    const dd = document.getElementById('mention-dropdown');
+                    if (dd && dd.style.display === 'flex') return;
+                    e.preventDefault();
+                    sendPrompt();
+                }
+            });
+        }
         async function pollServerHealth() {
             const dot = document.getElementById('sb-server-health-dot');
             const text = document.getElementById('sb-server-health-text');

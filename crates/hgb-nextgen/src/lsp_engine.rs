@@ -236,18 +236,67 @@ impl LspEngine {
             }
         }
 
-        // Search across workspace root and key subdirectories
-        let search_dirs = [
-            self.workspace_root.join("src"),
-            self.workspace_root.join("crates"),
-            self.workspace_root.join("integrations"),
-            self.workspace_root.join("mojo"),
-            self.workspace_root.clone(),
-        ];
-        for dir in &search_dirs {
+        // Search across key subdirectories first, then top-level files at workspace root without re-scanning subdirectories.
+        let priority_subdirs = ["src", "crates", "integrations", "mojo"];
+        let mut seen_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        for sub in &priority_subdirs {
+            let dir = self.workspace_root.join(sub);
             if dir.exists() {
-                if let Some(def) = self.search_dir_for_symbol(dir, &word, &decl_patterns) {
+                if let Ok(canon) = std::fs::canonicalize(&dir) {
+                    seen_dirs.insert(canon);
+                }
+                if let Some(def) = self.search_dir_for_symbol(&dir, &word, &decl_patterns) {
                     return Some(def);
+                }
+            }
+        }
+
+        if let Ok(entries) = std::fs::read_dir(&self.workspace_root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(ft) = entry.file_type() else { continue };
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if crate::visual_ide::is_ignored_workspace_dir(name) {
+                        continue;
+                    }
+                    if let Ok(canon) = std::fs::canonicalize(&path) {
+                        if !seen_dirs.insert(canon) {
+                            continue;
+                        }
+                    }
+                    if let Some(def) = self.search_dir_for_symbol(&path, &word, &decl_patterns) {
+                        return Some(def);
+                    }
+                } else if ft.is_file() {
+                    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                    if matches!(ext, "rs" | "zig" | "js" | "ts" | "py" | "mojo") {
+                        if let Ok(meta) = entry.metadata() {
+                            if meta.len() > 2 * 1024 * 1024 {
+                                continue;
+                            }
+                        }
+                        if let Ok(content) = std::fs::read_to_string(&path) {
+                            let canonical_root = std::fs::canonicalize(&self.workspace_root).unwrap_or_else(|_| self.workspace_root.clone());
+                            for (line_idx, line) in content.lines().enumerate() {
+                                let trimmed = line.trim();
+                                for pat in &decl_patterns {
+                                    if trimmed.contains(pat.as_str()) {
+                                        let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                                        let rel = canon.strip_prefix(&canonical_root).unwrap_or(&path);
+                                        return Some(LspDefinitionResponse {
+                                            uri: rel.to_string_lossy().to_string(),
+                                            line: line_idx + 1,
+                                            character: line.find(&word).unwrap_or(0) + 1,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -347,10 +396,12 @@ impl LspEngine {
         }
 
         // Add workspace identifiers from current file (strictly contained inside workspace)
+        let mut seen_labels: std::collections::HashSet<String> =
+            items.iter().map(|i| i.label.clone()).collect();
         if let Some((_full_path, content)) = self.read_contained_limited(path) {
             for word in content.split(|c: char| !c.is_alphanumeric() && c != '_') {
                 if word.len() >= 3 && (prefix.is_empty() || word.starts_with(&prefix)) {
-                    if !items.iter().any(|i| i.label == word) {
+                    if seen_labels.insert(word.to_string()) {
                         items.push(LspCompletionItem {
                             label: word.to_string(),
                             kind: "identifier".to_string(),

@@ -169,6 +169,10 @@ impl DesktopIdeLauncher {
         ));
         cmd.arg("--no-first-run");
         cmd.arg("--no-default-browser-check");
+        // Hardware-safe browser limits for 8GB RAM / dual-core laptops
+        cmd.arg("--renderer-process-limit=2");
+        cmd.arg("--js-flags=--max-old-space-size=512");
+        cmd.arg("--disable-background-timer-throttling");
 
         if let Some(ref prof) = profile_dir {
             cmd.arg(format!("--user-data-dir={}", prof.display()));
@@ -212,7 +216,21 @@ impl DesktopIdeLauncher {
             "xdg-open"
         };
 
-        Command::new(launcher).arg(url).spawn().map_err(|e| {
+        let mut cmd = Command::new(launcher);
+        cmd.arg(url);
+        if std::env::var_os("FONTCONFIG_FILE").is_none()
+            && Path::new("/etc/fonts/fonts.conf").exists()
+        {
+            cmd.env("FONTCONFIG_FILE", "/etc/fonts/fonts.conf");
+        }
+        if std::env::var_os("FONTCONFIG_PATH").is_none() && Path::new("/etc/fonts").is_dir() {
+            cmd.env("FONTCONFIG_PATH", "/etc/fonts");
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+
+        cmd.spawn().map_err(|e| {
             io::Error::new(
                 e.kind(),
                 format!("Failed to spawn system browser handler '{}': {}", launcher, e),

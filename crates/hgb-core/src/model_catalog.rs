@@ -977,6 +977,11 @@ pub fn classify_model_provider(model_id: &str) -> (&'static str, &'static str) {
     if lower.starts_with("nvidia/") || lower.starts_with("meta/") {
         return ("nvidia", "NVIDIA NIM");
     }
+    // Ollama `:tag` models (e.g. `deepseek-r1:8b`, `mistral:7b`, `qwen2.5-coder:1.5b`, `dynabook-coder:latest`)
+    // must be routed to local Ollama BEFORE cloud prefix matching (unless explicitly namespaced under OpenRouter).
+    if lower.contains(':') && !lower.contains('/') {
+        return ("ollama", "Local Ollama Engine");
+    }
     if lower.starts_with("gemini-") || lower.starts_with("models/gemini-") {
         return ("gemini", "Google Gemini Cloud");
     }

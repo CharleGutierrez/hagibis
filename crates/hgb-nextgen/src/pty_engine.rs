@@ -59,12 +59,17 @@ fn kill_pty_session_processes(leader_pid: u32) {
         return;
     }
 
-    // Snapshot session members before killing leader (while leader SID is live)
+    // Only reap the leader process group / session members if leader_pid is truly its own
+    // session leader (and not sharing our own session), so `kill -KILL -leader_pid` never
+    // kills an outer shell or sandbox session.
+    let self_sid = std::fs::read_to_string(format!("/proc/{}/stat", self_pid))
+        .ok()
+        .and_then(|s| parse_proc_stat_session(&s));
     let leader_sid = std::fs::read_to_string(format!("/proc/{}/stat", leader_pid))
         .ok()
         .and_then(|s| parse_proc_stat_session(&s));
-    let mut pids: Vec<String> = Vec::new();
-    if leader_sid == Some(leader_pid) {
+    if leader_sid == Some(leader_pid) && self_sid != Some(leader_pid) {
+        let mut pids: Vec<String> = Vec::new();
         if let Ok(entries) = std::fs::read_dir("/proc") {
             for entry in entries.flatten() {
                 let Ok(name) = entry.file_name().into_string() else {
@@ -83,21 +88,26 @@ fn kill_pty_session_processes(leader_pid: u32) {
                 }
             }
         }
-    }
 
-    // Terminate the shell's own process group
-    let _ = std::process::Command::new("kill")
-        .args(["-KILL", &format!("-{}", leader_pid)])
-        .status();
+        // Terminate the shell's own process group
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &format!("-{}", leader_pid)])
+            .status();
 
-    // Also reap job-controlled background grandchildren that switched PGID while keeping SID == leader_pid
-    if !pids.is_empty() {
-        let mut cmd = std::process::Command::new("kill");
-        cmd.arg("-KILL");
-        for p in &pids {
-            cmd.arg(p);
+        // Also reap job-controlled background grandchildren that switched PGID while keeping SID == leader_pid
+        if !pids.is_empty() {
+            let mut cmd = std::process::Command::new("kill");
+            cmd.arg("-KILL");
+            for p in &pids {
+                cmd.arg(p);
+            }
+            let _ = cmd.status();
         }
-        let _ = cmd.status();
+    } else {
+        // Fallback: terminate only the exact leader PID (never a negative PGID)
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &leader_pid.to_string()])
+            .status();
     }
 }
 
@@ -163,24 +173,48 @@ impl PtyManager {
         Ok(meta)
     }
 
-    /// Register a new terminal session
+    /// Register a new terminal session (reaping stale sessions and capping at MAX_PTY_SESSIONS)
     pub async fn create_session(&self, title: Option<String>) -> PtySessionMeta {
+        self.reap_stale_sessions().await;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
 
-        let mut lock = self.sessions.write().await;
-        let next_idx = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-        let id = format!("term-{}", next_idx);
-        let session_title = title.unwrap_or_else(|| format!("Terminal {}", next_idx));
+        let mut evicted_id: Option<String> = None;
+        let meta = {
+            let mut lock = self.sessions.write().await;
+            if lock.len() >= MAX_PTY_SESSIONS {
+                if let Some(oldest_id) = lock
+                    .iter()
+                    .min_by_key(|(_, m)| m.created_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    lock.remove(&oldest_id);
+                    evicted_id = Some(oldest_id);
+                }
+            }
+            let next_idx = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+            let id = format!("term-{}", next_idx);
+            let session_title = title.unwrap_or_else(|| format!("Terminal {}", next_idx));
 
-        let meta = PtySessionMeta {
-            id: id.clone(),
-            title: session_title,
-            created_at: now,
+            let meta = PtySessionMeta {
+                id: id.clone(),
+                title: session_title,
+                created_at: now,
+            };
+            lock.insert(id, meta.clone());
+            meta
         };
-        lock.insert(id, meta.clone());
+        if let Some(old_id) = evicted_id {
+            let kill_tx = {
+                let mut kills = self.active_kills.write().await;
+                kills.remove(&old_id)
+            };
+            if let Some(tx) = kill_tx {
+                let _ = tx.send(());
+            }
+        }
         meta
     }
 

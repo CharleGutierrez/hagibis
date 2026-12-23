@@ -34,6 +34,8 @@ pub type SwarmWorktreeTask = SwarmTask;
 pub struct WorktreeSwarmManager {
     workspace_root: PathBuf,
     tasks: Arc<Mutex<HashMap<String, SwarmTask>>>,
+    build_sem: Arc<tokio::sync::Semaphore>,
+    merge_lock: Arc<Mutex<()>>,
 }
 
 impl WorktreeSwarmManager {
@@ -41,6 +43,9 @@ impl WorktreeSwarmManager {
         Self {
             workspace_root,
             tasks: Arc::new(Mutex::new(HashMap::new())),
+            // Serialize heavy cargo checks (1 at a time) so 8GB/dual-core hosts never thrash
+            build_sem: Arc::new(tokio::sync::Semaphore::new(1)),
+            merge_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -105,12 +110,25 @@ impl WorktreeSwarmManager {
         };
 
         {
+            const MAX_RETAINED_TASKS: usize = 32;
             let mut tasks = self.tasks.lock().await;
+            if tasks.len() >= MAX_RETAINED_TASKS {
+                let oldest_finished = tasks
+                    .iter()
+                    .filter(|(_, t)| !matches!(t.status, SwarmTaskStatus::Running | SwarmTaskStatus::Testing | SwarmTaskStatus::Queued))
+                    .min_by(|a, b| a.1.created_at.cmp(&b.1.created_at))
+                    .map(|(k, _)| k.clone());
+                if let Some(old_key) = oldest_finished {
+                    tasks.remove(&old_key);
+                }
+            }
             tasks.insert(task_id.clone(), task.clone());
         }
 
         // 2. Spawn real asynchronous background task worker
         let tasks_ref = self.tasks.clone();
+        let build_sem_clone = self.build_sem.clone();
+        let shared_target_dir = self.workspace_root.join(".hgb").join("swarm-target");
         let task_id_clone = task_id.clone();
         let worktree_dir_clone = worktree_dir.clone();
         let prompt_clone = prompt.to_string();
@@ -124,27 +142,32 @@ impl WorktreeSwarmManager {
                 }
             }
 
-            // Project-aware verification (avoid running `cargo check` on non-Rust repos
-            // and keep build artifacts out of the isolated worktree).
+            // Project-aware verification (avoid running `cargo check` on non-Rust repos,
+            // share target dir inside `.hgb/swarm-target`, cap -j 2, and enforce timeout).
             let (status, test_out) = if worktree_dir_clone.join("Cargo.toml").exists() {
-                let target_dir = std::env::temp_dir().join(format!("hgb-swarm-target-{}", task_id_clone));
-                let test_res = tokio::process::Command::new("cargo")
-                    .arg("check")
+                let _build_permit = build_sem_clone.acquire().await;
+                let mut cmd = tokio::process::Command::new("cargo");
+                cmd.arg("check")
+                    .arg("-j")
+                    .arg("2")
                     .arg("--target-dir")
-                    .arg(&target_dir)
+                    .arg(&shared_target_dir)
                     .current_dir(&worktree_dir_clone)
-                    .output()
-                    .await;
-                let _ = std::fs::remove_dir_all(&target_dir);
+                    .kill_on_drop(true);
+                let test_res = tokio::time::timeout(
+                    std::time::Duration::from_secs(120),
+                    cmd.output(),
+                )
+                .await;
                 match test_res {
-                    Ok(out) if out.status.success() => (
+                    Ok(Ok(out)) if out.status.success() => (
                         SwarmTaskStatus::Passed,
                         format!(
                             "Prompt: \"{}\"\nWorktree prepared for manual/agent edits.\n✔ cargo check passed cleanly in isolated worktree (no automatic code edits applied).",
                             prompt_clone
                         ),
                     ),
-                    Ok(out) => {
+                    Ok(Ok(out)) => {
                         let err = String::from_utf8_lossy(&out.stderr);
                         (
                             SwarmTaskStatus::Failed,
@@ -155,26 +178,34 @@ impl WorktreeSwarmManager {
                             ),
                         )
                     }
-                    Err(e) => (
+                    Ok(Err(e)) => (
                         SwarmTaskStatus::Failed,
                         format!("Prompt: \"{}\"\nExecution error: {}", prompt_clone, e),
                     ),
+                    Err(_) => (
+                        SwarmTaskStatus::Failed,
+                        format!("Prompt: \"{}\"\ncargo check timed out after 120s", prompt_clone),
+                    ),
                 }
             } else if worktree_dir_clone.join("package.json").exists() {
-                let test_res = tokio::process::Command::new("node")
-                    .arg("--test")
+                let mut cmd = tokio::process::Command::new("node");
+                cmd.arg("--test")
                     .current_dir(&worktree_dir_clone)
-                    .output()
-                    .await;
+                    .kill_on_drop(true);
+                let test_res = tokio::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    cmd.output(),
+                )
+                .await;
                 match test_res {
-                    Ok(out) if out.status.success() => (
+                    Ok(Ok(out)) if out.status.success() => (
                         SwarmTaskStatus::Passed,
                         format!(
                             "Prompt: \"{}\"\nWorktree prepared for manual/agent edits.\n✔ node --test passed cleanly in isolated worktree (no automatic code edits applied).",
                             prompt_clone
                         ),
                     ),
-                    Ok(out) => {
+                    Ok(Ok(out)) => {
                         let err = String::from_utf8_lossy(&out.stderr);
                         let stdout = String::from_utf8_lossy(&out.stdout);
                         let detail = if err.trim().is_empty() { stdout.trim() } else { err.trim() };
@@ -183,29 +214,37 @@ impl WorktreeSwarmManager {
                             format!("Prompt: \"{}\"\nnode --test failed: {}", prompt_clone, detail),
                         )
                     }
-                    Err(e) => (
+                    Ok(Err(e)) => (
                         SwarmTaskStatus::Failed,
                         format!("Prompt: \"{}\"\nnode not available in PATH: {}", prompt_clone, e),
+                    ),
+                    Err(_) => (
+                        SwarmTaskStatus::Failed,
+                        format!("Prompt: \"{}\"\nnode --test timed out after 60s", prompt_clone),
                     ),
                 }
             } else if worktree_dir_clone.join("pyproject.toml").exists()
                 || worktree_dir_clone.join("pytest.ini").exists()
                 || worktree_dir_clone.join("requirements.txt").exists()
             {
-                let test_res = tokio::process::Command::new("python3")
-                    .args(["-m", "compileall", "-q", "."])
+                let mut cmd = tokio::process::Command::new("python3");
+                cmd.args(["-m", "compileall", "-q", "."])
                     .current_dir(&worktree_dir_clone)
-                    .output()
-                    .await;
+                    .kill_on_drop(true);
+                let test_res = tokio::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    cmd.output(),
+                )
+                .await;
                 match test_res {
-                    Ok(out) if out.status.success() => (
+                    Ok(Ok(out)) if out.status.success() => (
                         SwarmTaskStatus::Passed,
                         format!(
                             "Prompt: \"{}\"\nWorktree prepared for manual/agent edits.\n✔ python3 compileall passed cleanly in isolated worktree (no automatic code edits applied).",
                             prompt_clone
                         ),
                     ),
-                    Ok(out) => {
+                    Ok(Ok(out)) => {
                         let stderr = String::from_utf8_lossy(&out.stderr);
                         let stdout = String::from_utf8_lossy(&out.stdout);
                         let detail = [stderr.trim(), stdout.trim()]
@@ -218,9 +257,13 @@ impl WorktreeSwarmManager {
                             format!("Prompt: \"{}\"\npython3 compileall failed: {}", prompt_clone, detail),
                         )
                     }
-                    Err(e) => (
+                    Ok(Err(e)) => (
                         SwarmTaskStatus::Failed,
                         format!("Prompt: \"{}\"\nExecution error: {}", prompt_clone, e),
+                    ),
+                    Err(_) => (
+                        SwarmTaskStatus::Failed,
+                        format!("Prompt: \"{}\"\npython3 compileall timed out after 60s", prompt_clone),
                     ),
                 }
             } else {
@@ -321,6 +364,7 @@ impl WorktreeSwarmManager {
 
     /// Merges an isolated worktree branch back into current HEAD and removes worktree directory
     pub async fn merge_worktree_task(&self, task_id: &str) -> Result<String, String> {
+        let _merge_guard = self.merge_lock.lock().await;
         let (branch, worktree_path, status) = {
             let tasks = self.tasks.lock().await;
             let t = tasks.get(task_id).ok_or_else(|| format!("Task {} not found", task_id))?;
@@ -359,6 +403,12 @@ impl WorktreeSwarmManager {
         if !merge_out.status.success() {
             let err = String::from_utf8_lossy(&merge_out.stderr);
             let out = String::from_utf8_lossy(&merge_out.stdout);
+            // Abort partial merge so main workspace is never left in a conflicted state
+            let _ = tokio::process::Command::new("git")
+                .args(["merge", "--abort"])
+                .current_dir(&self.workspace_root)
+                .output()
+                .await;
             let detail = [err.trim(), out.trim()]
                 .into_iter()
                 .filter(|s| !s.is_empty())

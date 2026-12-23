@@ -1,5 +1,17 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+static SHARED_CLOUD_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn get_shared_cloud_client() -> &'static reqwest::Client {
+    SHARED_CLOUD_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .unwrap_or_default()
+    })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessageItem {
@@ -325,7 +337,11 @@ impl CloudSettings {
 
             let mut file = open_options.open(&temp_file_path)?;
             file.write_all(json.as_bytes())?;
-            file.sync_all()?;
+            if let Err(e) = file.sync_all() {
+                if !matches!(e.raw_os_error(), Some(22) | Some(95)) {
+                    return Err(e);
+                }
+            }
             drop(file);
 
             #[cfg(unix)]
@@ -439,7 +455,9 @@ impl CloudSettings {
         }
 
         let raw_model = self.active_model.trim();
-        let stripped_model = if let Some(rest) = raw_model.strip_prefix("local/") {
+        let stripped_model = if let Some(rest) = raw_model.strip_prefix("local/openai/") {
+            rest
+        } else if let Some(rest) = raw_model.strip_prefix("local/") {
             rest.split_once('/').map(|(_, id)| id).unwrap_or(rest)
         } else {
             raw_model
@@ -492,7 +510,14 @@ impl CloudSettings {
             let (classified, _) = hgb_core::model_catalog::classify_model_provider(&self.active_model);
             match classified {
                 "anthropic" => return "anthropic".to_string(),
-                "openai" => return "openai".to_string(),
+                "openai" => {
+                    if self.openai_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                        return "openai".to_string();
+                    }
+                    if Self::is_codex_authenticated() { return "codex".to_string(); }
+                    if Self::is_copilot_authenticated() { return "copilot".to_string(); }
+                    return "openai".to_string();
+                }
                 "gemini" => return "gemini".to_string(),
                 "deepseek" => return "deepseek".to_string(),
                 "xai" => return "xai".to_string(),
@@ -500,11 +525,18 @@ impl CloudSettings {
                 "groq" => return "groq".to_string(),
                 "openrouter" => return "openrouter".to_string(),
                 "nvidia" => return "nvidia".to_string(),
-                "codex" => return "codex".to_string(),
+                "codex" => {
+                    if Self::is_codex_authenticated() { return "codex".to_string(); }
+                    if self.openai_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                        return "openai".to_string();
+                    }
+                    if Self::is_copilot_authenticated() { return "copilot".to_string(); }
+                    return "codex".to_string();
+                }
                 "copilot" => return "copilot".to_string(),
                 "azure" => return "azure".to_string(),
                 "local-server" | "local_openai" => return "local_openai".to_string(),
-                "in-process" | "gguf" => return "in-process".to_string(),
+                "in-process" | "in-process-gguf" | "gguf" => return "in-process".to_string(),
                 "ollama" => return "ollama".to_string(),
                 _ => {
                     if Self::is_codex_authenticated() { return "codex".to_string(); }
@@ -531,10 +563,7 @@ impl CloudSettings {
         messages: &[ChatMessageItem],
         system_instruction: Option<&str>,
     ) -> Result<String, String> {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
-            .build()
-            .map_err(|e| e.to_string())?;
+        let client = get_shared_cloud_client().clone();
 
         let provider = self.resolve_effective_provider();
         match provider.as_str() {
@@ -848,6 +877,8 @@ impl CloudSettings {
             "qwen2.5-coder:1.5b"
         } else if let Some(rest) = raw_model.strip_prefix("ollama/") {
             rest
+        } else if let Some(rest) = raw_model.strip_prefix("gguf/") {
+            rest.strip_suffix(".gguf").unwrap_or(rest)
         } else {
             raw_model
         };

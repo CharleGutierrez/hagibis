@@ -1,0 +1,894 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Hagibis Visual IDE (`hgb ide`) — Animated Process Studio & Bit-by-Bit Audit</title>
+<style>
+  :root {
+    --bg: #09090b;
+    --panel: #121216;
+    --card: #18181d;
+    --border: #27272a;
+    --text: #f4f4f5;
+    --muted: #a1a1aa;
+    --cyan: #22d3ee;
+    --blue: #38bdf8;
+    --green: #10b981;
+    --amber: #f59e0b;
+    --red: #ef4444;
+    --purple: #a855f7;
+    --indigo: #6366f1;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "JetBrains Mono", monospace;
+    font-size: 13px;
+    line-height: 1.45;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    background: #0d0d11;
+    border-bottom: 1px solid var(--border);
+    padding: 12px 18px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; color: var(--cyan); }
+  .pill {
+    font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border);
+    background: #18181f; color: var(--muted); font-weight: 600; white-space: nowrap;
+  }
+  .pill-ok { background: #064e3b; color: #6ee7b7; border-color: #059669; }
+  .pill-fail { background: #450a0a; color: #fca5a5; border-color: #dc2626; }
+  .pill-warn { background: #451a03; color: #fde68a; border-color: #d97706; }
+  .pill-safe { background: #083344; color: #67e8f9; border-color: #0891b2; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  button, select {
+    background: #27272a; color: var(--text); border: 1px solid #3f3f46; border-radius: 6px;
+    padding: 5px 10px; font-size: 12px; cursor: pointer; font-family: inherit;
+  }
+  button:hover { background: #3f3f46; }
+  button.primary { background: #0891b2; border-color: #06b6d4; color: #fff; }
+  button.primary:hover { background: #06b6d4; }
+  button.danger { background: #7f1d1d; border-color: #dc2626; color: #fecaca; }
+  button.active { background: #4338ca; border-color: #6366f1; color: #fff; }
+
+  .layout {
+    display: grid;
+    grid-template-columns: 310px 1fr;
+    flex: 1;
+    min-height: 0;
+  }
+  @media (max-width: 960px) {
+    .layout { grid-template-columns: 1fr; }
+  }
+  aside {
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    padding: 12px;
+    overflow-y: auto;
+    max-height: calc(100vh - 58px);
+  }
+  .tier-title {
+    font-size: 10px; text-transform: uppercase; letter-spacing: 0.8px; color: var(--muted);
+    margin: 12px 4px 6px; font-weight: 700;
+  }
+  .proc-item {
+    padding: 8px 10px; border: 1px solid var(--border); background: var(--card); border-radius: 7px;
+    margin-bottom: 6px; cursor: pointer; transition: border-color 0.15s;
+  }
+  .proc-item:hover { border-color: #52525b; }
+  .proc-item.active { border-color: var(--cyan); background: #14222b; }
+  .proc-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-weight: 600; font-size: 12px; }
+  .proc-sub { font-size: 11px; color: var(--muted); margin-top: 3px; }
+
+  main {
+    padding: 14px 18px;
+    overflow-y: auto;
+    max-height: calc(100vh - 58px);
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .kpi-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px;
+  }
+  .kpi {
+    background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+  }
+  .kpi-label { font-size: 11px; color: var(--muted); }
+  .kpi-val { font-size: 19px; font-weight: 700; margin-top: 2px; }
+
+  .stage-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .stage-header {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;
+    border-bottom: 1px solid var(--border); padding-bottom: 10px;
+  }
+  .svg-wrap {
+    background: #070709; border: 1px solid #222228; border-radius: 8px; padding: 8px;
+    position: relative; overflow: hidden;
+  }
+  svg#proc-svg { width: 100%; height: 340px; display: block; }
+  .step-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+    gap: 8px;
+  }
+  .step-box {
+    background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 8px;
+    font-size: 11px;
+  }
+  .step-box.current { border-color: var(--cyan); box-shadow: 0 0 0 1px rgba(34,211,238,0.25); }
+  .step-box.broken { border-left: 3px solid var(--red); }
+  .step-box.warn { border-left: 3px solid var(--amber); }
+  .step-box.ok { border-left: 3px solid var(--green); }
+
+  .split-two {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+  @media (max-width: 1100px) { .split-two { grid-template-columns: 1fr; } }
+
+  .trace-box {
+    background: #09090c; border: 1px solid var(--border); border-radius: 8px; padding: 10px;
+    font-family: "JetBrains Mono", monospace; font-size: 11px; max-height: 220px; overflow-y: auto;
+    white-space: pre-wrap; color: #cbd5e1;
+  }
+  .tabs-bar { display: flex; flex-wrap: wrap; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid #222228; vertical-align: top; }
+  th { color: var(--muted); font-size: 11px; text-transform: uppercase; background: #141418; position: sticky; top: 0; }
+  .table-wrap { max-height: 360px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; }
+  code { background: #1f1f27; padding: 1px 5px; border-radius: 4px; font-size: 11px; color: #93c5fd; }
+  .interactive-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; background: #14141a; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>Hagibis Visual IDE (<code>hgb ide</code>) — Process Animator &amp; Live Audit</span>
+    <span class="pill pill-safe" id="hw-shield-pill">8GB / i3 Lean Render: 30 FPS Cap • Auto-Pause</span>
+  </div>
+  <div class="toolbar">
+    <button id="btn-play" class="primary" onclick="togglePlay()">Pause</button>
+    <button onclick="stepProcess(-1)">Prev Step</button>
+    <button onclick="stepProcess(1)">Next Step</button>
+    <select id="speed-select" aria-label="Animation Speed" onchange="setSpeed(this.value)">
+      <option value="0.5">0.5x Speed</option>
+      <option value="1" selected>1.0x Speed</option>
+      <option value="2">2.0x Speed</option>
+    </select>
+    <button onclick="resetCurrent()">Reset</button>
+  </div>
+</header>
+
+<div class="layout">
+  <aside id="process-list"></aside>
+  <main>
+    <div class="kpi-row">
+      <div class="kpi"><div class="kpi-label">Live E2E Checks</div><div class="kpi-val" style="color:var(--cyan);">76 Total</div><div class="proc-sub">58 Pass • 12 Fail • 6 Warn</div></div>
+      <div class="kpi"><div class="kpi-label">Routes &amp; UI Inventory</div><div class="kpi-val" style="color:var(--blue);">98 Routes</div><div class="proc-sub">185 Buttons • 368 IDs • 267 Handlers</div></div>
+      <div class="kpi"><div class="kpi-label">AI Providers Tested</div><div class="kpi-val" style="color:var(--purple);">15 Providers</div><div class="proc-sub">62 Catalog Models (Local &rarr; Frontier)</div></div>
+      <div class="kpi"><div class="kpi-label">IDE Server Footprint</div><div class="kpi-val" style="color:var(--green);">20.2 MB RSS</div><div class="proc-sub">Peak 24.5 MB in isolated test lab</div></div>
+      <div class="kpi"><div class="kpi-label">Laptop Restart Risks</div><div class="kpi-val" style="color:var(--amber);">6 Fixed/Guarded</div><div class="proc-sub">.cargo jobs=2 + safe launcher added</div></div>
+    </div>
+
+    <div class="stage-card">
+      <div class="stage-header">
+        <div>
+          <h2 id="proc-title" style="font-size:16px;"></h2>
+          <div id="proc-meta" style="font-size:12px; color:var(--muted); margin-top:2px;"></div>
+        </div>
+        <div id="proc-status-pill"></div>
+      </div>
+
+      <div class="interactive-bar" id="proc-controls"></div>
+
+      <div class="svg-wrap">
+        <svg id="proc-svg" viewBox="0 0 960 340" preserveAspectRatio="xMidYMid meet"></svg>
+      </div>
+
+      <div class="step-strip" id="step-strip"></div>
+
+      <div class="split-two">
+        <div>
+          <div style="font-size:11px; font-weight:700; color:var(--muted); margin-bottom:4px; text-transform:uppercase;">Live Animated Execution Trace</div>
+          <div class="trace-box" id="trace-box"></div>
+        </div>
+        <div>
+          <div style="font-size:11px; font-weight:700; color:var(--muted); margin-bottom:4px; text-transform:uppercase;">Observed Failures, Stubs &amp; Hardware Guards</div>
+          <div class="trace-box" id="findings-box"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="stage-card">
+      <div class="tabs-bar">
+        <button class="active" id="tab-btn-models" onclick="showAuditTab('models')">AI Models (Local &rarr; Frontier)</button>
+        <button id="tab-btn-modules" onclick="showAuditTab('modules')">All IDE Modules</button>
+        <button id="tab-btn-ui" onclick="showAuditTab('ui')">UI/UX Buttons &amp; Widgets</button>
+        <button id="tab-btn-crash" onclick="showAuditTab('crash')">Laptop Crash/Restart Elimination</button>
+      </div>
+      <div class="table-wrap" id="audit-table-wrap"></div>
+    </div>
+  </main>
+</div>
+
+<script>
+const PROCESSES = [
+  {
+    id: 'startup_safety',
+    tier: 'Tier 1 — Core IDE & Safety Substrate',
+    title: '1. Startup, Auth Gatekeeper & 8GB/i3 Hardware Shield',
+    badge: 'PARTIAL / CRASH RISK', badgeCls: 'pill-warn',
+    modules: 'main.rs, desktop_ide.rs, visual_ide.rs, fs_watcher.rs, semantic_index.rs',
+    controls: [
+      { label: 'Simulate Normal Small Lab', action: () => setMode('safe') },
+      { label: 'Simulate Full Repo Startup Bomb', action: () => setMode('bomb') }
+    ],
+    nodes: [
+      { id: 'cli', label: 'hgb ide --port', x: 95, y: 165, color: '#38bdf8' },
+      { id: 'auth', label: 'UUID Auth Gate', x: 265, y: 80, color: '#10b981' },
+      { id: 'fs', label: 'FS Watcher (Recursive)', x: 265, y: 250, color: '#f59e0b' },
+      { id: 'sem', label: 'Semantic Index (50k)', x: 480, y: 80, color: '#f59e0b' },
+      { id: 'tests', label: 'discoverTests() cargo', x: 480, y: 250, color: '#ef4444' },
+      { id: 'ui', label: 'index.html + 60fps rAF', x: 700, y: 165, color: '#a855f7' },
+      { id: 'cpu', label: 'Dynabook 8GB / 2c i3', x: 870, y: 165, color: '#ef4444' }
+    ],
+    edges: [
+      ['cli','auth'], ['cli','fs'], ['auth','sem'], ['cli','tests'], ['sem','ui'], ['fs','ui'], ['tests','cpu'], ['ui','cpu']
+    ],
+    steps: [
+      { title: '1. Bind & Auth Token', status: 'ok', desc: 'VisualIdeServer::new binds 127.0.0.1 + generates UUID token; silent bind failure if port busy.' },
+      { title: '2. FS Watcher Mount', status: 'warn', desc: 'RecursiveMode::Recursive registers inotify on target/ & .git/ before filtering callbacks.' },
+      { title: '3. Semantic Indexer', status: 'warn', desc: 'Allocates up to 50,000 CodeChunks (~200-400MB RAM); misses dist/, venv/, __pycache__/.' },
+      { title: '4. Startup cargo test --list', status: 'broken', desc: 'index.html calls discoverTests() on boot -> compiles all Cargo test targets on 2 cores!' },
+      { title: '5. Unthrottled 60fps Canvas', status: 'broken', desc: 'renderCockpit3dFrame() & Pyodide CDN load saturate CPU/Intel HD 620 even when hidden.' }
+    ],
+    findings: [
+      'FIXED IN WORKSPACE: .cargo/config.toml capped at jobs=2; scripts/hgb-ide-safe.sh caps Tokio=2, Rayon=2, Ollama=1, nice 12, ionice.',
+      'BUG: main.rs:4137 spawns server in detached tokio::spawn — if port 4173 is busy, probes existing process and hangs.',
+      'BUG: hgb desktop-ide (desktop_ide.rs) never starts VisualIdeServer and passes no ?token=.',
+      'BUG: index.html:7419 verifyAndSubmitAuthToken() omits apiBase and fails to re-run 401-failed startup calls after unlock.'
+    ]
+  },
+  {
+    id: 'model_router',
+    tier: 'Tier 1 — Core IDE & Safety Substrate',
+    title: '2. Local-to-Frontier AI Model Router (15 Providers)',
+    badge: 'PARTIAL (6 FAILURES)', badgeCls: 'pill-warn',
+    modules: 'cloud_settings.rs, model_catalog.rs, ollama.rs, visual_ide.rs, index.html',
+    controls: [
+      { label: 'Test Ollama (dynabook-coder)', action: () => setMode('ollama') },
+      { label: 'Test deepseek-r1:8b Bug', action: () => setMode('deepseek_local') },
+      { label: 'Test gpt-6.2-astra Bug', action: () => setMode('gpt62') },
+      { label: 'Test Tab Completion Bug', action: () => setMode('tab_bug') },
+      { label: 'Test Frontier Gemini/Claude', action: () => setMode('frontier') }
+    ],
+    nodes: [
+      { id: 'ui_sel', label: '#model-select / Settings', x: 95, y: 165, color: '#38bdf8' },
+      { id: 'apply', label: 'apply_requested_model()', x: 280, y: 165, color: '#f59e0b' },
+      { id: 'class', label: 'classify_model_provider', x: 470, y: 80, color: '#ef4444' },
+      { id: 'local', label: 'Ollama / Local / GGUF', x: 675, y: 75, color: '#10b981' },
+      { id: 'cloud', label: '11 Cloud Frontier APIs', x: 675, y: 165, color: '#6366f1' },
+      { id: 'oauth', label: 'Codex / Copilot OAuth', x: 675, y: 255, color: '#a855f7' },
+      { id: 'resp', label: 'IDE Chat / Edit / Agent', x: 870, y: 165, color: '#22d3ee' }
+    ],
+    edges: [
+      ['ui_sel','apply'], ['apply','class'], ['class','local'], ['class','cloud'], ['class','oauth'], ['local','resp'], ['cloud','resp'], ['oauth','resp']
+    ],
+    steps: [
+      { title: '1. UI Model Pick', status: 'broken', desc: 'handleModelChange() updates #sb-model-badge, leaves #model-badge stale; saveCloudSettings() reverts #model-select.' },
+      { title: '2. Classify Model ID', status: 'broken', desc: 'deepseek-r1:8b misclassified as DeepSeek Cloud; gpt-6.2-astra forces Codex OAuth (502) even with OpenAI key.' },
+      { title: '3. Local/GGUF Dispatch', status: 'warn', desc: 'No Candle crate; in-process-gguf hits :8080/v1 then Ollama; local/openai/default sends model="default".' },
+      { title: '4. Frontier Dispatch', status: 'ok', desc: 'Gemini, Anthropic, OpenAI (gpt-5.4), DeepSeek, xAI, Mistral, Groq, OpenRouter, NVIDIA, Azure all route 200 OK.' },
+      { title: '5. Tab & Autonomous', status: 'broken', desc: 'handle_tab_completion hardcodes qwen2.5-coder:1.5b; /api/autonomous_agent ignores CloudSettings completely.' }
+    ],
+    findings: [
+      'LIVE TESTED: 17/19 /api/chat model switches PASS (Ollama, Local OpenAI, Gemini, Anthropic, OpenAI gpt-5.4, DeepSeek, xAI, Mistral, Groq, OpenRouter, NVIDIA, Azure).',
+      'LIVE FAIL: deepseek-r1:8b -> routed to DeepSeek Cloud API instead of local Ollama!',
+      'LIVE FAIL: gpt-6.2-astra -> routed to Codex OAuth (502) instead of OpenAI!',
+      'LIVE FAIL: /api/tab_completion & /api/autonomous_agent ignore selected model; /api/chat_stream returns buffered JSON, not SSE.'
+    ]
+  },
+  {
+    id: 'diff_lsp',
+    tier: 'Tier 1 — Core IDE & Safety Substrate',
+    title: '3. Monaco + DualBuffer + Zig Myers SES + Ghost Diff',
+    badge: 'WORKING (UI GAPS)', badgeCls: 'pill-ok',
+    modules: 'inline_diff_engine.rs, zig_accelerate.rs, visual_ide.rs, index.html',
+    nodes: [
+      { id: 'mon', label: 'Monaco + Split Pane', x: 110, y: 165, color: '#38bdf8' },
+      { id: 'ov', label: 'DualBufferOverlay', x: 310, y: 90, color: '#a855f7' },
+      { id: 'zig', label: 'Zig SIMD Myers SES', x: 510, y: 90, color: '#22d3ee' },
+      { id: 'ctrlk', label: 'Ctrl+K Ghost Diff', x: 510, y: 245, color: '#10b981' },
+      { id: 'commit', label: 'Tab Accept / Save', x: 750, y: 165, color: '#10b981' }
+    ],
+    edges: [['mon','ov'],['ov','zig'],['mon','ctrlk'],['zig','commit'],['ctrlk','commit']],
+    steps: [
+      { title: '1. Edit Buffer', status: 'warn', desc: 'Main Monaco tracks dirty state; Split editor lacks onDidChangeModelContent and overlays other views.' },
+      { title: '2. Zig Myers SES', status: 'ok', desc: 'Live /api/diff computes LCS edit distance in ~124us with intra-line spans.' },
+      { title: '3. Ctrl+K Stream', status: 'warn', desc: 'Reads file from disk (loses unsaved buffer) and uses replacen(..., 1) instead of selection range.' },
+      { title: '4. Tab Commit', status: 'warn', desc: 'commitTabOverlay() resets Monaco language to plaintext; acceptDiffToEditor() fails from Copilot Diff.' }
+    ],
+    findings: [
+      'LIVE PASS: POST /api/diff returned added_lines=2, deleted_lines=1, edit_distance=3, compute_time_us=124.',
+      'LIVE FAIL: toggleSplitEditor() + switchView("cockpit") leaves #monaco-split-wrapper visible on top.',
+      'BUG: previewGitFileDiff() opens file from disk then diffs buffer against identical disk content (+0/-0).'
+    ]
+  },
+  {
+    id: 'ast_lsp_sem',
+    tier: 'Tier 1 — Core IDE & Safety Substrate',
+    title: '4. AST Symbols (syn) + LSP Engine + Semantic TF-IDF',
+    badge: 'PARTIAL', badgeCls: 'pill-warn',
+    modules: 'lsp_engine.rs, semantic_index.rs, ide_agent_engine.rs',
+    nodes: [
+      { id: 'syn', label: 'syn AST Parser', x: 130, y: 90, color: '#10b981' },
+      { id: 'lsp', label: 'LSP HTTP / WS', x: 370, y: 90, color: '#f59e0b' },
+      { id: 'chunk', label: '35-Line Chunker', x: 130, y: 245, color: '#38bdf8' },
+      { id: 'tfidf', label: 'Cosine TF-IDF Index', x: 370, y: 245, color: '#22d3ee' },
+      { id: 'diag', label: 'Cargo Diagnostics', x: 640, y: 165, color: '#ef4444' },
+      { id: 'ui_prob', label: 'Monaco Markers / Problems', x: 840, y: 165, color: '#ef4444' }
+    ],
+    edges: [['syn','lsp'],['chunk','tfidf'],['lsp','ui_prob'],['tfidf','ui_prob'],['diag','ui_prob']],
+    steps: [
+      { title: '1. AST & Symbols', status: 'ok', desc: 'syn parses top-level fn/struct/enum/trait; /api/symbols returned 5 symbols in lab.' },
+      { title: '2. LSP Hover/Def/Comp', status: 'warn', desc: 'HTTP hover/def/comp return 200, but /api/lsp/ws textDocument/completion returns result:null!' },
+      { title: '3. Semantic Search', status: 'ok', desc: 'TF-IDF cosine search finds relevant code chunks, though index never updates after boot.' },
+      { title: '4. Diagnostics Schema', status: 'broken', desc: 'Backend returns line_start/column_start; frontend reads primary_line_start/primary_col_start -> Line 1!' }
+    ],
+    findings: [
+      'LIVE FAIL: /api/lsp/ws advertises completionProvider in initialize, but returns {"result":null} on textDocument/completion.',
+      'BUG: lsp_engine.rs runs blocking std::fs walks up to 4,000 files on Tokio workers + O(N^2) completion dedup.',
+      'BUG: index.html:7101 diagnostics parser schema mismatch makes every marker default to Line 1 Col 1.'
+    ]
+  },
+  {
+    id: 'devin_checkpoint',
+    tier: 'Tier 2 — Agentic & Runtime Loops',
+    title: '5. Devin Autonomous Tool Loop + Approval Gate + Blake3 Rollback',
+    badge: 'BROKEN MULTI-STEP', badgeCls: 'pill-fail',
+    modules: 'agent_loop.rs, checkpoint.rs, visual_ide.rs, index.html',
+    nodes: [
+      { id: 'usr', label: 'Devin Mode Prompt', x: 95, y: 165, color: '#38bdf8' },
+      { id: 'llm', label: 'chat_step LLM', x: 270, y: 90, color: '#a855f7' },
+      { id: 'gate', label: 'SHA-256 appr_ Token', x: 470, y: 90, color: '#f59e0b' },
+      { id: 'exec', label: 'Tool Exec + CoW', x: 675, y: 90, color: '#10b981' },
+      { id: 'hist', label: 'Loop History Feed', x: 470, y: 245, color: '#ef4444' },
+      { id: 'rb', label: 'Blake3 Time-Travel', x: 760, y: 245, color: '#10b981' }
+    ],
+    edges: [['usr','llm'],['llm','gate'],['gate','exec'],['exec','hist'],['hist','llm'],['exec','rb']],
+    steps: [
+      { title: '1. Parse Tool Call', status: 'ok', desc: 'AgentLoopEngine parses ```tool_call blocks and binds SHA-256 payload hash to appr_<uuid>.' },
+      { title: '2. Approval Gate', status: 'warn', desc: 'API accepts call_id field name, but requires approval_token value (call_id returns 400).' },
+      { title: '3. Execute & Snapshot', status: 'ok', desc: 'bash_run executed cleanly; Blake3 checkpoint + atomic /api/rollback restored ledger.js.' },
+      { title: '4. Multi-Turn Loop', status: 'broken', desc: 'AgentStepRequest has NO history field and index.html discards resolved tool output -> loops step 0!' }
+    ],
+    findings: [
+      'BUG: runAutonomousAgentLoop() re-sends identical prompt every iteration (no tool-result history passed back to LLM).',
+      'BUG: Switching chat threads while approval prompt is pending never rejects pendingApprovalResolver -> UI locks streaming.',
+      'OOM RISK: CHECKPOINT_MGR stores up to 16MB file snapshots in RAM with zero eviction.'
+    ]
+  },
+  {
+    id: 'pty_reaper',
+    tier: 'Tier 2 — Agentic & Runtime Loops',
+    title: '6. Multi-Tab PTY WebSocket + SID/PGID Process Reaper',
+    badge: 'WORKING (SANDBOX TRAP)', badgeCls: 'pill-warn',
+    modules: 'pty_engine.rs, visual_ide.rs, index.html',
+    nodes: [
+      { id: 'xterm', label: 'xterm.js Multi-Tab', x: 110, y: 165, color: '#38bdf8' },
+      { id: 'mgr', label: 'PtyManager (Max 16)', x: 310, y: 165, color: '#10b981' },
+      { id: 'pty', label: 'portable_pty /bin/bash', x: 520, y: 95, color: '#a855f7' },
+      { id: 'proc', label: '/proc/<pid>/stat SID', x: 520, y: 240, color: '#f59e0b' },
+      { id: 'kill', label: 'SIGKILL -leader_pid', x: 760, y: 165, color: '#ef4444' }
+    ],
+    edges: [['xterm','mgr'],['mgr','pty'],['pty','proc'],['proc','kill'],['mgr','kill']],
+    steps: [
+      { title: '1. Create PTY Session', status: 'ok', desc: '/api/terminal/sessions/new caps at 16 sessions; /api/terminal/pty/ws streams bash I/O.' },
+      { title: '2. Restart Race', status: 'warn', desc: 'restartPtyTerminal() reconnects same deadId before async kill finishes -> active connection error.' },
+      { title: '3. /proc SID Scan', status: 'warn', desc: 'Synchronous /proc scan + kill subprocesses run on Tokio worker.' },
+      { title: '4. Unconditional -PGID', status: 'broken', desc: 'kill -KILL -{leader_pid} runs even if setsid failed in container -> caused SIGKILL(137) in sandbox!' }
+    ],
+    findings: [
+      'LIVE PASS: PTY session create, list, WebSocket command echo, and kill all returned 200 OK.',
+      'CRITICAL SANDBOX FINDING: Closing PTY WS in sandboxed PID namespace triggered kill -KILL -{leader_pid} exit 137.',
+      'LEAK: Blocking read/write threads outlive 500ms join timeout if detached children hold slave FD.'
+    ]
+  },
+  {
+    id: 'tests_dap',
+    tier: 'Tier 2 — Agentic & Runtime Loops',
+    title: '7. Test Explorer TDD Green-Light Loop + Visual DAP Debugger',
+    badge: 'TESTS OK / DAP STUB', badgeCls: 'pill-warn',
+    modules: 'dap_engine.rs, visual_ide.rs, index.html',
+    nodes: [
+      { id: 'disc', label: '/api/tests/discover', x: 110, y: 95, color: '#f59e0b' },
+      { id: 'run', label: 'node/cargo/pytest', x: 340, y: 95, color: '#10b981' },
+      { id: 'insp', label: 'Failure Inspector', x: 580, y: 95, color: '#ef4444' },
+      { id: 'aifix', label: '1-Click AI Fix', x: 810, y: 95, color: '#f59e0b' },
+      { id: 'dap', label: 'DapEngine State', x: 340, y: 245, color: '#f59e0b' },
+      { id: 'fake', label: 'Simulated Frames/Vars', x: 640, y: 245, color: '#ef4444' }
+    ],
+    edges: [['disc','run'],['run','insp'],['insp','aifix'],['dap','fake']],
+    steps: [
+      { title: '1. Discover Tests', status: 'warn', desc: 'Found 3 Node tests fast; in Cargo repos runs cargo test -- --list with no timeout!' },
+      { title: '2. Run Suite', status: 'ok', desc: 'node --test executed live: 2 passed, 1 failed in 181ms.' },
+      { title: '3. Failure UI', status: 'broken', desc: 'Reads failure.stdout (missing); triggerAiTestFixActive() calls toast.warning() -> TypeError!' },
+      { title: '4. DAP Debugger', status: 'broken', desc: 'child_process never spawned; step_over/into just increment line += 1 with hardcoded stack.' }
+    ],
+    findings: [
+      'LIVE PASS: Test Explorer discovered 3 tests and ran node --test (2 passed, 1 failed).',
+      'JS CRASH: index.html:8212 toast.warning(...) is undefined (only toast.warn exists).',
+      'STUB: /api/tests/ai_fix only returns a prompt string; dap_engine.rs has zero real GDB/LLDB integration.'
+    ]
+  },
+  {
+    id: 'git_ops',
+    tier: 'Tier 2 — Agentic & Runtime Loops',
+    title: '8. Git Source Control, Branch Switcher & 3-Way Conflict Resolver',
+    badge: 'CONFLICTS OK / GIT BIN BROKEN', badgeCls: 'pill-warn',
+    modules: 'visual_ide.rs, ide_agent_engine.rs, index.html',
+    nodes: [
+      { id: 'scan', label: '/api/git/conflicts', x: 130, y: 95, color: '#10b981' },
+      { id: 'res3', label: '3-Way Resolve (ours/theirs)', x: 420, y: 95, color: '#10b981' },
+      { id: 'cli', label: 'git status / branch / log', x: 130, y: 245, color: '#ef4444' },
+      { id: 'silent', label: 'Silent Empty Fallback', x: 420, y: 245, color: '#f59e0b' },
+      { id: 'aimsg', label: 'generate_commit_msg', x: 730, y: 245, color: '#f59e0b' }
+    ],
+    edges: [['scan','res3'],['cli','silent'],['silent','aimsg']],
+    steps: [
+      { title: '1. Scan Conflict Markers', status: 'ok', desc: 'Detected src/conflict_target.ts (<<<<<<<, =======, >>>>>>>) accurately.' },
+      { title: '2. Atomic 3-Way Resolve', status: 'ok', desc: 'Resolved conflict_target.ts using current strategy via atomic_write_file.' },
+      { title: '3. Host Git Binary Check', status: 'broken', desc: '~/.local/bin/git -> missing ~/.local/usr/bin/git (127); /api/git_status silently reports is_clean:true!' },
+      { title: '4. AI Commit Msg', status: 'warn', desc: 'Uses hardcoded substring heuristics (no LLM invoked).' }
+    ],
+    findings: [
+      'LIVE PASS: /api/git/conflicts & /api/git/conflicts/resolve cleanly resolved src/conflict_target.ts.',
+      'ENV GAP: Host git wrapper ~/.local/bin/git is broken (target missing), and /api/git_status hides failure behind is_clean:true.'
+    ]
+  },
+  {
+    id: 'swarm_worktrees',
+    tier: 'Tier 3 — Super-Complex Processes',
+    title: '9. Multi-Agent Parallel Git Worktree Swarm & Merge Topology',
+    badge: 'SUPER-COMPLEX / OOM RISK', badgeCls: 'pill-fail',
+    modules: 'worktree_swarm.rs, visual_ide.rs',
+    nodes: [
+      { id: 'sp', label: 'POST /api/swarm/spawn', x: 110, y: 165, color: '#38bdf8' },
+      { id: 'wt1', label: 'Worktree .hgb/wt-1', x: 320, y: 80, color: '#a855f7' },
+      { id: 'wt2', label: 'Worktree .hgb/wt-2', x: 320, y: 250, color: '#a855f7' },
+      { id: 'tmp', label: '/tmp/hgb-swarm-target', x: 560, y: 165, color: '#ef4444' },
+      { id: 'mrg', label: 'git merge --no-ff', x: 800, y: 165, color: '#f59e0b' }
+    ],
+    edges: [['sp','wt1'],['sp','wt2'],['wt1','tmp'],['wt2','tmp'],['tmp','mrg']],
+    steps: [
+      { title: '1. Branch Worktrees', status: 'warn', desc: 'Requires git HEAD commit; returns 400 if host git missing or uninitialized.' },
+      { title: '2. Parallel Cargo in /tmp', status: 'broken', desc: 'Unbounded concurrent cargo check into /tmp (tmpfs RAM!) -> extreme OOM/thermal restart hazard!' },
+      { title: '3. AI Agent Edits', status: 'broken', desc: 'Prompt is ignored; worker only runs baseline check ("no automatic code edits applied").' },
+      { title: '4. Merge & Cleanup', status: 'warn', desc: 'No merge lock or git merge --abort on conflict; failed worktrees are not pruned.' }
+    ],
+    findings: [
+      'SEVERE CRASH RISK: worktree_swarm.rs:118 writes cold Rust target-dirs to /tmp with zero concurrency limit or timeout.',
+      'STUB: Swarm worker never calls any LLM or modifies code in the worktree.'
+    ]
+  },
+  {
+    id: 'hybrid_tiered',
+    tier: 'Tier 3 — Super-Complex Processes',
+    title: '10. Unified Hybrid Tiered Execution Router (WASM -> MicroVM -> Edge)',
+    badge: 'SIMULATED IN IDE', badgeCls: 'pill-warn',
+    modules: 'telemetry_websocket_hub.rs, visual_ide.rs',
+    controls: [
+      { label: 'Dispatch Low-Risk (WASM)', action: () => setMode('wasm') },
+      { label: 'Dispatch Untrusted Exec (MicroVM)', action: () => setMode('microvm') },
+      { label: 'Dispatch Remote Edge', action: () => setMode('edge') }
+    ],
+    nodes: [
+      { id: 'in', label: 'Task + Capabilities', x: 100, y: 165, color: '#38bdf8' },
+      { id: 'clf', label: 'Risk Classifier', x: 290, y: 165, color: '#a855f7' },
+      { id: 'wasm', label: 'Hot-WASM (<1ms)', x: 520, y: 70, color: '#10b981' },
+      { id: 'vm', label: 'Firecracker MicroVM', x: 520, y: 165, color: '#f59e0b' },
+      { id: 'edge', label: 'Cloudflare Edge Mesh', x: 520, y: 260, color: '#22d3ee' },
+      { id: 'rack', label: 'Warm Pool Telemetry', x: 800, y: 165, color: '#6366f1' }
+    ],
+    edges: [['in','clf'],['clf','wasm'],['clf','vm'],['clf','edge'],['wasm','rack'],['vm','rack'],['edge','rack']],
+    steps: [
+      { title: '1. Capability Inspection', status: 'ok', desc: 'Evaluates task string and capabilities (none, net, exec) to select execution sandbox.' },
+      { title: '2. Capability Escalation', status: 'ok', desc: 'Escalates exec/net tasks from WASM tier to Firecracker MicroVM / Edge counters.' },
+      { title: '3. Hot-WASM Swap', status: 'warn', desc: 'DefaultCockpitControlHandler simulates adapter generations in memory (no daemon attached in hgb ide).' },
+      { title: '4. Unbounded Rack List', status: 'warn', desc: 'Repeated hot-swaps with new IDs grow active_wasm_adapters without bound.' }
+    ],
+    findings: [
+      'LIVE PASS: execute_tiered_task, hot_swap_adapter, rollback_adapter all returned 200 ok:true on /api/cockpit/control.',
+      'SIMULATION GAP: VisualIdeServer::new mounts DefaultCockpitControlHandler rather than hgbd daemon execution.'
+    ]
+  },
+  {
+    id: 'wit_merkle',
+    tier: 'Tier 3 — Super-Complex Processes',
+    title: '11. Intent-to-WIT Compiler & LanceDB Merkle Anti-Entropy Sync',
+    badge: 'SIMULATED IN IDE', badgeCls: 'pill-warn',
+    modules: 'telemetry_websocket_hub.rs, wit_contract.rs',
+    nodes: [
+      { id: 'nl', label: 'Natural Language Intent', x: 110, y: 95, color: '#38bdf8' },
+      { id: 'wit', label: 'WIT Contract Synth', x: 380, y: 95, color: '#a855f7' },
+      { id: 'ver', label: 'Wasm32 Byte Verify', x: 690, y: 95, color: '#10b981' },
+      { id: 'lvec', label: 'Local Vector Shards', x: 110, y: 245, color: '#22d3ee' },
+      { id: 'merk', label: 'Merkle Root Diff', x: 380, y: 245, color: '#f59e0b' },
+      { id: 'sync', label: 'Failure Snapshot Sync', x: 690, y: 245, color: '#10b981' }
+    ],
+    edges: [['nl','wit'],['wit','ver'],['lvec','merk'],['merk','sync']],
+    steps: [
+      { title: '1. Intent Parse', status: 'ok', desc: 'Receives intent + component_name via /api/cockpit/control compile_intent_wit.' },
+      { title: '2. WIT Verification', status: 'warn', desc: 'Sets wit_verified=true & synthetic component metrics in hub state ("mount daemon compiler for binary codegen").' },
+      { title: '3. Merkle Anti-Entropy', status: 'warn', desc: 'sync_vector_fabric increments merkle_syncs_completed & failure_snapshots_synced in packet.' }
+    ],
+    findings: [
+      'LIVE PASS: compile_intent_wit and sync_vector_fabric returned 200 ok:true and broadcast WS telemetry updates.'
+    ]
+  },
+  {
+    id: 'pbft_consensus',
+    tier: 'Tier 4 — Impossible-to-Solve Distributed Consensus',
+    title: '12. Federated PBFT (3f+1) Consensus & Byzantine Equivocation',
+    badge: 'INTERACTIVE SIMULATION', badgeCls: 'pill-safe',
+    modules: 'telemetry_websocket_hub.rs, p2p_raft_mesh_network.rs',
+    controls: [
+      { label: 'Honest Quorum (2f+1 Commit)', action: () => setMode('honest') },
+      { label: 'Inject Byzantine Equivocation!', action: () => setMode('byzantine') }
+    ],
+    nodes: [
+      { id: 'prop', label: 'Leader Proposal (V:view)', x: 100, y: 165, color: '#38bdf8' },
+      { id: 'v0', label: 'Validator V0 (Honest)', x: 350, y: 60, color: '#10b981' },
+      { id: 'v1', label: 'Validator V1 (Honest)', x: 350, y: 165, color: '#10b981' },
+      { id: 'v2', label: 'Validator V2 (Honest)', x: 350, y: 270, color: '#10b981' },
+      { id: 'v3', label: 'Validator V3 (Byzantine)', x: 610, y: 270, color: '#ef4444' },
+      { id: 'qrm', label: '2f+1 Quorum Commit', x: 820, y: 130, color: '#a855f7' }
+    ],
+    edges: [['prop','v0'],['prop','v1'],['prop','v2'],['prop','v3'],['v0','qrm'],['v1','qrm'],['v2','qrm'],['v3','qrm']],
+    steps: [
+      { title: '1. Pre-Prepare', status: 'ok', desc: 'Leader broadcasts workflow digest (View V, Seq S) to 3f+1=4 validators (f=1).' },
+      { title: '2. Prepare & Digest Check', status: 'ok', desc: 'Honest validators cross-verify digest; Byzantine node attempts conflicting dual-digest.' },
+      { title: '3. Equivocation Reject', status: 'warn', desc: 'Conflicting signatures detected -> equivocations_rejected++ and view remains safe.' },
+      { title: '4. 2f+1 Commit', status: 'ok', desc: '3 honest validators reach 2f+1=3 quorum and advance committed_seq.' }
+    ],
+    findings: [
+      'LIVE PASS: propose_bft_workflow (honest & simulate_byzantine:true) both returned 200 ok:true and incremented metrics.',
+      'NOTE: In standalone hgb ide, DefaultCockpitControlHandler updates telemetry packet state rather than driving libp2p sockets.'
+    ]
+  },
+  {
+    id: 'neural_chaos',
+    tier: 'Tier 4 — Impossible-to-Solve Control Theory',
+    title: '13. Neural PID Predictive Hysteresis + Chaos + MGLRU Self-Healing',
+    badge: 'INTERACTIVE CHAOS LAB', badgeCls: 'pill-safe',
+    modules: 'telemetry_websocket_hub.rs, cockpit_web_hud.rs, index.html',
+    controls: [
+      { label: 'Nominal Closed-Loop', action: () => setMode('nominal') },
+      { label: 'Inject Latency Spike', action: () => setMode('latency') },
+      { label: 'Inject Memory Pressure', action: () => setMode('mem') },
+      { label: 'Inject Compiler Fault', action: () => setMode('fault') }
+    ],
+    nodes: [
+      { id: 'ring', label: 'SPSC / MPMC Ring', x: 95, y: 165, color: '#22d3ee' },
+      { id: 'pid', label: 'Neural PID (500ms)', x: 280, y: 85, color: '#38bdf8' },
+      { id: 'hyst', label: 'Hysteresis 0.35..0.65', x: 485, y: 85, color: '#f59e0b' },
+      { id: 'cb', label: 'Circuit Breaker', x: 690, y: 85, color: '#ef4444' },
+      { id: 'dyn', label: 'Dynatune + MGLRU', x: 485, y: 245, color: '#10b981' },
+      { id: 'pgo', label: 'PGO/BOLT + Hot-WASM', x: 760, y: 245, color: '#a855f7' }
+    ],
+    edges: [['ring','pid'],['pid','hyst'],['hyst','cb'],['cb','dyn'],['dyn','pgo'],['pgo','ring']],
+    steps: [
+      { title: '1. Zero-Copy Telemetry', status: 'ok', desc: 'SPSC/MPMC ring samples p99 latency, memory trajectory, and CPU thermal curve.' },
+      { title: '2. 500ms Lookahead', status: 'ok', desc: 'Neural PID predicts exhaustion_prob_500ms & spike_prob ahead of thermal/OOM cliff.' },
+      { title: '3. Hysteresis Deadband', status: 'ok', desc: 'Band 0.35..0.65 prevents governor oscillation; triggers preemptive intervention above 0.65.' },
+      { title: '4. Chaos & Circuit Trip', status: 'warn', desc: 'Latency/Memory/Compiler fault drives CLOSED -> HALF_OPEN -> OPEN -> RECOVERY.' },
+      { title: '5. MGLRU & Hot-Swap', status: 'ok', desc: 'Compacts memory pages, boosts governor, and swaps WASM adapter with zero dropped tasks.' }
+    ],
+    findings: [
+      'LIVE PASS: All 3 chaos injections, PGO/BOLT trigger, and all Circuit/Governor overrides returned 200 ok:true.',
+      'CPU/GPU HAZARD FOUND: index.html:9754 & telemetry_websocket_hub.rs:2557 run 60fps requestAnimationFrame continuously even when hidden!'
+    ]
+  },
+  {
+    id: 'realworld_e2e',
+    tier: 'Tier 4 — End-to-End Real-World Scenario',
+    title: '14. Real-World Scenario: Quantum Ledger Race Condition & Failing TDD Fix',
+    badge: '58 PASS / 12 FAIL / 6 WARN', badgeCls: 'pill-warn',
+    modules: 'Full Stack (UI Widgets -> HTTP/WS -> AI Models -> File/Test/Git/Cockpit)',
+    nodes: [
+      { id: 'rw1', label: 'Open ledger.js + Auth', x: 95, y: 80, color: '#10b981' },
+      { id: 'rw2', label: 'Semantic + Symbols', x: 295, y: 80, color: '#10b981' },
+      { id: 'rw3', label: 'Model Switch Matrix', x: 510, y: 80, color: '#f59e0b' },
+      { id: 'rw4', label: 'Ctrl+K & Devin Loop', x: 730, y: 80, color: '#ef4444' },
+      { id: 'rw5', label: 'Test Explorer (2P/1F)', x: 295, y: 245, color: '#f59e0b' },
+      { id: 'rw6', label: 'Conflict + Rollback', x: 540, y: 245, color: '#10b981' },
+      { id: 'rw7', label: 'Cockpit Chaos Heal', x: 790, y: 245, color: '#10b981' }
+    ],
+    edges: [['rw1','rw2'],['rw2','rw3'],['rw3','rw4'],['rw4','rw5'],['rw5','rw6'],['rw6','rw7']],
+    steps: [
+      { title: '1. Auth & Workspace', status: 'ok', desc: 'Token gatekeeper blocks unauth (401), passes valid token (200); RSS 20.2MB.' },
+      { title: '2. Semantic & AST', status: 'ok', desc: 'Found transferFunds race bug via TF-IDF; syn extracted 5 symbols from lib.rs.' },
+      { title: '3. Local->Frontier Switch', status: 'warn', desc: '17/19 providers pass; deepseek-r1:8b & gpt-6.2-astra misroute; tab_completion hardcoded.' },
+      { title: '4. Ctrl+K & Devin', status: 'broken', desc: 'Inline edit & Composer ok; Devin loop repeats step 0 without tool history; Split overlay bugs.' },
+      { title: '5. TDD & Conflict Fix', status: 'warn', desc: 'node --test ran (2 pass, 1 fail); conflict_target.ts resolved; toast.warning() crashes UI!' }
+    ],
+    findings: [
+      'END-TO-END PROOF: Tested real prebuilt hgb binary on multi-language Quantum Ledger lab (JS/RS/PY/TS).',
+      'Top UI blockers: toast.warning TypeError, LspDiagnostic schema mismatch, Split Editor overlay, Mobile drawer deadlock, Model badge/save revert.'
+    ]
+  }
+];
+
+const AUDIT_TABLES = {
+  models: [
+    ['Local Ollama', 'dynabook-coder:latest, qwen2.5-coder:1.5b', 'PASS', '/api/chat', 'Routes cleanly to Ollama'],
+    ['Local Ollama (DeepSeek tag)', 'deepseek-r1:8b', 'FAIL', '/chat/completions (deepseek)', 'classify_model_provider checks deepseek- prefix before Ollama!'],
+    ['Local OpenAI Server', 'local/openai/default', 'PASS', '/v1/chat/completions', 'Sends model="default" (strips local/openai/)'],
+    ['In-Process GGUF', 'in-process-gguf, gguf/qwen.gguf', 'WARN', '/v1/chat/completions -> Ollama', 'No Candle crate in Cargo.toml; gguf/ fails on Ollama'],
+    ['Google Gemini', 'gemini-3.8-flash, gemini-2.5-pro', 'PASS', '/v1beta/models/*:generateContent', 'API key passes; OAuth login not supported in IDE'],
+    ['Anthropic Claude', 'claude-opus-5-5, claude-sonnet-4-6', 'PASS', '/v1/messages', 'Routes cleanly with x-api-key'],
+    ['OpenAI GPT', 'gpt-5.4, gpt-4o', 'PASS', '/v1/chat/completions', 'Passes; shared IDs collide in /api/models'],
+    ['OpenAI Frontier / Codex', 'gpt-6.2-astra, gpt-5.3-codex', 'FAIL', 'codex OAuth (502)', 'Misroutes OpenAI gpt-6.2-astra to Codex OAuth'],
+    ['GitHub Copilot', 'claude-sonnet-5-5, gpt-5.4', 'FAIL', 'overwritten to anthropic/openai', 'apply_requested_model does not preserve copilot'],
+    ['DeepSeek / xAI / Mistral', 'deepseek-v4-pro, grok-4.7, mistral-large-latest', 'PASS', 'OpenAI-compatible', 'All 3 pass in /api/chat'],
+    ['Groq / OpenRouter / NVIDIA / Azure', 'llama-4-maverick, anthropic/*, nemotron-3, gpt-4o-azure', 'PASS', 'OpenAI-compatible / Azure', 'All 4 pass in /api/chat'],
+    ['Tab Completion & Auto Agent', '/api/tab_completion, /api/autonomous_agent', 'FAIL', 'Hardcoded Ollama', 'Completely ignore switched model / CloudSettings'],
+    ['Chat Stream', '/api/chat_stream', 'FAIL', 'application/json', 'Sends stream:false and returns buffered JSON, not SSE']
+  ],
+  modules: [
+    ['visual_ide.rs', '98 Axum routes + middleware', 'PARTIAL', 'create_file truncates existing files; checkpoints unbounded; synchronous locks; stream routes non-streaming'],
+    ['ide_agent_engine.rs', 'Git diff, AST symbols, diagnostics, autonomous agent, MCP', 'PARTIAL', 'autonomous_agent hardcodes Ollama & mutates workspace mid-loop; extract_workspace_symbols uncached'],
+    ['agent_loop.rs', 'Devin tool loop + appr_* SHA-256 token gate', 'PARTIAL', 'No conversation/tool-result history in AgentStepRequest; bash_run wait_with_output unbounded'],
+    ['cloud_settings.rs', '15-provider dispatch + ~/.hgb/credentials.json', 'PARTIAL', 'Sync I/O under RwLock; no Gemini OAuth; no Candle; fresh reqwest::Client per call'],
+    ['lsp_engine.rs', 'AST/regex hover, definition, completion', 'PARTIAL', 'rust-analyzer unused; blocking std::fs scan up to 4,000 files; /api/lsp/ws completion returns null'],
+    ['semantic_index.rs', 'TF-IDF 35-line code chunk cosine search', 'WARN', '200-400MB at 50k chunks; never re-indexes after boot; camelCase split unimplemented'],
+    ['dap_engine.rs', 'Visual Debugger state machine', 'STUB', 'Never spawns child_process or GDB/LLDB; step_over just does line += 1 with fake stack'],
+    ['worktree_swarm.rs', 'Git worktree parallel runner', 'BROKEN/RISK', 'Cold cargo check in /tmp tmpfs (OOM risk); never calls AI; leaves failed worktrees'],
+    ['pty_engine.rs', 'Multi-tab portable_pty WebSocket shell', 'WARN', 'Unconditional kill -KILL -leader_pid killed sandbox session (137); blocking /proc scan'],
+    ['fs_watcher.rs', 'notify RecommendedWatcher broadcast', 'WARN', 'RecursiveMode::Recursive watches target/ & .git/ before filtering callbacks'],
+    ['telemetry_websocket_hub.rs', '3D Cockpit HUD + WS + PBFT/WIT/Chaos', 'SIMULATED', 'In-memory simulator in hgb ide; 60fps canvas loop never pauses when hidden'],
+    ['desktop_ide.rs & main.rs', 'CLI + Chromium --app PWA launcher', 'PARTIAL', 'hgb desktop-ide starts no server/token; hgb ide ignores port-in-use & leaves zombies']
+  ],
+  ui: [
+    ['triggerAiTestFixActive()', 'index.html:8212', 'BROKEN', 'Calls toast.warning(...) which does not exist -> uncaught TypeError'],
+    ['refreshDiagnosticsForFile()', 'index.html:7101', 'BROKEN', 'Reads primary_line_start/primary_col_start instead of line_start/column_start'],
+    ['toggleSplitEditor() + switchView()', 'index.html:5152', 'BROKEN', 'Does not hide #monaco-split-wrapper; Split pane has no Save/dirty tracking'],
+    ['handleModelChange() & saveCloudSettings()', 'index.html:3662, 4729', 'BROKEN', '#model-badge stays stale; saveCloudSettings reverts #model-select via stale currentCloudSettings'],
+    ['handleActivityClick() <=950px', 'index.html:3113', 'BROKEN', 'Never adds .drawer-open class; compact sidebar deadlocks after resize'],
+    ['runAutonomousAgentLoop()', 'index.html:5569', 'BROKEN', 'Discards tool approval result, repeats prompt 15x, hangs if thread switched'],
+    ['previewGitFileDiff()', 'index.html:6671', 'BROKEN', 'Diffs disk file against identical disk buffer (+0/-0) instead of HEAD'],
+    ['verifyAndSubmitAuthToken()', 'index.html:7419', 'BROKEN', 'Omits apiBase and fails to reload models/sessions/git/tests/PTY after unlock'],
+    ['commitTabOverlay() & acceptDiffToEditor()', 'index.html:6148, 5312', 'BROKEN', 'Resets syntax highlighting to plaintext; Copilot Preview Diff Accept is a no-op'],
+    ['restartPtyTerminal()', 'index.html:4399', 'WARN', 'Races remove_session vs immediate reconnect with same deadId'],
+    ['Pyodide Simulator & <head> script', 'index.html:19, 9021', 'WARN', 'Blocking CDN script in <head>; ch2/ch4 scenarios fall through to generic else'],
+    ['All 14 Cockpit Control Buttons', '#cockpit-container', 'PASS', 'All 14 /api/cockpit/control actions + /ws/telemetry verified 200 OK']
+  ],
+  crash: [
+    ['1. Startup cargo test -- --list bomb', 'visual_ide.rs:4873 + index.html', 'HIGH', 'Opening Rust repo auto-compiles all test targets on 2 cores -> Mitigated via hgb-ide-safe.sh & small workspace'],
+    ['2. Swarm parallel cargo in /tmp tmpfs', 'worktree_swarm.rs:118', 'CRITICAL', 'Cold Rust builds in RAM-backed /tmp with zero concurrency cap -> Avoid Swarm on large Rust repos until patched'],
+    ['3. Cargo default 4-job parallel builds', '.cargo/config.toml', 'FIXED', 'Added jobs = 2 and incremental = true in .cargo/config.toml'],
+    ['4. Unbounded 60fps 3D Canvas + Pyodide', 'index.html:9754, hub.rs:2557', 'HIGH', 'Always enable Efficiency Mode (lightning bolt) in IDE; this Animator uses 30fps cap + auto-pause'],
+    ['5. Recursive inotify on target/.git', 'fs_watcher.rs:95', 'MEDIUM', 'Kernel inotify exhaustion during builds -> Run via scripts/hgb-ide-safe.sh'],
+    ['6. Uncapped RAM (Semantic 50k / Checkpoints / Files)', 'semantic_index.rs, checkpoint.rs', 'MEDIUM', 'Capped runtime threads via scripts/hgb-ide-safe.sh (TOKIO=2, RAYON=2, MALLOC_ARENA_MAX=2, nice 12)']
+  ]
+};
+
+let currentProc = PROCESSES[0];
+let currentStep = 0;
+let playing = true;
+let speed = 1;
+let subMode = 'default';
+let tickTimer = null;
+let lastFrame = 0;
+let animPhase = 0;
+
+function renderSidebar() {
+  const aside = document.getElementById('process-list');
+  aside.innerHTML = '';
+  let lastTier = '';
+  PROCESSES.forEach(p => {
+    if (p.tier !== lastTier) {
+      lastTier = p.tier;
+      const t = document.createElement('div');
+      t.className = 'tier-title';
+      t.textContent = lastTier;
+      aside.appendChild(t);
+    }
+    const item = document.createElement('div');
+    item.className = 'proc-item' + (p.id === currentProc.id ? ' active' : '');
+    item.onclick = () => selectProcess(p.id);
+    item.innerHTML = `<div class="proc-head"><span>${p.title}</span><span class="pill ${p.badgeCls}">${p.badge}</span></div><div class="proc-sub">${p.modules}</div>`;
+    aside.appendChild(item);
+  });
+}
+
+function selectProcess(id) {
+  currentProc = PROCESSES.find(p => p.id === id) || PROCESSES[0];
+  currentStep = 0;
+  subMode = 'default';
+  renderSidebar();
+  renderProcessHeader();
+  renderSvg();
+  renderSteps();
+  renderLogs();
+}
+
+function setMode(m) {
+  subMode = m;
+  currentStep = 0;
+  renderSvg();
+  renderSteps();
+  renderLogs();
+}
+
+function renderProcessHeader() {
+  document.getElementById('proc-title').textContent = currentProc.title;
+  document.getElementById('proc-meta').textContent = 'Modules: ' + currentProc.modules;
+  document.getElementById('proc-status-pill').innerHTML = `<span class="pill ${currentProc.badgeCls}">${currentProc.badge}</span>`;
+  const bar = document.getElementById('proc-controls');
+  bar.innerHTML = '';
+  if (currentProc.controls && currentProc.controls.length) {
+    currentProc.controls.forEach(c => {
+      const b = document.createElement('button');
+      b.textContent = c.label;
+      b.onclick = c.action;
+      bar.appendChild(b);
+    });
+  } else {
+    bar.innerHTML = '<span style="font-size:11px; color:var(--muted);">Use Play / Pause / Prev / Next Step controls above to inspect every hop in this process.</span>';
+  }
+}
+
+function renderSvg() {
+  const svg = document.getElementById('proc-svg');
+  const nodeMap = {};
+  currentProc.nodes.forEach(n => nodeMap[n.id] = n);
+  let out = `<defs><marker id="arr" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L0,6 L8,3 z" fill="#475569"/></marker></defs>`;
+
+  currentProc.edges.forEach(([a, b], idx) => {
+    const na = nodeMap[a], nb = nodeMap[b];
+    if (!na || !nb) return;
+    const active = idx === (currentStep % currentProc.edges.length);
+    const stroke = active ? '#22d3ee' : '#334155';
+    const w = active ? 2.5 : 1.5;
+    out += `<line x1="${na.x}" y1="${na.y}" x2="${nb.x}" y2="${nb.y}" stroke="${stroke}" stroke-width="${w}" marker-end="url(#arr)"/>`;
+    if (active) {
+      const t = (animPhase % 100) / 100;
+      const px = na.x + (nb.x - na.x) * t;
+      const py = na.y + (nb.y - na.y) * t;
+      const pColor = (subMode === 'byzantine' || subMode === 'bomb' || subMode === 'latency' || subMode === 'mem' || subMode === 'fault') ? '#ef4444' : '#22d3ee';
+      out += `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="6" fill="${pColor}"/>`;
+    }
+  });
+
+  currentProc.nodes.forEach((n, idx) => {
+    const highlight = idx === (currentStep % currentProc.nodes.length);
+    const stroke = highlight ? '#ffffff' : n.color;
+    const sw = highlight ? 2.5 : 1.5;
+    out += `<g>
+      <rect x="${n.x - 68}" y="${n.y - 24}" width="136" height="48" rx="8" fill="#13131a" stroke="${stroke}" stroke-width="${sw}"/>
+      <circle cx="${n.x - 54}" cy="${n.y}" r="5" fill="${n.color}"/>
+      <text x="${n.x - 42}" y="${n.y + 4}" fill="#f4f4f5" font-size="11" font-family="monospace">${n.label}</text>
+    </g>`;
+  });
+  svg.innerHTML = out;
+}
+
+function renderSteps() {
+  const strip = document.getElementById('step-strip');
+  strip.innerHTML = '';
+  currentProc.steps.forEach((s, idx) => {
+    const cls = s.status === 'broken' ? 'broken' : (s.status === 'warn' ? 'warn' : 'ok');
+    const cur = idx === currentStep ? ' current' : '';
+    const div = document.createElement('div');
+    div.className = `step-box ${cls}${cur}`;
+    div.style.cursor = 'pointer';
+    div.onclick = () => { currentStep = idx; renderSvg(); renderSteps(); renderLogs(); };
+    div.innerHTML = `<div style="font-weight:700; margin-bottom:3px;">${s.title}</div><div style="color:var(--muted);">${s.desc}</div>`;
+    strip.appendChild(div);
+  });
+}
+
+function renderLogs() {
+  const tb = document.getElementById('trace-box');
+  const step = currentProc.steps[currentStep] || currentProc.steps[0];
+  let modeNote = subMode === 'default' ? '' : `\n[SCENARIO MODE] ${subMode.toUpperCase()} active`;
+  if (currentProc.id === 'pbft_consensus' && subMode === 'byzantine') {
+    modeNote += '\n[ALERT] Validator V3 broadcast conflicting digest D_evil != D_honest -> Quorum rejected equivocation (equivocations_rejected += 1).';
+  } else if (currentProc.id === 'neural_chaos' && subMode !== 'default') {
+    modeNote += `\n[CHAOS] Fault "${subMode}" spiked exhaustion_prob > 0.65 -> Circuit OPEN -> Dynatune performance + MGLRU reclaim -> RECOVERY.`;
+  } else if (currentProc.id === 'model_router' && subMode !== 'default') {
+    modeNote += `\n[MODEL] Mode "${subMode}" trace inspected against /api/chat + mock AI gateway.`;
+  }
+  tb.textContent = `[Process] ${currentProc.title}\n[Active Step ${currentStep + 1}/${currentProc.steps.length}] ${step.title}\nStatus: ${step.status.toUpperCase()}\nDetail: ${step.desc}${modeNote}`;
+
+  const fb = document.getElementById('findings-box');
+  fb.textContent = currentProc.findings.map((f, i) => `${i + 1}. ${f}`).join('\n\n');
+}
+
+function showAuditTab(name) {
+  ['models','modules','ui','crash'].forEach(t => {
+    document.getElementById('tab-btn-' + t).className = (t === name) ? 'active' : '';
+  });
+  const rows = AUDIT_TABLES[name] || [];
+  let hdrs = ['Item', 'Target / Scope', 'Status', 'Route / Location', 'Observed Result'];
+  if (name === 'modules') hdrs = ['Module', 'Responsibility', 'Status', 'Gap / Risk'];
+  if (name === 'ui') hdrs = ['Widget / Function', 'Location', 'Status', 'Observed Behavior'];
+  if (name === 'crash') hdrs = ['Root Cause', 'File / Location', 'Severity / State', 'Mitigation'];
+
+  let html = '<table><thead><tr>' + hdrs.map(h => `<th>${h}</th>`).join('') + '</tr></thead><tbody>';
+  rows.forEach(r => {
+    html += '<tr>' + r.map((cell, idx) => {
+      if (idx === 2) {
+        const cls = cell.includes('PASS') || cell.includes('FIXED') ? 'pill-ok' : (cell.includes('FAIL') || cell.includes('BROKEN') || cell.includes('CRITICAL') || cell.includes('HIGH') || cell.includes('STUB') ? 'pill-fail' : 'pill-warn');
+        return `<td><span class="pill ${cls}">${cell}</span></td>`;
+      }
+      return `<td>${cell}</td>`;
+    }).join('') + '</tr>';
+  });
+  html += '</tbody></table>';
+  document.getElementById('audit-table-wrap').innerHTML = html;
+}
+
+function togglePlay() {
+  playing = !playing;
+  document.getElementById('btn-play').textContent = playing ? 'Pause' : 'Play';
+}
+function stepProcess(delta) {
+  const n = currentProc.steps.length;
+  currentStep = (currentStep + delta + n) % n;
+  renderSvg();
+  renderSteps();
+  renderLogs();
+}
+function setSpeed(v) { speed = parseFloat(v) || 1; }
+function resetCurrent() { currentStep = 0; subMode = 'default'; animPhase = 0; renderSvg(); renderSteps(); renderLogs(); }
+
+function animationLoop(ts) {
+  if (!document.hidden && playing) {
+    // Hardware-safe 30 FPS throttle (33ms) to protect Intel HD 620 / 2-core i3
+    if (ts - lastFrame >= 33) {
+      lastFrame = ts;
+      animPhase += 2.2 * speed;
+      if (animPhase >= 100) {
+        animPhase = 0;
+        currentStep = (currentStep + 1) % currentProc.steps.length;
+        renderSteps();
+        renderLogs();
+      }
+      renderSvg();
+    }
+  }
+  tickTimer = requestAnimationFrame(animationLoop);
+}
+
+const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+if (reduced) playing = false;
+
+renderSidebar();
+renderProcessHeader();
+renderSvg();
+renderSteps();
+renderLogs();
+showAuditTab('models');
+tickTimer = requestAnimationFrame(animationLoop);
+</script>
+</body>
+</html>

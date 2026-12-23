@@ -31,6 +31,10 @@ impl WorkspaceFsWatcher {
     }
 
     pub fn start_watching(&mut self) -> Result<(), String> {
+        if self._watcher.is_some() {
+            return Ok(());
+        }
+
         let tx = self.sender.clone();
         let root = self.workspace_root.clone();
 
@@ -97,9 +101,71 @@ impl WorkspaceFsWatcher {
         )
         .map_err(|e| format!("Failed to create filesystem watcher: {}", e))?;
 
-        watcher
-            .watch(&self.workspace_root, RecursiveMode::Recursive)
-            .map_err(|e| format!("Failed to watch directory {}: {}", self.workspace_root.display(), e))?;
+        // Walk and watch non-recursively while skipping heavy/ignored trees (target, node_modules, .git, caches)
+        // so inotify watch limits and RAM stay tiny on low-memory laptops.
+        const MAX_WATCHED_DIRS: usize = 2048;
+        let mut queue = std::collections::VecDeque::new();
+        let mut watched_count = 0usize;
+        let canon_root = std::fs::canonicalize(&self.workspace_root)
+            .unwrap_or_else(|_| self.workspace_root.clone());
+        let mut seen_dirs = std::collections::HashSet::new();
+        seen_dirs.insert(canon_root);
+        queue.push_back(self.workspace_root.clone());
+
+        while let Some(dir) = queue.pop_front() {
+            if watched_count >= MAX_WATCHED_DIRS {
+                break;
+            }
+            if watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
+                watched_count += 1;
+            } else if dir == self.workspace_root {
+                return Err(format!("Failed to watch directory {}", self.workspace_root.display()));
+            }
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let Ok(ft) = entry.file_type() else { continue };
+                    if ft.is_symlink() || !ft.is_dir() {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if matches!(
+                        name,
+                        ".git"
+                            | "target"
+                            | "node_modules"
+                            | ".bun"
+                            | ".cache"
+                            | ".cargo"
+                            | ".rustup"
+                            | ".npm"
+                            | ".gemini"
+                            | ".local"
+                            | ".config"
+                            | ".vscode"
+                            | ".idea"
+                            | ".turbo"
+                            | ".next"
+                            | ".nuxt"
+                            | "venv"
+                            | ".venv"
+                            | "__pycache__"
+                            | ".hgb"
+                            | ".hgb_swarm"
+                            | ".hgb_snapshots"
+                            | "dist"
+                            | "build"
+                    ) {
+                        continue;
+                    }
+                    if let Ok(canon) = std::fs::canonicalize(&path) {
+                        if seen_dirs.insert(canon) {
+                            queue.push_back(path);
+                        }
+                    }
+                }
+            }
+        }
 
         self._watcher = Some(watcher);
         Ok(())

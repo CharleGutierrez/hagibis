@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-pub const DEFAULT_MAX_CHUNKS: usize = 50_000;
+pub const DEFAULT_MAX_CHUNKS: usize = 12_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeChunk {
@@ -52,6 +52,13 @@ impl SemanticCodebaseIndex {
 
     /// Recursively indexes source code files in the workspace (lean-tuned for 8GB RAM / dual-core i3)
     pub async fn index_workspace(&self) -> usize {
+        // Release previous index memory before rebuilding to avoid doubling peak RSS on 8GB laptops
+        {
+            let mut write_guard = self.chunks.write().await;
+            write_guard.clear();
+            write_guard.shrink_to_fit();
+        }
+
         let mut all_chunks = Vec::new();
         let mut dirs = vec![self.workspace_root.clone()];
         let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
@@ -61,6 +68,7 @@ impl SemanticCodebaseIndex {
         visited_dirs.insert(canon_root.clone());
 
         let mut file_count = 0usize;
+        let mut step_count = 0usize;
 
         while let Some(current_dir) = dirs.pop() {
             if all_chunks.len() >= self.max_chunks {
@@ -68,6 +76,10 @@ impl SemanticCodebaseIndex {
             }
             if let Ok(entries) = std::fs::read_dir(&current_dir) {
                 for entry in entries.flatten() {
+                    step_count += 1;
+                    if step_count % 50 == 0 {
+                        tokio::task::yield_now().await;
+                    }
                     let path = entry.path();
                     let file_type = match entry.file_type() {
                         Ok(ft) => ft,
@@ -81,7 +93,20 @@ impl SemanticCodebaseIndex {
 
                     if file_type.is_dir() {
                         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                        if name != "target" && name != ".git" && name != "node_modules" && !name.starts_with('.') {
+                        if !matches!(
+                            name,
+                            "target"
+                                | ".git"
+                                | "node_modules"
+                                | "dist"
+                                | "build"
+                                | "venv"
+                                | ".venv"
+                                | "__pycache__"
+                                | "coverage"
+                                | "vendor"
+                        ) && !name.starts_with('.')
+                        {
                             if let Ok(canon_path) = std::fs::canonicalize(&path) {
                                 if canon_path.starts_with(&canon_root) && visited_dirs.insert(canon_path) {
                                     dirs.push(path);
@@ -238,11 +263,30 @@ fn tokenize_and_weight(text: &str) -> HashMap<String, f32> {
         if lower.len() >= 2 && !is_stopword(&lower) {
             *counts.entry(lower.clone()).or_insert(0.0) += 1.0;
 
-            // Split camelCase and snake_case tokens
+            // Split snake_case and camelCase sub-tokens
             for part in raw_word.split('_') {
                 let part_lower = part.to_lowercase();
                 if part_lower.len() >= 2 && !is_stopword(&part_lower) && part_lower != lower {
                     *counts.entry(part_lower).or_insert(0.0) += 0.8;
+                }
+                let mut camel_buf = String::new();
+                let mut prev_lower = false;
+                for ch in part.chars() {
+                    if ch.is_uppercase() && prev_lower && camel_buf.len() >= 2 {
+                        let sub = camel_buf.to_lowercase();
+                        if !is_stopword(&sub) && sub != lower {
+                            *counts.entry(sub).or_insert(0.0) += 0.7;
+                        }
+                        camel_buf.clear();
+                    }
+                    prev_lower = ch.is_lowercase() || ch.is_ascii_digit();
+                    camel_buf.push(ch);
+                }
+                if camel_buf.len() >= 2 {
+                    let sub = camel_buf.to_lowercase();
+                    if !is_stopword(&sub) && sub != lower {
+                        *counts.entry(sub).or_insert(0.0) += 0.7;
+                    }
                 }
             }
         }

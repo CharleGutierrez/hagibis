@@ -1472,13 +1472,6 @@ impl TelemetryWebSocketHub {
     pub fn pwa_cockpit_routes(self: Arc<Self>) -> Router {
         Router::new()
             .route("/cockpit", get(|| async { Html(COCKPIT_PWA_HTML) }))
-            .merge(self.pwa_cockpit_wasm_base_routes())
-    }
-
-    /// Build the Axum router for telemetry WebSocket, HTTP cockpit control/state, and Zero-Install PWA UI
-    pub fn router(self: Arc<Self>) -> Router {
-        self.clone()
-            .pwa_cockpit_routes()
             .layer(axum::middleware::from_fn_with_state(
                 self.clone(),
                 Self::auth_middleware,
@@ -1487,6 +1480,12 @@ impl TelemetryWebSocketHub {
                 self.clone(),
                 Self::cors_middleware,
             ))
+            .merge(self.pwa_cockpit_wasm_base_routes())
+    }
+
+    /// Build the Axum router for telemetry WebSocket, HTTP cockpit control/state, and Zero-Install PWA UI
+    pub fn router(self: Arc<Self>) -> Router {
+        self.pwa_cockpit_routes()
     }
 
     async fn cors_middleware(
@@ -2600,7 +2599,24 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
       return { sx: w / 2 + x1 * scale, sy: h / 2 + y2 * scale, z: z2, scale };
     }
 
+    let last3dDrawMs = 0;
+    const reducedMotionQuery = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+    function schedule3dFrame() {
+      if (document.hidden || (reducedMotionQuery && reducedMotionQuery.matches)) return;
+      requestAnimationFrame(draw3dFrame);
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) schedule3dFrame();
+    });
+
     function draw3dFrame(t) {
+      if (document.hidden || (reducedMotionQuery && reducedMotionQuery.matches)) return;
+      const now = t || performance.now();
+      if (now - last3dDrawMs < 33) {
+        requestAnimationFrame(draw3dFrame);
+        return;
+      }
+      last3dDrawMs = now;
       const rect = canvas3d.getBoundingClientRect();
       if (rect.width > 0 && (canvas3d.width !== Math.floor(rect.width) || canvas3d.height !== Math.floor(rect.height))) {
         canvas3d.width = Math.floor(rect.width);
@@ -2659,14 +2675,16 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
       });
 
       if (!isDragging) camYaw += 0.0022;
-      requestAnimationFrame(draw3dFrame);
+      schedule3dFrame();
     }
 
     function drawTimeSeries() {
       const rect = canvasTs.getBoundingClientRect();
-      if (rect.width > 0) {
-        canvasTs.width = Math.floor(rect.width);
-        canvasTs.height = Math.floor(rect.height);
+      const targetW = Math.floor(rect.width);
+      const targetH = Math.floor(rect.height);
+      if (targetW > 0 && (canvasTs.width !== targetW || canvasTs.height !== targetH)) {
+        canvasTs.width = targetW;
+        canvasTs.height = targetH;
       }
       const w = canvasTs.width || 420, h = canvasTs.height || 210;
       ctxTs.clearRect(0, 0, w, h);
@@ -2846,7 +2864,7 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
     refreshState();
     connectWebSocket(false);
     drawTimeSeries();
-    requestAnimationFrame(draw3dFrame);
+    draw3dFrame(0);
   </script>
 </body>
 </html>

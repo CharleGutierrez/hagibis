@@ -175,12 +175,15 @@ impl IdeAgentEngine {
     pub async fn extract_workspace_symbols(root: &Path) -> Result<Vec<WorkspaceSymbol>, String> {
         let mut symbols = Vec::new();
 
-        async fn scan_dir(dir: &Path, root_base: &Path, out: &mut Vec<WorkspaceSymbol>) -> Result<(), std::io::Error> {
+        async fn scan_dir(dir: &Path, root_base: &Path, out: &mut Vec<WorkspaceSymbol>, depth: usize) -> Result<(), std::io::Error> {
+            if depth > 8 || out.len() >= 10_000 {
+                return Ok(());
+            }
             let mut entries = fs::read_dir(dir).await?;
             while let Some(entry) = entries.next_entry().await? {
                 let p = entry.path();
                 let name = entry.file_name().to_string_lossy().to_string();
-                if name == "target" || name == ".git" || name == ".hgb" || name == "node_modules" {
+                if matches!(name.as_str(), "target" | ".git" | ".hgb" | "node_modules" | "dist" | "build" | "venv" | ".venv" | "__pycache__") {
                     continue;
                 }
                 let ft = entry.file_type().await?;
@@ -188,9 +191,17 @@ impl IdeAgentEngine {
                     continue;
                 }
                 if ft.is_dir() {
-                    Box::pin(scan_dir(&p, root_base, out)).await?;
+                    Box::pin(scan_dir(&p, root_base, out, depth + 1)).await?;
                 } else {
                     let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                    if !matches!(ext, "rs" | "zig" | "js" | "ts") {
+                        continue;
+                    }
+                    if let Ok(meta) = entry.metadata().await {
+                        if meta.len() > 512 * 1024 {
+                            continue;
+                        }
+                    }
                     if let Ok(content) = fs::read_to_string(&p).await {
                         let rel_path = p.strip_prefix(root_base).unwrap_or(&p).to_string_lossy().to_string();
 
@@ -289,7 +300,7 @@ impl IdeAgentEngine {
             Ok(())
         }
 
-        let _ = scan_dir(root, root, &mut symbols).await;
+        let _ = scan_dir(root, root, &mut symbols, 0).await;
         symbols.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(symbols)
     }
@@ -367,6 +378,19 @@ impl IdeAgentEngine {
         max_iters: usize,
         root: &Path,
     ) -> Result<AgentExecutionReport, String> {
+        Self::run_autonomous_agent_with_cloud(task, files, verify_cmd, max_iters, root, None).await
+    }
+
+    /// Autonomous Agent Loop honoring CloudSettings (local Ollama through Frontier cloud providers)
+    pub async fn run_autonomous_agent_with_cloud(
+        task: &str,
+        files: Vec<String>,
+        verify_cmd: Option<String>,
+        max_iters: usize,
+        root: &Path,
+        cloud_opt: Option<&crate::cloud_settings::CloudSettings>,
+    ) -> Result<AgentExecutionReport, String> {
+        let max_iters = max_iters.clamp(1, 10);
         let client = reqwest::Client::new();
         let cmd = verify_cmd.unwrap_or_else(|| "cargo check".to_string());
         let mut steps = Vec::new();
@@ -476,10 +500,13 @@ impl IdeAgentEngine {
                 status: "planning".to_string(),
             });
 
-            // For each target file, synthesize code with local Ollama (honoring HGB_OLLAMA_URL)
-            let ollama_base = std::env::var("HGB_OLLAMA_URL")
-                .ok()
+            // For each target file, synthesize code using configured CloudSettings (or local Ollama fallback)
+            let ollama_base = cloud_opt
+                .and_then(|c| c.ollama_base_url.as_deref())
+                .map(str::trim)
                 .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                .map(String::from)
+                .or_else(|| std::env::var("HGB_OLLAMA_URL").ok().filter(|u| u.starts_with("http://") || u.starts_with("https://")))
                 .unwrap_or_else(|| "http://127.0.0.1:11434".to_string());
             let ollama_gen_url = format!("{}/api/generate", ollama_base.trim_end_matches('/'));
             for (idx, plan) in current_plans.iter_mut().enumerate() {
@@ -488,22 +515,40 @@ impl IdeAgentEngine {
                     prompt, plan.path, plan.original_content
                 );
 
-                let ollama_req = serde_json::json!({
-                    "model": "dynabook-coder:latest",
-                    "prompt": file_prompt,
-                    "stream": false
-                });
-
                 let mut code = String::new();
-                if let Ok(resp) = client.post(&ollama_gen_url)
-                    .json(&ollama_req)
-                    .timeout(std::time::Duration::from_secs(30))
-                    .send()
-                    .await
-                {
-                    if let Ok(json) = resp.json::<serde_json::Value>().await {
-                        if let Some(text) = json.get("response").and_then(|v| v.as_str()) {
-                            code = text.to_string();
+                if let Some(cloud) = cloud_opt {
+                    let msgs = vec![crate::cloud_settings::ChatMessageItem {
+                        role: "user".to_string(),
+                        content: file_prompt.clone(),
+                    }];
+                    if let Ok(resp_txt) = cloud
+                        .dispatch_chat(&msgs, Some("You are an autonomous code repair engine. Return ONLY replacement code in a single ``` fenced block."))
+                        .await
+                    {
+                        code = resp_txt;
+                    }
+                }
+
+                if code.is_empty() {
+                    let ollama_model = cloud_opt
+                        .map(|c| c.active_model.as_str())
+                        .filter(|m| !m.trim().is_empty())
+                        .unwrap_or("dynabook-coder:latest");
+                    let ollama_req = serde_json::json!({
+                        "model": ollama_model,
+                        "prompt": file_prompt,
+                        "stream": false
+                    });
+                    if let Ok(resp) = client.post(&ollama_gen_url)
+                        .json(&ollama_req)
+                        .timeout(std::time::Duration::from_secs(30))
+                        .send()
+                        .await
+                    {
+                        if let Ok(json) = resp.json::<serde_json::Value>().await {
+                            if let Some(text) = json.get("response").and_then(|v| v.as_str()) {
+                                code = text.to_string();
+                            }
                         }
                     }
                 }
@@ -782,7 +827,10 @@ impl IdeAgentEngine {
                         }
                     }
                 } else {
-                    collected_ref.lock().await.push(line);
+                    let mut guard = collected_ref.lock().await;
+                    if guard.len() < 500 {
+                        guard.push(line);
+                    }
                 }
             }
             Err("EOF reached without valid tool response".to_string())

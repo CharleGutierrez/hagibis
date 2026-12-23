@@ -707,7 +707,14 @@ const COCKPIT_HTML: &str = r#"<!DOCTYPE html>
           data.cpu_frequencies_mhz.forEach((f, idx) => {
             const pill = document.createElement('div');
             pill.className = 'core-pill';
-            pill.innerHTML = `<div class="core-label">Core ${idx}</div><div class="core-freq">${f} MHz</div>`;
+            const lbl = document.createElement('div');
+            lbl.className = 'core-label';
+            lbl.textContent = 'Core ' + idx;
+            const frq = document.createElement('div');
+            frq.className = 'core-freq';
+            frq.textContent = f + ' MHz';
+            pill.appendChild(lbl);
+            pill.appendChild(frq);
             coreContainer.appendChild(pill);
           });
         }
@@ -750,15 +757,35 @@ const COCKPIT_HTML: &str = r#"<!DOCTYPE html>
           tbody.innerHTML = '';
           data.recent_mcp_invocations.forEach(inv => {
             const tr = document.createElement('tr');
-            const isOk = inv.status.toLowerCase() === 'success' || inv.status.toLowerCase() === 'ok';
+            const statusText = String(inv.status || '');
+            const isOk = statusText.toLowerCase() === 'success' || statusText.toLowerCase() === 'ok';
             const badgeClass = isOk ? 'status-ok' : 'status-err';
-            tr.innerHTML = `
-              <td style="color: var(--accent);">${inv.tool_name}</td>
-              <td><span class="status-badge ${badgeClass}">${inv.status}</span></td>
-              <td>${inv.duration_ms.toFixed(1)} ms</td>
-              <td>${inv.fuel_consumed} fuel</td>
-              <td style="color: var(--text-muted);">${new Date(inv.timestamp_epoch_ms).toLocaleTimeString()}</td>
-            `;
+
+            const tdTool = document.createElement('td');
+            tdTool.style.color = 'var(--accent)';
+            tdTool.textContent = String(inv.tool_name || '');
+
+            const tdStatus = document.createElement('td');
+            const badge = document.createElement('span');
+            badge.className = 'status-badge ' + badgeClass;
+            badge.textContent = statusText;
+            tdStatus.appendChild(badge);
+
+            const tdDur = document.createElement('td');
+            tdDur.textContent = Number(inv.duration_ms || 0).toFixed(1) + ' ms';
+
+            const tdFuel = document.createElement('td');
+            tdFuel.textContent = String(inv.fuel_consumed ?? 0) + ' fuel';
+
+            const tdTs = document.createElement('td');
+            tdTs.style.color = 'var(--text-muted)';
+            tdTs.textContent = new Date(inv.timestamp_epoch_ms).toLocaleTimeString();
+
+            tr.appendChild(tdTool);
+            tr.appendChild(tdStatus);
+            tr.appendChild(tdDur);
+            tr.appendChild(tdFuel);
+            tr.appendChild(tdTs);
             tbody.appendChild(tr);
           });
         }

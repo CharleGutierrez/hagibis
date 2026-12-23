@@ -300,6 +300,9 @@ impl DapEngine {
             session.current_line = Some(bp.line);
             session.stop_reason = Some("breakpoint".to_string());
             session.state = DapExecutionState::Stopped;
+            if let Some(top_frame) = session.frames.first_mut() {
+                top_frame.line = bp.line;
+            }
         } else {
             session.state = DapExecutionState::Exited;
             session.current_line = None;
