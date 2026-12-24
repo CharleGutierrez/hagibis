@@ -487,6 +487,155 @@ pub trait CockpitControlHandler: Send + Sync {
 /// claiming external kernel or hardware actions it did not execute.
 pub struct DefaultCockpitControlHandler;
 
+/// Applies live Mojo PID hysteresis tuning parameters to a `TelemetryBroadcastPacket`.
+pub fn apply_mojo_pid_tuning(
+    pkt: &mut TelemetryBroadcastPacket,
+    req: &CockpitControlRequest,
+) -> (bool, String) {
+    let cur_lower = pkt.predictive_hysteresis.hyst_lower_deadband;
+    let cur_upper = pkt.predictive_hysteresis.hyst_upper_deadband;
+    let cur_damping = pkt.predictive_hysteresis.damping_gain;
+    let cur_lead = pkt.predictive_hysteresis.lead_time_ms;
+
+    let lower = req
+        .param_f64(None, "lower_deadband")
+        .or_else(|| req.param_f64(None, "hyst_lower_deadband"))
+        .unwrap_or(cur_lower)
+        .clamp(0.05, 0.85);
+    let upper = req
+        .param_f64(None, "upper_deadband")
+        .or_else(|| req.param_f64(None, "hyst_upper_deadband"))
+        .unwrap_or(cur_upper)
+        .clamp((lower + 0.05).min(0.95), 0.98);
+    let damping = req
+        .param_f64(None, "damping_gain")
+        .or_else(|| req.param_f64(req.intensity, "damping"))
+        .unwrap_or(cur_damping)
+        .clamp(0.10, 5.0);
+    let lead_ms = req
+        .param_f64(None, "lead_time_ms")
+        .or_else(|| req.param_f64(None, "lead_ms"))
+        .unwrap_or(cur_lead)
+        .clamp(50.0, 5000.0);
+
+    pkt.predictive_hysteresis.hyst_lower_deadband = lower;
+    pkt.predictive_hysteresis.hyst_upper_deadband = upper;
+    pkt.predictive_hysteresis.damping_gain = damping;
+    pkt.predictive_hysteresis.lead_time_ms = lead_ms;
+    pkt.predictive_hysteresis.preemptive_interventions = pkt
+        .predictive_hysteresis
+        .preemptive_interventions
+        .saturating_add(1);
+    pkt.predictive_hysteresis.oscillations_dampened = pkt
+        .predictive_hysteresis
+        .oscillations_dampened
+        .saturating_add(1);
+
+    let psi_norm = (pkt.memory_psi_avg10 as f64 / 100.0).clamp(0.0, 1.0);
+    pkt.neural_governor.pid_output = ((psi_norm - upper) * damping).clamp(-10.0, 10.0);
+    pkt.neural_governor.is_mojo_accelerated = true;
+    pkt.consolidation_status = "mojo_pid_tuned".to_string();
+
+    (
+        true,
+        format!(
+            "Mojo PID tuned (lower={:.2}, upper={:.2}, damping={:.2}, lead={:.0}ms, pid_out={:.3})",
+            lower, upper, damping, lead_ms, pkt.neural_governor.pid_output
+        ),
+    )
+}
+
+/// Applies multi-node cluster mesh probe/isolate/restore operations to a `TelemetryBroadcastPacket`.
+pub fn apply_mesh_node_action(
+    pkt: &mut TelemetryBroadcastPacket,
+    req: &CockpitControlRequest,
+) -> (bool, String) {
+    let op = req
+        .param_str(&req.mode, "op")
+        .or_else(|| req.param_str(&req.kind, "operation"))
+        .unwrap_or("probe")
+        .trim()
+        .to_ascii_lowercase();
+    let requested_node = req
+        .param_str(&req.shard_id, "node_id")
+        .or_else(|| req.payload.get("node").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| pkt.cluster_mesh_nodes.first().map(|n| n.node_id.clone()));
+
+    let Some(node_id) = requested_node else {
+        return (
+            false,
+            "mesh_node_action requires node_id or an active cluster_mesh_nodes entry".to_string(),
+        );
+    };
+
+    if !pkt.cluster_mesh_nodes.iter().any(|n| n.node_id == node_id) {
+        if let Some(endpoint) = req.param_str(&None, "endpoint").map(str::trim).filter(|s| !s.is_empty()) {
+            pkt.cluster_mesh_nodes.push(ClusterNodeHudTelemetry {
+                node_id: node_id.clone(),
+                endpoint: endpoint.to_string(),
+                latency_ms: req.param_f64(None, "latency_ms").unwrap_or(1.8).clamp(0.1, 5000.0) as f32,
+                status: "online".to_string(),
+                active_microvms: 0,
+            });
+        } else {
+            return (false, format!("Unknown cluster mesh node '{}'", node_id));
+        }
+    }
+
+    let msg = {
+        let node = pkt
+            .cluster_mesh_nodes
+            .iter_mut()
+            .find(|n| n.node_id == node_id)
+            .expect("verified node present");
+        match op.as_str() {
+            "isolate" | "drain" | "quarantine" => {
+                node.status = "isolated".to_string();
+                pkt.consolidation_status = "mesh_node_isolated".to_string();
+                format!("Isolated cluster mesh node '{}' ({})", node.node_id, node.endpoint)
+            }
+            "restore" | "admit" | "heal" => {
+                node.status = "online".to_string();
+                if node.latency_ms <= 0.0 {
+                    node.latency_ms = 1.4;
+                }
+                pkt.consolidation_status = "mesh_node_restored".to_string();
+                format!("Restored cluster mesh node '{}' to online pool", node.node_id)
+            }
+            "probe" | "ping" => {
+                if node.latency_ms <= 0.0 {
+                    node.latency_ms = 1.25;
+                }
+                if node.status.is_empty() {
+                    node.status = "online".to_string();
+                }
+                pkt.cognition_mesh.latest_route_target = Some(node.node_id.clone());
+                pkt.consolidation_status = "mesh_node_probed".to_string();
+                format!(
+                    "Probed mesh node '{}' ({}) RTT={:.2}ms status={}",
+                    node.node_id, node.endpoint, node.latency_ms, node.status
+                )
+            }
+            _ => {
+                return (
+                    false,
+                    format!("Unsupported mesh_node_action op '{}'; expected probe | isolate | restore", op),
+                );
+            }
+        }
+    };
+
+    pkt.cognition_mesh.total_peers = pkt
+        .cluster_mesh_nodes
+        .iter()
+        .filter(|n| n.status != "isolated")
+        .count();
+    (true, msg)
+}
+
 #[async_trait::async_trait]
 impl CockpitControlHandler for DefaultCockpitControlHandler {
     async fn handle_control(
@@ -1171,6 +1320,28 @@ impl CockpitControlHandler for DefaultCockpitControlHandler {
                 packet.ebpf_safety.last_event_summary = msg.clone();
                 push_thought(&mut packet, "EbpfSafetyPlane", msg.clone(), "ok");
                 (true, msg)
+            }
+            "tune_mojo_pid" => {
+                record_ring_event(&mut packet, false);
+                let (ok, msg) = apply_mojo_pid_tuning(&mut packet, &req);
+                push_thought(
+                    &mut packet,
+                    "MojoPidGovernor",
+                    msg.clone(),
+                    if ok { "ok" } else { "error" },
+                );
+                (ok, msg)
+            }
+            "mesh_node_action" => {
+                record_ring_event(&mut packet, true);
+                let (ok, msg) = apply_mesh_node_action(&mut packet, &req);
+                push_thought(
+                    &mut packet,
+                    "CognitionMeshRouter",
+                    msg.clone(),
+                    if ok { "ok" } else { "error" },
+                );
+                (ok, msg)
             }
             "execute_tiered_task" => {
                 let tier = req

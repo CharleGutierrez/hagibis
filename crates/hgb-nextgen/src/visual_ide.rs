@@ -673,6 +673,7 @@ impl VisualIdeServer {
             .route("/api/checkpoints/create", post(Self::handle_create_checkpoint))
             .route("/api/rollback", post(Self::handle_rollback_with_state))
             .route("/api/models", get(Self::handle_get_models))
+            .route("/api/model/select", post(Self::handle_model_select))
             .route("/api/session/load", get(Self::handle_load_session))
             .route("/api/session/save", post(Self::handle_save_session))
             .route("/api/chat_sessions", get(Self::handle_get_chat_sessions))
@@ -752,6 +753,9 @@ impl VisualIdeServer {
             .route("/api/otel/correlated", get(Self::handle_otel_correlated))
             .route("/api/ebpf/status", get(Self::handle_ebpf_status))
             .route("/api/ebpf/policy", post(Self::handle_ebpf_policy_update))
+            .route("/api/ide/telemetry_ingest", post(Self::handle_ide_telemetry_ingest))
+            .route("/api/ide/rca", post(Self::handle_ide_autonomous_rca))
+            .route("/api/ide/mcp_bridge_call", post(Self::handle_ide_mcp_bridge_call))
             .route("/api/plugins/wasm", get(Self::handle_plugins_wasm_list))
             .route("/api/plugins/wasm/reload", post(Self::handle_plugins_wasm_reload))
             .route("/api/plugins/wasm/exec", post(Self::handle_plugins_wasm_exec))
@@ -1532,6 +1536,36 @@ impl VisualIdeServer {
         }
     }
 
+    fn normalize_ollama_model_name(raw_model: &str) -> &str {
+        let trimmed = raw_model.trim();
+        if trimmed.is_empty() || trimmed == "in-process-gguf" {
+            return "qwen2.5-coder:1.5b";
+        }
+        if let Some(rest) = trimmed.strip_prefix("ollama/") {
+            return rest;
+        }
+        if let Some(rest) = trimmed.strip_prefix("gguf/") {
+            return rest.strip_suffix(".gguf").unwrap_or(rest);
+        }
+        trimmed
+    }
+
+    /// Prevents IDE-spawned compiler/test subprocesses from causing OOM or thermal restarts on 8GB dual-core hosts.
+    fn apply_low_ram_spawn_env(cmd: &mut tokio::process::Command) {
+        if std::env::var_os("CARGO_BUILD_JOBS").is_none() {
+            cmd.env("CARGO_BUILD_JOBS", "1");
+        }
+        if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+            cmd.env("RAYON_NUM_THREADS", "1");
+        }
+        if std::env::var_os("OMP_NUM_THREADS").is_none() {
+            cmd.env("OMP_NUM_THREADS", "1");
+        }
+        if std::env::var_os("OPENBLAS_NUM_THREADS").is_none() {
+            cmd.env("OPENBLAS_NUM_THREADS", "1");
+        }
+    }
+
     fn apply_requested_model(cloud: &mut crate::cloud_settings::CloudSettings, req_model: Option<&str>) {
         let Some(req_model) = req_model.map(str::trim).filter(|m| !m.is_empty()) else {
             return;
@@ -1628,21 +1662,9 @@ impl VisualIdeServer {
                         .build()
                         .unwrap_or_default()
                 });
-                let fallback_model = {
-                    let raw = payload
-                        .model
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|m| !m.is_empty())
-                        .unwrap_or("qwen2.5-coder:1.5b");
-                    if raw == "in-process-gguf" {
-                        "qwen2.5-coder:1.5b"
-                    } else if let Some(rest) = raw.strip_prefix("ollama/") {
-                        rest
-                    } else {
-                        raw
-                    }
-                };
+                let fallback_model = Self::normalize_ollama_model_name(
+                    payload.model.as_deref().unwrap_or(&cloud.active_model),
+                );
                 let fallback_req = serde_json::json!({
                     "model": fallback_model,
                     "prompt": format!("Task: {}\nProvide direct, surgical code corrections.", payload.prompt),
@@ -1862,6 +1884,7 @@ impl VisualIdeServer {
         };
 
         let mut cmd = tokio::process::Command::new("bash");
+        Self::apply_low_ram_spawn_env(&mut cmd);
         cmd.arg("-c")
             .arg(&payload.command)
             .current_dir(&dir)
@@ -1984,14 +2007,7 @@ impl VisualIdeServer {
         if replacement.is_empty() {
             let ollama_base = resolved_ollama_base(&cloud);
             let client = reqwest::Client::new();
-            let raw_m = cloud.active_model.trim();
-            let fb_model = if raw_m.is_empty() || raw_m == "in-process-gguf" {
-                "qwen2.5-coder:1.5b"
-            } else if let Some(rest) = raw_m.strip_prefix("ollama/") {
-                rest
-            } else {
-                raw_m
-            };
+            let fb_model = Self::normalize_ollama_model_name(&cloud.active_model);
             let ollama_req = serde_json::json!({
                 "model": fb_model,
                 "prompt": prompt,
@@ -2081,16 +2097,7 @@ impl VisualIdeServer {
             };
 
             if modif.is_empty() {
-                let fb_model = {
-                    let raw_m = active_model.trim();
-                    if raw_m.is_empty() || raw_m == "in-process-gguf" {
-                        "qwen2.5-coder:1.5b"
-                    } else if let Some(rest) = raw_m.strip_prefix("ollama/") {
-                        rest
-                    } else {
-                        raw_m
-                    }
-                };
+                let fb_model = Self::normalize_ollama_model_name(&active_model);
                 let fb_req = serde_json::json!({
                     "model": fb_model,
                     "prompt": file_prompt,
@@ -2173,9 +2180,9 @@ impl VisualIdeServer {
                 .build()
                 .unwrap_or_default()
         });
-        let ollama_model = active_model.strip_prefix("ollama/").unwrap_or(&active_model);
+        let ollama_model = Self::normalize_ollama_model_name(&active_model);
         let ollama_req = serde_json::json!({
-            "model": if ollama_model.is_empty() || ollama_model == "in-process-gguf" { "qwen2.5-coder:1.5b" } else { ollama_model },
+            "model": ollama_model,
             "prompt": fim_prompt,
             "raw": true,
             "stream": false,
@@ -2766,6 +2773,41 @@ impl VisualIdeServer {
         }
 
         (StatusCode::OK, Json(list)).into_response()
+    }
+
+    async fn handle_model_select(
+        State(state): State<Arc<Self>>,
+        Json(req): Json<SelectModelReq>,
+    ) -> impl IntoResponse {
+        let chosen = req.model.trim();
+        if chosen.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": "model must not be empty" })),
+            )
+                .into_response();
+        }
+        let mut settings = state.cloud_settings.write().await;
+        if let Some(prov) = req.provider.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            settings.active_provider = prov.to_ascii_lowercase();
+            settings.active_model = chosen.to_string();
+        } else {
+            Self::apply_requested_model(&mut settings, Some(chosen));
+        }
+        let saved = settings.save_to_disk(None).is_ok();
+        let active_provider = settings.resolve_effective_provider();
+        let active_model = settings.active_model.clone();
+        drop(settings);
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "active_model": active_model,
+                "active_provider": active_provider,
+                "persisted": saved,
+            })),
+        )
+            .into_response()
     }
 
     async fn handle_load_session(State(state): State<Arc<Self>>) -> impl IntoResponse {
@@ -3498,15 +3540,18 @@ impl VisualIdeServer {
 
         match cloud.dispatch_chat(&messages, Some("You are Hagibis Visual Copilot, an expert AI pair-programmer.")).await {
             Ok(text) => {
-                // Stream response as text/event-stream or chunked text stream
-                let payload_text = text.clone();
-                let stream = futures_util::stream::iter(
-                    payload_text
-                        .as_bytes()
-                        .chunks(128)
-                        .map(|c| Ok::<_, std::convert::Infallible>(axum::body::Bytes::copy_from_slice(c)))
-                        .collect::<Vec<_>>(),
-                );
+                // Chunk strictly on UTF-8 character boundaries to avoid splitting multi-byte glyphs
+                let mut chunks: Vec<Result<axum::body::Bytes, std::convert::Infallible>> = Vec::new();
+                let mut start = 0;
+                while start < text.len() {
+                    let mut end = (start + 128).min(text.len());
+                    while end < text.len() && !text.is_char_boundary(end) {
+                        end += 1;
+                    }
+                    chunks.push(Ok(axum::body::Bytes::copy_from_slice(&text.as_bytes()[start..end])));
+                    start = end;
+                }
+                let stream = futures_util::stream::iter(chunks);
                 axum::response::Response::builder()
                     .status(StatusCode::OK)
                     .header(axum::http::header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
@@ -4589,6 +4634,7 @@ impl VisualIdeServer {
         }
 
         let mut cmd = tokio::process::Command::new("git");
+        Self::apply_low_ram_spawn_env(&mut cmd);
         cmd.current_dir(&state.workspace_root);
         if req.create_new {
             cmd.args(["switch", "-c", branch]);
@@ -5185,6 +5231,7 @@ impl VisualIdeServer {
             }
         };
 
+        Self::apply_low_ram_spawn_env(&mut cmd);
         cmd.current_dir(&state.workspace_root)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -5587,6 +5634,7 @@ impl VisualIdeServer {
         Json(payload): Json<GitStashActionPayload>,
     ) -> impl IntoResponse {
         let mut cmd = tokio::process::Command::new("git");
+        Self::apply_low_ram_spawn_env(&mut cmd);
         cmd.current_dir(&state.workspace_root);
 
         match payload.action.as_str() {
@@ -5968,6 +6016,407 @@ impl VisualIdeServer {
             Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         }
     }
+
+    async fn handle_ide_telemetry_ingest(
+        State(state): State<Arc<Self>>,
+        Json(payload): Json<serde_json::Value>,
+    ) -> impl IntoResponse {
+        let mut spans_ingested: usize = 0;
+        if let Some(spans_doc) = payload.get("otlp_resource_spans") {
+            if let Ok(cnt) = state.otel_trace_store.ingest_otlp_spans(spans_doc).await {
+                spans_ingested = cnt;
+            }
+        }
+
+        let mut pkt = state.telemetry_hub.get_latest().await;
+        pkt.timestamp_iso = chrono::Utc::now().to_rfc3339();
+        pkt.epoch_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+
+        if let Some(hw) = payload.get("hardware_sample").and_then(|v| v.as_object()) {
+            if let Some(temp) = hw.get("cpu_pkg_temp_c").and_then(|v| v.as_f64()) {
+                pkt.cpu_pkg_temp_c = temp as f32;
+            }
+            if let Some(gov) = hw.get("active_governor").and_then(|v| v.as_str()) {
+                pkt.cpu_governor = gov.to_string();
+            }
+            if let Some(avail) = hw.get("mem_available_mb").and_then(|v| v.as_u64()) {
+                pkt.available_ram_mb = avail;
+            }
+            if let Some(total) = hw.get("mem_total_mb").and_then(|v| v.as_u64()) {
+                pkt.total_ram_mb = total;
+            }
+            if let Some(avg_mhz) = hw.get("cpu_avg_freq_mhz").and_then(|v| v.as_f64()) {
+                pkt.cpu_freq_mhz = avg_mhz.max(0.0).round() as u64;
+            }
+        }
+
+        if let Some(hp) = payload.get("hardware_pressure").and_then(|v| v.as_object()) {
+            if let Some(psi_some) = hp.get("psi_mem_some_avg10").and_then(|v| v.as_f64()) {
+                pkt.hardware_pressure.psi_mem_some_avg10 = psi_some;
+                pkt.memory_psi_avg10 = psi_some as f32;
+            }
+            if let Some(psi_full) = hp.get("psi_mem_full_avg10").and_then(|v| v.as_f64()) {
+                pkt.hardware_pressure.psi_mem_full_avg10 = psi_full;
+            }
+            if let Some(psi_cpu) = hp.get("psi_cpu_some_avg10").and_then(|v| v.as_f64()) {
+                pkt.hardware_pressure.psi_cpu_some_avg10 = psi_cpu;
+            }
+            if let Some(freqs) = hp.get("cpu_frequencies_mhz").and_then(|v| v.as_array()) {
+                pkt.hardware_pressure.cpu_frequencies_mhz = freqs
+                    .iter()
+                    .filter_map(|v| v.as_u64())
+                    .map(|f| f.min(u32::MAX as u64) as u32)
+                    .collect();
+            }
+            if let Some(conc) = hp.get("recommended_concurrency").and_then(|v| v.as_u64()) {
+                pkt.hardware_pressure.recommended_concurrency = conc.max(1) as usize;
+            }
+            if let Some(del_cnt) = hp.get("deleted_mojo_libs_count").and_then(|v| v.as_u64()) {
+                pkt.hardware_pressure.deleted_mojo_libs_count = del_cnt as usize;
+            }
+        }
+
+        if let Some(ebpf) = payload.get("ebpf_status").and_then(|v| v.as_object()) {
+            if let Some(valid) = ebpf.get("bpf_elf_valid").and_then(|v| v.as_bool()) {
+                pkt.ebpf_safety.elf_verified = valid;
+            }
+        }
+
+        if let Some(rca) = payload.get("rca_summary").and_then(|v| v.as_object()) {
+            let sev = rca.get("overall_severity").and_then(|v| v.as_str()).unwrap_or("ok");
+            let sym = rca.get("symptom").and_then(|v| v.as_str()).unwrap_or("rca");
+            let idx = pkt.live_agent_thoughts.len() + 1;
+            pkt.live_agent_thoughts.push(crate::telemetry_websocket_hub::AgentThoughtStep {
+                step_index: idx,
+                agent_role: "AutonomousRcaBridge".to_string(),
+                thought_summary: format!("OTel ingest RCA [{}]: {}", sev, sym),
+                active_tool: Some("otel_hardware_collector".to_string()),
+                status: if sev == "critical" { "error" } else { "ok" }.to_string(),
+            });
+            if pkt.live_agent_thoughts.len() > 64 {
+                let overflow = pkt.live_agent_thoughts.len() - 64;
+                pkt.live_agent_thoughts.drain(0..overflow);
+            }
+        }
+
+        let _ = state.telemetry_hub.broadcast_update(pkt.clone()).await;
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "spans_ingested": spans_ingested,
+                "epoch_ms": pkt.epoch_ms,
+                "hardware_pressure": pkt.hardware_pressure,
+                "ebpf_safety": pkt.ebpf_safety,
+            })),
+        )
+            .into_response()
+    }
+
+    async fn handle_ide_autonomous_rca(
+        State(state): State<Arc<Self>>,
+        Json(req): Json<IdeAutonomousRcaReq>,
+    ) -> impl IntoResponse {
+        let t0 = std::time::Instant::now();
+        let symptom = req
+            .symptom
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ide_security_and_telemetry_health")
+            .to_string();
+
+        let hardware = state.dynatune.read_complete_hardware_telemetry();
+        let deleted_mojo_libs = hgb_core::ebpf_syscall_sandbox::probe_deleted_mojo_mappings(None);
+        let mut pol = state.ebpf_policy.read().await.clone();
+        let elf_verified = hgb_core::ebpf_syscall_sandbox::EbpfSyscallSandbox::new(pol.clone())
+            .verify_object()
+            .is_ok();
+        let spans = state.otel_trace_store.get_all_spans().await;
+        let error_spans = spans
+            .iter()
+            .filter(|s| s.status_code != "STATUS_CODE_OK")
+            .count();
+        let mut pkt = state.telemetry_hub.get_latest().await;
+
+        let mut findings = Vec::<serde_json::Value>::new();
+        if !deleted_mojo_libs.is_empty() {
+            findings.push(serde_json::json!({
+                "code": "stale_deleted_mojo_mapping",
+                "severity": "critical",
+                "summary": format!("Detected {} deleted libhgb_mojo mapping(s) pinning stale RAM.", deleted_mojo_libs.len()),
+                "remediation": "Restart worker or reload Mojo governor shared library cleanly.",
+                "recommended_action": "restart_worker_release_deleted_mojo_so",
+            }));
+        }
+        if pkt.memory_psi_avg10 >= 10.0 || pkt.hardware_pressure.psi_mem_some_avg10 >= 10.0 {
+            findings.push(serde_json::json!({
+                "code": "memory_psi_pressure",
+                "severity": "high",
+                "summary": format!("Memory PSI pressure some_avg10={:.2}%.", pkt.memory_psi_avg10),
+                "remediation": "Lower Mojo PID upper deadband and increase damping gain.",
+                "recommended_action": "tune_mojo_pid",
+            }));
+        }
+        if pkt.cpu_pkg_temp_c >= 80.0 {
+            findings.push(serde_json::json!({
+                "code": "thermal_throttling",
+                "severity": "high",
+                "summary": format!("Package thermal sensor at {:.1}C.", pkt.cpu_pkg_temp_c),
+                "remediation": "Switch CPU governor override to powersave.",
+                "recommended_action": "override_governor_powersave",
+            }));
+        }
+        if pkt.ebpf_safety.connect4_imds_blocks > 0 || pkt.ebpf_safety.kill_hits > 0 {
+            findings.push(serde_json::json!({
+                "code": "ebpf_syscall_violation",
+                "severity": "critical",
+                "summary": format!(
+                    "Detected {} IMDS SSRF block(s) and {} eBPF kill hit(s).",
+                    pkt.ebpf_safety.connect4_imds_blocks, pkt.ebpf_safety.kill_hits
+                ),
+                "remediation": "Engage EnforceKill hot-patch and run quarantine rollback check.",
+                "recommended_action": "ebpf_live_hotpatch_enforce_kill",
+            }));
+        }
+        if !elf_verified {
+            findings.push(serde_json::json!({
+                "code": "ebpf_elf_unverified",
+                "severity": "warn",
+                "summary": "eBPF ELF object deploy/ebpf/hgb_syscall_sandbox.bpf.o not verified on host.",
+                "remediation": "Enable edge_case_audit_only fallback or rebuild eBPF object.",
+                "recommended_action": "ebpf_audit_fallback",
+            }));
+        }
+        if error_spans > 0 {
+            findings.push(serde_json::json!({
+                "code": "otel_error_spans",
+                "severity": "warn",
+                "summary": format!("{} OTel error span(s) present in trace ring.", error_spans),
+                "remediation": "Inspect Correlated OTel Traces drawer filtered by errors_only.",
+                "recommended_action": "inspect_otel_errors",
+            }));
+        }
+
+        let overall_severity = if findings.iter().any(|f| f["severity"] == "critical") {
+            "critical"
+        } else if findings.iter().any(|f| f["severity"] == "high") {
+            "high"
+        } else if !findings.is_empty() {
+            "warn"
+        } else {
+            "ok"
+        };
+
+        let recommended_mode = if pkt.ebpf_safety.connect4_imds_blocks > 0 || pkt.ebpf_safety.kill_hits > 0 {
+            hgb_core::ebpf_syscall_sandbox::EbpfEnforcementMode::EnforceKill
+        } else if elf_verified {
+            hgb_core::ebpf_syscall_sandbox::EbpfEnforcementMode::EnforceEperm
+        } else {
+            hgb_core::ebpf_syscall_sandbox::EbpfEnforcementMode::Audit
+        };
+
+        let mut hotpatch_applied = false;
+        let mut daemon_synced = false;
+        if req.auto_apply_hotpatch {
+            pol.enforce_mode = recommended_mode.clone();
+            pol.dynamic_map_only = true;
+            pol.edge_case_audit_only = !elf_verified;
+            {
+                let mut w = state.ebpf_policy.write().await;
+                *w = pol.clone();
+            }
+            daemon_synced = matches!(
+                Self::send_daemon_rpc(hgb_core::HgbRequest::EbpfPolicyApply {
+                    policy: pol.clone(),
+                    allowed_syscalls: pol.custom_allowed_syscalls.clone(),
+                    cgroup_rules: Vec::new(),
+                })
+                .await,
+                Some(hgb_core::HgbResponse::EbpfPolicyReport(_))
+            );
+            pkt.ebpf_safety.enforce_mode = format!("{:?}", pol.enforce_mode);
+            pkt.ebpf_safety.elf_verified = elf_verified;
+            pkt.ebpf_safety.total_checks += 1;
+            pkt.ebpf_safety.last_event_summary = format!(
+                "Autonomous RCA hot-patched eBPF ({:?}, hgbd_synced={})",
+                pol.enforce_mode, daemon_synced
+            );
+            let _ = state.telemetry_hub.broadcast_update(pkt.clone()).await;
+            hotpatch_applied = true;
+        }
+
+        let dur_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let _ = state
+            .otel_trace_store
+            .record_subagent_loop_span(
+                "ide_autonomous_rca",
+                overall_severity,
+                if overall_severity == "critical" { "error" } else { "success" },
+                dur_ms,
+                0,
+                None,
+                None,
+            )
+            .await;
+
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "symptom": symptom,
+                "overall_severity": overall_severity,
+                "findings": findings,
+                "deleted_mojo_libs": deleted_mojo_libs,
+                "hardware": serde_json::to_value(&hardware).unwrap_or_default(),
+                "ebpf_safety": pkt.ebpf_safety,
+                "auto_hotpatch_plan": {
+                    "enforce_mode": format!("{:?}", recommended_mode),
+                    "dynamic_map_only": true,
+                    "edge_case_audit_only": !elf_verified,
+                    "applied": hotpatch_applied,
+                    "daemon_synced": daemon_synced,
+                },
+                "duration_ms": dur_ms,
+            })),
+        )
+            .into_response()
+    }
+
+    async fn handle_ide_mcp_bridge_call(
+        State(state): State<Arc<Self>>,
+        Json(req): Json<IdeMcpBridgeCallReq>,
+    ) -> impl IntoResponse {
+        let t0 = std::time::Instant::now();
+        let tool = req.tool.trim().to_string();
+        let allowed = [
+            "hagibis_ide_autonomous_rca",
+            "hagibis_live_ebpf_policy_hotpatch",
+            "hagibis_closed_loop_tune_and_heal",
+            "hagibis_mojo_npu_route",
+            "hagibis_wasm_kernel_exec",
+            "hagibis_hgb_cli",
+        ];
+        if !allowed.contains(&tool.as_str()) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("Unsupported or unauthorized MCP bridge tool '{}'", tool),
+                })),
+            )
+                .into_response();
+        }
+
+        let payload_json = serde_json::json!({
+            "tool": tool,
+            "arguments": req.arguments,
+        })
+        .to_string();
+
+        let py_script = r#"
+import json, sys
+from integrations.antigravity_mcp_bridge import AntigravityHagibisMcpBridge
+req = json.loads(sys.stdin.read() or "{}")
+bridge = AntigravityHagibisMcpBridge()
+try:
+    res = bridge.call_tool(req["tool"], req.get("arguments") or {})
+    print(json.dumps({"ok": True, "result": res}))
+finally:
+    bridge.close()
+"#;
+
+        let mut cmd = tokio::process::Command::new("python3");
+        cmd.kill_on_drop(true);
+        cmd.arg("-c")
+            .arg(py_script)
+            .current_dir(&state.workspace_root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+
+        let spawn_res = cmd.spawn();
+        let mut child = match spawn_res {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+        };
+
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(payload_json.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+
+        let out_res = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait_with_output()).await;
+        let dur_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        match out_res {
+            Ok(Ok(out)) if out.status.success() => {
+                let _ = state
+                    .otel_trace_store
+                    .record_mcp_tool_span(&tool, "success", dur_ms, 0, None, None)
+                    .await;
+                let txt = String::from_utf8_lossy(&out.stdout);
+                let parsed: serde_json::Value = serde_json::from_str(txt.trim())
+                    .unwrap_or_else(|_| serde_json::json!({ "ok": true, "raw": txt.trim() }));
+                (StatusCode::OK, Json(parsed)).into_response()
+            }
+            Ok(Ok(out)) => {
+                let _ = state
+                    .otel_trace_store
+                    .record_mcp_tool_span(&tool, "error", dur_ms, 0, None, None)
+                    .await;
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "exit_code": out.status.code(),
+                        "stderr": String::from_utf8_lossy(&out.stderr).trim(),
+                    })),
+                )
+                    .into_response()
+            }
+            Ok(Err(e)) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+            )
+                .into_response(),
+            Err(_) => (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(serde_json::json!({ "ok": false, "error": "MCP bridge invocation timed out" })),
+            )
+                .into_response(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SelectModelReq {
+    pub model: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct IdeAutonomousRcaReq {
+    #[serde(default)]
+    pub symptom: Option<String>,
+    #[serde(default)]
+    pub auto_apply_hotpatch: bool,
+}
+
+#[derive(Deserialize)]
+pub struct IdeMcpBridgeCallReq {
+    pub tool: String,
+    #[serde(default)]
+    pub arguments: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -6348,19 +6797,41 @@ mod tests {
 
     #[tokio::test]
     async fn test_visual_ide_tests_discover_and_run() {
-        let server = Arc::new(VisualIdeServer::new(4173, PathBuf::from(".")));
-        let disc_resp = VisualIdeServer::handle_tests_discover(State(server.clone()), Query(HashMap::new())).await.into_response();
+        // Use an isolated temp JS workspace so cargo test does not deadlock on its own target-dir lock.
+        let tmp = std::env::temp_dir().join(format!("hgb_test_run_iso_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("tests")).unwrap();
+        std::fs::write(tmp.join("package.json"), r#"{"name":"ide-test-runner-probe"}"#).unwrap();
+        std::fs::write(
+            tmp.join("tests").join("smoke.test.js"),
+            "const test = require('node:test');\nconst assert = require('node:assert');\ntest('smoke passes', () => { assert.strictEqual(2 + 2, 4); });\n",
+        )
+        .unwrap();
+
+        let server = Arc::new(VisualIdeServer::new(4173, tmp.clone()));
+        let disc_resp = VisualIdeServer::handle_tests_discover(State(server.clone()), Query(HashMap::new()))
+            .await
+            .into_response();
         assert_eq!(disc_resp.status(), StatusCode::OK);
 
         let run_resp = VisualIdeServer::handle_tests_run(
             State(server),
             Json(RunTestsPayload {
-                test_id: Some("visual_ide::tests::test_visual_ide_server_creation".to_string()),
+                test_id: Some("tests/smoke.test.js::smoke passes".to_string()),
                 filter: None,
-                framework: Some("cargo".to_string()),
+                framework: Some("node".to_string()),
             }),
-        ).await.into_response();
-        assert_eq!(run_resp.status(), StatusCode::OK);
+        )
+        .await
+        .into_response();
+        let status = run_resp.status();
+        let body = axum::body::to_bytes(run_resp.into_body(), 64 * 1024).await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert_eq!(status, StatusCode::OK);
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["success"], true);
+        assert!(parsed["passed"].as_u64().unwrap_or(0) >= 1);
     }
 
     #[tokio::test]

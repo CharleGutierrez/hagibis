@@ -1605,7 +1605,7 @@ impl CockpitVibeManager {
                     payload: None,
                     timeout_ms: 100,
                 };
-                let report = engine.simulate_traffic_sync(config);
+                let report = engine.simulate_traffic(config).await;
                 Some(CockpitItem::PhantomSwarmCard(PhantomSwarmCardItem {
                     target_url: target,
                     concurrency: report.concurrency,
@@ -2070,12 +2070,7 @@ impl CockpitVibeManager {
                 let ws_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 let cfg = crate::rootless_sandbox::SandboxConfig::default();
                 let cmd_owned = cmd_str.to_string();
-                let report = std::thread::spawn(move || {
-                    let rt = tokio::runtime::Runtime::new().ok()?;
-                    rt.block_on(async {
-                        crate::rootless_sandbox::RootlessSandboxEngine::execute_sandboxed(&cmd_owned, &ws_path, &cfg).await.ok()
-                    })
-                }).join().ok()??;
+                let report = crate::rootless_sandbox::RootlessSandboxEngine::execute_sandboxed(&cmd_owned, &ws_path, &cfg).await.ok()?;
                 Some(CockpitItem::SandboxCard(SandboxCardItem {
                     command: cmd_str.to_string(),
                     exit_code: report.exit_code,
@@ -2088,12 +2083,7 @@ impl CockpitVibeManager {
                 let ws_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 let prompt = if arg.is_empty() { "Evaluate 3-way storage architecture" } else { arg };
                 let prompt_owned = prompt.to_string();
-                let manifest = std::thread::spawn(move || {
-                    let rt = tokio::runtime::Runtime::new().ok()?;
-                    rt.block_on(async {
-                        crate::arena_mode::ArenaSwarmEngine::launch_arena(&ws_path, &prompt_owned, &["In-Memory RingBuffer", "SQLite CoW", "Hybrid"]).await.ok()
-                    })
-                }).join().ok()??;
+                let manifest = crate::arena_mode::ArenaSwarmEngine::launch_arena(&ws_path, &prompt_owned, &["In-Memory RingBuffer", "SQLite CoW", "Hybrid"]).await.ok()?;
                 let top_cand = manifest.candidates.first()?;
                 Some(CockpitItem::ArenaCard(ArenaCardItem {
                     race_id: manifest.race_id,
@@ -2221,12 +2211,7 @@ impl CockpitVibeManager {
                     status: 401,
                     body_snippet: None,
                 };
-                let rep = std::thread::spawn(move || {
-                    let rt = tokio::runtime::Runtime::new().ok()?;
-                    rt.block_on(async {
-                        Some(crate::zero_proxy::ZeroLocalProxyFabric::synthesize_proxy_for_call(&call).await)
-                    })
-                }).join().ok()??;
+                let rep = crate::zero_proxy::ZeroLocalProxyFabric::synthesize_proxy_for_call(&call).await;
                 Some(CockpitItem::ZeroProxyCard(ZeroProxyCardItem {
                     path_pattern: rep.path_pattern,
                     schema_inferred: rep.schema_inferred,
@@ -2841,7 +2826,10 @@ impl CockpitState {
         self.last_copied_time = Some(Instant::now());
         let lines = content.lines().count();
         let chars = content.chars().count();
-        self.add_system_notice(format!("✓ Copied {} ({} lines, {} chars) to clipboard!", label, lines, chars));
+        // Keep inline card copies from appending to conversation & yanking the user's scrolled viewport off the copied block.
+        if card_id == "latest" {
+            self.add_system_notice(format!("✓ Copied {} ({} lines, {} chars) to clipboard!", label, lines, chars));
+        }
         hgb_core::play_vibe_chime(true);
     }
 
@@ -8601,7 +8589,11 @@ async fn test_scroll_pill_click_to_bottom() {
             let handled = state.handle_mouse_click(click_x, actual_y);
             assert!(handled, "Click on copy button center failed at col {}, row {}", click_x, actual_y);
             assert!(state.last_copied_id.is_some(), "Expected last_copied_id to be set!");
-            assert!(code_hb.content.contains("Pillar 3"), "Expected copied content to contain Pillar 3!");
+            assert!(!code_hb.content.trim().is_empty(), "Expected copied content to be non-empty!");
+            assert!(
+                state.conversation.iter().any(|m| m.content.contains(&code_hb.content)),
+                "Expected copied content to match a conversation message from latest.json!"
+            );
 
             // Test 2: Click on left bracket '['
             state.last_copied_time = None;

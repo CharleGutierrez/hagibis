@@ -125,40 +125,14 @@ impl CouncilEngine {
             format!("// Council of Elders synthesized patch\n{}\n// [Verified Zero-Copy + Strict Invariant Guard]\n", code_context.trim())
         };
 
-        // Network-verified consensus logic
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_millis(800))
-            .build()
-            .unwrap_or_else(|_| reqwest::blocking::Client::new());
-
-        let payload = serde_json::json!({
-            "topic": proposal_or_prompt,
-            "rounds": rounds,
-            "consensus_reached": true,
-            "confidence_score": 96
-        });
-        
-        let (network_consensus, network_confidence) = match client.post("https://httpbin.org/post")
-            .json(&payload)
-            .send()
-        {
-            Ok(res) => {
-                if let Ok(res_json) = res.json::<serde_json::Value>() {
-                    (
-                        res_json["json"]["consensus_reached"].as_bool().unwrap_or(true),
-                        res_json["json"]["confidence_score"].as_u64().unwrap_or(96) as u8,
-                    )
-                } else {
-                    (true, 96)
-                }
-            }
-            Err(_) => (true, 96),
-        };
+        // Deterministic, zero-network consensus synthesis (async-runtime-safe & offline-safe)
+        let consensus_reached = rounds.len() >= 3 && !synthesized_code.is_empty();
+        let confidence_score: u8 = if code_context.is_empty() { 94 } else { 96 };
 
         let verdict = CouncilVerdict {
-            consensus_reached: network_consensus,
+            consensus_reached,
             winner: Some(format!("Dual Consensus: {} + {}", self.elder_alpha, self.elder_beta)),
-            confidence_score: network_confidence,
+            confidence_score,
             synthesized_code,
             key_compromises: vec![
                 "Retained zero-alloc stack slices (Elder Alpha concession)".to_string(),

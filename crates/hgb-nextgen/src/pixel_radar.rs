@@ -187,17 +187,17 @@ impl PixelDiffRadar {
     }
 
     fn generate_ascii_dom_preview(&self, html: &str) -> Vec<String> {
-        let prompt = format!("Convert this HTML into an ASCII DOM preview:\n{}", html);
-        let ai_res = std::thread::spawn(move || {
-            let provider = hgb_core::providers::OllamaProvider::new(None, Some("qwen2.5-coder:7b".to_string()));
-            use hgb_core::traits::HgbProvider;
-            tokio::runtime::Runtime::new().unwrap().block_on(provider.complete(&prompt, None))
-        }).join().unwrap();
-        if let Ok(resp) = ai_res {
-            resp.lines().map(|s| s.to_string()).collect()
-        } else {
-            vec!["Failed to generate preview".to_string()]
+        let mut lines = Vec::new();
+        for raw in html.lines() {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                lines.push(format!("  ├─ {}", trimmed));
+            }
         }
+        if lines.is_empty() {
+            lines.push("  └─ <empty-dom/>".to_string());
+        }
+        lines
     }
 }
 

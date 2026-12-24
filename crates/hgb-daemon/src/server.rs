@@ -1343,11 +1343,31 @@ impl HagibisDaemon {
         Ok(())
     }
 
+    fn is_lightweight_control_request(req: &HgbRequest) -> bool {
+        match req {
+            HgbRequest::Enveloped { inner, .. } => Self::is_lightweight_control_request(inner),
+            HgbRequest::Ping
+            | HgbRequest::Status
+            | HgbRequest::ModelSwitch { .. }
+            | HgbRequest::ModelList
+            | HgbRequest::EbpfPolicyGet
+            | HgbRequest::EbpfEventsTail { .. }
+            | HgbRequest::HardwareCompleteTelemetry
+            | HgbRequest::DeletedMojoMapsCheck => true,
+            _ => false,
+        }
+    }
+
     pub async fn handle_request(state: &Arc<DaemonState>, req: HgbRequest) -> HgbResponse {
-        state.on_task_started().await;
+        let lightweight = Self::is_lightweight_control_request(&req);
+        if !lightweight {
+            state.on_task_started().await;
+        }
         let ws_dir = resolve_workspace();
         let resp = Self::handle_request_with_context(state, req, &ws_dir).await;
-        state.on_task_finished().await;
+        if !lightweight {
+            state.on_task_finished().await;
+        }
         resp
     }
 
@@ -2174,11 +2194,17 @@ impl HagibisDaemon {
                 let start = std::time::Instant::now();
                 let clean = model.split_whitespace().next().unwrap_or(&model).to_string();
                 let clean = clean.trim_matches(|c| c == '\'' || c == '"' || c == '`' || c == '(' || c == ')' || c == '[' || c == ']').to_string();
-                let mut active = state.active_model.write().await;
-                let previous = active.clone();
-                *active = clean.clone();
-                let _ = hgb_core::persist_active_model(&clean);
+                let previous = {
+                    let mut active = state.active_model.write().await;
+                    let prev = active.clone();
+                    *active = clean.clone();
+                    prev
+                };
                 let duration_ms = start.elapsed().as_millis() as u64;
+                let clean_bg = clean.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _ = hgb_core::persist_active_model(&clean_bg);
+                });
                 HgbResponse::ModelSwitched {
                     previous,
                     current: clean,

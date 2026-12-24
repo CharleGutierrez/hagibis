@@ -103,6 +103,9 @@ impl RootlessSandboxEngine {
         envs.insert("HOME".to_string(), jail_dir.to_string_lossy().to_string());
         envs.insert("HGB_SANDBOXED".to_string(), "1".to_string());
         envs.insert("HGB_JAIL_DIR".to_string(), jail_dir.to_string_lossy().to_string());
+        envs.entry("CARGO_BUILD_JOBS".to_string()).or_insert_with(|| "1".to_string());
+        envs.entry("RAYON_NUM_THREADS".to_string()).or_insert_with(|| "1".to_string());
+        envs.entry("OMP_NUM_THREADS".to_string()).or_insert_with(|| "1".to_string());
 
         let cmd_opts = CommandOptions {
             cwd: Some(workspace.to_path_buf()),

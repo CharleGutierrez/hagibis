@@ -1647,6 +1647,154 @@ class OtelHardwareCollector:
             attributes=attrs,
         )
 
+    def build_ide_telemetry_ingest_payload(
+        self,
+        *,
+        sample: Optional[HardwareTelemetrySample] = None,
+        include_hgbd: bool = True,
+        ebpf_status: Optional[Dict[str, Any]] = None,
+        deleted_mojo_libs_count: Optional[int] = None,
+        recommended_concurrency: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Builds a unified HW + OTLP + eBPF telemetry ingest packet for VisualIdeServer."""
+        hw = sample if sample is not None else self.collect_hardware_sample(include_hgbd=include_hgbd)
+        resolved_ebpf = ebpf_status
+        if resolved_ebpf is None:
+            try:
+                from integrations.security_sandbox_guard import get_kernel_ebpf_sandbox_status
+
+                resolved_ebpf = get_kernel_ebpf_sandbox_status()
+            except Exception:
+                resolved_ebpf = {"bpf_elf_valid": False, "bpf_lsm_active": False}
+
+        deleted_cnt = deleted_mojo_libs_count
+        if deleted_cnt is None:
+            deleted_cnt = 0
+            try:
+                maps_text = Path("/proc/self/maps").read_text(encoding="utf-8", errors="ignore")
+                for line in maps_text.splitlines():
+                    if "libhgb_mojo" in line and "(deleted)" in line:
+                        deleted_cnt += 1
+            except OSError:
+                pass
+
+        if recommended_concurrency is None:
+            pressure = max(
+                hw.psi_memory.some_avg10 / 100.0,
+                hw.mem_used_pct / 100.0 * 0.65,
+                1.0 if hw.is_thermal_throttled else 0.0,
+            )
+            eff_conc = max(1, min(8, int(round(8 * (1.0 - min(0.85, pressure))))))
+        else:
+            eff_conc = max(1, int(recommended_concurrency))
+
+        node_ev = self.build_node_health_event(sample=hw)
+        return {
+            "source": "otel_hardware_collector",
+            "node_id": self.config.node_id,
+            "tenant_id": self.config.tenant_id,
+            "timestamp_unix_ms": hw.timestamp_unix_ms,
+            "hardware_sample": hw.to_dict(),
+            "hardware_pressure": {
+                "psi_mem_some_avg10": hw.psi_memory.some_avg10,
+                "psi_mem_full_avg10": hw.psi_memory.full_avg10,
+                "psi_cpu_some_avg10": hw.psi_cpu.some_avg10,
+                "cpu_frequencies_mhz": [int(round(f)) for f in hw.cpu_frequencies_mhz],
+                "mem_used_pct": hw.mem_used_pct,
+                "cpu_pkg_temp_c": hw.cpu_pkg_temp_c,
+                "active_governor": hw.active_governor,
+                "is_thermal_throttled": hw.is_thermal_throttled,
+                "is_memory_pressured": hw.is_memory_pressured,
+                "recommended_concurrency": eff_conc,
+                "deleted_mojo_libs_count": deleted_cnt,
+            },
+            "ebpf_status": resolved_ebpf,
+            "otlp_resource_metrics": hw.to_otlp_resource_metrics(),
+            "otlp_resource_spans": node_ev.to_otlp_resource_spans(),
+        }
+
+    def push_sample_to_ide(
+        self,
+        ide_base_url: str = "http://127.0.0.1:8788",
+        *,
+        include_hgbd: bool = True,
+        push_otlp_traces: bool = True,
+        bearer_token: Optional[str] = None,
+        timeout_secs: Optional[float] = None,
+        sample: Optional[HardwareTelemetrySample] = None,
+        ebpf_status: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Pushes live HW + OTLP + eBPF telemetry directly into the Hagibis Visual IDE."""
+        clean_url = (ide_base_url or "").strip().rstrip("/")
+        try:
+            from integrations.security_sandbox_guard import validate_outbound_url
+
+            validate_outbound_url(clean_url, allow_private_loopback=True)
+        except ImportError:
+            parsed_chk = urlparse(clean_url)
+            if parsed_chk.scheme not in ("http", "https") or not parsed_chk.hostname:
+                raise ValueError(f"Invalid IDE URL: {ide_base_url!r}")
+
+        parsed = urlparse(clean_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        base_path = parsed.path.rstrip("/")
+        eff_timeout = float(timeout_secs if timeout_secs is not None else self.config.hgbd_timeout_secs)
+
+        payload = self.build_ide_telemetry_ingest_payload(
+            sample=sample,
+            include_hgbd=include_hgbd,
+            ebpf_status=ebpf_status,
+        )
+        headers: Dict[str, str] = {"Content-Type": "application/json"}
+        token = (bearer_token or os.environ.get("HGB_AUTH_TOKEN", "")).strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        def _post_json(path_suffix: str, doc: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+            conn = (
+                http.client.HTTPSConnection(host, port, timeout=eff_timeout)
+                if parsed.scheme == "https"
+                else http.client.HTTPConnection(host, port, timeout=eff_timeout)
+            )
+            try:
+                body = json.dumps(doc).encode("utf-8")
+                conn.request("POST", f"{base_path}{path_suffix}", body=body, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read().decode("utf-8", errors="replace")
+                try:
+                    parsed_resp = json.loads(raw) if raw.strip() else {}
+                except json.JSONDecodeError:
+                    parsed_resp = {"raw": raw[:512]}
+                return int(resp.status), parsed_resp if isinstance(parsed_resp, dict) else {"value": parsed_resp}
+            finally:
+                conn.close()
+
+        try:
+            ingest_status, ingest_resp = _post_json("/api/ide/telemetry_ingest", payload)
+            traces_status: Optional[int] = None
+            if push_otlp_traces:
+                traces_status, _ = _post_json("/v1/traces", payload["otlp_resource_spans"])
+            return {
+                "ok": 200 <= ingest_status < 400,
+                "ide_url": clean_url,
+                "ingest_status": ingest_status,
+                "traces_status": traces_status,
+                "sample_ts_ms": payload["timestamp_unix_ms"],
+                "hardware_pressure": payload["hardware_pressure"],
+                "response": ingest_resp,
+            }
+        except OSError as exc:
+            return {
+                "ok": False,
+                "ide_url": clean_url,
+                "ingest_status": 0,
+                "traces_status": None,
+                "sample_ts_ms": payload["timestamp_unix_ms"],
+                "hardware_pressure": payload["hardware_pressure"],
+                "error": str(exc),
+            }
+
 
 _DEFAULT_COLLECTOR: Optional[OtelHardwareCollector] = None
 
@@ -2344,3 +2492,38 @@ class LockFreeMetricsRing:
             "max_psi_pct": max_psi,
             "burst_overshoots": self.burst_overshoots,
         }
+
+
+def push_ide_telemetry_once(
+    ide_base_url: str = "http://127.0.0.1:8788",
+    *,
+    include_hgbd: bool = True,
+    push_otlp_traces: bool = True,
+    bearer_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Module helper pushing one live HW + eBPF + OTLP sample to `VisualIdeServer`."""
+    return _get_default_collector().push_sample_to_ide(
+        ide_base_url=ide_base_url,
+        include_hgbd=include_hgbd,
+        push_otlp_traces=push_otlp_traces,
+        bearer_token=bearer_token,
+    )
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Hagibis Real-Time OTel Hardware Collector")
+    parser.add_argument("--push-ide", type=str, default="", help="IDE base URL (e.g. http://127.0.0.1:8788)")
+    parser.add_argument("--no-hgbd", action="store_true", help="Skip hgbd daemon HTTP probe")
+    parser.add_argument("--json", action="store_true", help="Print JSON telemetry output")
+    args = parser.parse_args()
+
+    collector = OtelHardwareCollector(HardwareCollectorConfig())
+    if args.push_ide:
+        res = collector.push_sample_to_ide(args.push_ide, include_hgbd=not args.no_hgbd)
+        print(json.dumps(res, indent=2))
+        raise SystemExit(0 if res.get("ok") else 1)
+
+    sample = collector.collect_hardware_sample(include_hgbd=not args.no_hgbd)
+    print(json.dumps(sample.to_dict(), indent=2))

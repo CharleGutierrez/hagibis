@@ -105,18 +105,21 @@ impl GeneticPatchMutator {
         self
     }
 
-    /// Check if sibling Ollama is reachable
+    /// Check if sibling Ollama is reachable (async-context-safe, no reqwest::blocking runtime drop)
     pub fn is_ollama_online(&self) -> bool {
-        let url = format!("{}/api/tags", self.ollama_endpoint);
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_millis(500))
-            .build();
-        if let Ok(c) = client {
-            if let Ok(resp) = c.get(&url).send() {
-                return resp.status().is_success();
-            }
-        }
-        false
+        let url = format!("{}/api/tags", self.ollama_endpoint.trim_end_matches('/'));
+        std::thread::spawn(move || {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(std::time::Duration::from_millis(500))
+                .build()
+                .ok()?;
+            let resp = client.get(&url).send().ok()?;
+            Some(resp.status().is_success())
+        })
+        .join()
+        .ok()
+        .flatten()
+        .unwrap_or(false)
     }
 
     /// Parse compiler diagnostic from error log

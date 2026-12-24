@@ -218,10 +218,11 @@ impl VoiceIntentTranscriber {
             }
         }
 
-        // Clean out specific operational voice triggers from prompt text
+        // Clean out specific operational voice triggers from prompt text (longest match first)
         for trigger in &[
-            "without commit", "no commit", "do not commit", "skip commit", "don't commit",
-            "auto commit", "with commit", "cloud model", "offline draft",
+            "with auto commit", "without commit", "no commit", "do not commit", "skip commit",
+            "don't commit", "auto commit", "with commit", "with cloud model", "using cloud model",
+            "cloud model", "offline draft",
         ] {
             if let Some(pos) = cleaned_prompt.to_lowercase().find(trigger) {
                 cleaned_prompt.replace_range(pos..pos + trigger.len(), "");

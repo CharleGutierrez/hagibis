@@ -221,16 +221,33 @@ impl PhantomSwarmEngine {
         }
     }
 
-    /// Synchronously execute phantom traffic run using current or fresh tokio runtime
+    /// Synchronously execute phantom traffic run safely across multi-thread, current-thread, or non-tokio contexts
     pub fn simulate_traffic_sync(&self, config: PhantomSwarmConfig) -> PhantomSwarmReport {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            tokio::task::block_in_place(|| {
-                handle.block_on(self.simulate_traffic(config))
-            })
-        } else if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            rt.block_on(self.simulate_traffic(config))
+            match handle.runtime_flavor() {
+                tokio::runtime::RuntimeFlavor::MultiThread => {
+                    tokio::task::block_in_place(|| handle.block_on(self.simulate_traffic(config)))
+                }
+                _ => {
+                    let client = self.client.clone();
+                    std::thread::spawn(move || {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .expect("Failed to build current_thread runtime for PhantomSwarmEngine");
+                        let engine = PhantomSwarmEngine { client };
+                        rt.block_on(engine.simulate_traffic(config))
+                    })
+                    .join()
+                    .expect("PhantomSwarmEngine sync worker thread panicked")
+                }
+            }
         } else {
-            unreachable!("Could not get or create tokio runtime")
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("Could not create tokio runtime");
+            rt.block_on(self.simulate_traffic(config))
         }
     }
 }

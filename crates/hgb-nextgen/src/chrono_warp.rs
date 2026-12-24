@@ -163,12 +163,29 @@ impl ChronoWarpEngine {
         let start = std::time::Instant::now();
         let snap = self.snapshots.get(snapshot_id)?.clone();
 
-        // 1. Restore Files
+        // 1. Restore Files (skip redundant disk writes when file content already matches BLAKE3 digest)
         let mut files_restored = 0;
         for (path, content) in &snap.file_contents {
             let full_path = self.workspace_root.join(path);
+            let expected_hash = snap.file_tree_hashes.get(path);
+            let already_matches = std::fs::read(&full_path)
+                .ok()
+                .map(|existing| {
+                    if let Some(exp) = expected_hash {
+                        blake3::hash(&existing).to_hex().as_str() == exp.as_str()
+                    } else {
+                        &existing == content
+                    }
+                })
+                .unwrap_or(false);
+            if already_matches {
+                files_restored += 1;
+                continue;
+            }
             if let Some(parent) = full_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                if !parent.exists() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
             }
             if std::fs::write(&full_path, content).is_ok() {
                 files_restored += 1;
@@ -221,7 +238,14 @@ mod tests {
 
     #[test]
     fn test_chrono_warp_4d_capture_and_atomic_rollback() {
-        let mut engine = ChronoWarpEngine::new("/tmp/test_chrono_warp");
+        let base_tmp = if std::path::Path::new("/dev/shm").is_dir() {
+            PathBuf::from("/dev/shm")
+        } else {
+            std::env::temp_dir()
+        };
+        let test_dir = base_tmp.join(format!("test_chrono_warp_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(test_dir.join("src"));
+        let mut engine = ChronoWarpEngine::new(&test_dir);
 
         // Set test env
         std::env::set_var("HGB_TEST_ENV", "v1_value");
@@ -256,5 +280,6 @@ mod tests {
 
         // Verify env restored
         assert_eq!(std::env::var("HGB_TEST_ENV").unwrap(), "v1_value");
+        let _ = std::fs::remove_dir_all(&test_dir);
     }
 }

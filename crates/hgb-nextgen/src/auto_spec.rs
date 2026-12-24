@@ -38,10 +38,15 @@ Return ONLY JSON matching:
             target_fn = target_fn, target_module = target_module, code_body = code_body
         );
 
-        let resp = provider.complete(&prompt, None).await.unwrap_or_else(|_| "{}".to_string());
-        let start = resp.find('{').unwrap_or(0);
-        let end = resp.rfind('}').unwrap_or(resp.len() - 1) + 1;
-        let json_str = &resp[start..end];
+        let resp = if OllamaProvider::is_available() {
+            provider.complete(&prompt, None).await.unwrap_or_else(|_| "{}".to_string())
+        } else {
+            "{}".to_string()
+        };
+        let json_str = match (resp.find('{'), resp.rfind('}')) {
+            (Some(s), Some(e)) if e >= s => &resp[s..=e],
+            _ => "{}",
+        };
 
         #[derive(serde::Deserialize)]
         struct Resp {

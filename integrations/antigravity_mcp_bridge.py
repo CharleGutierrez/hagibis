@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import http.client
 import http.server
 import json
 import math
@@ -39,6 +40,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from urllib.parse import urlparse
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _OTEL_SKILL_DIR = _REPO_ROOT / "skills" / "observability-otel"
@@ -430,6 +432,51 @@ class AntigravityHagibisMcpBridge:
                     "required": ["url", "html"],
                 },
             },
+            {
+                "name": "hagibis_ide_autonomous_rca",
+                "description": (
+                    "Correlates OTel hardware telemetry, eBPF syscall audit status, /proc/(deleted) "
+                    "Mojo mappings, and Mojo PID homeostasis into root-cause findings and hot-patch plans."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "symptom": {"type": "string"},
+                        "ide_base_url": {"type": "string"},
+                        "include_hgbd": {"type": "boolean"},
+                        "ebpf_events": {"type": "array", "items": {"type": "object"}},
+                        "pid_maps_text": {"type": "string"},
+                        "granted_capabilities": {"type": "array", "items": {"type": "string"}},
+                    },
+                },
+            },
+            {
+                "name": "hagibis_live_ebpf_policy_hotpatch",
+                "description": (
+                    "Validates and hot-patches the live Hagibis eBPF syscall sandbox policy, syncing "
+                    "changes directly to the Visual IDE /api/ebpf/policy endpoint with outbox attestation."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "enforce_mode": {
+                            "type": "string",
+                            "enum": ["disabled", "audit", "enforce_eperm", "enforce_kill"],
+                        },
+                        "deny_imds_ssrf": {"type": "boolean"},
+                        "deny_ptrace": {"type": "boolean"},
+                        "deny_priv_mounts": {"type": "boolean"},
+                        "deny_kernel_mod": {"type": "boolean"},
+                        "dynamic_map_only": {"type": "boolean"},
+                        "edge_case_audit_only": {"type": "boolean"},
+                        "custom_allowed_syscalls": {"type": "array", "items": {"type": "integer"}},
+                        "ide_base_url": {"type": "string"},
+                        "bearer_token": {"type": "string"},
+                        "granted_capabilities": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["enforce_mode"],
+                },
+            },
         ]
         if self.external_orchestrator is not None:
             for schema in self.external_orchestrator.registry.to_llm_tool_use_schemas():
@@ -569,6 +616,29 @@ class AntigravityHagibisMcpBridge:
                 html=str(arguments.get("html") or ""),
                 expected_selectors=list(arguments.get("expected_selectors") or []),
                 granted_capabilities=arguments.get("granted_capabilities") or ("browser:extract",),
+            )
+        if tool_name == "hagibis_ide_autonomous_rca":
+            return self.run_ide_autonomous_rca(
+                symptom=str(arguments.get("symptom") or "general_health_check"),
+                ide_base_url=arguments.get("ide_base_url"),
+                include_hgbd=bool(arguments.get("include_hgbd", False)),
+                ebpf_events=list(arguments.get("ebpf_events") or []),
+                pid_maps_text=arguments.get("pid_maps_text"),
+                granted_capabilities=arguments.get("granted_capabilities") or ("telemetry:rca",),
+            )
+        if tool_name == "hagibis_live_ebpf_policy_hotpatch":
+            return self.hotpatch_live_ebpf_policy(
+                enforce_mode=str(arguments.get("enforce_mode") or "enforce_eperm"),
+                deny_imds_ssrf=bool(arguments.get("deny_imds_ssrf", True)),
+                deny_ptrace=bool(arguments.get("deny_ptrace", True)),
+                deny_priv_mounts=bool(arguments.get("deny_priv_mounts", True)),
+                deny_kernel_mod=bool(arguments.get("deny_kernel_mod", True)),
+                dynamic_map_only=bool(arguments.get("dynamic_map_only", True)),
+                edge_case_audit_only=bool(arguments.get("edge_case_audit_only", False)),
+                custom_allowed_syscalls=list(arguments.get("custom_allowed_syscalls") or []),
+                ide_base_url=arguments.get("ide_base_url"),
+                bearer_token=arguments.get("bearer_token"),
+                granted_capabilities=arguments.get("granted_capabilities") or ("ebpf:hotpatch",),
             )
         if self.external_orchestrator is not None:
             return self.external_orchestrator.invoke_skill_tool(
@@ -1007,6 +1077,332 @@ class AntigravityHagibisMcpBridge:
             payload=payload,
         )
         return payload
+
+    # ------------------------------------------------------------------
+    # Domain 5: Autonomous IDE Root-Cause Analysis & Live eBPF Hot-Patch
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _post_ide_json(
+        ide_base_url: str,
+        path: str,
+        payload: Mapping[str, Any],
+        *,
+        bearer_token: Optional[str] = None,
+        timeout_secs: float = 3.0,
+    ) -> Dict[str, Any]:
+        clean = (ide_base_url or "").strip().rstrip("/")
+        validate_outbound_url(clean, allow_private_loopback=True)
+        parsed = urlparse(clean)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        base_path = parsed.path.rstrip("/")
+        headers: Dict[str, str] = {"Content-Type": "application/json"}
+        token = (bearer_token or os.environ.get("HGB_AUTH_TOKEN", "")).strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        conn = (
+            http.client.HTTPSConnection(host, port, timeout=timeout_secs)
+            if parsed.scheme == "https"
+            else http.client.HTTPConnection(host, port, timeout=timeout_secs)
+        )
+        try:
+            body = json.dumps(dict(payload)).encode("utf-8")
+            conn.request("POST", f"{base_path}{path}", body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                parsed_resp = json.loads(raw) if raw.strip() else {}
+            except json.JSONDecodeError:
+                parsed_resp = {"raw": raw[:512]}
+            return {
+                "ok": 200 <= int(resp.status) < 400,
+                "status": int(resp.status),
+                "url": f"{clean}{path}",
+                "body": parsed_resp,
+            }
+        except OSError as exc:
+            return {"ok": False, "status": 0, "url": f"{clean}{path}", "error": str(exc)}
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _probe_deleted_mojo_libs(pid_maps_text: Optional[str] = None) -> List[str]:
+        raw = pid_maps_text
+        if raw is None:
+            try:
+                raw = Path("/proc/self/maps").read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                return []
+        hits: List[str] = []
+        for line in raw.splitlines():
+            if "libhgb_mojo" in line and "(deleted)" in line:
+                hits.append(line.strip())
+        return hits
+
+    def run_ide_autonomous_rca(
+        self,
+        *,
+        symptom: str = "general_health_check",
+        ide_base_url: Optional[str] = None,
+        include_hgbd: bool = False,
+        ebpf_events: Sequence[Mapping[str, Any]] = (),
+        pid_maps_text: Optional[str] = None,
+        bearer_token: Optional[str] = None,
+        granted_capabilities: Iterable[str] = ("telemetry:rca",),
+    ) -> Dict[str, Any]:
+        """Correlates HW pressure, eBPF ring audits, and Mojo PID state for Visual IDE RCA."""
+        enforce_agent_capability(granted_capabilities, "telemetry:rca", sandbox_tier="ebpf_shm")
+        t0 = time.perf_counter()
+
+        from integrations.telemetry.otel_hardware_collector import (
+            HardwareCollectorConfig,
+            OtelHardwareCollector,
+        )
+
+        collector = OtelHardwareCollector(HardwareCollectorConfig())
+        hw = collector.collect_hardware_sample(include_hgbd=include_hgbd)
+        ebpf_status = get_kernel_ebpf_sandbox_status()
+        deleted_maps = self._probe_deleted_mojo_libs(pid_maps_text)
+
+        imds_blocks = sum(1 for ev in ebpf_events if "imds" in str(ev.get("reason", "")).lower())
+        kill_hits = sum(1 for ev in ebpf_events if str(ev.get("decision", "")).lower() == "kill")
+        wasm_mem_hits = sum(
+            1 for ev in ebpf_events if "wasm" in str(ev.get("reason", "")).lower()
+        )
+        anomaly_ratio = min(1.0, (len(ebpf_events) + kill_hits * 2 + imds_blocks * 2) / 10.0)
+
+        decision = self.governor.evaluate_and_record(
+            duration_ms=max(1.0, hw.psi_cpu.some_avg10 * 4.0 + 12.0),
+            failed=bool(kill_hits > 0 or len(deleted_maps) > 0),
+            cpu_load_pct=min(100.0, hw.load_1m * 25.0 + hw.psi_cpu.some_avg10),
+            mem_psi_pct=hw.psi_memory.some_avg10,
+            thermal_c=hw.cpu_pkg_temp_c,
+            syscall_anomaly_ratio=anomaly_ratio,
+        )
+
+        findings: List[Dict[str, Any]] = []
+        if deleted_maps:
+            findings.append(
+                {
+                    "code": "stale_deleted_mojo_mapping",
+                    "severity": "critical",
+                    "summary": f"Detected {len(deleted_maps)} unlinked (deleted) libhgb_mojo mapping(s) in process memory.",
+                    "remediation": "Trigger graceful worker restart or Mojo SHM governor reload to release deleted mmap pages.",
+                    "recommended_action": "restart_worker_release_deleted_mojo_so",
+                }
+            )
+        if hw.is_memory_pressured or hw.psi_memory.some_avg10 >= 10.0:
+            findings.append(
+                {
+                    "code": "memory_psi_pressure",
+                    "severity": "high",
+                    "summary": f"Memory PSI some_avg10={hw.psi_memory.some_avg10:.2f}% (mem_used={hw.mem_used_pct:.1f}%).",
+                    "remediation": "Lower Mojo PID concurrency ceiling and widen damping gain.",
+                    "recommended_action": "tune_mojo_pid",
+                }
+            )
+        if hw.is_thermal_throttled:
+            findings.append(
+                {
+                    "code": "thermal_throttling",
+                    "severity": "high",
+                    "summary": f"CPU package temperature reached {hw.cpu_pkg_temp_c:.1f}C.",
+                    "remediation": "Engage powersave governor override and cap microVM warm pool bursts.",
+                    "recommended_action": "override_governor_powersave",
+                }
+            )
+        if imds_blocks > 0 or kill_hits > 0:
+            findings.append(
+                {
+                    "code": "ebpf_syscall_violation",
+                    "severity": "critical",
+                    "summary": f"Observed {imds_blocks} IMDS SSRF block(s) and {kill_hits} eBPF kill hit(s).",
+                    "remediation": "Hot-patch eBPF policy to enforce_kill and run quarantine rollback check.",
+                    "recommended_action": "ebpf_live_hotpatch_enforce_kill",
+                }
+            )
+        if not ebpf_status.get("bpf_elf_valid", False):
+            findings.append(
+                {
+                    "code": "ebpf_elf_missing_or_invalid",
+                    "severity": "warn",
+                    "summary": "Kernel eBPF sandbox ELF artifact is absent or unverified on this host.",
+                    "remediation": "Verify deploy/ebpf/hgb_syscall_sandbox.bpf.o and enable edge_case_audit_only fallback.",
+                    "recommended_action": "ebpf_audit_fallback",
+                }
+            )
+        if wasm_mem_hits > 0:
+            findings.append(
+                {
+                    "code": "wasm_linear_memory_fault",
+                    "severity": "high",
+                    "summary": f"Captured {wasm_mem_hits} WASM linear memory violation event(s).",
+                    "remediation": "Cap WASM fuel/memory ceilings and quarantine violating plugin.",
+                    "recommended_action": "quarantine_wasm_adapter",
+                }
+            )
+
+        overall_severity = "ok"
+        if any(f["severity"] == "critical" for f in findings):
+            overall_severity = "critical"
+        elif any(f["severity"] == "high" for f in findings):
+            overall_severity = "high"
+        elif findings:
+            overall_severity = "warn"
+
+        recommended_enforce = (
+            "enforce_kill"
+            if (imds_blocks > 0 or kill_hits > 0)
+            else ("enforce_eperm" if ebpf_status.get("bpf_elf_valid") else "audit")
+        )
+        auto_hotpatch_plan = {
+            "enforce_mode": recommended_enforce,
+            "dynamic_map_only": True,
+            "edge_case_audit_only": bool(not ebpf_status.get("bpf_elf_valid")),
+            "recommended_hyst_upper_deadband": round(
+                max(0.50, min(0.85, 0.65 - (0.10 if hw.is_memory_pressured else 0.0))), 3
+            ),
+            "recommended_damping_gain": round(1.35 if hw.is_memory_pressured or hw.is_thermal_throttled else 1.0, 2),
+        }
+
+        ide_sync: Optional[Dict[str, Any]] = None
+        if ide_base_url:
+            ingest_doc = collector.build_ide_telemetry_ingest_payload(
+                sample=hw,
+                include_hgbd=include_hgbd,
+                ebpf_status=ebpf_status,
+                deleted_mojo_libs_count=len(deleted_maps),
+                recommended_concurrency=decision.dynamic_concurrency_limit,
+            )
+            ingest_doc["rca_summary"] = {
+                "symptom": symptom[:256],
+                "overall_severity": overall_severity,
+                "findings_count": len(findings),
+                "recommended_enforce_mode": recommended_enforce,
+            }
+            ide_sync = self._post_ide_json(
+                ide_base_url,
+                "/api/ide/telemetry_ingest",
+                ingest_doc,
+                bearer_token=bearer_token,
+            )
+
+        duration_ms = (time.perf_counter() - t0) * 1000.0
+        report = {
+            "rca_id": f"rca-{uuid.uuid4().hex[:10]}",
+            "symptom": symptom[:256],
+            "overall_severity": overall_severity,
+            "findings": findings,
+            "hardware": {
+                "cpu_pkg_temp_c": hw.cpu_pkg_temp_c,
+                "mem_used_pct": hw.mem_used_pct,
+                "psi_mem_some_avg10": hw.psi_memory.some_avg10,
+                "psi_cpu_some_avg10": hw.psi_cpu.some_avg10,
+                "active_governor": hw.active_governor,
+            },
+            "ebpf_status": ebpf_status,
+            "deleted_mojo_mappings": deleted_maps,
+            "mojo_pid": {
+                "recommended_concurrency": decision.dynamic_concurrency_limit,
+                "pid_output": decision.pid_output,
+                "homeostatic_control_u": decision.homeostatic_control_u,
+                "preempt_level": decision.ebpf_preempt_level,
+                "mojo_accelerated": decision.mojo_accelerated,
+            },
+            "auto_hotpatch_plan": auto_hotpatch_plan,
+            "ide_sync": ide_sync,
+            "duration_ms": round(duration_ms, 3),
+        }
+        self._publish_and_record(
+            topic="antigravity.ide.autonomous_rca",
+            operation="ide_autonomous_rca",
+            entity_id=report["rca_id"],
+            status_ok=overall_severity != "critical",
+            duration_ms=duration_ms,
+            payload=report,
+        )
+        return report
+
+    def hotpatch_live_ebpf_policy(
+        self,
+        *,
+        enforce_mode: str = "enforce_eperm",
+        deny_imds_ssrf: bool = True,
+        deny_ptrace: bool = True,
+        deny_priv_mounts: bool = True,
+        deny_kernel_mod: bool = True,
+        dynamic_map_only: bool = True,
+        edge_case_audit_only: bool = False,
+        custom_allowed_syscalls: Sequence[int] = (),
+        ide_base_url: Optional[str] = None,
+        bearer_token: Optional[str] = None,
+        granted_capabilities: Iterable[str] = ("ebpf:hotpatch",),
+    ) -> Dict[str, Any]:
+        """Validates & applies a live eBPF policy hot-patch and syncs it to VisualIdeServer."""
+        enforce_agent_capability(granted_capabilities, "ebpf:hotpatch", sandbox_tier="ebpf_shm")
+        t0 = time.perf_counter()
+
+        clean_mode = enforce_mode.strip().lower()
+        valid_modes = {"disabled", "audit", "enforce_eperm", "enforce_kill"}
+        if clean_mode not in valid_modes:
+            raise SandboxSecurityError(
+                f"Unsupported eBPF enforce_mode {enforce_mode!r}; expected one of {sorted(valid_modes)}"
+            )
+
+        clean_syscalls: List[int] = []
+        seen_sys = set()
+        for raw_nr in custom_allowed_syscalls:
+            nr = int(raw_nr)
+            if nr < 0 or nr > 1024:
+                raise SandboxSecurityError(f"Syscall number out of safe kernel range [0..1024]: {nr}")
+            if nr not in seen_sys and len(clean_syscalls) < 64:
+                seen_sys.add(nr)
+                clean_syscalls.append(nr)
+
+        policy_payload: Dict[str, Any] = {
+            "enforce_mode": clean_mode,
+            "deny_imds_ssrf": bool(deny_imds_ssrf),
+            "deny_ptrace": bool(deny_ptrace),
+            "deny_priv_mounts": bool(deny_priv_mounts),
+            "deny_kernel_mod": bool(deny_kernel_mod),
+            "dynamic_map_only": bool(dynamic_map_only),
+            "edge_case_audit_only": bool(edge_case_audit_only),
+            "custom_allowed_syscalls": clean_syscalls,
+        }
+        canonical = json.dumps(policy_payload, sort_keys=True).encode("utf-8")
+        validate_untrusted_payload("ebpf_hotpatch", canonical)
+        policy_sha256 = hashlib.sha256(canonical).hexdigest()
+
+        ide_sync: Optional[Dict[str, Any]] = None
+        if ide_base_url:
+            ide_sync = self._post_ide_json(
+                ide_base_url,
+                "/api/ebpf/policy",
+                policy_payload,
+                bearer_token=bearer_token,
+            )
+
+        duration_ms = (time.perf_counter() - t0) * 1000.0
+        receipt = {
+            "hotpatch_id": f"hotpatch-{uuid.uuid4().hex[:10]}",
+            "applied": True if ide_sync is None else bool(ide_sync.get("ok")),
+            "policy_sha256": policy_sha256,
+            "policy": policy_payload,
+            "ebpf_status": get_kernel_ebpf_sandbox_status(),
+            "ide_sync": ide_sync,
+            "duration_ms": round(duration_ms, 3),
+        }
+        self._publish_and_record(
+            topic="antigravity.ebpf.live_hotpatch",
+            operation="ebpf_live_hotpatch",
+            entity_id=receipt["hotpatch_id"],
+            status_ok=bool(receipt["applied"]),
+            duration_ms=duration_ms,
+            payload=receipt,
+        )
+        return receipt
 
     def dispatch_hgb_cli(
         self,

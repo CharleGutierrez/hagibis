@@ -1431,6 +1431,9 @@
                             <option value="ch8_dynatune_scaling">CH 8: Dynamic Dynatune Scaling & Thermal Governor</option>
                             <option value="ch2_hybrid_router">CH 2: Unified Hybrid Execution Router (WASM + MicroVM)</option>
                             <option value="ch4_superpowers_bench">CH 4: 125 Sovereign Superpowers Micro-Benchmark</option>
+                            <option value="extreme_byzantine_pbft">EXTREME: Byzantine 3f+1 Equivocation & View Change</option>
+                            <option value="impossible_non_terminating_spec">FRONTIER-HARD: Non-Terminating Halting & Fuel Guard</option>
+                            <option value="impossible_split_brain_consensus">FRONTIER-HARD: Multi-Region FLP Split-Brain Convergence</option>
                         </select>
                     </div>
 
@@ -1531,6 +1534,22 @@
                         </div>
                         <div id="security-checkpoints-list" style="display:flex; flex-direction:column; gap:6px; max-height:220px; overflow-y:auto;">
                             <div style="color:#71717a;">Click refresh to load checkpoints.</div>
+                        </div>
+                    </div>
+
+                    <div id="security-autonomous-rca-card" style="background:#141416; border:1px solid #27272a; border-radius:6px; padding:8px; font-size:11px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                            <strong style="color:#a78bfa;">Autonomous RCA &amp; Hot-Patch</strong>
+                            <span id="rca-verdict-badge" class="badge" style="background:#1e1b4b; color:#c4b5fd; font-size:10px;">IDLE</span>
+                        </div>
+                        <input type="text" id="rca-symptom-input" placeholder="Symptom or incident context..." value="Correlated OTel + eBPF health audit" style="width:100%; background:#09090b; border:1px solid #3f3f46; color:#f4f4f5; padding:4px 6px; border-radius:4px; font-size:10px; margin-bottom:6px;">
+                        <div style="display:flex; gap:4px; margin-bottom:6px;">
+                            <button type="button" id="rca-run-btn" class="btn btn-primary" onclick="runIdeAutonomousRca(false)" style="flex:1; justify-content:center; font-size:10px;"><i class="fa fa-microscope"></i> Run RCA</button>
+                            <button type="button" id="rca-hotpatch-btn" class="btn" onclick="runIdeAutonomousRca(true)" style="flex:1; justify-content:center; font-size:10px; background:#451a03; border-color:#b45309; color:#fde68a;"><i class="fa fa-bolt"></i> RCA + Hot-Patch</button>
+                        </div>
+                        <div id="rca-hotpatch-plan" style="font-size:10px; color:#94a3b8; margin-bottom:4px;"></div>
+                        <div id="rca-findings-list" style="display:flex; flex-direction:column; gap:4px; max-height:170px; overflow-y:auto;">
+                            <div style="color:#71717a;">Run Autonomous RCA to inspect hardware PSI, eBPF blocks, and stale Mojo libs.</div>
                         </div>
                     </div>
                 </div>
@@ -1639,7 +1658,7 @@
                         </label>
                         <div style="display:flex; align-items:center; gap:6px; margin-left:auto; font-size:11px;">
                             <span style="color:#a1a1aa;">Verify Cmd:</span>
-                            <input type="text" id="composer-verify-cmd" value="cargo check --message-format=json --quiet" style="background:#09090b; border:1px solid #3f3f46; color:#fff; padding:3px 8px; border-radius:4px; font-size:11px; width:220px;">
+                            <input type="text" id="composer-verify-cmd" value="cargo check -j 1 --message-format=json --quiet" style="background:#09090b; border:1px solid #3f3f46; color:#fff; padding:3px 8px; border-radius:4px; font-size:11px; width:220px;">
                             <span style="color:#a1a1aa;">Max Iter:</span>
                             <select id="composer-max-iter" style="background:#09090b; border:1px solid #3f3f46; color:#fff; padding:3px 6px; border-radius:4px; font-size:11px;">
                                 <option value="1">1</option>
@@ -1858,6 +1877,116 @@
                                 <button type="button" class="btn btn-sm btn-primary" aria-label="Compile Intent to WIT" onclick="cockpitSubmitIntentWit()">Compile Intent -&gt; WIT</button>
                             </div>
                         </div>
+
+                        <div class="cockpit-card" id="cockpit-panel-mojo-pid">
+                            <div class="cockpit-card-title"><span>Mojo Homeostatic PID Tuning</span><span id="cockpit-pid-status-badge" class="badge">Balanced</span></div>
+                            <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; font-size:11px; margin-bottom:8px;">
+                                <label style="display:flex; flex-direction:column; gap:2px;">
+                                    <span>Lower Deadband: <strong id="cockpit-pid-lower-val">0.35</strong></span>
+                                    <input id="cockpit-pid-lower" type="range" min="0.05" max="0.85" step="0.01" value="0.35" oninput="cockpitSyncPidSliderLabels()" aria-label="Mojo PID Lower Deadband">
+                                </label>
+                                <label style="display:flex; flex-direction:column; gap:2px;">
+                                    <span>Upper Deadband: <strong id="cockpit-pid-upper-val">0.65</strong></span>
+                                    <input id="cockpit-pid-upper" type="range" min="0.10" max="0.95" step="0.01" value="0.65" oninput="cockpitSyncPidSliderLabels()" aria-label="Mojo PID Upper Deadband">
+                                </label>
+                                <label style="display:flex; flex-direction:column; gap:2px;">
+                                    <span>Damping Gain: <strong id="cockpit-pid-damping-val">1.00</strong></span>
+                                    <input id="cockpit-pid-damping" type="range" min="0.10" max="5.00" step="0.05" value="1.00" oninput="cockpitSyncPidSliderLabels()" aria-label="Mojo PID Damping Gain">
+                                </label>
+                                <label style="display:flex; flex-direction:column; gap:2px;">
+                                    <span>Lead Horizon (ms): <strong id="cockpit-pid-lead-val">500</strong></span>
+                                    <input id="cockpit-pid-lead" type="range" min="50" max="3000" step="50" value="500" oninput="cockpitSyncPidSliderLabels()" aria-label="Mojo PID Lead Time">
+                                </label>
+                            </div>
+                            <div class="cockpit-controls-bar">
+                                <button type="button" id="cockpit-pid-apply-btn" class="btn btn-sm btn-primary" aria-label="Apply Mojo PID Tuning" onclick="cockpitSubmitMojoPidTuning()">Apply Mojo PID</button>
+                                <button type="button" class="btn btn-sm" aria-label="Preset Conservative PID" onclick="cockpitApplyPidPreset(0.25, 0.50, 1.80, 750)">Conservative</button>
+                                <button type="button" class="btn btn-sm" aria-label="Preset Aggressive PID" onclick="cockpitApplyPidPreset(0.45, 0.80, 0.70, 300)">Throughput</button>
+                            </div>
+                        </div>
+
+                        <div class="cockpit-card" id="cockpit-panel-mesh-monitor">
+                            <div class="cockpit-card-title"><span>Multi-Node Cognition Mesh Monitor</span><span id="cockpit-mesh-active-summary">0 online</span></div>
+                            <div class="cockpit-form-row" style="margin-bottom:6px;">
+                                <input id="cockpit-mesh-node-input" class="cockpit-input" type="text" placeholder="node-id (e.g. edge-02)" style="width:120px;" aria-label="Mesh Node ID">
+                                <input id="cockpit-mesh-endpoint-input" class="cockpit-input" type="text" placeholder="https://10.0.0.2:8999" style="flex:1;" aria-label="Mesh Node Endpoint">
+                                <button type="button" id="cockpit-mesh-register-btn" class="btn btn-sm btn-green" onclick="cockpitSubmitMeshRegister()">Probe / Add Peer</button>
+                            </div>
+                            <div style="max-height:145px; overflow-y:auto;">
+                                <table style="width:100%; border-collapse:collapse; font-size:10px; font-family:monospace;">
+                                    <thead>
+                                        <tr style="color:#94a3b8; border-bottom:1px solid #27272a; text-align:left;">
+                                            <th style="padding:3px 4px;">Node</th>
+                                            <th style="padding:3px 4px;">RTT</th>
+                                            <th style="padding:3px 4px;">Status</th>
+                                            <th style="padding:3px 4px;">VMs</th>
+                                            <th style="padding:3px 4px;">Control</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="cockpit-mesh-table-body">
+                                        <tr><td colspan="5" style="padding:6px; color:#71717a;">Awaiting cluster_mesh_nodes telemetry...</td></tr>
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+
+                        <div class="cockpit-card" id="cockpit-panel-sandbox-fsm" style="grid-column: 1 / -1;">
+                            <div class="cockpit-card-title"><span>eBPF Sandbox State Machine Animator</span><span id="cockpit-sandbox-fsm-status" class="badge">EnforceEperm</span></div>
+                            <svg id="cockpit-sandbox-fsm-svg" viewBox="0 0 680 92" width="100%" height="92" role="img" aria-label="eBPF Syscall Sandbox State Machine" style="background:#09090b; border:1px solid #27272a; border-radius:6px; margin-bottom:8px;">
+                                <line id="fsm-edge-disabled-audit" x1="120" y1="46" x2="148" y2="46" stroke="#334155" stroke-width="2" />
+                                <line id="fsm-edge-audit-eperm" x1="252" y1="46" x2="280" y2="46" stroke="#334155" stroke-width="2" />
+                                <line id="fsm-edge-eperm-kill" x1="402" y1="46" x2="430" y2="46" stroke="#334155" stroke-width="2" />
+                                <line id="fsm-edge-kill-quarantine" x1="538" y1="46" x2="564" y2="46" stroke="#334155" stroke-width="2" />
+                                <g id="fsm-node-disabled" data-state="Disabled">
+                                    <rect x="16" y="24" width="104" height="44" rx="6" fill="#18181b" stroke="#3f3f46" stroke-width="1.5" />
+                                    <text x="68" y="49" fill="#cbd5e1" font-size="11" text-anchor="middle" font-family="monospace">Disabled</text>
+                                </g>
+                                <g id="fsm-node-audit" data-state="Audit">
+                                    <rect x="148" y="24" width="104" height="44" rx="6" fill="#18181b" stroke="#3f3f46" stroke-width="1.5" />
+                                    <text x="200" y="49" fill="#fde68a" font-size="11" text-anchor="middle" font-family="monospace">Audit</text>
+                                </g>
+                                <g id="fsm-node-enforce-eperm" data-state="EnforceEperm">
+                                    <rect x="280" y="24" width="122" height="44" rx="6" fill="#064e3b" stroke="#10b981" stroke-width="2" />
+                                    <text x="341" y="49" fill="#ecfdf5" font-size="11" text-anchor="middle" font-family="monospace">EnforceEperm</text>
+                                </g>
+                                <g id="fsm-node-enforce-kill" data-state="EnforceKill">
+                                    <rect x="430" y="24" width="108" height="44" rx="6" fill="#18181b" stroke="#3f3f46" stroke-width="1.5" />
+                                    <text x="484" y="49" fill="#fca5a5" font-size="11" text-anchor="middle" font-family="monospace">EnforceKill</text>
+                                </g>
+                                <g id="fsm-node-quarantine" data-state="QuarantineRollback">
+                                    <rect x="564" y="24" width="104" height="44" rx="6" fill="#18181b" stroke="#3f3f46" stroke-width="1.5" />
+                                    <text x="616" y="49" fill="#c4b5fd" font-size="11" text-anchor="middle" font-family="monospace">Quarantine</text>
+                                </g>
+                            </svg>
+                            <div class="cockpit-controls-bar">
+                                <button type="button" class="btn btn-sm" onclick="cockpitTransitionSandboxFsm('audit')">-> Audit</button>
+                                <button type="button" class="btn btn-sm btn-green" onclick="cockpitTransitionSandboxFsm('enforce_eperm')">-> EnforceEperm</button>
+                                <button type="button" class="btn btn-sm" style="background:#450a0a; border-color:#991b1b; color:#fecaca;" onclick="cockpitTransitionSandboxFsm('enforce_kill')">-> EnforceKill</button>
+                                <button type="button" class="btn btn-sm btn-indigo" onclick="cockpitSendControl({action:'ebpf_quarantine_rollback'})">-> Quarantine Rollback</button>
+                            </div>
+                        </div>
+
+                        <div class="cockpit-card" id="cockpit-panel-process-animator" style="grid-column: 1 / -1;">
+                            <div class="cockpit-card-title">
+                                <span>Complex-to-Frontier-Hard Process Animator</span>
+                                <span id="cockpit-proc-complexity-badge" class="badge" style="background:#1e1b4b; color:#c4b5fd;">Super-Complex</span>
+                            </div>
+                            <div class="cockpit-form-row" style="margin-bottom:8px;">
+                                <select id="cockpit-proc-select" class="cockpit-input" style="flex:1;" aria-label="Select Complex Process Pipeline" onchange="cockpitSelectAnimatedProcess(this.value)">
+                                    <option value="super_complex_closed_loop">L1 Super-Complex: Closed-Loop Self-Healing &amp; Zero-Drop Hot-Reload</option>
+                                    <option value="super_complex_ebpf_ssrf">L2 Super-Complex: eBPF Ring Syscall Trap &amp; IMDS SSRF Rollback</option>
+                                    <option value="extreme_byzantine_pbft">L3 Extreme: Byzantine 3f+1 Swarm Consensus &amp; Equivocation Rejection</option>
+                                    <option value="extreme_mojo_hysteresis_psi">L4 Extreme: Mojo Homeostatic 500ms-Ahead OOM/PSI Suppression</option>
+                                    <option value="impossible_non_terminating_spec">L5 Frontier-Hard (Halting/Undecidable): Bounded Fuel + Landlock Sandbox Guard</option>
+                                    <option value="impossible_split_brain_consensus">L6 Frontier-Hard (FLP/CAP Partition): Merkle Anti-Entropy &amp; Linearizable Converge</option>
+                                </select>
+                                <button type="button" id="cockpit-proc-play-btn" class="btn btn-sm btn-primary" onclick="cockpitPlayAnimatedProcess()"><i class="fa fa-play"></i> Animate</button>
+                                <button type="button" id="cockpit-proc-step-btn" class="btn btn-sm" onclick="cockpitStepAnimatedProcess()"><i class="fa fa-forward-step"></i> Step</button>
+                                <button type="button" id="cockpit-proc-reset-btn" class="btn btn-sm" onclick="cockpitResetAnimatedProcess()"><i class="fa fa-rotate-left"></i> Reset</button>
+                            </div>
+                            <svg id="cockpit-proc-svg" viewBox="0 0 700 100" width="100%" height="100" role="img" aria-label="Hagibis Process Execution Pipeline Animator" style="background:#09090b; border:1px solid #27272a; border-radius:6px; margin-bottom:6px;"></svg>
+                            <div id="cockpit-proc-stage-caption" style="font-size:11px; color:#cbd5e1; font-family:monospace; padding:4px 6px; background:#09090b; border-radius:4px; border:1px solid #1e293b;">Select a process and click Animate or Step to execute and animate each stage.</div>
+                        </div>
                     </div>
 
                     <div class="cockpit-card">
@@ -1944,6 +2073,7 @@
                 <div id="drawer-traces-content" style="display:none; flex-direction:column; flex:1; height:calc(100% - 28px); overflow-y:auto; padding:8px 12px; gap:6px;">
                     <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:11px;">
                         <button type="button" class="btn btn-primary" style="padding:2px 8px; font-size:10px;" onclick="refreshOtelCorrelatedTraces()"><i class="fa fa-rotate-right"></i> Sync OTel + HW</button>
+                        <button type="button" class="btn" style="padding:2px 8px; font-size:10px; background:#2e1065; border-color:#7c3aed; color:#ddd6fe;" onclick="runIdeAutonomousRca(false)"><i class="fa fa-microscope"></i> Run Autonomous RCA</button>
                         <label style="display:flex; align-items:center; gap:4px; color:#cbd5e1;"><input type="checkbox" id="otel-errors-only" onchange="refreshOtelCorrelatedTraces()"> Errors Only</label>
                         <input type="text" id="otel-span-filter" placeholder="Filter span (mcp, rollback, ebpf...)" onkeydown="if(event.key==='Enter') refreshOtelCorrelatedTraces()" style="background:#09090b; border:1px solid #3f3f46; color:#f4f4f5; padding:2px 8px; border-radius:4px; font-size:11px; width:190px;">
                         <span id="otel-hw-correlation-bar" style="margin-left:auto; color:#38bdf8; font-family:monospace; font-size:10px;">CPU: --°C | PSI: --% | Deleted Libs: 0</span>
@@ -3296,6 +3426,7 @@
                 'rollback_checkpoint': ['/api/rollback', 'POST', args],
                 'get_checkpoints': ['/api/checkpoints', 'GET'],
                 'get_available_models': ['/api/models', 'GET'],
+                'select_model': ['/api/model/select', 'POST', args],
                 'load_workspace_session': ['/api/session/load', 'GET'],
                 'save_workspace_session': ['/api/session/save', 'POST', args],
                 'get_chat_sessions': ['/api/chat_sessions', 'GET'],
@@ -3356,6 +3487,9 @@
                 'otel_correlated': [`/api/otel/correlated?errors_only=${args.errors_only ? 'true' : 'false'}&filter=${encodeURIComponent(args.filter || '')}`, 'GET'],
                 'ebpf_status': ['/api/ebpf/status', 'GET'],
                 'ebpf_policy': ['/api/ebpf/policy', 'POST', args],
+                'ide_telemetry_ingest': ['/api/ide/telemetry_ingest', 'POST', args],
+                'ide_rca': ['/api/ide/rca', 'POST', args],
+                'ide_mcp_bridge_call': ['/api/ide/mcp_bridge_call', 'POST', args],
                 'checkpoint_diff': [`/api/checkpoints/${encodeURIComponent(args.id || '')}/diff`, 'GET'],
                 'wasm_plugins_list': ['/api/plugins/wasm', 'GET'],
                 'wasm_plugins_reload': ['/api/plugins/wasm/reload', 'POST', args],
@@ -3581,6 +3715,7 @@
                                             path: openTabs[activeTabIdx].path,
                                             prefix,
                                             suffix,
+                                            model: getSelectedModel(),
                                         });
                                         if (res && res.completion && res.completion.trim().length > 0) {
                                             return {
@@ -3806,6 +3941,17 @@
                 if (currentCloudSettings && typeof currentCloudSettings === 'object') {
                     currentCloudSettings.active_model = chosen;
                 }
+                const cfgModel = document.getElementById('cfg-active-model');
+                if (cfgModel) cfgModel.value = chosen;
+                apiInvoke('select_model', { model: chosen }).then((syncRes) => {
+                    if (syncRes && syncRes.active_provider) {
+                        if (currentCloudSettings && typeof currentCloudSettings === 'object') {
+                            currentCloudSettings.active_provider = syncRes.active_provider;
+                        }
+                        const cfgProv = document.getElementById('cfg-active-provider');
+                        if (cfgProv && cfgProv.value !== 'auto') cfgProv.value = syncRes.active_provider;
+                    }
+                }).catch(() => {});
             }
             debounceSaveSession();
         }
@@ -5559,6 +5705,9 @@
                 } else {
                     activeChatSession = await apiInvoke('load_chat_session', { session_id: chatSessions[0].id, root_path: null });
                 }
+                if (activeChatSession && !Array.isArray(activeChatSession.messages)) {
+                    activeChatSession.messages = [];
+                }
                 renderChatSessionsDropdown();
                 renderActiveChatMessages();
             } catch (e) {
@@ -5915,6 +6064,7 @@
                         bodyEl.innerText = finalMsg;
                         
                         if (activeChatSession) {
+                            if (!Array.isArray(activeChatSession.messages)) activeChatSession.messages = [];
                             activeChatSession.messages.push({
                                 id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
                                 role: 'assistant',
@@ -6123,6 +6273,7 @@
                 chatStream.appendChild(userEl);
                 chatStream.scrollTop = chatStream.scrollHeight;
                 if (activeChatSession) {
+                    if (!Array.isArray(activeChatSession.messages)) activeChatSession.messages = [];
                     activeChatSession.messages.push({
                         id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
                         role: 'user',
@@ -6141,6 +6292,7 @@
             chatStream.scrollTop = chatStream.scrollHeight;
 
             if (activeChatSession) {
+                if (!Array.isArray(activeChatSession.messages)) activeChatSession.messages = [];
                 activeChatSession.messages.push({
                     id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
                     role: 'user',
@@ -6175,7 +6327,7 @@
                     } catch (e) { console.warn('Context resolution notice:', e); }
                 }
 
-                const historyForBackend = (activeChatSession && activeChatSession.messages.length > 1)
+                const historyForBackend = (activeChatSession && Array.isArray(activeChatSession.messages) && activeChatSession.messages.length > 1)
                     ? activeChatSession.messages.slice(0, -1)
                     : null;
 
@@ -6245,7 +6397,7 @@
                                 }
                             }
                             finalizeStreamResponse(activeStreamAccumulator, getSelectedModel());
-                        } else {
+                        } else if (res.status === 404 || res.status === 405) {
                             const data = await apiInvoke('ask_copilot', {
                                 prompt: resolvedPrompt,
                                 context: getEditorContent(),
@@ -6253,6 +6405,13 @@
                                 history: historyForBackend
                             });
                             finalizeStreamResponse(data.response, data.model);
+                        } else {
+                            let errMsg = `Stream error (${res.status})`;
+                            try {
+                                const errJson = await res.json();
+                                if (errJson && errJson.error) errMsg = errJson.error;
+                            } catch (_) {}
+                            finalizeStreamResponse(JSON.stringify({ status: 'error', error: errMsg }), getSelectedModel());
                         }
                     } catch (fetchErr) {
                         const data = await apiInvoke('ask_copilot', {
@@ -6308,6 +6467,7 @@
             }
 
             if (activeChatSession) {
+                if (!Array.isArray(activeChatSession.messages)) activeChatSession.messages = [];
                 activeChatSession.messages.push({
                     id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
                     role: 'assistant',
@@ -9623,6 +9783,39 @@ def execute_scenario(name):
         events.append(("MYERS_SIMD", "INFO", "Zig AVX2 Myers SES diff latency: 2.1 us"))
         lines.append("[✔] Superpowers benchmark completed: 125/125 invariants verified.")
 
+    elif "pbft" in name or "byzantine" in name:
+        lines.append("[*] Starting Byzantine 3f+1 PBFT Swarm Consensus Drill...")
+        metrics["freq"] = 3000
+        metrics["temp"] = 51.0
+        metrics["queue"] = 3
+        events.append(("PBFT_EQUIVOCATION_TRAP", "CRITICAL", "Detected equivocating view message from faulty node-2; rejected"))
+        events.append(("PBFT_VIEW_CHANGE", "WARNING", "Rotated view to epoch+1 across 2f+1 honest quorum validators"))
+        events.append(("PBFT_COMMITTED", "SUCCESS", "Quorum committed immutable BLAKE3 workflow receipt"))
+        metrics["queue"] = 0
+        lines.append("[OK] Byzantine view change and quorum commit succeeded.")
+
+    elif "non_terminating" in name or "halting" in name:
+        lines.append("[*] Testing Frontier-Hard Undecidable / Non-Terminating Loop Containment...")
+        metrics["freq"] = 2400
+        metrics["temp"] = 48.0
+        metrics["queue"] = 1
+        events.append(("WASM_FUEL_EXHAUSTED", "WARNING", "WASM linear instruction fuel exhausted safely without host hang"))
+        events.append(("LANDLOCK_SECCOMP_HOLD", "INFO", "Process group confined; 0 runaway child processes left on host"))
+        events.append(("BOUNDED_TIMEOUT_SAFE", "SUCCESS", "Reclaimed linear heap; host thermals & RAM unaffected"))
+        metrics["queue"] = 0
+        lines.append("[OK] Non-terminating speculative workload safely terminated by fuel guard.")
+
+    elif "split_brain" in name:
+        lines.append("[*] Running Frontier-Hard FLP Split-Brain Partition Recovery...")
+        metrics["freq"] = 2900
+        metrics["temp"] = 49.5
+        metrics["queue"] = 2
+        events.append(("CAP_PARTITION_ISOLATE", "CRITICAL", "Fenced stale minority partition; prevented dual-writer corruption"))
+        events.append(("MERKLE_ANTI_ENTROPY", "INFO", "Synced LanceDB Merkle deltas across majority witness quorum"))
+        events.append(("LINEARIZABLE_CONVERGE", "SUCCESS", "Restored linearizable state without conflicting checkpoints"))
+        metrics["queue"] = 0
+        lines.append("[OK] Split-brain partition converged cleanly.")
+
     else:
         lines.append("[*] Executing Dynatune hardware scaling pass...")
         metrics["freq"] = 3000
@@ -9722,7 +9915,7 @@ sim_out = execute_scenario("${scenario}")
             entry.style.color = color;
             entry.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
             box.prepend(entry);
-            while (box.children.length > 50) box.removeChild(box.lastChild);
+            while (box.children.length > 50 && box.lastChild) box.removeChild(box.lastChild);
         }
 
         function updateCockpitBadge(text, bg, fg, border) {
@@ -9807,6 +10000,18 @@ sim_out = execute_scenario("${scenario}")
             if (hystSub) {
                 hystSub.textContent = `Band: ${hystLow.toFixed(2)}..${hystUp.toFixed(2)} | Gain: ${(ph.damping_gain ?? 1.0).toFixed(2)} | Damp: ${ph.oscillations_dampened || 0} | Preempt: ${ph.preemptive_interventions || 0} | EMA: ${(ph.prediction_error_ema || 0).toFixed(3)} | L2: ${(ph.weight_l2_norm || 0).toFixed(2)}`;
             }
+            const pidLowVal = document.getElementById('cockpit-pid-lower-val');
+            if (pidLowVal) pidLowVal.textContent = hystLow.toFixed(2);
+            const pidUpVal = document.getElementById('cockpit-pid-upper-val');
+            if (pidUpVal) pidUpVal.textContent = hystUp.toFixed(2);
+            const pidDampVal = document.getElementById('cockpit-pid-damping-val');
+            if (pidDampVal) pidDampVal.textContent = Number(ph.damping_gain ?? 1.0).toFixed(2);
+            const pidLeadVal = document.getElementById('cockpit-pid-lead-val');
+            if (pidLeadVal) pidLeadVal.textContent = String(Math.round(ph.lead_time_ms ?? 500));
+            const pidBadge = document.getElementById('cockpit-pid-status-badge');
+            if (pidBadge) pidBadge.textContent = ng.is_mojo_accelerated ? 'Mojo Active' : 'PID Ready';
+            cockpitRenderMeshNodesTable(packet.cluster_mesh_nodes || []);
+            cockpitRenderSandboxFsm(es.enforce_mode || 'EnforceEperm', packet.consolidation_status || 'idle');
 
             const ringLat = document.getElementById('cockpit-ring-lat-badge');
             if (ringLat) ringLat.textContent = `${(ring.zero_copy_latency_us || 0).toFixed(2)} us`;
@@ -10029,6 +10234,201 @@ sim_out = execute_scenario("${scenario}")
             cockpitSendControl(req);
         }
 
+        function cockpitSyncPidSliderLabels() {
+            const lower = Number(document.getElementById('cockpit-pid-lower')?.value || 0.35);
+            const upper = Number(document.getElementById('cockpit-pid-upper')?.value || 0.65);
+            const damping = Number(document.getElementById('cockpit-pid-damping')?.value || 1.0);
+            const lead = Number(document.getElementById('cockpit-pid-lead')?.value || 500);
+            const elL = document.getElementById('cockpit-pid-lower-val');
+            if (elL) elL.textContent = lower.toFixed(2);
+            const elU = document.getElementById('cockpit-pid-upper-val');
+            if (elU) elU.textContent = upper.toFixed(2);
+            const elD = document.getElementById('cockpit-pid-damping-val');
+            if (elD) elD.textContent = damping.toFixed(2);
+            const elT = document.getElementById('cockpit-pid-lead-val');
+            if (elT) elT.textContent = String(Math.round(lead));
+        }
+
+        function cockpitApplyPidPreset(lower, upper, damping, leadMs) {
+            const setV = (id, v) => {
+                const el = document.getElementById(id);
+                if (el) el.value = String(v);
+            };
+            setV('cockpit-pid-lower', lower);
+            setV('cockpit-pid-upper', upper);
+            setV('cockpit-pid-damping', damping);
+            setV('cockpit-pid-lead', leadMs);
+            cockpitSyncPidSliderLabels();
+            cockpitSubmitMojoPidTuning();
+        }
+
+        function cockpitSubmitMojoPidTuning() {
+            const lower = Number(document.getElementById('cockpit-pid-lower')?.value || 0.35);
+            const upper = Math.max(lower + 0.05, Number(document.getElementById('cockpit-pid-upper')?.value || 0.65));
+            const damping = Number(document.getElementById('cockpit-pid-damping')?.value || 1.0);
+            const lead = Number(document.getElementById('cockpit-pid-lead')?.value || 500);
+            cockpitSendControl({
+                action: 'tune_mojo_pid',
+                payload: {
+                    lower_deadband: lower,
+                    upper_deadband: Math.min(0.95, upper),
+                    damping_gain: damping,
+                    lead_time_ms: lead,
+                },
+            });
+        }
+
+        function cockpitMeshNodeAction(nodeId, op, endpoint) {
+            const payload = { op };
+            if (endpoint) payload.endpoint = endpoint;
+            cockpitSendControl({
+                action: 'mesh_node_action',
+                shard_id: nodeId,
+                mode: op,
+                payload,
+            });
+        }
+
+        function cockpitSubmitMeshRegister() {
+            const nodeId = (document.getElementById('cockpit-mesh-node-input')?.value || '').trim();
+            const endpoint = (document.getElementById('cockpit-mesh-endpoint-input')?.value || '').trim();
+            if (!nodeId) {
+                toast.error('Enter a mesh node ID first');
+                return;
+            }
+            cockpitMeshNodeAction(nodeId, 'probe', endpoint || undefined);
+        }
+
+        function cockpitRenderMeshNodesTable(nodes) {
+            const tbody = document.getElementById('cockpit-mesh-table-body');
+            const summary = document.getElementById('cockpit-mesh-active-summary');
+            const list = Array.isArray(nodes) ? nodes : [];
+            const onlineCount = list.filter(n => n && n.status !== 'isolated').length;
+            if (summary) summary.textContent = `${onlineCount}/${list.length} online`;
+            if (!tbody) return;
+            tbody.innerHTML = '';
+            if (list.length === 0) {
+                const tr = document.createElement('tr');
+                const td = document.createElement('td');
+                td.colSpan = 5;
+                td.style.cssText = 'padding:6px; color:#71717a;';
+                td.textContent = 'No cluster_mesh_nodes connected. Register or probe a peer above.';
+                tr.appendChild(td);
+                tbody.appendChild(tr);
+                return;
+            }
+            const frag = document.createDocumentFragment();
+            list.forEach(n => {
+                const tr = document.createElement('tr');
+                tr.style.borderBottom = '1px solid #1e293b';
+                const isIso = n.status === 'isolated';
+                const mkTd = (txt, color) => {
+                    const td = document.createElement('td');
+                    td.style.padding = '4px';
+                    if (color) td.style.color = color;
+                    td.textContent = txt;
+                    return td;
+                };
+                tr.appendChild(mkTd(n.node_id || 'peer', '#38bdf8'));
+                tr.appendChild(mkTd(`${Number(n.latency_ms || 0).toFixed(1)}ms`, '#cbd5e1'));
+                tr.appendChild(mkTd(n.status || 'online', isIso ? '#f87171' : '#34d399'));
+                tr.appendChild(mkTd(String(n.active_microvms || 0), '#e2e8f0'));
+
+                const ctrlTd = document.createElement('td');
+                ctrlTd.style.cssText = 'padding:4px; display:flex; gap:4px;';
+                const probeBtn = document.createElement('button');
+                probeBtn.type = 'button';
+                probeBtn.className = 'btn btn-sm';
+                probeBtn.textContent = 'Probe';
+                probeBtn.addEventListener('click', () => cockpitMeshNodeAction(n.node_id, 'probe'));
+                const toggleBtn = document.createElement('button');
+                toggleBtn.type = 'button';
+                toggleBtn.className = 'btn btn-sm';
+                toggleBtn.textContent = isIso ? 'Restore' : 'Isolate';
+                toggleBtn.addEventListener('click', () => cockpitMeshNodeAction(n.node_id, isIso ? 'restore' : 'isolate'));
+                ctrlTd.appendChild(probeBtn);
+                ctrlTd.appendChild(toggleBtn);
+                tr.appendChild(ctrlTd);
+                frag.appendChild(tr);
+            });
+            tbody.appendChild(frag);
+        }
+
+        function cockpitRenderSandboxFsm(enforceMode, consolidationStatus) {
+            const norm = String(enforceMode || 'EnforceEperm');
+            const isQuarantine = String(consolidationStatus || '').includes('quarantine');
+            const activeKey = isQuarantine ? 'QuarantineRollback' : norm;
+            const badge = document.getElementById('cockpit-sandbox-fsm-status');
+            if (badge) badge.textContent = activeKey;
+
+            const reducedMotion = typeof window.matchMedia === 'function'
+                && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+            const canAnimate = typeof document !== 'undefined' && !document.hidden && !reducedMotion;
+
+            const nodeMap = {
+                Disabled: 'fsm-node-disabled',
+                Audit: 'fsm-node-audit',
+                EnforceEperm: 'fsm-node-enforce-eperm',
+                EnforceKill: 'fsm-node-enforce-kill',
+                QuarantineRollback: 'fsm-node-quarantine',
+            };
+            Object.entries(nodeMap).forEach(([key, elemId]) => {
+                const g = document.getElementById(elemId);
+                if (!g) return;
+                const rect = g.querySelector ? g.querySelector('rect') : null;
+                const active = key === activeKey;
+                if (rect && rect.setAttribute) {
+                    rect.setAttribute('stroke', active ? '#38bdf8' : '#3f3f46');
+                    rect.setAttribute('stroke-width', active ? (canAnimate ? '3' : '2') : '1.5');
+                    rect.setAttribute('fill', active ? '#0c4a6e' : '#18181b');
+                }
+            });
+        }
+
+        function cockpitTransitionSandboxFsm(mode) {
+            cockpitRenderSandboxFsm(mode === 'enforce_kill' ? 'EnforceKill' : (mode === 'audit' ? 'Audit' : 'EnforceEperm'), 'applying');
+            cockpitSendControl({ action: 'apply_ebpf_policy', mode });
+        }
+
+        async function runIdeAutonomousRca(autoApplyHotpatch) {
+            try {
+                const symptom = (document.getElementById('rca-symptom-input')?.value || '').trim() || 'ide_health_audit';
+                const report = await apiInvoke('ide_rca', {
+                    symptom,
+                    auto_apply_hotpatch: Boolean(autoApplyHotpatch),
+                });
+                const badge = document.getElementById('rca-verdict-badge');
+                const sev = String(report?.overall_severity || 'ok');
+                if (badge) {
+                    badge.textContent = sev.toUpperCase();
+                    badge.style.background = sev === 'critical' ? '#450a0a' : (sev === 'high' ? '#451a03' : '#064e3b');
+                    badge.style.color = sev === 'critical' ? '#fecaca' : (sev === 'high' ? '#fde68a' : '#6ee7b7');
+                }
+                const planEl = document.getElementById('rca-hotpatch-plan');
+                const plan = report?.auto_hotpatch_plan || {};
+                if (planEl) {
+                    planEl.textContent = `Plan: ${plan.enforce_mode || 'EnforceEperm'} | applied=${Boolean(plan.applied)} | hgbd_sync=${Boolean(plan.daemon_synced)}`;
+                }
+                const listEl = document.getElementById('rca-findings-list');
+                const findings = Array.isArray(report?.findings) ? report.findings : [];
+                if (listEl) {
+                    listEl.innerHTML = findings.length === 0
+                        ? '<div style="color:#34d399;">No hardware pressure, eBPF violation, or stale Mojo lib anomalies detected.</div>'
+                        : findings.map(f => `<div style="background:#09090b; border-left:3px solid ${f.severity === 'critical' ? '#ef4444' : '#f59e0b'}; padding:4px 6px; border-radius:3px;">
+                            <div><strong>${escapeHtml(f.code || 'finding')}</strong> (${escapeHtml(f.severity || 'warn')})</div>
+                            <div style="color:#cbd5e1;">${escapeHtml(f.summary || '')}</div>
+                            <div style="color:#94a3b8; font-size:9px;">Action: ${escapeHtml(f.remediation || '')}</div>
+                        </div>`).join('');
+                }
+                if (report?.ebpf_safety) {
+                    cockpitRenderSandboxFsm(report.ebpf_safety.enforce_mode, plan.applied ? 'hotpatch_applied' : 'idle');
+                }
+                toast.success(`Autonomous RCA complete (${sev})`);
+            } catch (e) {
+                toast.error('Autonomous RCA failed: ' + (e.message || e));
+            }
+        }
+
         async function cockpitSendControl(payload) {
             try {
                 const ack = await apiInvoke('cockpit_control', payload);
@@ -10183,10 +10583,209 @@ sim_out = execute_scenario("${scenario}")
         }
 
         let cockpitLastFrameTs = 0;
+        const COMPLEX_PROCESS_PIPELINES = {
+            super_complex_closed_loop: {
+                tierLabel: 'L1 Super-Complex',
+                tierStyle: { bg: '#083344', fg: '#67e8f9' },
+                stages: [
+                    { name: 'PSI Sample', desc: 'Collect live OTel hardware + PSI avg10 pressure sample', control: { action: 'inject_chaos', kind: 'latency_spike', intensity: 0.45 } },
+                    { name: 'PID Homeostasis', desc: 'Mojo 500ms-ahead hysteresis clamps worker concurrency', control: { action: 'tune_mojo_pid', payload: { lower_deadband: 0.30, upper_deadband: 0.60, damping_gain: 1.4, lead_time_ms: 500 } } },
+                    { name: 'Vector Match', desc: 'LanceDB HNSW Merkle lookup recovers fix pattern', control: { action: 'sync_vector_fabric', payload: { failure_snapshot: true } } },
+                    { name: 'CoW Verify', desc: 'Run First-Green verification inside bounded /dev/shm jail', control: { action: 'trigger_pgo_bolt', mode: 'auto' } },
+                    { name: 'Zero-Drop Swap', desc: 'Atomic Hot-WASM adapter swap with 0 dropped frames', control: { action: 'hot_swap_adapter' } },
+                ],
+            },
+            super_complex_ebpf_ssrf: {
+                tierLabel: 'L2 Super-Complex',
+                tierStyle: { bg: '#450a0a', fg: '#fecaca' },
+                stages: [
+                    { name: 'Syscall Probe', desc: 'Intercept untrusted connect4(169.254.169.254) IMDS attempt', control: { action: 'apply_ebpf_policy', mode: 'audit' } },
+                    { name: 'BPF Ringbuf', desc: 'Emit structured EbpfRingEventDto to daemon safety plane', control: null },
+                    { name: 'Quarantine', desc: 'Engage eBPF quarantine rollback & snapshot isolation', control: { action: 'ebpf_quarantine_rollback' } },
+                    { name: 'Hot-Patch', desc: 'Escalate kernel map live to EnforceKill', control: { action: 'apply_ebpf_policy', mode: 'enforce_kill' } },
+                    { name: 'Verified Safe', desc: 'Confirm zero unauthorized outbound SSRF sockets remain', control: null },
+                ],
+            },
+            extreme_byzantine_pbft: {
+                tierLabel: 'L3 Extreme',
+                tierStyle: { bg: '#3b0764', fg: '#e9d5ff' },
+                stages: [
+                    { name: 'Propose DAG', desc: 'Broadcast BFT workflow digest across 3f+1 validators', control: { action: 'propose_bft_workflow', workflow: 'Verify invariant safety', simulate_byzantine: false } },
+                    { name: 'Equivocation Trap', desc: 'Detect conflicting signed vote from malicious peer', control: { action: 'propose_bft_workflow', workflow: 'Reject forked state', simulate_byzantine: true } },
+                    { name: 'View Change', desc: 'Advance PBFT epoch view and fence compromised validator', control: null },
+                    { name: '2f+1 Quorum', desc: 'Collect deterministic commit certificates from honest peers', control: { action: 'propose_bft_workflow', workflow: 'Finalize honest commit', simulate_byzantine: false } },
+                    { name: 'Ledger Seal', desc: 'Persist BLAKE3 provenance receipt across cockpit & outbox', control: null },
+                ],
+            },
+            extreme_mojo_hysteresis_psi: {
+                tierLabel: 'L4 Extreme',
+                tierStyle: { bg: '#451a03', fg: '#fde68a' },
+                stages: [
+                    { name: 'OOM/PSI Surge', desc: 'Simulate sudden RAM/PSI exhaustion spike on 8GB host', control: { action: 'inject_chaos', kind: 'memory_pressure', intensity: 0.7 } },
+                    { name: 'Deadband Clamp', desc: 'Apply strict Mojo PID hysteresis band 0.25..0.50 & damping 1.8', control: { action: 'tune_mojo_pid', payload: { lower_deadband: 0.25, upper_deadband: 0.50, damping_gain: 1.8, lead_time_ms: 750 } } },
+                    { name: 'Govern Override', desc: 'Throttle CPU package cleanly into powersave thermals', control: { action: 'governor_override', cpu_governor: 'powersave' } },
+                    { name: 'Slab Reclaim', desc: 'Drop MGLRU TTL to reclaim page cache without laptop reset', control: null },
+                    { name: 'Restore Balanced', desc: 'Release override cleanly once PSI settles < 5%', control: { action: 'governor_override', release_override: true } },
+                ],
+            },
+            impossible_non_terminating_spec: {
+                tierLabel: 'L5 Frontier-Hard',
+                tierStyle: { bg: '#1e1b4b', fg: '#c4b5fd' },
+                stages: [
+                    { name: 'Unbounded Spec', desc: 'Ingest undecidable/non-terminating self-referential task', control: null },
+                    { name: 'Fuel Ceiling', desc: 'Enforce strict WASM instruction fuel ceiling before execution', control: { action: 'execute_tiered_task', tier: 'wasm', task: 'bounded_halting_guard', capability: 'wasm:invoke' } },
+                    { name: 'Process Group', desc: 'Bind subprocess PGID + CARGO_BUILD_JOBS=1 to block fork/RAM bomb', control: null },
+                    { name: 'Bounded Halt', desc: 'Terminate stalled branch deterministically without freezing OS', control: { action: 'ebpf_quarantine_rollback' } },
+                    { name: 'Proof Certificate', desc: 'Emit finite failure witness & preserve clean IDE workspace', control: null },
+                ],
+            },
+            impossible_split_brain_consensus: {
+                tierLabel: 'L6 Frontier-Hard',
+                tierStyle: { bg: '#064e3b', fg: '#6ee7b7' },
+                stages: [
+                    { name: 'Link Partition', desc: 'Isolate partitioned peer node-alpha during concurrent writes', control: { action: 'mesh_node_action', shard_id: 'node-alpha', mode: 'isolate', payload: { op: 'isolate', endpoint: '10.0.0.1:8999' } } },
+                    { name: 'Fence Minority', desc: 'Block stale leader writes via PBFT view epoch check', control: { action: 'propose_bft_workflow', workflow: 'Fence minority leader', simulate_byzantine: true } },
+                    { name: 'Merkle Diff', desc: 'Exchange compact Merkle anti-entropy digests across Vector Fabric', control: { action: 'sync_vector_fabric', payload: { failure_snapshot: false } } },
+                    { name: 'Witness Converge', desc: 'Restore peer with winning canonical state hash', control: { action: 'mesh_node_action', shard_id: 'node-alpha', mode: 'restore', payload: { op: 'restore' } } },
+                    { name: 'Linearizable OK', desc: 'Confirm zero split-brain divergence across cluster mesh', control: null },
+                ],
+            },
+        };
+
+        const processAnimatorState = {
+            key: 'super_complex_closed_loop',
+            step: -1,
+            playing: false,
+            timerId: null,
+        };
+
+        function cockpitRenderProcessPipelineSvg() {
+            const svg = document.getElementById('cockpit-proc-svg');
+            const badge = document.getElementById('cockpit-proc-complexity-badge');
+            const caption = document.getElementById('cockpit-proc-stage-caption');
+            const spec = COMPLEX_PROCESS_PIPELINES[processAnimatorState.key] || COMPLEX_PROCESS_PIPELINES.super_complex_closed_loop;
+            if (badge && spec) {
+                badge.textContent = spec.tierLabel;
+                badge.style.background = spec.tierStyle.bg;
+                badge.style.color = spec.tierStyle.fg;
+            }
+            if (!svg) return;
+            const reducedMotion = typeof window.matchMedia === 'function'
+                && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+            const stages = spec.stages || [];
+            const boxW = 118, gap = 20, startX = 16;
+            const parts = [];
+            stages.forEach((st, idx) => {
+                const x = startX + idx * (boxW + gap);
+                const isDone = idx < processAnimatorState.step;
+                const isCur = idx === processAnimatorState.step;
+                if (idx > 0) {
+                    const prevX = startX + (idx - 1) * (boxW + gap) + boxW;
+                    const edgeCol = isDone || isCur ? '#38bdf8' : '#334155';
+                    const dash = isCur && !reducedMotion ? ' stroke-dasharray="4 3"' : '';
+                    parts.push(`<line x1="${prevX}" y1="48" x2="${x}" y2="48" stroke="${edgeCol}" stroke-width="${isCur ? 3 : 2}"${dash} />`);
+                }
+                const fill = isCur ? '#0c4a6e' : (isDone ? '#064e3b' : '#18181b');
+                const stroke = isCur ? '#38bdf8' : (isDone ? '#10b981' : '#3f3f46');
+                const textCol = isCur ? '#f0f9ff' : (isDone ? '#6ee7b7' : '#cbd5e1');
+                parts.push(
+                    `<g data-stage-idx="${idx}">` +
+                    `<rect x="${x}" y="20" width="${boxW}" height="56" rx="6" fill="${fill}" stroke="${stroke}" stroke-width="${isCur ? 2.5 : 1.5}" />` +
+                    `<text x="${x + boxW / 2}" y="42" fill="#94a3b8" font-size="9" text-anchor="middle" font-family="monospace">STAGE ${idx + 1}</text>` +
+                    `<text x="${x + boxW / 2}" y="59" fill="${textCol}" font-size="10" font-weight="bold" text-anchor="middle" font-family="monospace">${escapeHtml(st.name)}</text>` +
+                    `</g>`
+                );
+            });
+            svg.innerHTML = parts.join('');
+            if (caption) {
+                if (processAnimatorState.step < 0) {
+                    caption.textContent = `Ready [${spec.tierLabel}]: ${stages.length} stages. Click Animate or Step.`;
+                } else {
+                    const curStage = stages[Math.min(processAnimatorState.step, stages.length - 1)];
+                    caption.textContent = `[Stage ${processAnimatorState.step + 1}/${stages.length} - ${curStage.name}] ${curStage.desc}`;
+                }
+            }
+        }
+
+        function cockpitSelectAnimatedProcess(key) {
+            if (COMPLEX_PROCESS_PIPELINES[key]) processAnimatorState.key = key;
+            cockpitResetAnimatedProcess();
+        }
+
+        function cockpitResetAnimatedProcess() {
+            processAnimatorState.playing = false;
+            if (processAnimatorState.timerId) {
+                clearTimeout(processAnimatorState.timerId);
+                processAnimatorState.timerId = null;
+            }
+            processAnimatorState.step = -1;
+            const playBtn = document.getElementById('cockpit-proc-play-btn');
+            if (playBtn) playBtn.innerHTML = '<i class="fa fa-play"></i> Animate';
+            cockpitRenderProcessPipelineSvg();
+        }
+
+        async function cockpitStepAnimatedProcess() {
+            const spec = COMPLEX_PROCESS_PIPELINES[processAnimatorState.key] || COMPLEX_PROCESS_PIPELINES.super_complex_closed_loop;
+            const stages = spec.stages || [];
+            if (processAnimatorState.step + 1 >= stages.length) {
+                processAnimatorState.playing = false;
+                const playBtn = document.getElementById('cockpit-proc-play-btn');
+                if (playBtn) playBtn.innerHTML = '<i class="fa fa-play"></i> Animate';
+                return false;
+            }
+            processAnimatorState.step += 1;
+            cockpitRenderProcessPipelineSvg();
+            const stage = stages[processAnimatorState.step];
+            appendCockpitLog(`[ANIM:${spec.tierLabel}] Stage ${processAnimatorState.step + 1}/${stages.length}: ${stage.name} - ${stage.desc}`, '#38bdf8');
+            if (stage && stage.control) {
+                await cockpitSendControl(stage.control);
+            }
+            return processAnimatorState.step + 1 < stages.length;
+        }
+
+        function cockpitPlayAnimatedProcess() {
+            const playBtn = document.getElementById('cockpit-proc-play-btn');
+            if (processAnimatorState.playing) {
+                processAnimatorState.playing = false;
+                if (processAnimatorState.timerId) {
+                    clearTimeout(processAnimatorState.timerId);
+                    processAnimatorState.timerId = null;
+                }
+                if (playBtn) playBtn.innerHTML = '<i class="fa fa-play"></i> Animate';
+                return;
+            }
+            const spec = COMPLEX_PROCESS_PIPELINES[processAnimatorState.key] || COMPLEX_PROCESS_PIPELINES.super_complex_closed_loop;
+            if (processAnimatorState.step + 1 >= (spec.stages || []).length) {
+                processAnimatorState.step = -1;
+            }
+            processAnimatorState.playing = true;
+            if (playBtn) playBtn.innerHTML = '<i class="fa fa-pause"></i> Pause';
+
+            const reducedMotion = typeof window.matchMedia === 'function'
+                && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+            const stepDelayMs = (typeof document !== 'undefined' && document.hidden) || reducedMotion ? 120 : 420;
+
+            const advance = async () => {
+                if (!processAnimatorState.playing) return;
+                const more = await cockpitStepAnimatedProcess();
+                if (more && processAnimatorState.playing) {
+                    processAnimatorState.timerId = setTimeout(advance, stepDelayMs);
+                } else {
+                    processAnimatorState.playing = false;
+                    if (playBtn) playBtn.innerHTML = '<i class="fa fa-play"></i> Animate';
+                }
+            };
+            advance();
+        }
+
         function renderCockpit3dFrame(t) {
             const container = document.getElementById('cockpit-container');
             const canvas = document.getElementById('cockpit-3d-canvas');
-            const isLowSpec = document.body && document.body.classList && document.body.classList.contains('low-spec-mode');
+            const devMem = (typeof navigator !== 'undefined' && navigator.deviceMemory) ? Number(navigator.deviceMemory) : 16;
+            const curTemp = Number(cockpitState.latestPacket?.cpu_pkg_temp_c || 0);
+            const isLowSpec = (document.body && document.body.classList && document.body.classList.contains('low-spec-mode'))
+                || devMem <= 8
+                || curTemp >= 78;
             const isReduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
             const visible = Boolean(container && container.style.display !== 'none' && !document.hidden);
             if (!visible) {
@@ -10417,6 +11016,7 @@ sim_out = execute_scenario("${scenario}")
             if (!cockpitState.rafId) {
                 cockpitState.rafId = requestAnimationFrame(renderCockpit3dFrame);
             }
+            cockpitRenderProcessPipelineSvg();
             refreshCockpitState();
             connectCockpitWebSocket();
         }

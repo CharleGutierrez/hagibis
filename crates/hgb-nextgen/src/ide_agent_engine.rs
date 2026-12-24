@@ -511,19 +511,25 @@ impl IdeAgentEngine {
             let ollama_gen_url = format!("{}/api/generate", ollama_base.trim_end_matches('/'));
             if current_plans.is_empty() {
                 let mut plan_summary = String::new();
+                let mut allow_ollama_fb = true;
                 if let Some(cloud) = cloud_opt {
+                    let eff_prov = cloud.resolve_effective_provider();
                     let msgs = vec![crate::cloud_settings::ChatMessageItem {
                         role: "user".to_string(),
                         content: prompt.clone(),
                     }];
-                    if let Ok(resp_txt) = cloud
+                    match cloud
                         .dispatch_chat(&msgs, Some("You are an autonomous software engineering agent. Provide a concise, actionable step plan."))
                         .await
                     {
-                        plan_summary = resp_txt;
+                        Ok(resp_txt) => plan_summary = resp_txt,
+                        Err(e) => {
+                            last_error_log = e;
+                            allow_ollama_fb = matches!(eff_prov.as_str(), "ollama" | "in-process");
+                        }
                     }
                 }
-                if plan_summary.is_empty() {
+                if plan_summary.is_empty() && allow_ollama_fb {
                     let ollama_model = cloud_opt
                         .map(|c| c.active_model.as_str())
                         .filter(|m| !m.trim().is_empty())
@@ -561,20 +567,26 @@ impl IdeAgentEngine {
                 );
 
                 let mut code = String::new();
+                let mut allow_ollama_fb = true;
                 if let Some(cloud) = cloud_opt {
+                    let eff_prov = cloud.resolve_effective_provider();
                     let msgs = vec![crate::cloud_settings::ChatMessageItem {
                         role: "user".to_string(),
                         content: file_prompt.clone(),
                     }];
-                    if let Ok(resp_txt) = cloud
+                    match cloud
                         .dispatch_chat(&msgs, Some("You are an autonomous code repair engine. Return ONLY replacement code in a single ``` fenced block."))
                         .await
                     {
-                        code = resp_txt;
+                        Ok(resp_txt) => code = resp_txt,
+                        Err(e) => {
+                            last_error_log = e;
+                            allow_ollama_fb = matches!(eff_prov.as_str(), "ollama" | "in-process");
+                        }
                     }
                 }
 
-                if code.is_empty() {
+                if code.is_empty() && allow_ollama_fb {
                     let ollama_model = cloud_opt
                         .map(|c| c.active_model.as_str())
                         .filter(|m| !m.trim().is_empty())
@@ -598,7 +610,7 @@ impl IdeAgentEngine {
                     }
                 }
 
-                if code.is_empty() {
+                if code.is_empty() && allow_ollama_fb {
                     // Fallback to qwen2.5-coder
                     let fb_req = serde_json::json!({
                         "model": "qwen2.5-coder:1.5b",

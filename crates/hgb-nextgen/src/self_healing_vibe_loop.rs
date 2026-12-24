@@ -272,19 +272,21 @@ impl SelfHealingVibeRunner {
         &self.stats
     }
 
-    /// Check if local Ollama instance is online and reachable
+    /// Check if local Ollama instance is online and reachable (async-context-safe)
     pub fn is_ollama_online(&self) -> bool {
         let url = format!("{}/api/tags", self.config.ollama_endpoint.trim_end_matches('/'));
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_millis(600))
-            .build();
-
-        if let Ok(c) = client {
-            if let Ok(resp) = c.get(&url).send() {
-                return resp.status().is_success();
-            }
-        }
-        false
+        std::thread::spawn(move || {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(std::time::Duration::from_millis(600))
+                .build()
+                .ok()?;
+            let resp = client.get(&url).send().ok()?;
+            Some(resp.status().is_success())
+        })
+        .join()
+        .ok()
+        .flatten()
+        .unwrap_or(false)
     }
 
     /// STEP 1: Execute `cargo test` or build check on workspace / target crate
@@ -593,11 +595,6 @@ impl SelfHealingVibeRunner {
         target_file: &Path,
         original_content: &str,
     ) -> Option<HealCandidate> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_millis(15000))
-            .build()
-            .ok()?;
-
         let prompt = format!(
             "You are the Hagibis Autonomous Self-Healing Rust Compiler Engine.\n\
              Fix this Rust defect surgically.\n\n\
@@ -618,35 +615,51 @@ impl SelfHealingVibeRunner {
             original_content
         );
 
-        for model in &self.config.preferred_models {
-            let body = serde_json::json!({
-                "model": model,
-                "prompt": prompt,
-                "stream": false,
-                "options": {
-                    "temperature": 0.1,
-                    "num_ctx": 4096
-                }
-            });
-
-            let url = format!("{}/api/generate", self.config.ollama_endpoint.trim_end_matches('/'));
-            if let Ok(resp) = client.post(&url).json(&body).send() {
-                if let Ok(parsed) = resp.json::<serde_json::Value>() {
-                    if let Some(resp_text) = parsed.get("response").and_then(|r| r.as_str()) {
-                        let extracted = self.extract_code_block(resp_text);
-                        if !extracted.is_empty() && extracted != original_content {
-                            let diff = self.compute_unified_diff(original_content, &extracted, target_file);
-                            return Some(HealCandidate {
-                                id: format!("ollama_{}", &blake3::hash(diff.as_bytes()).to_hex()[..8]),
-                                source: PatchSource::Ollama(model.clone()),
-                                target_file: target_file.to_path_buf(),
-                                diff_patch: diff,
-                                replacement_content: extracted,
-                                explanation: format!("Surgically healed via local Ollama model {}", model),
-                            });
+        let url = format!("{}/api/generate", self.config.ollama_endpoint.trim_end_matches('/'));
+        let models = self.config.preferred_models.clone();
+        let raw_hit = std::thread::spawn(move || -> Option<(String, String)> {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(std::time::Duration::from_millis(15000))
+                .build()
+                .ok()?;
+            for model in &models {
+                let body = serde_json::json!({
+                    "model": model,
+                    "prompt": prompt,
+                    "stream": false,
+                    "options": {
+                        "temperature": 0.1,
+                        "num_ctx": 4096
+                    }
+                });
+                if let Ok(resp) = client.post(&url).json(&body).send() {
+                    if let Ok(parsed) = resp.json::<serde_json::Value>() {
+                        if let Some(resp_text) = parsed.get("response").and_then(|r| r.as_str()) {
+                            if !resp_text.trim().is_empty() {
+                                return Some((model.clone(), resp_text.to_string()));
+                            }
                         }
                     }
                 }
+            }
+            None
+        })
+        .join()
+        .ok()
+        .flatten();
+
+        if let Some((model, resp_text)) = raw_hit {
+            let extracted = self.extract_code_block(&resp_text);
+            if !extracted.is_empty() && extracted != original_content {
+                let diff = self.compute_unified_diff(original_content, &extracted, target_file);
+                return Some(HealCandidate {
+                    id: format!("ollama_{}", &blake3::hash(diff.as_bytes()).to_hex()[..8]),
+                    source: PatchSource::Ollama(model.clone()),
+                    target_file: target_file.to_path_buf(),
+                    diff_patch: diff,
+                    replacement_content: extracted,
+                    explanation: format!("Surgically healed via local Ollama model {}", model),
+                });
             }
         }
 

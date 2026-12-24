@@ -61,10 +61,10 @@ use hgb_mesh::raft_persistent_log::{
     SelfHealingCoordinationRequest, SwarmSelfHealingCluster,
 };
 use hgb_nextgen::telemetry_websocket_hub::{
-    AgentThoughtStep, CockpitControlAck, CockpitControlHandler, CockpitControlRequest,
-    CognitionMeshHudState, HotWasmAdapterHudState, NeuralGovernorHudState, PgoBoltPmuHudState,
-    TelemetryBroadcastPacket, TelemetryWebSocketHub, UnifiedWarmPoolHudState,
-    DEFAULT_TELEMETRY_WS_PORT,
+    apply_mesh_node_action, apply_mojo_pid_tuning, AgentThoughtStep, CockpitControlAck,
+    CockpitControlHandler, CockpitControlRequest, CognitionMeshHudState, HotWasmAdapterHudState,
+    NeuralGovernorHudState, PgoBoltPmuHudState, TelemetryBroadcastPacket, TelemetryWebSocketHub,
+    UnifiedWarmPoolHudState, DEFAULT_TELEMETRY_WS_PORT,
 };
 use hgb_npu_router::mojo_accelerator_bridge::{
     global_mojo_accelerator, MojoNpuAcceleratorBridge,
@@ -591,6 +591,8 @@ impl CockpitControlHandler for DaemonCockpitControlHandler {
                 pkt.ebpf_safety.last_event_summary = msg.clone();
                 (true, msg)
             }
+            "tune_mojo_pid" => apply_mojo_pid_tuning(&mut pkt, &req),
+            "mesh_node_action" => apply_mesh_node_action(&mut pkt, &req),
             other => {
                 if let Some((ok, msg)) = crate::unified_cognitive_substrate::handle_extended_cockpit_action(
                     &self.cognitive_substrate,

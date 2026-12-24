@@ -281,6 +281,15 @@ impl AgentLoopEngine {
 
                 const AGENT_BASH_TIMEOUT_SECS: u64 = 60;
                 let mut cmd = tokio::process::Command::new("bash");
+                if std::env::var_os("CARGO_BUILD_JOBS").is_none() {
+                    cmd.env("CARGO_BUILD_JOBS", "1");
+                }
+                if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+                    cmd.env("RAYON_NUM_THREADS", "1");
+                }
+                if std::env::var_os("OMP_NUM_THREADS").is_none() {
+                    cmd.env("OMP_NUM_THREADS", "1");
+                }
                 cmd.arg("-c")
                     .arg(cmd_str)
                     .current_dir(&self.workspace_root)

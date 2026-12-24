@@ -61,10 +61,15 @@ Respond ONLY with a JSON array:
             files
         );
 
-        let resp = provider.complete(&prompt, None).await.unwrap_or_default();
-        let start = resp.find('[').unwrap_or(0);
-        let end = resp.rfind(']').unwrap_or(resp.len() - 1) + 1;
-        let json_str = &resp[start..end];
+        let resp = if OllamaProvider::is_available() {
+            provider.complete(&prompt, None).await.unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let json_str = match (resp.find('['), resp.rfind(']')) {
+            (Some(s), Some(e)) if e >= s => &resp[s..=e],
+            _ => "[]",
+        };
         
         let mut commits = serde_json::from_str::<Vec<AtomicCommit>>(json_str).unwrap_or_else(|_| vec![]);
         
