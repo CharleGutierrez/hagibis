@@ -621,6 +621,17 @@ impl ReplEditor {
                 "refresh".to_string(),
                 "current".to_string(),
                 "auto".to_string(),
+                // Canonical provider shortcuts & recommended default models
+                "gemini".to_string(),
+                "gemini-2.5-flash".to_string(),
+                "gemini-2.5-pro".to_string(),
+                "claude".to_string(),
+                "openai".to_string(),
+                "deepseek".to_string(),
+                "grok".to_string(),
+                "ollama".to_string(),
+                "qwen2.5-coder:1.5b".to_string(),
+                "qwen2.5:0.5b".to_string(),
             ];
 
             let inventory = hgb_core::ModelDiscoveryEngine::cached_or_sync_snapshot(true);
@@ -630,6 +641,19 @@ impl ReplEditor {
                 }
                 if entry.origin == hgb_core::ModelOrigin::LocalOllama {
                     let prefixed = format!("ollama/{}", entry.id);
+                    if !candidates.contains(&prefixed) {
+                        candidates.push(prefixed);
+                    }
+                }
+            }
+
+            // Always reflect live installed Ollama models even when model_catalog_cache.json is warm
+            if hgb_core::OllamaProvider::is_available() {
+                for m in hgb_core::OllamaProvider::installed_model_names() {
+                    if !candidates.contains(&m) {
+                        candidates.push(m.clone());
+                    }
+                    let prefixed = format!("ollama/{}", m);
                     if !candidates.contains(&prefixed) {
                         candidates.push(prefixed);
                     }

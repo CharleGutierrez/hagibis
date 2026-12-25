@@ -1,6 +1,6 @@
 // 🪽 Hagibis Sovereign PWA Studio Service Worker (Resilient Per-Asset Precache & Offline Fallbacks)
-const CACHE_NAME = 'hgb-pwa-v17';
-const CDN_CACHE_NAME = 'hgb-pwa-cdn-v17';
+const CACHE_NAME = 'hgb-pwa-v18';
+const CDN_CACHE_NAME = 'hgb-pwa-cdn-v18';
 const MAX_CACHE_ENTRIES = 160;
 const MAX_SHELL_CACHE_ENTRIES = 120;
 
@@ -110,6 +110,7 @@ self.addEventListener('fetch', (event) => {
         !url.protocol.startsWith('http') ||
         url.searchParams.has('token') ||
         url.pathname.startsWith('/api/') ||
+        url.pathname.startsWith('/v1/') ||
         url.pathname.startsWith('/ws/') ||
         url.pathname.startsWith('/cockpit/ws') ||
         event.request.method !== 'GET'

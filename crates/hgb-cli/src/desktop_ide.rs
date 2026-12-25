@@ -25,6 +25,11 @@ pub struct DesktopLaunchConfig {
     pub height: u32,
     pub custom_browser: Option<String>,
     pub isolated_profile: bool,
+    pub auth_token: Option<String>,
+    /// Optional initial route (e.g. `"/cockpit"` or `"/"`)
+    pub route: Option<String>,
+    /// Low-spec mode for 8GB RAM / dual-core hosts (single renderer process)
+    pub low_spec: bool,
 }
 
 impl Default for DesktopLaunchConfig {
@@ -35,6 +40,9 @@ impl Default for DesktopLaunchConfig {
             height: 900,
             custom_browser: None,
             isolated_profile: true,
+            auth_token: None,
+            route: None,
+            low_spec: true,
         }
     }
 }
@@ -72,9 +80,44 @@ impl DesktopIdeLauncher {
         "microsoft-edge",
     ];
 
-    /// Build the target loopback application URL
+    /// Build the target loopback application URL.
+    /// Uses `#token=` URL fragment (never sent in HTTP server logs or Referer headers)
+    /// and supports explicit route selection (e.g. `/cockpit`).
     pub fn build_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.config.port)
+        let route_part = self
+            .config
+            .route
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty() && *r != "/")
+            .map(|r| {
+                if r.starts_with('/') {
+                    r.to_string()
+                } else {
+                    format!("/{}", r)
+                }
+            })
+            .unwrap_or_default();
+        let base = format!("http://127.0.0.1:{}{}", self.config.port, route_part);
+        if let Some(ref tok) = self.config.auth_token {
+            let clean = tok.trim();
+            if !clean.is_empty() {
+                return format!("{}#hgb_token={}", base, clean);
+            }
+        }
+        base
+    }
+
+    /// Wait up to `timeout` for the Visual IDE / Cockpit HTTP server to accept connections.
+    pub fn wait_for_server_ready(port: u16, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if Self::probe_server_reachable(port) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        Self::probe_server_reachable(port)
     }
 
     /// Probe whether the Visual IDE / Cockpit HTTP server is accepting TCP connections on localhost
@@ -83,14 +126,25 @@ impl DesktopIdeLauncher {
         TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
     }
 
-    /// Locate first available Chromium-based browser on host system
+    /// Locate first available Chromium-based browser on host system using pure-Rust `PATH` lookup
     pub fn find_app_browser() -> Option<String> {
+        let path_var = std::env::var_os("PATH")?;
         for candidate in Self::CANDIDATE_BROWSERS {
-            if let Ok(output) = Command::new("which").arg(candidate).output() {
-                if output.status.success() {
-                    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if !path.is_empty() {
-                        return Some(path);
+            for dir in std::env::split_paths(&path_var) {
+                let full = dir.join(candidate);
+                if full.is_file() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if let Ok(meta) = fs::metadata(&full) {
+                            if (meta.permissions().mode() & 0o111) != 0 {
+                                return Some(full.to_string_lossy().to_string());
+                            }
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        return Some(full.to_string_lossy().to_string());
                     }
                 }
             }
@@ -169,10 +223,29 @@ impl DesktopIdeLauncher {
         ));
         cmd.arg("--no-first-run");
         cmd.arg("--no-default-browser-check");
+        cmd.arg("--disable-extensions");
+        cmd.arg("--disable-sync");
+        cmd.arg("--ozone-platform-hint=auto");
         // Hardware-safe browser limits for 8GB RAM / dual-core laptops
-        cmd.arg("--renderer-process-limit=2");
+        // (keep Chromium background timer throttling enabled to save CPU/battery)
+        let renderer_limit = if self.config.low_spec { "1" } else { "2" };
+        cmd.arg(format!("--renderer-process-limit={}", renderer_limit));
         cmd.arg("--js-flags=--max-old-space-size=512");
-        cmd.arg("--disable-background-timer-throttling");
+
+        // Write restricted 0o600 bootstrap token file inside isolated profile if provided
+        if let (Some(ref prof), Some(ref tok)) = (&profile_dir, &self.config.auth_token) {
+            let clean = tok.trim();
+            if !clean.is_empty() {
+                let tok_file = prof.join(".hgb_bootstrap_token");
+                if fs::write(&tok_file, clean.as_bytes()).is_ok() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&tok_file, fs::Permissions::from_mode(0o600));
+                    }
+                }
+            }
+        }
 
         if let Some(ref prof) = profile_dir {
             cmd.arg(format!("--user-data-dir={}", prof.display()));

@@ -2063,6 +2063,7 @@ self.addEventListener('fetch', (event) => {
     url.origin !== self.location.origin ||
     url.searchParams.has('token') ||
     url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/v1/') ||
     url.pathname.startsWith('/ws/') ||
     url.pathname.startsWith('/cockpit/ws')
   ) {
@@ -2207,6 +2208,7 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
       <span id="circuit-badge" class="badge pill-on">CIRCUIT: CLOSED</span>
       <span id="conn-badge" class="badge">CONNECTING...</span>
       <button type="button" id="pwa-install-btn" class="btn-accent" style="display:none;" onclick="installCockpitPwa()" aria-label="Install Cockpit PWA">Install PWA</button>
+      <a href="/" style="text-decoration:none;"><button type="button" aria-label="Open Visual IDE">Visual IDE</button></a>
       <button type="button" onclick="openTokenModal()" aria-label="Configure Access Token">Auth Token</button>
       <button type="button" onclick="refreshState()" aria-label="Sync Cockpit State">Sync</button>
     </div>
@@ -2262,6 +2264,16 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
       <div class="card-title"><span>Intent-to-WIT Compiler</span><span id="wit-verified-badge" class="badge">IDLE</span></div>
       <div id="wit-val" class="metric">0 Components</div>
       <div id="wit-sub" class="sub">Last: none | Wasm: 0 B</div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>Host Pressure &amp; Lib Parity</span><span id="mojo-deleted-badge" class="badge">0 Deleted</span></div>
+      <div id="psi-val" class="metric">0.0% / 0.0%</div>
+      <div id="psi-sub" class="sub">MGLRU TTL: 1000ms | Safe Workers: 2</div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>eBPF Syscall Guard</span><span id="ebpf-mode-badge" class="badge">EnforceEperm</span></div>
+      <div id="ebpf-val" class="metric">0 Checks / 0 Kills</div>
+      <div id="ebpf-sub" class="sub">IMDS Blocks: 0 | 100ms Preempt: 0</div>
     </div>
   </section>
 
@@ -2360,6 +2372,94 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
         <button type="button" class="btn-accent" onclick="submitIntentWit()" aria-label="Compile Intent to WIT">Compile Intent -&gt; WIT</button>
       </div>
     </div>
+
+    <div class="card" id="panel-mojo-pid">
+      <div class="card-title"><span>Mojo Homeostatic PID Tuning</span><span id="pid-status-badge" class="badge">PID Ready</span></div>
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; font-size:11px;">
+        <label style="display:flex; flex-direction:column; gap:2px;">
+          <span>Lower Deadband: <strong id="pid-lower-val">0.35</strong></span>
+          <input id="pid-lower" type="range" min="0.05" max="0.85" step="0.01" value="0.35" oninput="syncPidLabels()" aria-label="PID Lower Deadband">
+        </label>
+        <label style="display:flex; flex-direction:column; gap:2px;">
+          <span>Upper Deadband: <strong id="pid-upper-val">0.65</strong></span>
+          <input id="pid-upper" type="range" min="0.10" max="0.95" step="0.01" value="0.65" oninput="syncPidLabels()" aria-label="PID Upper Deadband">
+        </label>
+        <label style="display:flex; flex-direction:column; gap:2px;">
+          <span>Damping Gain: <strong id="pid-damping-val">1.00</strong></span>
+          <input id="pid-damping" type="range" min="0.10" max="5.00" step="0.05" value="1.00" oninput="syncPidLabels()" aria-label="PID Damping Gain">
+        </label>
+        <label style="display:flex; flex-direction:column; gap:2px;">
+          <span>Lead Horizon (ms): <strong id="pid-lead-val">500</strong></span>
+          <input id="pid-lead" type="range" min="50" max="3000" step="50" value="500" oninput="syncPidLabels()" aria-label="PID Lead Time">
+        </label>
+      </div>
+      <div class="controls-row">
+        <button type="button" class="btn-accent" onclick="submitMojoPidTuning()" aria-label="Apply Mojo PID Tuning">Apply Mojo PID</button>
+        <button type="button" onclick="applyPidPreset(0.25, 0.50, 1.80, 750)" aria-label="Conservative PID Preset">Conservative</button>
+        <button type="button" onclick="applyPidPreset(0.45, 0.80, 0.70, 300)" aria-label="Throughput PID Preset">Throughput</button>
+      </div>
+    </div>
+
+    <div class="card" id="panel-mesh-monitor">
+      <div class="card-title"><span>Multi-Node Cognition Mesh Monitor</span><span id="mesh-active-summary">0/0 online</span></div>
+      <div class="form-row">
+        <input id="mesh-node-input" type="text" placeholder="node-id (e.g. edge-02)" style="width:130px;" aria-label="Mesh Node ID">
+        <input id="mesh-endpoint-input" type="text" placeholder="https://10.0.0.2:8999" style="flex:1;" aria-label="Mesh Node Endpoint">
+        <button type="button" class="btn-ok" onclick="submitMeshRegister()" aria-label="Probe or Add Mesh Peer">Probe / Add</button>
+      </div>
+      <div style="max-height:135px; overflow-y:auto;">
+        <table style="width:100%; border-collapse:collapse; font-size:10px;">
+          <thead>
+            <tr style="color:var(--muted); border-bottom:1px solid var(--border); text-align:left;">
+              <th style="padding:3px 4px;">Node</th><th style="padding:3px 4px;">RTT</th><th style="padding:3px 4px;">Status</th><th style="padding:3px 4px;">VMs</th><th style="padding:3px 4px;">Control</th>
+            </tr>
+          </thead>
+          <tbody id="mesh-table-body">
+            <tr><td colspan="5" style="padding:6px; color:var(--muted);">Awaiting cluster_mesh_nodes telemetry...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card" id="panel-sandbox-fsm" style="grid-column: 1 / -1;">
+      <div class="card-title"><span>eBPF Sandbox State Machine Animator</span><span id="sandbox-fsm-status" class="badge">EnforceEperm</span></div>
+      <svg id="sandbox-fsm-svg" viewBox="0 0 680 90" width="100%" height="90" role="img" aria-label="eBPF Syscall Sandbox State Machine" style="background:#050811; border:1px solid var(--border); border-radius:6px;">
+        <line x1="120" y1="45" x2="148" y2="45" stroke="#334155" stroke-width="2" />
+        <line x1="252" y1="45" x2="280" y2="45" stroke="#334155" stroke-width="2" />
+        <line x1="402" y1="45" x2="430" y2="45" stroke="#334155" stroke-width="2" />
+        <line x1="538" y1="45" x2="564" y2="45" stroke="#334155" stroke-width="2" />
+        <g id="fsm-node-disabled"><rect x="16" y="23" width="104" height="44" rx="6" fill="#0f172a" stroke="#334155" stroke-width="1.5" /><text x="68" y="48" fill="#cbd5e1" font-size="11" text-anchor="middle">Disabled</text></g>
+        <g id="fsm-node-audit"><rect x="148" y="23" width="104" height="44" rx="6" fill="#0f172a" stroke="#334155" stroke-width="1.5" /><text x="200" y="48" fill="#fde68a" font-size="11" text-anchor="middle">Audit</text></g>
+        <g id="fsm-node-enforce-eperm"><rect x="280" y="23" width="122" height="44" rx="6" fill="#064e3b" stroke="#10b981" stroke-width="2" /><text x="341" y="48" fill="#ecfdf5" font-size="11" text-anchor="middle">EnforceEperm</text></g>
+        <g id="fsm-node-enforce-kill"><rect x="430" y="23" width="108" height="44" rx="6" fill="#0f172a" stroke="#334155" stroke-width="1.5" /><text x="484" y="48" fill="#fca5a5" font-size="11" text-anchor="middle">EnforceKill</text></g>
+        <g id="fsm-node-quarantine"><rect x="564" y="23" width="104" height="44" rx="6" fill="#0f172a" stroke="#334155" stroke-width="1.5" /><text x="616" y="48" fill="#c4b5fd" font-size="11" text-anchor="middle">Quarantine</text></g>
+      </svg>
+      <div class="controls-row">
+        <button type="button" onclick="transitionSandboxFsm('audit')" aria-label="eBPF Audit Mode">-&gt; Audit</button>
+        <button type="button" class="btn-ok" onclick="transitionSandboxFsm('enforce_eperm')" aria-label="eBPF EnforceEperm Mode">-&gt; EnforceEperm</button>
+        <button type="button" class="btn-danger" onclick="transitionSandboxFsm('enforce_kill')" aria-label="eBPF EnforceKill Mode">-&gt; EnforceKill</button>
+        <button type="button" class="btn-purple" onclick="sendControl({action:'ebpf_quarantine_rollback'})" aria-label="eBPF Quarantine Rollback">-&gt; Quarantine Rollback</button>
+      </div>
+    </div>
+
+    <div class="card" id="panel-process-animator" style="grid-column: 1 / -1;">
+      <div class="card-title"><span>Complex-to-Frontier-Hard Process Animator</span><span id="proc-complexity-badge" class="badge">L1 Super-Complex</span></div>
+      <div class="form-row">
+        <select id="proc-select" style="flex:1;" aria-label="Select Complex Process Pipeline" onchange="selectAnimatedProcess(this.value)">
+          <option value="super_complex_closed_loop">L1 Super-Complex: Closed-Loop Self-Healing &amp; Zero-Drop Hot-Reload</option>
+          <option value="super_complex_ebpf_ssrf">L2 Super-Complex: eBPF Ring Syscall Trap &amp; IMDS SSRF Rollback</option>
+          <option value="extreme_byzantine_pbft">L3 Extreme: Byzantine 3f+1 Swarm Consensus &amp; Equivocation Rejection</option>
+          <option value="extreme_mojo_hysteresis_psi">L4 Extreme: Mojo Homeostatic 500ms-Ahead OOM/PSI Suppression</option>
+          <option value="impossible_non_terminating_spec">L5 Frontier-Hard (Halting/Undecidable): Bounded Fuel + Landlock Guard</option>
+          <option value="impossible_split_brain_consensus">L6 Frontier-Hard (FLP/CAP Partition): Merkle Anti-Entropy Converge</option>
+        </select>
+        <button type="button" id="proc-play-btn" class="btn-accent" onclick="playAnimatedProcess()" aria-label="Animate Selected Process">Animate</button>
+        <button type="button" id="proc-step-btn" onclick="stepAnimatedProcess()" aria-label="Step Process Stage">Step</button>
+        <button type="button" id="proc-reset-btn" onclick="resetAnimatedProcess()" aria-label="Reset Process Animator">Reset</button>
+      </div>
+      <svg id="proc-svg" viewBox="0 0 700 96" width="100%" height="96" role="img" aria-label="Process Execution Pipeline Animator" style="background:#050811; border:1px solid var(--border); border-radius:6px;"></svg>
+      <div id="proc-stage-caption" class="sub" style="padding:4px 6px; background:#050811; border-radius:4px; border:1px solid var(--border);">Select a process and click Animate or Step to execute and animate each stage.</div>
+    </div>
   </section>
 
   <div class="card">
@@ -2457,11 +2557,12 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
 
     function appendLog(line, color = '#cbd5e1') {
       const box = document.getElementById('thought-stream');
+      if (!box) return;
       const div = document.createElement('div');
       div.style.color = color;
       div.textContent = `[${new Date().toLocaleTimeString()}] ${line}`;
       box.prepend(div);
-      while (box.children.length > 60) box.removeChild(box.lastChild);
+      while (box.children.length > 60 && box.lastChild) box.removeChild(box.lastChild);
     }
 
     function openTokenModal(errText = '') {
@@ -2603,6 +2704,225 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
       sendControl(req);
     }
 
+    function syncPidLabels() {
+      const setT = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
+      setT('pid-lower-val', Number(document.getElementById('pid-lower')?.value || 0.35).toFixed(2));
+      setT('pid-upper-val', Number(document.getElementById('pid-upper')?.value || 0.65).toFixed(2));
+      setT('pid-damping-val', Number(document.getElementById('pid-damping')?.value || 1.0).toFixed(2));
+      setT('pid-lead-val', String(Math.round(Number(document.getElementById('pid-lead')?.value || 500))));
+    }
+
+    function applyPidPreset(lower, upper, damping, leadMs) {
+      const setV = (id, v) => { const e = document.getElementById(id); if (e) e.value = String(v); };
+      setV('pid-lower', lower); setV('pid-upper', upper); setV('pid-damping', damping); setV('pid-lead', leadMs);
+      syncPidLabels();
+      submitMojoPidTuning();
+    }
+
+    function submitMojoPidTuning() {
+      const lower = Number(document.getElementById('pid-lower')?.value || 0.35);
+      const upper = Math.min(0.95, Math.max(lower + 0.05, Number(document.getElementById('pid-upper')?.value || 0.65)));
+      const damping = Number(document.getElementById('pid-damping')?.value || 1.0);
+      const lead = Number(document.getElementById('pid-lead')?.value || 500);
+      sendControl({ action: 'tune_mojo_pid', payload: { lower_deadband: lower, upper_deadband: upper, damping_gain: damping, lead_time_ms: lead } });
+    }
+
+    function meshNodeAction(nodeId, op, endpoint) {
+      const payload = { op };
+      if (endpoint) payload.endpoint = endpoint;
+      sendControl({ action: 'mesh_node_action', shard_id: nodeId, mode: op, payload });
+    }
+
+    function submitMeshRegister() {
+      const nodeId = (document.getElementById('mesh-node-input')?.value || '').trim();
+      const endpoint = (document.getElementById('mesh-endpoint-input')?.value || '').trim();
+      if (!nodeId) return;
+      meshNodeAction(nodeId, 'probe', endpoint || undefined);
+    }
+
+    function renderMeshNodesTable(nodes) {
+      const tbody = document.getElementById('mesh-table-body');
+      const summary = document.getElementById('mesh-active-summary');
+      const list = Array.isArray(nodes) ? nodes : [];
+      const onlineCount = list.filter(n => n && n.status !== 'isolated').length;
+      if (summary) summary.textContent = `${onlineCount}/${list.length} online`;
+      if (!tbody) return;
+      tbody.innerHTML = '';
+      if (list.length === 0) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = 5; td.style.cssText = 'padding:6px; color:var(--muted);';
+        td.textContent = 'No cluster_mesh_nodes connected. Register or probe a peer above.';
+        tr.appendChild(td); tbody.appendChild(tr); return;
+      }
+      list.forEach(n => {
+        const tr = document.createElement('tr');
+        tr.style.borderBottom = '1px solid #1e293b';
+        const isIso = n.status === 'isolated';
+        const mkTd = (txt, col) => { const td = document.createElement('td'); td.style.padding = '4px'; if (col) td.style.color = col; td.textContent = txt; return td; };
+        tr.appendChild(mkTd(n.node_id || 'peer', '#38bdf8'));
+        tr.appendChild(mkTd(`${Number(n.latency_ms || 0).toFixed(1)}ms`, '#cbd5e1'));
+        tr.appendChild(mkTd(n.status || 'online', isIso ? '#f87171' : '#34d399'));
+        tr.appendChild(mkTd(String(n.active_microvms || 0), '#e2e8f0'));
+        const ctrlTd = document.createElement('td'); ctrlTd.style.cssText = 'padding:4px; display:flex; gap:4px;';
+        const pBtn = document.createElement('button'); pBtn.type = 'button'; pBtn.textContent = 'Probe';
+        pBtn.addEventListener('click', () => meshNodeAction(n.node_id, 'probe'));
+        const tBtn = document.createElement('button'); tBtn.type = 'button'; tBtn.textContent = isIso ? 'Restore' : 'Isolate';
+        tBtn.addEventListener('click', () => meshNodeAction(n.node_id, isIso ? 'restore' : 'isolate'));
+        ctrlTd.appendChild(pBtn); ctrlTd.appendChild(tBtn); tr.appendChild(ctrlTd);
+        tbody.appendChild(tr);
+      });
+    }
+
+    function renderSandboxFsm(enforceMode, consolidationStatus) {
+      const isQ = String(consolidationStatus || '').includes('quarantine');
+      const activeKey = isQ ? 'QuarantineRollback' : String(enforceMode || 'EnforceEperm');
+      const badge = document.getElementById('sandbox-fsm-status');
+      if (badge) badge.textContent = activeKey;
+      const map = { Disabled: 'fsm-node-disabled', Audit: 'fsm-node-audit', EnforceEperm: 'fsm-node-enforce-eperm', EnforceKill: 'fsm-node-enforce-kill', QuarantineRollback: 'fsm-node-quarantine' };
+      Object.entries(map).forEach(([k, id]) => {
+        const g = document.getElementById(id);
+        const rect = g && g.querySelector ? g.querySelector('rect') : null;
+        if (rect && rect.setAttribute) {
+          const active = k === activeKey;
+          rect.setAttribute('stroke', active ? '#38bdf8' : '#334155');
+          rect.setAttribute('stroke-width', active ? '2.5' : '1.5');
+          rect.setAttribute('fill', active ? '#0c4a6e' : '#0f172a');
+        }
+      });
+    }
+
+    function transitionSandboxFsm(mode) {
+      renderSandboxFsm(mode === 'enforce_kill' ? 'EnforceKill' : (mode === 'audit' ? 'Audit' : 'EnforceEperm'), 'applying');
+      sendControl({ action: 'apply_ebpf_policy', mode });
+    }
+
+    const PROCESS_PIPELINES = {
+      super_complex_closed_loop: { tier: 'L1 Super-Complex', stages: [
+        { name: 'PSI Sample', desc: 'Collect live OTel hardware + PSI avg10 sample', control: { action: 'inject_chaos', kind: 'latency_spike', intensity: 0.45 } },
+        { name: 'PID Homeostasis', desc: 'Mojo 500ms-ahead hysteresis clamps concurrency', control: { action: 'tune_mojo_pid', payload: { lower_deadband: 0.30, upper_deadband: 0.60, damping_gain: 1.4, lead_time_ms: 500 } } },
+        { name: 'Vector Match', desc: 'LanceDB HNSW Merkle lookup recovers fix pattern', control: { action: 'sync_vector_fabric', payload: { failure_snapshot: true } } },
+        { name: 'CoW Verify', desc: 'Run First-Green verification in bounded /dev/shm jail', control: { action: 'trigger_pgo_bolt', mode: 'auto' } },
+        { name: 'Zero-Drop Swap', desc: 'Atomic Hot-WASM adapter swap with 0 dropped frames', control: { action: 'hot_swap_adapter' } }
+      ]},
+      super_complex_ebpf_ssrf: { tier: 'L2 Super-Complex', stages: [
+        { name: 'Syscall Probe', desc: 'Intercept untrusted connect4(169.254.169.254) IMDS attempt', control: { action: 'apply_ebpf_policy', mode: 'audit' } },
+        { name: 'BPF Ringbuf', desc: 'Emit structured EbpfRingEventDto to daemon safety plane', control: null },
+        { name: 'Quarantine', desc: 'Engage eBPF quarantine rollback & snapshot isolation', control: { action: 'ebpf_quarantine_rollback' } },
+        { name: 'Hot-Patch', desc: 'Escalate kernel map live to EnforceKill', control: { action: 'apply_ebpf_policy', mode: 'enforce_kill' } },
+        { name: 'Verified Safe', desc: 'Confirm zero unauthorized outbound SSRF sockets remain', control: null }
+      ]},
+      extreme_byzantine_pbft: { tier: 'L3 Extreme', stages: [
+        { name: 'Propose DAG', desc: 'Broadcast BFT workflow digest across 3f+1 validators', control: { action: 'propose_bft_workflow', workflow: 'Verify invariant safety', simulate_byzantine: false } },
+        { name: 'Equivocation Trap', desc: 'Detect conflicting signed vote from faulty peer', control: { action: 'propose_bft_workflow', workflow: 'Reject forked state', simulate_byzantine: true } },
+        { name: 'View Change', desc: 'Advance PBFT epoch view and fence compromised peer', control: null },
+        { name: '2f+1 Quorum', desc: 'Collect deterministic commit certificates from honest peers', control: { action: 'propose_bft_workflow', workflow: 'Finalize honest commit', simulate_byzantine: false } },
+        { name: 'Ledger Seal', desc: 'Persist BLAKE3 provenance receipt across cockpit', control: null }
+      ]},
+      extreme_mojo_hysteresis_psi: { tier: 'L4 Extreme', stages: [
+        { name: 'OOM/PSI Surge', desc: 'Simulate sudden RAM/PSI exhaustion spike on 8GB host', control: { action: 'inject_chaos', kind: 'memory_pressure', intensity: 0.7 } },
+        { name: 'Deadband Clamp', desc: 'Apply strict Mojo PID hysteresis band 0.25..0.50 & damping 1.8', control: { action: 'tune_mojo_pid', payload: { lower_deadband: 0.25, upper_deadband: 0.50, damping_gain: 1.8, lead_time_ms: 750 } } },
+        { name: 'Govern Override', desc: 'Throttle CPU package cleanly into powersave thermals', control: { action: 'governor_override', cpu_governor: 'powersave' } },
+        { name: 'Slab Reclaim', desc: 'Drop MGLRU TTL to reclaim page cache safely', control: null },
+        { name: 'Restore Balanced', desc: 'Release override once PSI settles below 5%', control: { action: 'governor_override', release_override: true } }
+      ]},
+      impossible_non_terminating_spec: { tier: 'L5 Frontier-Hard', stages: [
+        { name: 'Unbounded Spec', desc: 'Ingest undecidable/non-terminating self-referential task', control: null },
+        { name: 'Fuel Ceiling', desc: 'Enforce strict WASM instruction fuel ceiling before execution', control: { action: 'execute_tiered_task', tier: 'wasm', task: 'bounded_halting_guard', capability: 'wasm:invoke' } },
+        { name: 'Process Group', desc: 'Bind subprocess PGID + CARGO_BUILD_JOBS=1 to block RAM bomb', control: null },
+        { name: 'Bounded Halt', desc: 'Terminate stalled branch deterministically without OS hang', control: { action: 'ebpf_quarantine_rollback' } },
+        { name: 'Proof Certificate', desc: 'Emit finite failure witness & preserve clean workspace', control: null }
+      ]},
+      impossible_split_brain_consensus: { tier: 'L6 Frontier-Hard', stages: [
+        { name: 'Link Partition', desc: 'Isolate partitioned peer node-alpha during concurrent writes', control: { action: 'mesh_node_action', shard_id: 'node-alpha', mode: 'isolate', payload: { op: 'isolate', endpoint: '10.0.0.1:8999' } } },
+        { name: 'Fence Minority', desc: 'Block stale leader writes via PBFT view epoch check', control: { action: 'propose_bft_workflow', workflow: 'Fence minority leader', simulate_byzantine: true } },
+        { name: 'Merkle Diff', desc: 'Exchange compact Merkle anti-entropy digests across fabric', control: { action: 'sync_vector_fabric', payload: { failure_snapshot: false } } },
+        { name: 'Witness Converge', desc: 'Restore peer with winning canonical state hash', control: { action: 'mesh_node_action', shard_id: 'node-alpha', mode: 'restore', payload: { op: 'restore' } } },
+        { name: 'Linearizable OK', desc: 'Confirm zero split-brain divergence across cluster mesh', control: null }
+      ]}
+    };
+
+    const procAnim = { key: 'super_complex_closed_loop', step: -1, playing: false, timer: null };
+
+    function renderProcessPipelineSvg() {
+      const svg = document.getElementById('proc-svg');
+      const badge = document.getElementById('proc-complexity-badge');
+      const caption = document.getElementById('proc-stage-caption');
+      const spec = PROCESS_PIPELINES[procAnim.key] || PROCESS_PIPELINES.super_complex_closed_loop;
+      if (badge) badge.textContent = spec.tier;
+      if (!svg) return;
+      const stages = spec.stages;
+      const boxW = 118, gap = 20, startX = 16;
+      const parts = [];
+      stages.forEach((st, idx) => {
+        const x = startX + idx * (boxW + gap);
+        const done = idx < procAnim.step;
+        const cur = idx === procAnim.step;
+        if (idx > 0) {
+          const prevX = startX + (idx - 1) * (boxW + gap) + boxW;
+          parts.push(`<line x1="${prevX}" y1="48" x2="${x}" y2="48" stroke="${done || cur ? '#38bdf8' : '#334155'}" stroke-width="${cur ? 3 : 2}" />`);
+        }
+        parts.push(`<g><rect x="${x}" y="20" width="${boxW}" height="56" rx="6" fill="${cur ? '#0c4a6e' : (done ? '#064e3b' : '#0f172a')}" stroke="${cur ? '#38bdf8' : (done ? '#10b981' : '#334155')}" stroke-width="${cur ? 2.5 : 1.5}" /><text x="${x + boxW / 2}" y="42" fill="#94a3b8" font-size="9" text-anchor="middle">STAGE ${idx + 1}</text><text x="${x + boxW / 2}" y="59" fill="${cur ? '#f0f9ff' : '#cbd5e1'}" font-size="10" font-weight="bold" text-anchor="middle">${escapeHtml(st.name)}</text></g>`);
+      });
+      svg.innerHTML = parts.join('');
+      if (caption) {
+        if (procAnim.step < 0) caption.textContent = `Ready [${spec.tier}]: ${stages.length} stages. Click Animate or Step.`;
+        else { const curS = stages[Math.min(procAnim.step, stages.length - 1)]; caption.textContent = `[Stage ${procAnim.step + 1}/${stages.length} - ${curS.name}] ${curS.desc}`; }
+      }
+    }
+
+    function selectAnimatedProcess(key) {
+      if (PROCESS_PIPELINES[key]) procAnim.key = key;
+      resetAnimatedProcess();
+    }
+
+    function resetAnimatedProcess() {
+      procAnim.playing = false;
+      if (procAnim.timer) { clearTimeout(procAnim.timer); procAnim.timer = null; }
+      procAnim.step = -1;
+      const b = document.getElementById('proc-play-btn');
+      if (b) b.textContent = 'Animate';
+      renderProcessPipelineSvg();
+    }
+
+    async function stepAnimatedProcess() {
+      const spec = PROCESS_PIPELINES[procAnim.key] || PROCESS_PIPELINES.super_complex_closed_loop;
+      if (procAnim.step + 1 >= spec.stages.length) {
+        procAnim.playing = false;
+        const b = document.getElementById('proc-play-btn');
+        if (b) b.textContent = 'Animate';
+        return false;
+      }
+      procAnim.step += 1;
+      renderProcessPipelineSvg();
+      const st = spec.stages[procAnim.step];
+      appendLog(`[ANIM:${spec.tier}] Stage ${procAnim.step + 1}/${spec.stages.length}: ${st.name} - ${st.desc}`, '#38bdf8');
+      if (st && st.control) await sendControl(st.control);
+      return procAnim.step + 1 < spec.stages.length;
+    }
+
+    function playAnimatedProcess() {
+      const b = document.getElementById('proc-play-btn');
+      if (procAnim.playing) {
+        procAnim.playing = false;
+        if (procAnim.timer) { clearTimeout(procAnim.timer); procAnim.timer = null; }
+        if (b) b.textContent = 'Animate';
+        return;
+      }
+      const spec = PROCESS_PIPELINES[procAnim.key] || PROCESS_PIPELINES.super_complex_closed_loop;
+      if (procAnim.step + 1 >= spec.stages.length) procAnim.step = -1;
+      procAnim.playing = true;
+      if (b) b.textContent = 'Pause';
+      const delay = (document.hidden || (reducedMotionQuery && reducedMotionQuery.matches)) ? 120 : 420;
+      const tick = async () => {
+        if (!procAnim.playing) return;
+        const more = await stepAnimatedProcess();
+        if (more && procAnim.playing) procAnim.timer = setTimeout(tick, delay);
+        else { procAnim.playing = false; if (b) b.textContent = 'Animate'; }
+      };
+      tick();
+    }
+
     function applyTelemetry(data) {
       if (!data || !data.timestamp_iso) return;
       latestPacket = data;
@@ -2686,6 +3006,25 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
       document.getElementById('cpu-sub').textContent =
         `${(data.cpu_pkg_temp_c || 0).toFixed(1)} C | ${data.cpu_governor || 'performance'}`;
       document.getElementById('consolidation-badge').textContent = data.consolidation_status || 'idle';
+
+      const hp = data.hardware_pressure || {};
+      const es = data.ebpf_safety || {};
+      const psiVal = document.getElementById('psi-val');
+      if (psiVal) psiVal.textContent = `${Number(hp.psi_mem_some_avg10 || data.memory_psi_avg10 || 0).toFixed(2)}% / ${Number(hp.psi_mem_full_avg10 || 0).toFixed(2)}%`;
+      const psiSub = document.getElementById('psi-sub');
+      if (psiSub) psiSub.textContent = `MGLRU TTL: ${data.mglru_min_ttl_ms || 1000}ms | Safe Workers: ${hp.recommended_concurrency || 2}`;
+      const delB = document.getElementById('mojo-deleted-badge');
+      if (delB) delB.textContent = `${hp.deleted_mojo_libs_count || 0} Deleted`;
+      const ebpfMode = document.getElementById('ebpf-mode-badge');
+      if (ebpfMode) ebpfMode.textContent = es.enforce_mode || 'EnforceEperm';
+      const ebpfVal = document.getElementById('ebpf-val');
+      if (ebpfVal) ebpfVal.textContent = `${es.total_checks || 0} Checks / ${es.kill_hits || 0} Kills`;
+      const ebpfSub = document.getElementById('ebpf-sub');
+      if (ebpfSub) ebpfSub.textContent = `IMDS Blocks: ${es.connect4_imds_blocks || 0} | 100ms Preempt: ${es.homeostatic_100ms_preemptions || 0}`;
+      const pidBadge = document.getElementById('pid-status-badge');
+      if (pidBadge) pidBadge.textContent = ng.is_mojo_accelerated ? 'Mojo Active' : 'PID Ready';
+      renderMeshNodesTable(data.cluster_mesh_nodes || []);
+      renderSandboxFsm(es.enforce_mode || 'EnforceEperm', data.consolidation_status || 'idle');
 
       const rack = document.getElementById('adapter-rack');
       const adapters = wp.active_wasm_adapters || [];
@@ -2869,7 +3208,10 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
     function draw3dFrame(t) {
       if (document.hidden || (reducedMotionQuery && reducedMotionQuery.matches)) return;
       const now = t || performance.now();
-      if (now - last3dDrawMs < 33) {
+      const devMem = (typeof navigator !== 'undefined' && navigator.deviceMemory) ? Number(navigator.deviceMemory) : 16;
+      const curTemp = Number(latestPacket?.cpu_pkg_temp_c || 0);
+      const minFrameMs = (devMem <= 8 || curTemp >= 78) ? 100 : 33;
+      if (now - last3dDrawMs < minFrameMs) {
         requestAnimationFrame(draw3dFrame);
         return;
       }
@@ -3118,6 +3460,7 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
     updateOfflineBadge(!navigator.onLine);
     initServiceWorker();
     applyInitialAction();
+    renderProcessPipelineSvg();
     refreshState();
     connectWebSocket(false);
     drawTimeSeries();

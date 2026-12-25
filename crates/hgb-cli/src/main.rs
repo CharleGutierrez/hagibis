@@ -5082,6 +5082,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             let mut cfg = desktop_ide::DesktopLaunchConfig::default();
             cfg.port = port;
             cfg.custom_browser = browser;
+            cfg.auth_token = std::env::var("HGB_IDE_TOKEN").ok().filter(|t| !t.trim().is_empty());
 
             let launcher = desktop_ide::DesktopIdeLauncher::new(Some(cfg));
             println!("  Port:      {}", port);
