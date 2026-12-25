@@ -221,7 +221,7 @@ impl crate::telemetry_websocket_hub::CockpitControlHandler for VisualIdeCockpitC
             }
             "tune_mojo_pid" => {
                 let mut pkt = hub.get_latest().await;
-                let (ok, mut msg) = crate::telemetry_websocket_hub::apply_mojo_pid_tuning(&req, &mut pkt);
+                let (ok, mut msg) = crate::telemetry_websocket_hub::apply_mojo_pid_tuning(&mut pkt, &req);
                 let mojo_lib_present = self.workspace_root.join("libhgb_mojo_governor.so").exists()
                     || Path::new("/usr/local/lib/libhgb_mojo_governor.so").exists();
                 pkt.neural_governor.is_mojo_accelerated = mojo_lib_present;
@@ -246,7 +246,7 @@ impl crate::telemetry_websocket_hub::CockpitControlHandler for VisualIdeCockpitC
                     .trim()
                     .to_ascii_lowercase();
                 let mut pkt = hub.get_latest().await;
-                let (ok, mut msg) = crate::telemetry_websocket_hub::apply_mesh_node_action(&req, &mut pkt);
+                let (ok, mut msg) = crate::telemetry_websocket_hub::apply_mesh_node_action(&mut pkt, &req);
                 if ok && (op == "probe" || op == "ping") {
                     if let Some(node_id) = req
                         .param_str(&req.shard_id, "node_id")
@@ -269,7 +269,7 @@ impl crate::telemetry_websocket_hub::CockpitControlHandler for VisualIdeCockpitC
                                 .await
                                 {
                                     Ok(Ok(_)) => {
-                                        node.latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                        node.latency_ms = (t0.elapsed().as_secs_f64() * 1000.0) as f32;
                                         node.status = "online".to_string();
                                         msg = format!(
                                             "Probed '{}' ({}) live TCP RTT={:.2}ms",
