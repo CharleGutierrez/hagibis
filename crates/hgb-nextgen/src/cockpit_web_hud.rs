@@ -305,6 +305,8 @@ const COCKPIT_HTML: &str = r#"<!DOCTYPE html>
     }
     header {
       display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
       justify-content: space-between;
       align-items: center;
       padding-bottom: 1rem;
@@ -333,7 +335,7 @@ const COCKPIT_HTML: &str = r#"<!DOCTYPE html>
     .badge-boosted { background: rgba(56, 189, 248, 0.2); color: var(--accent); border: 1px solid var(--accent); }
     .grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
       gap: 1.25rem;
     }
     .card {
@@ -416,6 +418,11 @@ const COCKPIT_HTML: &str = r#"<!DOCTYPE html>
       grid-template-columns: repeat(4, 1fr);
       gap: 0.5rem;
       margin-top: 0.75rem;
+    }
+    @media (max-width: 640px) {
+      .cores-grid {
+        grid-template-columns: repeat(2, 1fr);
+      }
     }
     .core-pill {
       background: #1a2333;
@@ -558,7 +565,7 @@ const COCKPIT_HTML: &str = r#"<!DOCTYPE html>
             <label style="font-size:0.75rem; font-weight:700; color:var(--text-muted); text-transform:uppercase; display:block; margin-bottom:0.35rem;">
               Masterclass Scenario
             </label>
-            <select id="hud-sim-scenario" style="width:100%; background:#1a2333; color:var(--text); border:1px solid var(--border); padding:0.6rem; border-radius:0.375rem; font-size:0.85rem; font-family:inherit;">
+            <select id="hud-sim-scenario" onchange="previewHudScenarioStages()" style="width:100%; background:#1a2333; color:var(--text); border:1px solid var(--border); padding:0.6rem; border-radius:0.375rem; font-size:0.85rem; font-family:inherit;">
               <option value="ch8_self_healing">Chapter 8: Closed-Loop Self-Healing &amp; Dynatune Escalation</option>
               <option value="ch8_chaos_injection">Chapter 8: Chaos Fault Injection &amp; Auto-Repair</option>
               <option value="ch8_dynatune_scaling">Chapter 8: Dynamic Dynatune Scaling &amp; Thermal Governor</option>
@@ -697,9 +704,31 @@ const COCKPIT_HTML: &str = r#"<!DOCTYPE html>
     window.addEventListener('resize', renderAllCharts);
     renderAllCharts();
 
-    // WebSocket connection for real-time telemetry with auto-reconnect
+    function consumeHudUrlToken() {
+      try {
+        const params = new URLSearchParams(window.location.search || '');
+        let tok = params.get('token');
+        const hash = window.location.hash || '';
+        if (!tok && hash.includes('hgb_token=')) {
+          const hp = new URLSearchParams(hash.replace(/^#/, ''));
+          tok = hp.get('hgb_token');
+        }
+        if (tok && typeof sessionStorage !== 'undefined') {
+          sessionStorage.setItem('hgb_cockpit_token', tok);
+        }
+        if (typeof history !== 'undefined' && history.replaceState && (window.location.hash || window.location.search.includes('token='))) {
+          history.replaceState(null, '', window.location.pathname);
+        }
+        return tok || (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('hgb_cockpit_token') : '') || '';
+      } catch (_) {
+        return '';
+      }
+    }
+
+    // WebSocket connection for real-time telemetry with auto-reconnect & auth token forwarding
     const loc = window.location;
-    const wsUri = (loc.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + loc.host + '/ws/telemetry';
+    const hudToken = consumeHudUrlToken();
+    const wsUri = (loc.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + loc.host + '/ws/telemetry' + (hudToken ? '?token=' + encodeURIComponent(hudToken) : '');
     let ws = null;
     let wsReconnectTimer = null;
 
@@ -734,14 +763,17 @@ const COCKPIT_HTML: &str = r#"<!DOCTYPE html>
           });
         }
 
-        // Governor Badge
+        // Governor Badge & Boost button sync
         const bBadge = document.getElementById('boost-badge');
+        const boostBtn = document.getElementById('btn-boost');
         if (data.cpu_governor === 'performance') {
           bBadge.className = 'badge badge-boosted';
           bBadge.textContent = 'BOOSTED';
+          if (boostBtn) { boostBtn.textContent = '🔋 Return to Powersave'; boostBtn.classList.add('active'); }
         } else {
           bBadge.className = 'badge';
           bBadge.textContent = 'POWERSAVE';
+          if (boostBtn) { boostBtn.textContent = '⚡ Toggle Boost Mode'; boostBtn.classList.remove('active'); }
         }
 
         // 2. Token Widget
@@ -817,10 +849,15 @@ const COCKPIT_HTML: &str = r#"<!DOCTYPE html>
     }
 
     function connectHudWebSocket() {
+      if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
       try {
         ws = new WebSocket(wsUri);
         ws.onmessage = handleHudTelemetryMessage;
+        ws.onerror = function() {
+          try { ws.close(); } catch (_) {}
+        };
         ws.onclose = function() {
+          ws = null;
           if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
           wsReconnectTimer = setTimeout(connectHudWebSocket, 3000);
         };
@@ -831,8 +868,17 @@ const COCKPIT_HTML: &str = r#"<!DOCTYPE html>
     connectHudWebSocket();
 
     function toggleBoost() {
-      fetch('/api/boost', { method: 'POST' })
-        .then(r => r.json())
+      const headers = {};
+      const tok = consumeHudUrlToken();
+      if (tok) {
+        headers['x-hgb-token'] = tok;
+        headers['Authorization'] = 'Bearer ' + tok;
+      }
+      fetch('/api/boost', { method: 'POST', headers })
+        .then(r => {
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          return r.json();
+        })
         .then(data => {
           const btn = document.getElementById('btn-boost');
           if (data.boosted) {
@@ -857,6 +903,16 @@ const COCKPIT_HTML: &str = r#"<!DOCTYPE html>
           await new Promise(r => setTimeout(r, 100));
         }
         return pyodideInstanceHUD;
+      }
+      const devMem = (typeof navigator !== 'undefined' && navigator.deviceMemory) ? Number(navigator.deviceMemory) : 8;
+      if (devMem <= 8) {
+        const badge = document.getElementById('pyodide-wasm-badge');
+        if (badge) {
+          badge.textContent = 'Native 8GB Safe Mode';
+          badge.style.color = '#10b981';
+          badge.style.borderColor = '#10b981';
+        }
+        return null;
       }
       isPyodideLoading = true;
       const badge = document.getElementById('pyodide-wasm-badge');
@@ -896,6 +952,9 @@ const COCKPIT_HTML: &str = r#"<!DOCTYPE html>
       if (events) events.innerHTML = '<div style="color:var(--text-muted); font-style:italic;">Awaiting live simulation trigger...</div>';
     }
 
+    function escSvgText(s) {
+      return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
     function renderHudProcessSvg(stages, activeIdx) {
       const svg = document.getElementById('hud-proc-svg');
       if (!svg) return;
@@ -908,11 +967,26 @@ const COCKPIT_HTML: &str = r#"<!DOCTYPE html>
         if (idx > 0) {
           parts.push(`<line x1="${startX + (idx - 1) * (boxW + gap) + boxW}" y1="38" x2="${x}" y2="38" stroke="${done || cur ? '#38bdf8' : '#334155'}" stroke-width="${cur ? 2.5 : 1.5}" />`);
         }
-        parts.push(`<g><rect x="${x}" y="14" width="${boxW}" height="48" rx="6" fill="${cur ? '#0c4a6e' : (done ? '#064e3b' : '#0f172a')}" stroke="${cur ? '#38bdf8' : (done ? '#10b981' : '#334155')}" stroke-width="${cur ? 2 : 1.2}" /><text x="${x + boxW / 2}" y="42" fill="${cur ? '#f0f9ff' : '#cbd5e1'}" font-size="10" font-weight="bold" text-anchor="middle">${label}</text></g>`);
+        parts.push(`<g><rect x="${x}" y="14" width="${boxW}" height="48" rx="6" fill="${cur ? '#0c4a6e' : (done ? '#064e3b' : '#0f172a')}" stroke="${cur ? '#38bdf8' : (done ? '#10b981' : '#334155')}" stroke-width="${cur ? 2 : 1.2}" /><text x="${x + boxW / 2}" y="42" fill="${cur ? '#f0f9ff' : '#cbd5e1'}" font-size="10" font-weight="bold" text-anchor="middle">${escSvgText(label)}</text></g>`);
       });
       svg.innerHTML = parts.join('');
     }
-    renderHudProcessSvg(['1. Sense', '2. Diagnose', '3. Sandbox', '4. Verify', '5. Commit'], -1);
+    const HUD_SCENARIO_STAGES = {
+      ch8_self_healing: ['Sense PSI', 'Diagnose', 'Sandbox', 'Verify', 'Healed'],
+      ch8_chaos_injection: ['Chaos Fault', 'MGLRU Trim', 'Fallback', 'Drain Queue', 'Recovered'],
+      ch8_dynatune_scaling: ['Thermal Read', 'EPP Shift', 'Freq Scale', 'PSI Clamp', 'Nominal'],
+      ch2_hybrid_router: ['Risk Score', 'WASM Fast', 'Cap Check', 'MicroVM Esc', 'Receipt'],
+      ch4_superpowers_bench: ['PBFT Quorum', 'Myers SIMD', 'Arrow SHM', 'WASM Fuel', '125/125 OK'],
+      extreme_byzantine_pbft: ['Propose DAG', 'Equiv Trap', 'View Change', '2f+1 Quorum', 'BLAKE3 Seal'],
+      impossible_non_terminating_spec: ['Halting Spec', 'Fuel Ceiling', 'PGID+j=1', 'Bounded Halt', 'Safe Witness'],
+      impossible_split_brain_consensus: ['Partition', 'Fence Minor', 'Merkle Sync', 'Restore Peer', 'Linearizable'],
+    };
+    function previewHudScenarioStages() {
+      const sel = document.getElementById('hud-sim-scenario');
+      const key = sel ? sel.value : 'ch8_self_healing';
+      renderHudProcessSvg(HUD_SCENARIO_STAGES[key] || HUD_SCENARIO_STAGES.ch8_self_healing, -1);
+    }
+    previewHudScenarioStages();
 
     async function runHudPyodideSimulation() {
       const scenario = document.getElementById('hud-sim-scenario').value;
@@ -1032,6 +1106,9 @@ def simulate_autonomous_loop(scenario_name):
 result_json = simulate_autonomous_loop(scenario_name)
 `;
 
+      const stages = HUD_SCENARIO_STAGES[scenario] || HUD_SCENARIO_STAGES.ch8_self_healing;
+      renderHudProcessSvg(stages, 0);
+
       const startTime = performance.now();
       try {
         const py = await getPyodideHUD();
@@ -1049,6 +1126,7 @@ result_json = simulate_autonomous_loop(scenario_name)
               addEvent(tag, sev, detail);
             });
           }
+          renderHudProcessSvg(stages, stages.length);
           if (pyRes.metrics) {
             document.getElementById('sim-metric-freq').textContent = (pyRes.metrics.freq_mhz / 1000).toFixed(2) + ' GHz';
             document.getElementById('sim-metric-temp').textContent = pyRes.metrics.temp_c.toFixed(1) + '°C';
@@ -1056,17 +1134,6 @@ result_json = simulate_autonomous_loop(scenario_name)
           }
         } else {
           // Scenario-aware native JavaScript simulation fallback with live SVG stage animation
-          const scenarioStages = {
-            ch8_self_healing: ['Fault Inject', 'Dynatune', 'LanceDB', 'CoW Verify', 'Hot-Reload'],
-            ch8_chaos_injection: ['Chaos Fault', 'MGLRU Trim', 'Fallback', 'Drain Queue', 'Recovered'],
-            ch8_dynatune_scaling: ['Thermal Read', 'EPP Shift', 'Freq Scale', 'PSI Clamp', 'Nominal'],
-            ch2_hybrid_router: ['Risk Score', 'WASM Fast', 'Cap Check', 'MicroVM Esc', 'Receipt'],
-            ch4_superpowers_bench: ['PBFT Quorum', 'Myers SIMD', 'Arrow SHM', 'WASM Fuel', '125/125 OK'],
-            extreme_byzantine_pbft: ['Propose DAG', 'Equiv Trap', 'View Change', '2f+1 Quorum', 'BLAKE3 Seal'],
-            impossible_non_terminating_spec: ['Halting Spec', 'Fuel Ceiling', 'PGID+j=1', 'Bounded Halt', 'Safe Witness'],
-            impossible_split_brain_consensus: ['Partition', 'Fence Minor', 'Merkle Sync', 'Restore Peer', 'Linearizable'],
-          };
-          const stages = scenarioStages[scenario] || scenarioStages.ch8_self_healing;
           term.textContent += `[Native Kernel Runner] Executing scenario: ${scenario}...\n`;
           for (let i = 0; i < stages.length; i++) {
             renderHudProcessSvg(stages, i);
@@ -1075,6 +1142,7 @@ result_json = simulate_autonomous_loop(scenario_name)
             term.textContent += `[Stage ${i + 1}/${stages.length}] ${stages[i]} -> OK\n`;
             await new Promise(r => setTimeout(r, 60));
           }
+          renderHudProcessSvg(stages, stages.length);
           document.getElementById('sim-metric-freq').textContent = scenario.includes('impossible') ? '2.40 GHz' : '3.10 GHz';
           document.getElementById('sim-metric-temp').textContent = scenario.includes('impossible') ? '48.0°C' : '50.5°C';
           document.getElementById('sim-metric-queue').textContent = '0 Tasks';
@@ -1106,19 +1174,36 @@ async fn handle_status(State(state): State<Arc<CockpitWebServerState>>) -> impl 
 async fn handle_boost(State(state): State<Arc<CockpitWebServerState>>) -> impl IntoResponse {
     let current = state.is_boosted.load(Ordering::SeqCst);
     let next = !current;
-    state.is_boosted.store(next, Ordering::SeqCst);
 
-    if next {
-        let _ = state.fuse.boost_performance("performance_cockpit");
+    let res = if next {
+        state.fuse.boost_performance("performance_cockpit").map(|_| ())
     } else {
-        let _ = state.fuse.drop_to_powersave();
+        state.fuse.drop_to_powersave()
+    };
+
+    if let Err(e) = res {
+        return (
+            axum::http::StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "status": "error",
+                "boosted": current,
+                "governor": if current { "performance" } else { "powersave" },
+                "error": e.to_string(),
+            })),
+        )
+            .into_response();
     }
 
-    Json(serde_json::json!({
-        "status": "ok",
-        "boosted": next,
-        "governor": if next { "performance" } else { "powersave" }
-    }))
+    state.is_boosted.store(next, Ordering::SeqCst);
+    (
+        axum::http::StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "ok",
+            "boosted": next,
+            "governor": if next { "performance" } else { "powersave" }
+        })),
+    )
+        .into_response()
 }
 
 /// OpenTelemetry metrics endpoint: serves Prometheus text or OTLP JSON format
@@ -1180,12 +1265,26 @@ async fn handle_ws_upgrade(
 async fn handle_ws_socket(mut socket: WebSocket, state: Arc<CockpitWebServerState>) {
     let mut rx = state.tx_broadcast.subscribe();
 
-    // Stream live telemetry snapshots to connected browser client
-    while let Ok(telemetry) = rx.recv().await {
-        if let Ok(json_str) = serde_json::to_string(&telemetry) {
-            if socket.send(Message::Text(json_str)).await.is_err() {
-                break;
+    // Send an immediate snapshot on connect so the HUD is never blank for 500ms
+    let initial = state.sample_telemetry().await;
+    if let Ok(json_str) = serde_json::to_string(&initial) {
+        if socket.send(Message::Text(json_str)).await.is_err() {
+            return;
+        }
+    }
+
+    // Stream live telemetry snapshots, tolerating transient consumer lag without disconnecting
+    loop {
+        match rx.recv().await {
+            Ok(telemetry) => {
+                if let Ok(json_str) = serde_json::to_string(&telemetry) {
+                    if socket.send(Message::Text(json_str)).await.is_err() {
+                        break;
+                    }
+                }
             }
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => break,
         }
     }
 }
@@ -1195,7 +1294,7 @@ async fn hud_security_and_auth_middleware(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    use axum::http::{HeaderValue, StatusCode};
+    use axum::http::{HeaderValue, Method, StatusCode};
     let origin = req
         .headers()
         .get("origin")
@@ -1207,6 +1306,23 @@ async fn hud_security_and_auth_middleware(
             *resp.status_mut() = StatusCode::FORBIDDEN;
             return resp;
         }
+    }
+
+    // Short-circuit CORS preflight before auth checks
+    if req.method() == Method::OPTIONS {
+        let mut resp = Response::new(axum::body::Body::empty());
+        *resp.status_mut() = StatusCode::NO_CONTENT;
+        let headers = resp.headers_mut();
+        if let Some(ref orig) = origin {
+            if let Ok(val) = HeaderValue::from_str(orig) {
+                headers.insert("Access-Control-Allow-Origin", val);
+                headers.insert("Vary", HeaderValue::from_static("Origin"));
+            }
+        }
+        headers.insert("Access-Control-Allow-Methods", HeaderValue::from_static("GET, POST, OPTIONS"));
+        headers.insert("Access-Control-Allow-Headers", HeaderValue::from_static("Authorization, x-hgb-token, Content-Type"));
+        headers.insert("Access-Control-Max-Age", HeaderValue::from_static("86400"));
+        return resp;
     }
 
     if let Ok(expected_token) = std::env::var("HGB_COCKPIT_TOKEN") {

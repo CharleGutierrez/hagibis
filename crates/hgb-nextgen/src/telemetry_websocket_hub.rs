@@ -1576,11 +1576,10 @@ impl TelemetryWebSocketHub {
         }
         match parsed.host_str() {
             Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1") => {
-                if let Some(port) = parsed.port() {
-                    port == server_port || server_port == 0
-                } else {
-                    true
-                }
+                parsed
+                    .port_or_known_default()
+                    .map(|p| p == server_port || server_port == 0)
+                    .unwrap_or(false)
             }
             _ => false,
         }
@@ -2492,7 +2491,7 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
         <button type="button" onclick="closeTokenModal()" aria-label="Close Auth Modal">Close</button>
       </div>
       <div class="sub">Enter your bearer / x-hgb-token to authorize live /ws/telemetry streaming and /api/cockpit/control actions.</div>
-      <input id="auth-token-input" type="password" placeholder="Paste token (stored in sessionStorage only)" aria-label="Cockpit Security Token">
+      <input id="auth-token-input" type="password" placeholder="Paste token (stored in sessionStorage only)" aria-label="Cockpit Security Token" onkeydown="if(event.key==='Enter')verifyAndSaveToken()">
       <div id="auth-modal-err" class="sub" style="color:var(--red); display:none;"></div>
       <div style="display:flex; justify-content:flex-end; gap:8px;">
         <button type="button" onclick="clearSavedToken()" aria-label="Clear Saved Token">Clear</button>
@@ -2569,6 +2568,7 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
 
     function resetCamera() {
       camYaw = 0.45; camPitch = 0.28; camZoom = 1.0;
+      if (typeof schedule3dRedraw === 'function') schedule3dRedraw();
     }
 
     function updateOfflineBadge(unreachable) {
@@ -2820,16 +2820,28 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
       sendControl({ action: 'apply_ebpf_policy', mode });
     }
 
-    async function mobileOpsApproveTool(approve) {
+    async function mobileOpsApproveTool(approve, callIdOverride) {
       try {
         const token = getAuthToken();
         const headers = { 'Content-Type': 'application/json' };
         if (token) { headers['Authorization'] = 'Bearer ' + token; headers['x-hgb-token'] = token; }
-        await fetch('/api/agent/approve_tool', { method: 'POST', headers, body: JSON.stringify({ approve: Boolean(approve) }) });
+        const callId = callIdOverride || (latestPacket && latestPacket.pending_approval_id) || 'latest';
+        const res = await fetch('/api/agent/approve_tool', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ call_id: callId, approved: Boolean(approve) })
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
         const b = document.getElementById('mobile-ops-status');
         if (b) b.textContent = approve ? 'APPROVED' : 'DENIED';
-        appendLog(`[MOBILE OPS] Tool ${approve ? 'approved' : 'denied'}`, approve ? '#10b981' : '#ef4444');
-      } catch (e) { appendLog(`[MOBILE OPS ERR] ${e}`, '#ef4444'); }
+        appendLog(`[MOBILE OPS] Tool (${callId}) ${approve ? 'approved' : 'denied'}`, approve ? '#10b981' : '#ef4444');
+      } catch (e) {
+        const b = document.getElementById('mobile-ops-status');
+        if (b) b.textContent = 'ERR';
+        appendLog(`[MOBILE OPS ERR] ${e}`, '#ef4444');
+      }
     }
 
     async function mobileOpsDumpFlightRecorder() {
@@ -2838,6 +2850,7 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
         const headers = { 'Content-Type': 'application/json' };
         if (token) { headers['Authorization'] = 'Bearer ' + token; headers['x-hgb-token'] = token; }
         const res = await fetch('/api/homeostasis/flight_recorder', { method: 'POST', headers, body: '{}' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const j = await res.json();
         appendLog(`[FLIGHT RECORDER] Saved ${j.path || 'bundle'} (${j.bytes || 0} B)`, '#f59e0b');
       } catch (e) { appendLog(`[FLIGHT ERR] ${e}`, '#ef4444'); }
@@ -2894,7 +2907,7 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
       ]}
     };
 
-    const procAnim = { key: 'super_complex_closed_loop', step: -1, playing: false, timer: null };
+    const procAnim = { key: 'super_complex_closed_loop', step: -1, failedStage: -1, runId: 0, playing: false, timer: null };
 
     function renderProcessPipelineSvg() {
       const svg = document.getElementById('proc-svg');
@@ -2908,18 +2921,28 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
       const parts = [];
       stages.forEach((st, idx) => {
         const x = startX + idx * (boxW + gap);
-        const done = idx < procAnim.step;
-        const cur = idx === procAnim.step;
+        const failed = idx === procAnim.failedStage;
+        const done = !failed && idx < procAnim.step;
+        const cur = !failed && idx === procAnim.step;
         if (idx > 0) {
           const prevX = startX + (idx - 1) * (boxW + gap) + boxW;
-          parts.push(`<line x1="${prevX}" y1="48" x2="${x}" y2="48" stroke="${done || cur ? '#38bdf8' : '#334155'}" stroke-width="${cur ? 3 : 2}" />`);
+          parts.push(`<line x1="${prevX}" y1="48" x2="${x}" y2="48" stroke="${failed ? '#ef4444' : (done || cur ? '#38bdf8' : '#334155')}" stroke-width="${cur || failed ? 3 : 2}" />`);
         }
-        parts.push(`<g><rect x="${x}" y="20" width="${boxW}" height="56" rx="6" fill="${cur ? '#0c4a6e' : (done ? '#064e3b' : '#0f172a')}" stroke="${cur ? '#38bdf8' : (done ? '#10b981' : '#334155')}" stroke-width="${cur ? 2.5 : 1.5}" /><text x="${x + boxW / 2}" y="42" fill="#94a3b8" font-size="9" text-anchor="middle">STAGE ${idx + 1}</text><text x="${x + boxW / 2}" y="59" fill="${cur ? '#f0f9ff' : '#cbd5e1'}" font-size="10" font-weight="bold" text-anchor="middle">${escapeHtml(st.name)}</text></g>`);
+        parts.push(`<g><rect x="${x}" y="20" width="${boxW}" height="56" rx="6" fill="${failed ? '#7f1d1d' : (cur ? '#0c4a6e' : (done ? '#064e3b' : '#0f172a'))}" stroke="${failed ? '#ef4444' : (cur ? '#38bdf8' : (done ? '#10b981' : '#334155'))}" stroke-width="${cur || failed ? 2.5 : 1.5}" /><text x="${x + boxW / 2}" y="42" fill="#94a3b8" font-size="9" text-anchor="middle">STAGE ${idx + 1}</text><text x="${x + boxW / 2}" y="59" fill="${failed ? '#fecaca' : (cur ? '#f0f9ff' : '#cbd5e1')}" font-size="10" font-weight="bold" text-anchor="middle">${escapeHtml(st.name)}</text></g>`);
       });
       svg.innerHTML = parts.join('');
       if (caption) {
-        if (procAnim.step < 0) caption.textContent = `Ready [${spec.tier}]: ${stages.length} stages. Click Animate or Step.`;
-        else { const curS = stages[Math.min(procAnim.step, stages.length - 1)]; caption.textContent = `[Stage ${procAnim.step + 1}/${stages.length} - ${curS.name}] ${curS.desc}`; }
+        if (procAnim.failedStage >= 0) {
+          const fs = stages[procAnim.failedStage];
+          caption.textContent = `[FAILED Stage ${procAnim.failedStage + 1}/${stages.length} - ${fs.name}] Control rejected or unreachable.`;
+        } else if (procAnim.step < 0) {
+          caption.textContent = `Ready [${spec.tier}]: ${stages.length} stages. Click Animate or Step.`;
+        } else if (procAnim.step >= stages.length) {
+          caption.textContent = `Completed [${spec.tier}]: all ${stages.length} stages executed.`;
+        } else {
+          const curS = stages[procAnim.step];
+          caption.textContent = `[Stage ${procAnim.step + 1}/${stages.length} - ${curS.name}] ${curS.desc}`;
+        }
       }
     }
 
@@ -2929,28 +2952,55 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
     }
 
     function resetAnimatedProcess() {
+      procAnim.runId += 1;
       procAnim.playing = false;
       if (procAnim.timer) { clearTimeout(procAnim.timer); procAnim.timer = null; }
       procAnim.step = -1;
+      procAnim.failedStage = -1;
       const b = document.getElementById('proc-play-btn');
       if (b) b.textContent = 'Animate';
       renderProcessPipelineSvg();
     }
 
     async function stepAnimatedProcess() {
+      const myRun = procAnim.runId;
       const spec = PROCESS_PIPELINES[procAnim.key] || PROCESS_PIPELINES.super_complex_closed_loop;
       if (procAnim.step + 1 >= spec.stages.length) {
+        procAnim.step = spec.stages.length;
         procAnim.playing = false;
         const b = document.getElementById('proc-play-btn');
         if (b) b.textContent = 'Animate';
+        renderProcessPipelineSvg();
         return false;
       }
       procAnim.step += 1;
+      procAnim.failedStage = -1;
       renderProcessPipelineSvg();
       const st = spec.stages[procAnim.step];
       appendLog(`[ANIM:${spec.tier}] Stage ${procAnim.step + 1}/${spec.stages.length}: ${st.name} - ${st.desc}`, '#38bdf8');
-      if (st && st.control) await sendControl(st.control);
-      return procAnim.step + 1 < spec.stages.length;
+      if (st && st.control) {
+        try {
+          const ack = await sendControl(st.control);
+          if (myRun !== procAnim.runId) return false;
+          if (ack && ack.ok === false) {
+            procAnim.failedStage = procAnim.step;
+            procAnim.playing = false;
+            const b = document.getElementById('proc-play-btn');
+            if (b) b.textContent = 'Animate';
+            renderProcessPipelineSvg();
+            return false;
+          }
+        } catch (_err) {
+          if (myRun !== procAnim.runId) return false;
+          procAnim.failedStage = procAnim.step;
+          procAnim.playing = false;
+          const b = document.getElementById('proc-play-btn');
+          if (b) b.textContent = 'Animate';
+          renderProcessPipelineSvg();
+          return false;
+        }
+      }
+      return myRun === procAnim.runId && procAnim.step + 1 < spec.stages.length;
     }
 
     function playAnimatedProcess() {
@@ -3259,28 +3309,58 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
     }
 
     let last3dDrawMs = 0;
+    let raf3dPending = false;
+    let throttle3dTimer = null;
+    let sceneDirty = true;
     let cached3dGraph = null;
     const reducedMotionQuery = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
     const initialDevMem = (typeof navigator !== 'undefined' && navigator.deviceMemory) ? Number(navigator.deviceMemory) : 8;
-    let autoOrbit3d = initialDevMem > 8;
+    let autoOrbit3d = initialDevMem > 8 && !(reducedMotionQuery && reducedMotionQuery.matches);
+    const initOrbitCb = document.getElementById('pwa-auto-orbit-cb');
+    if (initOrbitCb) initOrbitCb.checked = autoOrbit3d;
+    function schedule3dRedraw(force) {
+      sceneDirty = true;
+      if (document.hidden || raf3dPending) return;
+      const devMem = (typeof navigator !== 'undefined' && navigator.deviceMemory) ? Number(navigator.deviceMemory) : 8;
+      const curTemp = Number(latestPacket?.cpu_pkg_temp_c || 0);
+      const minFrameMs = (devMem <= 8 || curTemp >= 78) ? 100 : 33;
+      const elapsed = performance.now() - last3dDrawMs;
+      if (!force && elapsed < minFrameMs) {
+        if (!throttle3dTimer) {
+          throttle3dTimer = setTimeout(() => {
+            throttle3dTimer = null;
+            schedule3dRedraw(true);
+          }, Math.max(16, minFrameMs - elapsed));
+        }
+        return;
+      }
+      raf3dPending = true;
+      requestAnimationFrame((ts) => {
+        raf3dPending = false;
+        draw3dFrame(ts);
+      });
+    }
     function schedule3dFrame() {
-      if (document.hidden || (reducedMotionQuery && reducedMotionQuery.matches)) return;
-      if (autoOrbit3d || isDragging) requestAnimationFrame(draw3dFrame);
+      if (document.hidden) return;
+      const reduceMotion = Boolean(reducedMotionQuery && reducedMotionQuery.matches);
+      if ((autoOrbit3d && !reduceMotion) || isDragging) schedule3dRedraw(false);
     }
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) schedule3dFrame();
+      if (!document.hidden) schedule3dRedraw(true);
     });
 
     function draw3dFrame(t) {
-      if (document.hidden || (reducedMotionQuery && reducedMotionQuery.matches)) return;
+      if (document.hidden) return;
       const now = t || performance.now();
-      const devMem = (typeof navigator !== 'undefined' && navigator.deviceMemory) ? Number(navigator.deviceMemory) : 16;
+      const reduceMotion = Boolean(reducedMotionQuery && reducedMotionQuery.matches);
+      const devMem = (typeof navigator !== 'undefined' && navigator.deviceMemory) ? Number(navigator.deviceMemory) : 8;
       const curTemp = Number(latestPacket?.cpu_pkg_temp_c || 0);
       const minFrameMs = (devMem <= 8 || curTemp >= 78) ? 100 : 33;
-      if (now - last3dDrawMs < minFrameMs) {
-        if (autoOrbit3d || isDragging) requestAnimationFrame(draw3dFrame);
+      if (!sceneDirty && now - last3dDrawMs < minFrameMs) {
+        if ((autoOrbit3d && !reduceMotion) || isDragging) schedule3dFrame();
         return;
       }
+      sceneDirty = false;
       last3dDrawMs = now;
       const rect = canvas3d.getBoundingClientRect();
       if (rect.width > 0 && (canvas3d.width !== Math.floor(rect.width) || canvas3d.height !== Math.floor(rect.height))) {
@@ -3340,7 +3420,7 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
         ctx3d.fillText(n.id, n.sx + r + 4, n.sy + 3);
       });
 
-      if (!isDragging) camYaw += 0.0022;
+      if (autoOrbit3d && !isDragging && !(reducedMotionQuery && reducedMotionQuery.matches)) camYaw += 0.0022;
       schedule3dFrame();
     }
 
@@ -3405,17 +3485,19 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
       ctxTs.fillText('Mem(cyan) | PredMem(amber) | P99(green) | FailProb(rose) | SpikeProb(violet) | Deadband', 8, 12);
     }
 
-    canvas3d.addEventListener('pointerdown', e => { isDragging = true; dragX = e.clientX; dragY = e.clientY; });
+    canvas3d.addEventListener('pointerdown', e => { isDragging = true; dragX = e.clientX; dragY = e.clientY; schedule3dRedraw(); });
     window.addEventListener('pointerup', () => { isDragging = false; });
     window.addEventListener('pointermove', e => {
       if (!isDragging) return;
       camYaw += (e.clientX - dragX) * 0.01;
       camPitch = Math.max(-1.3, Math.min(1.3, camPitch + (e.clientY - dragY) * 0.01));
       dragX = e.clientX; dragY = e.clientY;
+      schedule3dRedraw();
     });
     canvas3d.addEventListener('wheel', e => {
       e.preventDefault();
       camZoom = Math.max(0.45, Math.min(2.5, camZoom * (e.deltaY > 0 ? 0.92 : 1.08)));
+      schedule3dRedraw();
     }, { passive: false });
     canvas3d.addEventListener('click', e => {
       const rect = canvas3d.getBoundingClientRect();
@@ -3428,6 +3510,7 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
       if (hit) {
         selectedNodeId = hit.id;
         document.getElementById('node-inspector').textContent = `Selected [${hit.role}] ${hit.id}: ${hit.meta}`;
+        schedule3dRedraw();
       }
     });
 

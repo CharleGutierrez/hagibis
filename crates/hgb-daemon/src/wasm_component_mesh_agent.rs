@@ -153,8 +153,13 @@ impl WasmComponentMeshAgent {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
-        // Convert WAT if necessary or use binary bytes
-        let wasm_bytes = if wasm_bytes_or_wat.starts_with(b"(module") || wasm_bytes_or_wat.starts_with(b";;") {
+        // Convert WAT if necessary (ignoring leading whitespace) or use binary bytes
+        let trimmed = wasm_bytes_or_wat
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .map(|i| &wasm_bytes_or_wat[i..])
+            .unwrap_or(&[]);
+        let wasm_bytes = if trimmed.starts_with(b"(module") || trimmed.starts_with(b";;") {
             wat::parse_bytes(wasm_bytes_or_wat)
                 .map_err(|e| HgbError::Execution(format!("WAT compilation error: {}", e)))?
                 .to_vec()

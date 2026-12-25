@@ -362,6 +362,7 @@ pub struct ModelHotSwapManager {
     registry: Arc<DynamicModelRegistry>,
     config: HotSwapConfig,
     slots: Arc<RwLock<HashMap<String, Arc<LoadedModelSlot>>>>,
+    active_history: Arc<RwLock<Vec<String>>>,
     generation: AtomicU64,
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
@@ -377,6 +378,7 @@ impl ModelHotSwapManager {
             registry,
             config,
             slots: Arc::new(RwLock::new(HashMap::new())),
+            active_history: Arc::new(RwLock::new(Vec::new())),
             generation: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
@@ -385,6 +387,11 @@ impl ModelHotSwapManager {
             thermal_denials: AtomicU64::new(0),
             oom_denials: AtomicU64::new(0),
         }
+    }
+
+    /// Returns a reference to the backing `DynamicModelRegistry`.
+    pub fn registry(&self) -> &Arc<DynamicModelRegistry> {
+        &self.registry
     }
 
     /// Loads or atomically hot-swaps `model_id` into memory if permitted by thermal/memory PID governance.
@@ -396,26 +403,32 @@ impl ModelHotSwapManager {
         let start = Instant::now();
         let now_ms = now_epoch_ms();
 
-        // Fast-path cache hit when already mapped and digest unchanged
+        // Fast-path cache hit ONLY when already mapped AND backing registry digest is unchanged
         if let Some(existing) = self.slots.read().ok().and_then(|g| g.get(model_id).cloned()) {
-            existing.last_accessed_epoch_ms.store(now_ms, Ordering::Release);
-            let hits = self.cache_hits.fetch_add(1, Ordering::AcqRel) + 1;
-            let _ = hits;
-            let (active_models, active_resident_mb) = self.resident_totals();
-            return Ok(HotSwapReceipt {
-                model_id: model_id.to_string(),
-                format: existing.entry.format,
-                decision: HotSwapDecision::AllowLoad,
-                governed_by_mojo: resolve_governor_step_fn().is_some(),
-                pid_pressure: 0.0,
-                evicted_model_ids: Vec::new(),
-                swap_generation: existing.swap_generation,
-                latency_us: start.elapsed().as_micros() as u64,
-                cache_hit: true,
-                active_models,
-                active_resident_mb,
-                mapped_bytes: existing.mmap.len(),
-            });
+            let digest_matches = self
+                .registry
+                .get(model_id)
+                .map(|reg| reg.blake3_digest == existing.entry.blake3_digest)
+                .unwrap_or(false);
+            if digest_matches {
+                existing.last_accessed_epoch_ms.store(now_ms, Ordering::Release);
+                self.cache_hits.fetch_add(1, Ordering::AcqRel);
+                let (active_models, active_resident_mb) = self.resident_totals();
+                return Ok(HotSwapReceipt {
+                    model_id: model_id.to_string(),
+                    format: existing.entry.format,
+                    decision: HotSwapDecision::AllowLoad,
+                    governed_by_mojo: resolve_governor_step_fn().is_some(),
+                    pid_pressure: 0.0,
+                    evicted_model_ids: Vec::new(),
+                    swap_generation: existing.swap_generation,
+                    latency_us: start.elapsed().as_micros() as u64,
+                    cache_hit: true,
+                    active_models,
+                    active_resident_mb,
+                    mapped_bytes: existing.mmap.len(),
+                });
+            }
         }
 
         self.cache_misses.fetch_add(1, Ordering::AcqRel);
@@ -518,6 +531,15 @@ impl ModelHotSwapManager {
         }
 
         self.hot_swaps.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut hist) = self.active_history.write() {
+            if hist.last().map(String::as_str) != Some(model_id) {
+                hist.push(model_id.to_string());
+                if hist.len() > 32 {
+                    let excess = hist.len() - 32;
+                    hist.drain(0..excess);
+                }
+            }
+        }
         let (active_models, active_resident_mb) = self.resident_totals();
 
         Ok(HotSwapReceipt {
@@ -534,6 +556,39 @@ impl ModelHotSwapManager {
             active_resident_mb,
             mapped_bytes,
         })
+    }
+
+    /// Rolls back the active model to the previous entry recorded in `active_history`.
+    pub async fn rollback_to_previous(
+        &self,
+        telemetry: &HotSwapTelemetryInput,
+    ) -> Result<HotSwapReceipt> {
+        let (popped, prev_id) = {
+            let mut hist = self
+                .active_history
+                .write()
+                .map_err(|_| NpuRouterError::ExecutionFailed("active_history RwLock poisoned".into()))?;
+            if hist.len() < 2 {
+                return Err(NpuRouterError::InvalidPayload(
+                    "No previous model generation available for rollback".into(),
+                ));
+            }
+            let cur = hist.pop().expect("len >= 2");
+            let prev = hist.last().cloned().expect("len >= 1");
+            (cur, prev)
+        };
+
+        match self.load_or_swap(&prev_id, telemetry).await {
+            Ok(receipt) => Ok(receipt),
+            Err(err) => {
+                if let Ok(mut hist) = self.active_history.write() {
+                    if hist.last().map(String::as_str) == Some(prev_id.as_str()) {
+                        hist.push(popped);
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     fn evict_lru_slots(

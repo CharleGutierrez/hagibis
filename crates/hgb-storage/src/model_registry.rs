@@ -28,6 +28,11 @@ pub const HGBWT_V2_MAGIC: u64 = 0x3230_3054_5742_4748;
 pub const HGBWT_V1_MAGIC: [u8; 4] = *b"HGWT";
 /// Fixed header size for `HGBWT002` slabs.
 pub const HGBWT_V2_HEADER_BYTES: usize = 64;
+/// Hard ceiling on SafeTensors JSON header size to prevent OOM bombs.
+pub const MAX_SAFETENSORS_HEADER_BYTES: u64 = 10 * 1024 * 1024;
+const ALLOWED_SAFETENSORS_DTYPES: &[&str] = &[
+    "F16", "BF16", "F32", "I8", "U8", "I16", "I32", "F8_E4M3", "F8_E5M2",
+];
 
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x1000_0000_01b3;
@@ -39,6 +44,7 @@ pub enum ModelFormat {
     Onnx,
     MojoAstWeightsV2,
     MojoAstWeightsV1,
+    SafeTensorsLora,
     Unknown,
 }
 
@@ -49,6 +55,7 @@ impl ModelFormat {
             Self::Onnx => "onnx",
             Self::MojoAstWeightsV2 => "mojo_ast_weights_v2",
             Self::MojoAstWeightsV1 => "mojo_ast_weights_v1",
+            Self::SafeTensorsLora => "safetensors_lora",
             Self::Unknown => "unknown",
         }
     }
@@ -59,6 +66,7 @@ impl ModelFormat {
             "onnx" => Self::Onnx,
             "mojo_ast_weights_v2" => Self::MojoAstWeightsV2,
             "mojo_ast_weights_v1" => Self::MojoAstWeightsV1,
+            "safetensors_lora" => Self::SafeTensorsLora,
             _ => Self::Unknown,
         }
     }
@@ -423,13 +431,86 @@ fn validate_onnx_protobuf(bytes: &[u8], path: &Path) -> std::result::Result<(u64
     ))
 }
 
+/// Validates a SafeTensors LoRA adapter header, dtypes, and byte offsets (zero-pickle).
+fn validate_safetensors_bytes(
+    bytes: &[u8],
+    path: &Path,
+) -> std::result::Result<(u64, QuantizationScheme), String> {
+    if bytes.len() < 16 {
+        return Err("SafeTensors file smaller than minimum 16 bytes".to_string());
+    }
+    let header_len = read_u64_le(bytes, 0).map_err(|e| e.to_string())?;
+    if header_len == 0 || header_len > MAX_SAFETENSORS_HEADER_BYTES {
+        return Err(format!(
+            "Invalid SafeTensors header_len={header_len} (allowed 1..={MAX_SAFETENSORS_HEADER_BYTES})"
+        ));
+    }
+    let header_end = 8usize
+        .checked_add(header_len as usize)
+        .ok_or_else(|| "SafeTensors header length overflow".to_string())?;
+    if header_end > bytes.len() {
+        return Err(format!(
+            "SafeTensors header_len={header_len} exceeds file size={}",
+            bytes.len()
+        ));
+    }
+
+    let header_val: serde_json::Value = serde_json::from_slice(&bytes[8..header_end])
+        .map_err(|e| format!("Invalid SafeTensors JSON header: {e}"))?;
+    let Some(header_obj) = header_val.as_object() else {
+        return Err("SafeTensors header must be a JSON object".to_string());
+    };
+
+    let data_region_len = (bytes.len() - header_end) as u64;
+    let mut tensor_count = 0u64;
+    for (name, meta) in header_obj {
+        if name == "__metadata__" {
+            continue;
+        }
+        let Some(meta_obj) = meta.as_object() else {
+            return Err(format!("SafeTensors tensor entry '{name}' must be an object"));
+        };
+        let dtype = meta_obj
+            .get("dtype")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !ALLOWED_SAFETENSORS_DTYPES.contains(&dtype) {
+            return Err(format!("Disallowed SafeTensors dtype '{dtype}' for tensor '{name}'"));
+        }
+        let Some(offsets) = meta_obj.get("data_offsets").and_then(|v| v.as_array()) else {
+            return Err(format!("Missing SafeTensors data_offsets for tensor '{name}'"));
+        };
+        if offsets.len() != 2 {
+            return Err(format!("Invalid SafeTensors data_offsets length for tensor '{name}'"));
+        }
+        let (Some(start), Some(end)) = (offsets[0].as_u64(), offsets[1].as_u64()) else {
+            return Err(format!("Non-integer SafeTensors data_offsets for tensor '{name}'"));
+        };
+        if start > end || end > data_region_len {
+            return Err(format!(
+                "Out-of-bounds SafeTensors data_offsets [{start}, {end}] for tensor '{name}' (data_region={data_region_len})"
+            ));
+        }
+        tensor_count += 1;
+    }
+
+    if tensor_count == 0 {
+        return Err("SafeTensors adapter contains zero tensors".to_string());
+    }
+
+    Ok((
+        tensor_count,
+        infer_quant_from_filename(path, QuantizationScheme::Fp16),
+    ))
+}
+
 fn is_candidate_extension(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
         return false;
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "gguf" | "onnx" | "hgwt" | "hgbwt" | "weights"
+        "gguf" | "onnx" | "hgwt" | "hgbwt" | "weights" | "safetensors"
     )
 }
 
@@ -452,7 +533,7 @@ fn sanitize_model_id(name: &str) -> String {
 
 /// Validates a model artifact on disk and computes its BLAKE3 digest and header metadata.
 pub fn validate_model_artifact(path: &Path) -> ModelValidationReport {
-    let Ok(meta) = fs::metadata(path) else {
+    let Ok(meta) = fs::symlink_metadata(path) else {
         return ModelValidationReport {
             valid: false,
             format: ModelFormat::Unknown,
@@ -466,6 +547,21 @@ pub fn validate_model_artifact(path: &Path) -> ModelValidationReport {
             error: Some(format!("Model artifact not found: {}", path.display())),
         };
     };
+
+    if meta.file_type().is_symlink() {
+        return ModelValidationReport {
+            valid: false,
+            format: ModelFormat::Unknown,
+            quantization: QuantizationScheme::Custom("unknown".to_string()),
+            blake3_digest: String::new(),
+            size_bytes: 0,
+            estimated_ram_mb: 0.0,
+            tensor_count: 0,
+            dim: 0,
+            num_patterns: 0,
+            error: Some(format!("Refusing symlinked model artifact: {}", path.display())),
+        };
+    }
 
     if !meta.is_file() {
         return ModelValidationReport {
@@ -544,6 +640,11 @@ pub fn validate_model_artifact(path: &Path) -> ModelValidationReport {
             match validate_onnx_protobuf(&bytes, path) {
                 Ok((tc, q)) => (ModelFormat::Onnx, Ok((tc, 0, 0, q))),
                 Err(e) => (ModelFormat::Onnx, Err(e)),
+            }
+        } else if ext == "safetensors" {
+            match validate_safetensors_bytes(&bytes, path) {
+                Ok((tc, q)) => (ModelFormat::SafeTensorsLora, Ok((tc, 0, 0, q))),
+                Err(e) => (ModelFormat::SafeTensorsLora, Err(e)),
             }
         } else {
             (
@@ -732,7 +833,27 @@ impl DynamicModelRegistry {
         custom_id: Option<&str>,
         tags: Option<BTreeMap<String, String>>,
     ) -> Result<ModelArtifactEntry> {
+        self.register_verified_file(path, custom_id, None, tags)
+    }
+
+    /// Validates, enforces non-symlink and optional BLAKE3 pinning, and registers a model artifact.
+    pub fn register_verified_file(
+        &self,
+        path: impl AsRef<Path>,
+        custom_id: Option<&str>,
+        expected_blake3: Option<&str>,
+        tags: Option<BTreeMap<String, String>>,
+    ) -> Result<ModelArtifactEntry> {
         let path = path.as_ref();
+        let sym_meta = fs::symlink_metadata(path).map_err(|e| {
+            HgbError::InvalidInput(format!("Failed to stat model artifact '{}': {e}", path.display()))
+        })?;
+        if sym_meta.file_type().is_symlink() {
+            return Err(HgbError::InvalidInput(format!(
+                "Refusing symlinked model artifact: {}",
+                path.display()
+            )));
+        }
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let report = validate_model_artifact(&canonical);
         if !report.valid {
@@ -741,6 +862,15 @@ impl DynamicModelRegistry {
                 canonical.display(),
                 report.error.unwrap_or_else(|| "unknown validation error".into())
             )));
+        }
+        if let Some(exp) = expected_blake3.map(str::trim).filter(|s| !s.is_empty()) {
+            if !report.blake3_digest.eq_ignore_ascii_case(exp) {
+                return Err(HgbError::InvalidInput(format!(
+                    "BLAKE3 digest mismatch for '{}': expected {exp}, got {}",
+                    canonical.display(),
+                    report.blake3_digest
+                )));
+            }
         }
 
         let stem = canonical
@@ -963,6 +1093,39 @@ pub fn build_synthetic_mojo_ast_weights_v2(num_patterns: u32, dim: u32, int4_pac
     buf
 }
 
+/// Builds a minimal valid SafeTensors LoRA adapter buffer for validation and testing.
+pub fn build_synthetic_safetensors_lora_artifact(tensor_count: usize, lora_r: usize) -> Vec<u8> {
+    let mut header = serde_json::Map::new();
+    let mut meta = serde_json::Map::new();
+    meta.insert("format".to_string(), serde_json::json!("pt"));
+    meta.insert("producer".to_string(), serde_json::json!("unsloth_synthetic"));
+    header.insert("__metadata__".to_string(), serde_json::Value::Object(meta));
+
+    let elems = lora_r.max(1) * 4;
+    let tensor_bytes = elems * 2; // F16
+    let mut offset = 0usize;
+    for i in 0..tensor_count.max(1) {
+        let name = format!("base_model.model.layers.{i}.self_attn.q_proj.lora_A.weight");
+        let end = offset + tensor_bytes;
+        header.insert(
+            name,
+            serde_json::json!({
+                "dtype": "F16",
+                "shape": [lora_r.max(1), 4],
+                "data_offsets": [offset, end],
+            }),
+        );
+        offset = end;
+    }
+
+    let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap_or_default();
+    let mut out = Vec::with_capacity(8 + header_bytes.len() + offset);
+    out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&header_bytes);
+    out.resize(8 + header_bytes.len() + offset, 0x3C);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1003,5 +1166,67 @@ mod tests {
         let r_corrupt = validate_model_artifact(&hgwt);
         assert!(!r_corrupt.valid);
         assert!(r_corrupt.error.unwrap_or_default().contains("checksum mismatch"));
+    }
+
+    #[test]
+    fn test_safetensors_lora_validation_and_digest_pinning() {
+        let tmp = tempdir().unwrap();
+        let st_path = tmp.path().join("adapter_model.safetensors");
+        let valid_bytes = build_synthetic_safetensors_lora_artifact(2, 8);
+        fs::write(&st_path, &valid_bytes).unwrap();
+
+        let report = validate_model_artifact(&st_path);
+        assert!(report.valid, "expected valid safetensors: {:?}", report.error);
+        assert_eq!(report.format, ModelFormat::SafeTensorsLora);
+        assert_eq!(report.tensor_count, 2);
+
+        let reg = DynamicModelRegistry::in_memory();
+        let entry = reg
+            .register_verified_file(&st_path, Some("unsloth-lora"), Some(&report.blake3_digest), None)
+            .expect("verified registration");
+        assert_eq!(entry.format, ModelFormat::SafeTensorsLora);
+
+        // Digest mismatch must fail closed
+        let err = reg
+            .register_verified_file(&st_path, Some("unsloth-lora-bad"), Some("0000deadbeef"), None)
+            .unwrap_err();
+        assert!(err.to_string().contains("BLAKE3 digest mismatch"));
+
+        // OOB tensor offset must be rejected
+        let oob_header = serde_json::json!({
+            "t0": {"dtype": "F16", "shape": [4], "data_offsets": [0, 9999]}
+        })
+        .to_string();
+        let mut oob = Vec::new();
+        oob.extend_from_slice(&(oob_header.len() as u64).to_le_bytes());
+        oob.extend_from_slice(oob_header.as_bytes());
+        oob.extend_from_slice(&[0u8; 16]);
+        let oob_path = tmp.path().join("oob.safetensors");
+        fs::write(&oob_path, &oob).unwrap();
+        let r_oob = validate_model_artifact(&oob_path);
+        assert!(!r_oob.valid);
+        assert!(r_oob.error.unwrap_or_default().contains("Out-of-bounds"));
+
+        // Oversized header must be rejected
+        let mut huge = Vec::new();
+        huge.extend_from_slice(&(MAX_SAFETENSORS_HEADER_BYTES + 1).to_le_bytes());
+        huge.resize(32, 0);
+        let huge_path = tmp.path().join("huge.safetensors");
+        fs::write(&huge_path, &huge).unwrap();
+        let r_huge = validate_model_artifact(&huge_path);
+        assert!(!r_huge.valid);
+        assert!(r_huge.error.unwrap_or_default().contains("header_len"));
+
+        // Zero-tensor header must be rejected
+        let zero_hdr = serde_json::json!({"__metadata__": {"k": "v"}}).to_string();
+        let mut zero_buf = Vec::new();
+        zero_buf.extend_from_slice(&(zero_hdr.len() as u64).to_le_bytes());
+        zero_buf.extend_from_slice(zero_hdr.as_bytes());
+        zero_buf.extend_from_slice(&[0u8; 8]);
+        let zero_path = tmp.path().join("zero.safetensors");
+        fs::write(&zero_path, &zero_buf).unwrap();
+        let r_zero = validate_model_artifact(&zero_path);
+        assert!(!r_zero.valid);
+        assert!(r_zero.error.unwrap_or_default().contains("zero tensors"));
     }
 }

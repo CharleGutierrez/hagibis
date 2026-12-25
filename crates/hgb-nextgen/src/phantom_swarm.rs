@@ -114,8 +114,9 @@ impl PhantomSwarmEngine {
     /// Execute simulated concurrent swarm traffic against target
     pub async fn simulate_traffic(&self, config: PhantomSwarmConfig) -> PhantomSwarmReport {
         let start = std::time::Instant::now();
-        let concurrency = config.concurrency.clamp(1, 20);
-        let reqs_per_bot = config.request_count / concurrency;
+        let req_count = config.request_count.clamp(1, 200);
+        let concurrency = config.concurrency.clamp(1, 4);
+        let reqs_per_bot = (req_count / concurrency).max(1);
 
         let mut handles = Vec::new();
 
@@ -175,7 +176,7 @@ impl PhantomSwarmEngine {
             handles.push(handle);
         }
 
-        let mut all_latencies = Vec::with_capacity(config.request_count);
+        let mut all_latencies = Vec::with_capacity(req_count);
         let mut combined_status_map: HashMap<u16, usize> = HashMap::new();
         let mut total_successful = 0;
         let mut total_failed = 0;

@@ -79,19 +79,123 @@ pub struct McpToolCallResponse {
     pub is_error: bool,
 }
 
+pub fn heavy_build_semaphore() -> std::sync::Arc<tokio::sync::Semaphore> {
+    static HEAVY_BUILD_SEM: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    HEAVY_BUILD_SEM
+        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+        .clone()
+}
+
+fn apply_unconditional_low_ram_env(cmd: &mut tokio::process::Command) {
+    if std::env::var("HGB_ALLOW_UNBOUNDED_THREADS").as_deref() != Ok("1") {
+        cmd.env("CARGO_BUILD_JOBS", "1")
+            .env("RAYON_NUM_THREADS", "1")
+            .env("OMP_NUM_THREADS", "1")
+            .env("RUST_TEST_THREADS", "1")
+            .env("MAKEFLAGS", "-j1")
+            .env("UV_THREADPOOL_SIZE", "1")
+            .env("NODE_OPTIONS", "--max-old-space-size=512");
+    }
+}
+
+async fn read_pipe_bounded_bytes<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: Option<R>,
+    max_bytes: usize,
+) -> (Vec<u8>, bool) {
+    use tokio::io::AsyncReadExt;
+    let Some(mut r) = reader.take() else {
+        return (Vec::new(), false);
+    };
+    let mut out = Vec::with_capacity(max_bytes.min(8192));
+    let mut buf = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match r.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < max_bytes {
+                    let take = (max_bytes - out.len()).min(n);
+                    out.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (out, truncated)
+}
+
+#[cfg(unix)]
+struct PgidKillGuard {
+    pid: Option<u32>,
+    active: bool,
+}
+
+#[cfg(unix)]
+impl Drop for PgidKillGuard {
+    fn drop(&mut self) {
+        if self.active {
+            if let Some(pid) = self.pid {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &format!("-{}", pid)])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        }
+    }
+}
+
 pub struct IdeAgentEngine;
 
 impl IdeAgentEngine {
     /// 100% Real Git Diff & Gutter Hunk Calculator
     pub async fn compute_file_git_diff(path_str: &str, root: &Path) -> Result<GitFileDiff, String> {
-        let output = tokio::process::Command::new("git")
-            .args(["diff", "-U0", "HEAD", "--", path_str])
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.args(["diff", "-U0", "HEAD", "--", path_str])
             .current_dir(root)
-            .output()
-            .await
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd
+            .spawn()
             .map_err(|e| format!("Failed to run git diff: {}", e))?;
+        let pid_opt = child.id();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let fut = async {
+            let (out, _err, status) = tokio::join!(
+                read_pipe_bounded_bytes(stdout_pipe, 512 * 1024),
+                read_pipe_bounded_bytes(stderr_pipe, 64 * 1024),
+                child.wait()
+            );
+            status.map(|_| out.0)
+        };
+        let out_bytes = match tokio::time::timeout(std::time::Duration::from_secs(15), fut).await {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => return Err(format!("Failed to wait git diff: {}", e)),
+            Err(_) => {
+                #[cfg(unix)]
+                if let Some(pid) = pid_opt {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-KILL", &format!("-{}", pid)])
+                        .status();
+                }
+                let _ = child.start_kill();
+                return Err("git diff timed out after 15s".to_string());
+            }
+        };
 
-        let diff_str = String::from_utf8_lossy(&output.stdout);
+        let diff_str = String::from_utf8_lossy(&out_bytes);
         let mut hunks = Vec::new();
         let mut added_lines = Vec::new();
         let mut modified_lines = Vec::new();
@@ -315,18 +419,81 @@ impl IdeAgentEngine {
     }
 
     /// 100% Real Live Compiler Diagnostics (Red Squigglies proxy via cargo check JSON)
+    /// Single-flight guarded with `-j 1`, low-RAM env, 20s timeout, and process-group kill
+    /// to prevent overlapping multi-core `rustc` builds on 8 GB dual-core laptops.
     pub async fn query_file_diagnostics(target_path: &str, root: &Path) -> Result<Vec<LspDiagnostic>, String> {
-        let output = tokio::process::Command::new("cargo")
-            .args(["check", "--message-format=json", "--quiet"])
-            .current_dir(root)
-            .output()
-            .await
-            .map_err(|e| format!("Failed to spawn cargo check: {}", e))?;
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut diagnostics = Vec::new();
-
+        let lower_t = target_path.to_ascii_lowercase();
+        if !lower_t.ends_with(".rs") && !lower_t.ends_with("cargo.toml") {
+            return Ok(Vec::new());
+        }
+        static DIAG_CACHE: std::sync::OnceLock<tokio::sync::RwLock<(std::time::Instant, String, Vec<LspDiagnostic>)>> = std::sync::OnceLock::new();
+        let cache_key = format!("{}", root.display());
+        let cache = DIAG_CACHE.get_or_init(|| {
+            tokio::sync::RwLock::new((std::time::Instant::now() - std::time::Duration::from_secs(60), String::new(), Vec::new()))
+        });
         let target_norm = target_path.trim_start_matches("./");
+        let filter_for_target = |all: &[LspDiagnostic]| -> Vec<LspDiagnostic> {
+            all.iter()
+                .filter(|d| d.file_path.ends_with(target_norm) || target_norm.ends_with(&d.file_path) || d.file_path == target_norm)
+                .cloned()
+                .collect()
+        };
+        {
+            let r = cache.read().await;
+            if r.1 == cache_key && r.0.elapsed() < std::time::Duration::from_secs(5) {
+                return Ok(filter_for_target(&r.2));
+            }
+        }
+        let sem = heavy_build_semaphore();
+        let Ok(_permit) = sem.try_acquire() else {
+            let r = cache.read().await;
+            if r.1 == cache_key {
+                return Ok(filter_for_target(&r.2));
+            }
+            return Err("Build/diagnostics busy (single-flight 8GB guard)".to_string());
+        };
+
+        let mut cmd = tokio::process::Command::new("cargo");
+        cmd.args(["check", "-j", "1", "--message-format=json", "--quiet"])
+            .current_dir(root)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        apply_unconditional_low_ram_env(&mut cmd);
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn cargo check: {}", e))?;
+        let pid_opt = child.id();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let run_fut = async {
+            let (out, _err, status) = tokio::join!(
+                read_pipe_bounded_bytes(stdout_pipe, 512 * 1024),
+                read_pipe_bounded_bytes(stderr_pipe, 128 * 1024),
+                child.wait()
+            );
+            status.map(|_| out.0)
+        };
+        let out_bytes = match tokio::time::timeout(std::time::Duration::from_secs(20), run_fut).await {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => return Err(format!("cargo check failed: {}", e)),
+            Err(_) => {
+                #[cfg(unix)]
+                if let Some(pid) = pid_opt {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-KILL", &format!("-{}", pid)])
+                        .output();
+                }
+                let _ = child.start_kill();
+                return Err("cargo check timed out after 20s (single-threaded 8GB guard)".to_string());
+            }
+        };
+
+        let stdout = String::from_utf8_lossy(&out_bytes);
+        let mut all_diagnostics = Vec::new();
 
         for line in stdout.lines() {
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(line) {
@@ -343,23 +510,21 @@ impl IdeAgentEngine {
                                     continue;
                                 }
                                 let file_name = span.get("file_name").and_then(|f| f.as_str()).unwrap_or("");
-                                if file_name.ends_with(target_norm) || target_norm.ends_with(file_name) || file_name == target_norm {
-                                    let line_start = span.get("line_start").and_then(|l| l.as_u64()).unwrap_or(1) as usize;
-                                    let line_end = span.get("line_end").and_then(|l| l.as_u64()).unwrap_or(line_start as u64) as usize;
-                                    let col_start = span.get("column_start").and_then(|c| c.as_u64()).unwrap_or(1) as usize;
-                                    let col_end = span.get("column_end").and_then(|c| c.as_u64()).unwrap_or(col_start as u64 + 1) as usize;
+                                let line_start = span.get("line_start").and_then(|l| l.as_u64()).unwrap_or(1) as usize;
+                                let line_end = span.get("line_end").and_then(|l| l.as_u64()).unwrap_or(line_start as u64) as usize;
+                                let col_start = span.get("column_start").and_then(|c| c.as_u64()).unwrap_or(1) as usize;
+                                let col_end = span.get("column_end").and_then(|c| c.as_u64()).unwrap_or(col_start as u64 + 1) as usize;
 
-                                    diagnostics.push(LspDiagnostic {
-                                        file_path: file_name.to_string(),
-                                        line_start,
-                                        line_end,
-                                        column_start: col_start,
-                                        column_end: col_end,
-                                        level: level.clone(),
-                                        message: message_text.clone(),
-                                        rendered: rendered.clone(),
-                                    });
-                                }
+                                all_diagnostics.push(LspDiagnostic {
+                                    file_path: file_name.to_string(),
+                                    line_start,
+                                    line_end,
+                                    column_start: col_start,
+                                    column_end: col_end,
+                                    level: level.clone(),
+                                    message: message_text.clone(),
+                                    rendered: rendered.clone(),
+                                });
                             }
                         }
                     }
@@ -367,7 +532,9 @@ impl IdeAgentEngine {
             }
         }
 
-        Ok(diagnostics)
+        let mut w = cache.write().await;
+        *w = (std::time::Instant::now(), cache_key, all_diagnostics.clone());
+        Ok(filter_for_target(&all_diagnostics))
     }
 
     /// 100% Real Autonomous Agent Loop: "Think -> Speculative Edit -> Verify -> Self-Heal"
@@ -474,8 +641,43 @@ impl IdeAgentEngine {
         let mut success = false;
         let mut any_model_output = false;
         let mut last_error_log = String::new();
+        let mut actual_iters: usize = 0;
+        let overall_deadline = Instant::now() + std::time::Duration::from_secs(180);
+
+        struct FileRestoreGuard {
+            entries: Vec<(std::path::PathBuf, bool, String)>,
+        }
+        impl Drop for FileRestoreGuard {
+            fn drop(&mut self) {
+                for (path, existed, orig) in &self.entries {
+                    if *existed {
+                        let tmp = path.with_extension("hgb_restore_tmp");
+                        if std::fs::write(&tmp, orig).is_ok() {
+                            let _ = std::fs::rename(&tmp, path);
+                        } else {
+                            let _ = std::fs::write(path, orig);
+                        }
+                    } else {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+            }
+        }
+        let restore_guard = FileRestoreGuard {
+            entries: resolved_paths
+                .iter()
+                .zip(originally_existed.iter())
+                .zip(current_plans.iter())
+                .map(|((p, &ex), pl)| (p.clone(), ex, pl.original_content.clone()))
+                .collect(),
+        };
 
         for iter in 1..=max_iters {
+            if Instant::now() >= overall_deadline {
+                last_error_log = "Autonomous agent overall 180s wall-clock deadline exceeded".to_string();
+                break;
+            }
+            actual_iters = iter;
             // Step A: Think & Synthesize edits
             let prompt = if iter == 1 {
                 format!(
@@ -530,10 +732,11 @@ impl IdeAgentEngine {
                     }
                 }
                 if plan_summary.is_empty() && allow_ollama_fb {
-                    let ollama_model = cloud_opt
+                    let raw_m = cloud_opt
                         .map(|c| c.active_model.as_str())
                         .filter(|m| !m.trim().is_empty())
                         .unwrap_or("dynabook-coder:latest");
+                    let ollama_model = raw_m.strip_prefix("ollama/").unwrap_or(raw_m);
                     let ollama_req = serde_json::json!({
                         "model": ollama_model,
                         "prompt": prompt,
@@ -561,9 +764,14 @@ impl IdeAgentEngine {
                 }
             }
             for (idx, plan) in current_plans.iter_mut().enumerate() {
+                let basis_code = if iter == 1 {
+                    &plan.original_content
+                } else {
+                    &plan.modified_content
+                };
                 let file_prompt = format!(
-                    "Task: {}\nFile: {}\nOriginal Code:\n```\n{}\n```\nOutput ONLY the replacement code enclosed in ``` fenced block.",
-                    prompt, plan.path, plan.original_content
+                    "Task: {}\nFile: {}\nCurrent Code:\n```\n{}\n```\nOutput ONLY the replacement code enclosed in ``` fenced block.",
+                    prompt, plan.path, basis_code
                 );
 
                 let mut code = String::new();
@@ -587,10 +795,11 @@ impl IdeAgentEngine {
                 }
 
                 if code.is_empty() && allow_ollama_fb {
-                    let ollama_model = cloud_opt
+                    let raw_m = cloud_opt
                         .map(|c| c.active_model.as_str())
                         .filter(|m| !m.trim().is_empty())
                         .unwrap_or("dynabook-coder:latest");
+                    let ollama_model = raw_m.strip_prefix("ollama/").unwrap_or(raw_m);
                     let ollama_req = serde_json::json!({
                         "model": ollama_model,
                         "prompt": file_prompt,
@@ -666,6 +875,7 @@ impl IdeAgentEngine {
             let t0 = Instant::now();
             let sb_config = SandboxConfig {
                 allowed_workspace: root.to_path_buf(),
+                timeout_ms: 45_000,
                 ..Default::default()
             };
             let sb_res = RootlessSandboxEngine::execute_sandboxed(&cmd, root, &sb_config).await;
@@ -681,9 +891,10 @@ impl IdeAgentEngine {
                         step_number: steps.len() + 1,
                         action: format!("Executed verification{}: {}", jail_tag, cmd),
                         thought: format!(
-                            "Verification completed in {}ms with exit code {} (Landlock LSM: {}, Violations: {})",
+                            "Verification completed in {}ms with exit code {} (timed_out: {}, Landlock LSM: {}, Violations: {})",
                             t0.elapsed().as_millis(),
                             exit_code,
+                            report.timed_out,
                             landlock_active,
                             report.blocked_violations.len()
                         ),
@@ -691,11 +902,17 @@ impl IdeAgentEngine {
                         command_exit_code: Some(exit_code),
                         command_output: Some(combined.clone()),
                         files_modified: files.clone(),
-                        status: if exit_code == 0 { "success".to_string() } else { "error".to_string() },
+                        status: if exit_code == 0 && !report.timed_out { "success".to_string() } else { "error".to_string() },
                     });
 
-                    if exit_code == 0 {
+                    if report.timed_out {
+                        last_error_log = format!("Verification command timed out after 45s: {}", cmd);
+                        break;
+                    }
+                    if exit_code == 0 && !current_plans.is_empty() {
                         success = true;
+                        break;
+                    } else if exit_code == 0 && current_plans.is_empty() {
                         break;
                     } else {
                         last_error_log = combined;
@@ -718,27 +935,25 @@ impl IdeAgentEngine {
             }
         }
 
-        // Revert temporary disk writes back to original so user can review and explicitly commit
-        for (idx, plan) in current_plans.iter().enumerate() {
-            if originally_existed.get(idx).copied().unwrap_or(false) {
-                let _ = fs::write(&resolved_paths[idx], &plan.original_content).await;
-            } else {
-                let _ = fs::remove_file(&resolved_paths[idx]).await;
-            }
+        // Revert temporary disk writes atomically back to original via restore_guard
+        drop(restore_guard);
+        for plan in current_plans.iter() {
             final_diffs.push(plan.clone());
         }
 
         let final_status = if !any_model_output {
             "model_unavailable".to_string()
-        } else if success {
+        } else if success && !current_plans.is_empty() {
             "verified_success".to_string()
+        } else if current_plans.is_empty() {
+            "plan_only".to_string()
         } else {
             "max_iterations_reached".to_string()
         };
 
         Ok(AgentExecutionReport {
             task: task.to_string(),
-            iterations: steps.len(),
+            iterations: actual_iters,
             steps,
             final_status,
             final_diffs,
@@ -753,6 +968,10 @@ impl IdeAgentEngine {
     ) -> Result<McpToolCallResponse, String> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+        if let Err(e) = hgb_core::security::AgentShieldLight::audit_command(server_cmd) {
+            return Err(format!("MCP server command blocked by AgentShield: {}", e));
+        }
+
         let mut cmd = tokio::process::Command::new("bash");
         cmd.arg("-c")
             .arg(server_cmd)
@@ -760,6 +979,7 @@ impl IdeAgentEngine {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        apply_unconditional_low_ram_env(&mut cmd);
         #[cfg(unix)]
         {
             cmd.process_group(0);
@@ -767,6 +987,11 @@ impl IdeAgentEngine {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn MCP server: {}", e))?;
+        #[cfg(unix)]
+        let _pgid_guard = PgidKillGuard {
+            pid: child.id(),
+            active: true,
+        };
 
         let mut stdin = child.stdin.take().ok_or_else(|| "Failed to capture MCP stdin".to_string())?;
         let stdout = child.stdout.take().ok_or_else(|| "Failed to capture MCP stdout".to_string())?;
@@ -824,7 +1049,10 @@ impl IdeAgentEngine {
                         }
                     }
                 } else {
-                    collected_init_ref.lock().await.push(line);
+                    let mut guard = collected_init_ref.lock().await;
+                    if guard.len() < 500 && line.len() <= 8192 {
+                        guard.push(line);
+                    }
                 }
             }
             None

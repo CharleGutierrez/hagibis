@@ -2437,7 +2437,7 @@
                                 <option value="auto">Smart Auto-Route (Model-Aware Local/Frontier)</option>
                                 <option value="ollama">Ollama (Local Self-Hosted)</option>
                                 <option value="local_openai">Local OpenAI Server (llama.cpp / LM Studio / vLLM / SGLang)</option>
-                                <option value="in-process-gguf">In-Process GGUF (Local Fallback)</option>
+                                <option value="in-process">In-Process GGUF (Local Fallback)</option>
                                 <option value="anthropic">Anthropic (Claude)</option>
                                 <option value="openai">OpenAI (GPT / o-series)</option>
                                 <option value="codex">OpenAI Codex (ChatGPT Web Auth OAuth)</option>
@@ -4016,6 +4016,15 @@
             } catch (e) {}
         }
 
+        function syncModelBadges(modelStr) {
+            if (!modelStr) return;
+            const shortLabel = String(modelStr).split(':')[0];
+            const sb = document.getElementById('sb-model-badge');
+            if (sb) sb.innerText = shortLabel;
+            const cb = document.getElementById('model-badge');
+            if (cb) cb.innerText = shortLabel;
+        }
+
         async function loadAvailableModels() {
             try {
                 const models = await apiInvoke('get_available_models');
@@ -4023,22 +4032,31 @@
                 if (!sel || !Array.isArray(models) || models.length === 0) return;
                 const prev = sel.value;
                 sel.innerHTML = '';
+                const autoOpt = document.createElement('option');
+                autoOpt.value = 'auto';
+                autoOpt.dataset.providerId = 'auto';
+                autoOpt.text = 'Auto (Role Router)';
+                sel.appendChild(autoOpt);
                 models.forEach(m => {
                     const opt = document.createElement('option');
                     opt.value = m.id;
+                    if (m.provider_id) opt.dataset.providerId = m.provider_id;
                     opt.text = (m.is_available === false) ? `${m.name} (not configured)` : m.name;
                     sel.appendChild(opt);
                 });
                 const savedModel = (typeof currentCloudSettings === 'object' && currentCloudSettings && currentCloudSettings.active_model) ? currentCloudSettings.active_model : null;
+                if (savedModel && !Array.from(sel.options).some(o => o.value === savedModel)) {
+                    const cust = document.createElement('option');
+                    cust.value = savedModel;
+                    cust.text = `${savedModel} (custom)`;
+                    sel.appendChild(cust);
+                }
                 if (savedModel && Array.from(sel.options).some(o => o.value === savedModel)) {
                     sel.value = savedModel;
                 } else if (prev && Array.from(sel.options).some(o => o.value === prev)) {
                     sel.value = prev;
                 }
-                const badge = document.getElementById('sb-model-badge');
-                if (badge && sel.value) badge.innerText = sel.value.split(':')[0];
-                const chatModelBadge = document.getElementById('model-badge');
-                if (chatModelBadge && sel.value) chatModelBadge.innerText = sel.value.split(':')[0];
+                syncModelBadges(sel.value);
             } catch (e) {
                 console.warn('Failed to probe models:', e);
             }
@@ -4051,19 +4069,19 @@
 
         function handleModelChange() {
             const sel = document.getElementById('model-select');
-            const badge = document.getElementById('sb-model-badge');
-            const chatModelBadge = document.getElementById('model-badge');
             if (sel && sel.value) {
                 const chosen = sel.value;
-                const shortLabel = chosen.split(':')[0];
-                if (badge) badge.innerText = shortLabel;
-                if (chatModelBadge) chatModelBadge.innerText = shortLabel;
+                const chosenOpt = sel.options[sel.selectedIndex];
+                const chosenProvider = (chosenOpt && chosenOpt.dataset && chosenOpt.dataset.providerId) ? chosenOpt.dataset.providerId : null;
+                syncModelBadges(chosen);
                 if (currentCloudSettings && typeof currentCloudSettings === 'object') {
                     currentCloudSettings.active_model = chosen;
+                    if (chosenProvider) currentCloudSettings.active_provider = chosenProvider;
                 }
                 const cfgModel = document.getElementById('cfg-active-model');
                 if (cfgModel) cfgModel.value = chosen;
-                apiInvoke('select_model', { model: chosen }).then((syncRes) => {
+                const reqBody = chosenProvider ? { model: chosen, provider: chosenProvider } : { model: chosen };
+                apiInvoke('select_model', reqBody).then((syncRes) => {
                     if (syncRes && syncRes.active_provider) {
                         if (currentCloudSettings && typeof currentCloudSettings === 'object') {
                             currentCloudSettings.active_provider = syncRes.active_provider;
@@ -4380,14 +4398,17 @@
             }
 
             tab.content = activeGhostDiff.full_content;
-            tab.originalContent = activeGhostDiff.full_content;
-            tab.isDirty = false;
+            tab.isDirty = true;
             setEditorContent(activeGhostDiff.full_content, tab.lang);
             activeGhostDiff = null;
 
             renderTabs();
-            await saveActiveFile();
-            toast.success(`Ghost diff committed successfully to ${tab.name}!`);
+            try {
+                await saveActiveFile();
+                toast.success(`Ghost diff committed successfully to ${tab.name}!`);
+            } catch (e) {
+                toast.error(`Ghost diff applied in buffer; save failed: ${e}`);
+            }
         }
 
         function rejectGhostDiff() {
@@ -4398,8 +4419,8 @@
 
             if (editorInstance && typeof monaco !== 'undefined') {
                 ghostDiffDecorations = editorInstance.deltaDecorations(ghostDiffDecorations, []);
-                setEditorContent(activeGhostDiff.original, tab.lang);
             }
+            setEditorContent(activeGhostDiff.original, tab.lang);
 
             tab.content = activeGhostDiff.original;
             activeGhostDiff = null;
@@ -4480,7 +4501,7 @@
                 } else if (e.key === 'Escape' && speculativeContent) {
                     discardOverlay();
                 } else if (e.key === 'Escape') {
-                    ['shortcuts-modal', 'settings-modal', 'git-branch-modal', 'git-history-modal', 'git-stash-modal', 'search-modal', 'symbols-modal'].forEach(mid => {
+                    ['shortcuts-modal', 'settings-modal', 'git-branch-modal', 'git-history-modal', 'git-stash-modal', 'search-modal', 'symbols-modal', 'mcp-modal'].forEach(mid => {
                         const el = document.getElementById(mid);
                         if (el && getComputedStyle(el).display !== 'none') {
                             el.style.display = 'none';
@@ -4983,9 +5004,11 @@
                                         const newContent = (res && typeof res.content === 'string') ? res.content : res;
                                         if (typeof newContent === 'string' && editorInstance && !curTab.isDirty) {
                                             const curPos = editorInstance.getPosition();
+                                            curTab.originalContent = newContent;
+                                            curTab.content = newContent;
+                                            curTab.isDirty = false;
                                             editorInstance.setValue(newContent);
                                             if (curPos) editorInstance.setPosition(curPos);
-                                            curTab.content = newContent;
                                         }
                                     }).catch(_ => {});
                                 } else {
@@ -5003,7 +5026,11 @@
                 };
 
                 fsEventsWs.onclose = () => {
-                    setTimeout(initFsWatcher, 4000);
+                    if (window._fsWsTimer) clearTimeout(window._fsWsTimer);
+                    window._fsWsBackoff = Math.min(30000, (window._fsWsBackoff || 2000) * 2);
+                    if (!document.hidden) {
+                        window._fsWsTimer = setTimeout(initFsWatcher, window._fsWsBackoff);
+                    }
                 };
 
                 fsEventsWs.onerror = () => {
@@ -6588,7 +6615,7 @@
             }
 
             if (modelName) {
-                document.getElementById('model-badge').innerText = modelName;
+                syncModelBadges(modelName);
             }
 
             if (activeChatSession) {
@@ -6607,13 +6634,23 @@
             const code = extractCodeBlock(displayText);
             if (code) {
                 speculativeContent = code;
-                activeStreamElement.innerHTML += `
-                    <div class="chat-snippet-box">${escapeHtml(code)}</div>
-                    <div class="chat-actions-row">
-                        <button class="btn btn-green" onclick="previewSpeculativeDiff()"><i class="fa fa-code-compare"></i> Preview Diff</button>
-                        <button class="btn btn-primary" onclick="commitTabOverlay()"><i class="fa fa-check"></i> Accept Edit [Tab]</button>
-                    </div>
-                `;
+                const box = document.createElement('div');
+                box.className = 'chat-snippet-box';
+                box.textContent = code;
+                const row = document.createElement('div');
+                row.className = 'chat-actions-row';
+                const dBtn = document.createElement('button');
+                dBtn.className = 'btn btn-green';
+                dBtn.innerHTML = '<i class="fa fa-code-compare"></i> Preview Diff';
+                dBtn.addEventListener('click', () => { speculativeContent = code; previewSpeculativeDiff(); });
+                const aBtn = document.createElement('button');
+                aBtn.className = 'btn btn-primary';
+                aBtn.innerHTML = '<i class="fa fa-check"></i> Accept Edit [Tab]';
+                aBtn.addEventListener('click', () => { speculativeContent = code; commitTabOverlay(); });
+                row.appendChild(dBtn);
+                row.appendChild(aBtn);
+                activeStreamElement.appendChild(box);
+                activeStreamElement.appendChild(row);
                 document.getElementById('speculative-pill').style.display = 'flex';
             }
 
@@ -7246,9 +7283,10 @@
             try {
                 const gitDiff = await apiInvoke('get_file_git_diff', { path: filePath });
                 if (gitDiff && Array.isArray(gitDiff.hunks) && gitDiff.hunks.length > 0) {
-                    const hunkLines = gitDiff.hunks.flatMap(h => h.lines || []);
-                    const original = hunkLines.filter(l => !l.startsWith('+')).map(l => l.startsWith('-') ? l.slice(1) : l).join('\n');
-                    const modified = hunkLines.filter(l => !l.startsWith('-')).map(l => l.startsWith('+') ? l.slice(1) : l).join('\n');
+                    const hunkLines = gitDiff.hunks.flatMap(h => h.lines || [])
+                        .filter(l => !l.startsWith('@@') && !l.startsWith('\\ No newline'));
+                    const original = hunkLines.filter(l => !l.startsWith('+')).map(l => (l.startsWith('-') || l.startsWith(' ')) ? l.slice(1) : l).join('\n');
+                    const modified = hunkLines.filter(l => !l.startsWith('-')).map(l => (l.startsWith('+') || l.startsWith(' ')) ? l.slice(1) : l).join('\n');
                     const diffData = await apiInvoke('compute_diff', { original, modified });
                     renderDiff(diffData);
                     renderSideBySideDiff(diffData.side_by_side);
@@ -7757,7 +7795,7 @@
                 deny_ptrace: Boolean(document.getElementById('ebpf-deny-ptrace')?.checked),
                 deny_priv_mounts: Boolean(document.getElementById('ebpf-deny-mounts')?.checked),
                 deny_kernel_mod: Boolean(document.getElementById('ebpf-deny-kmod')?.checked),
-                deny_nested_bpf: false,
+                deny_nested_bpf: true,
                 audit_all_exec: Boolean(document.getElementById('ebpf-audit-exec')?.checked),
                 dynamic_map_only: Boolean(document.getElementById('ebpf-dyn-map-only')?.checked),
                 edge_case_audit_only: false,
@@ -9855,20 +9893,22 @@
                     const resPtr = wasmInstance.exports.wasm_layout_dag(inputPtr, count);
                     if (!resPtr) return [];
 
-                    const nodeCount = view.getUint32(resPtr + 4, true);
-                    const nodesPtr = view.getUint32(resPtr + 12, true);
+                    // Re-create DataView after wasm_layout_dag in case linear memory grew and detached the old buffer
+                    const outView = new DataView(wasmMemory.buffer);
+                    const nodeCount = outView.getUint32(resPtr + 4, true);
+                    const nodesPtr = outView.getUint32(resPtr + 12, true);
                     const nodes = [];
 
                     for (let i = 0; i < nodeCount; i++) {
                         // Zig DagNodeOutput is 56 bytes (active_lanes_mask at +52)
                         const noff = nodesPtr + i * 56;
                         nodes.push({
-                            hash_id: view.getUint32(noff, true),
-                            x: view.getUint32(noff + 4, true),
-                            y: view.getUint32(noff + 8, true),
-                            color_idx: view.getUint32(noff + 12, true),
-                            num_parents: view.getUint32(noff + 16, true),
-                            active_lanes_mask: view.getUint32(noff + 52, true),
+                            hash_id: outView.getUint32(noff, true),
+                            x: outView.getUint32(noff + 4, true),
+                            y: outView.getUint32(noff + 8, true),
+                            color_idx: outView.getUint32(noff + 12, true),
+                            num_parents: outView.getUint32(noff + 16, true),
+                            active_lanes_mask: outView.getUint32(noff + 52, true),
                         });
                     }
 
@@ -9895,8 +9935,15 @@
         function renderWasmDiff(diffResult, origStr, modStr) {
             const container = document.getElementById('diff-view-container');
             if (!container) return;
-            const origLines = (origStr || '').split('\n');
-            const modLines = (modStr || '').split('\n');
+            const splitLikeZig = (s) => {
+                const str = s || '';
+                if (!str) return [];
+                return str.endsWith('\n') ? str.slice(0, -1).split('\n') : str.split('\n');
+            };
+            const origLines = splitLikeZig(origStr);
+            const modLines = splitLikeZig(modStr);
+            const sideBox = document.getElementById('side-view-container');
+            if (sideBox) sideBox.innerHTML = '';
 
             let html = `<div class="diff-banner">
                 <div>
@@ -11175,6 +11222,7 @@ sim_out = execute_scenario(scenario_name)
         }
 
         function cockpitResetAnimatedProcess() {
+            processAnimatorState.runId = (processAnimatorState.runId || 0) + 1;
             processAnimatorState.playing = false;
             if (processAnimatorState.timerId) {
                 clearTimeout(processAnimatorState.timerId);
@@ -11187,6 +11235,7 @@ sim_out = execute_scenario(scenario_name)
         }
 
         async function cockpitStepAnimatedProcess() {
+            const myRunId = processAnimatorState.runId || 0;
             const spec = COMPLEX_PROCESS_PIPELINES[processAnimatorState.key] || COMPLEX_PROCESS_PIPELINES.super_complex_closed_loop;
             const stages = spec.stages || [];
             if (processAnimatorState.step + 1 >= stages.length) {
@@ -11200,14 +11249,23 @@ sim_out = execute_scenario(scenario_name)
             const stage = stages[processAnimatorState.step];
             appendCockpitLog(`[ANIM:${spec.tierLabel}] Stage ${processAnimatorState.step + 1}/${stages.length}: ${stage.name} - ${stage.desc}`, '#38bdf8');
             if (stage && stage.control) {
-                await cockpitSendControl(stage.control);
+                const ack = await cockpitSendControl(stage.control);
+                if (myRunId !== (processAnimatorState.runId || 0)) return false;
+                if (ack && ack.ok === false) {
+                    appendCockpitLog(`[ANIM ERR] Stage ${processAnimatorState.step + 1} (${stage.name}) rejected: ${ack.message || 'control failed'}`, '#ef4444');
+                    processAnimatorState.playing = false;
+                    const playBtn = document.getElementById('cockpit-proc-play-btn');
+                    if (playBtn) playBtn.innerHTML = '<i class="fa fa-play"></i> Animate';
+                    return false;
+                }
             }
-            return processAnimatorState.step + 1 < stages.length;
+            return myRunId === (processAnimatorState.runId || 0) && processAnimatorState.step + 1 < stages.length;
         }
 
         function cockpitPlayAnimatedProcess() {
             const playBtn = document.getElementById('cockpit-proc-play-btn');
             if (processAnimatorState.playing) {
+                processAnimatorState.runId = (processAnimatorState.runId || 0) + 1;
                 processAnimatorState.playing = false;
                 if (processAnimatorState.timerId) {
                     clearTimeout(processAnimatorState.timerId);
@@ -11220,6 +11278,8 @@ sim_out = execute_scenario(scenario_name)
             if (processAnimatorState.step + 1 >= (spec.stages || []).length) {
                 processAnimatorState.step = -1;
             }
+            const myRunId = (processAnimatorState.runId || 0) + 1;
+            processAnimatorState.runId = myRunId;
             processAnimatorState.playing = true;
             if (playBtn) playBtn.innerHTML = '<i class="fa fa-pause"></i> Pause';
 
@@ -11228,11 +11288,11 @@ sim_out = execute_scenario(scenario_name)
             const stepDelayMs = (typeof document !== 'undefined' && document.hidden) || reducedMotion ? 120 : 420;
 
             const advance = async () => {
-                if (!processAnimatorState.playing) return;
+                if (!processAnimatorState.playing || myRunId !== processAnimatorState.runId) return;
                 const more = await cockpitStepAnimatedProcess();
-                if (more && processAnimatorState.playing) {
+                if (more && processAnimatorState.playing && myRunId === processAnimatorState.runId) {
                     processAnimatorState.timerId = setTimeout(advance, stepDelayMs);
-                } else {
+                } else if (myRunId === processAnimatorState.runId) {
                     processAnimatorState.playing = false;
                     if (playBtn) playBtn.innerHTML = '<i class="fa fa-play"></i> Animate';
                 }
@@ -11328,6 +11388,7 @@ sim_out = execute_scenario(scenario_name)
         }
 
         function scheduleCockpit3dRedraw() {
+            cockpitState.cameraDirty = true;
             if (document.hidden || cockpitState.rafId) return;
             cockpitState.rafId = requestAnimationFrame(renderCockpit3dFrame);
         }
@@ -11343,7 +11404,7 @@ sim_out = execute_scenario(scenario_name)
         function renderCockpit3dFrame(t) {
             const container = document.getElementById('cockpit-container');
             const canvas = document.getElementById('cockpit-3d-canvas');
-            const devMem = (typeof navigator !== 'undefined' && navigator.deviceMemory) ? Number(navigator.deviceMemory) : 16;
+            const devMem = (typeof navigator !== 'undefined' && navigator.deviceMemory) ? Number(navigator.deviceMemory) : 8;
             const curTemp = Number(cockpitState.latestPacket?.cpu_pkg_temp_c || 0);
             const isLowSpec = (document.body && document.body.classList && document.body.classList.contains('low-spec-mode'))
                 || devMem <= 8
@@ -11360,7 +11421,8 @@ sim_out = execute_scenario(scenario_name)
                 return;
             }
             const minFrameMs = isLowSpec ? 100 : 33; // 10fps in 8GB lean mode, 30fps normal
-            if (canvas && (!cockpitLastFrameTs || (t - cockpitLastFrameTs) >= minFrameMs || cockpitState.graphDirty)) {
+            if (canvas && (!cockpitLastFrameTs || (t - cockpitLastFrameTs) >= minFrameMs || cockpitState.graphDirty || cockpitState.cameraDirty)) {
+                cockpitState.cameraDirty = false;
                 cockpitLastFrameTs = t || performance.now();
                 const ctx = canvas.getContext('2d');
                 if (ctx) {
@@ -11829,7 +11891,9 @@ sim_out = execute_scenario(scenario_name)
         }
 
         pollServerHealth();
-        setInterval(pollServerHealth, 20000);
+        setInterval(() => {
+            if (!document.hidden) pollServerHealth();
+        }, 20000);
         if (typeof refreshHomeostasisAndDump === 'function') {
             refreshHomeostasisAndDump(false);
             setInterval(() => {

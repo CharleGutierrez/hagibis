@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
-pub const MAX_PTY_SESSIONS: usize = 16;
+pub const MAX_PTY_SESSIONS: usize = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -314,6 +314,13 @@ impl PtyManager {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("HGB_TERMINAL_SESSION", &sid);
+        if std::env::var("HGB_ALLOW_UNBOUNDED_THREADS").as_deref() != Ok("1") {
+            cmd.env("CARGO_BUILD_JOBS", "1");
+            cmd.env("RAYON_NUM_THREADS", "1");
+            cmd.env("OMP_NUM_THREADS", "1");
+            cmd.env("RUST_TEST_THREADS", "1");
+            cmd.env("MAKEFLAGS", "-j1");
+        }
 
         let mut child = match pair.slave.spawn_command(cmd) {
             Ok(c) => c,
@@ -448,10 +455,10 @@ impl PtyManager {
             }
         }
 
-        // Kill entire PTY session (including job-controlled background grandchildren with their own PGID)
+        // Kill entire PTY session off the async worker thread
         #[cfg(unix)]
         if let Some(pid) = child.process_id() {
-            kill_pty_session_processes(pid);
+            let _ = tokio::task::spawn_blocking(move || kill_pty_session_processes(pid)).await;
         }
         let _ = child.kill();
         let _ = tokio::time::timeout(

@@ -162,6 +162,7 @@ pub struct AgentLoopEngine {
     pending_approvals: Arc<Mutex<HashMap<String, PendingToolApproval>>>,
     consumed_tokens: Arc<Mutex<ConsumedTokenTracker>>,
     auto_approve_session: Arc<AtomicBool>,
+    auto_approve_sessions: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 impl AgentLoopEngine {
@@ -174,6 +175,7 @@ impl AgentLoopEngine {
                 Duration::from_secs(CONSUMED_TOKEN_TTL_SECS),
             ))),
             auto_approve_session: Arc::new(AtomicBool::new(false)),
+            auto_approve_sessions: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         }
     }
 
@@ -183,6 +185,39 @@ impl AgentLoopEngine {
 
     pub fn is_auto_approve(&self) -> bool {
         self.auto_approve_session.load(Ordering::SeqCst)
+    }
+
+    pub fn set_auto_approve_for_session(&self, session_id: &str, enabled: bool) {
+        let mut g = self.auto_approve_sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if enabled {
+            if g.len() > 256 {
+                g.clear();
+            }
+            g.insert(session_id.to_string());
+        } else {
+            g.remove(session_id);
+        }
+    }
+
+    pub fn is_auto_approve_for_session(&self, session_id: &str) -> bool {
+        self.auto_approve_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(session_id)
+    }
+
+    pub fn requires_approval_for_session(&self, tool_name: &str, session_id: &str) -> bool {
+        if self.is_auto_approve_for_session(session_id) || self.is_auto_approve() {
+            return false;
+        }
+        matches!(tool_name, "bash_run" | "file_write" | "file_patch")
+    }
+
+    pub async fn resolve_latest_pending_approval_id(&self) -> Option<String> {
+        let map = self.pending_approvals.lock().await;
+        map.values()
+            .max_by_key(|a| a.created_at)
+            .map(|a| a.call_id.clone())
     }
 
     pub fn get_available_tools(&self) -> Vec<ToolDefinition> {
@@ -279,83 +314,34 @@ impl AgentLoopEngine {
                     }
                 };
 
-                const AGENT_BASH_TIMEOUT_SECS: u64 = 60;
-                let mut cmd = tokio::process::Command::new("bash");
-                if std::env::var_os("CARGO_BUILD_JOBS").is_none() {
-                    cmd.env("CARGO_BUILD_JOBS", "1");
-                }
-                if std::env::var_os("RAYON_NUM_THREADS").is_none() {
-                    cmd.env("RAYON_NUM_THREADS", "1");
-                }
-                if std::env::var_os("OMP_NUM_THREADS").is_none() {
-                    cmd.env("OMP_NUM_THREADS", "1");
-                }
-                cmd.arg("-c")
-                    .arg(cmd_str)
-                    .current_dir(&self.workspace_root)
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped())
-                    .kill_on_drop(true);
-                #[cfg(unix)]
-                {
-                    cmd.process_group(0);
-                }
-
-                let child = match cmd.spawn() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        return ToolResult {
-                            call_id: call.id.clone(),
-                            output: format!("Execution failed: {}", e),
-                            is_error: true,
-                        }
-                    }
+                let cfg = crate::rootless_sandbox::SandboxConfig {
+                    timeout_ms: 45_000,
+                    ..crate::rootless_sandbox::SandboxConfig::default()
                 };
-                let child_pid = child.id();
-                let output = match tokio::time::timeout(
-                    std::time::Duration::from_secs(AGENT_BASH_TIMEOUT_SECS),
-                    child.wait_with_output(),
+                match crate::rootless_sandbox::RootlessSandboxEngine::execute_sandboxed(
+                    cmd_str,
+                    &self.workspace_root,
+                    &cfg,
                 )
                 .await
                 {
-                    Ok(res) => res,
-                    Err(_) => {
-                        #[cfg(unix)]
-                        if let Some(pid) = child_pid {
-                            let pgid = format!("-{}", pid);
-                            let _ = std::process::Command::new("kill")
-                                .args(["-KILL", &pgid])
-                                .status();
-                        }
-                        return ToolResult {
-                            call_id: call.id.clone(),
-                            output: format!(
-                                "Execution timed out after {}s and process group was terminated.",
-                                AGENT_BASH_TIMEOUT_SECS
-                            ),
-                            is_error: true,
-                        };
-                    }
-                };
-
-                match output {
-                    Ok(out) => {
-                        let stdout = String::from_utf8_lossy(&out.stdout);
-                        let stderr = String::from_utf8_lossy(&out.stderr);
-                        let exit_code = out.status.code().unwrap_or(-1);
+                    Ok(report) => {
                         let full = format!(
-                            "Exit Code: {}\n--- STDOUT ---\n{}\n--- STDERR ---\n{}",
-                            exit_code, stdout, stderr
+                            "Exit Code: {}{}\n--- STDOUT ---\n{}\n--- STDERR ---\n{}",
+                            report.exit_code,
+                            if report.timed_out { " (TIMED OUT)" } else { "" },
+                            report.stdout,
+                            report.stderr
                         );
                         ToolResult {
                             call_id: call.id.clone(),
                             output: full,
-                            is_error: exit_code != 0,
+                            is_error: report.exit_code != 0 || report.timed_out,
                         }
                     }
                     Err(e) => ToolResult {
                         call_id: call.id.clone(),
-                        output: format!("Execution failed: {}", e),
+                        output: format!("Sandboxed execution blocked/failed: {}", e),
                         is_error: true,
                     },
                 }
@@ -383,6 +369,19 @@ impl AgentLoopEngine {
                         };
                     }
                 };
+                const MAX_FILE_READ_BYTES: u64 = 2 * 1024 * 1024;
+                if let Ok(meta) = fs::metadata(&full_path).await {
+                    if meta.len() > MAX_FILE_READ_BYTES {
+                        return ToolResult {
+                            call_id: call.id.clone(),
+                            output: format!(
+                                "Error: File {} exceeds 2 MiB safety read cap ({} bytes). Use start_line/end_line or targeted grep.",
+                                path_str, meta.len()
+                            ),
+                            is_error: true,
+                        };
+                    }
+                }
                 match fs::read_to_string(&full_path).await {
                     Ok(content) => {
                         let start = call.arguments.get("start_line").and_then(|v| v.as_u64()).map(|n| n as usize);
@@ -392,11 +391,14 @@ impl AgentLoopEngine {
                         let result_text = if let Some(s) = start {
                             let s_idx = s.saturating_sub(1);
                             let e_idx = end.unwrap_or(lines.len()).min(lines.len());
-                            if s_idx < lines.len() {
+                            if s_idx < e_idx && e_idx <= lines.len() {
                                 lines[s_idx..e_idx].join("\n")
                             } else {
                                 String::new()
                             }
+                        } else if let Some(e) = end {
+                            let e_idx = e.min(lines.len());
+                            lines[..e_idx].join("\n")
                         } else {
                             content
                         };

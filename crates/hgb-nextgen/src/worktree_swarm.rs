@@ -60,12 +60,28 @@ impl WorktreeSwarmManager {
         let branch_name = format!("swarm/{}", task_id);
         let worktree_dir = self.workspace_root.join(".hgb").join("worktrees").join(&task_id);
 
+        let active_count = {
+            let tasks = self.tasks.lock().await;
+            tasks
+                .values()
+                .filter(|t| matches!(t.status, SwarmTaskStatus::Running | SwarmTaskStatus::Testing | SwarmTaskStatus::Queued))
+                .count()
+        };
+        if active_count >= 2 {
+            return Err("Swarm concurrency limit reached (max 2 active worktrees on 8GB host). Wait for an active task to finish.".to_string());
+        }
+
         // Verify HEAD exists before creating .hgb/worktrees/ (avoids orphan dirs on 0-commit repos)
-        let head_ok = tokio::process::Command::new("git")
+        let mut head_cmd = tokio::process::Command::new("git");
+        head_cmd
             .args(["rev-parse", "--verify", "HEAD"])
+            .env("GIT_TERMINAL_PROMPT", "0")
             .current_dir(&self.workspace_root)
-            .output()
+            .kill_on_drop(true);
+        let head_ok = tokio::time::timeout(std::time::Duration::from_secs(15), head_cmd.output())
             .await
+            .ok()
+            .and_then(|r| r.ok())
             .map(|o| o.status.success())
             .unwrap_or(false);
         if !head_ok {
@@ -77,17 +93,21 @@ impl WorktreeSwarmManager {
             let _ = std::fs::create_dir_all(parent);
         }
 
-        // 1. Run real git worktree add command
-        let output = tokio::process::Command::new("git")
+        // 1. Run real git worktree add command (bounded 30s timeout)
+        let mut add_cmd = tokio::process::Command::new("git");
+        add_cmd
             .arg("worktree")
             .arg("add")
             .arg("-b")
             .arg(&branch_name)
             .arg(&worktree_dir)
             .arg("HEAD")
+            .env("GIT_TERMINAL_PROMPT", "0")
             .current_dir(&self.workspace_root)
-            .output()
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(30), add_cmd.output())
             .await
+            .map_err(|_| "git worktree add timed out after 30s".to_string())?
             .map_err(|e| format!("Failed to execute git worktree: {}", e))?;
 
         if !output.status.success() {
@@ -127,7 +147,7 @@ impl WorktreeSwarmManager {
 
         // 2. Spawn real asynchronous background task worker
         let tasks_ref = self.tasks.clone();
-        let build_sem_clone = self.build_sem.clone();
+        let _build_sem_unused = self.build_sem.clone();
         let shared_target_dir = self.workspace_root.join(".hgb").join("swarm-target");
         let task_id_clone = task_id.clone();
         let worktree_dir_clone = worktree_dir.clone();
@@ -142,109 +162,133 @@ impl WorktreeSwarmManager {
                 }
             }
 
-            // Project-aware verification (avoid running `cargo check` on non-Rust repos,
-            // share target dir inside `.hgb/swarm-target`, cap -j 2, and enforce timeout).
+            let global_build_sem = crate::ide_agent_engine::heavy_build_semaphore();
+            let apply_swarm_caps = |c: &mut tokio::process::Command| {
+                if std::env::var("HGB_ALLOW_UNBOUNDED_THREADS").as_deref() != Ok("1") {
+                    c.env("CARGO_BUILD_JOBS", "1")
+                        .env("RAYON_NUM_THREADS", "1")
+                        .env("OMP_NUM_THREADS", "1")
+                        .env("RUST_TEST_THREADS", "1")
+                        .env("MAKEFLAGS", "-j1")
+                        .env("NODE_OPTIONS", "--max-old-space-size=512");
+                }
+                #[cfg(unix)]
+                c.process_group(0);
+            };
+            let run_pgid_cmd = |mut cmd: tokio::process::Command, timeout_secs: u64| async move {
+                cmd.stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .kill_on_drop(true);
+                let child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => return Err(e.to_string()),
+                };
+                let pid_opt = child.id();
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(timeout_secs),
+                    child.wait_with_output(),
+                )
+                .await
+                {
+                    Ok(Ok(o)) => Ok(o),
+                    Ok(Err(e)) => Err(e.to_string()),
+                    Err(_) => {
+                        #[cfg(unix)]
+                        if let Some(pid) = pid_opt {
+                            let _ = std::process::Command::new("kill")
+                                .args(["-KILL", &format!("-{}", pid)])
+                                .status();
+                        }
+                        Err(format!("timed out after {}s", timeout_secs))
+                    }
+                }
+            };
+
+            // Project-aware verification (single global build permit across ALL languages,
+            // share target dir inside `.hgb/swarm-target`, force -j 1, PGID kill on timeout).
             let (status, test_out) = if worktree_dir_clone.join("Cargo.toml").exists() {
-                let _build_permit = build_sem_clone.acquire().await;
+                let _build_permit = global_build_sem.acquire().await;
                 let mut cmd = tokio::process::Command::new("cargo");
                 cmd.arg("check")
                     .arg("-j")
-                    .arg("2")
+                    .arg("1")
                     .arg("--target-dir")
                     .arg(&shared_target_dir)
-                    .current_dir(&worktree_dir_clone)
-                    .kill_on_drop(true);
-                let test_res = tokio::time::timeout(
-                    std::time::Duration::from_secs(120),
-                    cmd.output(),
-                )
-                .await;
-                match test_res {
-                    Ok(Ok(out)) if out.status.success() => (
+                    .current_dir(&worktree_dir_clone);
+                apply_swarm_caps(&mut cmd);
+                match run_pgid_cmd(cmd, 120).await {
+                    Ok(out) if out.status.success() => (
                         SwarmTaskStatus::Passed,
                         format!(
-                            "Prompt: \"{}\"\nWorktree prepared for manual/agent edits.\n✔ cargo check passed cleanly in isolated worktree (no automatic code edits applied).",
+                            "Prompt: \"{}\"\nWorktree prepared for manual/agent edits.\n✔ cargo check (-j 1) passed cleanly in isolated worktree (no automatic code edits applied).",
                             prompt_clone
                         ),
                     ),
-                    Ok(Ok(out)) => {
+                    Ok(out) => {
                         let err = String::from_utf8_lossy(&out.stderr);
                         (
                             SwarmTaskStatus::Failed,
                             format!(
                                 "Prompt: \"{}\"\ncargo check failed: {}",
                                 prompt_clone,
-                                err.trim()
+                                err.trim().chars().take(4096).collect::<String>()
                             ),
                         )
                     }
-                    Ok(Err(e)) => (
+                    Err(e) => (
                         SwarmTaskStatus::Failed,
-                        format!("Prompt: \"{}\"\nExecution error: {}", prompt_clone, e),
-                    ),
-                    Err(_) => (
-                        SwarmTaskStatus::Failed,
-                        format!("Prompt: \"{}\"\ncargo check timed out after 120s", prompt_clone),
+                        format!("Prompt: \"{}\"\ncargo check error: {}", prompt_clone, e),
                     ),
                 }
             } else if worktree_dir_clone.join("package.json").exists() {
+                let _build_permit = global_build_sem.acquire().await;
                 let mut cmd = tokio::process::Command::new("node");
-                cmd.arg("--test")
-                    .current_dir(&worktree_dir_clone)
-                    .kill_on_drop(true);
-                let test_res = tokio::time::timeout(
-                    std::time::Duration::from_secs(60),
-                    cmd.output(),
-                )
-                .await;
-                match test_res {
-                    Ok(Ok(out)) if out.status.success() => (
+                cmd.arg("--test").current_dir(&worktree_dir_clone);
+                apply_swarm_caps(&mut cmd);
+                match run_pgid_cmd(cmd, 60).await {
+                    Ok(out) if out.status.success() => (
                         SwarmTaskStatus::Passed,
                         format!(
                             "Prompt: \"{}\"\nWorktree prepared for manual/agent edits.\n✔ node --test passed cleanly in isolated worktree (no automatic code edits applied).",
                             prompt_clone
                         ),
                     ),
-                    Ok(Ok(out)) => {
+                    Ok(out) => {
                         let err = String::from_utf8_lossy(&out.stderr);
                         let stdout = String::from_utf8_lossy(&out.stdout);
                         let detail = if err.trim().is_empty() { stdout.trim() } else { err.trim() };
                         (
                             SwarmTaskStatus::Failed,
-                            format!("Prompt: \"{}\"\nnode --test failed: {}", prompt_clone, detail),
+                            format!(
+                                "Prompt: \"{}\"\nnode --test failed: {}",
+                                prompt_clone,
+                                detail.chars().take(4096).collect::<String>()
+                            ),
                         )
                     }
-                    Ok(Err(e)) => (
+                    Err(e) => (
                         SwarmTaskStatus::Failed,
-                        format!("Prompt: \"{}\"\nnode not available in PATH: {}", prompt_clone, e),
-                    ),
-                    Err(_) => (
-                        SwarmTaskStatus::Failed,
-                        format!("Prompt: \"{}\"\nnode --test timed out after 60s", prompt_clone),
+                        format!("Prompt: \"{}\"\nnode --test error: {}", prompt_clone, e),
                     ),
                 }
             } else if worktree_dir_clone.join("pyproject.toml").exists()
                 || worktree_dir_clone.join("pytest.ini").exists()
                 || worktree_dir_clone.join("requirements.txt").exists()
             {
+                let _build_permit = global_build_sem.acquire().await;
                 let mut cmd = tokio::process::Command::new("python3");
                 cmd.args(["-m", "compileall", "-q", "."])
-                    .current_dir(&worktree_dir_clone)
-                    .kill_on_drop(true);
-                let test_res = tokio::time::timeout(
-                    std::time::Duration::from_secs(60),
-                    cmd.output(),
-                )
-                .await;
-                match test_res {
-                    Ok(Ok(out)) if out.status.success() => (
+                    .current_dir(&worktree_dir_clone);
+                apply_swarm_caps(&mut cmd);
+                match run_pgid_cmd(cmd, 60).await {
+                    Ok(out) if out.status.success() => (
                         SwarmTaskStatus::Passed,
                         format!(
                             "Prompt: \"{}\"\nWorktree prepared for manual/agent edits.\n✔ python3 compileall passed cleanly in isolated worktree (no automatic code edits applied).",
                             prompt_clone
                         ),
                     ),
-                    Ok(Ok(out)) => {
+                    Ok(out) => {
                         let stderr = String::from_utf8_lossy(&out.stderr);
                         let stdout = String::from_utf8_lossy(&out.stdout);
                         let detail = [stderr.trim(), stdout.trim()]
@@ -257,13 +301,9 @@ impl WorktreeSwarmManager {
                             format!("Prompt: \"{}\"\npython3 compileall failed: {}", prompt_clone, detail),
                         )
                     }
-                    Ok(Err(e)) => (
+                    Err(e) => (
                         SwarmTaskStatus::Failed,
-                        format!("Prompt: \"{}\"\nExecution error: {}", prompt_clone, e),
-                    ),
-                    Err(_) => (
-                        SwarmTaskStatus::Failed,
-                        format!("Prompt: \"{}\"\npython3 compileall timed out after 60s", prompt_clone),
+                        format!("Prompt: \"{}\"\npython3 compileall error: {}", prompt_clone, e),
                     ),
                 }
             } else {
@@ -276,12 +316,19 @@ impl WorktreeSwarmManager {
                 )
             };
 
-            // Worker step 2: Obtain real diff summary against HEAD (never HEAD~1, which leaks prior commits)
-            let head_diff = tokio::process::Command::new("git")
+            // Worker step 2: Obtain real diff summary against HEAD (bounded 15s timeout)
+            let mut diff_cmd = tokio::process::Command::new("git");
+            diff_cmd
                 .args(["diff", "--stat", "HEAD"])
+                .env("GIT_TERMINAL_PROMPT", "0")
                 .current_dir(&worktree_dir_clone)
-                .output()
-                .await;
+                .kill_on_drop(true);
+            let head_diff = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                diff_cmd.output(),
+            )
+            .await
+            .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "git diff timed out")));
 
             let diff_candidate = match head_diff {
                 Ok(out) if out.status.success() => {

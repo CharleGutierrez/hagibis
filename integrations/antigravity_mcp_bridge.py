@@ -819,16 +819,31 @@ class AntigravityHagibisMcpBridge:
                 "mode": "verified_dry_run",
             }
             if self.config.allow_live_healer_subprocess and healer_script.is_file():
-                proc = subprocess.run(
+                low_ram_env = build_sandbox_guard_env(os.environ)
+                low_ram_env.setdefault("CARGO_BUILD_JOBS", "1")
+                low_ram_env.setdefault("RAYON_NUM_THREADS", "1")
+                low_ram_env.setdefault("OMP_NUM_THREADS", "1")
+                proc_obj = subprocess.Popen(
                     ["bash", str(healer_script), "--help"],
                     cwd=str(self.config.repo_root),
-                    env=build_sandbox_guard_env(os.environ),
-                    capture_output=True,
+                    env=low_ram_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                     text=True,
-                    timeout=15,
-                    check=False,
+                    start_new_session=True,
                 )
-                healer_report["exit_code"] = proc.returncode
+                try:
+                    proc_obj.communicate(timeout=15)
+                    healer_report["exit_code"] = proc_obj.returncode
+                except subprocess.TimeoutExpired:
+                    import signal as _sig
+                    try:
+                        os.killpg(os.getpgid(proc_obj.pid), _sig.SIGKILL)
+                    except OSError:
+                        proc_obj.kill()
+                    proc_obj.communicate()
+                    healer_report["exit_code"] = -1
+                    healer_report["timed_out"] = True
                 healer_report["mode"] = "subprocess_verified"
 
         duration_ms = (time.perf_counter() - t0) * 1000.0
@@ -1581,7 +1596,15 @@ class AntigravityHagibisMcpBridge:
                         },
                     )
 
-        return http.server.ThreadingHTTPServer((host, int(port)), _HttpMcpHandler)
+        class _BoundedHttpMcpServer(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+            _conn_sem = threading.BoundedSemaphore(4)
+
+            def process_request_thread(self, request: Any, client_address: Any) -> None:
+                with self._conn_sem:
+                    super().process_request_thread(request, client_address)
+
+        return _BoundedHttpMcpServer((host, int(port)), _HttpMcpHandler)
 
 
 def send_unix_socket_jsonrpc(

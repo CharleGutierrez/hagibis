@@ -424,16 +424,34 @@ impl DesktopCockpitLauncher {
 
     /// Resolve absolute path to `HAGIBIS_VIBE_CODING_MASTERCLASS.pdf`
     pub fn locate_masterclass_pdf(&self) -> Option<PathBuf> {
-        let candidates = [
-            self.workspace_root.join(MASTERCLASS_PDF_NAME),
-            self.workspace_root.join("docs").join(MASTERCLASS_PDF_NAME),
-            PathBuf::from("/home/toshiba/My AI Project/hagibis").join(MASTERCLASS_PDF_NAME),
-            PathBuf::from(MASTERCLASS_PDF_NAME),
-        ];
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for base in [
+            Some(self.workspace_root.clone()),
+            std::env::current_dir().ok(),
+            Some(PathBuf::from(env!("CARGO_MANIFEST_DIR"))),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let mut cur = Some(base.as_path());
+            for _ in 0..4 {
+                let Some(dir) = cur else { break };
+                if !roots.iter().any(|r| r == dir) {
+                    roots.push(dir.to_path_buf());
+                }
+                cur = dir.parent();
+            }
+        }
+        roots.push(PathBuf::from("/home/toshiba/My AI Project/hagibis"));
 
-        for c in &candidates {
-            if c.exists() && c.is_file() {
-                return Some(c.clone());
+        for root in &roots {
+            for candidate in [
+                root.join(MASTERCLASS_PDF_NAME),
+                root.join("docs").join(MASTERCLASS_PDF_NAME),
+            ] {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
         None
@@ -693,7 +711,11 @@ mod tests {
 
     #[test]
     fn test_locate_pdf_resolution() {
-        let launcher = DesktopCockpitLauncher::new(Path::new("/home/toshiba/My AI Project/hagibis"), None);
+        let ws_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .unwrap_or_else(|| Path::new("."));
+        let launcher = DesktopCockpitLauncher::new(ws_root, None);
         let pdf = launcher.locate_masterclass_pdf();
         assert!(pdf.is_some(), "Must locate HAGIBIS_VIBE_CODING_MASTERCLASS.pdf in workspace");
     }

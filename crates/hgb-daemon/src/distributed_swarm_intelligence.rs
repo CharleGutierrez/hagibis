@@ -155,8 +155,8 @@ impl EphemeralWasmMicrokernelCompiler {
                     (func (export "execute_kernel") (param $in_ptr i32) (param $len i32) (result i32)
                         (local $i i32)
                         (local $acc i32)
-                        (set_local $acc (i32.const 42))
-                        (get_local $acc)
+                        (local.set $acc (i32.const 42))
+                        (local.get $acc)
                     )
                 )
             "#,

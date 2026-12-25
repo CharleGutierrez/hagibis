@@ -66,10 +66,14 @@ use hgb_nextgen::telemetry_websocket_hub::{
     NeuralGovernorHudState, PgoBoltPmuHudState, TelemetryBroadcastPacket, TelemetryWebSocketHub,
     UnifiedWarmPoolHudState, DEFAULT_TELEMETRY_WS_PORT,
 };
+use hgb_npu_router::model_hotswap::{
+    HotSwapConfig, HotSwapDecision, HotSwapTelemetryInput, ModelHotSwapManager,
+};
 use hgb_npu_router::mojo_accelerator_bridge::{
     global_mojo_accelerator, MojoNpuAcceleratorBridge,
 };
 use hgb_npu_router::speculative_thermal_router::ThermalPowerTelemetryProvider;
+use hgb_storage::model_registry::DynamicModelRegistry;
 use hgb_storage::oracle_autonomous_bridge::{
     synthesize_ast_error_embedding_128, OracleAutonomousBridge, OracleAuditLedgerMirrorRecord,
     OracleBridgeJobRequest, OracleMicroVmStateRecord, OracleTelemetryEvent, OrdsBatchTarget,
@@ -126,6 +130,8 @@ pub struct EnterpriseControlPlane {
     pub neural_telemetry_window: Arc<TokioMutex<VecDeque<NeuralTelemetrySample>>>,
     pub neural_pid_state: Arc<TokioMutex<(f64, f64, Option<NeuralGovernorForecast>)>>,
     pub hot_wasm_loader: Arc<WasmEdgeHotLoader>,
+    pub model_registry: Arc<DynamicModelRegistry>,
+    pub model_hotswap: Arc<ModelHotSwapManager>,
     pub cognition_mesh: Arc<TokioMutex<CognitionMeshRouter>>,
     pub pgo_bolt_pipeline: Arc<ContinuousPgoBoltFeedbackPipeline>,
     pub telemetry_hub: Arc<TelemetryWebSocketHub>,
@@ -189,6 +195,8 @@ struct LevelUpSubsystems {
     neural_telemetry_window: Arc<TokioMutex<VecDeque<NeuralTelemetrySample>>>,
     neural_pid_state: Arc<TokioMutex<(f64, f64, Option<NeuralGovernorForecast>)>>,
     hot_wasm_loader: Arc<WasmEdgeHotLoader>,
+    model_registry: Arc<DynamicModelRegistry>,
+    model_hotswap: Arc<ModelHotSwapManager>,
     cognition_mesh: Arc<TokioMutex<CognitionMeshRouter>>,
     pgo_bolt_pipeline: Arc<ContinuousPgoBoltFeedbackPipeline>,
     telemetry_hub: Arc<TelemetryWebSocketHub>,
@@ -260,6 +268,8 @@ struct DaemonCockpitControlHandler {
     neural_telemetry_window: Arc<TokioMutex<VecDeque<NeuralTelemetrySample>>>,
     neural_pid_state: Arc<TokioMutex<(f64, f64, Option<NeuralGovernorForecast>)>>,
     hot_wasm_loader: Arc<WasmEdgeHotLoader>,
+    model_registry: Arc<DynamicModelRegistry>,
+    model_hotswap: Arc<ModelHotSwapManager>,
     warm_pool: Arc<PredictiveMicroVmWarmPool>,
     cognition_mesh: Arc<TokioMutex<CognitionMeshRouter>>,
     pgo_bolt_pipeline: Arc<ContinuousPgoBoltFeedbackPipeline>,
@@ -488,6 +498,129 @@ impl CockpitControlHandler for DaemonCockpitControlHandler {
                         )
                     }
                     Err(e) => (false, format!("Rollback failed for '{}': {}", adapter_id, e)),
+                }
+            }
+            "hot_swap_model_weights" => {
+                let model_id = req
+                    .payload
+                    .get("model_id")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| req.param_str(&req.adapter_id, "model_id"))
+                    .unwrap_or("unsloth_lora_active")
+                    .to_string();
+                let artifact_path = req
+                    .payload
+                    .get("artifact_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if artifact_path.is_empty() {
+                    (false, "Missing required payload.artifact_path for hot_swap_model_weights".to_string())
+                } else {
+                    let expected_blake3 = req
+                        .payload
+                        .get("blake3")
+                        .or_else(|| req.payload.get("blake3_hex"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let thermal_limit_c = req
+                        .payload
+                        .get("thermal_limit_c")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(78.0)
+                        .clamp(50.0, 95.0);
+
+                    let mut tags = std::collections::BTreeMap::new();
+                    tags.insert("source".to_string(), "unsloth_bridge".to_string());
+                    if let Some(lora_r) = req.payload.get("lora_r").and_then(|v| v.as_u64()) {
+                        tags.insert("lora_r".to_string(), lora_r.to_string());
+                    }
+
+                    match self.model_registry.register_verified_file(
+                        Path::new(artifact_path),
+                        Some(&model_id),
+                        expected_blake3,
+                        Some(tags),
+                    ) {
+                        Ok(entry) => {
+                            let telemetry =
+                                HotSwapTelemetryInput::sample_host(256.0, thermal_limit_c);
+                            match self
+                                .model_hotswap
+                                .load_or_swap(&entry.model_id, &telemetry)
+                                .await
+                            {
+                                Ok(receipt)
+                                    if matches!(
+                                        receipt.decision,
+                                        HotSwapDecision::AllowLoad
+                                            | HotSwapDecision::EvictLruThenLoad
+                                            | HotSwapDecision::SwapActive
+                                    ) =>
+                                {
+                                    pkt.consolidation_status =
+                                        format!("model_hotswap_{}_gen{}", receipt.model_id, receipt.swap_generation);
+                                    (
+                                        true,
+                                        format!(
+                                            "Hot-swapped model '{}' gen={} format={:?} decision={:?} mojo={} ({} us, resident={:.1} MB)",
+                                            receipt.model_id,
+                                            receipt.swap_generation,
+                                            receipt.format,
+                                            receipt.decision,
+                                            receipt.governed_by_mojo,
+                                            receipt.latency_us,
+                                            receipt.active_resident_mb
+                                        ),
+                                    )
+                                }
+                                Ok(receipt) => (
+                                    false,
+                                    format!(
+                                        "Hot-swap denied by governor for '{}': {:?} (pid_pressure={:.2})",
+                                        receipt.model_id, receipt.decision, receipt.pid_pressure
+                                    ),
+                                ),
+                                Err(e) => (
+                                    false,
+                                    format!("Model hot-swap failed for '{}': {}", entry.model_id, e),
+                                ),
+                            }
+                        }
+                        Err(e) => (
+                            false,
+                            format!("Artifact rejected by zero-trust registry: {}", e),
+                        ),
+                    }
+                }
+            }
+            "rollback_model_weights" => {
+                let thermal_limit_c = req
+                    .payload
+                    .get("thermal_limit_c")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(78.0)
+                    .clamp(50.0, 95.0);
+                let telemetry = HotSwapTelemetryInput::sample_host(256.0, thermal_limit_c);
+                match self.model_hotswap.rollback_to_previous(&telemetry).await {
+                    Ok(receipt) => {
+                        pkt.consolidation_status = format!(
+                            "model_rollback_{}_gen{}",
+                            receipt.model_id, receipt.swap_generation
+                        );
+                        (
+                            true,
+                            format!(
+                                "Rolled back model weights to '{}' gen={} format={:?} ({} us)",
+                                receipt.model_id,
+                                receipt.swap_generation,
+                                receipt.format,
+                                receipt.latency_us
+                            ),
+                        )
+                    }
+                    Err(e) => (false, format!("Model rollback failed: {}", e)),
                 }
             }
             "governor_override" => {
@@ -811,12 +944,27 @@ fn init_level_up_subsystems(
             rt.to_path_buf(),
         ),
     );
+    let model_registry = Arc::new(
+        DynamicModelRegistry::open(rt.join("model_registry.db"))
+            .unwrap_or_else(|_| DynamicModelRegistry::in_memory()),
+    );
+    let model_hotswap = Arc::new(ModelHotSwapManager::new(
+        Arc::clone(&model_registry),
+        HotSwapConfig {
+            max_active_models: 2,
+            verify_digest_before_swap: true,
+            max_resident_budget_mb: 2048.0,
+        },
+    ));
+
     let handler = Arc::new(DaemonCockpitControlHandler {
         power_platform: Arc::clone(power_platform),
         mojo_governor: Arc::clone(&mojo_governor),
         neural_telemetry_window: Arc::clone(&neural_telemetry_window),
         neural_pid_state: Arc::clone(&neural_pid_state),
         hot_wasm_loader: Arc::clone(&hot_wasm_loader),
+        model_registry: Arc::clone(&model_registry),
+        model_hotswap: Arc::clone(&model_hotswap),
         warm_pool: Arc::clone(warm_pool),
         cognition_mesh: Arc::clone(&cognition_mesh),
         pgo_bolt_pipeline: Arc::clone(&pgo_bolt_pipeline),
@@ -834,6 +982,8 @@ fn init_level_up_subsystems(
         neural_telemetry_window,
         neural_pid_state,
         hot_wasm_loader,
+        model_registry,
+        model_hotswap,
         cognition_mesh,
         pgo_bolt_pipeline,
         telemetry_hub,
@@ -964,6 +1114,8 @@ impl EnterpriseControlPlane {
             neural_telemetry_window: level_up.neural_telemetry_window,
             neural_pid_state: level_up.neural_pid_state,
             hot_wasm_loader: level_up.hot_wasm_loader,
+            model_registry: level_up.model_registry,
+            model_hotswap: level_up.model_hotswap,
             cognition_mesh: level_up.cognition_mesh,
             pgo_bolt_pipeline: level_up.pgo_bolt_pipeline,
             telemetry_hub: level_up.telemetry_hub,
@@ -1039,6 +1191,8 @@ impl EnterpriseControlPlane {
             neural_telemetry_window: level_up.neural_telemetry_window,
             neural_pid_state: level_up.neural_pid_state,
             hot_wasm_loader: level_up.hot_wasm_loader,
+            model_registry: level_up.model_registry,
+            model_hotswap: level_up.model_hotswap,
             cognition_mesh: level_up.cognition_mesh,
             pgo_bolt_pipeline: level_up.pgo_bolt_pipeline,
             telemetry_hub: level_up.telemetry_hub,

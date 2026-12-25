@@ -43,6 +43,7 @@ impl WorkspaceFsWatcher {
                 if let Ok(event) = res {
                     let kind_str = match event.kind {
                         EventKind::Create(_) => "create",
+                        EventKind::Modify(notify::event::ModifyKind::Name(_)) => "rename",
                         EventKind::Modify(_) => "modify",
                         EventKind::Remove(_) => "remove",
                         _ => "other",
@@ -78,6 +79,8 @@ impl WorkspaceFsWatcher {
                             || rel_norm.contains("/.hgb/")
                             || rel_norm.contains("/.hgb_swarm/")
                             || rel_norm.contains("/.hgb_snapshots/")
+                            || rel_norm.contains("/dist/")
+                            || rel_norm.contains("/build/")
                             || rel.ends_with('~')
                             || rel.ends_with(".swp")
                         {

@@ -45,6 +45,11 @@ impl SwarmWal {
             payload_json: payload_json.to_string(),
             digest,
         };
+        const MAX_WAL_EVENTS: usize = 2_000;
+        if self.events.len() >= MAX_WAL_EVENTS {
+            let drain_n = self.events.len() + 1 - MAX_WAL_EVENTS;
+            self.events.drain(0..drain_n);
+        }
         self.events.push(ev.clone());
         ev
     }
@@ -103,6 +108,7 @@ pub struct SwarmCheckpointManager {
     wal: SwarmWal,
     checkpoints: Vec<SwarmCheckpoint>,
     pending_snapshots: HashMap<PathBuf, FileSnapshotState>,
+    next_seq: u64,
 }
 
 impl Default for SwarmCheckpointManager {
@@ -117,6 +123,7 @@ impl SwarmCheckpointManager {
             wal: SwarmWal::new(),
             checkpoints: Vec::new(),
             pending_snapshots: HashMap::new(),
+            next_seq: 1,
         }
     }
 
@@ -197,13 +204,16 @@ impl SwarmCheckpointManager {
         }
 
         let state_hash = h.finalize().to_hex().to_string();
-        let checkpoint_id = format!("ckpt-{}-{}", sequence, &state_hash[..8]);
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        let short_uid = &uuid::Uuid::new_v4().simple().to_string()[..6];
+        let checkpoint_id = format!("ckpt-{}-{}-{}", seq, &state_hash[..8], short_uid);
 
         let file_snapshots = std::mem::take(&mut self.pending_snapshots);
 
         let ckpt = SwarmCheckpoint {
             checkpoint_id,
-            sequence,
+            sequence: seq.max(sequence),
             label: label.to_string(),
             timestamp_utc,
             node_states,
@@ -216,11 +226,31 @@ impl SwarmCheckpointManager {
             ebpf_mode: None,
         };
         const MAX_CHECKPOINTS: usize = 32;
+        const MAX_TOTAL_MEMORY_BYTES: usize = 32 * 1024 * 1024;
         if self.checkpoints.len() >= MAX_CHECKPOINTS {
             let overflow = self.checkpoints.len() + 1 - MAX_CHECKPOINTS;
             self.checkpoints.drain(0..overflow);
         }
         self.checkpoints.push(ckpt.clone());
+        let mut mem_bytes: usize = self
+            .checkpoints
+            .iter()
+            .flat_map(|c| c.file_snapshots.values())
+            .filter_map(|s| s.original_content.as_ref().map(|b| b.len()))
+            .sum();
+        if mem_bytes > MAX_TOTAL_MEMORY_BYTES {
+            for old_ckpt in self.checkpoints.iter_mut() {
+                if mem_bytes <= MAX_TOTAL_MEMORY_BYTES {
+                    break;
+                }
+                for snap in old_ckpt.file_snapshots.values_mut() {
+                    if let Some(ref b) = snap.original_content {
+                        mem_bytes = mem_bytes.saturating_sub(b.len());
+                        snap.original_content = None;
+                    }
+                }
+            }
+        }
         ckpt
     }
 
@@ -250,8 +280,12 @@ impl SwarmCheckpointManager {
                     if let Some(parent) = path.parent() {
                         let _ = fs::create_dir_all(parent);
                     }
-                    let mut file = File::create(path)?;
+                    let tmp = path.with_extension(format!("hgb_ckpt_tmp_{}", uuid::Uuid::new_v4().simple()));
+                    let mut file = File::create(&tmp)?;
                     file.write_all(content)?;
+                    let _ = file.sync_all();
+                    drop(file);
+                    fs::rename(&tmp, path)?;
                     files_restored.push(path.clone());
                 }
             } else if path.exists() {
@@ -411,17 +445,32 @@ impl SwarmCheckpointManager {
             return 0;
         };
         let mut loaded = 0usize;
-        for ckpt in &mut manifests {
+        let mut hydrated_bytes: usize = 0;
+        const MAX_CHECKPOINTS: usize = 32;
+        const MAX_HYDRATED_BYTES: usize = 32 * 1024 * 1024;
+        let start_idx = manifests.len().saturating_sub(MAX_CHECKPOINTS);
+        for ckpt in &mut manifests[start_idx..] {
             if self.checkpoints.iter().any(|c| c.checkpoint_id == ckpt.checkpoint_id) {
                 continue;
+            }
+            if ckpt.sequence >= self.next_seq {
+                self.next_seq = ckpt.sequence.saturating_add(1);
             }
             for snap in ckpt.file_snapshots.values_mut() {
                 if snap.existed_before && snap.original_content.is_none() && snap.hash != "non_existent" {
                     let blob_path = blobs_dir.join(&snap.hash);
-                    if let Ok(bytes) = fs::read(&blob_path) {
-                        snap.original_content = Some(bytes);
+                    if let Ok(meta) = fs::metadata(&blob_path) {
+                        if hydrated_bytes.saturating_add(meta.len() as usize) <= MAX_HYDRATED_BYTES {
+                            if let Ok(bytes) = fs::read(&blob_path) {
+                                hydrated_bytes = hydrated_bytes.saturating_add(bytes.len());
+                                snap.original_content = Some(bytes);
+                            }
+                        }
                     }
                 }
+            }
+            if self.checkpoints.len() >= MAX_CHECKPOINTS {
+                self.checkpoints.remove(0);
             }
             self.checkpoints.push(ckpt.clone());
             loaded += 1;

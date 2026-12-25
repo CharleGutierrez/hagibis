@@ -155,6 +155,23 @@ impl ChronoWarpEngine {
             self.ordered_ids.push(id);
         }
 
+        const MAX_SNAPSHOTS: usize = 8;
+        const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+        let snap_bytes = |s: &ChronoWarpSnapshot| -> usize {
+            let f: usize = s.file_contents.values().map(|v| v.len()).sum();
+            let d = s.db_raw_bytes.as_ref().map(|v| v.len()).unwrap_or(0);
+            f.saturating_add(d)
+        };
+        let mut total_bytes: usize = self.snapshots.values().map(snap_bytes).sum();
+        while self.ordered_ids.len() > MAX_SNAPSHOTS
+            || (total_bytes > MAX_TOTAL_BYTES && self.ordered_ids.len() > 1)
+        {
+            let old_id = self.ordered_ids.remove(0);
+            if let Some(removed) = self.snapshots.remove(&old_id) {
+                total_bytes = total_bytes.saturating_sub(snap_bytes(&removed));
+            }
+        }
+
         snapshot
     }
 

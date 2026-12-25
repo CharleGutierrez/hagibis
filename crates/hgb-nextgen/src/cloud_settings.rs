@@ -3,14 +3,158 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 static SHARED_CLOUD_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static LONG_CLOUD_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static LOCAL_LLM_SEM: OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = OnceLock::new();
+static DAILY_COST_LOCK: OnceLock<std::sync::Mutex<(String, f64)>> = OnceLock::new();
 
 fn get_shared_cloud_client() -> &'static reqwest::Client {
     SHARED_CLOUD_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(60))
             .build()
             .unwrap_or_default()
     })
+}
+
+fn get_long_cloud_client() -> &'static reqwest::Client {
+    LONG_CLOUD_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(180))
+            .build()
+            .unwrap_or_default()
+    })
+}
+
+fn get_local_llm_sem() -> std::sync::Arc<tokio::sync::Semaphore> {
+    LOCAL_LLM_SEM
+        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+        .clone()
+}
+
+fn daily_cost_file_path() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".hgb")
+        .join("daily_cost.json")
+}
+
+fn check_daily_cost_budget(max_usd: f64) -> Result<(), String> {
+    if max_usd <= 0.0 {
+        return Ok(());
+    }
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let mutex = DAILY_COST_LOCK.get_or_init(|| {
+        let p = daily_cost_file_path();
+        if let Ok(raw) = std::fs::read_to_string(&p) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let d = v.get("date").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let s = v.get("spent_usd").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                return std::sync::Mutex::new((d, s));
+            }
+        }
+        std::sync::Mutex::new((today.clone(), 0.0))
+    });
+    let mut g = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    if g.0 != today {
+        *g = (today, 0.0);
+    }
+    if g.1 >= max_usd {
+        return Err(format!(
+            "Daily cost budget (${:.2}) reached (spent ${:.4} today). Increase max_daily_cost_usd or switch to a local model.",
+            max_usd, g.1
+        ));
+    }
+    Ok(())
+}
+
+fn record_daily_cost(delta_usd: f64) {
+    if delta_usd <= 0.0 {
+        return;
+    }
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let mutex = DAILY_COST_LOCK.get_or_init(|| std::sync::Mutex::new((today.clone(), 0.0)));
+    let snapshot = {
+        let mut g = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0 != today {
+            *g = (today.clone(), 0.0);
+        }
+        g.1 += delta_usd;
+        (g.0.clone(), g.1)
+    };
+    let p = daily_cost_file_path();
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(&serde_json::json!({
+        "date": snapshot.0,
+        "spent_usd": snapshot.1
+    })) {
+        let _ = std::fs::write(p, json);
+    }
+}
+
+fn estimate_call_cost_usd(provider: &str, model: &str) -> f64 {
+    let m = model.to_ascii_lowercase();
+    if matches!(provider, "ollama" | "local_openai" | "in-process" | "llamacpp" | "lmstudio" | "vllm" | "sglang") {
+        return 0.0;
+    }
+    if m.contains("flash") || m.contains("mini") || m.contains("haiku") || m.contains("8b") {
+        0.002
+    } else if m.contains("o1") || m.contains("o3") || m.contains("opus") || m.contains("pro") {
+        0.03
+    } else {
+        0.008
+    }
+}
+
+fn is_restricted_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast()
+        }
+    }
+}
+
+/// Validates a non-local cloud provider base URL against SSRF (scheme + resolved IP checks).
+pub fn is_restricted_ssrf_url(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let url = reqwest::Url::parse(trimmed)
+        .map_err(|_| "Invalid base URL".to_string())?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err("Base URL must start with http:// or https://".to_string());
+    }
+    let host = url.host_str().ok_or_else(|| "Base URL missing host".to_string())?;
+    let host_l = host.to_ascii_lowercase();
+    if host_l == "localhost" || host_l.ends_with(".localhost") || host_l == "metadata.google.internal" {
+        return Err(format!("Cloud base URL host '{}' is restricted by SSRF guard", host));
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if is_restricted_ip(ip) {
+            return Err(format!("Cloud base URL IP '{}' is restricted by SSRF guard", ip));
+        }
+    } else {
+        use std::net::ToSocketAddrs;
+        if let Ok(addrs) = (host, port).to_socket_addrs() {
+            for addr in addrs {
+                if is_restricted_ip(addr.ip()) {
+                    return Err(format!("Cloud base URL '{}' resolves to restricted IP {}", host, addr.ip()));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -493,10 +637,38 @@ impl CloudSettings {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(&self.active_model),
         };
-        if thermal_hot && self.active_provider == "ollama" {
-            // Under thermal/PSI pressure, prefer lightweight local model or configured frontier fallback
-            if self.gemini_api_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false) {
-                return ("gemini-2.5-flash".to_string(), "thermal_cloud_offload");
+        let is_local_pick = {
+            let p = pick.to_ascii_lowercase();
+            p.starts_with("ollama/")
+                || p.starts_with("local/")
+                || p == "in-process-gguf"
+                || p.contains(':')
+        };
+        let is_local_ctx = matches!(
+            self.active_provider.as_str(),
+            "ollama" | "local_openai" | "in-process" | "in-process-gguf"
+        ) || (self.active_provider == "auto" && is_local_pick);
+
+        if thermal_hot && is_local_ctx {
+            // Under thermal/PSI pressure, prefer any configured cloud frontier API before clamping local
+            let has_key = |k: &Option<String>| k.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+            if has_key(&self.gemini_api_key) {
+                return ("gemini-2.5-flash".to_string(), "thermal_cloud_offload_gemini");
+            }
+            if has_key(&self.openai_api_key) {
+                return ("gpt-4o-mini".to_string(), "thermal_cloud_offload_openai");
+            }
+            if has_key(&self.anthropic_api_key) {
+                return ("claude-3-5-haiku-latest".to_string(), "thermal_cloud_offload_anthropic");
+            }
+            if has_key(&self.deepseek_api_key) {
+                return ("deepseek-chat".to_string(), "thermal_cloud_offload_deepseek");
+            }
+            if has_key(&self.openrouter_api_key) {
+                return ("google/gemini-2.5-flash".to_string(), "thermal_cloud_offload_openrouter");
+            }
+            if has_key(&self.groq_api_key) {
+                return ("llama-3.1-8b-instant".to_string(), "thermal_cloud_offload_groq");
             }
             return ("qwen2.5:0.5b".to_string(), "thermal_lightweight_clamp");
         }
@@ -538,11 +710,23 @@ impl CloudSettings {
         } else {
             raw_model
         };
-        let body = serde_json::json!({
-            "model": stripped_model,
-            "temperature": self.temperature,
-            "messages": msgs_json
-        });
+        let sm_lower = stripped_model.to_ascii_lowercase();
+        let omit_temp = sm_lower.starts_with("o1")
+            || sm_lower.starts_with("o3")
+            || sm_lower.starts_with("o4")
+            || sm_lower.starts_with("gpt-5");
+        let body = if omit_temp {
+            serde_json::json!({
+                "model": stripped_model,
+                "messages": msgs_json
+            })
+        } else {
+            serde_json::json!({
+                "model": stripped_model,
+                "temperature": self.temperature,
+                "messages": msgs_json
+            })
+        };
 
         let mut req = client.post(&url).json(&body);
         if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
@@ -630,6 +814,9 @@ impl CloudSettings {
                 }
             }
         }
+        if p == "in-process-gguf" || p == "gguf" {
+            return "in-process".to_string();
+        }
         p
     }
 
@@ -639,10 +826,27 @@ impl CloudSettings {
         messages: &[ChatMessageItem],
         system_instruction: Option<&str>,
     ) -> Result<String, String> {
-        let client = get_shared_cloud_client().clone();
-
         let provider = self.resolve_effective_provider();
-        match provider.as_str() {
+        let is_local_provider = matches!(
+            provider.as_str(),
+            "ollama" | "local_openai" | "in-process" | "llamacpp" | "lmstudio" | "vllm" | "sglang"
+        );
+        if !is_local_provider {
+            check_daily_cost_budget(self.max_daily_cost_usd)?;
+        }
+        let ml = self.active_model.to_ascii_lowercase();
+        let is_reasoning_model = ml.starts_with("o1")
+            || ml.starts_with("o3")
+            || ml.starts_with("o4")
+            || ml.starts_with("gpt-5")
+            || ml.contains("deepseek-reasoner");
+        let client = if is_local_provider || is_reasoning_model {
+            get_long_cloud_client().clone()
+        } else {
+            get_shared_cloud_client().clone()
+        };
+
+        let result = match provider.as_str() {
             "anthropic" => {
                 let key = self.anthropic_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
                     .ok_or_else(|| "Anthropic API key not configured (set ANTHROPIC_API_KEY or add in Settings).".to_string())?;
@@ -650,16 +854,26 @@ impl CloudSettings {
                     self.anthropic_base_url.as_deref().unwrap_or("https://api.anthropic.com"),
                     "Anthropic",
                 )?;
+                is_restricted_ssrf_url(&base)?;
                 let url = format!("{}/v1/messages", base);
+                let mut coalesced: Vec<serde_json::Value> = Vec::new();
+                for m in messages {
+                    let role = if m.role == "assistant" { "assistant" } else { "user" };
+                    if let Some(last) = coalesced.last_mut() {
+                        if last.get("role").and_then(|v| v.as_str()) == Some(role) {
+                            let prev = last.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            last["content"] = serde_json::json!(format!("{}\n\n{}", prev, m.content));
+                            continue;
+                        }
+                    }
+                    coalesced.push(serde_json::json!({ "role": role, "content": m.content }));
+                }
                 let body = serde_json::json!({
                     "model": self.active_model,
                     "max_tokens": 4096,
                     "temperature": self.temperature,
                     "system": system_instruction.unwrap_or("You are an expert pair-programming AI assistant."),
-                    "messages": messages.iter().map(|m| serde_json::json!({
-                        "role": if m.role == "assistant" { "assistant" } else { "user" },
-                        "content": m.content
-                    })).collect::<Vec<_>>()
+                    "messages": coalesced
                 });
 
                 let resp = client.post(&url)
@@ -677,21 +891,27 @@ impl CloudSettings {
                 }
 
                 let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+                let mut out_parts = Vec::new();
                 if let Some(content_arr) = json.get("content").and_then(|v| v.as_array()) {
                     for block in content_arr {
                         if block.get("type").and_then(|v| v.as_str()) == Some("text") {
                             if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
-                                return Ok(t.to_string());
+                                out_parts.push(t);
                             }
                         }
                     }
                 }
-                Err("Anthropic returned empty content".to_string())
+                if !out_parts.is_empty() {
+                    Ok(out_parts.join("\n"))
+                } else {
+                    Err("Anthropic returned empty content".to_string())
+                }
             }
             "openai" => {
                 let key = self.openai_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
                     .ok_or_else(|| "OpenAI API key not configured (set OPENAI_API_KEY or add in Settings).".to_string())?;
                 let base = self.openai_base_url.as_deref().unwrap_or("https://api.openai.com/v1");
+                is_restricted_ssrf_url(base)?;
                 self.dispatch_openai_compatible(&client, "OpenAI", base, Some(key), messages, system_instruction).await
             }
             "gemini" => {
@@ -701,24 +921,38 @@ impl CloudSettings {
                     self.gemini_base_url.as_deref().unwrap_or("https://generativelanguage.googleapis.com/v1beta"),
                     "Gemini",
                 )?;
-                let encoded_model = percent_encode_component(self.active_model.trim());
+                is_restricted_ssrf_url(&base)?;
+                let trimmed_model = self.active_model.trim();
+                let bare_model = trimmed_model.strip_prefix("models/").unwrap_or(trimmed_model);
+                let encoded_model = percent_encode_component(bare_model);
                 let url = format!("{}/models/{}:generateContent", base, encoded_model);
 
-                let contents: Vec<_> = messages.iter().map(|m| {
+                let mut sys_parts: Vec<String> = Vec::new();
+                if let Some(sys) = system_instruction.map(str::trim).filter(|s| !s.is_empty()) {
+                    sys_parts.push(sys.to_string());
+                }
+                let mut contents = Vec::new();
+                for m in messages {
+                    if m.role == "system" {
+                        if !m.content.trim().is_empty() {
+                            sys_parts.push(m.content.clone());
+                        }
+                        continue;
+                    }
                     let role = if m.role == "assistant" { "model" } else { "user" };
-                    serde_json::json!({
+                    contents.push(serde_json::json!({
                         "role": role,
                         "parts": [{ "text": m.content }]
-                    })
-                }).collect();
+                    }));
+                }
 
                 let mut body = serde_json::json!({
                     "contents": contents,
                     "generationConfig": { "temperature": self.temperature }
                 });
-                if let Some(sys) = system_instruction {
+                if !sys_parts.is_empty() {
                     body["systemInstruction"] = serde_json::json!({
-                        "parts": [{ "text": sys }]
+                        "parts": [{ "text": sys_parts.join("\n\n") }]
                     });
                 }
 
@@ -735,16 +969,25 @@ impl CloudSettings {
                 }
 
                 let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-                if let Some(text) = json
+                let mut answer_parts = Vec::new();
+                if let Some(parts) = json
                     .get("candidates")
                     .and_then(|v| v.get(0))
                     .and_then(|c| c.get("content"))
                     .and_then(|c| c.get("parts"))
-                    .and_then(|p| p.get(0))
-                    .and_then(|p| p.get("text"))
-                    .and_then(|t| t.as_str())
+                    .and_then(|p| p.as_array())
                 {
-                    Ok(text.to_string())
+                    for part in parts {
+                        if part.get("thought") == Some(&serde_json::Value::Bool(true)) {
+                            continue;
+                        }
+                        if let Some(t) = part.get("text").and_then(|x| x.as_str()) {
+                            answer_parts.push(t);
+                        }
+                    }
+                }
+                if !answer_parts.is_empty() {
+                    Ok(answer_parts.join(""))
                 } else {
                     Err("Gemini returned empty response".to_string())
                 }
@@ -753,36 +996,42 @@ impl CloudSettings {
                 let key = self.deepseek_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
                     .ok_or_else(|| "DeepSeek API key not configured (set DEEPSEEK_API_KEY or add in Settings).".to_string())?;
                 let base = self.deepseek_base_url.as_deref().unwrap_or("https://api.deepseek.com");
+                is_restricted_ssrf_url(base)?;
                 self.dispatch_openai_compatible(&client, "DeepSeek", base, Some(key), messages, system_instruction).await
             }
             "xai" => {
                 let key = self.xai_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
                     .ok_or_else(|| "xAI Grok API key not configured (set XAI_API_KEY or add in Settings).".to_string())?;
                 let base = self.xai_base_url.as_deref().unwrap_or("https://api.x.ai/v1");
+                is_restricted_ssrf_url(base)?;
                 self.dispatch_openai_compatible(&client, "xAI Grok", base, Some(key), messages, system_instruction).await
             }
             "mistral" => {
                 let key = self.mistral_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
                     .ok_or_else(|| "Mistral API key not configured (set MISTRAL_API_KEY or add in Settings).".to_string())?;
                 let base = self.mistral_base_url.as_deref().unwrap_or("https://api.mistral.ai/v1");
+                is_restricted_ssrf_url(base)?;
                 self.dispatch_openai_compatible(&client, "Mistral", base, Some(key), messages, system_instruction).await
             }
             "groq" => {
                 let key = self.groq_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
                     .ok_or_else(|| "Groq API key not configured (set GROQ_API_KEY or add in Settings).".to_string())?;
                 let base = self.groq_base_url.as_deref().unwrap_or("https://api.groq.com/openai/v1");
+                is_restricted_ssrf_url(base)?;
                 self.dispatch_openai_compatible(&client, "Groq", base, Some(key), messages, system_instruction).await
             }
             "openrouter" => {
                 let key = self.openrouter_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
                     .ok_or_else(|| "OpenRouter API key not configured (set OPENROUTER_API_KEY or add in Settings).".to_string())?;
                 let base = self.openrouter_base_url.as_deref().unwrap_or("https://openrouter.ai/api/v1");
+                is_restricted_ssrf_url(base)?;
                 self.dispatch_openai_compatible(&client, "OpenRouter", base, Some(key), messages, system_instruction).await
             }
             "nvidia" => {
                 let key = self.nvidia_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
                     .ok_or_else(|| "NVIDIA NIM API key not configured (set NVIDIA_API_KEY or add in Settings).".to_string())?;
                 let base = self.nvidia_base_url.as_deref().unwrap_or("https://integrate.api.nvidia.com/v1");
+                is_restricted_ssrf_url(base)?;
                 self.dispatch_openai_compatible(&client, "NVIDIA NIM", base, Some(key), messages, system_instruction).await
             }
             "azure" => {
@@ -797,6 +1046,7 @@ impl CloudSettings {
                 );
                 let endpoint = if let Some(custom) = self.azure_base_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
                     let b = validate_http_base_url(custom, "Azure OpenAI")?;
+                    is_restricted_ssrf_url(&b)?;
                     if b.contains("/chat/completions") {
                         b
                     } else {
@@ -925,7 +1175,11 @@ impl CloudSettings {
             "ollama" | _ => {
                 self.dispatch_ollama(&client, messages, system_instruction).await
             }
+        };
+        if result.is_ok() && !is_local_provider {
+            record_daily_cost(estimate_call_cost_usd(&provider, &self.active_model));
         }
+        result
     }
 
     async fn dispatch_ollama(
@@ -934,6 +1188,11 @@ impl CloudSettings {
         messages: &[ChatMessageItem],
         system_instruction: Option<&str>,
     ) -> Result<String, String> {
+        let sem = get_local_llm_sem();
+        let _permit = sem
+            .acquire_owned()
+            .await
+            .map_err(|_| "Local LLM semaphore closed".to_string())?;
         let ollama_url = self.ollama_base_url.as_deref()
             .map(str::trim)
             .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
@@ -949,7 +1208,7 @@ impl CloudSettings {
         }
 
         let raw_model = self.active_model.trim();
-        let model = if raw_model.is_empty() || raw_model == "in-process-gguf" {
+        let model = if raw_model.is_empty() || raw_model == "in-process-gguf" || raw_model == "in-process" {
             "qwen2.5-coder:1.5b"
         } else if let Some(rest) = raw_model.strip_prefix("ollama/") {
             rest
@@ -963,7 +1222,12 @@ impl CloudSettings {
             "model": model,
             "messages": msgs_json,
             "stream": false,
-            "options": { "temperature": self.temperature }
+            "keep_alive": "2m",
+            "options": {
+                "temperature": self.temperature,
+                "num_thread": 2,
+                "num_ctx": 2048
+            }
         });
 
         let resp = client.post(format!("{}/api/chat", ollama_url))

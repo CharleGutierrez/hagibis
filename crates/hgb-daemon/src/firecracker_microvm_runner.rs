@@ -393,6 +393,9 @@ impl FirecrackerMicroVmRunner {
         let now = Instant::now();
         let now_epoch_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
 
+        let clean_base_dir = jail_dir.join("checkpoints").join("clean_base");
+        capture_directory_snapshot(&jail_dir, &clean_base_dir, "clean_base")?;
+
         let mut checkpoints = HashMap::new();
         checkpoints.insert(
             "clean_base".to_string(),
@@ -400,7 +403,7 @@ impl FirecrackerMicroVmRunner {
                 checkpoint_id: "clean_base".to_string(),
                 vm_id: vm_id.clone(),
                 timestamp_ms: now_epoch_ms,
-                snapshot_path: jail_dir.to_string_lossy().to_string(),
+                snapshot_path: clean_base_dir.to_string_lossy().to_string(),
                 description: "Initial pristine base microVM jail checkpoint".to_string(),
                 vcpu_count,
                 mem_size_mib,
@@ -1023,10 +1026,13 @@ fn collect_relative_files(base: &Path, cur: &Path, out: &mut Vec<PathBuf>) -> Re
         if name == "checkpoints" {
             continue;
         }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
-        if path.is_dir() {
+        if ft.is_dir() {
             collect_relative_files(base, &path, out)?;
-        } else if path.is_file() {
+        } else if ft.is_file() {
             if let Ok(rel) = path.strip_prefix(base) {
                 out.push(rel.to_path_buf());
             }
