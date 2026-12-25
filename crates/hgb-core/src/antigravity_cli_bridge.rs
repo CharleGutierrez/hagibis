@@ -884,6 +884,12 @@ pub fn execute_wasm_from_dir(
         .clone()
         .unwrap_or_else(|| default_wasm_function_for(&req.plugin).to_string());
 
+    if req.arrow_read_vector.len() > 1_048_576 || req.arrow_write_len > 1_048_576 {
+        return Err(HgbError::InvalidInput(
+            "WASM Arrow buffer length exceeds 1,048,576 float32 elements limit".to_string(),
+        ));
+    }
+
     let col_a: Vec<f32> = if req.arrow_read_vector.is_empty() {
         vec![1.0, 2.0, 3.0, 4.0]
     } else {

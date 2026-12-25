@@ -823,8 +823,8 @@ enum Commands {
         /// Optional initial route (e.g. "/" or "/cockpit")
         #[arg(long)]
         route: Option<String>,
-        /// Enable low-spec 8GB RAM single-renderer mode
-        #[arg(long, default_value_t = true)]
+        /// Enable low-spec 8GB RAM single-renderer mode (accepts true/false)
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         low_spec: bool,
     },
 
@@ -3110,8 +3110,8 @@ enum Commands {
         #[arg(long)]
         route: Option<String>,
 
-        /// Enable low-spec 8GB RAM single-renderer mode
-        #[arg(long, default_value_t = true)]
+        /// Enable low-spec 8GB RAM single-renderer mode (accepts true/false)
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         low_spec: bool,
     },
 
@@ -4071,8 +4071,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .stack_size(32 * 1024 * 1024);
 
     let handler = builder.spawn(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
+        let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+        rt_builder.enable_all();
+        // Bound Tokio worker & blocking threads on 8GB/4-thread hosts to avoid OOM/CPU starvation
+        if std::env::var("HGB_ALLOW_UNBOUNDED_THREADS").as_deref() != Ok("1") {
+            let ncpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+            if ncpus <= 4 {
+                rt_builder.worker_threads(2).max_blocking_threads(16);
+            }
+        }
+        rt_builder
             .build()
             .expect("Failed to initialize tokio runtime")
             .block_on(async_main())
@@ -4088,14 +4096,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let mut raw_args: Vec<String> = std::env::args().collect();
-    if raw_args.len() >= 3 && (raw_args[1] == "visual" || raw_args[1] == "web") && raw_args[2] == "ide" {
-        let was_web = raw_args[1] == "web";
-        raw_args.remove(1); // removes "visual"/"web", leaving ["hgb", "ide", ...]
-        if was_web && !raw_args.iter().any(|a| a == "--web") {
-            raw_args.push("--web".to_string());
+    let dd_pos = raw_args.iter().position(|a| a == "--").unwrap_or(raw_args.len());
+    let first_pos = raw_args
+        .iter()
+        .enumerate()
+        .skip(1)
+        .take(dd_pos.saturating_sub(1))
+        .find(|(_, a)| !a.starts_with('-'))
+        .map(|(i, _)| i);
+    if let Some(idx) = first_pos {
+        if idx + 1 < dd_pos && (raw_args[idx] == "visual" || raw_args[idx] == "web") && raw_args[idx + 1] == "ide" {
+            let was_web = raw_args[idx] == "web";
+            raw_args.remove(idx);
+            if was_web && !raw_args[..dd_pos.saturating_sub(1)].iter().any(|a| a == "--web") {
+                let insert_at = raw_args.iter().position(|a| a == "--").unwrap_or(raw_args.len());
+                raw_args.insert(insert_at, "--web".to_string());
+            }
+        } else if raw_args[idx] == "visual" || raw_args[idx] == "pwa" {
+            raw_args[idx] = "ide".to_string();
         }
-    } else if raw_args.len() >= 2 && (raw_args[1] == "visual" || raw_args[1] == "pwa") {
-        raw_args[1] = "ide".to_string();
     }
     let cli = Cli::parse_from(&raw_args);
     if cli.human {
@@ -4167,7 +4186,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let active_token = server.auth_token.clone();
 
-        let server_handle = tokio::spawn(async move {
+        let mut server_handle = tokio::spawn(async move {
             if let Err(e) = server.run().await {
                 let msg = e.to_string();
                 eprintln!("PWA Studio Server error: {}", msg);
@@ -4205,6 +4224,27 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         println!("📂 Workspace directory: {}", target_dir.display());
         println!("Press Ctrl+C to terminate the PWA Studio server.");
 
+        // Persist session port+token (0600) so `hgb desktop-ide` can attach cleanly without 401
+        let session_file = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join(".hgb")
+            .join(format!("ide_session_{}.json", port));
+        if let Some(ref tok) = active_token {
+            if let Some(parent) = session_file.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(js) = serde_json::to_string(&serde_json::json!({ "port": port, "token": tok })) {
+                if std::fs::write(&session_file, js).is_ok() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(&session_file, std::fs::Permissions::from_mode(0o600));
+                    }
+                }
+            }
+        }
+
         if !no_open {
             let _ = desktop_ide::DesktopIdeLauncher::wait_for_server_ready(
                 port,
@@ -4214,7 +4254,14 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("Browser launch notice: {}", e);
             }
         }
-        tokio::signal::ctrl_c().await?;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = &mut server_handle => {
+                let _ = std::fs::remove_file(&session_file);
+                return Err(format!("PWA Studio Server on port {} terminated unexpectedly", port).into());
+            }
+        }
+        let _ = std::fs::remove_file(&session_file);
         return Ok(());
     }
 
@@ -5052,7 +5099,20 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             cfg.custom_browser = browser;
             cfg.route = route;
             cfg.low_spec = low_spec;
-            cfg.auth_token = std::env::var("HGB_IDE_TOKEN").ok().filter(|t| !t.trim().is_empty());
+            cfg.auth_token = std::env::var("HGB_IDE_TOKEN")
+                .ok()
+                .filter(|t| !t.trim().is_empty())
+                .or_else(|| {
+                    let sf = std::env::var_os("HOME")
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|| std::path::PathBuf::from("."))
+                        .join(".hgb")
+                        .join(format!("ide_session_{}.json", port));
+                    std::fs::read_to_string(sf)
+                        .ok()
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                        .and_then(|v| v.get("token").and_then(|t| t.as_str()).map(String::from))
+                });
 
             let launcher = desktop_ide::DesktopIdeLauncher::new(Some(cfg));
             println!("  Port:      {}", port);

@@ -231,6 +231,13 @@ impl DesktopIdeLauncher {
         let renderer_limit = if self.config.low_spec { "1" } else { "2" };
         cmd.arg(format!("--renderer-process-limit={}", renderer_limit));
         cmd.arg("--js-flags=--max-old-space-size=512");
+        cmd.arg("--disable-dev-shm-usage");
+        cmd.arg("--disk-cache-size=67108864");
+        cmd.arg("--media-cache-size=16777216");
+        cmd.arg("--disable-background-networking");
+        cmd.arg("--disable-component-update");
+        cmd.arg("--disable-gpu-memory-buffer-video-frames");
+        cmd.arg("--disable-features=Translate,BackForwardCache,MediaRouter");
 
         // Write restricted 0o600 bootstrap token file inside isolated profile if provided
         if let (Some(ref prof), Some(ref tok)) = (&profile_dir, &self.config.auth_token) {

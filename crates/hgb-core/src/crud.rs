@@ -7,8 +7,49 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::timeout;
+
+async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: Option<R>,
+    max_bytes: usize,
+) -> (Vec<u8>, bool) {
+    let Some(mut r) = reader.take() else {
+        return (Vec::new(), false);
+    };
+    let mut collected = Vec::with_capacity(max_bytes.min(8192));
+    let mut buf = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match r.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if collected.len() < max_bytes {
+                    let take = (max_bytes - collected.len()).min(n);
+                    collected.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (collected, truncated)
+}
+
+#[cfg(unix)]
+fn kill_process_group_sigkill(pid: u32) {
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &format!("-{}", pid)])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
 
 /// Configuration options for sandboxed command execution
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -294,15 +335,28 @@ impl AgyCrud {
         let max_bytes = options.max_output_bytes.unwrap_or(512 * 1024);
         let start_time = Instant::now();
 
-        // 3. Build Tokio asynchronous process with kill_on_drop enabled
+        // 3. Build Tokio asynchronous process with kill_on_drop + process_group isolation
         let mut process = Command::new("bash");
         process
             .arg("-c")
             .arg(trimmed_cmd)
             .current_dir(&target_cwd)
             .kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+
+        #[cfg(unix)]
+        process.process_group(0);
+
+        if std::env::var("HGB_ALLOW_UNBOUNDED_THREADS").as_deref() != Ok("1") {
+            process
+                .env("CARGO_BUILD_JOBS", "1")
+                .env("RAYON_NUM_THREADS", "1")
+                .env("OMP_NUM_THREADS", "1")
+                .env("RUST_TEST_THREADS", "1")
+                .env("MAKEFLAGS", "-j1");
+        }
 
         for (k, v) in &options.env {
             process.env(k, v);
@@ -340,46 +394,49 @@ impl AgyCrud {
             }
         }
 
-        let child = process.spawn().map_err(|e| {
+        let mut child = process.spawn().map_err(|e| {
             HgbError::Execution(format!(
                 "Failed to spawn child process for command '{}': {}",
                 trimmed_cmd, e
             ))
         })?;
+        let child_pid = child.id();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
 
-        // 4. Execute with timeout
-        let status_res = timeout(timeout_duration, child.wait_with_output()).await;
+        // 4. Execute with bounded concurrent pipe reads and timeout
+        let run_future = async {
+            let (out_res, err_res, status_res) = tokio::join!(
+                read_pipe_bounded(stdout_pipe, max_bytes),
+                read_pipe_bounded(stderr_pipe, max_bytes),
+                child.wait()
+            );
+            status_res.map(|status| (out_res, err_res, status))
+        };
+        let status_res = timeout(timeout_duration, run_future).await;
 
         match status_res {
-            Ok(Ok(output)) => {
+            Ok(Ok(((out_bytes, out_trunc), (err_bytes, err_trunc), status))) => {
                 let duration_ms = start_time.elapsed().as_millis() as u64;
-                let exit_code = output.status.code().unwrap_or(-1);
+                let exit_code = status.code().unwrap_or(-1);
 
-                let stdout_raw = String::from_utf8_lossy(&output.stdout);
-                let stderr_raw = String::from_utf8_lossy(&output.stderr);
+                let stdout_raw = String::from_utf8_lossy(&out_bytes);
+                let stderr_raw = String::from_utf8_lossy(&err_bytes);
 
-                let stdout = if stdout_raw.len() > max_bytes {
-                    let mut b = max_bytes;
-                    while b > 0 && !stdout_raw.is_char_boundary(b) {
-                        b -= 1;
-                    }
+                let stdout = if out_trunc {
                     format!(
                         "{}\n[...stdout truncated at {} bytes...]",
-                        &stdout_raw[..b],
+                        stdout_raw,
                         max_bytes
                     )
                 } else {
                     stdout_raw.to_string()
                 };
 
-                let stderr = if stderr_raw.len() > max_bytes {
-                    let mut b = max_bytes;
-                    while b > 0 && !stderr_raw.is_char_boundary(b) {
-                        b -= 1;
-                    }
+                let stderr = if err_trunc {
                     format!(
                         "{}\n[...stderr truncated at {} bytes...]",
-                        &stderr_raw[..b],
+                        stderr_raw,
                         max_bytes
                     )
                 } else {
@@ -403,9 +460,22 @@ impl AgyCrud {
                     timed_out: false,
                 })
             }
-            Ok(Err(e)) => Err(HgbError::Execution(format!("Error during process wait: {}", e))),
+            Ok(Err(e)) => {
+                #[cfg(unix)]
+                if let Some(pid) = child_pid {
+                    kill_process_group_sigkill(pid);
+                }
+                let _ = child.wait().await;
+                Err(HgbError::Execution(format!("Error during process wait: {}", e)))
+            }
             Err(_) => {
-                // Process timed out: child is killed automatically via kill_on_drop
+                // Process timed out: terminate the entire process group and reap
+                #[cfg(unix)]
+                if let Some(pid) = child_pid {
+                    kill_process_group_sigkill(pid);
+                }
+                let _ = child.start_kill();
+                let _ = timeout(Duration::from_millis(500), child.wait()).await;
                 let duration_ms = start_time.elapsed().as_millis() as u64;
                 Ok(CommandResult {
                     exit_code: -1,
