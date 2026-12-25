@@ -10948,8 +10948,10 @@ sim_out = execute_scenario(scenario_name)
                 if (ack.updated_state) applyCockpitTelemetry(ack.updated_state);
                 if (ack.ok) toast.success(`${ack.action} applied`);
                 else toast.error(ack.message || 'Control action failed');
+                return ack;
             } catch (err) {
                 appendCockpitLog(`Control error: ${err.message || err}`, '#f87171');
+                return { ok: false, message: String(err.message || err) };
             }
         }
 
@@ -11491,7 +11493,7 @@ sim_out = execute_scenario(scenario_name)
                     if (cockpitState.autoOrbit && !cockpitState.dragging && !isReduced) cockpitState.camYaw += 0.0025;
                 }
             }
-            if (cockpitState.autoOrbit || cockpitState.dragging) {
+            if ((cockpitState.autoOrbit && !isReduced) || cockpitState.dragging) {
                 cockpitState.rafId = requestAnimationFrame(renderCockpit3dFrame);
             } else {
                 cockpitState.rafId = null;

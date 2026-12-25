@@ -258,14 +258,12 @@ fn check_ac_status(sysfs_root: &Path) -> bool {
             let name = entry.file_name().to_string_lossy().to_string();
             if name.starts_with("AC") || name.starts_with("ADP") {
                 if let Ok(online) = fs::read_to_string(entry.path().join("online")) {
-                    if online.trim() == "1" {
-                        return true;
-                    }
+                    return online.trim() == "1";
                 }
             }
         }
     }
-    true // Default assume AC
+    false // Fail closed: never assume AC boost power when sensor is absent or unreadable
 }
 
 fn read_cpu_governor(sysfs_root: &Path) -> String {

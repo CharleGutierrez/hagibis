@@ -919,7 +919,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_seamless_handoff_to_microvm() {
-        let engine = UnifiedDualSandboxEngine::new(".").expect("Failed to initialize engine");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine = UnifiedDualSandboxEngine::new(tmp.path()).expect("Failed to initialize engine");
 
         let suspended = WasmSuspendedState {
             call_id: "call_test_suspended_001".to_string(),

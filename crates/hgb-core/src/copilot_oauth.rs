@@ -397,6 +397,7 @@ impl CopilotAuthEngine {
         })?;
 
         let session_token = self.get_valid_session_token().await?;
+        let creds = self.load_credentials()?.unwrap_or(creds);
 
         let endpoint = if creds.api_endpoint.is_empty() {
             COPILOT_CHAT_API_DEFAULT.to_string()

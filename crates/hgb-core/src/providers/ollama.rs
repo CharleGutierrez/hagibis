@@ -201,7 +201,7 @@ impl OllamaProvider {
                     let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
 
                     use std::io::{Read, Write};
-                    let req_path = if path.is_empty() { "/api/tags" } else { &path };
+                    let req_path = if path.is_empty() || path == "/" { "/api/tags" } else { &path };
                     let request = format!(
                         "GET {} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: Hagibis-OllamaProbe/0.1\r\nConnection: close\r\n\r\n",
                         req_path, host_str, port
@@ -779,8 +779,9 @@ impl OllamaProvider {
         let resolved_model_str = self.resolve_target_model(model);
         let effective_model = resolved_model_str.as_str();
 
-        // Bypass actual Ollama calls during cargo test to prevent blocking connection hangs
-        if cfg!(test) || std::env::var("RUST_TEST").is_ok() || std::env::var("CARGO_MANIFEST_DIR").is_ok() {
+        // Bypass actual Ollama calls only during unit tests or explicit mock opt-in
+        // (never gate on CARGO_MANIFEST_DIR, which is set during `cargo run`).
+        if cfg!(test) || std::env::var("RUST_TEST").is_ok() || std::env::var("HGB_OLLAMA_MOCK").is_ok() {
             return Ok("{\"test_mode\": true, \"generated\": true}".to_string());
         }
         let endpoint = format!("{}/api/chat", self.base_url);

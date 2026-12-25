@@ -369,7 +369,18 @@ impl Drop for ShmRingMmapBacking {
 
 impl ShmRingMmapBacking {
     fn new_shared_file(path: &Path, len: usize, unlink_on_drop: bool) -> Result<Self, AbiError> {
+        use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
+
+        const MAX_SAFE_SHM_BYTES: usize = 64 * 1024 * 1024; // 64 MiB cap for 8GB laptop safety
+        if len == 0 || len > MAX_SAFE_SHM_BYTES {
+            return Err(AbiError::ExecutionTrapped {
+                message: format!(
+                    "POSIX shm length {} outside safe bounds [1, {}]",
+                    len, MAX_SAFE_SHM_BYTES
+                ),
+            });
+        }
 
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -384,6 +395,7 @@ impl ShmRingMmapBacking {
             .write(true)
             .create(true)
             .truncate(true)
+            .mode(0o600)
             .open(path)
             .map_err(|e| AbiError::ExecutionTrapped {
                 message: format!("Failed opening POSIX shm file '{}': {}", path.display(), e),

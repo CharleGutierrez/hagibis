@@ -159,7 +159,7 @@ def validate_outbound_url(
     if scheme not in allowed_schemes:
         _deny_with_audit(f"Disallowed URL scheme '{scheme}'", category="ssrf_scheme", target=raw)
 
-    host = (parsed.hostname or "").strip().lower()
+    host = (parsed.hostname or "").strip().rstrip(".").lower()
     if not host:
         _deny_with_audit("URL missing hostname", category="ssrf_url", target=raw)
     if host in _BLOCKED_METADATA_HOSTS:

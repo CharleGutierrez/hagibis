@@ -1424,6 +1424,7 @@ pub fn scan_prompt_privacy(
     detect_aws_keys(prompt, &mut findings);
     detect_jwt_tokens(prompt, &mut findings);
     detect_internal_passwords_and_secrets(prompt, &mut findings);
+    detect_extended_api_prefixes(prompt, &mut findings);
     detect_emails(prompt, &mut findings);
     detect_ssns(prompt, &mut findings);
 
@@ -1463,6 +1464,33 @@ fn detect_pem_blocks(text: &str, out: &mut Vec<PiiScanFinding>) {
                 offset: pos,
             });
             break;
+        }
+    }
+}
+
+fn detect_extended_api_prefixes(text: &str, out: &mut Vec<PiiScanFinding>) {
+    for prefix in [
+        "gsk_", "xai-", "nvapi-", "ghs_", "ghu_", "hf_", "cfut_", "glpat-", "Bearer ",
+    ] {
+        let mut search_from = 0usize;
+        while let Some(rel) = text[search_from..].find(prefix) {
+            let pos = search_from + rel;
+            let tail = &text[pos + prefix.len()..];
+            let token_len = tail
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                .count();
+            if token_len >= 12 {
+                out.push(PiiScanFinding {
+                    kind: PiiFindingKind::ApiKeySecret,
+                    snippet_redacted: format!("[REDACTED_{}]", prefix.trim().trim_end_matches(&['_', '-'][..])),
+                    offset: pos,
+                });
+            }
+            search_from = pos + prefix.len() + token_len.max(1);
+            if out.len() >= 64 {
+                return;
+            }
         }
     }
 }
@@ -1798,6 +1826,7 @@ fn build_provider_request_json(
 }
 
 fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
+    const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024; // 8 MiB hard cap for 8GB laptop safety
     let (header_bytes, body_bytes) = if let Some(pos) = find_subsequence(raw, b"\r\n\r\n") {
         (&raw[..pos], &raw[pos + 4..])
     } else if let Some(pos) = find_subsequence(raw, b"\n\n") {
@@ -1820,21 +1849,42 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
         })?;
 
     let mut is_chunked = false;
+    let mut content_len: Option<usize> = None;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
             if name.trim().eq_ignore_ascii_case("transfer-encoding")
                 && value.to_ascii_lowercase().contains("chunked")
             {
                 is_chunked = true;
+            } else if name.trim().eq_ignore_ascii_case("content-length") {
+                content_len = value.trim().parse::<usize>().ok();
             }
+        }
+    }
+
+    if let Some(cl) = content_len {
+        if cl > MAX_HTTP_BODY_BYTES {
+            return Err(NpuRouterError::ExecutionFailed(format!(
+                "HTTP Content-Length {} exceeds safe ceiling {} bytes",
+                cl, MAX_HTTP_BODY_BYTES
+            )));
         }
     }
 
     let decoded = if is_chunked {
         decode_chunked_body(body_bytes)?
+    } else if let Some(cl) = content_len {
+        body_bytes[..body_bytes.len().min(cl)].to_vec()
     } else {
-        body_bytes.to_vec()
+        body_bytes[..body_bytes.len().min(MAX_HTTP_BODY_BYTES)].to_vec()
     };
+    if decoded.len() > MAX_HTTP_BODY_BYTES {
+        return Err(NpuRouterError::ExecutionFailed(format!(
+            "HTTP decoded body {} exceeds safe ceiling {} bytes",
+            decoded.len(),
+            MAX_HTTP_BODY_BYTES
+        )));
+    }
 
     Ok((status, decoded))
 }

@@ -3959,8 +3959,9 @@ impl CockpitState {
         self.attached_files.clear();
 
         let node_id = format!("task-{}", self.nodes.len() + 1);
-        let prompt_preview = if prompt.len() > 28 {
-            format!("{}...", &prompt[..25])
+        let prompt_preview = if prompt.chars().count() > 28 {
+            let prefix: String = prompt.chars().take(25).collect();
+            format!("{}...", prefix)
         } else {
             prompt.clone()
         };
@@ -6752,7 +6753,17 @@ impl CockpitState {
 
             if !reconciled_copy_hitboxes.is_empty() {
                 if let Ok(mut hitboxes) = self.copy_hitboxes.lock() {
-                    *hitboxes = reconciled_copy_hitboxes;
+                    let reconciled_ids: std::collections::HashSet<&str> = reconciled_copy_hitboxes
+                        .iter()
+                        .map(|h| h.card_id.as_str())
+                        .collect();
+                    let mut merged: Vec<CopyHitbox> = hitboxes
+                        .iter()
+                        .filter(|h| !reconciled_ids.contains(h.card_id.as_str()))
+                        .cloned()
+                        .collect();
+                    merged.extend(reconciled_copy_hitboxes);
+                    *hitboxes = merged;
                 }
             }
         }
@@ -7349,7 +7360,7 @@ impl CockpitState {
                             MouseEventKind::ScrollDown => {
                                 self.scroll_chat_down(3);
                             }
-                            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => {
+                            MouseEventKind::Down(MouseButton::Left) => {
                                 self.handle_mouse_click(mouse_event.column, mouse_event.row);
                             }
                             MouseEventKind::Drag(MouseButton::Left) => {
@@ -7419,7 +7430,11 @@ impl CockpitState {
                                             filter.pop();
                                             *selected = 0;
                                         }
-                                        KeyCode::Char(c) => {
+                                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                            self.overlay = CockpitOverlay::None;
+                                            self.needs_clear = true;
+                                        }
+                                        KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
                                             filter.push(c);
                                             *selected = 0;
                                         }
@@ -7779,6 +7794,11 @@ impl CockpitState {
                                     let parts: Vec<&str> = input.split_whitespace().collect();
                                     let cmd = parts.first().copied().unwrap_or("");
                                     let arg = parts.get(1).copied().unwrap_or("");
+                                    let rest_arg = if parts.len() > 1 {
+                                        parts[1..].join(" ")
+                                    } else {
+                                        String::new()
+                                    };
                                     match cmd {
                                         "/help" | "/?" => {
                                             self.overlay = CockpitOverlay::Shortcuts;
@@ -7829,7 +7849,7 @@ impl CockpitState {
                                         }
                                         "/timeline" | "/fork" => {
                                             let mgr = hgb_core::timeline::TimelineManager::new(".");
-                                            let sub = arg.trim();
+                                            let sub = rest_arg.trim();
                                             if sub.is_empty() || sub == "list" || sub == "ls" {
                                                 match mgr.list_timelines() {
                                                     Ok(list) => {
@@ -7959,7 +7979,7 @@ impl CockpitState {
                                             }
                                         }
                                         "/model" | "/models" => {
-                                            let trimmed = arg.trim();
+                                            let trimmed = rest_arg.trim();
                                             let lower = trimmed.to_lowercase();
                                             if trimmed.is_empty() || lower == "list" || lower == "show" || lower == "ls" {
                                                 hgb_core::ModelDiscoveryEngine::spawn_startup_refresh();
@@ -8002,30 +8022,42 @@ impl CockpitState {
                                             }
                                         }
                                         "/key" | "/auth" | "/apikey" => {
-                                            let parts: Vec<&str> = arg.trim().split_whitespace().collect();
+                                            let parts: Vec<&str> = rest_arg.trim().split_whitespace().collect();
                                             if parts.is_empty() {
                                                 let status = hgb_core::OpenAiCompatibleProvider::credential_status();
-                                                self.add_system_notice(format!("🔑 API Key Status: {}\nUsage: /key openai <sk-proj-...>", status));
+                                                self.add_system_notice(format!("🔑 API Key Status: {}\nUsage: /key <openai|anthropic|deepseek|gemini|xai|mistral|groq|openrouter|nvidia> <key>", status));
                                             } else if parts.len() == 1 {
                                                 let key = parts[0];
                                                 if key.starts_with("sk-") {
                                                     let _ = hgb_core::OpenAiCompatibleProvider::save_stored_key("openai_api_key", key);
                                                     self.add_system_notice("🔑 OpenAI API key saved to ~/.hgb/credentials.json! OpenAI GPT models are now ready.".to_string());
+                                                } else if key.eq_ignore_ascii_case("codex") {
+                                                    if let Some(creds) = hgb_core::CodexAuthEngine::load_credentials() {
+                                                        self.add_system_notice(format!("🪽 OpenAI Codex Web Auth connected!\n• Account: {}\n• Email: {}\n• Active Models: gpt-6-astra, gpt-6.1-sol, gpt-4o", creds.account_id.as_deref().unwrap_or("Personal"), creds.email.as_deref().unwrap_or("Authenticated")));
+                                                    } else {
+                                                        self.add_system_notice("No Codex authentication found. Run 'hgb auth-codex' in terminal to connect ChatGPT.".to_string());
+                                                    }
                                                 } else {
                                                     self.add_system_notice("Usage: /key openai <sk-...> or /key deepseek <sk-...>".to_string());
                                                 }
                                             } else {
                                                 let prov = parts[0].to_lowercase();
                                                 let key = parts[1];
-                                                if prov == "openai" {
-                                                    let _ = hgb_core::OpenAiCompatibleProvider::save_stored_key("openai_api_key", key);
-                                                    self.add_system_notice("🔑 OpenAI API key saved to ~/.hgb/credentials.json! OpenAI GPT models are now ready.".to_string());
-                                                } else if prov == "deepseek" {
-                                                    let _ = hgb_core::OpenAiCompatibleProvider::save_stored_key("deepseek_api_key", key);
-                                                    self.add_system_notice("🔑 DeepSeek API key saved to ~/.hgb/credentials.json!".to_string());
-                                                } else if prov == "anthropic" {
-                                                    let _ = hgb_core::OpenAiCompatibleProvider::save_stored_key("anthropic_api_key", key);
-                                                    self.add_system_notice("🔑 Anthropic API key saved to ~/.hgb/credentials.json!".to_string());
+                                                let mapped = match prov.as_str() {
+                                                    "openai" => Some(("openai_api_key", "OpenAI")),
+                                                    "deepseek" => Some(("deepseek_api_key", "DeepSeek")),
+                                                    "anthropic" | "claude" => Some(("anthropic_api_key", "Anthropic")),
+                                                    "gemini" | "google" => Some(("gemini_api_key", "Gemini")),
+                                                    "xai" | "grok" => Some(("xai_api_key", "xAI")),
+                                                    "mistral" => Some(("mistral_api_key", "Mistral")),
+                                                    "groq" => Some(("groq_api_key", "Groq")),
+                                                    "openrouter" => Some(("openrouter_api_key", "OpenRouter")),
+                                                    "nvidia" => Some(("nvidia_api_key", "NVIDIA")),
+                                                    _ => None,
+                                                };
+                                                if let Some((storage_key, label)) = mapped {
+                                                    let _ = hgb_core::OpenAiCompatibleProvider::save_stored_key(storage_key, key);
+                                                    self.add_system_notice(format!("🔑 {} API key saved to ~/.hgb/credentials.json!", label));
                                                 } else if prov == "codex" {
                                                     if let Some(creds) = hgb_core::CodexAuthEngine::load_credentials() {
                                                         self.add_system_notice(format!("🪽 OpenAI Codex Web Auth connected!\n• Account: {}\n• Email: {}\n• Active Models: gpt-6-astra, gpt-6.1-sol, gpt-4o", creds.account_id.as_deref().unwrap_or("Personal"), creds.email.as_deref().unwrap_or("Authenticated")));
@@ -8033,7 +8065,7 @@ impl CockpitState {
                                                         self.add_system_notice("No Codex authentication found. Run 'hgb auth-codex' in terminal to connect ChatGPT.".to_string());
                                                     }
                                                 } else {
-                                                    self.add_system_notice("Unknown provider. Supported: openai, anthropic, deepseek, codex".to_string());
+                                                    self.add_system_notice("Unknown provider. Supported: openai, anthropic, deepseek, gemini, xai, mistral, groq, openrouter, nvidia, codex".to_string());
                                                 }
                                             }
                                         }

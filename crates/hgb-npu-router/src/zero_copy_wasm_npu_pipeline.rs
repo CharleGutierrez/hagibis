@@ -544,6 +544,13 @@ impl PinnedSharedMemoryRingBuffer {
         if capacity == 0 {
             return Err(NpuRouterError::InvalidPayload("Buffer capacity cannot be 0".into()));
         }
+        const MAX_SAFE_SHM_BYTES: usize = 64 * 1024 * 1024; // 64 MiB cap for 8GB laptop safety
+        if capacity > MAX_SAFE_SHM_BYTES {
+            return Err(NpuRouterError::InvalidPayload(format!(
+                "SHM ring buffer capacity {} exceeds safe ceiling {} bytes",
+                capacity, MAX_SAFE_SHM_BYTES
+            )));
+        }
 
         let alignment = requested_alignment.max(ALIGN_64_AVX512);
         if !alignment.is_power_of_two() {
@@ -567,7 +574,7 @@ impl PinnedSharedMemoryRingBuffer {
                 .read(true)
                 .write(true)
                 .create(true)
-                .mode(0o666)
+                .mode(0o600)
                 .open(&shm_path);
 
             match file_result {

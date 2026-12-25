@@ -25,10 +25,8 @@ for arg in "$@"; do
     esac
 done
 
-# Fast POSIX cache directory (/dev/shm tmpfs or ext4 cache)
-if [ -d "/dev/shm" ] && [ -w "/dev/shm" ]; then
-    DEFAULT_WASM_CACHE="/dev/shm/wasm_cache"
-elif [ -n "${HOME:-}" ]; then
+# Native POSIX ext4 cache directory (avoid leaking artifacts into /dev/shm RAM tmpfs)
+if [ -n "${HOME:-}" ]; then
     DEFAULT_WASM_CACHE="${HOME}/.cache/hagibis/wasm_cache"
 else
     DEFAULT_WASM_CACHE="/tmp/wasm_cache"
@@ -68,7 +66,13 @@ TARGET_OUT_DIR="${CARGO_TARGET_DIR:-$WORKSPACE_ROOT/target}/wasm32-wasi/release"
 mkdir -p "$TARGET_OUT_DIR"
 mkdir -p "$WORKSPACE_ROOT/target/wasm32-wasi/release"
 
-build_cockpit_wasm() {
+build_cockpit_wasm
+
+# Enforce LRU cache pruning: keep at most 3 newest .wasm entries (and matching .wasm.o/.meta.json)
+ls -1t "$CACHE_DIR"/*.wasm 2>/dev/null | tail -n +4 | while IFS= read -r stale_wasm; do
+    base="${stale_wasm%.wasm}"
+    rm -f "$stale_wasm" "${base}.wasm.o" "${base}.meta.json"
+done || true() {
     if [ "$BUILD_COCKPIT" = true ] && [ -f "$COCKPIT_DIR/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
         echo " [COCKPIT-WASM] Building hgb-cockpit-wasm (wasm32-unknown-unknown --release)..."
         COCKPIT_TARGET_DIR="${COCKPIT_CARGO_TARGET_DIR:-/var/tmp/hagibis-cockpit-target}"
@@ -98,6 +102,12 @@ if [ -f "$CACHED_WASM" ] && [ -f "$CACHED_WASM_O" ] && [ -f "$CACHED_META" ]; th
     fi
     echo "  ✔ Pre-compiled artifacts copied from cache to target output."
     build_cockpit_wasm
+
+# Enforce LRU cache pruning: keep at most 3 newest .wasm entries (and matching .wasm.o/.meta.json)
+ls -1t "$CACHE_DIR"/*.wasm 2>/dev/null | tail -n +4 | while IFS= read -r stale_wasm; do
+    base="${stale_wasm%.wasm}"
+    rm -f "$stale_wasm" "${base}.wasm.o" "${base}.meta.json"
+done || true
     exit 0
 fi
 
@@ -155,6 +165,12 @@ cat <<EOF > "$CACHED_META"
 EOF
 
 build_cockpit_wasm
+
+# Enforce LRU cache pruning: keep at most 3 newest .wasm entries (and matching .wasm.o/.meta.json)
+ls -1t "$CACHE_DIR"/*.wasm 2>/dev/null | tail -n +4 | while IFS= read -r stale_wasm; do
+    base="${stale_wasm%.wasm}"
+    rm -f "$stale_wasm" "${base}.wasm.o" "${base}.meta.json"
+done || true
 
 echo "======================================================================"
 echo " [WASM-KERNEL-CACHE] Successfully cached artifacts to ${CACHE_DIR}"

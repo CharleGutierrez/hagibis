@@ -293,7 +293,12 @@ fi
 PREDICTIVE_ENABLED=false
 PREDICTIVE_ADVISOR_JSON=""
 PREDICTIVE_BUILD_INTENSITY="full_pgo_bolt"
-PREDICTIVE_RECOMMENDED_JOBS="${CARGO_BUILD_JOBS:-$(nproc 2>/dev/null || echo 4)}"
+_TOTAL_RAM_MB=$(awk '/MemTotal:/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 8192)
+if [ "$_TOTAL_RAM_MB" -le 9216 ]; then
+    PREDICTIVE_RECOMMENDED_JOBS="${CARGO_BUILD_JOBS:-1}"
+else
+    PREDICTIVE_RECOMMENDED_JOBS="${CARGO_BUILD_JOBS:-$(nproc 2>/dev/null || echo 4)}"
+fi
 PREDICTIVE_WORKLOAD_FOCUS="all_targets_masterclass_full_bolt"
 PREDICTIVE_DEFERRED=false
 HGB_NPU_WEIGHT="${HGB_NPU_WEIGHT:-0.40}"
@@ -622,13 +627,15 @@ optimize_binary() {
         # ---------------------------------------------------------------------
         # Phase 3: Recompile with PGO Feedback + Fat LTO (-Cprofile-use)
         # ---------------------------------------------------------------------
-        echo "• [Phase 3/4] Recompiling with Fat LTO (-C lto=fat -C codegen-units=1 -C target-cpu=native)..."
+        echo "• [Phase 3/4] Recompiling with Thin LTO (-C lto=thin -C codegen-units=1)..."
         if [ -s "$MERGED_PROFDATA" ]; then
             echo "• Applying merged profile feedback: $MERGED_PROFDATA"
-            RUSTFLAGS="-Cprofile-use=$MERGED_PROFDATA -Clto=fat -Ccodegen-units=1 -Ctarget-cpu=native $RELOC_FLAG" \
+            RUSTFLAGS="-Cprofile-use=$MERGED_PROFDATA -Clto=thin -Ccodegen-units=1 $RELOC_FLAG" \
+                CARGO_BUILD_JOBS="${PREDICTIVE_RECOMMENDED_JOBS}" OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1 \
                 cargo build --offline --release -p "$PKG_NAME" --bin "$BIN_NAME" --target-dir "$TARGET_DIR"
         else
-            RUSTFLAGS="-Clto=fat -Ccodegen-units=1 -Ctarget-cpu=native $RELOC_FLAG" \
+            RUSTFLAGS="-Clto=thin -Ccodegen-units=1 $RELOC_FLAG" \
+                CARGO_BUILD_JOBS="${PREDICTIVE_RECOMMENDED_JOBS}" OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1 \
                 cargo build --offline --release -p "$PKG_NAME" --bin "$BIN_NAME" --target-dir "$TARGET_DIR"
         fi
     fi

@@ -22,7 +22,7 @@ pub const COCKPIT_WASM_BYTES: &[u8] = include_bytes!("../../../assets/hgb_cockpi
 /// Self-contained browser host loading `/cockpit/hgb_cockpit.wasm` via
 /// `WebAssembly.instantiateStreaming`, feeding it live telemetry from
 /// `/cockpit/snapshot.json` and `/ws/telemetry`.
-pub const COCKPIT_WASM_HOST_HTML: &str = r#"<!DOCTYPE html>
+pub const COCKPIT_WASM_HOST_HTML: &str = r##"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -151,6 +151,7 @@ pub const COCKPIT_WASM_HOST_HTML: &str = r#"<!DOCTYPE html>
   let wasmExports = null;
   let wsBackoffMs = 2000;
   let wsTimer = null;
+  let activeWs = null;
 
   function readAuthToken() {
     try {
@@ -160,7 +161,12 @@ pub const COCKPIT_WASM_HOST_HTML: &str = r#"<!DOCTYPE html>
       if (fromUrl) {
         sessionStorage.setItem("hgb_cockpit_token", fromUrl);
         if (history.replaceState) {
-          history.replaceState(null, "", location.pathname);
+          hash.delete("hgb_token");
+          hash.delete("token");
+          search.delete("token");
+          const nextSearch = search.toString();
+          const nextHash = hash.toString();
+          history.replaceState(null, "", location.pathname + (nextSearch ? "?" + nextSearch : "") + (nextHash ? "#" + nextHash : ""));
         }
         return fromUrl;
       }
@@ -218,7 +224,7 @@ pub const COCKPIT_WASM_HOST_HTML: &str = r#"<!DOCTYPE html>
   });
 
   async function refreshSnapshot() {
-    if (document.hidden) return;
+    if (document.hidden || (activeWs && activeWs.readyState === WebSocket.OPEN)) return;
     try {
       const resp = await fetch("/cockpit/snapshot.json", { headers: authHeaders() });
       if (resp.ok) {
@@ -230,10 +236,15 @@ pub const COCKPIT_WASM_HOST_HTML: &str = r#"<!DOCTYPE html>
   }
 
   function connectTelemetryWs() {
+    if (activeWs) {
+      try { activeWs.close(); } catch (_) {}
+      activeWs = null;
+    }
     const tok = readAuthToken();
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const qs = tok ? ("?token=" + encodeURIComponent(tok)) : "";
     const ws = new WebSocket(proto + "//" + location.host + "/ws/telemetry" + qs);
+    activeWs = ws;
     const wsBadge = document.getElementById("ws-status");
     ws.onopen = function() {
       wsBackoffMs = 2000;
@@ -241,9 +252,14 @@ pub const COCKPIT_WASM_HOST_HTML: &str = r#"<!DOCTYPE html>
       wsBadge.className = "pill live";
     };
     ws.onmessage = function(ev) {
-      renderTelemetryPayload(ev.data);
+      if (!document.hidden) renderTelemetryPayload(ev.data);
+    };
+    ws.onerror = function() {
+      wsBadge.textContent = "WS: error";
+      wsBadge.className = "pill warn";
     };
     ws.onclose = function() {
+      if (activeWs === ws) activeWs = null;
       wsBadge.textContent = "WS: reconnecting...";
       wsBadge.className = "pill warn";
       if (wsTimer) clearTimeout(wsTimer);
@@ -290,7 +306,7 @@ pub const COCKPIT_WASM_HOST_HTML: &str = r#"<!DOCTYPE html>
 </script>
 </body>
 </html>
-"#;
+"##;
 
 /// Executes `COCKPIT_WASM_BYTES` directly via `wasmtime` to verify linear-memory C-ABI
 /// roundtrip and render a real live HTML/SVG cockpit panel server-side.

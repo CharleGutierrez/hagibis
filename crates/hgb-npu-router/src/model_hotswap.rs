@@ -195,9 +195,9 @@ pub struct HotSwapConfig {
 impl Default for HotSwapConfig {
     fn default() -> Self {
         Self {
-            max_active_models: 4,
+            max_active_models: 2,
             verify_digest_before_swap: true,
-            max_resident_budget_mb: 4096.0,
+            max_resident_budget_mb: 1536.0,
         }
     }
 }
@@ -363,6 +363,7 @@ pub struct ModelHotSwapManager {
     config: HotSwapConfig,
     slots: Arc<RwLock<HashMap<String, Arc<LoadedModelSlot>>>>,
     active_history: Arc<RwLock<Vec<String>>>,
+    swap_lock: Arc<tokio::sync::Mutex<()>>,
     generation: AtomicU64,
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
@@ -379,6 +380,7 @@ impl ModelHotSwapManager {
             config,
             slots: Arc::new(RwLock::new(HashMap::new())),
             active_history: Arc::new(RwLock::new(Vec::new())),
+            swap_lock: Arc::new(tokio::sync::Mutex::new(())),
             generation: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
@@ -400,6 +402,7 @@ impl ModelHotSwapManager {
         model_id: &str,
         telemetry: &HotSwapTelemetryInput,
     ) -> Result<HotSwapReceipt> {
+        let _swap_guard = self.swap_lock.lock().await;
         let start = Instant::now();
         let now_ms = now_epoch_ms();
 
@@ -484,6 +487,34 @@ impl ModelHotSwapManager {
             _ => {}
         }
 
+        // Asynchronously mmap and digest-verify the artifact BEFORE evicting healthy resident slots
+        let artifact_path: PathBuf = entry.path.clone();
+        let expected_blake3 = entry.blake3_digest.clone();
+        let verify_mapped = self.config.verify_digest_before_swap;
+        let mmap = tokio::task::spawn_blocking(move || -> Result<Mmap> {
+            let sym_meta = std::fs::symlink_metadata(&artifact_path)?;
+            if sym_meta.file_type().is_symlink() {
+                return Err(NpuRouterError::InvalidPayload(format!(
+                    "Refusing symlinked model artifact: {}",
+                    artifact_path.display()
+                )));
+            }
+            let file = File::open(&artifact_path)?;
+            // SAFETY: File is validated immutable model weight artifact mapped read-only.
+            let mapped = unsafe { MmapOptions::new().map(&file) }?;
+            if verify_mapped && !expected_blake3.is_empty() {
+                let actual = blake3::hash(&mapped).to_hex().to_string();
+                if actual != expected_blake3 {
+                    return Err(NpuRouterError::InvalidPayload(format!(
+                        "Mapped artifact TOCTOU digest mismatch: expected {expected_blake3}, got {actual}"
+                    )));
+                }
+            }
+            Ok(mapped)
+        })
+        .await
+        .map_err(|e| NpuRouterError::ExecutionFailed(format!("Async mmap task join failed: {e}")))??;
+
         let need_slot_eviction = active_before >= self.config.max_active_models.max(1);
         let evicted_model_ids = if matches!(
             decision,
@@ -499,17 +530,6 @@ impl ModelHotSwapManager {
         } else {
             Vec::new()
         };
-
-        // Asynchronously mmap the validated model artifact off the async executor
-        let artifact_path: PathBuf = entry.path.clone();
-        let mmap = tokio::task::spawn_blocking(move || -> Result<Mmap> {
-            let file = File::open(&artifact_path)?;
-            // SAFETY: File is validated immutable model weight artifact mapped read-only.
-            let mapped = unsafe { MmapOptions::new().map(&file) }?;
-            Ok(mapped)
-        })
-        .await
-        .map_err(|e| NpuRouterError::ExecutionFailed(format!("Async mmap task join failed: {e}")))??;
 
         let mapped_bytes = mmap.len();
         let swap_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;

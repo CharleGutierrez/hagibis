@@ -253,7 +253,15 @@ impl OverlaySandbox {
 
     /// Mirror the lowerdir into merged view using zero-copy reflinks or independent file copies
     fn mirror_tree(&self, use_reflink: bool) -> Result<()> {
-        fn mirror_dir(src: &Path, dst: &Path, use_reflink: bool) -> std::io::Result<()> {
+        const MAX_MIRROR_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB hard cap protecting /dev/shm RAM tmpfs
+        const MAX_SINGLE_FILE_BYTES: u64 = 8 * 1024 * 1024; // 8 MiB per-file cap
+
+        fn mirror_dir(
+            src: &Path,
+            dst: &Path,
+            use_reflink: bool,
+            copied_bytes: &mut u64,
+        ) -> std::io::Result<()> {
             if !dst.exists() {
                 fs::create_dir_all(dst)?;
             }
@@ -261,18 +269,40 @@ impl OverlaySandbox {
             for entry in fs::read_dir(src)? {
                 let entry = entry?;
                 let file_type = entry.file_type()?;
-                let path = entry.path();
-                let file_name = entry.file_name();
-                let dst_path = dst.join(file_name);
-
-                // Skip .git and target to keep sandbox cloning instantaneous
-                if path.ends_with(".git") || path.ends_with("target") {
+                if file_type.is_symlink() {
                     continue;
                 }
+                let path = entry.path();
+                let file_name = entry.file_name();
+                let name_lossy = file_name.to_string_lossy();
+                let dst_path = dst.join(&file_name);
 
+                // Skip heavy/ephemeral dirs to prevent /dev/shm RAM exhaustion
                 if file_type.is_dir() {
-                    mirror_dir(&path, &dst_path, use_reflink)?;
+                    if matches!(
+                        name_lossy.as_ref(),
+                        ".git" | "target" | "node_modules" | ".hgb" | ".cargo" | "dist" | "__pycache__"
+                    ) {
+                        continue;
+                    }
+                    if *copied_bytes >= MAX_MIRROR_BYTES {
+                        continue;
+                    }
+                    mirror_dir(&path, &dst_path, use_reflink, copied_bytes)?;
                 } else if file_type.is_file() {
+                    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+                        let ext_l = ext.to_ascii_lowercase();
+                        if matches!(
+                            ext_l.as_str(),
+                            "gguf" | "safetensors" | "onnx" | "rlib" | "rmeta" | "so" | "a" | "o" | "pdf" | "bin" | "pt" | "pkl" | "zip" | "tar" | "gz" | "zst"
+                        ) {
+                            continue;
+                        }
+                    }
+                    let fsize = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    if fsize > MAX_SINGLE_FILE_BYTES || copied_bytes.saturating_add(fsize) > MAX_MIRROR_BYTES {
+                        continue;
+                    }
                     if use_reflink {
                         let ok = Command::new("cp")
                             .arg("--reflink=always")
@@ -282,18 +312,21 @@ impl OverlaySandbox {
                             .map(|o| o.status.success())
                             .unwrap_or(false);
                         if ok {
+                            *copied_bytes = copied_bytes.saturating_add(fsize);
                             continue;
                         }
                     }
                     // Independent file copy guarantees separate inode, completely preventing
                     // in-place writes from mutating lowerdir / real workspace!
-                    fs::copy(&path, &dst_path)?;
+                    let n = fs::copy(&path, &dst_path)?;
+                    *copied_bytes = copied_bytes.saturating_add(n);
                 }
             }
             Ok(())
         }
 
-        mirror_dir(&self.lowerdir, &self.merged, use_reflink)?;
+        let mut copied_bytes = 0u64;
+        mirror_dir(&self.lowerdir, &self.merged, use_reflink, &mut copied_bytes)?;
         Ok(())
     }
 

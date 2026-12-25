@@ -539,6 +539,13 @@ impl DmaBufferAllocator {
                 "Cannot allocate 0-byte DMA buffer".to_string(),
             ));
         }
+        const MAX_SAFE_DMA_BYTES: usize = 64 * 1024 * 1024; // 64 MiB cap for 8GB laptop safety
+        if capacity > MAX_SAFE_DMA_BYTES {
+            return Err(NpuRouterError::ExecutionFailed(format!(
+                "DMA allocation {} bytes exceeds safe ceiling {} bytes",
+                capacity, MAX_SAFE_DMA_BYTES
+            )));
+        }
 
         let align_bytes = alignment.bytes();
         // Overallocate by alignment bytes to guarantee boundary alignment

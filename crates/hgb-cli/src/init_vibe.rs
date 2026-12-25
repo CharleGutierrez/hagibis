@@ -143,9 +143,14 @@ impl VibeOnboardingEngine {
         // 3. Copies or links standard hagibis.mcp.json
         let mcp_path = ws.join("hagibis.mcp.json");
         let mcp_json_written = if !mcp_path.exists() {
-            // Check for sibling or root template
+            // Check for sibling or root template only if it contains canonical MCP tools
             let root_template = PathBuf::from("hagibis.mcp.json");
-            if root_template.exists() && root_template != mcp_path {
+            let use_template = root_template.exists()
+                && root_template != mcp_path
+                && fs::read_to_string(&root_template)
+                    .map(|s| s.contains("hgb_self_healing_compile"))
+                    .unwrap_or(false);
+            if use_template {
                 let _ = fs::copy(&root_template, &mcp_path);
             } else {
                 fs::write(&mcp_path, DEFAULT_MCP_JSON)?;

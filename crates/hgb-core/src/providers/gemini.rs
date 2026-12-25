@@ -315,9 +315,12 @@ impl GeminiProvider {
 
         let (url, body_json) = match &self.auth {
             GeminiAuth::ApiKey(key) => {
+                if let Ok(hv) = HeaderValue::from_str(key) {
+                    headers.insert("x-goog-api-key", hv);
+                }
                 let u = format!(
-                    "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-                    model_name, key
+                    "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
+                    model_name
                 );
                 let payload = StandardGeminiPayload { contents };
                 let body = serde_json::to_string(&payload)
@@ -439,9 +442,12 @@ impl GeminiProvider {
 
         let (url, body_json) = match &self.auth {
             GeminiAuth::ApiKey(key) => {
+                if let Ok(hv) = HeaderValue::from_str(key) {
+                    headers.insert("x-goog-api-key", hv);
+                }
                 let u = format!(
-                    "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-                    model_name, key
+                    "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
+                    model_name
                 );
                 let payload = StandardGeminiPayload { contents };
                 let body = serde_json::to_string(&payload)

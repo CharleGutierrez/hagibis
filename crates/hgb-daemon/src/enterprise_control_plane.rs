@@ -513,7 +513,8 @@ impl CockpitControlHandler for DaemonCockpitControlHandler {
                     .get("artifact_path")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
-                    .trim();
+                    .trim()
+                    .to_string();
                 if artifact_path.is_empty() {
                     (false, "Missing required payload.artifact_path for hot_swap_model_weights".to_string())
                 } else {
@@ -523,13 +524,15 @@ impl CockpitControlHandler for DaemonCockpitControlHandler {
                         .or_else(|| req.payload.get("blake3_hex"))
                         .and_then(|v| v.as_str())
                         .map(str::trim)
-                        .filter(|s| !s.is_empty());
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    // Fail-safe: caller may lower thermal limit, never raise it above laptop-safe 78.0C
                     let thermal_limit_c = req
                         .payload
                         .get("thermal_limit_c")
                         .and_then(|v| v.as_f64())
                         .unwrap_or(78.0)
-                        .clamp(50.0, 95.0);
+                        .clamp(50.0, 78.0);
 
                     let mut tags = std::collections::BTreeMap::new();
                     tags.insert("source".to_string(), "unsloth_bridge".to_string());
@@ -537,12 +540,22 @@ impl CockpitControlHandler for DaemonCockpitControlHandler {
                         tags.insert("lora_r".to_string(), lora_r.to_string());
                     }
 
-                    match self.model_registry.register_verified_file(
-                        Path::new(artifact_path),
-                        Some(&model_id),
-                        expected_blake3,
-                        Some(tags),
-                    ) {
+                    let reg_ref = Arc::clone(&self.model_registry);
+                    let model_id_for_reg = model_id.clone();
+                    let artifact_path_for_reg = artifact_path.clone();
+                    let reg_res = tokio::task::spawn_blocking(move || {
+                        reg_ref.register_verified_file(
+                            Path::new(&artifact_path_for_reg),
+                            Some(&model_id_for_reg),
+                            expected_blake3.as_deref(),
+                            Some(tags),
+                        )
+                    })
+                    .await
+                    .map_err(|e| HgbError::System(format!("Registration task join failed: {e}")))
+                    .and_then(|r| r);
+
+                    match reg_res {
                         Ok(entry) => {
                             let telemetry =
                                 HotSwapTelemetryInput::sample_host(256.0, thermal_limit_c);
@@ -1073,7 +1086,15 @@ impl EnterpriseControlPlane {
             ..TieredEvictionConfig::default()
         };
         let eviction_daemon = Arc::new(
-            TieredStorageEvictionDaemon::new(eviction_cfg)
+            TieredStorageEvictionDaemon::new(eviction_cfg.clone())
+                .or_else(|_| {
+                    let fallback_rt = std::env::temp_dir().join(format!("hgb_evict_fallback_{}", std::process::id()));
+                    let _ = std::fs::create_dir_all(&fallback_rt);
+                    let mut fb_cfg = eviction_cfg;
+                    fb_cfg.runtime_dir = fallback_rt.clone();
+                    fb_cfg.cold_tier_root = fallback_rt.join("cold_tier_archive");
+                    TieredStorageEvictionDaemon::new(fb_cfg)
+                })
                 .map_err(|e| HgbError::System(format!("Tiered eviction init failed: {}", e)))?,
         );
 
@@ -2869,17 +2890,30 @@ async fn handle_incident_card_action(
         }
     }
 
-    if let Some(ref nonce) = req.nonce {
-        if !nonce.trim().is_empty() {
-            let mut seen = state
-                .consumed_incident_nonces
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if !seen.insert(nonce.clone()) {
+    {
+        let mut seen = state
+            .consumed_incident_nonces
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let nonce_str = req.nonce.as_deref().unwrap_or("").trim();
+        if nonce_str.is_empty() && hmac_verified {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "error": "Missing required nonce for signed Adaptive Card action",
+                    "code": "INCIDENT_CARD_NONCE_MISSING",
+                })),
+            );
+        }
+        if !nonce_str.is_empty() {
+            if seen.len() >= 4096 {
+                seen.clear();
+            }
+            if !seen.insert(nonce_str.to_string()) {
                 return (
                     StatusCode::UNAUTHORIZED,
                     Json(json!({
-                        "error": format!("Replay rejected: nonce '{}' already consumed", nonce),
+                        "error": format!("Replay rejected: nonce '{}' already consumed", nonce_str),
                         "code": "INCIDENT_CARD_NONCE_REPLAY",
                     })),
                 );

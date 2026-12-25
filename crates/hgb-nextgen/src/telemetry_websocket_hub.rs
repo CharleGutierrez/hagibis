@@ -1452,6 +1452,39 @@ impl CockpitControlHandler for DefaultCockpitControlHandler {
                 push_thought(&mut packet, "TieredExecutionRouter", msg.clone(), "ok");
                 (true, msg)
             }
+            "hot_swap_model_weights" => {
+                let model_id = req
+                    .payload
+                    .get("model_id")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| req.param_str(&req.adapter_id, "model_id"))
+                    .unwrap_or("unsloth_lora_active");
+                let artifact_path = req
+                    .payload
+                    .get("artifact_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if artifact_path.is_empty() {
+                    (false, "Missing required payload.artifact_path for hot_swap_model_weights".to_string())
+                } else {
+                    packet.consolidation_status = format!("model_hotswap_{}", model_id);
+                    record_ring_event(&mut packet, true);
+                    let msg = format!(
+                        "Model weight hot-swap queued for '{}' (artifact='{}'; attach hgbd for live mmap swap)",
+                        model_id, artifact_path
+                    );
+                    push_thought(&mut packet, "ModelHotSwapHub", msg.clone(), "ok");
+                    (true, msg)
+                }
+            }
+            "rollback_model_weights" => {
+                packet.consolidation_status = "model_rollback_hub".to_string();
+                record_ring_event(&mut packet, true);
+                let msg = "Model weight rollback recorded on hub (attach hgbd for live generation rollback)".to_string();
+                push_thought(&mut packet, "ModelHotSwapHub", msg.clone(), "ok");
+                (true, msg)
+            }
             other => (false, format!("Unknown cockpit control action '{}'", other)),
         };
 
@@ -2064,7 +2097,9 @@ self.addEventListener('fetch', (event) => {
     url.pathname.startsWith('/api/') ||
     url.pathname.startsWith('/v1/') ||
     url.pathname.startsWith('/ws/') ||
-    url.pathname.startsWith('/cockpit/ws')
+    url.pathname.startsWith('/cockpit/ws') ||
+    url.pathname.startsWith('/cockpit/snapshot') ||
+    url.pathname.startsWith('/cockpit/render')
   ) {
     return;
   }
@@ -2680,15 +2715,17 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
         });
         if (res.status === 401) {
           openTokenModal('Session token required for /api/cockpit/control.');
-          return;
+          return { ok: false, message: 'Unauthorized (401)' };
         }
         const ack = await res.json();
         updateOfflineBadge(false);
         appendLog(`[ACK:${ack.ok ? 'OK' : 'ERR'}] [${ack.executed_by}] ${ack.action}: ${ack.message}`, ack.ok ? '#10b981' : '#ef4444');
         if (ack.updated_state) applyTelemetry(ack.updated_state);
+        return ack;
       } catch (err) {
         updateOfflineBadge(true);
         appendLog(`[CTRL ERR] ${err}`, '#ef4444');
+        return { ok: false, message: String(err) };
       }
     }
 

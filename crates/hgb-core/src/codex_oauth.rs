@@ -110,10 +110,8 @@ impl CodexAuthEngine {
     pub fn extract_jwt_claims(token: &str) -> (Option<String>, Option<i64>) {
         let parts: Vec<&str> = token.split('.').collect();
         if parts.len() >= 2 {
-            let payload_b64 = parts[1];
-            let pad_len = (4 - (payload_b64.len() % 4)) % 4;
-            let padded = format!("{}{}", payload_b64, "=".repeat(pad_len));
-            if let Ok(bytes) = URL_SAFE_NO_PAD.decode(padded.as_bytes()) {
+            let payload_b64 = parts[1].trim_end_matches('=');
+            if let Ok(bytes) = URL_SAFE_NO_PAD.decode(payload_b64.as_bytes()) {
                 if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                     let email = v.get("email").and_then(|e| e.as_str()).map(String::from);
                     let exp = v.get("exp").and_then(|x| x.as_i64());
@@ -502,14 +500,19 @@ impl CodexAuthEngine {
         let stream_str = String::from_utf8_lossy(&bytes);
         for line in stream_str.lines() {
             let trimmed = line.trim();
-            if trimmed.starts_with("data: ") {
-                let data_part = &trimmed[6..];
+            if let Some(raw_data) = trimmed.strip_prefix("data:") {
+                let data_part = raw_data.trim();
                 if data_part == "[DONE]" {
                     break;
                 }
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(data_part) {
                     let ev_type = val.get("type").and_then(|t| t.as_str()).unwrap_or("");
                     match ev_type {
+                        "response.output_text.delta" => {
+                            if let Some(txt) = val.get("delta").and_then(|d| d.as_str()) {
+                                full_text.push_str(txt);
+                            }
+                        }
                         "response.output_item.delta" => {
                             if let Some(txt) = val.get("delta").and_then(|d| d.get("text")).and_then(|t| t.as_str()) {
                                 full_text.push_str(txt);

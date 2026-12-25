@@ -146,7 +146,9 @@ def verify_safetensors_adapter(
         if p.is_symlink() or not p.exists():
             raise SandboxSecurityError(f"Rejected missing or symlinked artifact path: {p}")
 
-    for child in adapter_dir.iterdir():
+    for child in adapter_dir.rglob("*"):
+        if child.is_symlink():
+            raise SandboxSecurityError(f"Symlinked file forbidden inside adapter directory: {child}")
         if child.suffix.lower() in _FORBIDDEN_PICKLE_EXTS:
             raise SandboxSecurityError(
                 f"Pickle weight file forbidden by zero-trust policy: {child.name}"
@@ -182,6 +184,8 @@ def verify_safetensors_adapter(
 
     data_region_len = size_bytes - (8 + header_len)
     tensor_count = 0
+    intervals: List[Tuple[int, int]] = []
+    _dtype_bytes = {"F32": 4, "I32": 4, "F16": 2, "BF16": 2, "I16": 2, "I8": 1, "U8": 1, "F8_E4M3": 1, "F8_E5M2": 1}
     for name, meta in header.items():
         if name == "__metadata__":
             continue
@@ -196,10 +200,27 @@ def verify_safetensors_adapter(
             or offsets[1] > data_region_len
         ):
             raise SandboxSecurityError(f"Out-of-bounds tensor offsets for {name!r}: {offsets}")
+        shape = meta.get("shape")
+        if isinstance(shape, list):
+            if not all(isinstance(d, int) and not isinstance(d, bool) and d >= 0 for d in shape):
+                raise SandboxSecurityError(f"Invalid shape for tensor {name!r}: {shape}")
+            elems = 1
+            for d in shape:
+                elems *= d
+            expected_bytes = elems * _dtype_bytes[meta["dtype"]]
+            if (offsets[1] - offsets[0]) != expected_bytes:
+                raise SandboxSecurityError(
+                    f"Tensor {name!r} byte span {offsets[1] - offsets[0]} != shape*dtype {expected_bytes}"
+                )
+        intervals.append((offsets[0], offsets[1]))
         tensor_count += 1
 
     if tensor_count == 0:
         raise SandboxSecurityError("SafeTensors adapter contains zero tensors")
+    intervals.sort()
+    for (s0, e0), (s1, e1) in zip(intervals, intervals[1:]):
+        if e0 > s1:
+            raise SandboxSecurityError(f"Overlapping tensor intervals [{s0}, {e0}] and [{s1}, {e1}]")
 
     sha256_hex, blake3_hex = _compute_stream_digests(st_path)
     cfg_raw = cfg_path.read_bytes()
@@ -231,7 +252,7 @@ def _assert_loopback_policy_url(url: str, label: str) -> str:
 
 def _verify_policy_allows_hotswap(repo_root: Path = _REPO_ROOT) -> Dict[str, Any]:
     policy = load_unified_policy(repo_root / "deploy" / "policy" / "unified_sandbox_policy.toml")
-    ebpf_mode = str(policy.get("syscalls", {}).get("ebpf_enforce_mode", "ENFORCE_KILL"))
+    ebpf_mode = str(policy.get("syscalls", {}).get("ebpf_enforce_mode", ""))
     if ebpf_mode != "ENFORCE_KILL":
         raise SandboxSecurityError(
             f"Refusing model hot-swap while eBPF sandbox mode is {ebpf_mode!r} (expected 'ENFORCE_KILL')"
@@ -278,17 +299,24 @@ def deploy_verified_adapter_to_hagibis(
     _verify_policy_allows_hotswap(repo_root)
     clean_daemon_url = _assert_loopback_policy_url(daemon_url, "daemon")
 
+    for label, val in (("model_id", model_id), ("base_model_tag", base_model_tag)):
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in val):
+            raise SandboxSecurityError(f"Control characters rejected in {label}: {val!r}")
+
     daemon_payload = json.dumps(
         {
             "action": "hot_swap_model_weights",
-            "model_id": model_id,
-            "format": "safetensors_lora",
-            "artifact_path": str(artifact.path),
-            "blake3": artifact.blake3_hex,
-            "sha256": artifact.sha256_hex,
-            "size_bytes": artifact.size_bytes,
-            "lora_r": int(artifact.adapter_config.get("r", 8)),
-            "lora_alpha": int(artifact.adapter_config.get("lora_alpha", 16)),
+            "adapter_id": model_id,
+            "payload": {
+                "model_id": model_id,
+                "format": "safetensors_lora",
+                "artifact_path": str(artifact.path),
+                "blake3": artifact.blake3_hex,
+                "sha256": artifact.sha256_hex,
+                "size_bytes": artifact.size_bytes,
+                "lora_r": int(artifact.adapter_config.get("r", 8)),
+                "lora_alpha": int(artifact.adapter_config.get("lora_alpha", 16)),
+            },
         }
     ).encode("utf-8")
 
@@ -346,7 +374,9 @@ def rollback_model_weights_in_daemon(
     payload = json.dumps(
         {
             "action": "rollback_model_weights",
-            "thermal_limit_c": float(thermal_limit_c),
+            "payload": {
+                "thermal_limit_c": float(thermal_limit_c),
+            },
         }
     ).encode("utf-8")
     headers = {"Content-Type": "application/json"}
@@ -1155,7 +1185,7 @@ class AutonomousUnslothAdaptationLoop:
                     "reason": plan.reason,
                     "cpu_temp_c": snapshot.cpu_temp_c,
                     "avail_ram_mb": snapshot.avail_ram_mb,
-                    "ebpf_ready": bool(ebpf_status.get("bpf_object_exists", False)),
+                    "ebpf_ready": bool(ebpf_status.get("bpf_elf_valid", False)),
                 }
             )
             return UnslothAdaptationReceipt(

@@ -1109,7 +1109,11 @@ class AntigravityHagibisMcpBridge:
         clean = (ide_base_url or "").strip().rstrip("/")
         validate_outbound_url(clean, allow_private_loopback=True)
         parsed = urlparse(clean)
-        host = parsed.hostname or "127.0.0.1"
+        host = (parsed.hostname or "127.0.0.1").strip().lower()
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            raise SandboxSecurityError(
+                f"Refusing non-loopback IDE URL host {host!r} (protects bearer token from exfiltration)"
+            )
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         base_path = parsed.path.rstrip("/")
         headers: Dict[str, str] = {"Content-Type": "application/json"}
@@ -1502,12 +1506,21 @@ class AntigravityHagibisMcpBridge:
     ) -> socketserver.ThreadingUnixStreamServer:
         """Creates a sub-millisecond POSIX AF_UNIX JSON-RPC 2.0 server (`0o600`, non-vfat)."""
         sock_path = Path(socket_path)
-        if str(sock_path).startswith("/media/") or ".." in sock_path.parts:
+        resolved_parent = sock_path.parent.resolve() if sock_path.parent.exists() else sock_path.parent
+        if (
+            str(sock_path).startswith("/media/")
+            or str(resolved_parent).startswith("/media/")
+            or ".." in sock_path.parts
+        ):
             raise SandboxSecurityError(
                 f"Refusing to bind Unix socket on unsafe/vfat path: {sock_path}"
             )
         sock_path.parent.mkdir(parents=True, exist_ok=True)
         if sock_path.exists():
+            if not sock_path.is_socket():
+                raise SandboxSecurityError(
+                    f"Refusing to unlink non-socket path: {sock_path}"
+                )
             sock_path.unlink()
 
         bridge = self
@@ -1577,7 +1590,11 @@ class AntigravityHagibisMcpBridge:
                 if self.path != "/mcp":
                     self._send_json(404, {"error": "not_found"})
                     return
-                length = int(self.headers.get("Content-Length", "0"))
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_json(400, {"error": "invalid_content_length"})
+                    return
                 if length <= 0 or length > MAX_MCP_HTTP_BODY_BYTES:
                     self._send_json(413, {"error": "payload_size_invalid"})
                     return

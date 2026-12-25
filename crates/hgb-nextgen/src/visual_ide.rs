@@ -4759,8 +4759,13 @@ impl VisualIdeServer {
             }
         }
         if let Some(ollama_raw) = updated.ollama_base_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
-            if !ollama_raw.starts_with("http://") && !ollama_raw.starts_with("https://") {
-                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "Ollama base URL must start with http:// or https://" }))).into_response();
+            if let Err(e) = crate::cloud_settings::is_restricted_local_endpoint_url(ollama_raw) {
+                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": format!("Ollama: {}", e) }))).into_response();
+            }
+        }
+        if let Some(local_raw) = updated.local_openai_base_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+            if let Err(e) = crate::cloud_settings::is_restricted_local_endpoint_url(local_raw) {
+                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": format!("local_openai_base_url: {}", e) }))).into_response();
             }
         }
 
@@ -4876,6 +4881,15 @@ impl VisualIdeServer {
                         })),
                     ).into_response();
                 }
+            } else if let Err(e) = crate::cloud_settings::is_restricted_local_endpoint_url(url) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "success": false,
+                        "error": e,
+                        "message": e
+                    })),
+                ).into_response();
             }
             let existing_url = match prov.as_str() {
                 "anthropic" => test_settings.anthropic_base_url.as_deref(),

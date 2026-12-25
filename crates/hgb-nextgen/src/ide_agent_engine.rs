@@ -141,12 +141,21 @@ impl Drop for PgidKillGuard {
     fn drop(&mut self) {
         if self.active {
             if let Some(pid) = self.pid {
-                let _ = std::process::Command::new("kill")
-                    .args(["-KILL", &format!("-{}", pid)])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
+                let my_pid = std::process::id();
+                if pid > 1 && pid != my_pid {
+                    // Only signal the process group if `pid` is actually a distinct group leader
+                    // (prevents ever SIGKILLing the parent/test-runner's own process group).
+                    let pgid = unsafe { libc::getpgid(pid as libc::pid_t) };
+                    if pgid == pid as libc::pid_t {
+                        unsafe {
+                            let _ = libc::kill(-pgid, libc::SIGKILL);
+                        }
+                    } else {
+                        unsafe {
+                            let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                        }
+                    }
+                }
             }
         }
     }
@@ -988,7 +997,7 @@ impl IdeAgentEngine {
             .spawn()
             .map_err(|e| format!("Failed to spawn MCP server: {}", e))?;
         #[cfg(unix)]
-        let _pgid_guard = PgidKillGuard {
+        let mut _pgid_guard = PgidKillGuard {
             pid: child.id(),
             active: true,
         };
@@ -1124,18 +1133,27 @@ impl IdeAgentEngine {
         match tokio::time::timeout(timeout_call, read_call_fut).await {
             Ok(Ok(res)) => Ok(res),
             _ => {
-                // Forcefully kill entire process group (and direct PID) synchronously on timeout
+                // Forcefully kill isolated process group (or direct PID) via safe PGID check on timeout
                 #[cfg(unix)]
                 if let Some(pid) = child.id() {
-                    let _ = std::process::Command::new("kill")
-                        .args(["-KILL", &format!("-{}", pid)])
-                        .status();
+                    if pid > 1 && pid != std::process::id() {
+                        let pgid = unsafe { libc::getpgid(pid as libc::pid_t) };
+                        unsafe {
+                            if pgid == pid as libc::pid_t {
+                                let _ = libc::kill(-pgid, libc::SIGKILL);
+                            } else {
+                                let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                            }
+                        }
+                    }
                 }
                 let _ = child.kill().await;
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_millis(500),
                     child.wait(),
                 ).await;
+                #[cfg(unix)]
+                { _pgid_guard.active = false; }
                 let captured = collected_stdout.lock().await.join("\n");
                 if !captured.is_empty() {
                     Ok(McpToolCallResponse {

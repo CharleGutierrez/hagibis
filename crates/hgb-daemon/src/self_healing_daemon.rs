@@ -699,8 +699,16 @@ impl MultiIterationFeedbackLoop {
             if let Some(c) = target_crate {
                 process_cmd.args(["-p", c]);
             }
-            let ram_target = sandbox.upperdir().join("target");
-            process_cmd.env("CARGO_TARGET_DIR", ram_target);
+            if run_tests {
+                process_cmd.args(["--", "--test-threads=1"]);
+            }
+            let safe_target = std::env::var("CARGO_TARGET_DIR")
+                .unwrap_or_else(|_| "/var/tmp/hagibis-target".to_string());
+            process_cmd
+                .env("CARGO_TARGET_DIR", safe_target)
+                .env("CARGO_BUILD_JOBS", "1")
+                .env("OMP_NUM_THREADS", "1")
+                .env("RAYON_NUM_THREADS", "1");
 
             let out = process_cmd.output()?;
             let exit_code = out.status.code().unwrap_or(1);

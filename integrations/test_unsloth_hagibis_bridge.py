@@ -291,7 +291,7 @@ class TestUnslothHagibisBridge(unittest.TestCase):
                 self.assertEqual(captured[0][0], "/api/cockpit/control")
                 self.assertEqual(captured[0][1], "Bearer tok-test-123")
                 self.assertEqual(captured[0][2]["action"], "hot_swap_model_weights")
-                self.assertEqual(captured[0][2]["blake3"], receipt.safetensors_blake3_hex)
+                self.assertEqual(captured[0][2]["payload"]["blake3"], receipt.safetensors_blake3_hex)
                 self.assertEqual(captured[1][0], "/api/create")
                 self.assertIn("ADAPTER ", captured[1][2]["modelfile"])
 

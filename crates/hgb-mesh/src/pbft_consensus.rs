@@ -819,7 +819,10 @@ impl PbftConsensusEngine {
         let commits = self.commit_log.entry((view, seq)).or_default();
         let already_committed = commits.contains_key(&self.node_id);
 
-        if matching_prepares >= 2 * f_faults && !already_committed {
+        // Standard PBFT prepared quorum requires >= 2*f + 1 matching prepares (including leader/self)
+        // or 2*f distinct backups, preventing equivocation at N=4, f=1.
+        let quorum = 2 * f_faults + 1;
+        if matching_prepares >= quorum && !already_committed {
             // Prepared state achieved! Multicast Commit message
             let payload = format!("COMMIT:{}:{}:{}:{}", view, seq, digest, self.node_id);
             let sig = self.identity.sign(&compute_sha256(payload.as_bytes()))?;

@@ -623,6 +623,13 @@ impl UmemArena {
             .frame_size
             .checked_mul(config.frame_count)
             .ok_or_else(|| MeshError::InvalidState("UMEM total size overflow".to_string()))?;
+        const MAX_SAFE_UMEM_BYTES: usize = 64 * 1024 * 1024; // 64 MiB cap for 8GB laptop safety
+        if total_len > MAX_SAFE_UMEM_BYTES {
+            return Err(MeshError::InvalidState(format!(
+                "UMEM total size {} exceeds safe ceiling {} bytes",
+                total_len, MAX_SAFE_UMEM_BYTES
+            )));
+        }
 
         // SAFETY: Anonymous private mmap with valid non-zero size and RW protections.
         let raw = unsafe {

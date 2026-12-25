@@ -300,13 +300,27 @@ fn validate_mojo_v2_bytes(
     }
 
     let is_int4 = (quant_flags & 1) != 0;
-    let expected_weight_bytes = if is_int4 {
-        (num_patterns as usize) * (((dim as usize) + 1) / 2)
+    let row_bytes = if is_int4 {
+        (dim as usize)
+            .checked_add(1)
+            .ok_or_else(|| "HGBWT002 dim overflow".to_string())?
+            / 2
     } else {
-        (num_patterns as usize) * (dim as usize)
+        dim as usize
     };
-    let expected_scale_bytes = (num_patterns as usize) * 4;
-    if weights_off + expected_weight_bytes > scales_off || scales_off + expected_scale_bytes > bytes.len() {
+    let expected_weight_bytes = (num_patterns as usize)
+        .checked_mul(row_bytes)
+        .ok_or_else(|| "HGBWT002 weight size overflow".to_string())?;
+    let expected_scale_bytes = (num_patterns as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "HGBWT002 scale size overflow".to_string())?;
+    let weights_end = weights_off
+        .checked_add(expected_weight_bytes)
+        .ok_or_else(|| "HGBWT002 weights end overflow".to_string())?;
+    let scales_end = scales_off
+        .checked_add(expected_scale_bytes)
+        .ok_or_else(|| "HGBWT002 scales end overflow".to_string())?;
+    if weights_end > scales_off || scales_end > bytes.len() {
         return Err("HGBWT002 tensor/scale slices out of file bounds".to_string());
     }
 
@@ -431,7 +445,16 @@ fn validate_onnx_protobuf(bytes: &[u8], path: &Path) -> std::result::Result<(u64
     ))
 }
 
-/// Validates a SafeTensors LoRA adapter header, dtypes, and byte offsets (zero-pickle).
+fn safetensors_dtype_bytes(dtype: &str) -> Option<u64> {
+    match dtype {
+        "F32" | "I32" => Some(4),
+        "F16" | "BF16" | "I16" => Some(2),
+        "I8" | "U8" | "F8_E4M3" | "F8_E5M2" => Some(1),
+        _ => None,
+    }
+}
+
+/// Validates a SafeTensors LoRA adapter header, dtypes, exact tensor byte spans, and non-overlap.
 fn validate_safetensors_bytes(
     bytes: &[u8],
     path: &Path,
@@ -454,15 +477,22 @@ fn validate_safetensors_bytes(
             bytes.len()
         ));
     }
+    validate_safetensors_header_json(&bytes[8..header_end], (bytes.len() - header_end) as u64, path)
+}
 
-    let header_val: serde_json::Value = serde_json::from_slice(&bytes[8..header_end])
+fn validate_safetensors_header_json(
+    header_json: &[u8],
+    data_region_len: u64,
+    path: &Path,
+) -> std::result::Result<(u64, QuantizationScheme), String> {
+    let header_val: serde_json::Value = serde_json::from_slice(header_json)
         .map_err(|e| format!("Invalid SafeTensors JSON header: {e}"))?;
     let Some(header_obj) = header_val.as_object() else {
         return Err("SafeTensors header must be a JSON object".to_string());
     };
 
-    let data_region_len = (bytes.len() - header_end) as u64;
     let mut tensor_count = 0u64;
+    let mut intervals: Vec<(u64, u64)> = Vec::with_capacity(header_obj.len());
     for (name, meta) in header_obj {
         if name == "__metadata__" {
             continue;
@@ -477,6 +507,9 @@ fn validate_safetensors_bytes(
         if !ALLOWED_SAFETENSORS_DTYPES.contains(&dtype) {
             return Err(format!("Disallowed SafeTensors dtype '{dtype}' for tensor '{name}'"));
         }
+        let Some(elem_bytes) = safetensors_dtype_bytes(dtype) else {
+            return Err(format!("Unknown byte width for SafeTensors dtype '{dtype}'"));
+        };
         let Some(offsets) = meta_obj.get("data_offsets").and_then(|v| v.as_array()) else {
             return Err(format!("Missing SafeTensors data_offsets for tensor '{name}'"));
         };
@@ -491,11 +524,42 @@ fn validate_safetensors_bytes(
                 "Out-of-bounds SafeTensors data_offsets [{start}, {end}] for tensor '{name}' (data_region={data_region_len})"
             ));
         }
+        if let Some(shape_arr) = meta_obj.get("shape").and_then(|v| v.as_array()) {
+            let mut elems = 1u64;
+            for dim_val in shape_arr {
+                let Some(d) = dim_val.as_u64() else {
+                    return Err(format!("Invalid shape dimension for tensor '{name}'"));
+                };
+                elems = elems
+                    .checked_mul(d)
+                    .ok_or_else(|| format!("Shape element overflow for tensor '{name}'"))?;
+            }
+            let expected_bytes = elems
+                .checked_mul(elem_bytes)
+                .ok_or_else(|| format!("Byte size overflow for tensor '{name}'"))?;
+            if (end - start) != expected_bytes {
+                return Err(format!(
+                    "SafeTensors tensor '{name}' span {} != shape*dtype {}",
+                    end - start,
+                    expected_bytes
+                ));
+            }
+        }
+        intervals.push((start, end));
         tensor_count += 1;
     }
 
     if tensor_count == 0 {
         return Err("SafeTensors adapter contains zero tensors".to_string());
+    }
+    intervals.sort_unstable();
+    for pair in intervals.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(format!(
+                "Overlapping SafeTensors tensor intervals [{}, {}] and [{}, {}]",
+                pair[0].0, pair[0].1, pair[1].0, pair[1].1
+            ));
+        }
     }
 
     Ok((
@@ -597,23 +661,38 @@ pub fn validate_model_artifact(path: &Path) -> ModelValidationReport {
         }
     };
 
-    let mut bytes = Vec::new();
-    if let Err(e) = file.read_to_end(&mut bytes) {
-        return ModelValidationReport {
-            valid: false,
-            format: ModelFormat::Unknown,
-            quantization: QuantizationScheme::Custom("unknown".to_string()),
-            blake3_digest: String::new(),
-            size_bytes,
-            estimated_ram_mb: 0.0,
-            tensor_count: 0,
-            dim: 0,
-            num_patterns: 0,
-            error: Some(format!("Failed to read artifact: {e}")),
+    // Stream BLAKE3 in 64 KiB chunks so multi-GB GGUF/ONNX/SafeTensors artifacts never OOM an 8 GB host.
+    const HASH_CHUNK_BYTES: usize = 64 * 1024;
+    const MAX_FULL_PARSE_BYTES: u64 = 64 * 1024 * 1024;
+    let mut prefix = Vec::with_capacity(size_bytes.min(64) as usize);
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; HASH_CHUNK_BYTES];
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                return ModelValidationReport {
+                    valid: false,
+                    format: ModelFormat::Unknown,
+                    quantization: QuantizationScheme::Custom("unknown".to_string()),
+                    blake3_digest: String::new(),
+                    size_bytes,
+                    estimated_ram_mb: 0.0,
+                    tensor_count: 0,
+                    dim: 0,
+                    num_patterns: 0,
+                    error: Some(format!("Failed to read artifact: {e}")),
+                }
+            }
         };
+        if prefix.len() < 64 {
+            let need = (64 - prefix.len()).min(n);
+            prefix.extend_from_slice(&buf[..need]);
+        }
+        hasher.update(&buf[..n]);
     }
-
-    let digest = blake3::hash(&bytes).to_hex().to_string();
+    let digest = hasher.finalize().to_hex().to_string();
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -621,30 +700,78 @@ pub fn validate_model_artifact(path: &Path) -> ModelValidationReport {
         .to_ascii_lowercase();
 
     let (format, res_detail): (ModelFormat, std::result::Result<(u64, u32, u32, QuantizationScheme), String>) =
-        if bytes.starts_with(&GGUF_MAGIC_LE) || ext == "gguf" {
-            match validate_gguf_bytes(&bytes, path) {
+        if prefix.starts_with(&GGUF_MAGIC_LE) || ext == "gguf" {
+            match validate_gguf_bytes(&prefix, path) {
                 Ok((tc, q)) => (ModelFormat::Gguf, Ok((tc, 0, 0, q))),
                 Err(e) => (ModelFormat::Gguf, Err(e)),
             }
-        } else if bytes.len() >= 8 && read_u64_le(&bytes, 0).ok() == Some(HGBWT_V2_MAGIC) {
-            match validate_mojo_v2_bytes(&bytes, path) {
-                Ok((pats, dim, q)) => (ModelFormat::MojoAstWeightsV2, Ok((1, dim, pats, q))),
-                Err(e) => (ModelFormat::MojoAstWeightsV2, Err(e)),
+        } else if ext == "safetensors" {
+            if size_bytes < 16 {
+                (ModelFormat::SafeTensorsLora, Err("SafeTensors file smaller than minimum 16 bytes".to_string()))
+            } else {
+                let header_len = read_u64_le(&prefix, 0).unwrap_or(0);
+                if header_len == 0 || header_len > MAX_SAFETENSORS_HEADER_BYTES {
+                    (
+                        ModelFormat::SafeTensorsLora,
+                        Err(format!("Invalid SafeTensors header_len={header_len} (allowed 1..={MAX_SAFETENSORS_HEADER_BYTES})")),
+                    )
+                } else if 8u64.saturating_add(header_len) > size_bytes {
+                    (
+                        ModelFormat::SafeTensorsLora,
+                        Err(format!("SafeTensors header_len={header_len} exceeds file size={size_bytes}")),
+                    )
+                } else {
+                    let mut hdr_buf = vec![0u8; header_len as usize];
+                    let hdr_res = (|| -> std::result::Result<(u64, QuantizationScheme), String> {
+                        use std::io::{Seek, SeekFrom};
+                        let mut f2 = File::open(path).map_err(|e| e.to_string())?;
+                        f2.seek(SeekFrom::Start(8)).map_err(|e| e.to_string())?;
+                        f2.read_exact(&mut hdr_buf).map_err(|e| e.to_string())?;
+                        let data_region_len = size_bytes - (8 + header_len);
+                        validate_safetensors_header_json(&hdr_buf, data_region_len, path)
+                    })();
+                    match hdr_res {
+                        Ok((tc, q)) => (ModelFormat::SafeTensorsLora, Ok((tc, 0, 0, q))),
+                        Err(e) => (ModelFormat::SafeTensorsLora, Err(e)),
+                    }
+                }
             }
-        } else if bytes.starts_with(&HGBWT_V1_MAGIC) {
-            match validate_mojo_v1_bytes(&bytes, path) {
+        } else if prefix.len() >= 8 && read_u64_le(&prefix, 0).ok() == Some(HGBWT_V2_MAGIC) {
+            if size_bytes > MAX_FULL_PARSE_BYTES {
+                (ModelFormat::MojoAstWeightsV2, Err("HGBWT002 artifact exceeds safe 64 MiB validation ceiling".to_string()))
+            } else if let Ok(bytes) = fs::read(path) {
+                match validate_mojo_v2_bytes(&bytes, path) {
+                    Ok((pats, dim, q)) => (ModelFormat::MojoAstWeightsV2, Ok((1, dim, pats, q))),
+                    Err(e) => (ModelFormat::MojoAstWeightsV2, Err(e)),
+                }
+            } else {
+                (ModelFormat::MojoAstWeightsV2, Err("Failed to read HGBWT002 artifact".to_string()))
+            }
+        } else if prefix.starts_with(&HGBWT_V1_MAGIC) {
+            match validate_mojo_v1_bytes(&prefix, path) {
                 Ok((pats, dim, q)) => (ModelFormat::MojoAstWeightsV1, Ok((1, dim, pats, q))),
                 Err(e) => (ModelFormat::MojoAstWeightsV1, Err(e)),
             }
         } else if ext == "onnx" {
-            match validate_onnx_protobuf(&bytes, path) {
-                Ok((tc, q)) => (ModelFormat::Onnx, Ok((tc, 0, 0, q))),
-                Err(e) => (ModelFormat::Onnx, Err(e)),
-            }
-        } else if ext == "safetensors" {
-            match validate_safetensors_bytes(&bytes, path) {
-                Ok((tc, q)) => (ModelFormat::SafeTensorsLora, Ok((tc, 0, 0, q))),
-                Err(e) => (ModelFormat::SafeTensorsLora, Err(e)),
+            if size_bytes > MAX_FULL_PARSE_BYTES {
+                if prefix.len() >= 4
+                    && !prefix.starts_with(&GGUF_MAGIC_LE)
+                    && !prefix.starts_with(&HGBWT_V1_MAGIC)
+                    && !prefix.starts_with(b"\x7fELF")
+                    && !prefix.starts_with(b"\x00asm")
+                    && !prefix.starts_with(b"MZ")
+                {
+                    (ModelFormat::Onnx, Ok((1, 0, 0, infer_quant_from_filename(path, QuantizationScheme::Fp16))))
+                } else {
+                    (ModelFormat::Onnx, Err("Large ONNX artifact rejected: invalid header magic".to_string()))
+                }
+            } else if let Ok(bytes) = fs::read(path) {
+                match validate_onnx_protobuf(&bytes, path) {
+                    Ok((tc, q)) => (ModelFormat::Onnx, Ok((tc, 0, 0, q))),
+                    Err(e) => (ModelFormat::Onnx, Err(e)),
+                }
+            } else {
+                (ModelFormat::Onnx, Err("Failed to read ONNX artifact".to_string()))
             }
         } else {
             (
@@ -931,7 +1058,14 @@ impl DynamicModelRegistry {
             if fname.starts_with('.') {
                 continue;
             }
-            if path.is_dir() {
+            let Ok(sym_meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if sym_meta.file_type().is_symlink() {
+                report.skipped_count += 1;
+                continue;
+            }
+            if sym_meta.is_dir() {
                 self.scan_dir_recursive(&path, depth + 1, report);
                 continue;
             }

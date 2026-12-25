@@ -29,7 +29,7 @@ use tokio::sync::{broadcast, RwLock};
 use hgb_core::error::{HgbError, Result};
 
 pub const DEFAULT_MAX_THOUGHT_HISTORY: usize = 128;
-pub const DEFAULT_TELEMETRY_BROADCAST_INTERVAL_MS: u64 = 200;
+pub const DEFAULT_TELEMETRY_BROADCAST_INTERVAL_MS: u64 = 1000;
 
 /// Descriptor of an active swarm node and associated microVM / WASM sandbox
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -747,7 +747,18 @@ function renderTelemetry(snap) {
 }
 
 let angle = 0;
-function drawGraph() {
+let lastGraphFrame = 0;
+const prefersReducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+function drawGraph(ts) {
+  if (document.hidden || (prefersReducedMotion && lastGraphFrame > 0)) {
+    if (!prefersReducedMotion) setTimeout(() => requestAnimationFrame(drawGraph), 500);
+    return;
+  }
+  if (ts && (ts - lastGraphFrame) < 100) {
+    requestAnimationFrame(drawGraph);
+    return;
+  }
+  lastGraphFrame = ts || performance.now();
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   const cx = canvas.width / 2;
   const cy = canvas.height / 2;

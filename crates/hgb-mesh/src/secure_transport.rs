@@ -289,10 +289,7 @@ impl SecureEnvelope {
             return Err(MeshError::TimestampSkewed { delta_ms: delta });
         }
 
-        // 2. Validate monotonic nonce to prevent replay attacks
-        nonce_validator.validate_and_record(&self.header.sender_id, self.header.nonce)?;
-
-        // 3. Reconstruct canonical bytes
+        // 2. Reconstruct canonical bytes
         let canonical = HgbSecurityHeader::canonical_bytes(
             &self.header.sender_id,
             &self.header.recipient_id,
@@ -302,7 +299,7 @@ impl SecureEnvelope {
             &self.payload,
         );
 
-        // 4. Verify HMAC-SHA256 tag
+        // 3. Verify HMAC-SHA256 tag BEFORE recording nonce (prevents pre-auth nonce-poisoning DoS)
         if !verify_hmac_sha256_constant_time(
             shared_hmac_secret,
             &canonical,
@@ -311,12 +308,15 @@ impl SecureEnvelope {
             return Err(MeshError::HmacMismatch);
         }
 
-        // 5. Verify Ed25519 digital signature
+        // 4. Verify Ed25519 digital signature BEFORE recording nonce
         let mut signable = Vec::with_capacity(canonical.len() + 32);
         signable.extend_from_slice(&canonical);
         signable.extend_from_slice(&self.header.hmac_sha256);
 
         NodeIdentity::verify_signature(sender_public_key, &signable, &self.header.source_signature)?;
+
+        // 5. Only after full cryptographic authentication, validate and record monotonic nonce
+        nonce_validator.validate_and_record(&self.header.sender_id, self.header.nonce)?;
 
         Ok(&self.payload)
     }

@@ -217,7 +217,7 @@ impl AgentLoopEngine {
         let map = self.pending_approvals.lock().await;
         map.values()
             .max_by_key(|a| a.created_at)
-            .map(|a| a.call_id.clone())
+            .map(|a| a.approval_token.clone())
     }
 
     pub fn get_available_tools(&self) -> Vec<ToolDefinition> {

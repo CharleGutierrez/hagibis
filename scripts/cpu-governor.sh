@@ -77,6 +77,10 @@ case "$ACTION" in
                 echo "powersave" > "$gov" 2>/dev/null || true
             fi
         done
+        # Disable Turbo Boost on balanced profile for laptop thermal safety
+        if [ -w /sys/devices/system/cpu/intel_pstate/no_turbo ]; then
+            echo 1 > /sys/devices/system/cpu/intel_pstate/no_turbo 2>/dev/null || true
+        fi
         # Restore 100% freq ceiling on balanced profile & reset MGLRU min_ttl_ms to 0
         if [ -w /sys/devices/system/cpu/intel_pstate/max_perf_pct ]; then
             echo 100 > /sys/devices/system/cpu/intel_pstate/max_perf_pct 2>/dev/null || true

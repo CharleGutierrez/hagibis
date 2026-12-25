@@ -113,17 +113,64 @@ fn estimate_call_cost_usd(provider: &str, model: &str) -> f64 {
 fn is_restricted_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 64; // 100.64.0.0/10
+            let is_zero_net = oct[0] == 0; // 0.0.0.0/8
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_multicast()
+                || is_cgnat
+                || is_zero_net
         }
         std::net::IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast()
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_restricted_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ula
+                || is_link_local
         }
     }
+}
+
+/// Validates local endpoints (Ollama / local_openai): allows loopback/LAN but strictly blocks IMDS & bad schemes.
+pub fn is_restricted_local_endpoint_url(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let url = reqwest::Url::parse(trimmed)
+        .map_err(|_| "Invalid local endpoint URL".to_string())?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err("Local endpoint URL must start with http:// or https://".to_string());
+    }
+    let host = url.host_str().ok_or_else(|| "Local endpoint URL missing host".to_string())?;
+    let host_l = host.trim_end_matches('.').to_ascii_lowercase();
+    let unbracketed = host_l.trim_start_matches('[').trim_end_matches(']');
+    if matches!(
+        unbracketed,
+        "169.254.169.254" | "metadata.google.internal" | "metadata.azure.internal" | "169.254.170.2"
+    ) {
+        return Err(format!("Cloud metadata host '{}' is forbidden on local endpoint URL", host));
+    }
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        let is_link_local = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => {
+                (v6.segments()[0] & 0xffc0) == 0xfe80
+                    || v6.to_ipv4_mapped().map(|v4| v4.is_link_local()).unwrap_or(false)
+            }
+        };
+        if is_link_local {
+            return Err(format!("Link-local/IMDS IP '{}' is forbidden on local endpoint URL", ip));
+        }
+    }
+    Ok(())
 }
 
 /// Validates a non-local cloud provider base URL against SSRF (scheme + resolved IP checks).
@@ -135,12 +182,13 @@ pub fn is_restricted_ssrf_url(raw: &str) -> Result<(), String> {
         return Err("Base URL must start with http:// or https://".to_string());
     }
     let host = url.host_str().ok_or_else(|| "Base URL missing host".to_string())?;
-    let host_l = host.to_ascii_lowercase();
-    if host_l == "localhost" || host_l.ends_with(".localhost") || host_l == "metadata.google.internal" {
+    let host_l = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_l == "localhost" || host_l.ends_with(".localhost") || host_l == "metadata.google.internal" || host_l == "metadata.azure.internal" {
         return Err(format!("Cloud base URL host '{}' is restricted by SSRF guard", host));
     }
     let port = url.port_or_known_default().unwrap_or(443);
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+    let unbracketed = host_l.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
         if is_restricted_ip(ip) {
             return Err(format!("Cloud base URL IP '{}' is restricted by SSRF guard", ip));
         }
@@ -827,6 +875,28 @@ impl CloudSettings {
         system_instruction: Option<&str>,
     ) -> Result<String, String> {
         let provider = self.resolve_effective_provider();
+        let resolved_model = if self.active_model.trim().is_empty()
+            || self.active_model.eq_ignore_ascii_case("auto")
+        {
+            match provider.as_str() {
+                "anthropic" => "claude-3-5-sonnet-20241022",
+                "openai" | "codex" | "copilot" => "gpt-4o",
+                "gemini" => "gemini-2.5-flash",
+                "deepseek" => "deepseek-chat",
+                "xai" => "grok-2-latest",
+                "mistral" => "mistral-large-latest",
+                "groq" => "llama-3.3-70b-versatile",
+                "openrouter" => "openai/gpt-4o-mini",
+                "nvidia" => "meta/llama-3.3-70b-instruct",
+                "azure" => self.azure_deployment.as_deref().unwrap_or("gpt-4o"),
+                _ => "qwen2.5-coder:1.5b",
+            }
+            .to_string()
+        } else {
+            self.active_model.clone()
+        };
+        let mut effective = self.clone();
+        effective.active_model = resolved_model;
         let is_local_provider = matches!(
             provider.as_str(),
             "ollama" | "local_openai" | "in-process" | "llamacpp" | "lmstudio" | "vllm" | "sglang"
@@ -834,7 +904,7 @@ impl CloudSettings {
         if !is_local_provider {
             check_daily_cost_budget(self.max_daily_cost_usd)?;
         }
-        let ml = self.active_model.to_ascii_lowercase();
+        let ml = effective.active_model.to_ascii_lowercase();
         let is_reasoning_model = ml.starts_with("o1")
             || ml.starts_with("o3")
             || ml.starts_with("o4")
@@ -869,7 +939,7 @@ impl CloudSettings {
                     coalesced.push(serde_json::json!({ "role": role, "content": m.content }));
                 }
                 let body = serde_json::json!({
-                    "model": self.active_model,
+                    "model": effective.active_model,
                     "max_tokens": 4096,
                     "temperature": self.temperature,
                     "system": system_instruction.unwrap_or("You are an expert pair-programming AI assistant."),
@@ -912,7 +982,7 @@ impl CloudSettings {
                     .ok_or_else(|| "OpenAI API key not configured (set OPENAI_API_KEY or add in Settings).".to_string())?;
                 let base = self.openai_base_url.as_deref().unwrap_or("https://api.openai.com/v1");
                 is_restricted_ssrf_url(base)?;
-                self.dispatch_openai_compatible(&client, "OpenAI", base, Some(key), messages, system_instruction).await
+                effective.dispatch_openai_compatible(&client, "OpenAI", base, Some(key), messages, system_instruction).await
             }
             "gemini" => {
                 let key = self.gemini_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
@@ -922,7 +992,7 @@ impl CloudSettings {
                     "Gemini",
                 )?;
                 is_restricted_ssrf_url(&base)?;
-                let trimmed_model = self.active_model.trim();
+                let trimmed_model = effective.active_model.trim();
                 let bare_model = trimmed_model.strip_prefix("models/").unwrap_or(trimmed_model);
                 let encoded_model = percent_encode_component(bare_model);
                 let url = format!("{}/models/{}:generateContent", base, encoded_model);
@@ -997,49 +1067,49 @@ impl CloudSettings {
                     .ok_or_else(|| "DeepSeek API key not configured (set DEEPSEEK_API_KEY or add in Settings).".to_string())?;
                 let base = self.deepseek_base_url.as_deref().unwrap_or("https://api.deepseek.com");
                 is_restricted_ssrf_url(base)?;
-                self.dispatch_openai_compatible(&client, "DeepSeek", base, Some(key), messages, system_instruction).await
+                effective.dispatch_openai_compatible(&client, "DeepSeek", base, Some(key), messages, system_instruction).await
             }
             "xai" => {
                 let key = self.xai_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
                     .ok_or_else(|| "xAI Grok API key not configured (set XAI_API_KEY or add in Settings).".to_string())?;
                 let base = self.xai_base_url.as_deref().unwrap_or("https://api.x.ai/v1");
                 is_restricted_ssrf_url(base)?;
-                self.dispatch_openai_compatible(&client, "xAI Grok", base, Some(key), messages, system_instruction).await
+                effective.dispatch_openai_compatible(&client, "xAI Grok", base, Some(key), messages, system_instruction).await
             }
             "mistral" => {
                 let key = self.mistral_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
                     .ok_or_else(|| "Mistral API key not configured (set MISTRAL_API_KEY or add in Settings).".to_string())?;
                 let base = self.mistral_base_url.as_deref().unwrap_or("https://api.mistral.ai/v1");
                 is_restricted_ssrf_url(base)?;
-                self.dispatch_openai_compatible(&client, "Mistral", base, Some(key), messages, system_instruction).await
+                effective.dispatch_openai_compatible(&client, "Mistral", base, Some(key), messages, system_instruction).await
             }
             "groq" => {
                 let key = self.groq_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
                     .ok_or_else(|| "Groq API key not configured (set GROQ_API_KEY or add in Settings).".to_string())?;
                 let base = self.groq_base_url.as_deref().unwrap_or("https://api.groq.com/openai/v1");
                 is_restricted_ssrf_url(base)?;
-                self.dispatch_openai_compatible(&client, "Groq", base, Some(key), messages, system_instruction).await
+                effective.dispatch_openai_compatible(&client, "Groq", base, Some(key), messages, system_instruction).await
             }
             "openrouter" => {
                 let key = self.openrouter_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
                     .ok_or_else(|| "OpenRouter API key not configured (set OPENROUTER_API_KEY or add in Settings).".to_string())?;
                 let base = self.openrouter_base_url.as_deref().unwrap_or("https://openrouter.ai/api/v1");
                 is_restricted_ssrf_url(base)?;
-                self.dispatch_openai_compatible(&client, "OpenRouter", base, Some(key), messages, system_instruction).await
+                effective.dispatch_openai_compatible(&client, "OpenRouter", base, Some(key), messages, system_instruction).await
             }
             "nvidia" => {
                 let key = self.nvidia_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
                     .ok_or_else(|| "NVIDIA NIM API key not configured (set NVIDIA_API_KEY or add in Settings).".to_string())?;
                 let base = self.nvidia_base_url.as_deref().unwrap_or("https://integrate.api.nvidia.com/v1");
                 is_restricted_ssrf_url(base)?;
-                self.dispatch_openai_compatible(&client, "NVIDIA NIM", base, Some(key), messages, system_instruction).await
+                effective.dispatch_openai_compatible(&client, "NVIDIA NIM", base, Some(key), messages, system_instruction).await
             }
             "azure" => {
                 let key = self.azure_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
                     .ok_or_else(|| "Azure OpenAI API key not configured (set AZURE_OPENAI_API_KEY or add in Settings).".to_string())?;
                 let deployment = percent_encode_component(
                     self.azure_deployment.as_deref().map(str::trim).filter(|d| !d.is_empty())
-                        .unwrap_or(self.active_model.as_str())
+                        .unwrap_or(effective.active_model.as_str())
                 );
                 let api_ver = percent_encode_component(
                     self.azure_api_version.as_deref().map(str::trim).filter(|v| !v.is_empty()).unwrap_or("2024-10-21")
@@ -1103,7 +1173,7 @@ impl CloudSettings {
                     combined.push_str(&format!("[{}]: {}\n", m.role, m.content));
                 }
                 engine
-                    .chat_completion(&self.active_model, &combined)
+                    .chat_completion(&effective.active_model, &combined)
                     .await
                     .map_err(|e| format!("Codex OAuth error: {}", e))
             }
@@ -1123,7 +1193,7 @@ impl CloudSettings {
                     });
                 }
                 let req = hgb_core::copilot_oauth::CopilotChatRequest {
-                    model: self.active_model.clone(),
+                    model: effective.active_model.clone(),
                     messages: copilot_msgs,
                     temperature: Some(self.temperature),
                     max_tokens: Some(4096),
@@ -1148,7 +1218,8 @@ impl CloudSettings {
                         "sglang" => "http://127.0.0.1:30000/v1",
                         _ => "http://127.0.0.1:8080/v1",
                     });
-                self.dispatch_openai_compatible(
+                is_restricted_local_endpoint_url(base)?;
+                effective.dispatch_openai_compatible(
                     &client,
                     "Local OpenAI Server",
                     base,
@@ -1160,7 +1231,8 @@ impl CloudSettings {
             "in-process" | "in-process-gguf" => {
                 // Attempt local OpenAI-compatible runtime first, then Ollama
                 let local_base = self.local_openai_base_url.as_deref().unwrap_or("http://127.0.0.1:8080/v1");
-                if let Ok(text) = self.dispatch_openai_compatible(
+                is_restricted_local_endpoint_url(local_base)?;
+                if let Ok(text) = effective.dispatch_openai_compatible(
                     &client,
                     "Local GGUF/OpenAI",
                     local_base,
@@ -1170,14 +1242,14 @@ impl CloudSettings {
                 ).await {
                     return Ok(text);
                 }
-                self.dispatch_ollama(&client, messages, system_instruction).await
+                effective.dispatch_ollama(&client, messages, system_instruction).await
             }
             "ollama" | _ => {
-                self.dispatch_ollama(&client, messages, system_instruction).await
+                effective.dispatch_ollama(&client, messages, system_instruction).await
             }
         };
         if result.is_ok() && !is_local_provider {
-            record_daily_cost(estimate_call_cost_usd(&provider, &self.active_model));
+            record_daily_cost(estimate_call_cost_usd(&provider, &effective.active_model));
         }
         result
     }
@@ -1198,6 +1270,7 @@ impl CloudSettings {
             .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
             .unwrap_or("http://127.0.0.1:11434")
             .trim_end_matches('/');
+        is_restricted_local_endpoint_url(ollama_url)?;
 
         let mut msgs_json = Vec::new();
         if let Some(sys) = system_instruction {
@@ -1363,5 +1436,15 @@ mod tests {
         );
         assert!(validate_http_base_url("file:///etc/passwd", "Test").is_err());
         assert!(validate_http_base_url("https://api.example.com/", "Test").is_ok());
+    }
+
+    #[test]
+    fn test_ssrf_and_local_endpoint_guards() {
+        assert!(is_restricted_ssrf_url("http://[::ffff:169.254.169.254]/").is_err());
+        assert!(is_restricted_ssrf_url("http://[fc00::1]/").is_err());
+        assert!(is_restricted_ssrf_url("http://100.64.0.1/").is_err());
+        assert!(is_restricted_local_endpoint_url("http://127.0.0.1:11434").is_ok());
+        assert!(is_restricted_local_endpoint_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(is_restricted_local_endpoint_url("http://[fe80::1]/").is_err());
     }
 }
