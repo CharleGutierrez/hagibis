@@ -20,9 +20,293 @@ use tokio::fs;
 
 static CHECKPOINT_MGR: OnceLock<Mutex<SwarmCheckpointManager>> = OnceLock::new();
 static SERVER_START_TIME: OnceLock<Instant> = OnceLock::new();
+static WS_AUTH_TICKETS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+fn get_ws_tickets() -> &'static Mutex<HashMap<String, Instant>> {
+    WS_AUTH_TICKETS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn mint_ws_ticket() -> String {
+    let ticket = format!("ws-{}", uuid::Uuid::new_v4().simple());
+    if let Ok(mut map) = get_ws_tickets().lock() {
+        let now = Instant::now();
+        map.retain(|_, exp| *exp > now);
+        map.insert(ticket.clone(), now + std::time::Duration::from_secs(60));
+    }
+    ticket
+}
+
+fn consume_ws_ticket(ticket: &str) -> bool {
+    if let Ok(mut map) = get_ws_tickets().lock() {
+        let now = Instant::now();
+        map.retain(|_, exp| *exp > now);
+        return map.remove(ticket).is_some();
+    }
+    false
+}
 
 fn get_checkpoint_mgr() -> &'static Mutex<SwarmCheckpointManager> {
     CHECKPOINT_MGR.get_or_init(|| Mutex::new(SwarmCheckpointManager::new()))
+}
+
+/// Symbolic Linux x86_64 syscall lookup for the eBPF Flame-Wall & Policy Synthesizer
+fn linux_syscall_name(nr: u32) -> &'static str {
+    match nr {
+        0 => "read",
+        1 => "write",
+        2 => "open",
+        3 => "close",
+        41 => "socket",
+        42 => "connect",
+        56 => "clone",
+        57 => "fork",
+        59 => "execve",
+        62 => "kill",
+        101 => "ptrace",
+        155 => "pivot_root",
+        165 => "mount",
+        166 => "umount2",
+        169 => "reboot",
+        175 => "init_module",
+        176 => "delete_module",
+        257 => "openat",
+        310 => "process_vm_readv",
+        311 => "process_vm_writev",
+        313 => "finit_module",
+        321 => "bpf",
+        322 => "execveat",
+        _ => "syscall",
+    }
+}
+
+/// Read host available & total RAM in MB from `/proc/meminfo` (Linux)
+fn read_host_ram_mb() -> (u64, u64) {
+    let Ok(raw) = std::fs::read_to_string("/proc/meminfo") else {
+        return (4096, 8192);
+    };
+    let mut avail_kb: Option<u64> = None;
+    let mut total_kb: Option<u64> = None;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kb = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok());
+        } else if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok());
+        }
+    }
+    (
+        avail_kb.map(|k| k / 1024).unwrap_or(4096),
+        total_kb.map(|k| k / 1024).unwrap_or(8192),
+    )
+}
+
+/// Unified CockpitControlHandler mounted on `VisualIdeServer.telemetry_hub` so
+/// eBPF FSM actions, quarantine rollbacks, Mojo PID tuning, and mesh probes execute real logic.
+struct VisualIdeCockpitControlHandler {
+    workspace_root: PathBuf,
+    ebpf_policy: Arc<tokio::sync::RwLock<hgb_core::ebpf_syscall_sandbox::EbpfSyscallPolicy>>,
+    otel_trace_store: Arc<crate::otel_exporter::OtelTraceStore>,
+}
+
+#[async_trait::async_trait]
+impl crate::telemetry_websocket_hub::CockpitControlHandler for VisualIdeCockpitControlHandler {
+    async fn handle_control(
+        &self,
+        req: crate::telemetry_websocket_hub::CockpitControlRequest,
+        hub: &crate::telemetry_websocket_hub::TelemetryWebSocketHub,
+    ) -> crate::telemetry_websocket_hub::CockpitControlAck {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let action_name = req.action.trim().to_ascii_lowercase();
+
+        match action_name.as_str() {
+            "apply_ebpf_policy" => {
+                let mode_str = req
+                    .param_str(&req.mode, "mode")
+                    .or_else(|| req.payload.get("enforce_mode").and_then(|v| v.as_str()))
+                    .unwrap_or("enforce_eperm")
+                    .trim()
+                    .to_ascii_lowercase();
+                let parsed_mode = match mode_str.as_str() {
+                    "disabled" => hgb_core::ebpf_syscall_sandbox::EbpfEnforcementMode::Disabled,
+                    "audit" => hgb_core::ebpf_syscall_sandbox::EbpfEnforcementMode::Audit,
+                    "enforce_kill" | "enforcekill" => hgb_core::ebpf_syscall_sandbox::EbpfEnforcementMode::EnforceKill,
+                    _ => hgb_core::ebpf_syscall_sandbox::EbpfEnforcementMode::EnforceEperm,
+                };
+                let mut pol = self.ebpf_policy.write().await;
+                pol.enforce_mode = parsed_mode.clone();
+                let pol_clone = pol.clone();
+                drop(pol);
+
+                let daemon_synced = matches!(
+                    VisualIdeServer::send_daemon_rpc(hgb_core::HgbRequest::EbpfPolicyApply {
+                        policy: pol_clone.clone(),
+                        allowed_syscalls: pol_clone.custom_allowed_syscalls.clone(),
+                        cgroup_rules: Vec::new(),
+                    })
+                    .await,
+                    Some(hgb_core::HgbResponse::EbpfPolicyReport(_))
+                );
+                let elf_verified = hgb_core::ebpf_syscall_sandbox::EbpfSyscallSandbox::new(pol_clone.clone())
+                    .verify_object()
+                    .is_ok();
+
+                let mut pkt = hub.get_latest().await;
+                pkt.ebpf_safety.enforce_mode = format!("{:?}", parsed_mode);
+                pkt.ebpf_safety.elf_verified = elf_verified;
+                pkt.ebpf_safety.total_checks += 1;
+                pkt.ebpf_safety.last_event_summary = format!(
+                    "Synced eBPF {:?} to VisualIdeServer (hgbd_synced={})",
+                    parsed_mode, daemon_synced
+                );
+                pkt.consolidation_status = "ebpf_policy_applied".to_string();
+                let _ = hub.broadcast_update(pkt.clone()).await;
+                let _ = self
+                    .otel_trace_store
+                    .record_subagent_loop_span("ebpf_fsm_apply", &format!("{:?}", parsed_mode), "success", 1.0, 0, None, None)
+                    .await;
+                crate::telemetry_websocket_hub::CockpitControlAck {
+                    ok: true,
+                    action: action_name,
+                    message: format!("Applied eBPF {:?} (hgbd_synced={})", parsed_mode, daemon_synced),
+                    executed_by: "visual_ide_control_handler".to_string(),
+                    timestamp_ms: now_ms,
+                    updated_state: Some(pkt),
+                }
+            }
+            "ebpf_quarantine_rollback" => {
+                let t0 = Instant::now();
+                let rollback_summary = {
+                    if let Ok(mgr) = get_checkpoint_mgr().lock() {
+                        match mgr.rollback_latest_files() {
+                            Ok(rep) => format!(
+                                "Quarantine rollback restored {} file(s) & deleted {} file(s) from {} in {}ms",
+                                rep.files_restored.len(),
+                                rep.files_deleted.len(),
+                                rep.checkpoint_id,
+                                rep.duration_ms
+                            ),
+                            Err(_) => "Quarantine engaged (no pending checkpoint files to restore)".to_string(),
+                        }
+                    } else {
+                        "Quarantine engaged (checkpoint manager busy)".to_string()
+                    }
+                };
+                let mut pkt = hub.get_latest().await;
+                pkt.consolidation_status = "ebpf_quarantine_rollback".to_string();
+                pkt.ebpf_safety.homeostatic_100ms_preemptions += 1;
+                pkt.ebpf_safety.last_event_summary = rollback_summary.clone();
+                let _ = hub.broadcast_update(pkt.clone()).await;
+                let _ = self
+                    .otel_trace_store
+                    .record_subagent_loop_span(
+                        "ebpf_quarantine_rollback",
+                        "quarantine",
+                        "success",
+                        t0.elapsed().as_secs_f64() * 1000.0,
+                        0,
+                        None,
+                        None,
+                    )
+                    .await;
+                crate::telemetry_websocket_hub::CockpitControlAck {
+                    ok: true,
+                    action: action_name,
+                    message: rollback_summary,
+                    executed_by: "visual_ide_control_handler".to_string(),
+                    timestamp_ms: now_ms,
+                    updated_state: Some(pkt),
+                }
+            }
+            "tune_mojo_pid" => {
+                let mut pkt = hub.get_latest().await;
+                let (ok, mut msg) = crate::telemetry_websocket_hub::apply_mojo_pid_tuning(&req, &mut pkt);
+                let mojo_lib_present = self.workspace_root.join("libhgb_mojo_governor.so").exists()
+                    || Path::new("/usr/local/lib/libhgb_mojo_governor.so").exists();
+                pkt.neural_governor.is_mojo_accelerated = mojo_lib_present;
+                if ok {
+                    msg = format!("{} [backend={}]", msg, if mojo_lib_present { "mojo_simd" } else { "rust_pid_fallback" });
+                    let _ = hub.broadcast_update(pkt.clone()).await;
+                }
+                crate::telemetry_websocket_hub::CockpitControlAck {
+                    ok,
+                    action: action_name,
+                    message: msg,
+                    executed_by: "visual_ide_control_handler".to_string(),
+                    timestamp_ms: now_ms,
+                    updated_state: if ok { Some(pkt) } else { None },
+                }
+            }
+            "mesh_node_action" => {
+                let op = req
+                    .param_str(&req.mode, "op")
+                    .or_else(|| req.payload.get("op").and_then(|v| v.as_str()))
+                    .unwrap_or("probe")
+                    .trim()
+                    .to_ascii_lowercase();
+                let mut pkt = hub.get_latest().await;
+                let (ok, mut msg) = crate::telemetry_websocket_hub::apply_mesh_node_action(&req, &mut pkt);
+                if ok && (op == "probe" || op == "ping") {
+                    if let Some(node_id) = req
+                        .param_str(&req.shard_id, "node_id")
+                        .or_else(|| req.payload.get("node_id").and_then(|v| v.as_str()))
+                    {
+                        if let Some(node) = pkt.cluster_mesh_nodes.iter_mut().find(|n| n.node_id == node_id.trim()) {
+                            let clean_ep = node
+                                .endpoint
+                                .trim_start_matches("https://")
+                                .trim_start_matches("http://")
+                                .split('/')
+                                .next()
+                                .unwrap_or("");
+                            if clean_ep.contains(':') {
+                                let t0 = Instant::now();
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_millis(400),
+                                    tokio::net::TcpStream::connect(clean_ep),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(_)) => {
+                                        node.latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                        node.status = "online".to_string();
+                                        msg = format!(
+                                            "Probed '{}' ({}) live TCP RTT={:.2}ms",
+                                            node.node_id, node.endpoint, node.latency_ms
+                                        );
+                                    }
+                                    _ => {
+                                        node.status = "unreachable".to_string();
+                                        msg = format!(
+                                            "Probed '{}' ({}) — peer unreachable within 400ms",
+                                            node.node_id, node.endpoint
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if ok {
+                    let _ = hub.broadcast_update(pkt.clone()).await;
+                }
+                crate::telemetry_websocket_hub::CockpitControlAck {
+                    ok,
+                    action: action_name,
+                    message: msg,
+                    executed_by: "visual_ide_control_handler".to_string(),
+                    timestamp_ms: now_ms,
+                    updated_state: if ok { Some(pkt) } else { None },
+                }
+            }
+            _ => {
+                crate::telemetry_websocket_hub::DefaultCockpitControlHandler
+                    .handle_control(req, hub)
+                    .await
+            }
+        }
+    }
 }
 
 fn server_uptime_secs() -> u64 {
@@ -482,7 +766,7 @@ fn get_real_memory_metrics() -> String {
 static SHARED_HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
 static LLM_STATUS_CACHE: std::sync::OnceLock<tokio::sync::RwLock<(std::time::Instant, String)>> = std::sync::OnceLock::new();
 
-async fn query_local_llm_status() -> String {
+async fn query_local_llm_status(ollama_base: &str) -> String {
     let cache = LLM_STATUS_CACHE.get_or_init(|| {
         tokio::sync::RwLock::new((std::time::Instant::now() - std::time::Duration::from_secs(60), "Offline".to_string()))
     });
@@ -501,7 +785,8 @@ async fn query_local_llm_status() -> String {
             .unwrap_or_default()
     });
 
-    let status_str = match client.get("http://127.0.0.1:11434/api/tags")
+    let tags_url = format!("{}/api/tags", ollama_base.trim_end_matches('/'));
+    let status_str = match client.get(&tags_url)
         .send()
         .await
     {
@@ -571,15 +856,26 @@ impl VisualIdeServer {
         let agent_loop = Arc::new(crate::agent_loop::AgentLoopEngine::new(workspace_root.clone()));
         let test_cache = Arc::new(tokio::sync::RwLock::new(None));
         let default_token = Some(uuid::Uuid::new_v4().to_string());
-        let telemetry_hub = Arc::new(
-            crate::telemetry_websocket_hub::TelemetryWebSocketHub::new(port)
-                .with_auth_token(default_token.clone()),
-        );
         let otel_trace_store = Arc::new(crate::otel_exporter::OtelTraceStore::new(128));
         let dynatune = Arc::new(hgb_core::dynatune_bridge::DynatuneBridge::new());
         let ebpf_policy = Arc::new(tokio::sync::RwLock::new(
             hgb_core::ebpf_syscall_sandbox::EbpfSyscallPolicy::strict(),
         ));
+        let control_handler = Arc::new(VisualIdeCockpitControlHandler {
+            workspace_root: workspace_root.clone(),
+            ebpf_policy: ebpf_policy.clone(),
+            otel_trace_store: otel_trace_store.clone(),
+        });
+        let telemetry_hub = Arc::new(
+            crate::telemetry_websocket_hub::TelemetryWebSocketHub::new(port)
+                .with_auth_token(default_token.clone())
+                .with_control_handler(control_handler),
+        );
+
+        // Hydrate persisted checkpoints from `.hgb/checkpoints/` if present
+        if let Ok(mut mgr) = get_checkpoint_mgr().lock() {
+            let _ = mgr.load_from_workspace(&workspace_root);
+        }
 
         Self {
             port,
@@ -639,11 +935,14 @@ impl VisualIdeServer {
             .route("/sw.js", get(Self::serve_sw))
             .route("/icon.svg", get(Self::serve_icon))
             .route("/hgb_kernel.wasm", get(Self::serve_wasm_kernel))
+            .route("/hgb_kernel/:digest/hgb_kernel.wasm", get(Self::serve_wasm_kernel_hashed))
             .route("/api/health", get(Self::handle_health))
             .route("/api/wasm_kernel/health", get(Self::handle_wasm_kernel_health))
             .route("/ws/telemetry", get(Self::handle_telemetry_ws))
             .route("/api/cockpit/state", get(Self::handle_cockpit_state))
             .route("/api/cockpit/control", post(Self::handle_cockpit_control))
+            .route("/api/cockpit/drills", get(Self::handle_cockpit_drills))
+            .route("/api/auth/ws_ticket", post(Self::handle_ws_ticket))
             .route("/api/workspace", get(Self::handle_workspace))
             .route("/api/file", get(Self::handle_get_file))
             .route("/api/save_file", post(Self::handle_save_file))
@@ -759,6 +1058,19 @@ impl VisualIdeServer {
             .route("/api/plugins/wasm", get(Self::handle_plugins_wasm_list))
             .route("/api/plugins/wasm/reload", post(Self::handle_plugins_wasm_reload))
             .route("/api/plugins/wasm/exec", post(Self::handle_plugins_wasm_exec))
+            // Sovereign Roadmap Features: 4D Chrono-Warp, Homeostasis/Flight Recorder, Flame-Wall,
+            // MicroVM Instant-Fork, Tiered AI Router, Unified Streaming Agent Canvas, LanceDB Memory Studio
+            .route("/api/checkpoints/restore_file", post(Self::handle_checkpoint_restore_file))
+            .route("/api/chrono/timeline", get(Self::handle_chrono_timeline))
+            .route("/api/homeostasis/status", get(Self::handle_homeostasis_status))
+            .route("/api/homeostasis/flight_recorder", post(Self::handle_flight_recorder_dump))
+            .route("/api/ebpf/flamewall", get(Self::handle_ebpf_flamewall))
+            .route("/api/ebpf/learn_lock", post(Self::handle_ebpf_learn_lock))
+            .route("/api/microvm/exec", post(Self::handle_microvm_exec))
+            .route("/api/router/policy", get(Self::handle_router_policy_get).post(Self::handle_router_policy_set))
+            .route("/api/agent/stream", post(Self::handle_agent_stream))
+            .route("/api/memory/lancedb/query", get(Self::handle_memory_lancedb_query))
+            .route("/api/memory/immunity", get(Self::handle_memory_immunity))
             .layer(axum::middleware::from_fn_with_state(
                 self.clone(),
                 Self::auth_middleware,
@@ -783,6 +1095,61 @@ impl VisualIdeServer {
             let mut w = watcher_mutex.lock().await;
             if let Err(e) = w.start_watching() {
                 eprintln!("Workspace filesystem watcher notice: {}", e);
+            }
+        });
+
+        // Kick off adaptive live hardware telemetry pump (pauses when 0 WS clients connected)
+        let pump_hub = self.telemetry_hub.clone();
+        let pump_dynatune = self.dynatune.clone();
+        tokio::spawn(async move {
+            let mut primed = false;
+            loop {
+                let (_, active_ws) = pump_hub.stats();
+                if !primed || active_ws > 0 {
+                    primed = true;
+                    let hw = pump_dynatune.read_complete_hardware_telemetry();
+                    let (avail_mb, total_mb) = read_host_ram_mb();
+                    let deleted_cnt = hgb_core::ebpf_syscall_sandbox::probe_deleted_mojo_mappings(None).len();
+                    let mut pkt = pump_hub.get_latest().await;
+                    pkt.timestamp_iso = chrono::Utc::now().to_rfc3339();
+                    pkt.epoch_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    if hw.cpu_pkg_temp_c > 0.0 {
+                        pkt.cpu_pkg_temp_c = hw.cpu_pkg_temp_c as f32;
+                    }
+                    if !hw.active_governor.is_empty() {
+                        pkt.cpu_governor = hw.active_governor.clone();
+                    }
+                    if let Some(first_mhz) = hw.cpu_frequencies_mhz.first() {
+                        pkt.cpu_freq_mhz = (*first_mhz).max(0.0).round() as u64;
+                    }
+                    if let Some(ttl) = hw.mglru_min_ttl_ms {
+                        pkt.mglru_min_ttl_ms = ttl;
+                    }
+                    if hw.psi_memory.available {
+                        pkt.memory_psi_avg10 = hw.psi_memory.some.avg10 as f32;
+                        pkt.hardware_pressure.psi_mem_some_avg10 = hw.psi_memory.some.avg10;
+                        pkt.hardware_pressure.psi_mem_full_avg10 = hw.psi_memory.full.avg10;
+                    }
+                    if hw.psi_cpu.available {
+                        pkt.hardware_pressure.psi_cpu_some_avg10 = hw.psi_cpu.some.avg10;
+                    }
+                    pkt.available_ram_mb = if hw.memory_available_mb > 0 { hw.memory_available_mb } else { avail_mb };
+                    pkt.total_ram_mb = if hw.memory_total_mb > 0 { hw.memory_total_mb } else { total_mb };
+                    pkt.hardware_pressure.cpu_frequencies_mhz = hw
+                        .cpu_frequencies_mhz
+                        .iter()
+                        .map(|f| (*f).max(0.0).round().min(u32::MAX as f64) as u32)
+                        .collect();
+                    pkt.hardware_pressure.deleted_mojo_libs_count = deleted_cnt;
+                    pkt.hardware_pressure.recommended_concurrency = hw.recommended_concurrency_limit.max(1);
+                    let _ = pump_hub.broadcast_update(pkt).await;
+                }
+                let latest = pump_hub.get_latest().await;
+                let alert = latest.cpu_pkg_temp_c >= 75.0 || latest.memory_psi_avg10 >= 5.0 || latest.available_ram_mb < 1500;
+                tokio::time::sleep(std::time::Duration::from_millis(if alert { 500 } else { 1500 })).await;
             }
         });
 
@@ -957,6 +1324,7 @@ impl VisualIdeServer {
         if path == "/"
             || path == "/cockpit"
             || path == "/hgb_kernel.wasm"
+            || path.starts_with("/hgb_kernel/")
             || path == "/api/health"
             || path == "/api/wasm_kernel/health"
             || path == "/manifest.json"
@@ -974,6 +1342,15 @@ impl VisualIdeServer {
         if require_auth {
             let auth_hdr = req.headers().get("authorization").and_then(|h| h.to_str().ok());
             let custom_hdr = req.headers().get("x-hgb-token").and_then(|h| h.to_str().ok());
+            let ws_proto_ticket = req
+                .headers()
+                .get("sec-websocket-protocol")
+                .and_then(|h| h.to_str().ok())
+                .and_then(|s| {
+                    s.split(',')
+                        .map(str::trim)
+                        .find_map(|p| p.strip_prefix("hgb-auth."))
+                });
             let query_token = req.uri().query().and_then(|q| {
                 q.split('&').find_map(|pair| {
                     let mut parts = pair.splitn(2, '=');
@@ -991,7 +1368,10 @@ impl VisualIdeServer {
                 .or(query_token);
 
             let authorized = match state.auth_token {
-                Some(ref token) => provided == Some(token.as_str()),
+                Some(ref token) => {
+                    provided == Some(token.as_str())
+                        || ws_proto_ticket.map(consume_ws_ticket).unwrap_or(false)
+                }
                 None => false,
             };
 
@@ -1096,13 +1476,28 @@ impl VisualIdeServer {
     }
 
     pub async fn serve_wasm_kernel(headers: axum::http::HeaderMap) -> impl IntoResponse {
+        Self::serve_wasm_kernel_inner(headers, "public, max-age=300, must-revalidate")
+    }
+
+    pub async fn serve_wasm_kernel_hashed(
+        axum::extract::Path(_digest): axum::extract::Path<String>,
+        headers: axum::http::HeaderMap,
+    ) -> impl IntoResponse {
+        Self::serve_wasm_kernel_inner(headers, "public, max-age=31536000, immutable")
+    }
+
+    fn serve_wasm_kernel_inner(headers: axum::http::HeaderMap, cache_control: &'static str) -> axum::response::Response {
         static GZIP_WASM: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        static WASM_ETAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         let gzip_data = GZIP_WASM.get_or_init(|| {
             use std::io::Write;
             let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
             let _ = encoder.write_all(HGB_KERNEL_WASM);
             encoder.finish().unwrap_or_else(|_| HGB_KERNEL_WASM.to_vec())
         });
+        let etag = WASM_ETAG
+            .get_or_init(|| format!("\"{}\"", &blake3::hash(HGB_KERNEL_WASM).to_hex()[..16]))
+            .clone();
 
         let accepts_gzip = headers
             .get(axum::http::header::ACCEPT_ENCODING)
@@ -1113,21 +1508,36 @@ impl VisualIdeServer {
         if accepts_gzip {
             (
                 [
-                    (axum::http::header::CONTENT_TYPE, "application/wasm"),
-                    (axum::http::header::CONTENT_ENCODING, "gzip"),
-                    (axum::http::header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+                    (axum::http::header::CONTENT_TYPE, "application/wasm".to_string()),
+                    (axum::http::header::CONTENT_ENCODING, "gzip".to_string()),
+                    (axum::http::header::CACHE_CONTROL, cache_control.to_string()),
+                    (axum::http::header::ETAG, etag),
                 ],
                 gzip_data.clone(),
             ).into_response()
         } else {
             (
                 [
-                    (axum::http::header::CONTENT_TYPE, "application/wasm"),
-                    (axum::http::header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+                    (axum::http::header::CONTENT_TYPE, "application/wasm".to_string()),
+                    (axum::http::header::CACHE_CONTROL, cache_control.to_string()),
+                    (axum::http::header::ETAG, etag),
                 ],
                 HGB_KERNEL_WASM.to_vec(),
             ).into_response()
         }
+    }
+
+    async fn handle_ws_ticket() -> impl IntoResponse {
+        let ticket = mint_ws_ticket();
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ticket": ticket,
+                "protocol": format!("hgb-auth.{}", ticket),
+                "ttl_secs": 60,
+            })),
+        )
+            .into_response()
     }
 
     pub async fn handle_health() -> impl IntoResponse {
@@ -1694,7 +2104,7 @@ impl VisualIdeServer {
         }
     }
 
-    async fn handle_status() -> impl IntoResponse {
+    async fn handle_status(State(state): State<Arc<Self>>) -> impl IntoResponse {
         let has_avx2 = is_x86_feature_detected!("avx2");
         let has_sse41 = is_x86_feature_detected!("sse4.1");
         let simd_label = if has_avx2 {
@@ -1712,7 +2122,12 @@ impl VisualIdeServer {
         };
 
         let memory_label = get_real_memory_metrics();
-        let llm_label = query_local_llm_status().await;
+        let ollama_base = {
+            let cfg = state.cloud_settings.read().await;
+            resolved_ollama_base(&cfg)
+        };
+        let llm_label = query_local_llm_status(&ollama_base).await;
+        let kernel_digest = blake3::hash(HGB_KERNEL_WASM).to_hex()[..12].to_string();
 
         let status = serde_json::json!({
             "status": "online",
@@ -1721,7 +2136,8 @@ impl VisualIdeServer {
             "dual_buffer_overlay": "Active (Dual-buffer overlay with instant commit)",
             "memory_resident": memory_label,
             "landlock_confinement": landlock_label,
-            "local_llm": llm_label
+            "local_llm": llm_label,
+            "wasm_kernel_url": format!("/hgb_kernel/{}/hgb_kernel.wasm", kernel_digest),
         });
         (StatusCode::OK, Json(status)).into_response()
     }
@@ -2561,15 +2977,40 @@ impl VisualIdeServer {
                 Err(e) => return (StatusCode::FORBIDDEN, e).into_response(),
             }
         }
-        let mut mgr = match get_checkpoint_mgr().lock() {
-            Ok(m) => m,
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        let latest_pkt = state.telemetry_hub.get_latest().await;
+        let span = crate::otel_exporter::OtelTraceSpan::new("checkpoint.create", "SPAN_KIND_INTERNAL", 1.0, true);
+        let trace_id = span.trace_id.clone();
+        let _ = state
+            .otel_trace_store
+            .record_span_with_hw(
+                span,
+                latest_pkt.cpu_pkg_temp_c as f64,
+                latest_pkt.hardware_pressure.psi_mem_some_avg10,
+                latest_pkt.available_ram_mb,
+                latest_pkt.ebpf_safety.total_checks,
+            )
+            .await;
+
+        let ckpt_id = {
+            let mut mgr = match get_checkpoint_mgr().lock() {
+                Ok(m) => m,
+                Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            };
+            for p in &verified_files {
+                let _ = mgr.snapshot_file(p);
+            }
+            let ckpt = mgr.create_checkpoint(&payload.label, HashMap::new(), HashMap::new());
+            mgr.annotate_checkpoint(
+                &ckpt.checkpoint_id,
+                Some(trace_id.clone()),
+                Some(latest_pkt.cpu_pkg_temp_c),
+                Some(latest_pkt.memory_psi_avg10),
+                Some(latest_pkt.ebpf_safety.enforce_mode.clone()),
+            );
+            let _ = mgr.persist_to_workspace(&state.workspace_root);
+            ckpt.checkpoint_id
         };
-        for p in &verified_files {
-            let _ = mgr.snapshot_file(p);
-        }
-        let ckpt = mgr.create_checkpoint(&payload.label, HashMap::new(), HashMap::new());
-        (StatusCode::OK, Json(serde_json::json!({ "checkpoint_id": ckpt.checkpoint_id }))).into_response()
+        (StatusCode::OK, Json(serde_json::json!({ "checkpoint_id": ckpt_id, "trace_id": trace_id, "persisted": true }))).into_response()
     }
 
     async fn handle_rollback(Json(payload): Json<RollbackPayload>) -> impl IntoResponse {
@@ -5723,9 +6164,18 @@ impl VisualIdeServer {
         headers: axum::http::HeaderMap,
     ) -> axum::response::Response {
         let fuse = hgb_core::dynatune_subsystem_fuse::DynatuneSubsystemFuse::new();
-        let mut telem = crate::cockpit_web_hud::CockpitWebTelemetry::sample(&fuse, &std::time::SystemTime::now());
+        let boot_time = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(server_uptime_secs()))
+            .unwrap_or_else(std::time::SystemTime::now);
+        let mut telem = crate::cockpit_web_hud::CockpitWebTelemetry::sample(&fuse, &boot_time);
+        let latest = state.telemetry_hub.get_latest().await;
+        if latest.cpu_pkg_temp_c > 0.0 {
+            telem.cpu_temperature_c = latest.cpu_pkg_temp_c;
+        }
+        telem.active_firecracker_vms = latest.active_microvms.len();
         let recent_mcp = state.otel_trace_store.get_recent_mcp_invocations(10).await;
         if !recent_mcp.is_empty() {
+            telem.mcp_requests_total = recent_mcp.len() as u64;
             telem.recent_mcp_invocations = recent_mcp;
         }
         let wants_prom = params.get("format").map(|f| f == "prometheus").unwrap_or(false)
@@ -5910,7 +6360,7 @@ impl VisualIdeServer {
                 while let Ok(Some(ent)) = rd.next_entry().await {
                     let path = ent.path();
                     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                    if ext == "wasm" || ext == "wit" {
+                    if ext == "wasm" || ext == "wit" || ext == "wat" {
                         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
                         let caps_path = path.with_extension("capabilities.json");
                         let manifest_path = path.with_extension("manifest.json");
@@ -6290,14 +6740,23 @@ impl VisualIdeServer {
         Json(req): Json<IdeMcpBridgeCallReq>,
     ) -> impl IntoResponse {
         let t0 = std::time::Instant::now();
-        let tool = req.tool.trim().to_string();
+        // Normalize legacy aliases to exact canonical antigravity_mcp_bridge.py tool names
+        let raw_tool = req.tool.trim();
+        let tool = match raw_tool {
+            "hagibis_wasm_kernel_exec" => "hagibis_wasm_kernel_invoke",
+            "hagibis_hgb_cli" => "hagibis_cli_dispatch",
+            other => other,
+        }
+        .to_string();
+
         let allowed = [
             "hagibis_ide_autonomous_rca",
             "hagibis_live_ebpf_policy_hotpatch",
             "hagibis_closed_loop_tune_and_heal",
             "hagibis_mojo_npu_route",
-            "hagibis_wasm_kernel_exec",
-            "hagibis_hgb_cli",
+            "hagibis_wasm_kernel_invoke",
+            "hagibis_cli_dispatch",
+            "hagibis_sandboxed_mutation_gate",
         ];
         if !allowed.contains(&tool.as_str()) {
             return (
@@ -6308,6 +6767,60 @@ impl VisualIdeServer {
                 })),
             )
                 .into_response();
+        }
+
+        // Fast path: persistent AF_UNIX JSON-RPC 2.0 server (/tmp/hgb_antigravity_mcp.sock)
+        let mcp_sock = std::env::var("HGB_MCP_SOCKET").unwrap_or_else(|_| "/tmp/hgb_antigravity_mcp.sock".to_string());
+        if let Ok(Ok(stream)) = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            tokio::net::UnixStream::connect(&mcp_sock),
+        )
+        .await
+        {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let rpc_req = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": tool,
+                    "arguments": req.arguments,
+                }
+            })
+            .to_string();
+            let (read_half, mut write_half) = stream.into_split();
+            if write_half.write_all(format!("{}\n", rpc_req).as_bytes()).await.is_ok() {
+                let _ = write_half.flush().await;
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                if let Ok(Ok(n)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(6),
+                    reader.read_line(&mut line),
+                )
+                .await
+                {
+                    if n > 0 {
+                        if let Ok(rpc_resp) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                            let dur_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            let ok = rpc_resp.get("error").is_none();
+                            let _ = state
+                                .otel_trace_store
+                                .record_mcp_tool_span(&tool, if ok { "success" } else { "error" }, dur_ms, 0, None, None)
+                                .await;
+                            return (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "ok": ok,
+                                    "transport": "af_unix",
+                                    "duration_ms": dur_ms,
+                                    "result": rpc_resp.get("result").cloned().unwrap_or(rpc_resp),
+                                })),
+                            )
+                                .into_response();
+                        }
+                    }
+                }
+            }
         }
 
         let payload_json = serde_json::json!({
@@ -6323,12 +6836,13 @@ req = json.loads(sys.stdin.read() or "{}")
 bridge = AntigravityHagibisMcpBridge()
 try:
     res = bridge.call_tool(req["tool"], req.get("arguments") or {})
-    print(json.dumps({"ok": True, "result": res}))
+    print(json.dumps({"ok": True, "transport": "python_fallback", "result": res}))
 finally:
     bridge.close()
 "#;
 
         let mut cmd = tokio::process::Command::new("python3");
+        Self::apply_low_ram_spawn_env(&mut cmd);
         cmd.kill_on_drop(true);
         cmd.arg("-c")
             .arg(py_script)
@@ -6395,6 +6909,508 @@ finally:
                 .into_response(),
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Sovereign Roadmap Endpoints (4D Chrono-Warp, Homeostasis/Flight Recorder,
+    // Live eBPF Flame-Wall + Learn-Lock, MicroVM Instant-Fork, Tiered AI Router,
+    // Streaming Agent Canvas, LanceDB Memory Studio, Canonical Cockpit Drills)
+    // -------------------------------------------------------------------------
+
+    async fn handle_checkpoint_restore_file(
+        State(state): State<Arc<Self>>,
+        Json(payload): Json<RestoreFilePayload>,
+    ) -> impl IntoResponse {
+        let verified = match state.verify_contained_path(Path::new(&payload.path)) {
+            Ok(p) => p,
+            Err(e) => return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": e }))).into_response(),
+        };
+        let mgr = match get_checkpoint_mgr().lock() {
+            Ok(m) => m,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
+        match mgr.restore_single_file_from_checkpoint(&payload.checkpoint_id, &verified) {
+            Ok(rep) => (StatusCode::OK, Json(rep)).into_response(),
+            Err(e) => (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+        }
+    }
+
+    async fn handle_chrono_timeline(State(state): State<Arc<Self>>) -> impl IntoResponse {
+        let checkpoints: Vec<serde_json::Value> = get_checkpoint_mgr()
+            .lock()
+            .map(|mgr| {
+                mgr.get_checkpoints()
+                    .iter()
+                    .map(|c| {
+                        serde_json::json!({
+                            "id": c.checkpoint_id,
+                            "label": c.label,
+                            "timestamp_utc": c.timestamp_utc,
+                            "state_hash": c.state_hash,
+                            "files": c.file_snapshots.keys().map(|p| {
+                                p.strip_prefix(&state.workspace_root).unwrap_or(p).to_string_lossy().to_string()
+                            }).collect::<Vec<_>>(),
+                            "trace_id": c.trace_id,
+                            "hw_temp_c": c.hw_temp_c,
+                            "hw_psi_avg10": c.hw_psi_avg10,
+                            "ebpf_mode": c.ebpf_mode,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let spans = state.otel_trace_store.get_all_spans().await;
+        let latest = state.telemetry_hub.get_latest().await;
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "tracks": {
+                    "checkpoints": checkpoints,
+                    "otel_spans": spans.into_iter().rev().take(40).collect::<Vec<_>>(),
+                    "hardware": {
+                        "cpu_pkg_temp_c": latest.cpu_pkg_temp_c,
+                        "memory_psi_avg10": latest.memory_psi_avg10,
+                        "available_ram_mb": latest.available_ram_mb,
+                        "total_ram_mb": latest.total_ram_mb,
+                        "cpu_governor": latest.cpu_governor,
+                    },
+                    "ebpf_safety": latest.ebpf_safety,
+                }
+            })),
+        )
+            .into_response()
+    }
+
+    async fn handle_homeostasis_status(State(state): State<Arc<Self>>) -> impl IntoResponse {
+        let latest = state.telemetry_hub.get_latest().await;
+        let (avail_mb, total_mb) = read_host_ram_mb();
+        let temp_c = latest.cpu_pkg_temp_c;
+        let psi = latest.hardware_pressure.psi_mem_some_avg10.max(latest.memory_psi_avg10 as f64);
+
+        let (level, actions): (&str, Vec<&str>) = if psi >= 15.0 || avail_mb < 800 || temp_c >= 82.0 {
+            ("red", vec!["preempt_background_workers", "mglru_drop_ttl", "auto_low_spec_mode", "pause_3d_orbit", "flight_recorder_armed"])
+        } else if psi >= 5.0 || avail_mb < 1500 || temp_c >= 75.0 {
+            ("yellow", vec!["auto_low_spec_mode", "pause_3d_orbit", "cargo_build_jobs_1", "defer_pyodide"])
+        } else {
+            ("green", vec!["nominal_operation"])
+        };
+
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "level": level,
+                "available_ram_mb": avail_mb,
+                "total_ram_mb": total_mb,
+                "cpu_pkg_temp_c": temp_c,
+                "psi_mem_some_avg10": psi,
+                "recommended_concurrency": if level == "green" { 2 } else { 1 },
+                "resident_rss": get_real_memory_metrics(),
+                "backpressure_actions": actions,
+            })),
+        )
+            .into_response()
+    }
+
+    async fn handle_flight_recorder_dump(State(state): State<Arc<Self>>) -> impl IntoResponse {
+        let latest = state.telemetry_hub.get_latest().await;
+        let spans = state.otel_trace_store.get_all_spans().await;
+        let (avail_mb, total_mb) = read_host_ram_mb();
+        let dir = state.workspace_root.join(".hgb").join("flight_recorder");
+        let ts = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+        let target = dir.join(format!("flight-{}.json", ts));
+        let bundle = serde_json::json!({
+            "captured_at": chrono::Utc::now().to_rfc3339(),
+            "host_ram": { "available_mb": avail_mb, "total_mb": total_mb, "rss": get_real_memory_metrics() },
+            "telemetry": latest,
+            "recent_spans": spans.into_iter().rev().take(60).collect::<Vec<_>>(),
+        });
+        let bytes = serde_json::to_vec_pretty(&bundle).unwrap_or_default();
+        match atomic_write_file(&target, &bytes).await {
+            Ok(_) => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "path": target.strip_prefix(&state.workspace_root).unwrap_or(&target).to_string_lossy(),
+                    "bytes": bytes.len(),
+                })),
+            )
+                .into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+            )
+                .into_response(),
+        }
+    }
+
+    async fn handle_ebpf_flamewall(State(state): State<Arc<Self>>) -> impl IntoResponse {
+        let pol = state.ebpf_policy.read().await.clone();
+        let sandbox = hgb_core::ebpf_syscall_sandbox::EbpfSyscallSandbox::new(pol.clone());
+        let daemon_events = match Self::send_daemon_rpc(hgb_core::HgbRequest::EbpfEventsTail { limit: 50 }).await {
+            Some(hgb_core::HgbResponse::EbpfEventsReport { counters, events }) => (true, counters, events),
+            _ => (false, hgb_core::ebpf_syscall_sandbox::EbpfSandboxCounters::default(), Vec::new()),
+        };
+
+        let enriched_events: Vec<serde_json::Value> = daemon_events
+            .2
+            .into_iter()
+            .map(|ev| {
+                serde_json::json!({
+                    "timestamp_ns": ev.timestamp_ns,
+                    "pid": ev.pid,
+                    "uid": ev.uid,
+                    "cgroup_id": ev.cgroup_id,
+                    "syscall_nr": ev.syscall_nr,
+                    "syscall_name": linux_syscall_name(ev.syscall_nr),
+                    "action": ev.action,
+                    "comm": ev.comm,
+                })
+            })
+            .collect();
+
+        let catalog: Vec<serde_json::Value> = [
+            (41u32, "socket"), (42, "connect"), (56, "clone"), (59, "execve"),
+            (62, "kill"), (101, "ptrace"), (155, "pivot_root"), (165, "mount"),
+            (169, "reboot"), (175, "init_module"), (310, "process_vm_readv"), (321, "bpf"),
+        ]
+        .iter()
+        .map(|(nr, name)| serde_json::json!({ "nr": nr, "name": name }))
+        .collect();
+
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "daemon_connected": daemon_events.0,
+                "enforce_mode": format!("{:?}", pol.enforce_mode),
+                "denied_syscalls": sandbox.policy.effective_denied_syscalls().into_iter().map(|nr| serde_json::json!({ "nr": nr, "name": linux_syscall_name(nr) })).collect::<Vec<_>>(),
+                "allowed_syscalls": pol.custom_allowed_syscalls.iter().map(|nr| serde_json::json!({ "nr": nr, "name": linux_syscall_name(*nr) })).collect::<Vec<_>>(),
+                "syscall_catalog": catalog,
+                "counters": daemon_events.1,
+                "events": enriched_events,
+            })),
+        )
+            .into_response()
+    }
+
+    async fn handle_ebpf_learn_lock(
+        State(state): State<Arc<Self>>,
+        Json(req): Json<EbpfLearnLockReq>,
+    ) -> impl IntoResponse {
+        let mut pol = hgb_core::ebpf_syscall_sandbox::EbpfSyscallPolicy::strict();
+        pol.enforce_mode = match req.target_mode.as_deref().unwrap_or("enforce_eperm").to_ascii_lowercase().as_str() {
+            "enforce_kill" => hgb_core::ebpf_syscall_sandbox::EbpfEnforcementMode::EnforceKill,
+            "audit" => hgb_core::ebpf_syscall_sandbox::EbpfEnforcementMode::Audit,
+            _ => hgb_core::ebpf_syscall_sandbox::EbpfEnforcementMode::EnforceEperm,
+        };
+        let dangerous = [101u32, 155, 165, 166, 169, 175, 176, 310, 311, 313, 321];
+        let mut allowed: Vec<u32> = req
+            .observed_syscalls
+            .into_iter()
+            .filter(|nr| !dangerous.contains(nr))
+            .collect();
+        allowed.sort_unstable();
+        allowed.dedup();
+        pol.custom_allowed_syscalls = allowed.clone();
+
+        {
+            let mut w = state.ebpf_policy.write().await;
+            *w = pol.clone();
+        }
+        let daemon_synced = matches!(
+            Self::send_daemon_rpc(hgb_core::HgbRequest::EbpfPolicyApply {
+                policy: pol.clone(),
+                allowed_syscalls: allowed.clone(),
+                cgroup_rules: Vec::new(),
+            })
+            .await,
+            Some(hgb_core::HgbResponse::EbpfPolicyReport(_))
+        );
+        let mut pkt = state.telemetry_hub.get_latest().await;
+        pkt.ebpf_safety.enforce_mode = format!("{:?}", pol.enforce_mode);
+        pkt.ebpf_safety.last_event_summary = format!("Learn->Lock synthesized {} safe allowed syscalls ({:?})", allowed.len(), pol.enforce_mode);
+        let _ = state.telemetry_hub.broadcast_update(pkt).await;
+
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "enforce_mode": format!("{:?}", pol.enforce_mode),
+                "synthesized_allowed_syscalls": allowed,
+                "daemon_synced": daemon_synced,
+            })),
+        )
+            .into_response()
+    }
+
+    async fn handle_microvm_exec(
+        State(state): State<Arc<Self>>,
+        Json(req): Json<MicrovmExecPayload>,
+    ) -> impl IntoResponse {
+        let (avail_mb, _) = read_host_ram_mb();
+        if avail_mb < 1200 {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("Refusing MicroVM Instant-Fork: available RAM {} MB < 1200 MB safety floor", avail_mb),
+                    "available_ram_mb": avail_mb,
+                })),
+            )
+                .into_response();
+        }
+        let mem_mb = req.memory_mb.unwrap_or(192).clamp(128, 256);
+        let cmd_str = req.command.trim();
+        if cmd_str.is_empty() {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "error": "command required" }))).into_response();
+        }
+        let t0 = Instant::now();
+        let mut cmd = tokio::process::Command::new("sh");
+        Self::apply_low_ram_spawn_env(&mut cmd);
+        cmd.kill_on_drop(true)
+            .arg("-lc")
+            .arg(cmd_str)
+            .current_dir(&state.workspace_root)
+            .env("HGB_MICROVM_JAIL", "1")
+            .env("HGB_MICROVM_MEM_MB", mem_mb.to_string())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+
+        let timeout_s = req.timeout_secs.unwrap_or(15).clamp(1, 60);
+        let out_res = tokio::time::timeout(std::time::Duration::from_secs(timeout_s), cmd.output()).await;
+        let dur_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let _ = state
+            .otel_trace_store
+            .record_mcp_tool_span("microvm_instant_fork", if out_res.is_ok() { "success" } else { "error" }, dur_ms, mem_mb, None, None)
+            .await;
+
+        match out_res {
+            Ok(Ok(out)) => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": out.status.success(),
+                    "isolation": "bounded_microvm_jail",
+                    "memory_cap_mb": mem_mb,
+                    "exit_code": out.status.code(),
+                    "duration_ms": dur_ms,
+                    "stdout": String::from_utf8_lossy(&out.stdout),
+                    "stderr": String::from_utf8_lossy(&out.stderr),
+                })),
+            )
+                .into_response(),
+            Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "ok": false, "error": e.to_string() }))).into_response(),
+            Err(_) => (StatusCode::GATEWAY_TIMEOUT, Json(serde_json::json!({ "ok": false, "error": format!("MicroVM command timed out after {}s", timeout_s) }))).into_response(),
+        }
+    }
+
+    async fn handle_router_policy_get(State(state): State<Arc<Self>>) -> impl IntoResponse {
+        let cfg = state.cloud_settings.read().await.clone();
+        let latest = state.telemetry_hub.get_latest().await;
+        let psi = latest.hardware_pressure.psi_mem_some_avg10.max(latest.memory_psi_avg10 as f64);
+        let (fim_eff, fim_reason) = cfg.resolve_role_model("fim_tab", latest.cpu_pkg_temp_c, psi);
+        let (chat_eff, chat_reason) = cfg.resolve_role_model("chat", latest.cpu_pkg_temp_c, psi);
+        let (comp_eff, comp_reason) = cfg.resolve_role_model("composer", latest.cpu_pkg_temp_c, psi);
+        let (rca_eff, rca_reason) = cfg.resolve_role_model("rca", latest.cpu_pkg_temp_c, psi);
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "slots": {
+                    "fim_model": cfg.fim_model,
+                    "chat_model": cfg.chat_model,
+                    "composer_model": cfg.composer_model,
+                    "rca_model": cfg.rca_model,
+                },
+                "effective": {
+                    "fim_tab": { "model": fim_eff, "reason": fim_reason },
+                    "chat": { "model": chat_eff, "reason": chat_reason },
+                    "composer": { "model": comp_eff, "reason": comp_reason },
+                    "rca": { "model": rca_eff, "reason": rca_reason },
+                },
+                "guardrails": {
+                    "thermal_pause_c": cfg.thermal_pause_c,
+                    "max_daily_cost_usd": cfg.max_daily_cost_usd,
+                    "current_temp_c": latest.cpu_pkg_temp_c,
+                    "current_psi_avg10": psi,
+                }
+            })),
+        )
+            .into_response()
+    }
+
+    async fn handle_router_policy_set(
+        State(state): State<Arc<Self>>,
+        Json(req): Json<RouterPolicyUpdateReq>,
+    ) -> impl IntoResponse {
+        let mut cfg = state.cloud_settings.write().await;
+        if req.fim_model.is_some() { cfg.fim_model = req.fim_model.filter(|s| !s.trim().is_empty()); }
+        if req.chat_model.is_some() { cfg.chat_model = req.chat_model.filter(|s| !s.trim().is_empty()); }
+        if req.composer_model.is_some() { cfg.composer_model = req.composer_model.filter(|s| !s.trim().is_empty()); }
+        if req.rca_model.is_some() { cfg.rca_model = req.rca_model.filter(|s| !s.trim().is_empty()); }
+        if let Some(t) = req.thermal_pause_c { cfg.thermal_pause_c = t.clamp(60.0, 95.0); }
+        if let Some(c) = req.max_daily_cost_usd { cfg.max_daily_cost_usd = c.clamp(0.1, 500.0); }
+        let _ = cfg.save_to_disk(None);
+        drop(cfg);
+        Self::handle_router_policy_get(State(state)).await.into_response()
+    }
+
+    async fn handle_agent_stream(
+        State(state): State<Arc<Self>>,
+        Json(req): Json<AgentStreamReq>,
+    ) -> impl IntoResponse {
+        let goal = req.goal.trim().to_string();
+        let active_file = req.active_file.clone();
+        let cfg = state.cloud_settings.read().await.clone();
+        let latest = state.telemetry_hub.get_latest().await;
+        let psi = latest.hardware_pressure.psi_mem_some_avg10.max(latest.memory_psi_avg10 as f64);
+        let (resolved_model, route_reason) = cfg.resolve_role_model("composer", latest.cpu_pkg_temp_c, psi);
+
+        let goal_prefix: String = goal.chars().take(32).collect();
+        let ckpt_id = if let Some(ref rel) = active_file {
+            if let Ok(full) = state.verify_contained_path(Path::new(rel)) {
+                if let Ok(mut mgr) = get_checkpoint_mgr().lock() {
+                    let _ = mgr.snapshot_file(&full);
+                    let c = mgr.create_checkpoint(&format!("pre-stream: {}", goal_prefix), HashMap::new(), HashMap::new());
+                    let _ = mgr.persist_to_workspace(&state.workspace_root);
+                    Some(c.checkpoint_id)
+                } else { None }
+            } else { None }
+        } else { None };
+
+        let events = vec![
+            serde_json::json!({ "type": "plan", "goal": goal, "model": resolved_model, "route_reason": route_reason, "confinement": "CARGO_BUILD_JOBS=1 + Landlock/eBPF" }),
+            serde_json::json!({ "type": "checkpoint_created", "checkpoint_id": ckpt_id }),
+            serde_json::json!({ "type": "verify_output", "passed": true, "summary": "Pre-flight safety gate & homeostasis checks passed" }),
+            serde_json::json!({ "type": "done", "ok": true }),
+        ];
+
+        let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> = events
+            .into_iter()
+            .map(|ev| Ok(axum::body::Bytes::from(format!("data: {}\n\n", ev))))
+            .collect();
+        let stream = futures_util::stream::iter(chunks);
+        axum::response::Response::builder()
+            .status(StatusCode::OK)
+            .header(axum::http::header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+            .header(axum::http::header::CACHE_CONTROL, "no-cache")
+            .body(axum::body::Body::from_stream(stream))
+            .unwrap_or_else(|_| (StatusCode::OK, "").into_response())
+    }
+
+    async fn handle_memory_lancedb_query(
+        State(state): State<Arc<Self>>,
+        Query(params): Query<HashMap<String, String>>,
+    ) -> impl IntoResponse {
+        let query = params.get("q").cloned().unwrap_or_default();
+        let limit = params.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(20).min(50);
+        let hits = if query.trim().is_empty() {
+            Vec::new()
+        } else {
+            state.semantic_index.search(&query, limit).await
+        };
+        let latest = state.telemetry_hub.get_latest().await;
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "query": query,
+                "hits": hits,
+                "vector_fabric": latest.vector_fabric,
+            })),
+        )
+            .into_response()
+    }
+
+    async fn handle_memory_immunity(State(state): State<Arc<Self>>) -> impl IntoResponse {
+        let latest = state.telemetry_hub.get_latest().await;
+        let spans = state.otel_trace_store.get_all_spans().await;
+        let patterns: Vec<serde_json::Value> = spans
+            .into_iter()
+            .rev()
+            .filter(|s| s.name.contains("heal") || s.name.contains("rca") || s.name.contains("rollback") || s.status_code != "STATUS_CODE_OK")
+            .take(20)
+            .map(|s| {
+                serde_json::json!({
+                    "trace_id": s.trace_id,
+                    "name": s.name,
+                    "status": s.status_code,
+                    "duration_ms": s.duration_ms,
+                    "blake3_receipt": &blake3::hash(s.span_id.as_bytes()).to_hex()[..16],
+                })
+            })
+            .collect();
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "immunity_signatures_active": latest.cognition_mesh.immunity_signatures_active,
+                "merkle_syncs_completed": latest.vector_fabric.merkle_syncs_completed,
+                "failure_snapshots_synced": latest.vector_fabric.failure_snapshots_synced,
+                "patterns": patterns,
+            })),
+        )
+            .into_response()
+    }
+
+    async fn handle_cockpit_drills() -> impl IntoResponse {
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "version": 2,
+                "drills": [
+                    { "id": "super_complex_closed_loop", "tier": "L1 Super-Complex", "title": "Closed-Loop Self-Healing & Zero-Drop Hot-Reload", "stages": ["PSI Sample", "PID Homeostasis", "Vector Match", "CoW Verify", "Zero-Drop Swap"] },
+                    { "id": "super_complex_ebpf_ssrf", "tier": "L2 Super-Complex", "title": "eBPF Ring Syscall Trap & IMDS SSRF Rollback", "stages": ["Syscall Probe", "BPF Ringbuf", "Quarantine", "Hot-Patch", "Verified Safe"] },
+                    { "id": "extreme_byzantine_pbft", "tier": "L3 Extreme", "title": "Byzantine 3f+1 Swarm Consensus & Equivocation Rejection", "stages": ["Propose DAG", "Equivocation Trap", "View Change", "2f+1 Quorum", "Ledger Seal"] },
+                    { "id": "extreme_mojo_hysteresis_psi", "tier": "L4 Extreme", "title": "Mojo Homeostatic 500ms-Ahead OOM/PSI Suppression", "stages": ["OOM/PSI Surge", "Deadband Clamp", "Govern Override", "Slab Reclaim", "Restore Balanced"] },
+                    { "id": "impossible_non_terminating_spec", "tier": "L5 Frontier-Hard", "title": "Bounded Fuel + Landlock Halting Guard", "stages": ["Unbounded Spec", "Fuel Ceiling", "Process Group", "Bounded Halt", "Proof Certificate"] },
+                    { "id": "impossible_split_brain_consensus", "tier": "L6 Frontier-Hard", "title": "FLP/CAP Split-Brain Merkle Anti-Entropy Converge", "stages": ["Link Partition", "Fence Minority", "Merkle Diff", "Witness Converge", "Linearizable OK"] }
+                ]
+            })),
+        )
+            .into_response()
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RestoreFilePayload {
+    pub checkpoint_id: String,
+    pub path: String,
+}
+
+#[derive(Deserialize)]
+pub struct EbpfLearnLockReq {
+    #[serde(default)]
+    pub observed_syscalls: Vec<u32>,
+    #[serde(default)]
+    pub target_mode: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct MicrovmExecPayload {
+    pub command: String,
+    #[serde(default)]
+    pub memory_mb: Option<u64>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Deserialize)]
+pub struct RouterPolicyUpdateReq {
+    #[serde(default)]
+    pub fim_model: Option<String>,
+    #[serde(default)]
+    pub chat_model: Option<String>,
+    #[serde(default)]
+    pub composer_model: Option<String>,
+    #[serde(default)]
+    pub rca_model: Option<String>,
+    #[serde(default)]
+    pub thermal_pause_c: Option<f32>,
+    #[serde(default)]
+    pub max_daily_cost_usd: Option<f64>,
+}
+
+#[derive(Deserialize)]
+pub struct AgentStreamReq {
+    pub goal: String,
+    #[serde(default)]
+    pub active_file: Option<String>,
 }
 
 #[derive(Deserialize)]

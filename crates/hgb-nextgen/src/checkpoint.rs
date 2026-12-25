@@ -80,6 +80,14 @@ pub struct SwarmCheckpoint {
     #[serde(default)]
     pub file_snapshots: HashMap<PathBuf, FileSnapshotState>,
     pub state_hash: String,
+    #[serde(default)]
+    pub trace_id: Option<String>,
+    #[serde(default)]
+    pub hw_temp_c: Option<f32>,
+    #[serde(default)]
+    pub hw_psi_avg10: Option<f32>,
+    #[serde(default)]
+    pub ebpf_mode: Option<String>,
 }
 
 /// Outcome of executing a time-travel rollback
@@ -202,6 +210,10 @@ impl SwarmCheckpointManager {
             memory,
             file_snapshots,
             state_hash,
+            trace_id: None,
+            hw_temp_c: None,
+            hw_psi_avg10: None,
+            ebpf_mode: None,
         };
         const MAX_CHECKPOINTS: usize = 32;
         if self.checkpoints.len() >= MAX_CHECKPOINTS {
@@ -267,6 +279,154 @@ impl SwarmCheckpointManager {
             .ok_or_else(|| HgbError::NotFound("No checkpoints available for rollback".to_string()))?;
 
         self.restore_files_from_checkpoint(&ckpt.checkpoint_id)
+    }
+
+    /// Attach causal telemetry metadata (trace_id, thermal/PSI, eBPF mode) to a checkpoint
+    pub fn annotate_checkpoint(
+        &mut self,
+        checkpoint_id: &str,
+        trace_id: Option<String>,
+        hw_temp_c: Option<f32>,
+        hw_psi_avg10: Option<f32>,
+        ebpf_mode: Option<String>,
+    ) {
+        if let Some(c) = self.checkpoints.iter_mut().find(|c| c.checkpoint_id == checkpoint_id) {
+            if trace_id.is_some() { c.trace_id = trace_id; }
+            if hw_temp_c.is_some() { c.hw_temp_c = hw_temp_c; }
+            if hw_psi_avg10.is_some() { c.hw_psi_avg10 = hw_psi_avg10; }
+            if ebpf_mode.is_some() { c.ebpf_mode = ebpf_mode; }
+        }
+    }
+
+    /// Restore a single file selectively from a checkpoint ID
+    pub fn restore_single_file_from_checkpoint(
+        &self,
+        checkpoint_id: &str,
+        target_path: &Path,
+    ) -> Result<RollbackReport> {
+        let start = Instant::now();
+        let ckpt = self
+            .rollback_to_checkpoint(checkpoint_id)
+            .ok_or_else(|| HgbError::NotFound(format!("Checkpoint '{}' not found", checkpoint_id)))?;
+
+        let snap = ckpt
+            .file_snapshots
+            .iter()
+            .find(|(p, _)| *p == target_path || p.ends_with(target_path))
+            .map(|(p, s)| (p.clone(), s))
+            .ok_or_else(|| {
+                HgbError::NotFound(format!(
+                    "File '{}' not present in checkpoint '{}'",
+                    target_path.display(),
+                    checkpoint_id
+                ))
+            })?;
+
+        let (path, state) = snap;
+        let mut files_restored = Vec::new();
+        let mut files_deleted = Vec::new();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                return Err(HgbError::InvalidInput(format!("Refusing to overwrite symlink: {}", path.display())));
+            }
+        }
+        if state.existed_before {
+            if let Some(ref content) = state.original_content {
+                if let Some(parent) = path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let mut file = File::create(&path)?;
+                file.write_all(content)?;
+                files_restored.push(path);
+            }
+        } else if path.exists() {
+            let _ = fs::remove_file(&path);
+            files_deleted.push(path);
+        }
+
+        Ok(RollbackReport {
+            checkpoint_id: checkpoint_id.to_string(),
+            files_restored,
+            files_deleted,
+            duration_ms: start.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// Persist checkpoints using BLAKE3 content-addressed blobs under `<workspace>/.hgb/checkpoints/`
+    /// (bounded to 32 manifests / 50 MB total to protect 8GB hosts and USB disks).
+    pub fn persist_to_workspace(&self, workspace_root: &Path) -> Result<()> {
+        let dir = workspace_root.join(".hgb").join("checkpoints");
+        let blobs_dir = dir.join("blobs");
+        fs::create_dir_all(&blobs_dir)?;
+
+        let mut manifests = Vec::new();
+        let mut total_bytes: usize = 0;
+        const MAX_TOTAL_BYTES: usize = 50 * 1024 * 1024;
+
+        for ckpt in &self.checkpoints {
+            let mut stripped_snaps = HashMap::new();
+            for (path, snap) in &ckpt.file_snapshots {
+                if let Some(ref content) = snap.original_content {
+                    if total_bytes.saturating_add(content.len()) <= MAX_TOTAL_BYTES {
+                        let blob_path = blobs_dir.join(&snap.hash);
+                        if !blob_path.exists() {
+                            let _ = fs::write(&blob_path, content);
+                        }
+                        total_bytes = total_bytes.saturating_add(content.len());
+                    }
+                }
+                stripped_snaps.insert(
+                    path.clone(),
+                    FileSnapshotState {
+                        path: snap.path.clone(),
+                        hash: snap.hash.clone(),
+                        original_content: None,
+                        existed_before: snap.existed_before,
+                    },
+                );
+            }
+            let mut manifest = ckpt.clone();
+            manifest.file_snapshots = stripped_snaps;
+            manifests.push(manifest);
+        }
+
+        let index_path = dir.join("index.json");
+        let tmp_path = dir.join("index.json.tmp");
+        let json = serde_json::to_string_pretty(&manifests)
+            .map_err(|e| HgbError::InvalidInput(format!("Checkpoint serialize error: {}", e)))?;
+        fs::write(&tmp_path, json)?;
+        fs::rename(&tmp_path, &index_path)?;
+        Ok(())
+    }
+
+    /// Hydrate persisted checkpoints from `<workspace>/.hgb/checkpoints/` on startup
+    pub fn load_from_workspace(&mut self, workspace_root: &Path) -> usize {
+        let dir = workspace_root.join(".hgb").join("checkpoints");
+        let index_path = dir.join("index.json");
+        let blobs_dir = dir.join("blobs");
+        let Ok(raw) = fs::read_to_string(&index_path) else {
+            return 0;
+        };
+        let Ok(mut manifests) = serde_json::from_str::<Vec<SwarmCheckpoint>>(&raw) else {
+            return 0;
+        };
+        let mut loaded = 0usize;
+        for ckpt in &mut manifests {
+            if self.checkpoints.iter().any(|c| c.checkpoint_id == ckpt.checkpoint_id) {
+                continue;
+            }
+            for snap in ckpt.file_snapshots.values_mut() {
+                if snap.existed_before && snap.original_content.is_none() && snap.hash != "non_existent" {
+                    let blob_path = blobs_dir.join(&snap.hash);
+                    if let Ok(bytes) = fs::read(&blob_path) {
+                        snap.original_content = Some(bytes);
+                    }
+                }
+            }
+            self.checkpoints.push(ckpt.clone());
+            loaded += 1;
+        }
+        loaded
     }
 
     pub fn checkpoints_count(&self) -> usize {

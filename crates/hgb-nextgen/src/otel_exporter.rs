@@ -106,6 +106,23 @@ impl OtelTraceStore {
         queue.push_back(span);
     }
 
+    /// Record a trace span stamped with causal hardware pressure & eBPF safety counters
+    pub async fn record_span_with_hw(
+        &self,
+        mut span: OtelTraceSpan,
+        cpu_temp_c: f64,
+        psi_mem_some_avg10: f64,
+        ram_available_mb: u64,
+        ebpf_events_in_window: u64,
+    ) -> OtelTraceSpan {
+        span.attributes.insert("hw.cpu_temp_c".into(), serde_json::json!(cpu_temp_c));
+        span.attributes.insert("hw.psi_mem_some_avg10".into(), serde_json::json!(psi_mem_some_avg10));
+        span.attributes.insert("hw.ram_available_mb".into(), serde_json::json!(ram_available_mb));
+        span.attributes.insert("ebpf.events_in_window".into(), serde_json::json!(ebpf_events_in_window));
+        self.record_span(span.clone()).await;
+        span
+    }
+
     /// Convenience helper: record an MCP tool invocation trace span
     pub async fn record_mcp_tool_span(
         &self,

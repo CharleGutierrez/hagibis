@@ -1,6 +1,6 @@
 // 🪽 Hagibis Sovereign PWA Studio Service Worker (Resilient Per-Asset Precache & Offline Fallbacks)
-const CACHE_NAME = 'hgb-pwa-v18';
-const CDN_CACHE_NAME = 'hgb-pwa-cdn-v18';
+const CACHE_NAME = 'hgb-pwa-v19';
+const CDN_CACHE_NAME = 'hgb-pwa-cdn-v19';
 const MAX_CACHE_ENTRIES = 160;
 const MAX_SHELL_CACHE_ENTRIES = 120;
 
@@ -28,9 +28,9 @@ async function trimCache(cacheName, maxEntries) {
     try {
         const cache = await caches.open(cacheName);
         const keys = await cache.keys();
-        if (keys.length > maxEntries) {
-            await cache.delete(keys[0]);
-            await trimCache(cacheName, maxEntries);
+        const excess = keys.length - maxEntries;
+        if (excess > 0) {
+            await Promise.all(keys.slice(0, excess).map((k) => cache.delete(k)));
         }
     } catch (_) {}
 }
@@ -122,7 +122,7 @@ self.addEventListener('fetch', (event) => {
         url.hostname.includes('cdnjs.cloudflare.com') ||
         url.hostname.includes('cdn.jsdelivr.net') ||
         url.hostname.includes('cdn.jsdelivr');
-    const isWasmKernel = url.pathname === '/hgb_kernel.wasm';
+    const isWasmKernel = url.pathname === '/hgb_kernel.wasm' || url.pathname.startsWith('/hgb_kernel/');
 
     // Strategy A: Resilient Cache-First for optional CDN assets (offline fallback if unreachable)
     if (isCdnAsset) {

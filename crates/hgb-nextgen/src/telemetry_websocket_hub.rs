@@ -2442,6 +2442,19 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
       </div>
     </div>
 
+    <div class="card" id="panel-mobile-ops" style="grid-column: 1 / -1;">
+      <div class="card-title"><span>Mobile / Tablet Sovereign Ops &amp; Agent Approval Deck</span><span id="mobile-ops-status" class="badge">READY</span></div>
+      <div class="controls-row">
+        <button type="button" class="btn-ok" onclick="mobileOpsApproveTool(true)" aria-label="Approve Pending Agent Tool">Approve Pending Tool</button>
+        <button type="button" class="btn-danger" onclick="mobileOpsApproveTool(false)" aria-label="Deny Pending Agent Tool">Deny Pending Tool</button>
+        <button type="button" class="btn-warn" onclick="sendControl({action:'ebpf_quarantine_rollback'})" aria-label="Emergency Quarantine Rollback">Emergency Rollback</button>
+        <button type="button" class="btn-accent" onclick="mobileOpsDumpFlightRecorder()" aria-label="Dump Flight Recorder">Flight Recorder Dump</button>
+        <label style="font-size:11px; color:var(--muted); display:flex; align-items:center; gap:4px; margin-left:auto;">
+          <input id="pwa-auto-orbit-cb" type="checkbox" onchange="togglePwaAutoOrbit()"> Auto-Orbit 3D
+        </label>
+      </div>
+    </div>
+
     <div class="card" id="panel-process-animator" style="grid-column: 1 / -1;">
       <div class="card-title"><span>Complex-to-Frontier-Hard Process Animator</span><span id="proc-complexity-badge" class="badge">L1 Super-Complex</span></div>
       <div class="form-row">
@@ -2492,12 +2505,22 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
     function consumeAndCleanUrlToken() {
       try {
         const params = new URLSearchParams(window.location.search);
-        const urlToken = params.get('token');
+        let urlToken = params.get('token');
+        let cleanHash = window.location.hash || '';
+        let hashChanged = false;
+        if (!urlToken && cleanHash.includes('hgb_token=')) {
+          const hp = new URLSearchParams(cleanHash.replace(/^#/, ''));
+          urlToken = hp.get('hgb_token');
+          hp.delete('hgb_token');
+          const rem = hp.toString();
+          cleanHash = rem ? '#' + rem : '';
+          hashChanged = true;
+        }
         if (urlToken) {
           sessionStorage.setItem('hgb_token', urlToken);
           params.delete('token');
           const rest = params.toString();
-          const cleanUrl = window.location.pathname + (rest ? '?' + rest : '') + (window.location.hash || '');
+          const cleanUrl = window.location.pathname + (rest ? '?' + rest : '') + (hashChanged ? cleanHash : (window.location.hash || ''));
           if (window.history && typeof window.history.replaceState === 'function') {
             window.history.replaceState({}, document.title, cleanUrl);
           }
@@ -2797,6 +2820,35 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
       sendControl({ action: 'apply_ebpf_policy', mode });
     }
 
+    async function mobileOpsApproveTool(approve) {
+      try {
+        const token = getAuthToken();
+        const headers = { 'Content-Type': 'application/json' };
+        if (token) { headers['Authorization'] = 'Bearer ' + token; headers['x-hgb-token'] = token; }
+        await fetch('/api/agent/approve_tool', { method: 'POST', headers, body: JSON.stringify({ approve: Boolean(approve) }) });
+        const b = document.getElementById('mobile-ops-status');
+        if (b) b.textContent = approve ? 'APPROVED' : 'DENIED';
+        appendLog(`[MOBILE OPS] Tool ${approve ? 'approved' : 'denied'}`, approve ? '#10b981' : '#ef4444');
+      } catch (e) { appendLog(`[MOBILE OPS ERR] ${e}`, '#ef4444'); }
+    }
+
+    async function mobileOpsDumpFlightRecorder() {
+      try {
+        const token = getAuthToken();
+        const headers = { 'Content-Type': 'application/json' };
+        if (token) { headers['Authorization'] = 'Bearer ' + token; headers['x-hgb-token'] = token; }
+        const res = await fetch('/api/homeostasis/flight_recorder', { method: 'POST', headers, body: '{}' });
+        const j = await res.json();
+        appendLog(`[FLIGHT RECORDER] Saved ${j.path || 'bundle'} (${j.bytes || 0} B)`, '#f59e0b');
+      } catch (e) { appendLog(`[FLIGHT ERR] ${e}`, '#ef4444'); }
+    }
+
+    function togglePwaAutoOrbit() {
+      const cb = document.getElementById('pwa-auto-orbit-cb');
+      autoOrbit3d = Boolean(cb && cb.checked);
+      if (autoOrbit3d) schedule3dFrame();
+    }
+
     const PROCESS_PIPELINES = {
       super_complex_closed_loop: { tier: 'L1 Super-Complex', stages: [
         { name: 'PSI Sample', desc: 'Collect live OTel hardware + PSI avg10 sample', control: { action: 'inject_chaos', kind: 'latency_spike', intensity: 0.45 } },
@@ -3022,7 +3074,16 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
       const ebpfSub = document.getElementById('ebpf-sub');
       if (ebpfSub) ebpfSub.textContent = `IMDS Blocks: ${es.connect4_imds_blocks || 0} | 100ms Preempt: ${es.homeostatic_100ms_preemptions || 0}`;
       const pidBadge = document.getElementById('pid-status-badge');
-      if (pidBadge) pidBadge.textContent = ng.is_mojo_accelerated ? 'Mojo Active' : 'PID Ready';
+      if (pidBadge) pidBadge.textContent = ng.is_mojo_accelerated ? 'Mojo Active' : 'Rust PID';
+      const syncRange = (id, val) => {
+        const el = document.getElementById(id);
+        if (el && document.activeElement !== el && typeof val === 'number' && !Number.isNaN(val)) el.value = String(val);
+      };
+      syncRange('pid-lower', hystLow);
+      syncRange('pid-upper', hystUp);
+      syncRange('pid-damping', ph.damping_gain ?? 1.0);
+      syncRange('pid-lead', ph.lead_time_ms || 500);
+      syncPidLabels();
       renderMeshNodesTable(data.cluster_mesh_nodes || []);
       renderSandboxFsm(es.enforce_mode || 'EnforceEperm', data.consolidation_status || 'idle');
 
@@ -3068,7 +3129,9 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
         hystLower: Math.max(0, Math.min(1, hystLow)),
       });
       if (historySeries.length > 64) historySeries.shift();
+      cached3dGraph = null;
       drawTimeSeries();
+      draw3dFrame(performance.now());
     }
 
     function buildMeshEntities() {
@@ -3196,10 +3259,13 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
     }
 
     let last3dDrawMs = 0;
+    let cached3dGraph = null;
     const reducedMotionQuery = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+    const initialDevMem = (typeof navigator !== 'undefined' && navigator.deviceMemory) ? Number(navigator.deviceMemory) : 8;
+    let autoOrbit3d = initialDevMem > 8;
     function schedule3dFrame() {
       if (document.hidden || (reducedMotionQuery && reducedMotionQuery.matches)) return;
-      requestAnimationFrame(draw3dFrame);
+      if (autoOrbit3d || isDragging) requestAnimationFrame(draw3dFrame);
     }
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) schedule3dFrame();
@@ -3212,7 +3278,7 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
       const curTemp = Number(latestPacket?.cpu_pkg_temp_c || 0);
       const minFrameMs = (devMem <= 8 || curTemp >= 78) ? 100 : 33;
       if (now - last3dDrawMs < minFrameMs) {
-        requestAnimationFrame(draw3dFrame);
+        if (autoOrbit3d || isDragging) requestAnimationFrame(draw3dFrame);
         return;
       }
       last3dDrawMs = now;
@@ -3224,7 +3290,8 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
       const w = canvas3d.width || 640, h = canvas3d.height || 340;
       ctx3d.clearRect(0, 0, w, h);
 
-      const { nodes, edges } = buildMeshEntities();
+      const { nodes, edges } = cached3dGraph || buildMeshEntities();
+      cached3dGraph = { nodes, edges };
       const map = {};
       projectedNodes = nodes.map(n => {
         const p = projectPoint(n.x, n.y, n.z, w, h);

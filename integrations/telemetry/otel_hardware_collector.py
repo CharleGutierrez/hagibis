@@ -1715,7 +1715,7 @@ class OtelHardwareCollector:
 
     def push_sample_to_ide(
         self,
-        ide_base_url: str = "http://127.0.0.1:8788",
+        ide_base_url: str = "",
         *,
         include_hgbd: bool = True,
         push_otlp_traces: bool = True,
@@ -1725,7 +1725,8 @@ class OtelHardwareCollector:
         ebpf_status: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Pushes live HW + OTLP + eBPF telemetry directly into the Hagibis Visual IDE."""
-        clean_url = (ide_base_url or "").strip().rstrip("/")
+        resolved_base = (ide_base_url or os.environ.get("HGB_IDE_URL") or "http://127.0.0.1:4173").strip()
+        clean_url = resolved_base.rstrip("/")
         try:
             from integrations.security_sandbox_guard import validate_outbound_url
 
@@ -2495,15 +2496,16 @@ class LockFreeMetricsRing:
 
 
 def push_ide_telemetry_once(
-    ide_base_url: str = "http://127.0.0.1:8788",
+    ide_base_url: str = "",
     *,
     include_hgbd: bool = True,
     push_otlp_traces: bool = True,
     bearer_token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Module helper pushing one live HW + eBPF + OTLP sample to `VisualIdeServer`."""
+    target_url = ide_base_url or os.environ.get("HGB_IDE_URL", "http://127.0.0.1:4173")
     return _get_default_collector().push_sample_to_ide(
-        ide_base_url=ide_base_url,
+        ide_base_url=target_url,
         include_hgbd=include_hgbd,
         push_otlp_traces=push_otlp_traces,
         bearer_token=bearer_token,
@@ -2514,7 +2516,7 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description="Hagibis Real-Time OTel Hardware Collector")
-    parser.add_argument("--push-ide", type=str, default="", help="IDE base URL (e.g. http://127.0.0.1:8788)")
+    parser.add_argument("--push-ide", type=str, default="", help="IDE base URL (e.g. http://127.0.0.1:4173)")
     parser.add_argument("--no-hgbd", action="store_true", help="Skip hgbd daemon HTTP probe")
     parser.add_argument("--json", action="store_true", help="Print JSON telemetry output")
     args = parser.parse_args()

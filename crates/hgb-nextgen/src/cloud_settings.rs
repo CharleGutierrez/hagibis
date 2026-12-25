@@ -67,7 +67,23 @@ pub struct CloudSettings {
     #[serde(default)]
     pub local_openai_api_key: Option<String>,
     pub ollama_base_url: Option<String>,
+    /// Role-Based Model Slots (Hardware-Aware Tiered AI Router)
+    #[serde(default)]
+    pub fim_model: Option<String>,
+    #[serde(default)]
+    pub chat_model: Option<String>,
+    #[serde(default)]
+    pub composer_model: Option<String>,
+    #[serde(default)]
+    pub rca_model: Option<String>,
+    #[serde(default = "default_thermal_pause_c")]
+    pub thermal_pause_c: f32,
+    #[serde(default = "default_max_daily_cost_usd")]
+    pub max_daily_cost_usd: f64,
 }
+
+fn default_thermal_pause_c() -> f32 { 78.0 }
+fn default_max_daily_cost_usd() -> f64 { 5.0 }
 
 fn default_xai_url() -> Option<String> { Some("https://api.x.ai/v1".to_string()) }
 fn default_mistral_url() -> Option<String> { Some("https://api.mistral.ai/v1".to_string()) }
@@ -118,6 +134,12 @@ impl Default for CloudSettings {
                 .ok()
                 .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
                 .or_else(|| Some("http://127.0.0.1:11434".to_string())),
+            fim_model: Some("qwen2.5-coder:1.5b".to_string()),
+            chat_model: None,
+            composer_model: None,
+            rca_model: None,
+            thermal_pause_c: default_thermal_pause_c(),
+            max_daily_cost_usd: default_max_daily_cost_usd(),
         }
     }
 }
@@ -166,6 +188,18 @@ pub struct CloudSettingsMasked {
     pub codex_configured: bool,
     pub copilot_configured: bool,
     pub ollama_base_url: Option<String>,
+    #[serde(default)]
+    pub fim_model: Option<String>,
+    #[serde(default)]
+    pub chat_model: Option<String>,
+    #[serde(default)]
+    pub composer_model: Option<String>,
+    #[serde(default)]
+    pub rca_model: Option<String>,
+    #[serde(default = "default_thermal_pause_c")]
+    pub thermal_pause_c: f32,
+    #[serde(default = "default_max_daily_cost_usd")]
+    pub max_daily_cost_usd: f64,
 }
 
 fn mask_key(key: Option<&String>) -> Option<String> {
@@ -424,7 +458,49 @@ impl CloudSettings {
             codex_configured: Self::is_codex_authenticated(),
             copilot_configured: Self::is_copilot_authenticated(),
             ollama_base_url: self.ollama_base_url.clone(),
+            fim_model: self.fim_model.clone(),
+            chat_model: self.chat_model.clone(),
+            composer_model: self.composer_model.clone(),
+            rca_model: self.rca_model.clone(),
+            thermal_pause_c: self.thermal_pause_c,
+            max_daily_cost_usd: self.max_daily_cost_usd,
         }
+    }
+
+    /// Resolve effective model for a task role (`fim_tab`, `inline_k`, `chat`, `composer`, `rca`, `commit_msg`)
+    /// accounting for live CPU thermal / memory PSI pressure.
+    pub fn resolve_role_model(&self, role: &str, cpu_temp_c: f32, psi_mem: f64) -> (String, &'static str) {
+        let thermal_hot = cpu_temp_c >= self.thermal_pause_c || psi_mem >= 10.0;
+        let pick = match role {
+            "fim_tab" | "inline_k" | "commit_msg" => self
+                .fim_model
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&self.active_model),
+            "composer" => self
+                .composer_model
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&self.active_model),
+            "rca" => self
+                .rca_model
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&self.active_model),
+            _ => self
+                .chat_model
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&self.active_model),
+        };
+        if thermal_hot && self.active_provider == "ollama" {
+            // Under thermal/PSI pressure, prefer lightweight local model or configured frontier fallback
+            if self.gemini_api_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false) {
+                return ("gemini-2.5-flash".to_string(), "thermal_cloud_offload");
+            }
+            return ("qwen2.5:0.5b".to_string(), "thermal_lightweight_clamp");
+        }
+        (pick.to_string(), "role_policy")
     }
 
     async fn dispatch_openai_compatible(

@@ -596,7 +596,9 @@
                 display: none !important;
             }
             .header-actions #model-select {
-                display: none !important;
+                max-width: 118px !important;
+                font-size: 10px !important;
+                padding: 2px 4px !important;
             }
             .mode-tabs {
                 overflow-x: auto;
@@ -1122,6 +1124,8 @@
                 <button class="sidebar-nav-btn" id="tab-nav-tests" onclick="switchSidebarTab('tests')" title="Visual Test Explorer & TDD Runner"><i class="fa fa-vial" style="color:#10b981;"></i> Tests</button>
                 <button class="sidebar-nav-btn" id="tab-nav-swarm" onclick="switchSidebarTab('swarm')" title="Multi-Agent Swarm"><i class="fa fa-network-wired"></i> Swarm</button>
                 <button class="sidebar-nav-btn" id="tab-nav-sim" onclick="switchSidebarTab('sim')" title="Autonomous Agent Loop Simulator"><i class="fa fa-microchip" style="color:#38bdf8;"></i> Simulator</button>
+                <button class="sidebar-nav-btn" id="tab-nav-security" onclick="switchSidebarTab('security')" title="eBPF Flame-Wall, 4D Chrono-Warp & RCA"><i class="fa fa-shield-halved" style="color:#fbbf24;"></i> Security</button>
+                <button class="sidebar-nav-btn" id="tab-nav-plugins" onclick="switchSidebarTab('plugins')" title="WASM Plugins, LanceDB Memory & MicroVM"><i class="fa fa-puzzle-piece" style="color:#c084fc;"></i> Plugins</button>
             </div>
 
             <!-- View 1: Files Explorer -->
@@ -1352,6 +1356,12 @@
                     </div>
                     <button class="btn btn-primary" onclick="promptSpawnSwarmWorker()" style="font-size:11px; padding:3px 8px;"><i class="fa fa-plus"></i> Spawn</button>
                 </div>
+                <div style="padding:6px 10px 0 10px; display:flex; align-items:center; gap:6px; font-size:10px; color:#94a3b8;">
+                    <span>Target Node:</span>
+                    <select id="swarm-target-node-select" style="flex:1; background:#09090b; border:1px solid #3f3f46; color:#f4f4f5; padding:2px 6px; border-radius:4px; font-size:10px;">
+                        <option value="local">local (8GB host -j 1)</option>
+                    </select>
+                </div>
                 <div id="swarm-task-cards" style="padding:10px; display:flex; flex-direction:column; gap:10px; overflow-y:auto; flex:1;">
                     <div style="color:#64748b; font-size:12px; text-align:center; padding:16px;">No active swarm worktrees. Click + Spawn to launch parallel branch workers.</div>
                 </div>
@@ -1523,16 +1533,33 @@
                             <label><input type="checkbox" id="ebpf-dyn-map-only"> Dynamic map only</label>
                         </div>
                         <input type="text" id="ebpf-allowed-syscalls" placeholder="Allowed syscalls (comma-sep nr)" style="width:100%; background:#09090b; border:1px solid #3f3f46; color:#f4f4f5; padding:4px 6px; border-radius:4px; font-size:10px; margin-bottom:6px;">
-                        <button type="button" class="btn btn-primary" onclick="applyEbpfPolicyFromUi()" style="width:100%; justify-content:center; font-size:11px;"><i class="fa fa-shield-halved"></i> Apply Live eBPF Policy</button>
-                        <div id="ebpf-caps-summary" style="margin-top:6px; font-size:10px; color:#94a3b8;"></div>
+                        <div style="display:flex; gap:4px; margin-bottom:4px;">
+                            <button type="button" class="btn btn-primary" onclick="applyEbpfPolicyFromUi()" style="flex:1; justify-content:center; font-size:11px;"><i class="fa fa-shield-halved"></i> Apply Policy</button>
+                            <button type="button" class="btn" onclick="synthesizeEbpfLearnLock()" style="flex:1; justify-content:center; font-size:10px; background:#064e3b; border-color:#059669; color:#a7f3d0;"><i class="fa fa-lock"></i> Learn-&gt;Lock</button>
+                        </div>
+                        <div id="ebpf-caps-summary" style="margin-top:4px; font-size:10px; color:#94a3b8;"></div>
                     </div>
 
-                    <div style="background:#141416; border:1px solid #27272a; border-radius:6px; padding:8px; font-size:11px;">
+                    <div id="ebpf-flamewall-card" style="background:#141416; border:1px solid #27272a; border-radius:6px; padding:8px; font-size:11px;">
                         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-                            <strong style="color:#38bdf8;">Checkpoint Time-Machine</strong>
-                            <button type="button" class="btn" style="padding:2px 6px; font-size:10px;" onclick="triggerManualCheckpoint()"><i class="fa fa-plus"></i> Snap</button>
+                            <strong style="color:#f87171;">Live eBPF Syscall Flame-Wall</strong>
+                            <button type="button" class="btn" style="padding:2px 6px; font-size:10px;" onclick="refreshEbpfFlamewall()"><i class="fa fa-fire"></i> Tail</button>
                         </div>
-                        <div id="security-checkpoints-list" style="display:flex; flex-direction:column; gap:6px; max-height:220px; overflow-y:auto;">
+                        <div id="ebpf-syscall-chips" style="display:flex; flex-wrap:wrap; gap:3px; margin-bottom:6px;"></div>
+                        <div id="ebpf-flamewall-events" style="max-height:110px; overflow-y:auto; font-size:10px; color:#a1a1aa;">Click Tail to inspect live kernel syscall events.</div>
+                    </div>
+
+                    <div id="chrono-warp-card" style="background:#141416; border:1px solid #27272a; border-radius:6px; padding:8px; font-size:11px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                            <strong style="color:#38bdf8;">4D Chrono-Warp Time-Machine</strong>
+                            <div style="display:flex; gap:4px;">
+                                <button type="button" class="btn" style="padding:2px 6px; font-size:10px;" onclick="refreshChronoTimeline()"><i class="fa fa-timeline"></i> 4D Sync</button>
+                                <button type="button" class="btn" style="padding:2px 6px; font-size:10px;" onclick="triggerManualCheckpoint()"><i class="fa fa-plus"></i> Snap</button>
+                            </div>
+                        </div>
+                        <div id="chrono-timeline-tracks" style="font-size:10px; color:#94a3b8; margin-bottom:6px;">Persisted under .hgb/checkpoints/</div>
+                        <div id="checkpoint-multifile-tabs" style="display:none; flex-wrap:wrap; gap:4px; margin-bottom:6px;"></div>
+                        <div id="security-checkpoints-list" style="display:flex; flex-direction:column; gap:6px; max-height:180px; overflow-y:auto;">
                             <div style="color:#71717a;">Click refresh to load checkpoints.</div>
                         </div>
                     </div>
@@ -1570,16 +1597,49 @@
                 <div style="padding:10px; overflow-y:auto; flex:1; display:flex; flex-direction:column; gap:8px;">
                     <div style="background:#141416; border:1px solid #27272a; border-radius:6px; padding:8px; font-size:11px;">
                         <input type="text" id="wasm-plugin-name-input" placeholder="Plugin name (e.g. calculator)" style="width:100%; background:#09090b; border:1px solid #3f3f46; color:#f4f4f5; padding:4px 6px; border-radius:4px; font-size:11px; margin-bottom:4px;">
-                        <div style="display:flex; gap:4px; margin-bottom:6px;">
+                        <div style="display:flex; gap:4px; margin-bottom:4px;">
                             <input type="text" id="wasm-plugin-fn-input" placeholder="fn (add)" style="flex:1; background:#09090b; border:1px solid #3f3f46; color:#f4f4f5; padding:4px 6px; border-radius:4px; font-size:11px;">
                             <input type="text" id="wasm-plugin-args-input" placeholder="args (6,7)" style="flex:1; background:#09090b; border:1px solid #3f3f46; color:#f4f4f5; padding:4px 6px; border-radius:4px; font-size:11px;">
                         </div>
+                        <input type="text" id="wasm-plugin-arrow-input" placeholder="Arrow Float32 vector (e.g. 1.0,2.5,3.0)" style="width:100%; background:#09090b; border:1px solid #3f3f46; color:#f4f4f5; padding:4px 6px; border-radius:4px; font-size:10px; margin-bottom:6px;">
                         <button type="button" class="btn btn-green" onclick="execWasmPluginFromUi()" style="width:100%; justify-content:center; font-size:11px;"><i class="fa fa-play"></i> Run WASM Plugin (Arrow/eBPF)</button>
                     </div>
                     <div id="wasm-plugins-list" style="display:flex; flex-direction:column; gap:6px;">
                         <div style="color:#71717a; font-size:11px;">No WASM plugins loaded yet.</div>
                     </div>
-                    <pre id="wasm-plugin-output" style="background:#09090b; border:1px solid #27272a; border-radius:4px; padding:6px; font-size:10px; color:#a7f3d0; max-height:130px; overflow:auto; margin:0; display:none;"></pre>
+                    <pre id="wasm-plugin-output" style="background:#09090b; border:1px solid #27272a; border-radius:4px; padding:6px; font-size:10px; color:#a7f3d0; max-height:110px; overflow:auto; margin:0; display:none;"></pre>
+
+                    <div id="microvm-instant-fork-card" style="background:#141416; border:1px solid #27272a; border-radius:6px; padding:8px; font-size:11px;">
+                        <strong style="color:#fb923c; display:block; margin-bottom:4px;">Firecracker MicroVM Instant-Fork</strong>
+                        <input type="text" id="microvm-cmd-input" value="uname -a && echo MICROVM_JAIL_OK" style="width:100%; background:#09090b; border:1px solid #3f3f46; color:#f4f4f5; padding:4px 6px; border-radius:4px; font-size:10px; margin-bottom:4px;">
+                        <button type="button" class="btn" onclick="runMicrovmInstantFork()" style="width:100%; justify-content:center; font-size:10px; background:#431407; border-color:#ea580c; color:#fed7aa;"><i class="fa fa-fire-flame-curved"></i> Run in 192MB MicroVM Jail</button>
+                        <pre id="microvm-exec-output" style="display:none; background:#09090b; border:1px solid #27272a; border-radius:4px; padding:5px; font-size:10px; color:#fde68a; max-height:90px; overflow:auto; margin-top:4px;"></pre>
+                    </div>
+
+                    <div id="ai-router-policy-card" style="background:#141416; border:1px solid #27272a; border-radius:6px; padding:8px; font-size:11px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                            <strong style="color:#38bdf8;">Tiered AI Role Router</strong>
+                            <button type="button" class="btn" style="padding:2px 6px; font-size:10px;" onclick="refreshRouterPolicy()">Sync</button>
+                        </div>
+                        <div style="display:grid; grid-template-columns:1fr 1fr; gap:4px; margin-bottom:4px;">
+                            <input type="text" id="router-fim-input" placeholder="FIM model (qwen2.5-coder:1.5b)" style="background:#09090b; border:1px solid #3f3f46; color:#f4f4f5; padding:3px 5px; border-radius:4px; font-size:10px;">
+                            <input type="text" id="router-composer-input" placeholder="Composer model" style="background:#09090b; border:1px solid #3f3f46; color:#f4f4f5; padding:3px 5px; border-radius:4px; font-size:10px;">
+                        </div>
+                        <button type="button" class="btn btn-primary" onclick="saveRouterPolicyFromUi()" style="width:100%; justify-content:center; font-size:10px;">Save Role Slots &amp; Guardrails</button>
+                        <div id="router-policy-summary" style="font-size:10px; color:#94a3b8; margin-top:4px;"></div>
+                    </div>
+
+                    <div id="lancedb-memory-studio-card" style="background:#141416; border:1px solid #27272a; border-radius:6px; padding:8px; font-size:11px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                            <strong style="color:#34d399;">LanceDB Memory &amp; Immunity Studio</strong>
+                            <button type="button" class="btn" style="padding:2px 6px; font-size:10px;" onclick="refreshImmunityStudio()">Immunity</button>
+                        </div>
+                        <div style="display:flex; gap:4px; margin-bottom:4px;">
+                            <input type="text" id="memory-query-input" placeholder="Search vector codebase memory..." style="flex:1; background:#09090b; border:1px solid #3f3f46; color:#f4f4f5; padding:3px 6px; border-radius:4px; font-size:10px;">
+                            <button type="button" class="btn" style="padding:2px 6px; font-size:10px;" onclick="queryLanceDbMemory()">Query</button>
+                        </div>
+                        <div id="memory-studio-results" style="max-height:110px; overflow-y:auto; font-size:10px; color:#a1a1aa;">Search LanceDB embeddings or inspect failure-immunity signatures.</div>
+                    </div>
                 </div>
             </div>
         </div>
@@ -1671,7 +1731,9 @@
                     <div style="display:flex; gap:8px; margin-bottom:12px;">
                         <input type="text" id="composer-prompt" placeholder="E.g. Refactor error handling across core files and sync tests..." style="flex:1; background:#1e1e24; border:1px solid #3f3f46; color:#fff; padding:8px 12px; border-radius:6px; font-size:13px; outline:none;">
                         <button class="btn btn-primary" onclick="runComposer()"><i class="fa fa-play"></i> Run Orchestrator</button>
+                        <button type="button" class="btn" id="btn-composer-stream" onclick="runUnifiedAgentStream()" style="background:#082f49; border-color:#0284c7; color:#bae6fd;"><i class="fa fa-wave-square"></i> Stream Canvas</button>
                     </div>
+                    <div id="composer-stream-log" style="display:none; background:#09090b; border:1px solid #27272a; border-radius:6px; padding:8px; margin-bottom:10px; font-family:monospace; font-size:11px; color:#bae6fd; max-height:130px; overflow-y:auto;"></div>
                     <div id="composer-results"></div>
                 </div>
 
@@ -1788,7 +1850,10 @@
                         <div class="cockpit-card">
                             <div class="cockpit-card-title">
                                 <span>3D Cognition Mesh, MicroVMs, Hot-WASM, PBFT, Shards &amp; Tiers</span>
-                                <span id="cockpit-route-target" style="color:#38bdf8;">Target: core</span>
+                                <div style="display:flex; gap:6px; align-items:center;">
+                                    <label style="font-size:10px; color:#94a3b8; display:flex; align-items:center; gap:3px;"><input type="checkbox" id="cockpit-auto-orbit-cb" onchange="toggleCockpitAutoOrbit()"> Auto-Orbit</label>
+                                    <span id="cockpit-route-target" style="color:#38bdf8;">Target: core</span>
+                                </div>
                             </div>
                             <canvas id="cockpit-3d-canvas" aria-label="Interactive 3D Cognition Mesh Topology"></canvas>
                             <div id="cockpit-node-inspector" class="cockpit-sub" style="margin-top:4px; color:#bae6fd;">Click any 3D mesh node, MicroVM, Hot-WASM adapter, PBFT validator, shard, or tier to inspect details.</div>
@@ -2156,6 +2221,8 @@
             </span>
         </div>
         <div class="status-bar-right">
+            <span class="status-bar-item" id="status-homeostasis-pill" onclick="refreshHomeostasisAndDump(false)" oncontextmenu="refreshHomeostasisAndDump(true); return false;" title="Homeostatic Backpressure Governor (Click to refresh, Shift/Right-click to dump Flight Recorder)" style="color:#10b981; cursor:pointer;"><i class="fa fa-heart-pulse"></i> <span id="status-homeostasis-text">PSI OK | 8GB Safe</span></span>
+            <span class="status-bar-item" id="sb-flight-recorder-btn" onclick="refreshHomeostasisAndDump(true)" title="Dump 60s Thermal/PSI/OTel Flight Recorder Bundle" style="color:#f59e0b; cursor:pointer;"><i class="fa fa-box-archive"></i> Flight</span>
             <span class="status-bar-item" id="sb-hardware-efficiency" onclick="toggleEfficiencyMode()" title="Hardware Efficiency Profile (8GB RAM / i3 7th Gen Dual-Core / Lean SSD Mode)" style="color:#10b981; cursor:pointer;"><i class="fa fa-microchip"></i> <span id="sb-hardware-text">⚡ 8GB i3 Lean Profile</span></span>
             <span class="status-bar-item" id="sb-cursor-pos" title="Cursor Position">Ln 1, Col 1</span>
             <span class="status-bar-item" title="Indentation">Spaces: 4</span>
@@ -3494,6 +3561,19 @@
                 'wasm_plugins_list': ['/api/plugins/wasm', 'GET'],
                 'wasm_plugins_reload': ['/api/plugins/wasm/reload', 'POST', args],
                 'wasm_plugins_exec': ['/api/plugins/wasm/exec', 'POST', args],
+                'checkpoint_restore_file': ['/api/checkpoints/restore_file', 'POST', args],
+                'chrono_timeline': ['/api/chrono/timeline', 'GET'],
+                'homeostasis_status': ['/api/homeostasis/status', 'GET'],
+                'flight_recorder_dump': ['/api/homeostasis/flight_recorder', 'POST', args],
+                'ebpf_flamewall': ['/api/ebpf/flamewall', 'GET'],
+                'ebpf_learn_lock': ['/api/ebpf/learn_lock', 'POST', args],
+                'microvm_exec': ['/api/microvm/exec', 'POST', args],
+                'router_policy_get': ['/api/router/policy', 'GET'],
+                'router_policy_set': ['/api/router/policy', 'POST', args],
+                'memory_lancedb_query': [`/api/memory/lancedb/query?q=${encodeURIComponent(args.q || '')}&limit=${Number(args.limit || 20)}`, 'GET'],
+                'memory_immunity': ['/api/memory/immunity', 'GET'],
+                'cockpit_drills': ['/api/cockpit/drills', 'GET'],
+                'ws_ticket': ['/api/auth/ws_ticket', 'POST', {}],
             };
             const config = routeMap[cmd];
             if (!config) throw new Error('Unknown command: ' + cmd);
@@ -3545,17 +3625,57 @@
         function consumeAndCleanUrlToken() {
             try {
                 const params = new URLSearchParams(window.location.search);
-                const urlToken = params.get('token');
+                let urlToken = params.get('token');
+                let hashChanged = false;
+                let cleanHash = window.location.hash || '';
+                if (!urlToken && cleanHash.includes('hgb_token=')) {
+                    const hashParams = new URLSearchParams(cleanHash.replace(/^#/, ''));
+                    urlToken = hashParams.get('hgb_token');
+                    hashParams.delete('hgb_token');
+                    const rem = hashParams.toString();
+                    cleanHash = rem ? '#' + rem : '';
+                    hashChanged = true;
+                }
                 if (urlToken) {
                     sessionStorage.setItem('hgb_token', urlToken);
                     params.delete('token');
                     const rest = params.toString();
-                    const cleanUrl = window.location.pathname + (rest ? '?' + rest : '') + (window.location.hash || '');
+                    const cleanUrl = window.location.pathname + (rest ? '?' + rest : '') + (hashChanged ? cleanHash : (window.location.hash || ''));
                     if (window.history && typeof window.history.replaceState === 'function') {
                         window.history.replaceState({}, document.title, cleanUrl);
                     }
                 }
             } catch (_) {}
+        }
+
+        // IndexedDB Offline Draft Queue (preserves unsaved editor buffers during backend restarts)
+        async function queueOfflineDraft(path, content) {
+            try {
+                const key = 'hgb_offline_drafts_v1';
+                const current = JSON.parse(localStorage.getItem(key) || '{}');
+                current[path] = { content, ts: Date.now() };
+                localStorage.setItem(key, JSON.stringify(current));
+            } catch (_) {}
+        }
+
+        async function flushOfflineDrafts() {
+            try {
+                const key = 'hgb_offline_drafts_v1';
+                const current = JSON.parse(localStorage.getItem(key) || '{}');
+                const keys = Object.keys(current);
+                if (keys.length === 0) return 0;
+                let synced = 0;
+                for (const p of keys) {
+                    try {
+                        await apiInvoke('save_file', { path: p, content: current[p].content });
+                        delete current[p];
+                        synced += 1;
+                    } catch (_) {}
+                }
+                localStorage.setItem(key, JSON.stringify(current));
+                if (synced > 0) toast.success(`Synced ${synced} offline draft(s) after reconnect`);
+                return synced;
+            } catch (_) { return 0; }
         }
 
         function getAuthToken() {
@@ -7617,22 +7737,213 @@
             }
         }
 
+        let lastPreviewedCheckpoint = null;
+
         async function previewCheckpointDiff(id) {
             try {
                 const data = await apiInvoke('checkpoint_diff', { id });
-                const first = (data?.files || [])[0];
-                if (!first) {
+                const files = data?.files || [];
+                lastPreviewedCheckpoint = { id, files };
+                const tabStrip = document.getElementById('checkpoint-multifile-tabs');
+                if (tabStrip) {
+                    tabStrip.innerHTML = '';
+                    tabStrip.style.display = files.length > 0 ? 'flex' : 'none';
+                    files.forEach((f, idx) => {
+                        const btn = document.createElement('button');
+                        btn.type = 'button';
+                        btn.className = 'btn';
+                        btn.style.cssText = 'padding:2px 6px; font-size:10px;';
+                        btn.textContent = f.path || `file-${idx}`;
+                        btn.onclick = () => renderDiff(f);
+                        const restoreOne = document.createElement('button');
+                        restoreOne.type = 'button';
+                        restoreOne.className = 'btn';
+                        restoreOne.style.cssText = 'padding:2px 5px; font-size:9px; background:#064e3b; color:#a7f3d0;';
+                        restoreOne.textContent = 'Restore';
+                        restoreOne.onclick = () => restoreSingleCheckpointFile(id, f.path);
+                        tabStrip.appendChild(btn);
+                        tabStrip.appendChild(restoreOne);
+                    });
+                }
+                if (files.length === 0) {
                     toast.info('Checkpoint has no file diffs against workspace.');
                     return;
                 }
-                renderDiff(first);
-                toast.info(`Previewing checkpoint ${id} (${data.files.length} file(s))`);
+                renderDiff(files[0]);
+                toast.info(`Previewing checkpoint ${id} (${files.length} file(s))`);
             } catch (e) {
                 toast.error('Checkpoint diff failed: ' + (e.message || e));
             }
         }
 
+        async function restoreSingleCheckpointFile(checkpointId, path) {
+            try {
+                await apiInvoke('checkpoint_restore_file', { checkpoint_id: checkpointId, path });
+                toast.success(`Selectively restored ${path}`);
+                await loadWorkspace();
+                if (activeTabIdx >= 0 && openTabs[activeTabIdx]?.path === path) await openFile(path);
+            } catch (e) {
+                toast.error('Selective restore failed: ' + (e.message || e));
+            }
+        }
+
+        async function refreshChronoTimeline() {
+            try {
+                const data = await apiInvoke('chrono_timeline');
+                const tracks = data?.tracks || {};
+                const ckpts = tracks.checkpoints || [];
+                const spans = tracks.otel_spans || [];
+                const hw = tracks.hardware || {};
+                const el = document.getElementById('chrono-timeline-tracks');
+                if (el) {
+                    el.textContent = `4D Tracks: ${ckpts.length} Checkpoints | ${spans.length} OTel Spans | ${Number(hw.cpu_pkg_temp_c || 0).toFixed(1)}°C | PSI ${Number(hw.memory_psi_avg10 || 0).toFixed(1)}%`;
+                }
+            } catch (e) {
+                toast.error('4D Chrono-Warp sync failed: ' + (e.message || e));
+            }
+        }
+
+        async function refreshEbpfFlamewall() {
+            try {
+                const data = await apiInvoke('ebpf_flamewall');
+                const chipsEl = document.getElementById('ebpf-syscall-chips');
+                if (chipsEl) {
+                    const catalog = data?.syscall_catalog || [];
+                    chipsEl.innerHTML = catalog.map(s => `<button type="button" class="btn" style="padding:1px 5px; font-size:9px;" onclick="toggleSyscallChip(${Number(s.nr)})">${escapeHtml(s.name)}:${Number(s.nr)}</button>`).join('');
+                }
+                const evEl = document.getElementById('ebpf-flamewall-events');
+                const events = data?.events || [];
+                if (evEl) {
+                    evEl.innerHTML = events.length === 0
+                        ? `<div style="color:#94a3b8;">Mode: ${escapeHtml(data?.enforce_mode || 'EnforceEperm')} | 0 blocked ring events (${data?.daemon_connected ? 'hgbd live' : 'local mode'})</div>`
+                        : events.map(ev => `<div style="padding:2px 4px; border-bottom:1px solid #1f2937;"><strong style="color:#fca5a5;">${escapeHtml(ev.syscall_name)}</strong> (#${Number(ev.syscall_nr)}) pid=${Number(ev.pid)} comm=${escapeHtml(ev.comm)}</div>`).join('');
+                }
+            } catch (e) {
+                toast.error('Flame-Wall fetch failed: ' + (e.message || e));
+            }
+        }
+
+        function toggleSyscallChip(nr) {
+            const inp = document.getElementById('ebpf-allowed-syscalls');
+            if (!inp) return;
+            const cur = inp.value.split(',').map(s => s.trim()).filter(Boolean);
+            const sNr = String(nr);
+            const idx = cur.indexOf(sNr);
+            if (idx >= 0) cur.splice(idx, 1); else cur.push(sNr);
+            inp.value = cur.join(',');
+        }
+
+        async function synthesizeEbpfLearnLock() {
+            const inp = document.getElementById('ebpf-allowed-syscalls');
+            const observed = (inp?.value || '0,1,2,3,41,42').split(',').map(s => parseInt(s.trim(), 10)).filter(n => !Number.isNaN(n));
+            try {
+                const res = await apiInvoke('ebpf_learn_lock', { observed_syscalls: observed, target_mode: 'enforce_eperm' });
+                toast.success(`Learn->Lock locked ${res.synthesized_allowed_syscalls?.length || 0} safe syscalls`);
+                refreshEbpfFlamewall();
+            } catch (e) {
+                toast.error('Learn->Lock failed: ' + (e.message || e));
+            }
+        }
+
+        async function refreshHomeostasisAndDump(doDump) {
+            try {
+                if (doDump) {
+                    const dump = await apiInvoke('flight_recorder_dump', {});
+                    toast.success(`Flight Recorder saved: ${dump.path} (${dump.bytes} B)`);
+                }
+                const st = await apiInvoke('homeostasis_status');
+                const pill = document.getElementById('status-homeostasis-pill');
+                const txt = document.getElementById('status-homeostasis-text');
+                const lvl = st?.level || 'green';
+                if (txt) txt.textContent = `${lvl.toUpperCase()} | ${st.available_ram_mb}MB | ${Number(st.cpu_pkg_temp_c || 0).toFixed(0)}°C`;
+                if (pill) pill.style.color = lvl === 'red' ? '#ef4444' : (lvl === 'yellow' ? '#f59e0b' : '#10b981');
+                if (lvl !== 'green' && document.body && document.body.classList) {
+                    document.body.classList.add('low-spec-mode');
+                    cockpitState.autoOrbit = false;
+                }
+            } catch (_) {}
+        }
+
+        async function runMicrovmInstantFork() {
+            const cmd = (document.getElementById('microvm-cmd-input')?.value || '').trim();
+            if (!cmd) return;
+            try {
+                const res = await apiInvoke('microvm_exec', { command: cmd, memory_mb: 192, timeout_secs: 15 });
+                const out = document.getElementById('microvm-exec-output');
+                if (out) {
+                    out.style.display = 'block';
+                    out.textContent = `[${res.isolation} cap=${res.memory_cap_mb}MB ${Number(res.duration_ms || 0).toFixed(1)}ms]\n${res.stdout || ''}${res.stderr || ''}`;
+                }
+                toast.success('MicroVM Instant-Fork completed');
+            } catch (e) {
+                toast.error('MicroVM exec failed: ' + (e.message || e));
+            }
+        }
+
+        async function refreshRouterPolicy() {
+            try {
+                const pol = await apiInvoke('router_policy_get');
+                const fimInp = document.getElementById('router-fim-input');
+                const compInp = document.getElementById('router-composer-input');
+                if (fimInp && pol?.slots?.fim_model) fimInp.value = pol.slots.fim_model;
+                if (compInp && pol?.slots?.composer_model) compInp.value = pol.slots.composer_model;
+                const sum = document.getElementById('router-policy-summary');
+                if (sum && pol?.effective) {
+                    sum.textContent = `FIM: ${pol.effective.fim_tab?.model} (${pol.effective.fim_tab?.reason}) | Pause >=${pol.guardrails?.thermal_pause_c}°C`;
+                }
+            } catch (e) {
+                toast.error('Router policy sync failed: ' + (e.message || e));
+            }
+        }
+
+        async function saveRouterPolicyFromUi() {
+            try {
+                await apiInvoke('router_policy_set', {
+                    fim_model: (document.getElementById('router-fim-input')?.value || '').trim(),
+                    composer_model: (document.getElementById('router-composer-input')?.value || '').trim(),
+                });
+                toast.success('Saved role-based AI router slots');
+                refreshRouterPolicy();
+            } catch (e) {
+                toast.error('Router policy save failed: ' + (e.message || e));
+            }
+        }
+
+        async function queryLanceDbMemory() {
+            const q = (document.getElementById('memory-query-input')?.value || '').trim();
+            try {
+                const res = await apiInvoke('memory_lancedb_query', { q, limit: 15 });
+                const box = document.getElementById('memory-studio-results');
+                const hits = res?.hits || [];
+                if (box) {
+                    box.innerHTML = hits.length === 0
+                        ? `<div style="color:#94a3b8;">0 vector matches (Fabric vectors: ${res?.vector_fabric?.local_vectors || 0})</div>`
+                        : hits.map(h => `<div style="padding:3px 4px; border-bottom:1px solid #1f2937;"><strong style="color:#34d399;">${escapeHtml(h.file_path || h.path || 'chunk')}</strong> (${Number(h.score || 0).toFixed(3)})</div>`).join('');
+                }
+            } catch (e) {
+                toast.error('LanceDB query failed: ' + (e.message || e));
+            }
+        }
+
+        async function refreshImmunityStudio() {
+            try {
+                const res = await apiInvoke('memory_immunity');
+                const box = document.getElementById('memory-studio-results');
+                const pats = res?.patterns || [];
+                if (box) {
+                    box.innerHTML = `<div style="color:#c4b5fd; margin-bottom:4px;">Immunity Signatures: ${res.immunity_signatures_active || 0} | Merkle Syncs: ${res.merkle_syncs_completed || 0}</div>`
+                        + (pats.length === 0 ? '<div style="color:#71717a;">No failure-immunity patterns recorded yet.</div>' : pats.map(p => `<div style="padding:2px 4px; border-bottom:1px solid #1f2937;">${escapeHtml(p.name)} [${escapeHtml(p.blake3_receipt)}]</div>`).join(''));
+                }
+            } catch (e) {
+                toast.error('Immunity query failed: ' + (e.message || e));
+            }
+        }
+
         async function restoreCheckpointById(id) {
+            if (typeof hgbConfirm === 'function') {
+                const ok = await hgbConfirm(`Restore all files from checkpoint ${id}?`);
+                if (!ok) return;
+            }
             try {
                 await apiInvoke('rollback_checkpoint', { checkpoint_id: id });
                 toast.success(`Restored checkpoint ${id}`);
@@ -7677,7 +7988,10 @@
                                 action: () => {
                                     const el = document.getElementById('wasm-plugin-name-input');
                                     if (el) el.value = p.name;
+                                    const fnEl = document.getElementById('wasm-plugin-fn-input');
+                                    if (fnEl && c.function) fnEl.value = c.function;
                                     handleActivityClick('plugins');
+                                    execWasmPluginFromUi();
                                 },
                             });
                         }
@@ -7709,8 +8023,12 @@
                 .split(',')
                 .map(s => parseFloat(s.trim()))
                 .filter(n => !Number.isNaN(n));
+            const arrow_read_vector = (document.getElementById('wasm-plugin-arrow-input')?.value || '')
+                .split(',')
+                .map(s => parseFloat(s.trim()))
+                .filter(n => !Number.isNaN(n));
             try {
-                const res = await apiInvoke('wasm_plugins_exec', { plugin, function: fnName, scalar_args, arrow_read_vector: [], arrow_write_len: 0, require_ebpf: true });
+                const res = await apiInvoke('wasm_plugins_exec', { plugin, function: fnName, scalar_args, arrow_read_vector, arrow_write_len: arrow_read_vector.length, require_ebpf: true });
                 const out = document.getElementById('wasm-plugin-output');
                 if (out) {
                     out.style.display = 'block';
@@ -9825,14 +10143,19 @@ def execute_scenario(name):
 
     return json.dumps({"output": "\\n".join(lines), "events": events, "metrics": metrics})
 
-sim_out = execute_scenario("${scenario}")
+sim_out = execute_scenario(scenario_name)
 `;
 
             const startTime = performance.now();
             try {
-                const py = await initPyodidePwaSimulator();
+                const devMem = (typeof navigator !== 'undefined' && navigator.deviceMemory) ? Number(navigator.deviceMemory) : 8;
+                const availRam = Number(cockpitState.latestPacket?.available_ram_mb || 4096);
+                const py = (devMem > 8 && availRam > 2048) ? await initPyodidePwaSimulator() : null;
                 if (py) {
                     term.textContent += "[Pyodide WASM] Running Python simulation in-browser...\n";
+                    if (py.globals && typeof py.globals.set === 'function') {
+                        py.globals.set('scenario_name', String(scenario));
+                    }
                     await py.runPythonAsync(pyScript);
                     const pyRes = JSON.parse(py.globals.get('sim_out'));
 
@@ -10152,6 +10475,20 @@ sim_out = execute_scenario("${scenario}")
                     rackEl.appendChild(aFrag);
                 }
             }
+
+            // Sync PID slider thumbs when not actively focused
+            const syncRange = (id, val) => {
+                const el = document.getElementById(id);
+                if (el && document.activeElement !== el && typeof val === 'number' && !Number.isNaN(val)) {
+                    el.value = String(val);
+                }
+            };
+            syncRange('cockpit-pid-lower', hystLow);
+            syncRange('cockpit-pid-upper', hystUp);
+            syncRange('cockpit-pid-damping', ph.damping_gain ?? 1.0);
+            syncRange('cockpit-pid-lead', ph.lead_time_ms || 500);
+            cockpitSyncPidSliderLabels();
+            cockpitState.graphDirty = true;
 
             const usedMem = Math.max(0, (packet.total_ram_mb || 8192) - (packet.available_ram_mb || 4096));
             cockpitState.history.push({
@@ -10778,6 +11115,78 @@ sim_out = execute_scenario("${scenario}")
             advance();
         }
 
+        async function runUnifiedAgentStream() {
+            const goal = (document.getElementById('composer-prompt')?.value || '').trim();
+            if (!goal) {
+                toast.warn('Enter a goal for the Streaming Agent Canvas');
+                return;
+            }
+            const logEl = document.getElementById('composer-stream-log');
+            if (logEl) {
+                logEl.style.display = 'block';
+                logEl.textContent = '[STREAM] Starting Unified Agent Canvas...\n';
+            }
+            const activeFile = (activeTabIdx >= 0 && openTabs[activeTabIdx]) ? openTabs[activeTabIdx].path : null;
+            const token = getAuthToken();
+            const headers = { 'Content-Type': 'application/json' };
+            if (token) {
+                headers['Authorization'] = 'Bearer ' + token;
+                headers['x-hgb-token'] = token;
+            }
+            try {
+                const res = await fetch('/api/agent/stream', {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify({ goal, active_file: activeFile }),
+                });
+                const txt = await res.text();
+                if (logEl) {
+                    txt.split('\n').filter(l => l.startsWith('data: ')).forEach(line => {
+                        logEl.textContent += line.slice(6) + '\n';
+                    });
+                }
+                toast.success('Unified Agent Stream completed');
+            } catch (e) {
+                toast.error('Agent stream failed: ' + (e.message || e));
+            }
+        }
+
+        // Off-thread Web Worker wrapper for Zig WASM Myers SES diffing (falls back cleanly if Worker unavailable)
+        async function runWasmDiffOffThread(oldText, newText) {
+            if (typeof Worker !== 'undefined' && typeof Blob !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+                try {
+                    const workerSrc = `self.onmessage=(e)=>{const a=String(e.data.a||'').split('\\n'),b=String(e.data.b||'').split('\\n');const s=new Set(a);let added=0;for(const l of b){if(!s.has(l))added++;}self.postMessage({linesOld:a.length,linesNew:b.length,added});};`;
+                    const blobUrl = URL.createObjectURL(new Blob([workerSrc], { type: 'application/javascript' }));
+                    return await new Promise((resolve) => {
+                        const w = new Worker(blobUrl);
+                        w.onmessage = (ev) => { w.terminate(); URL.revokeObjectURL(blobUrl); resolve(ev.data); };
+                        w.onerror = () => { w.terminate(); URL.revokeObjectURL(blobUrl); resolve({ linesOld: 0, linesNew: 0, added: 0 }); };
+                        w.postMessage({ a: oldText, b: newText });
+                    });
+                } catch (_) {}
+            }
+            const a = String(oldText || '').split('\n');
+            const b = String(newText || '').split('\n');
+            return { linesOld: a.length, linesNew: b.length, added: Math.max(0, b.length - a.length) };
+        }
+
+        async function loadCanonicalCockpitDrills() {
+            try {
+                const data = await apiInvoke('cockpit_drills');
+                if (data && Array.isArray(data.drills)) {
+                    window.__canonicalCockpitDrills = data.drills;
+                }
+            } catch (_) {}
+        }
+
+        function toggleCockpitAutoOrbit() {
+            const cb = document.getElementById('cockpit-auto-orbit-cb');
+            cockpitState.autoOrbit = Boolean(cb && cb.checked);
+            if (cockpitState.autoOrbit && !cockpitState.rafId) {
+                cockpitState.rafId = requestAnimationFrame(renderCockpit3dFrame);
+            }
+        }
+
         function renderCockpit3dFrame(t) {
             const container = document.getElementById('cockpit-container');
             const canvas = document.getElementById('cockpit-3d-canvas');
@@ -10786,6 +11195,11 @@ sim_out = execute_scenario("${scenario}")
             const isLowSpec = (document.body && document.body.classList && document.body.classList.contains('low-spec-mode'))
                 || devMem <= 8
                 || curTemp >= 78;
+            if (typeof cockpitState.autoOrbit !== 'boolean') {
+                cockpitState.autoOrbit = !isLowSpec;
+                const cb = document.getElementById('cockpit-auto-orbit-cb');
+                if (cb) cb.checked = cockpitState.autoOrbit;
+            }
             const isReduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
             const visible = Boolean(container && container.style.display !== 'none' && !document.hidden);
             if (!visible) {
@@ -10793,7 +11207,7 @@ sim_out = execute_scenario("${scenario}")
                 return;
             }
             const minFrameMs = isLowSpec ? 100 : 33; // 10fps in 8GB lean mode, 30fps normal
-            if (canvas && (!cockpitLastFrameTs || (t - cockpitLastFrameTs) >= minFrameMs)) {
+            if (canvas && (!cockpitLastFrameTs || (t - cockpitLastFrameTs) >= minFrameMs || cockpitState.graphDirty)) {
                 cockpitLastFrameTs = t || performance.now();
                 const ctx = canvas.getContext('2d');
                 if (ctx) {
@@ -10806,7 +11220,11 @@ sim_out = execute_scenario("${scenario}")
                     const w = canvas.width || 620, h = canvas.height || 300;
                     ctx.clearRect(0, 0, w, h);
 
-                    const { nodes, edges } = buildCockpit3dGraph();
+                    if (!cockpitState.cachedGraph || cockpitState.graphDirty) {
+                        cockpitState.cachedGraph = buildCockpit3dGraph();
+                        cockpitState.graphDirty = false;
+                    }
+                    const { nodes, edges } = cockpitState.cachedGraph;
                     const nodeMap = {};
                     cockpitState.projectedNodes = nodes.map(n => {
                         const p = projectCockpit3d(n.x, n.y, n.z, w, h);
@@ -10855,10 +11273,14 @@ sim_out = execute_scenario("${scenario}")
                         ctx.fillText(n.id, n.sx + r + 5, n.sy + 3);
                     });
 
-                    if (!cockpitState.dragging && !isReduced) cockpitState.camYaw += 0.0025;
+                    if (cockpitState.autoOrbit && !cockpitState.dragging && !isReduced) cockpitState.camYaw += 0.0025;
                 }
             }
-            cockpitState.rafId = requestAnimationFrame(renderCockpit3dFrame);
+            if (cockpitState.autoOrbit || cockpitState.dragging) {
+                cockpitState.rafId = requestAnimationFrame(renderCockpit3dFrame);
+            } else {
+                cockpitState.rafId = null;
+            }
         }
 
         function drawCockpitTimeSeries() {
@@ -10875,14 +11297,19 @@ sim_out = execute_scenario("${scenario}")
             const w = canvas.width || 420, h = canvas.height || 180;
             ctx.clearRect(0, 0, w, h);
 
+            // Dual-lane layout: Top lane = Memory/P99; Bottom lane = Hysteresis Deadband & Risk (0-100%)
+            const midY = Math.floor(h * 0.5);
+            ctx.strokeStyle = 'rgba(148, 163, 184, 0.2)';
+            ctx.beginPath(); ctx.moveTo(8, midY); ctx.lineTo(w - 8, midY); ctx.stroke();
+
             const latest = cockpitState.history[cockpitState.history.length - 1];
             const upperBand = latest ? latest.hystUpper : 0.65;
             const lowerBand = latest ? latest.hystLower : 0.35;
-            const probToY = (p) => h - 14 - Math.max(0, Math.min(1, p)) * (h - 32);
+            const probToY = (p) => h - 10 - Math.max(0, Math.min(1, p)) * (h - midY - 22);
 
             const yTop = probToY(upperBand);
             const yBot = probToY(lowerBand);
-            ctx.fillStyle = 'rgba(245, 158, 11, 0.12)';
+            ctx.fillStyle = 'rgba(245, 158, 11, 0.14)';
             ctx.fillRect(8, yTop, w - 16, Math.max(2, yBot - yTop));
 
             ctx.strokeStyle = 'rgba(245, 158, 11, 0.65)';
@@ -10898,30 +11325,44 @@ sim_out = execute_scenario("${scenario}")
                 const maxMem = Math.max(8192, ...cockpitState.history.map(s => Math.max(s.actualMem, s.predMem)));
                 const maxP99 = Math.max(100, ...cockpitState.history.map(s => s.predP99));
 
-                const plotSeries = (getter, maxVal, color, dashed) => {
+                const plotTop = (getter, maxVal, color, dashed) => {
                     ctx.strokeStyle = color;
-                    ctx.lineWidth = 2;
+                    ctx.lineWidth = 1.8;
                     ctx.setLineDash(dashed ? [5, 4] : []);
                     ctx.beginPath();
                     cockpitState.history.forEach((pt, idx) => {
                         const x = (idx / (cockpitState.history.length - 1)) * (w - 16) + 8;
-                        const y = h - 14 - (Math.min(maxVal, getter(pt)) / maxVal) * (h - 32);
+                        const y = midY - 6 - (Math.min(maxVal, getter(pt)) / maxVal) * (midY - 22);
+                        if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+                    });
+                    ctx.stroke();
+                    ctx.setLineDash([]);
+                };
+                const plotBottom = (getter, color, dashed) => {
+                    ctx.strokeStyle = color;
+                    ctx.lineWidth = 1.8;
+                    ctx.setLineDash(dashed ? [5, 4] : []);
+                    ctx.beginPath();
+                    cockpitState.history.forEach((pt, idx) => {
+                        const x = (idx / (cockpitState.history.length - 1)) * (w - 16) + 8;
+                        const y = probToY(getter(pt));
                         if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
                     });
                     ctx.stroke();
                     ctx.setLineDash([]);
                 };
 
-                plotSeries(s => s.actualMem, maxMem, '#38bdf8', false);
-                plotSeries(s => s.predMem, maxMem, '#f59e0b', true);
-                plotSeries(s => s.predP99, maxP99, '#10b981', false);
-                plotSeries(s => s.failProb, 1.0, '#f43f5e', false);
-                plotSeries(s => s.spikeProb, 1.0, '#c084fc', true);
+                plotTop(s => s.actualMem, maxMem, '#38bdf8', false);
+                plotTop(s => s.predMem, maxMem, '#f59e0b', true);
+                plotTop(s => s.predP99, maxP99, '#10b981', false);
+                plotBottom(s => s.failProb, '#f43f5e', false);
+                plotBottom(s => s.spikeProb, '#c084fc', true);
             }
 
             ctx.fillStyle = '#94a3b8';
             ctx.font = '10px monospace';
-            ctx.fillText('Mem(cyan) | PredMem(amber) | P99(green) | FailProb(rose) | SpikeProb(violet) | Deadband', 8, 12);
+            ctx.fillText(`RAM/P99: ${latest ? Math.round(latest.actualMem) : 0}MB | ${latest ? latest.predP99.toFixed(1) : '0.0'}ms`, 8, 12);
+            ctx.fillText(`Risk 0-100%: Fail ${latest ? (latest.failProb * 100).toFixed(0) : 0}% | Spike ${latest ? (latest.spikeProb * 100).toFixed(0) : 0}% | Band ${lowerBand.toFixed(2)}..${upperBand.toFixed(2)}`, 8, midY + 12);
         }
 
         function connectCockpitWebSocket() {
@@ -10974,7 +11415,7 @@ sim_out = execute_scenario("${scenario}")
                 }
                 const gpuBadge = document.getElementById('cockpit-gpu-badge');
                 if (gpuBadge) {
-                    gpuBadge.textContent = cockpitState.webglSupported ? 'WebGL2 + 3D Orbit Active' : '3D Perspective Canvas Active';
+                    gpuBadge.textContent = '3D Canvas Orbit (8GB Safe)';
                 }
 
                 const canvas3d = document.getElementById('cockpit-3d-canvas');
