@@ -20,8 +20,15 @@ pub mod agent_graph_compiler;
 pub mod unslop_sanitizer;
 pub mod zeroslop_mutation_cache;
 pub mod autopoietic_self_compiler;
+pub mod unsloth_gguf_ingestor;
 
 // Re-exports
+pub use unsloth_gguf_ingestor::{
+    GgufHeaderMetadata, UnslothExportManifest, UnslothGgufIngestor, UnslothIngestError,
+    WasmEdgeExecutionRoute, WasmEdgeWeightDescriptor, DEFAULT_WASM_MAX_FUEL,
+    DEFAULT_WASM_MAX_LINEAR_MEM_BYTES, GGUF_MAGIC, THERMAL_DOWNQUANT_C,
+    UNSLOTH_EXPORT_MANIFEST_NAME, WASM_PAGE_BYTES,
+};
 pub use formal_verification::*;
 pub use unslop_sanitizer::{UnslopMode, UnslopReport, UnslopSanitizer};
 pub use zeroslop_mutation_cache::{

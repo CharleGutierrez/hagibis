@@ -27,6 +27,12 @@ pub mod shm_spsc_mojo_ffi;
 pub mod omniroute_router;
 pub mod predictive_pgo_router;
 pub mod model_hotswap;
+pub mod unsloth_training_router;
+
+pub use unsloth_training_router::{
+    UnslothGovernorConstraints, UnslothQuantTarget, UnslothTrainingJobSpec, UnslothTrainingMode,
+    UnslothTrainingRoutePlan, UnslothTrainingRouter,
+};
 
 pub use error::{NpuRouterError, Result};
 pub use mojo_accelerator_bridge::*;
