@@ -4246,7 +4246,12 @@
                 if (typeof checkLivePreviewReload === 'function') checkLivePreviewReload();
                 toast.success(`Saved: ${tab.name}`);
             } catch (err) {
-                toast.error('Save failed: ' + err);
+                if (typeof queueOfflineDraft === 'function') {
+                    await queueOfflineDraft(tab.path, content);
+                }
+                const offBadge = document.getElementById('offline-status-badge');
+                if (offBadge) offBadge.style.display = 'inline-flex';
+                toast.error('Save failed (queued offline draft): ' + err);
             }
         }
 
@@ -6714,9 +6719,11 @@
             const btnTests = document.getElementById('tab-nav-tests');
             const btnSwarm = document.getElementById('tab-nav-swarm');
             const btnSim = document.getElementById('tab-nav-sim');
+            const btnSecurity = document.getElementById('tab-nav-security');
+            const btnPlugins = document.getElementById('tab-nav-plugins');
 
             if (!filesView || !searchView || !gitView) return;
-            [btnFiles, btnSearch, btnGit, btnZig, btnDebug, btnTests, btnSwarm, btnSim].filter(Boolean).forEach(b => b.classList.remove('active'));
+            [btnFiles, btnSearch, btnGit, btnZig, btnDebug, btnTests, btnSwarm, btnSim, btnSecurity, btnPlugins].filter(Boolean).forEach(b => b.classList.remove('active'));
             filesView.style.display = 'none';
             searchView.style.display = 'none';
             gitView.style.display = 'none';
@@ -6770,10 +6777,15 @@
                 if (btnSim) btnSim.classList.add('active');
             } else if (tab === 'security') {
                 if (secView) secView.style.display = 'flex';
+                if (btnSecurity) btnSecurity.classList.add('active');
                 refreshSecurityAndTimeMachine();
+                if (typeof refreshEbpfFlamewall === 'function') refreshEbpfFlamewall();
+                if (typeof refreshChronoTimeline === 'function') refreshChronoTimeline();
             } else if (tab === 'plugins') {
                 if (plugView) plugView.style.display = 'flex';
+                if (btnPlugins) btnPlugins.classList.add('active');
                 refreshWasmPlugins();
+                if (typeof refreshRouterPolicy === 'function') refreshRouterPolicy();
             }
         }
 
@@ -7690,19 +7702,43 @@
                     if (!Array.isArray(ckpts) || ckpts.length === 0) {
                         listEl.innerHTML = '<div style="color:#71717a;">No checkpoints captured yet.</div>';
                     } else {
-                        listEl.innerHTML = ckpts.slice().reverse().map(c => `
-                            <div style="background:#09090b; border:1px solid #27272a; border-radius:4px; padding:6px;">
-                                <div style="display:flex; justify-content:space-between; color:#e4e4e7;">
-                                    <strong>${escapeHtml(c.label || c.id)}</strong>
-                                    <span style="color:#38bdf8;">${c.files_count || 0} files</span>
-                                </div>
-                                <div style="font-size:10px; color:#71717a; margin:2px 0;">${escapeHtml(c.id)}</div>
-                                <div style="display:flex; gap:4px; margin-top:4px;">
-                                    <button type="button" class="btn" style="flex:1; font-size:10px; padding:2px 6px;" onclick="previewCheckpointDiff('${escapeHtml(c.id)}')">Preview Diff</button>
-                                    <button type="button" class="btn btn-green" style="flex:1; font-size:10px; padding:2px 6px;" onclick="restoreCheckpointById('${escapeHtml(c.id)}')">Restore</button>
-                                </div>
-                            </div>
-                        `).join('');
+                        listEl.innerHTML = '';
+                        ckpts.slice().reverse().forEach(c => {
+                            const card = document.createElement('div');
+                            card.style.cssText = 'background:#09090b; border:1px solid #27272a; border-radius:4px; padding:6px;';
+                            const hdr = document.createElement('div');
+                            hdr.style.cssText = 'display:flex; justify-content:space-between; color:#e4e4e7;';
+                            const lbl = document.createElement('strong');
+                            lbl.textContent = String(c.label || c.id || '');
+                            const cnt = document.createElement('span');
+                            cnt.style.color = '#38bdf8';
+                            cnt.textContent = `${c.files_count || 0} files`;
+                            hdr.appendChild(lbl);
+                            hdr.appendChild(cnt);
+                            const idDiv = document.createElement('div');
+                            idDiv.style.cssText = 'font-size:10px; color:#71717a; margin:2px 0;';
+                            idDiv.textContent = String(c.id || '');
+                            const row = document.createElement('div');
+                            row.style.cssText = 'display:flex; gap:4px; margin-top:4px;';
+                            const pBtn = document.createElement('button');
+                            pBtn.type = 'button';
+                            pBtn.className = 'btn';
+                            pBtn.style.cssText = 'flex:1; font-size:10px; padding:2px 6px;';
+                            pBtn.textContent = 'Preview Diff';
+                            pBtn.addEventListener('click', () => previewCheckpointDiff(c.id));
+                            const rBtn = document.createElement('button');
+                            rBtn.type = 'button';
+                            rBtn.className = 'btn btn-green';
+                            rBtn.style.cssText = 'flex:1; font-size:10px; padding:2px 6px;';
+                            rBtn.textContent = 'Restore';
+                            rBtn.addEventListener('click', () => restoreCheckpointById(c.id));
+                            row.appendChild(pBtn);
+                            row.appendChild(rBtn);
+                            card.appendChild(hdr);
+                            card.appendChild(idDiv);
+                            card.appendChild(row);
+                            listEl.appendChild(card);
+                        });
                     }
                 }
             } catch (e) {
@@ -7754,7 +7790,10 @@
                         btn.className = 'btn';
                         btn.style.cssText = 'padding:2px 6px; font-size:10px;';
                         btn.textContent = f.path || `file-${idx}`;
-                        btn.onclick = () => renderDiff(f);
+                        btn.onclick = () => {
+                            renderDiff(f);
+                            if (typeof switchView === 'function') switchView('diff');
+                        };
                         const restoreOne = document.createElement('button');
                         restoreOne.type = 'button';
                         restoreOne.className = 'btn';
@@ -7770,6 +7809,7 @@
                     return;
                 }
                 renderDiff(files[0]);
+                if (typeof switchView === 'function') switchView('diff');
                 toast.info(`Previewing checkpoint ${id} (${files.length} file(s))`);
             } catch (e) {
                 toast.error('Checkpoint diff failed: ' + (e.message || e));
@@ -7963,18 +8003,43 @@
                 const listEl = document.getElementById('wasm-plugins-list');
                 const plugins = data?.plugins || [];
                 if (listEl) {
-                    listEl.innerHTML = plugins.length === 0
-                        ? '<div style="color:#71717a; font-size:11px;">No .wasm or .wit plugins in plugins/wasm or .hgb/plugins/wasm.</div>'
-                        : plugins.map(p => `
-                            <div style="background:#141416; border:1px solid #27272a; border-radius:4px; padding:6px; font-size:11px;">
-                                <div style="display:flex; justify-content:space-between;">
-                                    <strong style="color:#ddd6fe;">${escapeHtml(p.name)}</strong>
-                                    <span class="badge" style="font-size:9px;">${escapeHtml(p.dir)}</span>
-                                </div>
-                                <div style="font-size:10px; color:#94a3b8; margin-top:2px;">${escapeHtml(p.file)} (${p.capabilities ? 'caps loaded' : 'default caps'})</div>
-                                <button type="button" class="btn" style="margin-top:4px; width:100%; font-size:10px; padding:2px 6px;" onclick="const el=document.getElementById('wasm-plugin-name-input'); if(el) el.value='${escapeHtml(p.name)}'; execWasmPluginFromUi();">Run ${escapeHtml(p.name)}</button>
-                            </div>
-                        `).join('');
+                    if (plugins.length === 0) {
+                        listEl.innerHTML = '<div style="color:#71717a; font-size:11px;">No .wasm, .wat, or .wit plugins in plugins/wasm or .hgb/plugins/wasm.</div>';
+                    } else {
+                        listEl.innerHTML = '';
+                        plugins.forEach(p => {
+                            const card = document.createElement('div');
+                            card.style.cssText = 'background:#141416; border:1px solid #27272a; border-radius:4px; padding:6px; font-size:11px;';
+                            const top = document.createElement('div');
+                            top.style.cssText = 'display:flex; justify-content:space-between;';
+                            const nameEl = document.createElement('strong');
+                            nameEl.style.color = '#ddd6fe';
+                            nameEl.textContent = String(p.name || '');
+                            const dirEl = document.createElement('span');
+                            dirEl.className = 'badge';
+                            dirEl.style.fontSize = '9px';
+                            dirEl.textContent = String(p.dir || '');
+                            top.appendChild(nameEl);
+                            top.appendChild(dirEl);
+                            const meta = document.createElement('div');
+                            meta.style.cssText = 'font-size:10px; color:#94a3b8; margin-top:2px;';
+                            meta.textContent = `${p.file || ''} (${p.capabilities ? 'caps loaded' : 'default caps'})`;
+                            const runBtn = document.createElement('button');
+                            runBtn.type = 'button';
+                            runBtn.className = 'btn';
+                            runBtn.style.cssText = 'margin-top:4px; width:100%; font-size:10px; padding:2px 6px;';
+                            runBtn.textContent = `Run ${p.name || ''}`;
+                            runBtn.addEventListener('click', () => {
+                                const el = document.getElementById('wasm-plugin-name-input');
+                                if (el) el.value = String(p.name || '');
+                                execWasmPluginFromUi();
+                            });
+                            card.appendChild(top);
+                            card.appendChild(meta);
+                            card.appendChild(runBtn);
+                            listEl.appendChild(card);
+                        });
+                    }
                 }
                 plugins.forEach(p => {
                     const cmds = p?.manifest?.ide_contributions?.commands || [];
@@ -8680,10 +8745,11 @@
             const prompt = await hgbPrompt("Enter autonomous Swarm Agent task / goal:\n(e.g., 'Refactor error handling in worktree_swarm.rs')", "", { title: 'Spawn Swarm Worker', placeholder: 'Describe autonomous task...', confirmLabel: 'Spawn' });
             if (!prompt || !prompt.trim()) return;
             const title = "worker-" + Math.floor(Math.random() * 10000);
+            const target_node = (document.getElementById('swarm-target-node-select')?.value || 'local').trim() || 'local';
             try {
-                toast.info(`Spawning Swarm worker on isolated worktree branch ${title}...`);
-                await apiInvoke('swarm_spawn', { title, prompt });
-                toast.success(`Swarm worker spawned!`);
+                toast.info(`Spawning Swarm worker on ${target_node} (branch ${title})...`);
+                await apiInvoke('swarm_spawn', { title, prompt, target_node });
+                toast.success(`Swarm worker spawned on ${target_node}!`);
                 refreshSwarmTasks();
             } catch (err) {
                 toast.error('Swarm spawn error: ' + err);
@@ -9080,7 +9146,7 @@
                     failed: totalFailed,
                     duration_ms: totalDuration,
                     failures: allFailures,
-                    output: Object.values(byFramework).length > 0 ? allFailures.map(f => f.message).join('\n') : ''
+                    output: allFailures.length > 0 ? allFailures.map(f => f.message).join('\n') : ''
                 };
                 testRunResults = res;
 
@@ -10181,6 +10247,43 @@ sim_out = execute_scenario(scenario_name)
                         appendEvent("MYERS_SIMD", "INFO", "Zig Myers SES diff verified");
                         document.getElementById('pwa-sim-freq').textContent = '3.10 GHz';
                         document.getElementById('pwa-sim-temp').textContent = '50.2°C';
+                    } else if (scenario.includes('chaos')) {
+                        appendEvent("CHAOS_FAULT_INJECTED", "CRITICAL", "Injected memory pressure & socket timeout");
+                        term.textContent += "[!] Chaos fault injected on /run/user/1000/hgb.sock\n";
+                        appendEvent("MGLRU_COMPACTOR", "INFO", "MGLRU min_ttl dropped to 200ms; reclaimed pages");
+                        appendEvent("STANDALONE_FALLBACK", "WARNING", "Shifted seamlessly to in-process mode (0 dropped)");
+                        appendEvent("HEALING_RECOVERED", "SUCCESS", "Queues drained & socket handles restored");
+                        term.textContent += "[✔] Chaos recovery complete.\n";
+                        document.getElementById('pwa-sim-freq').textContent = '2.80 GHz';
+                        document.getElementById('pwa-sim-temp').textContent = '48.5°C';
+                    } else if (scenario.includes('dynatune')) {
+                        appendEvent("THERMAL_READ", "INFO", "Read live sysfs thermal & PSI metrics");
+                        appendEvent("EPP_SHIFT", "INFO", "Adjusted EPP to balance_performance");
+                        appendEvent("PSI_CLAMP", "SUCCESS", "Clamped concurrency to keep 8GB host responsive");
+                        term.textContent += "[✔] Dynatune thermal/PSI scaling pass complete.\n";
+                        document.getElementById('pwa-sim-freq').textContent = '3.00 GHz';
+                        document.getElementById('pwa-sim-temp').textContent = '49.0°C';
+                    } else if (scenario.includes('byzantine')) {
+                        appendEvent("PBFT_EQUIVOCATION_TRAP", "CRITICAL", "Detected equivocating vote from faulty node-2; rejected");
+                        appendEvent("PBFT_VIEW_CHANGE", "WARNING", "Rotated PBFT view epoch across 2f+1 honest quorum");
+                        appendEvent("PBFT_COMMITTED", "SUCCESS", "Sealed immutable BLAKE3 commit receipt");
+                        term.textContent += "[OK] Byzantine 3f+1 equivocation rejected and committed.\n";
+                        document.getElementById('pwa-sim-freq').textContent = '2.90 GHz';
+                        document.getElementById('pwa-sim-temp').textContent = '50.0°C';
+                    } else if (scenario.includes('non_terminating') || scenario.includes('halting')) {
+                        appendEvent("WASM_FUEL_EXHAUSTED", "WARNING", "Bounded WASM instruction fuel ceiling enforced");
+                        appendEvent("LANDLOCK_SECCOMP_HOLD", "INFO", "PGID + CARGO_BUILD_JOBS=1 prevented runaway spawn");
+                        appendEvent("BOUNDED_TIMEOUT_SAFE", "SUCCESS", "Terminated undecidable branch with 0 OS hang");
+                        term.textContent += "[OK] Non-terminating task bounded cleanly with finite witness.\n";
+                        document.getElementById('pwa-sim-freq').textContent = '2.40 GHz';
+                        document.getElementById('pwa-sim-temp').textContent = '48.0°C';
+                    } else if (scenario.includes('split_brain')) {
+                        appendEvent("CAP_PARTITION_ISOLATE", "CRITICAL", "Fenced stale minority partition");
+                        appendEvent("MERKLE_ANTI_ENTROPY", "INFO", "Synced LanceDB Merkle deltas across majority witness");
+                        appendEvent("LINEARIZABLE_CONVERGE", "SUCCESS", "Converged cleanly without split-brain conflict");
+                        term.textContent += "[OK] Multi-region split-brain partition converged.\n";
+                        document.getElementById('pwa-sim-freq').textContent = '2.90 GHz';
+                        document.getElementById('pwa-sim-temp').textContent = '49.5°C';
                     } else {
                         appendEvent("FAULT_INJECTED", "WARNING", `Detected synthetic fault in ${scenario}`);
                         term.textContent += "[!] Injected fault: latency regression p99 > 80ms\n";
@@ -10489,6 +10592,27 @@ sim_out = execute_scenario(scenario_name)
             syncRange('cockpit-pid-lead', ph.lead_time_ms || 500);
             cockpitSyncPidSliderLabels();
             cockpitState.graphDirty = true;
+            // Sync Swarm Target Node selector with live cluster_mesh_nodes
+            const swarmSel = document.getElementById('swarm-target-node-select');
+            if (swarmSel && Array.isArray(packet.cluster_mesh_nodes)) {
+                const prevVal = swarmSel.value || 'local';
+                const peerIds = packet.cluster_mesh_nodes
+                    .filter(n => n && n.node_id && n.status !== 'isolated')
+                    .map(n => String(n.node_id));
+                const existing = swarmSel.options ? Array.from(swarmSel.options).map(o => o.value) : [];
+                const desired = ['local', ...peerIds];
+                if (desired.join('|') !== existing.join('|') && typeof document.createElement === 'function') {
+                    swarmSel.innerHTML = '';
+                    desired.forEach(val => {
+                        const opt = document.createElement('option');
+                        opt.value = val;
+                        opt.textContent = val === 'local' ? 'local (8GB host -j 1)' : `${val} (mesh peer)`;
+                        swarmSel.appendChild(opt);
+                    });
+                    swarmSel.value = desired.includes(prevVal) ? prevVal : 'local';
+                }
+            }
+            if (typeof scheduleCockpit3dRedraw === 'function') scheduleCockpit3dRedraw();
 
             const usedMem = Math.max(0, (packet.total_ram_mb || 8192) - (packet.available_ram_mb || 4096));
             cockpitState.history.push({
@@ -10528,6 +10652,7 @@ sim_out = execute_scenario(scenario_name)
             cockpitState.camYaw = 0.48;
             cockpitState.camPitch = 0.30;
             cockpitState.camZoom = 1.0;
+            scheduleCockpit3dRedraw();
         }
 
         function cockpitInjectChaos(kind) {
@@ -11139,11 +11264,34 @@ sim_out = execute_scenario(scenario_name)
                     headers,
                     body: JSON.stringify({ goal, active_file: activeFile }),
                 });
-                const txt = await res.text();
-                if (logEl) {
-                    txt.split('\n').filter(l => l.startsWith('data: ')).forEach(line => {
+                if (res.status === 401) {
+                    if (typeof openAuthModal === 'function') openAuthModal();
+                    throw new Error('Authentication required');
+                }
+                if (!res.ok) {
+                    throw new Error(`HTTP ${res.status}`);
+                }
+                const appendSseChunk = (rawChunk) => {
+                    if (!logEl) return;
+                    rawChunk.split('\n').filter(l => l.startsWith('data: ')).forEach(line => {
                         logEl.textContent += line.slice(6) + '\n';
                     });
+                };
+                if (res.body && typeof res.body.getReader === 'function' && typeof TextDecoder !== 'undefined') {
+                    const reader = res.body.getReader();
+                    const decoder = new TextDecoder();
+                    let buf = '';
+                    while (true) {
+                        const { value, done } = await reader.read();
+                        if (done) break;
+                        buf += decoder.decode(value, { stream: true });
+                        const parts = buf.split('\n\n');
+                        buf = parts.pop() || '';
+                        parts.forEach(p => appendSseChunk(p));
+                    }
+                    if (buf.trim()) appendSseChunk(buf);
+                } else {
+                    appendSseChunk(await res.text());
                 }
                 toast.success('Unified Agent Stream completed');
             } catch (e) {
@@ -11177,6 +11325,11 @@ sim_out = execute_scenario(scenario_name)
                     window.__canonicalCockpitDrills = data.drills;
                 }
             } catch (_) {}
+        }
+
+        function scheduleCockpit3dRedraw() {
+            if (document.hidden || cockpitState.rafId) return;
+            cockpitState.rafId = requestAnimationFrame(renderCockpit3dFrame);
         }
 
         function toggleCockpitAutoOrbit() {
@@ -11424,6 +11577,7 @@ sim_out = execute_scenario(scenario_name)
                         cockpitState.dragging = true;
                         cockpitState.dragX = e.clientX;
                         cockpitState.dragY = e.clientY;
+                        scheduleCockpit3dRedraw();
                     });
                     window.addEventListener('pointerup', () => { cockpitState.dragging = false; });
                     window.addEventListener('pointermove', (e) => {
@@ -11432,10 +11586,12 @@ sim_out = execute_scenario(scenario_name)
                         cockpitState.camPitch = Math.max(-1.3, Math.min(1.3, cockpitState.camPitch + (e.clientY - cockpitState.dragY) * 0.01));
                         cockpitState.dragX = e.clientX;
                         cockpitState.dragY = e.clientY;
+                        scheduleCockpit3dRedraw();
                     });
                     canvas3d.addEventListener('wheel', (e) => {
                         e.preventDefault();
                         cockpitState.camZoom = Math.max(0.45, Math.min(2.5, cockpitState.camZoom * (e.deltaY > 0 ? 0.92 : 1.08)));
+                        scheduleCockpit3dRedraw();
                     }, { passive: false });
                     canvas3d.addEventListener('click', (e) => {
                         const rect = canvas3d.getBoundingClientRect();
@@ -11449,15 +11605,18 @@ sim_out = execute_scenario(scenario_name)
                             cockpitState.selectedNodeId = hit.id;
                             const insp = document.getElementById('cockpit-node-inspector');
                             if (insp) insp.textContent = `Selected [${hit.role}] ${hit.id}: ${hit.meta}`;
+                            scheduleCockpit3dRedraw();
                         }
                     });
                 }
+                document.addEventListener('visibilitychange', () => {
+                    if (!document.hidden && cockpitState.autoOrbit) scheduleCockpit3dRedraw();
+                });
             }
 
-            if (!cockpitState.rafId) {
-                cockpitState.rafId = requestAnimationFrame(renderCockpit3dFrame);
-            }
+            scheduleCockpit3dRedraw();
             cockpitRenderProcessPipelineSvg();
+            loadCanonicalCockpitDrills();
             refreshCockpitState();
             connectCockpitWebSocket();
         }
@@ -11541,10 +11700,12 @@ sim_out = execute_scenario(scenario_name)
                 }
             });
         }
+        let wasBackendOffline = false;
         async function pollServerHealth() {
             const dot = document.getElementById('sb-server-health-dot');
             const text = document.getElementById('sb-server-health-text');
             const item = document.getElementById('sb-server-health');
+            const offBadge = document.getElementById('offline-status-badge');
             try {
                 const res = await fetch('/api/health', { cache: 'no-store' });
                 if (res.ok) {
@@ -11555,9 +11716,16 @@ sim_out = execute_scenario(scenario_name)
                         item.style.color = '#10b981';
                         item.title = `IDE Backend Online (v${data.version || '?'}, uptime ${data.uptime_s ?? 0}s)`;
                     }
+                    if (offBadge) offBadge.style.display = 'none';
+                    if (wasBackendOffline) {
+                        wasBackendOffline = false;
+                        if (typeof flushOfflineDrafts === 'function') flushOfflineDrafts();
+                    }
                     return;
                 }
             } catch (_) {}
+            wasBackendOffline = true;
+            if (offBadge) offBadge.style.display = 'inline-flex';
             if (dot) dot.style.color = '#ef4444';
             if (text) text.innerText = 'Offline';
             if (item) {
@@ -11565,6 +11733,15 @@ sim_out = execute_scenario(scenario_name)
                 item.title = 'IDE Backend Unreachable — run hgb ide to reconnect';
             }
         }
+        window.addEventListener('online', () => {
+            pollServerHealth();
+            if (typeof flushOfflineDrafts === 'function') flushOfflineDrafts();
+        });
+        window.addEventListener('offline', () => {
+            wasBackendOffline = true;
+            const offBadge = document.getElementById('offline-status-badge');
+            if (offBadge) offBadge.style.display = 'inline-flex';
+        });
         function showHgbDialog({ title = 'Confirm', message = '', isPrompt = false, defaultValue = '', placeholder = '', confirmLabel = 'OK', cancelLabel = 'Cancel', danger = false } = {}) {
             return new Promise((resolve) => {
                 const existing = document.getElementById('hgb-dialog-overlay');
@@ -11653,6 +11830,12 @@ sim_out = execute_scenario(scenario_name)
 
         pollServerHealth();
         setInterval(pollServerHealth, 20000);
+        if (typeof refreshHomeostasisAndDump === 'function') {
+            refreshHomeostasisAndDump(false);
+            setInterval(() => {
+                if (!document.hidden) refreshHomeostasisAndDump(false);
+            }, 15000);
+        }
         initServiceWorker();
         applyInitialUrlAction();
         window.HgbWasmKernel.init();

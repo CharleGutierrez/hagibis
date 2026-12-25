@@ -962,6 +962,7 @@ impl CockpitWasmState {
             .get("swarm_guardrails")
             .or_else(|| val.get("budget_guardrails"))
             .or_else(|| val.get("token_budget"));
+        let mut explicit_guardrail = false;
         if let Some(g) = guard {
             if let Some(t) = g.get_u64("tokens_used").or_else(|| g.get_u64("total_tokens_used")) {
                 self.swarm_total_tokens_used = t;
@@ -983,7 +984,7 @@ impl CockpitWasmState {
             }
             if let Some(st) = g.get_str("guardrail_state").or_else(|| g.get_str("state")) {
                 self.swarm_budget_guardrail_state = st.to_string();
-                return;
+                explicit_guardrail = true;
             }
         }
 
@@ -1037,7 +1038,7 @@ impl CockpitWasmState {
             }
         }
 
-        if swarm_arr.is_some() || guard.is_some() {
+        if !explicit_guardrail && (swarm_arr.is_some() || guard.is_some()) {
             let tok_ratio = self.swarm_total_tokens_used as f64
                 / self.swarm_total_token_budget.max(1) as f64;
             let cost_ratio =

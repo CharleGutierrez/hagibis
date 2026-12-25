@@ -820,6 +820,12 @@ enum Commands {
         /// Optional custom browser executable path
         #[arg(short, long)]
         browser: Option<String>,
+        /// Optional initial route (e.g. "/" or "/cockpit")
+        #[arg(long)]
+        route: Option<String>,
+        /// Enable low-spec 8GB RAM single-renderer mode
+        #[arg(long, default_value_t = true)]
+        low_spec: bool,
     },
 
     /// High-concurrency Anthropic & OpenAI drop-in proxy server with TokenShredder
@@ -3099,6 +3105,14 @@ enum Commands {
         /// Auto-generate a high-entropy security token on launch
         #[arg(long)]
         generate_token: bool,
+
+        /// Optional initial route (e.g. "/" or "/cockpit")
+        #[arg(long)]
+        route: Option<String>,
+
+        /// Enable low-spec 8GB RAM single-renderer mode
+        #[arg(long, default_value_t = true)]
+        low_spec: bool,
     },
 
     /// Hybrid Dual-Brain Orchestration Engine (Clear Routing, Sandboxed Quality Verification, Escalation, Shared Context, Privacy Firewall & Scorecards)
@@ -4074,8 +4088,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let mut raw_args: Vec<String> = std::env::args().collect();
-    if raw_args.len() >= 3 && raw_args[1] == "visual" && raw_args[2] == "ide" {
-        raw_args.remove(1); // removes "visual", leaving ["hgb", "ide", ...]
+    if raw_args.len() >= 3 && (raw_args[1] == "visual" || raw_args[1] == "web") && raw_args[2] == "ide" {
+        let was_web = raw_args[1] == "web";
+        raw_args.remove(1); // removes "visual"/"web", leaving ["hgb", "ide", ...]
+        if was_web && !raw_args.iter().any(|a| a == "--web") {
+            raw_args.push("--web".to_string());
+        }
     } else if raw_args.len() >= 2 && (raw_args[1] == "visual" || raw_args[1] == "pwa") {
         raw_args[1] = "ide".to_string();
     }
@@ -4121,7 +4139,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         return state.run_interactive().await.map_err(|e| Box::new(e) as Box<dyn std::error::Error>);
     }
 
-    if let Commands::Ide { path, pwa: _, web: _, port, no_open, token, generate_token } = command {
+    if let Commands::Ide { path, pwa: _, web: _, port, no_open, token, generate_token, route, low_spec } = command {
         let target_dir = path
             .as_ref()
             .map(|p| {
@@ -4171,82 +4189,29 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             .into());
         }
 
-        let url = if let Some(ref t) = active_token {
-            format!("http://127.0.0.1:{}?token={}", port, t)
-        } else {
-            format!("http://127.0.0.1:{}", port)
-        };
+        let mut launch_cfg = desktop_ide::DesktopLaunchConfig::default();
+        launch_cfg.port = port;
+        launch_cfg.auth_token = active_token.clone();
+        launch_cfg.route = route;
+        launch_cfg.low_spec = low_spec;
+        let launcher = desktop_ide::DesktopIdeLauncher::new(Some(launch_cfg));
+        let url = launcher.build_url();
 
         println!("🚀 Hagibis Sovereign PWA Studio & Cursor IDE active at {}", url);
         println!("📱 Standalone Desktop PWA Mode: READY (Service Worker + Web App Manifest)");
-        if let Some(ref t) = active_token {
-            println!("🔒 Remote Auth Token Gatekeeper: ACTIVE (Token: {})", t);
+        if active_token.is_some() {
+            println!("🔒 Remote Auth Token Gatekeeper: ACTIVE (#hgb_token fragment delivery)");
         }
         println!("📂 Workspace directory: {}", target_dir.display());
         println!("Press Ctrl+C to terminate the PWA Studio server.");
 
         if !no_open {
-            // Briefly wait until the local HTTP listener is accepting connections before launching browser
-            for _ in 0..20 {
-                if desktop_ide::DesktopIdeLauncher::probe_server_reachable(port) {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-
-            // Attempt to launch in dedicated standalone desktop PWA window via Chromium --app flag
-            let app_arg = format!("--app={}", url);
-            let chromium_bins = [
-                "google-chrome",
-                "google-chrome-stable",
-                "chromium",
-                "chromium-browser",
-                "brave-browser",
-                "microsoft-edge",
-            ];
-            let mut launched_standalone = false;
-            for bin in &chromium_bins {
-                let mut cmd = std::process::Command::new(bin);
-                cmd.arg(&app_arg)
-                    .arg("--renderer-process-limit=2")
-                    .arg("--js-flags=--max-old-space-size=512")
-                    .arg("--disable-background-timer-throttling")
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-                // Ensure Chromium locates system fontconfig when launched from minimal/sandboxed shells
-                if std::env::var_os("FONTCONFIG_FILE").is_none()
-                    && std::path::Path::new("/etc/fonts/fonts.conf").exists()
-                {
-                    cmd.env("FONTCONFIG_FILE", "/etc/fonts/fonts.conf");
-                }
-                if std::env::var_os("FONTCONFIG_PATH").is_none()
-                    && std::path::Path::new("/etc/fonts").is_dir()
-                {
-                    cmd.env("FONTCONFIG_PATH", "/etc/fonts");
-                }
-                if let Ok(child) = cmd.spawn() {
-                    let _ = child;
-                    launched_standalone = true;
-                    break;
-                }
-            }
-
-            if !launched_standalone {
-                let mut fb = std::process::Command::new("xdg-open");
-                fb.arg(&url)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-                if fb.spawn().is_err() {
-                    let _ = std::process::Command::new("firefox")
-                        .arg("--new-window")
-                        .arg(&url)
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn();
-                }
+            let _ = desktop_ide::DesktopIdeLauncher::wait_for_server_ready(
+                port,
+                std::time::Duration::from_secs(3),
+            );
+            if let Err(e) = launcher.launch() {
+                eprintln!("Browser launch notice: {}", e);
             }
         }
         tokio::signal::ctrl_c().await?;
@@ -5069,9 +5034,12 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  BLAKE3 Checksum: {}", inspection.blake3_hash.cyan());
             Ok(())
         }
-        Commands::DesktopIde { port, browser } => {
+        Commands::DesktopIde { port, browser, route, low_spec } => {
             println!("{}", "🪽 Hagibis Sovereign Desktop IDE Launcher".cyan().bold());
-            if !desktop_ide::DesktopIdeLauncher::probe_server_reachable(port) {
+            if !desktop_ide::DesktopIdeLauncher::wait_for_server_ready(
+                port,
+                std::time::Duration::from_secs(3),
+            ) {
                 return Err(format!(
                     "No Hagibis IDE server is listening on 127.0.0.1:{}. Start it first with `hgb ide --port {} --no-open`.",
                     port,
@@ -5082,6 +5050,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             let mut cfg = desktop_ide::DesktopLaunchConfig::default();
             cfg.port = port;
             cfg.custom_browser = browser;
+            cfg.route = route;
+            cfg.low_spec = low_spec;
             cfg.auth_token = std::env::var("HGB_IDE_TOKEN").ok().filter(|t| !t.trim().is_empty());
 
             let launcher = desktop_ide::DesktopIdeLauncher::new(Some(cfg));
