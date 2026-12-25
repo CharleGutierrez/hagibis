@@ -84,30 +84,41 @@ pub const COCKPIT_WASM_HOST_HTML: &str = r#"<!DOCTYPE html>
   }
   button:hover, a.nav-btn:hover { border-color: var(--accent); color: var(--accent); }
   #cockpit-wasm-mount { min-height: 360px; }
-  .hgb-wasm-dash { display: flex; flex-direction: column; gap: 14px; }
+  .hgb-wasm-dash, .hgb-cockpit { display: flex; flex-direction: column; gap: 14px; }
+  .hgb-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; padding: 10px 12px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; }
   .hgb-kpi-row {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
     gap: 10px;
   }
-  .hgb-panels-grid {
+  .hgb-panels-grid, .hgb-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
     gap: 12px;
   }
-  .hgb-card {
+  .hgb-card, .panel {
     background: var(--panel);
     border: 1px solid var(--border);
     border-radius: 10px;
     padding: 12px;
   }
-  .hgb-card h3 {
+  .hgb-card h3, .panel h3 {
     margin: 0 0 8px 0;
     font-size: 12px;
     color: var(--accent);
     text-transform: uppercase;
     letter-spacing: 0.7px;
   }
+  .badge-ok { background: #064e3b; color: #34d399; padding: 2px 6px; border-radius: 6px; font-size: 10px; }
+  .badge-warn { background: #78350f; color: #fbbf24; padding: 2px 6px; border-radius: 6px; font-size: 10px; }
+  .badge-crit { background: #7f1d1d; color: #f87171; padding: 2px 6px; border-radius: 6px; font-size: 10px; }
+  .vm-card { background: #0f172a; border: 1px solid var(--border); border-radius: 8px; padding: 8px; margin-top: 6px; }
+  .kv-row { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; padding: 3px 0; border-bottom: 1px solid rgba(51,65,85,0.4); }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .chip { background: #0f172a; border: 1px solid var(--border); border-radius: 999px; padding: 2px 8px; font-size: 10px; }
+  .hgb-feedback { padding: 8px 10px; border-radius: 8px; background: #0f172a; border: 1px solid var(--accent); font-size: 11px; }
+  .btn { background: #0f172a; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 9px; font-size: 11px; cursor: pointer; }
+  .btn:hover { border-color: var(--accent); color: var(--accent); }
   svg { width: 100%; height: auto; display: block; border-radius: 8px; }
 </style>
 </head>
@@ -138,6 +149,30 @@ pub const COCKPIT_WASM_HOST_HTML: &str = r#"<!DOCTYPE html>
   const decoder = new TextDecoder("utf-8");
   const encoder = new TextEncoder();
   let wasmExports = null;
+  let wsBackoffMs = 2000;
+  let wsTimer = null;
+
+  function readAuthToken() {
+    try {
+      const hash = new URLSearchParams((location.hash || "").replace(/^#/, ""));
+      const search = new URLSearchParams(location.search || "");
+      const fromUrl = hash.get("hgb_token") || hash.get("token") || search.get("token");
+      if (fromUrl) {
+        sessionStorage.setItem("hgb_cockpit_token", fromUrl);
+        if (history.replaceState) {
+          history.replaceState(null, "", location.pathname);
+        }
+        return fromUrl;
+      }
+      return sessionStorage.getItem("hgb_cockpit_token") || "";
+    } catch (_) { return ""; }
+  }
+  function authHeaders(extra) {
+    const h = Object.assign({}, extra || {});
+    const tok = readAuthToken();
+    if (tok) h["x-hgb-token"] = tok;
+    return h;
+  }
 
   function renderTelemetryPayload(payloadObj) {
     if (!wasmExports) return;
@@ -158,12 +193,12 @@ pub const COCKPIT_WASM_HOST_HTML: &str = r#"<!DOCTYPE html>
     }
   }
 
-  window.sendControl = async function(action) {
+  window.sendControl = async function(action, payloadObj) {
     try {
       const resp = await fetch("/api/cockpit/control", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: action, payload: {} })
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ action: action, payload: payloadObj || {} })
       });
       const data = await resp.json();
       renderTelemetryPayload(data);
@@ -172,9 +207,20 @@ pub const COCKPIT_WASM_HOST_HTML: &str = r#"<!DOCTYPE html>
     }
   };
 
+  document.getElementById("cockpit-wasm-mount").addEventListener("click", function(ev) {
+    const btn = ev.target && ev.target.closest ? ev.target.closest("button[data-action]") : null;
+    if (!btn) return;
+    const action = btn.getAttribute("data-action");
+    if (!action) return;
+    const payload = {};
+    if (btn.dataset && btn.dataset.mode) payload.mode = btn.dataset.mode;
+    window.sendControl(action, payload);
+  });
+
   async function refreshSnapshot() {
+    if (document.hidden) return;
     try {
-      const resp = await fetch("/cockpit/snapshot.json");
+      const resp = await fetch("/cockpit/snapshot.json", { headers: authHeaders() });
       if (resp.ok) {
         renderTelemetryPayload(await resp.text());
       }
@@ -184,10 +230,13 @@ pub const COCKPIT_WASM_HOST_HTML: &str = r#"<!DOCTYPE html>
   }
 
   function connectTelemetryWs() {
+    const tok = readAuthToken();
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(proto + "//" + location.host + "/ws/telemetry");
+    const qs = tok ? ("?token=" + encodeURIComponent(tok)) : "";
+    const ws = new WebSocket(proto + "//" + location.host + "/ws/telemetry" + qs);
     const wsBadge = document.getElementById("ws-status");
     ws.onopen = function() {
+      wsBackoffMs = 2000;
       wsBadge.textContent = "WS: /ws/telemetry LIVE";
       wsBadge.className = "pill live";
     };
@@ -197,7 +246,11 @@ pub const COCKPIT_WASM_HOST_HTML: &str = r#"<!DOCTYPE html>
     ws.onclose = function() {
       wsBadge.textContent = "WS: reconnecting...";
       wsBadge.className = "pill warn";
-      setTimeout(connectTelemetryWs, 2000);
+      if (wsTimer) clearTimeout(wsTimer);
+      if (!document.hidden) {
+        wsTimer = setTimeout(connectTelemetryWs, wsBackoffMs);
+        wsBackoffMs = Math.min(30000, wsBackoffMs * 2);
+      }
     };
   }
 
@@ -217,7 +270,10 @@ pub const COCKPIT_WASM_HOST_HTML: &str = r#"<!DOCTYPE html>
         result = await WebAssembly.instantiate(buf, {});
       }
       wasmExports = result.instance.exports;
-      const ver = wasmExports.cockpit_wasm_init();
+      wasmExports.cockpit_wasm_init();
+      const ver = typeof wasmExports.cockpit_wasm_version === "function"
+        ? wasmExports.cockpit_wasm_version()
+        : 2;
       statusBadge.textContent = "WASM v" + ver + " ACTIVE";
       statusBadge.className = "pill live";
       await refreshSnapshot();

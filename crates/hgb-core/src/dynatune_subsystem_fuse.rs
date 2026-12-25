@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use rusqlite::{params, Connection};
 
@@ -739,6 +739,29 @@ impl DynatuneSubsystemFuse {
         safeguard
     }
 
+    /// Run a helper command with a bounded timeout so async callers never stall indefinitely.
+    fn run_cmd_with_timeout(mut cmd: Command, timeout: Duration) {
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if let Ok(mut child) = cmd.spawn() {
+            let deadline = Instant::now() + timeout;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
+        }
+    }
+
     /// Downscale sysfs governors to powersave/power when safeguard is tripped
     fn apply_powersave_safeguard(&self, safeguard: &SafeguardState) -> Result<()> {
         let target_epp = match safeguard {
@@ -760,13 +783,13 @@ impl DynatuneSubsystemFuse {
 
         // 4. Invoke governor_script or sibling dynabook-kernel-ctl if available
         if self.paths.governor_script.exists() {
-            let _ = Command::new(&self.paths.governor_script)
-                .arg("powersave")
-                .output();
+            let mut cmd = Command::new(&self.paths.governor_script);
+            cmd.arg("powersave");
+            Self::run_cmd_with_timeout(cmd, Duration::from_secs(3));
         } else if self.is_kernel_ctl_available() {
-            let _ = Command::new(&self.paths.kernel_ctl_bin)
-                .args(["profile", "battery"])
-                .output();
+            let mut cmd = Command::new(&self.paths.kernel_ctl_bin);
+            cmd.args(["profile", "battery"]);
+            Self::run_cmd_with_timeout(cmd, Duration::from_secs(3));
         }
 
         // 5. Demote thread nice priority
@@ -869,13 +892,13 @@ impl DynatuneSubsystemFuse {
 
         // 6. Invoke cpu-governor.sh or sibling dynabook-kernel-ctl if available
         if self.paths.governor_script.exists() {
-            let _ = Command::new(&self.paths.governor_script)
-                .arg("performance")
-                .output();
+            let mut cmd = Command::new(&self.paths.governor_script);
+            cmd.arg("performance");
+            Self::run_cmd_with_timeout(cmd, Duration::from_secs(3));
         } else if self.is_kernel_ctl_available() {
-            let _ = Command::new(&self.paths.kernel_ctl_bin)
-                .args(["profile", "performance"])
-                .output();
+            let mut cmd = Command::new(&self.paths.kernel_ctl_bin);
+            cmd.args(["profile", "performance"]);
+            Self::run_cmd_with_timeout(cmd, Duration::from_secs(3));
         }
 
         // 7. Elevate thread nice priority (-5)
@@ -947,14 +970,14 @@ impl DynatuneSubsystemFuse {
         // 4. Invoke cpu-governor.sh or sibling dynabook-kernel-ctl if available
         if self.paths.governor_script.exists() {
             let script_mode = if ac { "balanced" } else { "powersave" };
-            let _ = Command::new(&self.paths.governor_script)
-                .arg(script_mode)
-                .output();
+            let mut cmd = Command::new(&self.paths.governor_script);
+            cmd.arg(script_mode);
+            Self::run_cmd_with_timeout(cmd, Duration::from_secs(3));
         } else if self.is_kernel_ctl_available() {
             let target_profile = if ac { "balanced" } else { "battery" };
-            let _ = Command::new(&self.paths.kernel_ctl_bin)
-                .args(["profile", target_profile])
-                .output();
+            let mut cmd = Command::new(&self.paths.kernel_ctl_bin);
+            cmd.args(["profile", target_profile]);
+            Self::run_cmd_with_timeout(cmd, Duration::from_secs(3));
         }
 
         // 5. Normal thread priority (0)

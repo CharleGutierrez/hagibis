@@ -1018,7 +1018,12 @@ pub fn classify_model_provider(model_id: &str) -> (&'static str, &'static str) {
     {
         return ("mistral", "Mistral AI");
     }
-    if lower.starts_with("llama-4-") || lower.starts_with("llama-3.3-") || lower.starts_with("qwen-qwq-") {
+    if lower.starts_with("llama-4-")
+        || lower.starts_with("llama-3.3-")
+        || lower.starts_with("llama-3.1-")
+        || lower.starts_with("llama-3-")
+        || lower.starts_with("qwen-qwq-")
+    {
         return ("groq", "Groq LPU");
     }
     if OllamaProvider::is_ollama_model(first_tok) {
