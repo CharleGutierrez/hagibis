@@ -112,7 +112,10 @@ impl CausalWorldModel {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;
-             PRAGMA temp_store = MEMORY;",
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -4000;
+             PRAGMA journal_size_limit = 8388608;
+             PRAGMA mmap_size = 0;",
         )?;
         let model = Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -519,68 +522,110 @@ impl CausalWorldModel {
     /// Bounded consolidation compressing raw episodes into causal edges and semantic rules.
     pub fn consolidate_episodes(&self, max_batch: usize, now_ms: u64) -> Result<ConsolidationReport> {
         let batch = max_batch.clamp(1, MAX_CONSOLIDATION_BATCH) as i64;
-        let pending: Vec<(String, String, String, String, String, bool, u64)> = {
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            let mut stmt = conn.prepare(
-                "SELECT episode_id, task_domain, precondition, action_taken, observed_effect, succeeded, timestamp_ms
-                 FROM episodic_memory
-                 WHERE consolidated = 0
-                 ORDER BY timestamp_ms ASC
-                 LIMIT ?1",
-            )?;
-            let rows = stmt.query_map(params![batch], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)? != 0,
-                    r.get::<_, i64>(6)?.max(0) as u64,
-                ))
-            })?;
-            let mut v = Vec::new();
-            for row in rows {
-                v.push(row?);
-            }
-            v
-        };
-
-        let mut report = ConsolidationReport {
-            episodes_processed: 0,
-            causal_edges_updated: 0,
-            semantic_facts_derived: 0,
-            edges_invalidated: 0,
-        };
-
-        for (ep_id, domain, pre, act, eff, ok, ts) in pending {
-            let edge = self.observe_causal_outcome(&pre, &act, &eff, ok, ts.max(now_ms))?;
-            report.causal_edges_updated += 1;
-            if edge.invalidated {
-                report.edges_invalidated += 1;
-            }
-            if edge.support_count >= 2 && !edge.invalidated && edge.raw_confidence >= 0.70 {
-                let fact_id = hash_fields("hgb-derived-sem", &[&pre, &act, &eff]);
-                self.upsert_semantic_fact(
-                    &fact_id,
-                    &pre,
-                    &format!("action:{act}"),
-                    &eff,
-                    &format!("consolidated:{domain}:{}", edge.edge_id),
-                    edge.raw_confidence,
-                    now_ms,
-                    None,
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let outcome = (|| -> Result<ConsolidationReport> {
+            let pending: Vec<(String, String, String, String, String, bool, u64)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT episode_id, task_domain, precondition, action_taken, observed_effect, succeeded, timestamp_ms
+                     FROM episodic_memory
+                     WHERE consolidated = 0
+                     ORDER BY timestamp_ms ASC
+                     LIMIT ?1",
                 )?;
-                report.semantic_facts_derived += 1;
+                let rows = stmt.query_map(params![batch], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)? != 0,
+                        r.get::<_, i64>(6)?.max(0) as u64,
+                    ))
+                })?;
+                let mut v = Vec::new();
+                for row in rows {
+                    v.push(row?);
+                }
+                v
+            };
+
+            let mut report = ConsolidationReport {
+                episodes_processed: 0,
+                causal_edges_updated: 0,
+                semantic_facts_derived: 0,
+                edges_invalidated: 0,
+            };
+
+            for (ep_id, domain, pre, act, eff, ok, ts) in pending {
+                let edge_id = hash_fields("hgb-causal-v1", &[&pre, &act, &eff]);
+                let existing: Option<(f64, f64, i64, i64)> = conn
+                    .query_row(
+                        "SELECT alpha, beta, support_count, contradiction_count FROM causal_belief_edges WHERE edge_id = ?1",
+                        params![edge_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .ok();
+                let (mut alpha, mut beta, mut support, mut contra) = match existing {
+                    Some((a, b, s, c)) => (a, b, s.max(0) as u64, c.max(0) as u64),
+                    None => (1.0, 1.0, 0, 0),
+                };
+                if ok {
+                    alpha += 1.0;
+                    support += 1;
+                } else {
+                    beta += 1.5;
+                    contra += 1;
+                }
+                let raw_conf = alpha / (alpha + beta);
+                let invalidated = raw_conf < INVALIDATION_CONFIDENCE_THRESHOLD && contra >= INVALIDATION_MIN_CONTRADICTIONS;
+                conn.execute(
+                    "INSERT OR REPLACE INTO causal_belief_edges
+                     (edge_id, precondition, action, observed_effect, alpha, beta, support_count, contradiction_count, invalidated, last_observed_ms)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                    params![
+                        edge_id, pre, act, eff, alpha, beta,
+                        support as i64, contra as i64,
+                        if invalidated { 1i64 } else { 0i64 },
+                        ts.max(now_ms) as i64,
+                    ],
+                )?;
+                report.causal_edges_updated += 1;
+                if invalidated {
+                    report.edges_invalidated += 1;
+                }
+                if support >= 2 && !invalidated && raw_conf >= 0.70 {
+                    let fact_id = hash_fields("hgb-derived-sem", &[&pre, &act, &eff]);
+                    let pred = format!("action:{act}");
+                    let prov = format!("consolidated:{domain}:{edge_id}");
+                    let digest = hash_fields("hgb-sem-v1", &[&fact_id, &pre, &pred, &eff, &prov]);
+                    conn.execute(
+                        "INSERT OR REPLACE INTO semantic_memory
+                         (fact_id, subject, predicate, object_value, provenance, confidence, created_at_ms, ttl_ms, blake3_hash)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,NULL,?8)",
+                        params![fact_id, pre, pred, eff, prov, raw_conf.clamp(0.0, 1.0), now_ms as i64, digest],
+                    )?;
+                    report.semantic_facts_derived += 1;
+                }
+                conn.execute(
+                    "UPDATE episodic_memory SET consolidated = 1 WHERE episode_id = ?1",
+                    params![ep_id],
+                )?;
+                report.episodes_processed += 1;
             }
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            conn.execute(
-                "UPDATE episodic_memory SET consolidated = 1 WHERE episode_id = ?1",
-                params![ep_id],
-            )?;
-            report.episodes_processed += 1;
+            Ok(report)
+        })();
+        match outcome {
+            Ok(rep) => {
+                conn.execute_batch("COMMIT;")?;
+                Ok(rep)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                Err(e)
+            }
         }
-        Ok(report)
     }
 }
 

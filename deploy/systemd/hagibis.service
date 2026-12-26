@@ -15,8 +15,8 @@ WorkingDirectory=-%h/.hgb
 WorkingDirectory=-/media/toshiba/Lexar/hagibis
 Environment=PYTHONUNBUFFERED=1
 Environment=HGB_ROOT=/media/toshiba/Lexar/hagibis
-Environment=LD_LIBRARY_PATH=%h/.local/lib:/var/tmp/hagibis-lexar-target/release
-Environment=CARGO_TARGET_DIR=/var/tmp/hagibis-lexar-target
+Environment=LD_LIBRARY_PATH=%h/.local/lib:/var/tmp/hagibis-target/release
+Environment=CARGO_TARGET_DIR=/var/tmp/hagibis-target
 Environment=HGB_OTEL_SINK=/tmp/hgb_otel_events.jsonl
 Environment=HGB_DAEMON_URL=http://127.0.0.1:8085
 ExecStart=/usr/bin/python3 ${HGB_ROOT}/scripts/hagibis-host-controller.py daemon --hgbd-url http://127.0.0.1:8085 --interval-secs 15
@@ -31,8 +31,10 @@ IOAccounting=yes
 TasksAccounting=yes
 CPUWeight=100
 IOWeight=100
-MemoryHigh=512M
-MemoryMax=768M
+MemoryHigh=128M
+MemoryMax=256M
+MemorySwapMax=64M
+CPUQuota=25%
 TasksMax=128
 ManagedOOMMemoryPressure=auto
 ManagedOOMMemoryPressureLimit=85%

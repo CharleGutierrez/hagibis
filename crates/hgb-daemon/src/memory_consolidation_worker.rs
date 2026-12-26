@@ -21,21 +21,23 @@ pub struct ConsolidationTelemetry {
 
 impl ConsolidationTelemetry {
     pub fn sample_host() -> Self {
-        let mut max_temp_c = 45.0_f64;
+        let mut max_temp_c = 100.0_f64;
+        let mut found_temp = false;
         if let Ok(entries) = fs::read_dir("/sys/class/thermal") {
             for e in entries.flatten() {
                 let p = e.path().join("temp");
                 if let Ok(raw) = fs::read_to_string(p) {
                     if let Ok(mc) = raw.trim().parse::<f64>() {
                         let c = mc / 1000.0;
-                        if c.is_finite() && c > max_temp_c {
+                        if c.is_finite() && (!found_temp || c > max_temp_c) {
                             max_temp_c = c;
+                            found_temp = true;
                         }
                     }
                 }
             }
         }
-        let mut avail_ram_mb = 4096_u64;
+        let mut avail_ram_mb = 0_u64;
         if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
             for line in meminfo.lines() {
                 if let Some(rest) = line.strip_prefix("MemAvailable:") {
@@ -75,8 +77,8 @@ impl MemoryConsolidationWorker {
         Self {
             world_model,
             max_batch_per_tick: MAX_CONSOLIDATION_BATCH,
-            thermal_ceiling_c: 78.0,
-            min_avail_ram_mb: 1000,
+            thermal_ceiling_c: 72.0,
+            min_avail_ram_mb: 1536,
         }
     }
 

@@ -630,7 +630,8 @@ impl CloudSettings {
             openai_configured: self.openai_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
             openai_api_key: mask_key(self.openai_api_key.as_ref()),
             openai_base_url: self.openai_base_url.clone(),
-            gemini_configured: self.gemini_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
+            gemini_configured: self.gemini_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+                || hgb_core::GeminiProvider::is_available(),
             gemini_api_key: mask_key(self.gemini_api_key.as_ref()),
             gemini_base_url: self.gemini_base_url.clone(),
             deepseek_configured: self.deepseek_api_key.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
@@ -709,7 +710,7 @@ impl CloudSettings {
         };
         let is_local_ctx = matches!(
             self.active_provider.as_str(),
-            "ollama" | "local_openai" | "in-process" | "in-process-gguf"
+            "ollama" | "local_openai" | "in-process" | "in-process-gguf" | "llamacpp" | "lmstudio" | "vllm" | "sglang"
         ) || (self.active_provider == "auto" && is_local_pick);
 
         if thermal_hot && is_local_ctx {
@@ -777,7 +778,8 @@ impl CloudSettings {
         let omit_temp = sm_lower.starts_with("o1")
             || sm_lower.starts_with("o3")
             || sm_lower.starts_with("o4")
-            || sm_lower.starts_with("gpt-5");
+            || sm_lower.starts_with("gpt-5")
+            || sm_lower.contains("deepseek-reasoner");
         let body = if omit_temp {
             serde_json::json!({
                 "model": stripped_model,
@@ -881,10 +883,12 @@ impl CloudSettings {
                 }
             }
         }
-        if p == "in-process-gguf" || p == "gguf" {
-            return "in-process".to_string();
+        match p.as_str() {
+            "in-process-gguf" | "gguf" => "in-process".to_string(),
+            "local-server" => "local_openai".to_string(),
+            "claude" => "anthropic".to_string(),
+            _ => p,
         }
-        p
     }
 
     /// Dispatches prompt to any configured local or frontier provider (all 13+ catalogs).
@@ -1004,8 +1008,33 @@ impl CloudSettings {
                 effective.dispatch_openai_compatible(&client, "OpenAI", base, Some(key), messages, system_instruction).await
             }
             "gemini" => {
-                let key = self.gemini_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
-                    .ok_or_else(|| "Gemini API key not configured (set GEMINI_API_KEY or add in Settings).".to_string())?;
+                let maybe_key = self.gemini_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
+                if maybe_key.is_none() {
+                    if let Some(gemini_prov) = hgb_core::GeminiProvider::auto_discover() {
+                        let mut combined = String::new();
+                        if let Some(sys) = system_instruction.map(str::trim).filter(|s| !s.is_empty()) {
+                            combined.push_str(sys);
+                            combined.push_str("\n\n");
+                        }
+                        for m in messages {
+                            combined.push_str(&format!("[{}]: {}\n", m.role, m.content));
+                        }
+                        let model_arg = if effective.active_model.trim().is_empty()
+                            || effective.active_model.eq_ignore_ascii_case("auto")
+                        {
+                            None
+                        } else {
+                            Some(effective.active_model.as_str())
+                        };
+                        use hgb_core::HgbProvider;
+                        return gemini_prov
+                            .complete(&combined, model_arg)
+                            .await
+                            .map_err(|e| format!("Gemini OAuth error: {}", e));
+                    }
+                    return Err("Gemini API key or OAuth credentials not configured (set GEMINI_API_KEY, run 'hgb auth', or add in Settings).".to_string());
+                }
+                let key = maybe_key.unwrap();
                 let base = validate_http_base_url(
                     self.gemini_base_url.as_deref().unwrap_or("https://generativelanguage.googleapis.com/v1beta"),
                     "Gemini",
@@ -1228,19 +1257,23 @@ impl CloudSettings {
                     .ok_or_else(|| "GitHub Copilot returned empty completion".to_string())
             }
             "local_openai" | "llamacpp" | "lmstudio" | "vllm" | "sglang" => {
-                let default_port_url = match provider.as_str() {
-                    "lmstudio" => "http://127.0.0.1:1234/v1",
-                    "vllm" => "http://127.0.0.1:8000/v1",
-                    "sglang" => "http://127.0.0.1:30000/v1",
-                    _ => "http://127.0.0.1:8080/v1",
+                let model_lower = self.active_model.to_ascii_lowercase();
+                let inferred_port_url = if model_lower.starts_with("local/lm-studio/") || provider == "lmstudio" {
+                    "http://127.0.0.1:1234/v1"
+                } else if model_lower.starts_with("local/vllm/") || provider == "vllm" {
+                    "http://127.0.0.1:8000/v1"
+                } else if model_lower.starts_with("local/sglang/") || provider == "sglang" {
+                    "http://127.0.0.1:30000/v1"
+                } else {
+                    "http://127.0.0.1:8080/v1"
                 };
                 let configured = self.local_openai_base_url.as_deref()
                     .map(str::trim)
                     .filter(|u| !u.is_empty());
-                let base = match (provider.as_str(), configured) {
-                    ("lmstudio" | "vllm" | "sglang", Some("http://127.0.0.1:8080/v1")) => default_port_url,
-                    (_, Some(u)) => u,
-                    (_, None) => default_port_url,
+                let base = match configured {
+                    Some("http://127.0.0.1:8080/v1") if inferred_port_url != "http://127.0.0.1:8080/v1" => inferred_port_url,
+                    Some(u) => u,
+                    None => inferred_port_url,
                 };
                 is_restricted_local_endpoint_url(base)?;
                 effective.dispatch_openai_compatible(

@@ -138,7 +138,7 @@ pub struct EnterpriseControlPlane {
     pub cognitive_substrate: Arc<crate::unified_cognitive_substrate::UnifiedCognitiveSubstrate>,
     pub purple_security: Arc<crate::purple_team_security::PurpleTeamSecurityController>,
     pub latest_route_target: Arc<StdMutex<Option<String>>>,
-    consumed_incident_nonces: StdMutex<HashSet<String>>,
+    consumed_incident_nonces: StdMutex<std::collections::VecDeque<String>>,
 }
 
 const DEFAULT_ADAPTER_V1_WAT: &str = r#"
@@ -1143,7 +1143,7 @@ impl EnterpriseControlPlane {
             cognitive_substrate: level_up.cognitive_substrate,
             purple_security,
             latest_route_target: level_up.latest_route_target,
-            consumed_incident_nonces: StdMutex::new(HashSet::new()),
+            consumed_incident_nonces: StdMutex::new(std::collections::VecDeque::new()),
         })
     }
 
@@ -1220,7 +1220,7 @@ impl EnterpriseControlPlane {
             cognitive_substrate: level_up.cognitive_substrate,
             purple_security,
             latest_route_target: level_up.latest_route_target,
-            consumed_incident_nonces: StdMutex::new(HashSet::new()),
+            consumed_incident_nonces: StdMutex::new(std::collections::VecDeque::new()),
         }
     }
 
@@ -2855,8 +2855,20 @@ async fn handle_incident_card_action(
         .map(str::to_string)
         .or_else(|| req.hmac_signature.clone());
 
-    let mut hmac_verified = false;
-    if let Some(raw_sig) = provided_sig {
+    let raw_sig = match provided_sig {
+        Some(sig) if !sig.trim().is_empty() => sig,
+        _ => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "error": "Missing required HMAC-SHA256 signature for Adaptive Card action",
+                    "code": "INCIDENT_CARD_HMAC_MISSING",
+                })),
+            );
+        }
+    };
+    let hmac_verified: bool;
+    {
         let stripped = raw_sig
             .trim()
             .strip_prefix("sha256=")
@@ -2906,10 +2918,7 @@ async fn handle_incident_card_action(
             );
         }
         if !nonce_str.is_empty() {
-            if seen.len() >= 4096 {
-                seen.clear();
-            }
-            if !seen.insert(nonce_str.to_string()) {
+            if seen.iter().any(|n| n == nonce_str) {
                 return (
                     StatusCode::UNAUTHORIZED,
                     Json(json!({
@@ -2918,6 +2927,10 @@ async fn handle_incident_card_action(
                     })),
                 );
             }
+            if seen.len() >= 4096 {
+                seen.pop_front();
+            }
+            seen.push_back(nonce_str.to_string());
         }
     }
 

@@ -338,8 +338,9 @@ optimize_binary_target() {
         # Phase 4: Recompile with PGO Profile Feedback & Fat LTO
         log_step "Phase 4: Recompiling $BIN_NAME with PGO Feedback + Fat LTO..."
         if [ -s "$MERGED_PROFDATA" ]; then
-            log_info "Applying profile feedback (-Cprofile-use=$MERGED_PROFDATA)..."
-            RUSTFLAGS="-Cprofile-use=$MERGED_PROFDATA -Clto=fat -Ccodegen-units=1 -Ctarget-cpu=native $RELOC_FLAG" \
+            log_info "Applying profile feedback (-Cprofile-use=$MERGED_PROFDATA, laptop-safe single-threaded)..."
+            CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}" OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1 \
+            RUSTFLAGS="-Cprofile-use=$MERGED_PROFDATA -Clto=off -Ccodegen-units=16 $RELOC_FLAG" \
                 cargo build --release -p "$PKG_NAME" --bin "$BIN_NAME" --target-dir "$CARGO_TARGET_DIR"
         else
             log_info "Compiling with Fat LTO baseline..."

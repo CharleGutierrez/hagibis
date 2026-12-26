@@ -557,7 +557,7 @@ optimize_binary() {
             else
                 echo "• [Phase 1/4] Compiling $BIN_NAME with LLVM PGO instrumentation..."
                 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}" OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1 \
-                RUSTFLAGS="-Cprofile-generate=$PGO_PROFDATA_DIR -Ctarget-cpu=native" \
+                RUSTFLAGS="-Cprofile-generate=$PGO_PROFDATA_DIR" \
                     cargo build --offline --release -p "$PKG_NAME" --bin "$BIN_NAME" --target-dir "$TARGET_DIR"
                 
                 local INSTRUMENTED_BIN="$RELEASE_DIR/$BIN_NAME"
@@ -632,14 +632,14 @@ optimize_binary() {
         # ---------------------------------------------------------------------
         # Phase 3: Recompile with PGO Feedback + Fat LTO (-Cprofile-use)
         # ---------------------------------------------------------------------
-        echo "• [Phase 3/4] Recompiling with Thin LTO (-C lto=thin -C codegen-units=1)..."
+        echo "• [Phase 3/4] Recompiling with safe LTO-off (-C lto=off -C codegen-units=16)..."
         if [ -s "$MERGED_PROFDATA" ]; then
             echo "• Applying merged profile feedback: $MERGED_PROFDATA"
-            RUSTFLAGS="-Cprofile-use=$MERGED_PROFDATA -Clto=thin -Ccodegen-units=1 $RELOC_FLAG" \
+            RUSTFLAGS="-Cprofile-use=$MERGED_PROFDATA -Clto=off -Ccodegen-units=16 $RELOC_FLAG" \
                 CARGO_BUILD_JOBS="${PREDICTIVE_RECOMMENDED_JOBS}" OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1 \
                 cargo build --offline --release -p "$PKG_NAME" --bin "$BIN_NAME" --target-dir "$TARGET_DIR"
         else
-            RUSTFLAGS="-Clto=thin -Ccodegen-units=1 $RELOC_FLAG" \
+            RUSTFLAGS="-Clto=off -Ccodegen-units=16 $RELOC_FLAG" \
                 CARGO_BUILD_JOBS="${PREDICTIVE_RECOMMENDED_JOBS}" OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1 \
                 cargo build --offline --release -p "$PKG_NAME" --bin "$BIN_NAME" --target-dir "$TARGET_DIR"
         fi

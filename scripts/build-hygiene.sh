@@ -63,7 +63,7 @@ AUTO_PRUNE_THRESHOLD_PERCENT="${HGB_AUTO_PRUNE_THRESHOLD:-85}"
 AUTO_PRUNE_THRESHOLD_EXPLICIT=false
 PRUNE_DAYS=7
 PRUNE_HOURS_GC=48
-TARGET_QUOTA_MB=15360 # 15 GB quota for target directories
+TARGET_QUOTA_MB=6144 # 6 GB quota for 8GB laptop target directories
 
 # Modes & options
 MODE="all"
@@ -666,6 +666,9 @@ prune_target_directory() {
             echo -e "${YELLOW}  [QUOTA] Target directory size (${current_mb} MB) exceeds quota (${TARGET_QUOTA_MB} MB). Pruning oldest build artifacts...${RESET}"
         fi
         if [ "$DRY_RUN" != true ]; then
+            if [ -d "$target_dir/debug/deps" ]; then
+                find "$target_dir/debug/deps" -maxdepth 1 -type f -executable -printf '%T+ %p\n' 2>/dev/null | sort | head -n 50 | awk '{print $2}' | xargs -r rm -f 2>/dev/null || true
+            fi
             find "$target_dir" -type f \( -name "*.rlib" -o -name "*.rmeta" -o -name "*.o" \) -printf '%T+ %p\n' 2>/dev/null | sort | head -n 50 | awk '{print $2}' | xargs -r rm -f 2>/dev/null || true
             post_size_kb=$(du -sk "$target_dir" 2>/dev/null | awk '{print $1}' || echo "0")
         fi

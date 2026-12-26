@@ -682,19 +682,19 @@ class UnslothDatasetBuilder:
 
         if replay_buffer_path is not None and sft_records:
             buf = StratifiedReplayBuffer(replay_buffer_path)
+            fresh_records = [
+                {
+                    "id": r.get("id", ""),
+                    "domain": r.get("source", "general"),
+                    "source": r.get("source", "general"),
+                    "messages": r.get("messages", []),
+                }
+                for r in sft_records
+                if isinstance(r, dict)
+            ]
             sft_records = buf.mix_with_replay(sft_records, replay_ratio=replay_ratio)
-            buf.add_records(
-                [
-                    {
-                        "id": r.get("id", ""),
-                        "domain": r.get("source", "general"),
-                        "source": r.get("source", "general"),
-                        "messages": r.get("messages", []),
-                    }
-                    for r in sft_records
-                    if isinstance(r, dict)
-                ]
-            )
+            # Only add newly generated records to the buffer (never re-insert replayed history).
+            buf.add_records(fresh_records)
             buf.save(replay_buffer_path)
 
         sft_path = output_dir / "unsloth_sft_chatml.jsonl"

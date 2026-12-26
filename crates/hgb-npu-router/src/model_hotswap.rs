@@ -371,6 +371,7 @@ pub struct ModelHotSwapManager {
     evictions: AtomicU64,
     thermal_denials: AtomicU64,
     oom_denials: AtomicU64,
+    thermal_locked: std::sync::atomic::AtomicBool,
 }
 
 impl ModelHotSwapManager {
@@ -388,6 +389,7 @@ impl ModelHotSwapManager {
             evictions: AtomicU64::new(0),
             thermal_denials: AtomicU64::new(0),
             oom_denials: AtomicU64::new(0),
+            thermal_locked: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -451,6 +453,23 @@ impl ModelHotSwapManager {
             }
         }
 
+        let safe_limit = if telemetry.thermal_limit_c > 20.0 {
+            telemetry.thermal_limit_c
+        } else {
+            82.0
+        };
+        if self.thermal_locked.load(Ordering::Acquire) {
+            if telemetry.thermal_c <= safe_limit - 3.0 {
+                self.thermal_locked.store(false, Ordering::Release);
+            } else {
+                self.thermal_denials.fetch_add(1, Ordering::AcqRel);
+                return Err(NpuRouterError::ThermalSafeguardEngaged(format!(
+                    "Hot-swap of '{model_id}' remains locked by PID thermal governor hysteresis: {:.1}C > {:.1}C reset threshold",
+                    telemetry.thermal_c, safe_limit - 3.0
+                )));
+            }
+        }
+
         let (active_before, resident_before_mb) = self.resident_totals();
         let (decision, governed_by_mojo, pid_pressure, mut target_evict_mb) =
             evaluate_governor_hotswap_step(
@@ -471,6 +490,7 @@ impl ModelHotSwapManager {
 
         match decision {
             HotSwapDecision::DenyThermalPressure => {
+                self.thermal_locked.store(true, Ordering::Release);
                 self.thermal_denials.fetch_add(1, Ordering::AcqRel);
                 return Err(NpuRouterError::ThermalSafeguardEngaged(format!(
                     "Hot-swap of '{model_id}' blocked by PID thermal governor: {:.1}C >= {:.1}C (pressure={pid_pressure:.2})",
@@ -524,6 +544,7 @@ impl ModelHotSwapManager {
         {
             self.evict_lru_slots(
                 target_evict_mb,
+                entry.estimated_ram_mb,
                 if need_slot_eviction { 1 } else { 0 },
                 model_id,
             )?
@@ -614,6 +635,7 @@ impl ModelHotSwapManager {
     fn evict_lru_slots(
         &self,
         required_mb: f64,
+        incoming_ram_mb: f64,
         min_slots_to_free: usize,
         incoming_id: &str,
     ) -> Result<Vec<String>> {
@@ -654,12 +676,12 @@ impl ModelHotSwapManager {
             ));
         }
         let remaining_mb: f64 = guard.values().map(|s| s.entry.estimated_ram_mb).sum();
-        if required_mb > 0.0
-            && (remaining_mb + required_mb) > self.config.max_resident_budget_mb
+        if incoming_ram_mb > 0.0
+            && (remaining_mb + incoming_ram_mb) > self.config.max_resident_budget_mb
         {
             return Err(NpuRouterError::ExecutionFailed(format!(
                 "Resident RAM budget exceeded ({:.1} + {:.1} > {:.1} MB) after evicting unpinned slots",
-                remaining_mb, required_mb, self.config.max_resident_budget_mb
+                remaining_mb, incoming_ram_mb, self.config.max_resident_budget_mb
             )));
         }
 

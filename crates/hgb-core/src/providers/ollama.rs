@@ -458,6 +458,39 @@ impl OllamaProvider {
             return true;
         }
 
+        // 2b. Never classify explicit frontier/cloud API slugs as local Ollama models
+        // (unless tagged with an Ollama tag such as `deepseek-coder:6.7b`).
+        if !m.contains(':')
+            && (m.starts_with("claude-")
+                || m.starts_with("gpt-")
+                || m.starts_with("o1-")
+                || m.starts_with("o3-")
+                || m.starts_with("o4-")
+                || m == "o1"
+                || m == "o3"
+                || m.starts_with("gemini-")
+                || m.starts_with("grok-")
+                || m.starts_with("mistral-large")
+                || m.starts_with("mistral-small")
+                || m.starts_with("mistral-medium")
+                || m.starts_with("codestral")
+                || m.starts_with("deepseek-chat")
+                || m.starts_with("deepseek-reasoner")
+                || m.starts_with("deepseek-coder")
+                || m.starts_with("deepseek-v3")
+                || m.starts_with("deepseek-v4")
+                || m.starts_with("openrouter/")
+                || m.starts_with("nvidia/")
+                || m.starts_with("meta/")
+                || m.starts_with("groq/")
+                || m.starts_with("openai/")
+                || m.starts_with("anthropic/")
+                || m.starts_with("google/")
+                || m.starts_with("deepseek/"))
+        {
+            return false;
+        }
+
         // 3. Fallback well-known open-source local model architectures
         if m.contains("qwen")
             || m.contains("llama")

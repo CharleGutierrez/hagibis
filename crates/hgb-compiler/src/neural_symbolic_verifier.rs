@@ -368,7 +368,7 @@ impl SmtExpr {
             SmtExpr::Var(name) => name.clone(),
             SmtExpr::IntConst(v) => {
                 if *v < 0 {
-                    format!("(- {})", v.abs())
+                    format!("(- {})", v.unsigned_abs())
                 } else {
                     format!("{}", v)
                 }
@@ -922,11 +922,18 @@ pub struct Rational {
 impl Rational {
     pub fn new(num: i128, den: i128) -> Self {
         assert!(den != 0, "Denominator cannot be zero in Rational");
-        let (n, d) = if den < 0 { (-num, -den) } else { (num, den) };
-        let g = gcd(n.abs(), d);
+        let (n, d, neg) = match (num < 0, den < 0) {
+            (true, true) => (num.unsigned_abs(), den.unsigned_abs(), false),
+            (true, false) => (num.unsigned_abs(), den.unsigned_abs(), true),
+            (false, true) => (num.unsigned_abs(), den.unsigned_abs(), true),
+            (false, false) => (num.unsigned_abs(), den.unsigned_abs(), false),
+        };
+        let g = gcd_u128(n, d).max(1);
+        let rn = (n / g) as i128;
+        let rd = (d / g) as i128;
         Self {
-            num: n / g,
-            den: d / g,
+            num: if neg { -rn } else { rn },
+            den: rd,
         }
     }
 
@@ -966,6 +973,16 @@ impl Rational {
     }
 }
 
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let t = b;
+        b = a % b;
+        a = t;
+    }
+    a
+}
+
+#[allow(dead_code)]
 fn gcd(mut a: i128, mut b: i128) -> i128 {
     while b != 0 {
         let t = b;
@@ -1728,17 +1745,14 @@ fn add_atom_to_simplex(
             let right = expr_to_linear(b)?;
             let diff = left.sub(&right);
             if is_negated {
-                // not (a == b) => a != b.
-                // In single branch, disequality can be chosen or handled by DPLL branching.
-                // For bounds verification, a != 0 in denominator is common:
-                // We add bound: diff <= -1 OR diff >= 1.
-                // To keep Simplex convex, if diff cannot be 0, we can branch or enforce disequality.
+                // not (a == b) => a != b (non-convex in single branch; report unhandled instead of dropping)
+                return Ok(false);
             } else {
                 simplex.add_linear_constraint(&diff, RelOp::Eq)?;
             }
         }
-        SmtExpr::BvUlt(a, b) | SmtExpr::BvUle(a, b) => {
-            // Map bitvector comparison to bounded integer simplex constraints
+        SmtExpr::BvUlt(a, b) => {
+            // Map bitvector unsigned strict comparison to bounded integer simplex constraints
             let left = expr_to_linear(a)?;
             let right = expr_to_linear(b)?;
             let diff = left.sub(&right);
@@ -1746,6 +1760,17 @@ fn add_atom_to_simplex(
                 simplex.add_linear_constraint(&diff, RelOp::Ge)?;
             } else {
                 simplex.add_linear_constraint(&diff, RelOp::Lt)?;
+            }
+        }
+        SmtExpr::BvUle(a, b) => {
+            // Map bitvector unsigned <= comparison to bounded integer simplex constraints
+            let left = expr_to_linear(a)?;
+            let right = expr_to_linear(b)?;
+            let diff = left.sub(&right);
+            if is_negated {
+                simplex.add_linear_constraint(&diff, RelOp::Gt)?;
+            } else {
+                simplex.add_linear_constraint(&diff, RelOp::Le)?;
             }
         }
         _ => {}
@@ -2066,10 +2091,26 @@ impl NeuralSymbolicVerifier {
                     let is_int = matches!(sort, SmtSort::Int | SmtSort::BitVec(_));
                     simplex.register_var(name, is_int);
                 }
+                let mut branch_ok = true;
                 for base in &base_assertions {
-                    self.flatten_and_assert_to_simplex(&mut simplex, base)?;
+                    if !self.flatten_and_assert_to_simplex(&mut simplex, base)? {
+                        branch_ok = false;
+                        break;
+                    }
                 }
-                self.flatten_and_assert_to_simplex(&mut simplex, &branch)?;
+                if branch_ok && !self.flatten_and_assert_to_simplex(&mut simplex, &branch)? {
+                    branch_ok = false;
+                }
+                if !branch_ok {
+                    return Ok((
+                        InvariantProofStatus::Unknown,
+                        None,
+                        SmtSolverMetrics {
+                            simplex_pivots: total_pivots,
+                            ..Default::default()
+                        },
+                    ));
+                }
 
                 let is_sat = simplex.solve_integer(self.config.max_pivots)?;
                 total_pivots += simplex.pivots_count;
@@ -2114,7 +2155,16 @@ impl NeuralSymbolicVerifier {
 
         // Formulate linear assertions
         for assertion in &benchmark.assertions {
-            self.flatten_and_assert_to_simplex(&mut simplex, assertion)?;
+            if !self.flatten_and_assert_to_simplex(&mut simplex, assertion)? {
+                return Ok((
+                    InvariantProofStatus::Unknown,
+                    None,
+                    SmtSolverMetrics {
+                        simplex_pivots: simplex.pivots_count,
+                        ..Default::default()
+                    },
+                ));
+            }
         }
 
         let is_sat = simplex.solve_integer(self.config.max_pivots)?;
@@ -2147,21 +2197,19 @@ impl NeuralSymbolicVerifier {
         &self,
         simplex: &mut SimplexSolver,
         expr: &SmtExpr,
-    ) -> Result<(), SmtError> {
+    ) -> Result<bool, SmtError> {
         match expr {
             SmtExpr::And(items) => {
                 for item in items {
-                    self.flatten_and_assert_to_simplex(simplex, item)?;
+                    if !self.flatten_and_assert_to_simplex(simplex, item)? {
+                        return Ok(false);
+                    }
                 }
+                Ok(true)
             }
-            SmtExpr::Not(inner) => {
-                add_atom_to_simplex(simplex, inner, true)?;
-            }
-            atom => {
-                add_atom_to_simplex(simplex, atom, false)?;
-            }
+            SmtExpr::Not(inner) => add_atom_to_simplex(simplex, inner, true),
+            atom => add_atom_to_simplex(simplex, atom, false),
         }
-        Ok(())
     }
 
     /// High-level API: Proves array bounds preservation ($0 \le \text{idx} < \text{len}$).

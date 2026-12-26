@@ -631,11 +631,9 @@ pub fn validate_and_resolve_active_model(raw_model: Option<&str>) -> Option<Stri
                 }
             }
         }
-        // If Ollama is offline or has no models, check if Gemini is available
-        if crate::providers::GeminiProvider::is_available() {
-            let _ = persist_active_model("gemini-2.5-flash");
-            return Some("gemini-2.5-flash".to_string());
-        }
+        // Do NOT silently overwrite a user-selected local model to a cloud provider when Ollama is offline.
+        // Return the requested local model so callers fail closed / prompt the user explicitly.
+        return Some(raw.to_string());
     }
 
     Some(raw.to_string())

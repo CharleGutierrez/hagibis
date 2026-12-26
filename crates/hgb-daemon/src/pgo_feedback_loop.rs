@@ -1366,24 +1366,28 @@ impl PgoFeedbackLoop {
             .map_err(|e| HgbError::Serialization(e.to_string()))?;
         fs::write(&self.hotspot_file_path, &json_str).map_err(HgbError::Io)?;
 
-        // 4. Invoke scripts/pgo-optimize.sh in background mode
+        // 4. Invoke scripts/pgo-optimize.sh in background mode ONLY when explicitly opted in via HGB_AUTO_PGO=1
+        let auto_pgo_allowed = std::env::var("HGB_AUTO_PGO").ok().as_deref() == Some("1");
         let mut pid = None;
-        if self.pgo_script_path.exists() {
+        if auto_pgo_allowed && self.pgo_script_path.exists() {
             let script = self.pgo_script_path.clone();
             let is_running_flag = Arc::clone(&self.is_pgo_running);
 
-            // Spawn background process
-            let child = Command::new("bash")
+            // Spawn background process asynchronously with laptop-safe single-threaded flags
+            let child = tokio::process::Command::new("bash")
                 .arg(&script)
                 .arg("--pgo-only")
+                .env("CARGO_BUILD_JOBS", "1")
+                .env("OMP_NUM_THREADS", "1")
+                .env("RAYON_NUM_THREADS", "1")
                 .current_dir(&self.workspace_root)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn();
 
             match child {
-                Ok(c) => {
-                    let child_id = c.id();
+                Ok(mut c) => {
+                    let child_id = c.id().unwrap_or(0);
                     pid = Some(child_id);
                     eprintln!(
                         "🚀 [PGO Feedback Engine] Dispatched background PGO pipeline (PID: {}): {}",
@@ -1392,8 +1396,7 @@ impl PgoFeedbackLoop {
 
                     // Background reaper task to clear running flag when process finishes
                     tokio::spawn(async move {
-                        let mut mutable_child = c;
-                        let _ = mutable_child.wait();
+                        let _ = c.wait().await;
                         is_running_flag.store(false, Ordering::SeqCst);
                     });
                 }
@@ -1403,7 +1406,7 @@ impl PgoFeedbackLoop {
                 }
             }
         } else {
-            // Script not found on disk (e.g. running in stripped unit test environment)
+            // Disabled by default on 8 GB laptop hosts (or script missing in stripped unit test env)
             self.is_pgo_running.store(false, Ordering::SeqCst);
         }
 

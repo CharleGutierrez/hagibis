@@ -52,11 +52,26 @@ impl HgbProvider for SharedProviderRouter {
 
         let (provider_key, _) = crate::model_catalog::classify_model_provider(&model_name);
 
-        // 1. Ollama & Local models
-        if model_name != "auto" && matches!(provider_key, "ollama" | "in-process" | "gguf") && OllamaProvider::is_available() {
+        // 1. Ollama & Local models — strictly fail closed instead of leaking local prompts to cloud
+        let is_explicit_local = model_name != "auto"
+            && (matches!(
+                provider_key,
+                "ollama" | "in-process" | "gguf" | "local-server" | "local_openai" | "llamacpp" | "lmstudio" | "vllm" | "sglang"
+            ) || model_name.starts_with("ollama/")
+                || model_name.starts_with("local/")
+                || model_name.starts_with("gguf/")
+                || model_name == "in-process-gguf");
+        if is_explicit_local {
+            if !OllamaProvider::is_available() {
+                return Err(HgbError::Provider(format!(
+                    "Local model '{}' requested, but local Ollama runtime is offline. Refusing silent failover to cloud provider (privacy airgap).",
+                    model_name
+                )));
+            }
             let actual_model = model_name
                 .strip_prefix("ollama/")
                 .or_else(|| model_name.strip_prefix("gguf/"))
+                .or_else(|| model_name.strip_prefix("local/"))
                 .unwrap_or(&model_name);
             let prov = OllamaProvider::new(None, Some(actual_model.to_string()));
             return prov.complete(prompt, Some(actual_model)).await;

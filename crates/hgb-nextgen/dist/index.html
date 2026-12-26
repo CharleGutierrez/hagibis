@@ -2049,6 +2049,10 @@
                                     <option value="extreme_unsloth_qlora_hotswap">L9 Extreme: Unsloth QLoRA to GGUF/SafeTensors WASM/NPU Hot-Swap</option>
                                     <option value="extreme_autopoietic_ast_pgo_bolt">L10 Extreme: Autopoietic SLM AST Synthesis + PGO/BOLT Self-Recompile</option>
                                     <option value="impossible_council_chrono_phantom">L11 Frontier-Hard: Council-of-Elders Debate + ChronoWarp 4D + Phantom Swarm</option>
+                                    <option value="cognitive_eval_promotion_gate">L12 Cognitive OS: Deterministic Eval Harness &amp; Promotion Gate</option>
+                                    <option value="cognitive_causal_world_model">L13 Cognitive OS: 3-Tier Causal World Model &amp; Belief Decay</option>
+                                    <option value="cognitive_system2_mcts_verify">L14 Cognitive OS: System-2 MCTS Speculative Search &amp; Formal Verify</option>
+                                    <option value="cognitive_metacognition_alignment">L15 Cognitive OS: Metacognitive Council, Safe Onboarding &amp; Kill-Switch</option>
                                 </select>
                                 <button type="button" id="cockpit-proc-play-btn" class="btn btn-sm btn-primary" onclick="cockpitPlayAnimatedProcess()"><i class="fa fa-play"></i> Animate</button>
                                 <button type="button" id="cockpit-proc-step-btn" class="btn btn-sm" onclick="cockpitStepAnimatedProcess()"><i class="fa fa-forward-step"></i> Step</button>
@@ -2069,7 +2073,7 @@
                     <div class="cockpit-card" id="cockpit-panel-cognitive-os">
                         <div class="cockpit-card-title">
                             <span>Cognitive OS Safety, Eval Lock &amp; Causal Audit</span>
-                            <span id="cog-audit-badge" style="color:#4ade80;">CHAIN OK</span>
+                            <span id="cog-audit-badge" style="color:#94a3b8;">CHECKING...</span>
                         </div>
                         <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; font-size:11px; font-family:monospace;">
                             <span>Eval Lock: <strong id="cog-suite-hash">--</strong></span>
@@ -2200,7 +2204,7 @@
                         <i class="fa fa-robot"></i> <strong>Devin Autonomous Mode</strong>
                     </label>
                     <label style="display:flex; align-items:center; gap:4px; cursor:pointer; color:#a1a1aa; font-size:10px;" title="Auto-Approve safe tools without asking">
-                        <input type="checkbox" id="agent-auto-approve">
+                        <input type="checkbox" id="agent-auto-approve" onchange="syncAgentAutoApprove(this.checked)">
                         <span>Auto-Approve</span>
                     </label>
                 </div>
@@ -3054,11 +3058,25 @@
         }
 
         function handleModelChangeClick() {
+            if (typeof openSettingsModal === 'function') {
+                openSettingsModal();
+                return;
+            }
             const select = document.getElementById('model-select');
             if (select) {
                 select.focus();
                 if (typeof select.showPicker === 'function') {
                     select.showPicker();
+                }
+            }
+        }
+
+        async function syncAgentAutoApprove(enabled) {
+            try {
+                await apiInvoke('agent_auto_approve', { auto_approve: Boolean(enabled) });
+            } catch (err) {
+                if (typeof toast !== 'undefined' && toast.error) {
+                    toast.error('Failed to update auto-approve setting: ' + (err.message || err));
                 }
             }
         }
@@ -5340,7 +5358,6 @@
                 }
                 toast.success('Cloud model credentials and dispatcher settings saved!');
                 await loadAvailableModels();
-                handleModelChange();
                 setTimeout(() => {
                     closeSettingsModal();
                 }, 600);
@@ -5739,6 +5756,9 @@
                 if (b) b.classList.add('active');
                 if (typeof initCockpitSubsystem === 'function') {
                     initCockpitSubsystem();
+                }
+                if (typeof refreshCognitiveStatus === 'function') {
+                    refreshCognitiveStatus();
                 }
             }
         }
@@ -7417,12 +7437,13 @@
 
         async function promptCreateFile() {
             const name = await hgbPrompt('Enter new file name or path (e.g. src/new_module.rs):', '', { title: 'New File', placeholder: 'src/new_module.rs', confirmLabel: 'Create' });
-            if (!name || !name.trim()) return;
+            const trimmed = (name || '').trim();
+            if (!trimmed) return;
             try {
-                await apiInvoke('create_file', { path: name.trim() });
+                await apiInvoke('create_file', { path: trimmed });
                 await loadWorkspace();
-                openFile(name);
-                toast.success(`Created file ${name}`);
+                openFile(trimmed);
+                toast.success(`Created file ${trimmed}`);
             } catch (err) {
                 toast.error('Create file failed: ' + err);
             }
@@ -10720,6 +10741,9 @@ sim_out = execute_scenario(scenario_name)
             try {
                 const pkt = await apiInvoke('cockpit_state');
                 applyCockpitTelemetry(pkt);
+                if (typeof refreshCognitiveStatus === 'function') {
+                    refreshCognitiveStatus();
+                }
             } catch (err) {
                 appendCockpitLog(`Sync failed: ${err.message || err}`, '#f87171');
             }
@@ -11246,6 +11270,50 @@ sim_out = execute_scenario(scenario_name)
                     { name: 'Commit or Rewind', desc: 'Commit verified winner or rewind cleanly in <50ms', control: { action: 'ebpf_quarantine_rollback' } },
                 ],
             },
+            cognitive_eval_promotion_gate: {
+                tierLabel: 'L12 Cognitive OS',
+                tierStyle: { bg: '#172554', fg: '#93c5fd' },
+                stages: [
+                    { name: 'Suite Lock', desc: 'Verify BLAKE3 hash of locked multi-domain benchmark manifest', control: null },
+                    { name: 'Trajectory Log', desc: 'Record canonical state->hypothesis->plan->action->outcome trace', control: null },
+                    { name: 'Domain Evals', desc: 'Run coding, formal logic, sysops, tool synthesis & safety suites', control: { action: 'execute_tiered_task', tier: 'wasm', task: 'cognitive_eval_smoke', capability: 'wasm:invoke' } },
+                    { name: 'Regression Diff', desc: 'Block promotion if any domain accuracy or safety score regresses', control: null },
+                    { name: 'Gate Verdict', desc: 'Emit signed promotion receipt or reject candidate adapter', control: null },
+                ],
+            },
+            cognitive_causal_world_model: {
+                tierLabel: 'L13 Cognitive OS',
+                tierStyle: { bg: '#064e3b', fg: '#a7f3d0' },
+                stages: [
+                    { name: 'Episodic Log', desc: 'Persist timestamped task episode and environment diff in SQLite', control: { action: 'sync_vector_fabric', payload: { failure_snapshot: false } } },
+                    { name: 'Semantic Fact', desc: 'Extract verified schema/contract fact with provenance & TTL', control: null },
+                    { name: 'Causal Edge', desc: 'Link (precondition, action) -> observed_effect belief edge', control: null },
+                    { name: 'Contradiction Decay', desc: 'Automatically decay belief confidence on contradicting observations', control: null },
+                    { name: 'SQLite Consolidate', desc: 'Run bounded single-tx consolidation within RAM/thermal caps', control: null },
+                ],
+            },
+            cognitive_system2_mcts_verify: {
+                tierLabel: 'L14 Cognitive OS',
+                tierStyle: { bg: '#312e81', fg: '#c7d2fe' },
+                stages: [
+                    { name: 'Thermal Budget', desc: 'Scale MCTS depth/nodes strictly under <=78C and >=1000MB RAM', control: { action: 'lookahead_probe' } },
+                    { name: 'Chrono Snapshot', desc: 'Capture instant rollback checkpoint before branching search', control: null },
+                    { name: 'Beam Expand', desc: 'Explore candidate action branches inside isolated sandbox', control: { action: 'execute_tiered_task', tier: 'wasm', task: 'system2_beam_expand', capability: 'wasm:invoke' } },
+                    { name: 'SMT/WASM Prune', desc: 'Prune invalid branches mathematically via SMT/type invariants', control: null },
+                    { name: 'Verified Commit', desc: 'Commit highest-utility formally verified action sequence', control: null },
+                ],
+            },
+            cognitive_metacognition_alignment: {
+                tierLabel: 'L15 Cognitive OS',
+                tierStyle: { bg: '#4c0519', fg: '#fecdd3' },
+                stages: [
+                    { name: 'Council Entropy', desc: 'Score epistemic uncertainty & multi-model disagreement', control: null },
+                    { name: 'Stall/Loop Probe', desc: 'Detect repeated failures/cycles and shift reasoning strategy', control: null },
+                    { name: 'WIT Capability', desc: 'Validate minimal typed WIT contract before tool onboarding', control: null },
+                    { name: 'Mesh Offload', desc: 'Offload heavy compute to remote mesh peers if laptop is constrained', control: null },
+                    { name: 'BLAKE3 Audit Seal', desc: 'Append hash-chained record with live kill-switch readiness', control: null },
+                ],
+            },
         };
 
         const processAnimatorState = {
@@ -11684,13 +11752,18 @@ sim_out = execute_scenario(scenario_name)
                 const ws = new WebSocket(wsUrl);
                 cockpitState.ws = ws;
                 ws.onopen = () => {
+                    cockpitState.reconnectAttempt = 0;
                     updateCockpitBadge('STREAM ONLINE', '#064e3b', '#6ee7b7', '#059669');
                     appendCockpitLog('Connected to /ws/telemetry real-time stream', '#38bdf8');
                 };
                 ws.onclose = () => {
                     updateCockpitBadge('DISCONNECTED', '#450a0a', '#fecaca', '#991b1b');
                     if (cockpitState.reconnectTimer) clearTimeout(cockpitState.reconnectTimer);
-                    cockpitState.reconnectTimer = setTimeout(connectCockpitWebSocket, 3000);
+                    if (document.hidden) return;
+                    const attempt = cockpitState.reconnectAttempt || 0;
+                    cockpitState.reconnectAttempt = Math.min(attempt + 1, 6);
+                    const delayMs = Math.min(30000, 1500 * Math.pow(2, attempt));
+                    cockpitState.reconnectTimer = setTimeout(connectCockpitWebSocket, delayMs);
                 };
                 ws.onmessage = (ev) => {
                     try {
@@ -11773,6 +11846,7 @@ sim_out = execute_scenario(scenario_name)
             cockpitRenderProcessPipelineSvg();
             loadCanonicalCockpitDrills();
             refreshCockpitState();
+            if (typeof refreshCognitiveStatus === 'function') refreshCognitiveStatus();
             connectCockpitWebSocket();
         }
 
@@ -11889,51 +11963,8 @@ sim_out = execute_scenario(scenario_name)
             }
         }
         window.addEventListener('online', () => {
-            async function refreshCognitiveStatus() {
-            if (document.hidden) return;
-            try {
-                const data = await apiInvoke('get_cognitive_status', {});
-                const hashEl = document.getElementById('cog-suite-hash');
-                const badgeEl = document.getElementById('cog-audit-badge');
-                const budgetEl = document.getElementById('cog-s2-budget');
-                const ksEl = document.getElementById('cog-ks-state');
-                const btnEl = document.getElementById('cog-ks-toggle-btn');
-                if (hashEl && data.suite_manifest_blake3) {
-                    hashEl.textContent = String(data.suite_manifest_blake3).slice(0, 12);
-                }
-                const chainValid = Boolean(data.alignment && data.alignment.chain_valid);
-                if (badgeEl) {
-                    badgeEl.textContent = chainValid ? 'CHAIN OK' : 'CHAIN TAMPERED';
-                    badgeEl.style.color = chainValid ? '#4ade80' : '#f87171';
-                }
-                if (budgetEl && data.system2_budget) {
-                    const b = data.system2_budget;
-                    budgetEl.textContent = b.allowed ? `${b.max_nodes}n/${b.max_depth}d` : 'PAUSED';
-                }
-                const engaged = Boolean(data.alignment && data.alignment.kill_switch_engaged);
-                window.__hgbCogKillSwitch = engaged;
-                if (ksEl) ksEl.textContent = engaged ? 'ENGAGED' : 'RELEASED';
-                if (btnEl) btnEl.textContent = engaged ? 'Release Kill-Switch' : 'Engage Kill-Switch';
-            } catch (_e) {
-                // ignore when cockpit is disconnected
-            }
-        }
-
-        async function toggleCognitiveKillSwitch() {
-            const nextState = !Boolean(window.__hgbCogKillSwitch);
-            try {
-                await apiInvoke('toggle_cognitive_kill_switch', {
-                    engaged: nextState,
-                    reason: nextState ? 'operator kill-switch engaged via cockpit' : 'operator released kill-switch',
-                    trigger_rollback: nextState,
-                });
-                await refreshCognitiveStatus();
-            } catch (e) {
-                console.warn('Kill-switch toggle failed:', e);
-            }
-        }
-
-        pollServerHealth();
+            pollServerHealth();
+            if (typeof refreshCognitiveStatus === 'function') refreshCognitiveStatus();
             if (typeof flushOfflineDrafts === 'function') flushOfflineDrafts();
         });
         window.addEventListener('offline', () => {
@@ -12068,6 +12099,9 @@ sim_out = execute_scenario(scenario_name)
                 await refreshCognitiveStatus();
             } catch (e) {
                 console.warn('Kill-switch toggle failed:', e);
+                if (typeof toast !== 'undefined' && toast.error) {
+                    toast.error('Kill-switch toggle failed: ' + (e.message || e));
+                }
             }
         }
 

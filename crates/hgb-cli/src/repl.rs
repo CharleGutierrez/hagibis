@@ -1101,8 +1101,8 @@ impl ReplEditor {
 
                         // ── Tab Autocompletion ──────────────────────────
                         KeyCode::Tab => {
-                            let current_text: String = buffer.iter().collect();
-                            let prefix = &current_text[..cursor];
+                            let prefix_owned: String = buffer.iter().take(cursor).collect();
+                            let prefix = prefix_owned.as_str();
 
                             let completions = Self::get_completions(prefix);
                             if completions.is_empty() {
@@ -1297,7 +1297,7 @@ impl HagibisRepl {
 
         // 3. Account Identity
         let account_email = hgb_core::GeminiOAuthManager::get_account_email()
-            .unwrap_or_else(|| "buzer.agy@gmail.com".to_string());
+            .unwrap_or_else(|| "local-session".to_string());
         let account_pill_colored = format!("[👤 {}]", account_email).green().bold();
 
         // 4. Workspace Directory
@@ -1305,8 +1305,13 @@ impl HagibisRepl {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| ".".to_string());
         let max_cwd_len = inner_width.saturating_sub(18);
-        let display_cwd = if cwd.chars().count() > max_cwd_len && max_cwd_len > 10 {
-            format!("...{}", &cwd[cwd.len().saturating_sub(max_cwd_len - 3)..])
+        let cwd_chars = cwd.chars().count();
+        let display_cwd = if cwd_chars > max_cwd_len && max_cwd_len > 10 {
+            let tail: String = cwd
+                .chars()
+                .skip(cwd_chars.saturating_sub(max_cwd_len - 3))
+                .collect();
+            format!("...{}", tail)
         } else {
             cwd.clone()
         };

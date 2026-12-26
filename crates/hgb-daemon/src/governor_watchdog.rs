@@ -1152,9 +1152,9 @@ impl GovernorWatchdog {
         // 1. Autonomously sample process tree
         let processes = sample_process_trees();
 
-        // 2. Synthesize diagnostic prompt & invoke local Ollama model or deterministic fallback
-        let prompt = build_diagnostic_prompt(&trigger, cpu_temp_c, battery_draw_w, mglru_pressure, &processes);
-        let corrective = self.query_ollama_or_synthesize(&prompt, &trigger, &processes).await;
+        // 2. Deterministic corrective synthesis (never load local Ollama during thermal/OOM emergencies!)
+        let _prompt = build_diagnostic_prompt(&trigger, cpu_temp_c, battery_draw_w, mglru_pressure, &processes);
+        let corrective = parse_corrective_parameters("", &trigger, &processes);
 
         // 3. Execute governor reconfiguration
         let action_summary = format!(

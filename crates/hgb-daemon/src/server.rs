@@ -942,12 +942,15 @@ pub async fn spawn_cockpit_hud_server(state: Arc<DaemonState>, port: u16) -> tok
 
 /// Spawn the periodic telemetry publisher broadcasting to active HUD subscribers and Cockpit TelemetryWebSocketHub
 pub fn spawn_telemetry_publisher(state: Arc<DaemonState>, interval: std::time::Duration) -> tokio::task::JoinHandle<()> {
+    let safe_interval = interval.max(std::time::Duration::from_secs(5));
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
+        let mut ticker = tokio::time::interval(safe_interval);
         loop {
             ticker.tick().await;
-            let telemetry = state.collect_hud_telemetry().await;
-            let _ = state.hud_broadcast.send(telemetry);
+            if state.hud_broadcast.receiver_count() > 0 {
+                let telemetry = state.collect_hud_telemetry().await;
+                let _ = state.hud_broadcast.send(telemetry);
+            }
             let _ = state.enterprise_control.collect_cockpit_packet().await;
         }
     })
@@ -1556,11 +1559,7 @@ impl HagibisDaemon {
                         if !top_skills.is_empty() {
                             final_prompt.push_str("\n\n--- AUTO-INJECTED SKILLS ---\n");
                             for skill in top_skills {
-                                let content = if skill.content.len() > 1000 {
-                                    &skill.content[..1000]
-                                } else {
-                                    &skill.content
-                                };
+                                let content: String = skill.content.chars().take(1000).collect();
                                 final_prompt.push_str(&format!("Skill [{}]: {}\n{}\n\n", skill.name, skill.description, content));
                             }
                         }
@@ -3689,7 +3688,7 @@ impl HagibisDaemon {
             // 80. Full-Duplex Ambient Conversational Voice Loop
             HgbRequest::ContinuousVoiceTurn { speaker, transcript, intent_action, energy } => {
                 let mutex = hgb_core::ContinuousVoiceDuplex::global();
-                let mut guard = mutex.lock().unwrap();
+                let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(e) = energy {
                     guard.process_vad_energy(e);
                 }
@@ -4589,7 +4588,8 @@ impl HagibisDaemon {
                 }
             }
             HgbRequest::ShmRingPop { ring_name: _, max_bytes } => {
-                let mut buf = vec![0u8; max_bytes];
+                let capped = max_bytes.min(16 * 1024 * 1024);
+                let mut buf = vec![0u8; capped];
                 let mut ring = state.shm_ring.lock().await;
                 match ring.pop(&mut buf) {
                     Ok(n) => {
@@ -6065,11 +6065,7 @@ impl HagibisDaemon {
                 if !top_skills.is_empty() {
                     final_prompt.push_str("\n\n--- AUTO-INJECTED SKILLS ---\n");
                     for skill in top_skills {
-                        let content = if skill.content.len() > 1000 {
-                            &skill.content[..1000]
-                        } else {
-                            &skill.content
-                        };
+                        let content: String = skill.content.chars().take(1000).collect();
                         final_prompt.push_str(&format!("Skill [{}]: {}\n{}\n\n", skill.name, skill.description, content));
                     }
                 }

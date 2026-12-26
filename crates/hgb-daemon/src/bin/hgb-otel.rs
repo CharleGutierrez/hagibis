@@ -922,6 +922,11 @@ pub async fn run_cycle(
         if let Some(parent) = jsonl_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
+        if fs::metadata(jsonl_path).map(|m| m.len() >= 5 * 1024 * 1024).unwrap_or(false) {
+            let mut backup = jsonl_path.as_os_str().to_os_string();
+            backup.push(".1");
+            let _ = fs::rename(jsonl_path, backup);
+        }
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(jsonl_path) {
             let line = json!({
                 "event_type": "node_health",

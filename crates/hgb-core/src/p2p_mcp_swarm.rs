@@ -23,8 +23,8 @@ use crate::error::{HgbError, Result};
 use crate::mcp_server::HagibisMcpServer;
 use crate::p2p_swarm_federation::{read_free_ram_mb, SWARM_FRAME_MAGIC};
 
-pub const DEFAULT_P2P_MCP_PORT: u16 = 8970;
-pub const DEFAULT_UDP_DISCOVERY_PORT: u16 = 8970;
+pub const DEFAULT_P2P_MCP_PORT: u16 = 8972;
+pub const DEFAULT_UDP_DISCOVERY_PORT: u16 = 8972;
 pub const P2P_DISCOVERY_MAGIC: u32 = 0x48474253; // 'HGBS'
 pub const DEFAULT_MCP_HEARTBEAT_SECS: u64 = 5;
 pub const DEFAULT_PEER_TIMEOUT_SECS: i64 = 15;

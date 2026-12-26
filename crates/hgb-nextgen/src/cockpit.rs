@@ -2399,7 +2399,7 @@ impl Default for CockpitState {
 impl CockpitState {
     pub fn new() -> Self {
         let auth_account = hgb_core::GeminiOAuthManager::get_account_email()
-            .unwrap_or_else(|| "buzer.agy@gmail.com".to_string());
+            .unwrap_or_else(|| "local-session".to_string());
         let workspace_path = std::env::current_dir()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "/home/dyna/TGS Projects/hagibis".to_string());
@@ -2528,10 +2528,10 @@ impl CockpitState {
         self.hud_telemetry.read().ok().and_then(|guard| guard.clone())
     }
 
-    /// Connect and start background WebSocket subscriber streaming `/ws/cockpit_hud`
+    /// Connect and start background WebSocket subscriber streaming `/ws/cockpit_hud` (idempotent)
     pub fn start_hud_subscriber(&mut self) {
-        if let Some(sub) = &self.hud_subscriber {
-            // Share the same hud_telemetry buffer
+        if let Some(sub) = self.hud_subscriber.take() {
+            // Rebind once into the shared hud_telemetry buffer so repeated calls never leak tasks
             let shared_sub = CockpitHudSubscriber::with_shared_telemetry(
                 sub.endpoint.clone(),
                 Arc::clone(&self.hud_telemetry),
@@ -4580,7 +4580,8 @@ Otherwise, answer directly with high precision.";
         }
     }
 
-    // 5. In-Process GeminiProvider if credentials exist
+    // 5. In-Process GeminiProvider if credentials exist (never silently leak explicit local Ollama models to cloud)
+    if !hgb_core::OllamaProvider::is_ollama_model(&model_pill) {
     if let Some(provider) = hgb_core::GeminiProvider::auto_discover() {
         use hgb_core::traits::HgbProvider;
         let multi_prompt = if history.is_empty() {
@@ -4649,6 +4650,7 @@ Otherwise, answer directly with high precision.";
                 last_provider_err = Some(("Google Gemini", err.to_string()));
             }
         }
+    }
     }
 
     // 6. Real Provider Error Report OR Standalone Local Fallback

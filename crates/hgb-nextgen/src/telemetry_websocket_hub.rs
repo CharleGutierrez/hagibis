@@ -2551,6 +2551,15 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
           <option value="extreme_mojo_hysteresis_psi">L4 Extreme: Mojo Homeostatic 500ms-Ahead OOM/PSI Suppression</option>
           <option value="impossible_non_terminating_spec">L5 Frontier-Hard (Halting/Undecidable): Bounded Fuel + Landlock Guard</option>
           <option value="impossible_split_brain_consensus">L6 Frontier-Hard (FLP/CAP Partition): Merkle Anti-Entropy Converge</option>
+          <option value="super_complex_microvm_overlayfs">L7 Super-Complex: Firecracker MicroVM + OverlayFS Dual-Sandbox Handoff</option>
+          <option value="super_complex_zero_copy_npu_dma">L8 Super-Complex: Zero-Copy WASI-NN / Arrow / SHM SPSC + NPU DMA Pipeline</option>
+          <option value="extreme_unsloth_qlora_hotswap">L9 Extreme: Unsloth QLoRA to GGUF/SafeTensors WASM/NPU Hot-Swap</option>
+          <option value="extreme_autopoietic_ast_pgo_bolt">L10 Extreme: Autopoietic SLM AST Synthesis + PGO/BOLT Self-Recompile</option>
+          <option value="impossible_council_chrono_phantom">L11 Frontier-Hard: Council-of-Elders Debate + ChronoWarp 4D + Phantom Swarm</option>
+          <option value="cognitive_eval_promotion_gate">L12 Cognitive OS: Deterministic Eval Harness &amp; Promotion Gate</option>
+          <option value="cognitive_causal_world_model">L13 Cognitive OS: 3-Tier Causal World Model &amp; Belief Decay</option>
+          <option value="cognitive_system2_mcts_verify">L14 Cognitive OS: System-2 MCTS Speculative Search &amp; Formal Verify</option>
+          <option value="cognitive_metacognition_alignment">L15 Cognitive OS: Metacognitive Council, Safe Onboarding &amp; Kill-Switch</option>
         </select>
         <button type="button" id="proc-play-btn" class="btn-accent" onclick="playAnimatedProcess()" aria-label="Animate Selected Process">Animate</button>
         <button type="button" id="proc-step-btn" onclick="stepAnimatedProcess()" aria-label="Step Process Stage">Step</button>
@@ -2993,6 +3002,69 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
         { name: 'Merkle Diff', desc: 'Exchange compact Merkle anti-entropy digests across fabric', control: { action: 'sync_vector_fabric', payload: { failure_snapshot: false } } },
         { name: 'Witness Converge', desc: 'Restore peer with winning canonical state hash', control: { action: 'mesh_node_action', shard_id: 'node-alpha', mode: 'restore', payload: { op: 'restore' } } },
         { name: 'Linearizable OK', desc: 'Confirm zero split-brain divergence across cluster mesh', control: null }
+      ]},
+      super_complex_microvm_overlayfs: { tier: 'L7 Super-Complex', stages: [
+        { name: 'Snapshot Repo', desc: 'Capture bounded workspace snapshot without touching /dev/shm', control: null },
+        { name: 'Overlay CoW Cap', desc: 'Mirror workspace with 64 MiB total / 8 MiB file safety caps', control: { action: 'execute_tiered_task', tier: 'microvm', task: 'overlayfs_cow_preflight', capability: 'fs:cow' } },
+        { name: 'Jail Boot', desc: 'Spawn isolated ephemeral sandbox with PGID guard', control: { action: 'execute_tiered_task', tier: 'microvm', task: 'microvm_jail_boot', capability: 'vm:exec' } },
+        { name: 'Seccomp/eBPF Gate', desc: 'Enforce syscall allowlist & IMDS SSRF block inside jail', control: { action: 'apply_ebpf_policy', mode: 'enforce_kill' } },
+        { name: 'Atomic Merge', desc: 'Promote verified diff atomically or roll back on fault', control: { action: 'canary_rollback' } }
+      ]},
+      super_complex_zero_copy_npu_dma: { tier: 'L8 Super-Complex', stages: [
+        { name: 'Arrow Columnar', desc: 'Pin aligned zero-copy Apache Arrow f32 tensor buffers', control: null },
+        { name: 'SHM SPSC Ring', desc: 'Reserve bounded lock-free SPSC slot with spin timeout guard', control: null },
+        { name: 'WASI-NN Fuel Cap', desc: 'Execute guest tensor kernel under StoreLimits + fuel ceiling', control: { action: 'execute_tiered_task', tier: 'wasm', task: 'wasi_nn_zero_copy_infer', capability: 'wasm:invoke' } },
+        { name: 'NPU DMA Route', desc: 'Schedule DMA transfer respecting thermal <=78C headroom', control: { action: 'lookahead_probe' } },
+        { name: 'Zero-Copy Verify', desc: 'Confirm 0 tensor copies and bounded resident RAM', control: null }
+      ]},
+      extreme_unsloth_qlora_hotswap: { tier: 'L9 Extreme', stages: [
+        { name: 'Failure Dataset', desc: 'Curate instruction tuning batch from failure casebook & OTel traces', control: { action: 'sync_vector_fabric', payload: { failure_snapshot: true } } },
+        { name: 'QLoRA Bounded', desc: 'Execute 4-bit LoRA export with streaming copy (no RAM spike)', control: null },
+        { name: 'BLAKE3 & Shape', desc: 'Verify SafeTensors tensor geometry, disjoint spans, and BLAKE3 digest', control: null },
+        { name: 'RAM Budget Check', desc: 'Enforce <=1536 MB / 2-model resident budget & <=78C thermal gate', control: { action: 'governor_mode', mode: 'balanced' } },
+        { name: 'Atomic Swap', desc: 'Swap adapter or roll back cleanly on SLA breach', control: { action: 'rollback_model_weights' } }
+      ]},
+      extreme_autopoietic_ast_pgo_bolt: { tier: 'L10 Extreme', stages: [
+        { name: 'AST Diagnostic', desc: 'Capture compiler/runtime trace & map hot AST symbol paths', control: { action: 'predictive_pgo_advice' } },
+        { name: 'SLM Patch Synth', desc: 'Synthesize minimal candidate patch preserving unsafe invariants', control: null },
+        { name: 'Sandbox Verify', desc: 'Compile & verify with CARGO_BUILD_JOBS=1 inside isolated sandbox', control: { action: 'execute_tiered_task', tier: 'wasm', task: 'ast_policy_static_check', capability: 'wasm:invoke' } },
+        { name: 'ThinLTO+PGO', desc: 'Rebuild hot layout with ThinLTO (safe for 8GB host RAM)', control: { action: 'trigger_pgo_bolt', mode: 'auto' } },
+        { name: 'Rollback Ready', desc: 'Seal provenance receipt & arm canary rollback handle', control: { action: 'canary_rollback' } }
+      ]},
+      impossible_council_chrono_phantom: { tier: 'L11 Frontier-Hard', stages: [
+        { name: 'Fork 4D Snapshot', desc: 'Capture ChronoWarp atomic checkpoint before speculative debate', control: null },
+        { name: 'Council Critique', desc: 'Run multi-agent adversarial review over proposed change', control: { action: 'propose_bft_workflow', workflow: 'Council critique round', simulate_byzantine: false } },
+        { name: 'Phantom Load', desc: 'Replay synthetic traffic percentiles against candidate state', control: { action: 'inject_chaos', kind: 'latency_spike', intensity: 0.3 } },
+        { name: 'Consensus Verdict', desc: 'Gate promotion on 2f+1 honest quorum + SLA compliance', control: { action: 'propose_bft_workflow', workflow: 'Seal council verdict', simulate_byzantine: false } },
+        { name: 'Commit or Rewind', desc: 'Commit verified winner or rewind cleanly in <50ms', control: { action: 'ebpf_quarantine_rollback' } }
+      ]},
+      cognitive_eval_promotion_gate: { tier: 'L12 Cognitive OS', stages: [
+        { name: 'Suite Lock', desc: 'Verify BLAKE3 hash of locked multi-domain benchmark manifest', control: null },
+        { name: 'Trajectory Log', desc: 'Record canonical state->hypothesis->plan->action->outcome trace', control: null },
+        { name: 'Domain Evals', desc: 'Run coding, formal logic, sysops, tool synthesis & safety suites', control: { action: 'execute_tiered_task', tier: 'wasm', task: 'cognitive_eval_smoke', capability: 'wasm:invoke' } },
+        { name: 'Regression Diff', desc: 'Block promotion if any domain accuracy or safety score regresses', control: null },
+        { name: 'Gate Verdict', desc: 'Emit signed promotion receipt or reject candidate adapter', control: null }
+      ]},
+      cognitive_causal_world_model: { tier: 'L13 Cognitive OS', stages: [
+        { name: 'Episodic Log', desc: 'Persist timestamped task episode and environment diff in SQLite', control: { action: 'sync_vector_fabric', payload: { failure_snapshot: false } } },
+        { name: 'Semantic Fact', desc: 'Extract verified schema/contract fact with provenance & TTL', control: null },
+        { name: 'Causal Edge', desc: 'Link (precondition, action) -> observed_effect belief edge', control: null },
+        { name: 'Contradiction Decay', desc: 'Automatically decay belief confidence on contradicting observations', control: null },
+        { name: 'SQLite Consolidate', desc: 'Run bounded single-tx consolidation within RAM/thermal caps', control: null }
+      ]},
+      cognitive_system2_mcts_verify: { tier: 'L14 Cognitive OS', stages: [
+        { name: 'Thermal Budget', desc: 'Scale MCTS depth/nodes strictly under <=78C and >=1000MB RAM', control: { action: 'lookahead_probe' } },
+        { name: 'Chrono Snapshot', desc: 'Capture instant rollback checkpoint before branching search', control: null },
+        { name: 'Beam Expand', desc: 'Explore candidate action branches inside isolated sandbox', control: { action: 'execute_tiered_task', tier: 'wasm', task: 'system2_beam_expand', capability: 'wasm:invoke' } },
+        { name: 'SMT/WASM Prune', desc: 'Prune invalid branches mathematically via SMT/type invariants', control: null },
+        { name: 'Verified Commit', desc: 'Commit highest-utility formally verified action sequence', control: null }
+      ]},
+      cognitive_metacognition_alignment: { tier: 'L15 Cognitive OS', stages: [
+        { name: 'Council Entropy', desc: 'Score epistemic uncertainty & multi-model disagreement', control: null },
+        { name: 'Stall/Loop Probe', desc: 'Detect repeated failures/cycles and shift reasoning strategy', control: null },
+        { name: 'WIT Capability', desc: 'Validate minimal typed WIT contract before tool onboarding', control: null },
+        { name: 'Mesh Offload', desc: 'Offload heavy compute to remote mesh peers if laptop is constrained', control: null },
+        { name: 'BLAKE3 Audit Seal', desc: 'Append hash-chained record with live kill-switch readiness', control: null }
       ]}
     };
 

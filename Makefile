@@ -152,7 +152,7 @@ pgo-build:
 	@echo "[PGO] Step 1/4: Cleaning old profiles & instrumenting build..."
 	rm -rf $(PGO_DATA_DIR)
 	mkdir -p $(PGO_DATA_DIR)
-	RUSTFLAGS="-Cprofile-generate=$(PGO_DATA_DIR) $(BOLT_RELOC_FLAGS)" cargo build --release -p hgb-cli -p hgb-daemon -p hgb-wasm-kernel
+	CARGO_BUILD_JOBS=1 OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1 RUSTFLAGS="-Cprofile-generate=$(PGO_DATA_DIR) $(BOLT_RELOC_FLAGS)" cargo build --release -p hgb-cli -p hgb-daemon -p hgb-wasm-kernel
 
 # Step 2: Run representative benchmark training workload
 pgo-train:
@@ -224,7 +224,7 @@ pgo-release:
 		echo "ERROR: Profile data $(PGO_DATA_DIR)/merged.profdata not found. Run 'make pgo-train' and 'make pgo-merge' first." >&2; \
 		exit 1; \
 	fi
-	CARGO_BUILD_JOBS=1 OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1 RUSTFLAGS="-Cprofile-use=$(PGO_DATA_DIR)/merged.profdata -Cllvm-args=-pgo-warn-missing-function -Clto=thin -Ccodegen-units=1 -Ctarget-cpu=native $(BOLT_RELOC_FLAGS)" cargo build --release -p hgb-cli -p hgb-daemon -p hgb-wasm-kernel
+	CARGO_BUILD_JOBS=1 OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1 RUSTFLAGS="-Cprofile-use=$(PGO_DATA_DIR)/merged.profdata -Cllvm-args=-pgo-warn-missing-function -Clto=off -Ccodegen-units=16 $(BOLT_RELOC_FLAGS)" cargo build --release -p hgb-cli -p hgb-daemon -p hgb-wasm-kernel
 	@mkdir -p target/release
 	@cp -f $(CARGO_TARGET_DIR)/release/hgb target/release/hgb 2>/dev/null || true
 	@cp -f $(CARGO_TARGET_DIR)/release/hgbd target/release/hgbd 2>/dev/null || true

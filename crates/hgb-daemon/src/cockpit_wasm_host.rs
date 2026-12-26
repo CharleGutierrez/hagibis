@@ -160,6 +160,7 @@ pub const COCKPIT_WASM_HOST_HTML: &str = r##"<!DOCTYPE html>
       const fromUrl = hash.get("hgb_token") || hash.get("token") || search.get("token");
       if (fromUrl) {
         sessionStorage.setItem("hgb_cockpit_token", fromUrl);
+        sessionStorage.setItem("hgb_token", fromUrl);
         if (history.replaceState) {
           hash.delete("hgb_token");
           hash.delete("token");
@@ -170,7 +171,7 @@ pub const COCKPIT_WASM_HOST_HTML: &str = r##"<!DOCTYPE html>
         }
         return fromUrl;
       }
-      return sessionStorage.getItem("hgb_cockpit_token") || "";
+      return sessionStorage.getItem("hgb_cockpit_token") || sessionStorage.getItem("hgb_token") || "";
     } catch (_) { return ""; }
   }
   function authHeaders(extra) {
@@ -529,9 +530,17 @@ pub async fn build_cockpit_wasm_snapshot(state: &Arc<EnterpriseControlPlane>) ->
             "agent_swarm".to_string(),
             json!([
                 {
-                    "id": "primary-governor",
+                    "agent_id": "primary-governor",
+                    "spiffe_id": "spiffe://hagibis.mesh/ns/local/sa/primary-governor",
                     "role": "MojoPidGovernor",
-                    "status": if pkt.neural_governor.exhaustion_prob_500ms >= 0.7 { "SHEDDING" } else { "ACTIVE" },
+                    "status": if pkt.neural_governor.exhaustion_prob_500ms >= 0.7 { "THROTTLED" } else { "RUNNING" },
+                    "npu_alloc_pct": if pkt.neural_governor.exhaustion_prob_500ms >= 0.7 { 25.0 } else { 40.0 },
+                    "tokens_used": pkt.tiered_exec.wasm_executions.saturating_mul(256),
+                    "token_budget": 100_000,
+                    "cost_usd": 0.0,
+                    "cost_budget_usd": 5.0,
+                    "hot_swapped_plugins": pkt.unified_warm_pool.active_wasm_adapters.len(),
+                    "deadlock_score": 0.0,
                     "thermal_c": thermal_c,
                     "queue_depth": 0
                 }

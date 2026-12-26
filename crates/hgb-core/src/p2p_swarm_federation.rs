@@ -853,7 +853,12 @@ impl P2pMeshTransport {
             .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::from_secs(10)))
             .build();
 
-        let _ = swarm.listen_on(self.listen_multiaddr.clone());
+        if let Err(e) = swarm.listen_on(self.listen_multiaddr.clone()) {
+            eprintln!(
+                "[hgb-p2p-federation] Failed to bind libp2p listen address {}: {}",
+                self.listen_multiaddr, e
+            );
+        }
 
         self.is_running.store(true, Ordering::SeqCst);
         let transport = Arc::clone(self);

@@ -53,19 +53,19 @@ DEFAULT_OTEL_SINK = Path("/tmp/hgb_otel_events.jsonl")
 
 PROFILE_CGROUP_POLICIES: Dict[str, Dict[str, str]] = {
     "performance": {
-        "CPUWeight": "200",
-        "CPUQuota": "",
-        "MemoryHigh": "4G",
+        "CPUWeight": "120",
+        "CPUQuota": "120%",
+        "MemoryHigh": "1280M",
     },
     "balanced": {
-        "CPUWeight": "120",
-        "CPUQuota": "",
-        "MemoryHigh": "3G",
+        "CPUWeight": "100",
+        "CPUQuota": "100%",
+        "MemoryHigh": "1024M",
     },
     "powersave": {
         "CPUWeight": "60",
-        "CPUQuota": "150%",
-        "MemoryHigh": "2G",
+        "CPUQuota": "75%",
+        "MemoryHigh": "768M",
     },
 }
 
@@ -254,8 +254,9 @@ def apply_thermal_downclock(
 ) -> Dict[str, Any]:
     """Enforces hardware frequency downclocking and systemd cgroup task shedding on thermal alert."""
     pct = max(30, min(100, int(max_freq_pct)))
-    quota = f"{max(50, pct * 2)}%" if pct < 100 else ""
-    weight = "40" if pct <= 50 else ("60" if pct < 100 else "120")
+    quota = f"{max(25, pct)}%" if pct < 100 else "100%"
+    weight = "40" if pct <= 50 else ("60" if pct < 100 else "100")
+    mem_high = "512M" if pct < 100 else "768M"
     cgroup_ok = True
     for unit in target_units:
         proc = subprocess.run(
@@ -266,6 +267,7 @@ def apply_thermal_downclock(
                 unit,
                 f"CPUWeight={weight}",
                 f"CPUQuota={quota}",
+                f"MemoryHigh={mem_high}",
             ],
             capture_output=True,
             text=True,
@@ -294,13 +296,18 @@ def apply_thermal_downclock(
 
 
 def select_adaptive_profile(sample: HardwareTelemetrySample, pid_output: float) -> str:
-    """Maps live host hardware sample and Mojo PID hysteresis scalar to safe operating profile."""
-    if sample.cpu_pkg_temp_c >= 80.0 or sample.mem_used_pct >= 88.0:
+    """Maps live host hardware sample and Mojo PID hysteresis scalar to safe operating profile.
+    Never boosts into `performance` while RAM, temperature, or 2-core load is already elevated."""
+    if sample.cpu_pkg_temp_c >= 72.0 or sample.mem_used_pct >= 80.0:
         return "powersave"
     if (
-        sample.load_1m >= 2.0
-        or (sample.hgbd_snapshot and sample.hgbd_snapshot.mpmc_depth > 4)
-        or pid_output >= 1.25
+        sample.cpu_pkg_temp_c < 68.0
+        and sample.mem_used_pct < 75.0
+        and sample.load_1m < 2.0
+        and (
+            (sample.hgbd_snapshot and sample.hgbd_snapshot.mpmc_depth > 4)
+            or pid_output >= 1.25
+        )
     ):
         return "performance"
     if sample.load_1m < 0.35 and sample.mem_used_pct < 55.0:
@@ -398,6 +405,11 @@ class HagibisHostController:
             },
         )
         self.otel_sink.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if self.otel_sink.exists() and self.otel_sink.stat().st_size >= 5 * 1024 * 1024:
+                self.otel_sink.replace(self.otel_sink.with_name(f"{self.otel_sink.name}.1"))
+        except OSError:
+            pass
         with self.otel_sink.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(event.to_dict(), sort_keys=True) + "\n")
 

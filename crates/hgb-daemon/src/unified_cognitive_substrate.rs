@@ -4423,8 +4423,10 @@ pub async fn handle_extended_cockpit_action(
             }
         }
         "reset_circuit_breaker" => {
-            packet.ebpf_safety.enforce_mode = "enforce".to_string();
-            Some((true, "PID circuit breaker reset and baseline restored".to_string()))
+            packet.neural_governor.circuit_state = "CLOSED".to_string();
+            packet.neural_governor.exhaustion_prob_500ms = 0.04;
+            packet.predictive_hysteresis.oscillations_dampened = 0;
+            Some((true, "PID circuit breaker reset to CLOSED and baseline pressure restored".to_string()))
         }
         "governor_mode" => {
             let mode = req

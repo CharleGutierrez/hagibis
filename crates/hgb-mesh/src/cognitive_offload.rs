@@ -72,8 +72,16 @@ impl CognitiveOffloadRouter {
                 reason: "sovereign control/memory/safety workload pinned locally".into(),
             };
         }
-        // Hard invariant 2: confidential PII never leaves host.
+        // Hard invariant 2: confidential PII never leaves host, but defer heavy jobs near safety floor.
         if req.is_confidential_pii {
+            if local.thermal_c >= 78.0
+                || local.avail_ram_mb < 1000
+                || local.avail_ram_mb < req.required_ram_mb
+            {
+                return CognitivePlacement::DeferredLocal {
+                    reason: "airgap firewall: confidential PII deferred due to local thermal/RAM safety floor".into(),
+                };
+            }
             return CognitivePlacement::LocalSovereign {
                 reason: "airgap firewall: confidential PII pinned locally".into(),
             };
@@ -165,8 +173,15 @@ mod tests {
             required_ram_mb: 4096,
             prefers_gpu: true,
         };
+        // Near safety floor: PII must defer locally rather than offload remotely or OOM/overheat host.
         assert!(matches!(
             CognitiveOffloadRouter::decide_placement(&pii_req, &local, &peers),
+            CognitivePlacement::DeferredLocal { .. }
+        ));
+        // With healthy headroom: PII stays pinned locally and never leaves the host.
+        let healthy = LocalHostHeadroom { avail_ram_mb: 6000, thermal_c: 55.0, has_local_gpu: false };
+        assert!(matches!(
+            CognitiveOffloadRouter::decide_placement(&pii_req, &healthy, &peers),
             CognitivePlacement::LocalSovereign { .. }
         ));
     }

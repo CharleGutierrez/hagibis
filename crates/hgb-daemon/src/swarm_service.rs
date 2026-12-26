@@ -65,9 +65,17 @@ impl SwarmDaemonService {
         let listen_addr = format!("0.0.0.0:{}", listen_port)
             .parse::<SocketAddr>()
             .map_err(|e| HgbError::Execution(e.to_string()))?;
+        let mcp_port = std::env::var("HGB_SWARM_MCP_PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|&p| p != listen_port)
+            .unwrap_or_else(|| listen_port.saturating_add(2));
+        let mcp_addr = format!("0.0.0.0:{}", mcp_port)
+            .parse::<SocketAddr>()
+            .map_err(|e| HgbError::Execution(e.to_string()))?;
 
         let engine = Arc::new(SwarmFederationEngine::new(node_id.clone(), listen_addr, ws.clone())?);
-        let mcp_swarm = Arc::new(P2pMcpSwarmEngine::new(node_id, listen_addr, ws)?);
+        let mcp_swarm = Arc::new(P2pMcpSwarmEngine::new(node_id, mcp_addr, ws)?);
 
         Ok(Self {
             engine,
@@ -96,12 +104,24 @@ impl SwarmDaemonService {
             return Ok(());
         }
 
-        // 1. Start TCP listener for binary framed IPC
-        let tcp_join = self.engine.start_tcp_listener().await?;
+        // 1. Start TCP listener for binary framed IPC (reset is_running if bind fails)
+        let tcp_join = match self.engine.start_tcp_listener().await {
+            Ok(h) => h,
+            Err(e) => {
+                self.is_running.store(false, Ordering::SeqCst);
+                return Err(e);
+            }
+        };
         *self.tcp_handle.lock().await = Some(tcp_join);
 
-        let mcp_join = self.mcp_swarm.start_mesh_listener().await?;
-        tokio::spawn(mcp_join);
+        let mcp_join = match self.mcp_swarm.start_mesh_listener().await {
+            Ok(h) => h,
+            Err(e) => {
+                self.is_running.store(false, Ordering::SeqCst);
+                return Err(e);
+            }
+        };
+        drop(mcp_join);
 
         // 2. Start background heartbeat and stale node pruning maintenance task
         let engine_clone = Arc::clone(&self.engine);

@@ -2111,7 +2111,9 @@ impl VisualIdeServer {
         let preserve_router = match cloud.active_provider.as_str() {
             "openrouter" => !is_explicit_local && !matches!(classified, "gemini" | "anthropic" | "openai" | "codex" | "deepseek" | "xai" | "mistral" | "groq" | "nvidia"),
             "azure" => !is_explicit_local && (azure_dep_match || !is_explicit_cross_provider),
-            "local_openai" => !is_explicit_local && !is_explicit_cross_provider && !lower.starts_with("ollama/"),
+            "local_openai" | "llamacpp" | "lmstudio" | "vllm" | "sglang" => {
+                !is_explicit_local && !is_explicit_cross_provider && !lower.starts_with("ollama/")
+            }
             "copilot" => !is_explicit_local && matches!(classified, "anthropic" | "openai" | "codex" | "copilot"),
             "codex" => !is_explicit_local && matches!(classified, "openai" | "codex"),
             "openai" => !is_explicit_local && matches!(classified, "openai" | "codex") && has_openai_key,
@@ -2160,7 +2162,28 @@ impl VisualIdeServer {
         }
     }
 
+    fn reject_if_kill_switch(state: &Arc<Self>, action: &str) -> Option<axum::response::Response> {
+        if state.alignment_gate.is_kill_switch_engaged() {
+            Some(
+                (
+                    StatusCode::LOCKED,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!("Action '{}' blocked: Cognitive OS kill switch is engaged.", action),
+                        "kill_switch_engaged": true
+                    })),
+                )
+                    .into_response(),
+            )
+        } else {
+            None
+        }
+    }
+
     async fn handle_chat(State(state): State<Arc<Self>>, Json(payload): Json<ChatPayload>) -> impl IntoResponse {
+        if let Some(resp) = Self::reject_if_kill_switch(&state, "chat") {
+            return resp;
+        }
         let prompt_clone = payload.prompt.clone();
         let prompt_full = if let Some(ctx) = payload.context {
             format!("Code Context:\n```\n{}\n```\n\nTask: {}\nProvide direct, surgical code corrections.", ctx, prompt_clone)
@@ -2427,6 +2450,9 @@ impl VisualIdeServer {
     }
 
     async fn handle_terminal(State(state): State<Arc<Self>>, Json(payload): Json<TerminalPayload>) -> impl IntoResponse {
+        if let Some(resp) = Self::reject_if_kill_switch(&state, "terminal") {
+            return resp;
+        }
         let t0 = Instant::now();
         let dir = if let Some(ref wd) = payload.working_dir {
             if wd.trim().is_empty() {
@@ -3400,7 +3426,14 @@ impl VisualIdeServer {
         }
         let mut settings = state.cloud_settings.write().await;
         if let Some(prov) = req.provider.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-            settings.active_provider = prov.to_ascii_lowercase();
+            let norm_prov = match prov.to_ascii_lowercase().as_str() {
+                "local-server" => "local_openai",
+                "claude" => "anthropic",
+                "gguf" | "in-process-gguf" => "in-process",
+                other => other,
+            }
+            .to_string();
+            settings.active_provider = norm_prov;
             settings.active_model = chosen.to_string();
         } else {
             Self::apply_requested_model(&mut settings, Some(chosen));
@@ -3408,6 +3441,7 @@ impl VisualIdeServer {
         let saved = settings.save_to_disk(None).is_ok();
         let active_provider = settings.resolve_effective_provider();
         let active_model = settings.active_model.clone();
+        let _ = hgb_core::persist_active_model(&active_model);
         drop(settings);
         (
             StatusCode::OK,
@@ -3473,6 +3507,9 @@ impl VisualIdeServer {
     }
 
     async fn handle_autonomous_agent(State(state): State<Arc<Self>>, Json(payload): Json<AutonomousAgentPayload>) -> impl IntoResponse {
+        if let Some(resp) = Self::reject_if_kill_switch(&state, "autonomous_agent") {
+            return resp;
+        }
         for f in &payload.files {
             if let Err(e) = state.verify_contained_path(Path::new(f)) {
                 return (StatusCode::FORBIDDEN, e).into_response();
@@ -4153,6 +4190,9 @@ impl VisualIdeServer {
     }
 
     async fn handle_chat_stream(State(state): State<Arc<Self>>, Json(payload): Json<ChatPayload>) -> impl IntoResponse {
+        if let Some(resp) = Self::reject_if_kill_switch(&state, "chat_stream") {
+            return resp;
+        }
         let prompt_clone = payload.prompt.clone();
         let prompt_full = if let Some(ctx) = payload.context {
             format!("Code Context:\n```\n{}\n```\n\nTask: {}\nProvide direct, surgical code corrections.", ctx, prompt_clone)
@@ -4829,7 +4869,7 @@ impl VisualIdeServer {
                 "copilot" => "gpt-4o",
                 "azure" => test_settings.azure_deployment.as_deref().unwrap_or("gpt-4o"),
                 "ollama" | "in-process" | "in-process-gguf" => "qwen2.5-coder:1.5b",
-                "local_openai" => "local-model",
+                "local_openai" | "llamacpp" | "lmstudio" | "vllm" | "sglang" => "local-model",
                 _ => test_settings.active_model.as_str(),
             }.to_string();
         }
@@ -5038,6 +5078,9 @@ impl VisualIdeServer {
         State(state): State<Arc<Self>>,
         Json(req): Json<AgentStepRequest>,
     ) -> impl IntoResponse {
+        if let Some(resp) = Self::reject_if_kill_switch(&state, "agent_chat_step") {
+            return resp;
+        }
         if let Some(aa) = req.auto_approve {
             state.agent_loop.set_auto_approve(aa);
         }
@@ -5139,6 +5182,9 @@ impl VisualIdeServer {
         State(state): State<Arc<Self>>,
         Json(req): Json<AgentApproveRequest>,
     ) -> impl IntoResponse {
+        if let Some(resp) = Self::reject_if_kill_switch(&state, "agent_approve_tool") {
+            return resp;
+        }
         let resolved_call_id = if req.call_id.trim().eq_ignore_ascii_case("latest") {
             match state.agent_loop.resolve_latest_pending_approval_id().await {
                 Some(id) => id,
@@ -6790,6 +6836,9 @@ impl VisualIdeServer {
         State(state): State<Arc<Self>>,
         Json(req): Json<WasmPluginExecPayload>,
     ) -> impl IntoResponse {
+        if let Some(resp) = Self::reject_if_kill_switch(&state, "plugins_wasm_exec") {
+            return resp;
+        }
         if req.arrow_write_len > 1_048_576 || req.arrow_read_vector.len() > 1_048_576 {
             return (
                 StatusCode::BAD_REQUEST,
@@ -7538,6 +7587,9 @@ finally:
         State(state): State<Arc<Self>>,
         Json(req): Json<MicrovmExecPayload>,
     ) -> impl IntoResponse {
+        if let Some(resp) = Self::reject_if_kill_switch(&state, "microvm_exec") {
+            return resp;
+        }
         if let Err(resp) = Self::admit_heavy_workload(&state, "microvm_exec").await {
             return resp.into_response();
         }
@@ -7652,6 +7704,9 @@ finally:
         State(state): State<Arc<Self>>,
         Json(req): Json<AgentStreamReq>,
     ) -> impl IntoResponse {
+        if let Some(resp) = Self::reject_if_kill_switch(&state, "agent_stream") {
+            return resp;
+        }
         let goal = req.goal.trim().to_string();
         let active_file = req.active_file.clone();
         let (tx, rx) = tokio::sync::mpsc::channel::<axum::body::Bytes>(16);
@@ -7770,13 +7825,23 @@ finally:
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         state.alignment_gate.set_kill_switch(engaged, reason);
-        let latest_checkpoint = if trigger_rollback {
-            get_checkpoint_mgr()
-                .lock()
-                .ok()
-                .and_then(|mgr| mgr.get_checkpoints().first().map(|c| c.checkpoint_id.clone()))
+        let (latest_checkpoint, rollback_applied, rollback_error) = if trigger_rollback {
+            match get_checkpoint_mgr().lock() {
+                Ok(mgr) => {
+                    let newest_id = mgr.get_checkpoints().last().map(|c| c.checkpoint_id.clone());
+                    if engaged {
+                        match mgr.rollback_latest_files() {
+                            Ok(rep) => (Some(rep.checkpoint_id), true, None),
+                            Err(e) => (newest_id, false, Some(e.to_string())),
+                        }
+                    } else {
+                        (newest_id, false, None)
+                    }
+                }
+                Err(e) => (None, false, Some(format!("Checkpoint manager lock poisoned: {}", e))),
+            }
         } else {
-            None
+            (None, false, None)
         };
         let snap = state.alignment_gate.status_snapshot(8);
         (
@@ -7787,6 +7852,8 @@ finally:
                 "chain_valid": snap.chain_valid,
                 "latest_audit_hash": snap.latest_audit_hash,
                 "rollback_checkpoint_available": latest_checkpoint,
+                "rollback_applied": rollback_applied,
+                "rollback_error": rollback_error,
             })),
         )
             .into_response()
@@ -7861,7 +7928,11 @@ finally:
                     { "id": "super_complex_zero_copy_npu_dma", "tier": "L8 Super-Complex", "title": "Zero-Copy WASI-NN / Arrow / SHM SPSC + NPU DMA Pipeline", "stages": ["Arrow Columnar", "SHM SPSC Ring", "WASI-NN Fuel Cap", "NPU DMA Route", "Zero-Copy Verify"] },
                     { "id": "extreme_unsloth_qlora_hotswap", "tier": "L9 Extreme", "title": "Unsloth QLoRA to GGUF/SafeTensors WASM/NPU Hot-Swap", "stages": ["Failure Dataset", "QLoRA Bounded", "BLAKE3 & Shape", "RAM Budget Check", "Atomic Swap"] },
                     { "id": "extreme_autopoietic_ast_pgo_bolt", "tier": "L10 Extreme", "title": "Autopoietic SLM AST Synthesis + PGO/BOLT Self-Recompile", "stages": ["AST Diagnostic", "SLM Patch Synth", "Sandbox Verify", "ThinLTO+PGO", "Rollback Ready"] },
-                    { "id": "impossible_council_chrono_phantom", "tier": "L11 Frontier-Hard", "title": "Council-of-Elders Debate + ChronoWarp 4D + Phantom Swarm", "stages": ["Fork 4D Snapshot", "Council Critique", "Phantom Load", "Consensus Verdict", "Commit or Rewind"] }
+                    { "id": "impossible_council_chrono_phantom", "tier": "L11 Frontier-Hard", "title": "Council-of-Elders Debate + ChronoWarp 4D + Phantom Swarm", "stages": ["Fork 4D Snapshot", "Council Critique", "Phantom Load", "Consensus Verdict", "Commit or Rewind"] },
+                    { "id": "cognitive_eval_promotion_gate", "tier": "L12 Cognitive OS", "title": "Deterministic Eval Harness & Promotion Gate", "stages": ["Suite Lock", "Trajectory Log", "Domain Evals", "Regression Diff", "Gate Verdict"] },
+                    { "id": "cognitive_causal_world_model", "tier": "L13 Cognitive OS", "title": "3-Tier Causal World Model & Belief Decay", "stages": ["Episodic Log", "Semantic Fact", "Causal Edge", "Contradiction Decay", "SQLite Consolidate"] },
+                    { "id": "cognitive_system2_mcts_verify", "tier": "L14 Cognitive OS", "title": "System-2 MCTS Speculative Search & Formal Verify", "stages": ["Thermal Budget", "Chrono Snapshot", "Beam Expand", "SMT/WASM Prune", "Verified Commit"] },
+                    { "id": "cognitive_metacognition_alignment", "tier": "L15 Cognitive OS", "title": "Metacognitive Council, Safe Onboarding & Kill-Switch", "stages": ["Council Entropy", "Stall/Loop Probe", "WIT Capability", "Mesh Offload", "BLAKE3 Audit Seal"] }
                 ]
             })),
         )

@@ -376,7 +376,26 @@ impl CodexAuthEngine {
 
         let updated = serde_json::to_string_pretty(&v)
             .map_err(|e| HgbError::Serialization(e.to_string()))?;
-        std::fs::write(&auth_file, updated).map_err(HgbError::Io)?;
+        let tmp_file = auth_file.with_extension(format!("tmp.{}", std::process::id()));
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp_file)
+                .map_err(HgbError::Io)?;
+            f.write_all(updated.as_bytes()).map_err(HgbError::Io)?;
+            f.sync_all().map_err(HgbError::Io)?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&tmp_file, updated).map_err(HgbError::Io)?;
+        }
+        std::fs::rename(&tmp_file, &auth_file).map_err(HgbError::Io)?;
         Ok(())
     }
 
@@ -431,9 +450,9 @@ impl CodexAuthEngine {
     }
 
     /// Map requested model slug to an active Codex backend model
-    pub fn map_model_slug(requested: &str) -> &'static str {
+    pub fn map_model_slug(requested: &str) -> String {
         let lower = requested.trim().to_lowercase();
-        match lower.as_str() {
+        let mapped = match lower.as_str() {
             "gpt-6.2-astra" | "gpt-6.2" => "gpt-6.2-astra",
             "gpt-6.2-sol" => "gpt-6.2-sol",
             "gpt-6-astra" => "gpt-6-astra",
@@ -454,10 +473,11 @@ impl CodexAuthEngine {
             "o4-mini" => "o4-mini",
             "o3-pro" => "o3-pro",
             "o3" => "o3",
-            // Legacy OpenAI aliases map cleanly to the flagship Codex coding model
-            "gpt-4o" | "gpt-4o-mini" | "gpt-4.1" | "gpt-4.1-mini" | "o3-mini" | "o1" | "o1-mini" | "gpt-4-turbo" | "chatgpt-4o-latest" | "auto" | "default" => "gpt-6-astra",
-            _ => "gpt-6-astra",
-        }
+            // Explicit legacy OpenAI aliases map cleanly to the flagship Codex coding model
+            "gpt-4o" | "gpt-4o-mini" | "gpt-4.1" | "gpt-4.1-mini" | "o3-mini" | "o1" | "o1-mini" | "gpt-4-turbo" | "chatgpt-4o-latest" | "auto" | "default" | "" => "gpt-6-astra",
+            other => return other.to_string(),
+        };
+        mapped.to_string()
     }
 
     /// Execute a chat/prompt completion using Codex Responses API (`https://chatgpt.com/backend-api/codex/responses`)

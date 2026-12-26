@@ -1813,6 +1813,7 @@ impl PwaLeptosCockpit {
     <button class="nav-tab-btn {tab_telemetry}" data-tab="telemetry" onclick="switchCockpitTab('telemetry')">Telemetry</button>
     <button class="nav-tab-btn {tab_chaos}" data-tab="chaos" onclick="switchCockpitTab('chaos')">Chaos Lab</button>
     <button class="nav-tab-btn {tab_agent}" data-tab="agent" onclick="switchCockpitTab('agent')">Agent Orchestrator</button>
+    <button class="nav-tab-btn {tab_masterclass}" data-tab="masterclass" onclick="switchCockpitTab('masterclass')">Masterclass</button>
   </nav>
 
   <div style="display:flex; align-items:center; gap:8px;">
@@ -1831,6 +1832,7 @@ impl PwaLeptosCockpit {
             tab_telemetry = if active_tab == "telemetry" { "active" } else { "" },
             tab_chaos = if active_tab == "chaos" { "active" } else { "" },
             tab_agent = if active_tab == "agent" { "active" } else { "" },
+            tab_masterclass = if active_tab == "masterclass" { "active" } else { "" },
         )
     }
 
@@ -2446,6 +2448,7 @@ pub fn create_pwa_leptos_router(state: Arc<LeptosCockpitState>) -> Router {
         .route("/cockpit/api/snapshot", get(handle_api_snapshot))
         .route("/cockpit/api/vm/:id/action", post(handle_api_vm_action))
         .route("/cockpit/api/chaos/inject", post(handle_api_chaos_inject))
+        .route("/cockpit/api/masterclass/trigger", post(handle_api_masterclass_trigger))
         .route("/cockpit/api/governor", post(handle_api_governor))
         .with_state(state)
 }
@@ -2454,10 +2457,18 @@ async fn handle_cockpit_root(
     State(state): State<Arc<LeptosCockpitState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let active_tab = params.get("tab").or_else(|| params.get("action")).cloned().unwrap_or_else(|| "all".to_string());
+    let raw_tab = params
+        .get("tab")
+        .or_else(|| params.get("action"))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "all".to_string());
+    let active_tab = match raw_tab.as_str() {
+        "all" | "microvm" | "telemetry" | "chaos" | "agent" | "masterclass" => raw_tab.as_str(),
+        _ => "all",
+    };
     let high_density = state.high_density_mode.load(Ordering::SeqCst);
     let snapshot = state.sample_snapshot().await;
-    let html = PwaLeptosCockpit::render_html(&snapshot, &active_tab, high_density);
+    let html = PwaLeptosCockpit::render_html(&snapshot, active_tab, high_density);
     Html(html)
 }
 
@@ -2520,16 +2531,34 @@ async fn handle_api_chaos_inject(
     State(state): State<Arc<LeptosCockpitState>>,
     Query(query): Query<ChaosInjectQuery>,
 ) -> impl IntoResponse {
-    let fault = match query.r#type.as_str() {
-        "memory" => ChaosFaultType::MemoryPressureBurst { megabytes: 256, duration_secs: 10 },
-        "storage" => ChaosFaultType::StorageIoStall { latency_ms: 50 },
-        "worker" => ChaosFaultType::WorkerDisconnect { worker_id: "agent-worker-02".into(), partition_mode: "network-drop".into() },
+    let fault = match query.r#type.to_ascii_lowercase().replace('-', "_").as_str() {
+        "memory" | "memory_leak" => ChaosFaultType::MemoryPressureBurst { megabytes: 256, duration_secs: 10 },
+        "storage" | "storage_saturation" => ChaosFaultType::StorageIoStall { latency_ms: 50 },
+        "worker" | "worker_disconnect" => ChaosFaultType::WorkerDisconnect { worker_id: "agent-worker-02".into(), partition_mode: "network-drop".into() },
         _ => ChaosFaultType::MemoryPressureBurst { megabytes: 128, duration_secs: 5 },
     };
 
     match state.inject_fault(fault, "microvm-primary").await {
         Ok(inc) => (StatusCode::OK, Json(serde_json::to_value(inc).unwrap())),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct MasterclassTriggerQuery {
+    scenario: String,
+    #[serde(default)]
+    intensity: Option<f64>,
+}
+
+async fn handle_api_masterclass_trigger(
+    State(state): State<Arc<LeptosCockpitState>>,
+    Query(query): Query<MasterclassTriggerQuery>,
+) -> impl IntoResponse {
+    let intensity = query.intensity.unwrap_or(0.5).clamp(0.1, 1.0);
+    match state.trigger_masterclass_scenario(&query.scenario, intensity).await {
+        Ok(mc) => (StatusCode::OK, Json(serde_json::to_value(mc).unwrap())),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))),
     }
 }
 

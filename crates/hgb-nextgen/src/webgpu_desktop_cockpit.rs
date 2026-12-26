@@ -512,6 +512,10 @@ async fn handle_steer_command(
         other => (false, format!("Unknown command '{other}'")),
     };
 
+    if success {
+        let _ = state.broadcast_snapshot().await;
+    }
+
     Json(CockpitSteerAck {
         command: cmd.command,
         success,

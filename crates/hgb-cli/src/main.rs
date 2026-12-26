@@ -3005,8 +3005,6 @@ enum Commands {
         list_voices: bool,
     },
 
-    /// Superpower 125: Interactive Visual WYSIWYG Web Canvas Studio
-    #[command(alias = "visual-canvas", alias = "studio-ui")]
     /// WASI & WebAssembly Component Orchestration
     #[command(alias = "wasm")]
     WasmFabric {
@@ -4390,9 +4388,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                             println!("{}", "═══════════════════════════════════════════════════════════════".green());
                         }
                         Err(e) => {
-                            std::fs::write(&lic_path, token.trim())?;
-                            println!("{}", "  ✔ Enterprise license key saved to .hgb/enterprise.lic".green().bold());
-                            println!("  ℹ Note: Token verification warning: {}", e.to_string().dimmed());
+                            return Err(anyhow::anyhow!(
+                                "Enterprise license verification failed (refusing to write {}): {}",
+                                lic_path.display(),
+                                e
+                            ));
                         }
                     }
                     Ok(())

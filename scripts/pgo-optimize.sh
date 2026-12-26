@@ -336,7 +336,8 @@ if [[ "$BOLT_ONLY" != true && "$VERIFY_ONLY" != true ]]; then
         echo " Flags: -Cprofile-generate $RELOC_FLAG"
         echo "----------------------------------------------------------------------"
         export RUSTFLAGS="-Cprofile-generate=$PGO_DATA_DIR $RELOC_FLAG"
-        cargo build --release -p hgb-cli -p hgb-daemon -p hgb-wasm-kernel --target-dir "$TARGET_DIR"
+        CARGO_BUILD_JOBS=1 OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1 \
+            cargo build --release -p hgb-cli -p hgb-daemon -p hgb-wasm-kernel --target-dir "$TARGET_DIR"
 
         echo ""
         echo "----------------------------------------------------------------------"
@@ -404,15 +405,16 @@ if [[ "$BOLT_ONLY" != true && "$VERIFY_ONLY" != true ]]; then
 
     echo ""
     echo "----------------------------------------------------------------------"
-    echo " Step 4/4: Rebuilding optimized binaries with PGO, Fat LTO & Relocations"
-    echo " Flags: -C lto=fat -C codegen-units=1 -C target-cpu=native"
+    echo " Step 4/4: Rebuilding optimized binaries with PGO, safe LTO-off CGU=16 & Relocations"
+    echo " Flags: -C lto=off -C codegen-units=16 (8GB laptop safe)"
     echo "----------------------------------------------------------------------"
     if [[ -s "$PGO_DATA_DIR/merged.profdata" ]]; then
-        export RUSTFLAGS="-Cprofile-use=$PGO_DATA_DIR/merged.profdata -Cllvm-args=-pgo-warn-missing-function -Clto=fat -Ccodegen-units=1 -Ctarget-cpu=native $RELOC_FLAG"
+        export RUSTFLAGS="-Cprofile-use=$PGO_DATA_DIR/merged.profdata -Cllvm-args=-pgo-warn-missing-function -Clto=off -Ccodegen-units=16 $RELOC_FLAG"
     else
-        export RUSTFLAGS="-Clto=fat -Ccodegen-units=1 -Ctarget-cpu=native $RELOC_FLAG"
+        export RUSTFLAGS="-Clto=off -Ccodegen-units=16 $RELOC_FLAG"
     fi
-    cargo build --release -p hgb-cli -p hgb-daemon -p hgb-wasm-kernel --target-dir "$TARGET_DIR"
+    CARGO_BUILD_JOBS=1 OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1 \
+        cargo build --release -p hgb-cli -p hgb-daemon -p hgb-wasm-kernel --target-dir "$TARGET_DIR"
 
     # Mirror binaries to workspace target/release for compatibility
     if [ "$TARGET_DIR" != "target" ] && [ "$TARGET_DIR" != "$WORKSPACE_ROOT/target" ]; then

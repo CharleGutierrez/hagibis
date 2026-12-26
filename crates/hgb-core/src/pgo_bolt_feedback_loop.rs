@@ -307,12 +307,11 @@ impl TriggerEvaluationEngine {
             };
         }
 
-        // Synthesize targeted rustc & BOLT flags based on identified bottlenecks
+        // Synthesize targeted rustc & BOLT flags (laptop-safe: no Fat LTO / CGU=1)
         let mut rustc_flags = vec![
             "-Cprofile-use=/tmp/hgb_pgo_merged.profdata".to_string(),
-            "-Clto=fat".to_string(),
-            "-Ccodegen-units=1".to_string(),
-            "-Ctarget-cpu=native".to_string(),
+            "-Clto=off".to_string(),
+            "-Ccodegen-units=16".to_string(),
             "-Cllvm-args=-inline-threshold=500".to_string(),
         ];
 
@@ -1425,10 +1424,8 @@ impl RealHostPmuSampler {
             Self::read_rusage();
 
         let stat_before = Self::read_proc_stat_cpu();
-        let perf_sample = Self::probe_perf_stat();
-        if perf_sample.is_none() {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        // Avoid spawning `perf stat` or calling `std::thread::sleep` inside periodic telemetry ticks.
+        let perf_sample: Option<(String, bool, u64, u64, f64, u64, f64, u64, u64, f64)> = None;
         let stat_after = Self::read_proc_stat_cpu();
         let cpu_busy_pct = Self::compute_cpu_busy_pct(stat_before, stat_after);
 

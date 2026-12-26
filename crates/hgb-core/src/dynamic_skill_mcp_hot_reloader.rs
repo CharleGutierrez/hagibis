@@ -651,8 +651,12 @@ impl DynamicSkillRegistry {
             tools_map.insert(tool.tool_name, entry);
         }
 
-        // Atomic write via temporary file
-        let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
+        // Atomic write via unique temporary file
+        let tmp_path = path.with_extension(format!(
+            "tmp.{}.{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
         let formatted = serde_json::to_string_pretty(&root_val)
             .map_err(|e| HgbError::Execution(e.to_string()))?;
         fs::write(&tmp_path, formatted)?;

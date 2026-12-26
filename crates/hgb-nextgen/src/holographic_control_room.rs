@@ -302,10 +302,26 @@ impl HolographicControlRoomState {
                 }
             }
             HumanSteeringCommand::ForkAgentBranch { agent_id, new_directive } => {
+                let mut map = self.nodes_map.write().await;
+                if let Some(node) = map.get_mut(&agent_id) {
+                    node.current_task = Some(format!("FORKED: {}", new_directive));
+                }
+                drop(map);
                 let msg = format!(
                     "Forked sub-branch for agent {}. Injected directive: '{}'",
                     agent_id, new_directive
                 );
+                self.ingest_thought(AgentThoughtEvent {
+                    thought_id: format!("steer-fork-{now_ms}"),
+                    agent_id: agent_id.clone(),
+                    agent_role: "operator_fork".to_string(),
+                    step_index: 0,
+                    hypothesis: new_directive,
+                    confidence_score: 1.0,
+                    active_tool: Some("ForkAgentBranch".to_string()),
+                    timestamp_epoch_ms: now_ms,
+                }).await;
+                let _ = self.broadcast_snapshot().await;
                 SteeringAcknowledgement {
                     success: true,
                     command_action: "ForkAgentBranch".to_string(),
@@ -315,6 +331,17 @@ impl HolographicControlRoomState {
             }
             HumanSteeringCommand::SteerPromptIntent { prompt_override } => {
                 let msg = format!("Injected prompt intent override: '{}'", prompt_override);
+                self.ingest_thought(AgentThoughtEvent {
+                    thought_id: format!("steer-intent-{now_ms}"),
+                    agent_id: "operator".to_string(),
+                    agent_role: "human_operator".to_string(),
+                    step_index: 0,
+                    hypothesis: prompt_override,
+                    confidence_score: 1.0,
+                    active_tool: Some("SteerPromptIntent".to_string()),
+                    timestamp_epoch_ms: now_ms,
+                }).await;
+                let _ = self.broadcast_snapshot().await;
                 SteeringAcknowledgement {
                     success: true,
                     command_action: "SteerPromptIntent".to_string(),

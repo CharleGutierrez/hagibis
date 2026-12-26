@@ -161,6 +161,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // Step 2b (Cognitive OS): Bounded background causal memory consolidation worker (<=64/tick, <72C, >=1536MB)
+    {
+        let hgb_dir = hgb_core::posix_runtime::default_hgb_dir();
+        let wm_path = hgb_dir.join("causal_world_model.db");
+        if let Ok(world_model) = hgb_storage::causal_world_model::CausalWorldModel::open(&wm_path) {
+            let worker = std::sync::Arc::new(
+                hgb_daemon::memory_consolidation_worker::MemoryConsolidationWorker::new(
+                    std::sync::Arc::new(world_model),
+                ),
+            );
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(tokio::time::Duration::from_secs(300));
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    let w = std::sync::Arc::clone(&worker);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as u64;
+                        let _ = w.run_tick(now_ms);
+                    })
+                    .await;
+                }
+            });
+            if !cli.quiet {
+                println!("🧠 Cognitive Causal Memory Consolidation Worker active (300s interval, fail-closed <72°C / >=1536MB).");
+            }
+        }
+    }
+
     // Immediately refresh live local + frontier AI model catalog on daemon startup,
     // and keep it periodically synced in the background every 15 minutes.
     hgb_core::ModelDiscoveryEngine::spawn_startup_refresh();

@@ -272,7 +272,7 @@ impl UniversalCloudFabric {
             ProviderDescriptor {
                 id: ProviderId::LocalOllama,
                 display_name: "Local Ollama Microkernel".to_string(),
-                base_url: "http://127.0.0.1:11434".to_string(),
+                base_url: "http://127.0.0.1:11434/v1".to_string(),
                 default_model: "qwen2.5-coder:7b".to_string(),
                 available_models: vec![
                     "qwen2.5-coder:7b".to_string(),
@@ -592,7 +592,12 @@ impl UniversalCloudFabric {
         }
 
         let endpoint = format!("{}/chat/completions", desc.base_url.trim_end_matches('/'));
-        let target_model = request.model.clone().unwrap_or_else(|| desc.default_model.clone());
+        let target_model = request
+            .model
+            .as_deref()
+            .filter(|m| desc.available_models.iter().any(|a| a == m))
+            .map(String::from)
+            .unwrap_or_else(|| desc.default_model.clone());
 
         #[derive(Serialize)]
         struct StandardChatPayload<'a> {

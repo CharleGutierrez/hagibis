@@ -239,9 +239,29 @@ impl ToolGapDetector {
 pub struct WitSynthesizer;
 
 impl WitSynthesizer {
+    /// Sanitizes a tool name into a safe WIT identifier & filename slug (`[a-zA-Z0-9_]`, never empty).
+    pub fn sanitize_tool_slug(raw: &str) -> String {
+        let mut slug: String = raw
+            .replace('-', "_")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        while slug.contains("__") {
+            slug = slug.replace("__", "_");
+        }
+        let trimmed = slug.trim_matches('_').to_string();
+        if trimmed.is_empty() {
+            "synthesized_tool".to_string()
+        } else if trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            format!("tool_{}", trimmed)
+        } else {
+            trimmed
+        }
+    }
+
     /// Generates a valid WIT 0.2 specification from a ToolGap
     pub fn generate_wit(gap: &ToolGap) -> String {
-        let tool_slug = gap.tool_name.replace('-', "_");
+        let tool_slug = Self::sanitize_tool_slug(&gap.tool_name);
         let func_name = Self::derive_function_name(&gap.tool_name);
 
         let mut params_str = String::new();
@@ -535,7 +555,7 @@ impl McpToolSynthesizer {
             fs::create_dir_all(&self.plugins_dir)?;
         }
 
-        let tool_slug = gap.tool_name.replace('-', "_");
+        let tool_slug = WitSynthesizer::sanitize_tool_slug(&gap.tool_name);
         let func_name = WitSynthesizer::derive_function_name(&gap.tool_name);
 
         // 2. Generate WIT specification

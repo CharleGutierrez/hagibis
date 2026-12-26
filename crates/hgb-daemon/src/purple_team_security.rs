@@ -221,6 +221,11 @@ impl PurpleTeamSecurityController {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        if std::fs::metadata(&path).map(|m| m.len() >= 5 * 1024 * 1024).unwrap_or(false) {
+            let mut backup = path.as_os_str().to_os_string();
+            backup.push(".1");
+            let _ = std::fs::rename(&path, backup);
+        }
         let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) else {
             return false;
         };
