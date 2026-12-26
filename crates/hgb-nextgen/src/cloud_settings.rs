@@ -461,56 +461,60 @@ impl CloudSettings {
             .map(|p| p.to_path_buf())
             .unwrap_or_else(Self::default_path);
 
-        if let Ok(content) = std::fs::read_to_string(&file_path) {
-            if let Ok(mut settings) = serde_json::from_str::<CloudSettings>(&content) {
-                // Overlay env vars if not set in config
-                if settings.anthropic_api_key.is_none() {
-                    settings.anthropic_api_key = std::env::var("ANTHROPIC_API_KEY").ok();
+        if let Ok(map) = hgb_core::secret_vault::read_secret_json_map(&file_path) {
+            if !map.is_empty() {
+                if let Ok(mut settings) =
+                    serde_json::from_value::<CloudSettings>(serde_json::Value::Object(map))
+                {
+                    // Overlay env vars if not set in config
+                    if settings.anthropic_api_key.is_none() {
+                        settings.anthropic_api_key = std::env::var("ANTHROPIC_API_KEY").ok();
+                    }
+                    if settings.openai_api_key.is_none() {
+                        settings.openai_api_key = std::env::var("OPENAI_API_KEY").ok();
+                    }
+                    if settings.gemini_api_key.is_none() {
+                        settings.gemini_api_key = std::env::var("GEMINI_API_KEY")
+                            .or_else(|_| std::env::var("GOOGLE_API_KEY"))
+                            .ok();
+                    }
+                    if settings.deepseek_api_key.is_none() {
+                        settings.deepseek_api_key = std::env::var("DEEPSEEK_API_KEY").ok();
+                    }
+                    if settings.xai_api_key.is_none() {
+                        settings.xai_api_key = std::env::var("XAI_API_KEY").ok();
+                    }
+                    if settings.mistral_api_key.is_none() {
+                        settings.mistral_api_key = std::env::var("MISTRAL_API_KEY").ok();
+                    }
+                    if settings.groq_api_key.is_none() {
+                        settings.groq_api_key = std::env::var("GROQ_API_KEY").ok();
+                    }
+                    if settings.openrouter_api_key.is_none() {
+                        settings.openrouter_api_key = std::env::var("OPENROUTER_API_KEY").ok();
+                    }
+                    if settings.nvidia_api_key.is_none() {
+                        settings.nvidia_api_key = std::env::var("NVIDIA_API_KEY").ok();
+                    }
+                    if settings.azure_api_key.is_none() {
+                        settings.azure_api_key = std::env::var("AZURE_OPENAI_API_KEY").ok();
+                    }
+                    if settings.azure_resource.is_none() {
+                        settings.azure_resource = std::env::var("AZURE_OPENAI_RESOURCE").ok();
+                    }
+                    if settings.azure_deployment.is_none() {
+                        settings.azure_deployment = std::env::var("AZURE_OPENAI_DEPLOYMENT").ok();
+                    }
+                    if settings.azure_base_url.is_none() {
+                        settings.azure_base_url = std::env::var("AZURE_OPENAI_ENDPOINT").ok();
+                    }
+                    if settings.local_openai_base_url.is_none() {
+                        settings.local_openai_base_url = std::env::var("HGB_LOCAL_OPENAI_URL")
+                            .ok()
+                            .or_else(default_local_openai_url);
+                    }
+                    return settings;
                 }
-                if settings.openai_api_key.is_none() {
-                    settings.openai_api_key = std::env::var("OPENAI_API_KEY").ok();
-                }
-                if settings.gemini_api_key.is_none() {
-                    settings.gemini_api_key = std::env::var("GEMINI_API_KEY")
-                        .or_else(|_| std::env::var("GOOGLE_API_KEY"))
-                        .ok();
-                }
-                if settings.deepseek_api_key.is_none() {
-                    settings.deepseek_api_key = std::env::var("DEEPSEEK_API_KEY").ok();
-                }
-                if settings.xai_api_key.is_none() {
-                    settings.xai_api_key = std::env::var("XAI_API_KEY").ok();
-                }
-                if settings.mistral_api_key.is_none() {
-                    settings.mistral_api_key = std::env::var("MISTRAL_API_KEY").ok();
-                }
-                if settings.groq_api_key.is_none() {
-                    settings.groq_api_key = std::env::var("GROQ_API_KEY").ok();
-                }
-                if settings.openrouter_api_key.is_none() {
-                    settings.openrouter_api_key = std::env::var("OPENROUTER_API_KEY").ok();
-                }
-                if settings.nvidia_api_key.is_none() {
-                    settings.nvidia_api_key = std::env::var("NVIDIA_API_KEY").ok();
-                }
-                if settings.azure_api_key.is_none() {
-                    settings.azure_api_key = std::env::var("AZURE_OPENAI_API_KEY").ok();
-                }
-                if settings.azure_resource.is_none() {
-                    settings.azure_resource = std::env::var("AZURE_OPENAI_RESOURCE").ok();
-                }
-                if settings.azure_deployment.is_none() {
-                    settings.azure_deployment = std::env::var("AZURE_OPENAI_DEPLOYMENT").ok();
-                }
-                if settings.azure_base_url.is_none() {
-                    settings.azure_base_url = std::env::var("AZURE_OPENAI_ENDPOINT").ok();
-                }
-                if settings.local_openai_base_url.is_none() {
-                    settings.local_openai_base_url = std::env::var("HGB_LOCAL_OPENAI_URL")
-                        .ok()
-                        .or_else(default_local_openai_url);
-                }
-                return settings;
             }
         }
 
@@ -539,70 +543,21 @@ impl CloudSettings {
             }
         }
 
-        let json = {
-            let mut merged = if file_path.exists() {
-                std::fs::read_to_string(&file_path)
-                    .ok()
-                    .and_then(|raw| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw).ok())
-                    .unwrap_or_default()
-            } else {
-                serde_json::Map::new()
-            };
-            if let Ok(serde_json::Value::Object(new_fields)) = serde_json::to_value(self) {
-                for (k, v) in new_fields {
-                    merged.insert(k, v);
-                }
+        let mut merged = hgb_core::secret_vault::read_secret_json_map(&file_path)
+            .unwrap_or_default();
+        if let Ok(serde_json::Value::Object(new_fields)) = serde_json::to_value(self) {
+            for (k, v) in new_fields {
+                merged.insert(k, v);
             }
-            serde_json::to_string_pretty(&merged)
-                .map_err(|e| format!("Serialization error: {}", e))?
-        };
+        }
 
-        // Determine parent directory and unique temporary file path in the same directory for atomic rename
-        let parent = file_path.parent().unwrap_or_else(|| Path::new("."));
-        let file_name = file_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("credentials.json");
-        let temp_file_path = parent.join(format!("{}.tmp.{}", file_name, uuid::Uuid::new_v4()));
-
-        let write_and_sync = || -> std::io::Result<()> {
-            use std::io::Write;
-            let mut open_options = std::fs::OpenOptions::new();
-            open_options.write(true).create(true).truncate(true);
-
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                open_options.mode(0o600);
-            }
-
-            let mut file = open_options.open(&temp_file_path)?;
-            file.write_all(json.as_bytes())?;
-            if let Err(e) = file.sync_all() {
-                if !matches!(e.raw_os_error(), Some(22) | Some(95)) {
-                    return Err(e);
-                }
-            }
-            drop(file);
-
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&temp_file_path, std::fs::Permissions::from_mode(0o600));
-            }
-
-            std::fs::rename(&temp_file_path, &file_path)?;
-            Ok(())
-        };
-
-        if let Err(e) = write_and_sync() {
-            let _ = std::fs::remove_file(&temp_file_path);
-            return Err(format!(
-                "Failed to atomically save credentials to {}: {}",
+        hgb_core::secret_vault::write_secret_json_map(&file_path, &merged).map_err(|e| {
+            format!(
+                "Failed to atomically save encrypted credentials to {}: {}",
                 file_path.display(),
                 e
-            ));
-        }
+            )
+        })?;
 
         Ok(())
     }
@@ -1503,5 +1458,63 @@ mod tests {
         assert!(is_restricted_local_endpoint_url("http://127.0.0.1:11434").is_ok());
         assert!(is_restricted_local_endpoint_url("http://169.254.169.254/latest/meta-data").is_err());
         assert!(is_restricted_local_endpoint_url("http://[fe80::1]/").is_err());
+    }
+
+    #[test]
+    fn test_cloud_settings_encrypted_vault_no_plaintext_and_tamper_fails() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let cred_file = temp_dir.path().join("credentials.json");
+        let vault_key = temp_dir.path().join("vault.key");
+
+        let mut settings = CloudSettings::default();
+        settings.openai_api_key = Some("sk-proj-ULTRA-SECRET-NEVER-PLAINTEXT".to_string());
+        settings.save_to_disk(Some(&cred_file)).expect("save encrypted");
+
+        let raw = std::fs::read_to_string(&cred_file).expect("read raw");
+        assert!(!raw.contains("sk-proj-ULTRA-SECRET-NEVER-PLAINTEXT"));
+        assert!(raw.contains("\"hgb_vault_v1\": true"));
+        assert!(vault_key.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let kmode = std::fs::metadata(&vault_key).unwrap().permissions().mode() & 0o777;
+            let fmode = std::fs::metadata(&cred_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(kmode, 0o600);
+            assert_eq!(fmode, 0o600);
+        }
+
+        let loaded = CloudSettings::load_from_disk(Some(&cred_file));
+        assert_eq!(
+            loaded.openai_api_key.as_deref(),
+            Some("sk-proj-ULTRA-SECRET-NEVER-PLAINTEXT")
+        );
+
+        // Tamper ciphertext -> fail closed (does NOT return tampered secret)
+        let mut env_json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        env_json["mac_hex"] = serde_json::Value::String("0".repeat(64));
+        std::fs::write(&cred_file, serde_json::to_string_pretty(&env_json).unwrap()).unwrap();
+        let after_tamper = CloudSettings::load_from_disk(Some(&cred_file));
+        assert_ne!(
+            after_tamper.openai_api_key.as_deref(),
+            Some("sk-proj-ULTRA-SECRET-NEVER-PLAINTEXT")
+        );
+
+        // Legacy plaintext JSON still loads and upgrades to encrypted on save
+        let legacy_file = temp_dir.path().join("legacy_creds.json");
+        std::fs::write(
+            &legacy_file,
+            r#"{"active_provider":"deepseek","active_model":"deepseek-chat","temperature":0.2,"deepseek_api_key":"sk-ds-legacy-upgrade-123"}"#,
+        )
+        .unwrap();
+        let legacy_loaded = CloudSettings::load_from_disk(Some(&legacy_file));
+        assert_eq!(
+            legacy_loaded.deepseek_api_key.as_deref(),
+            Some("sk-ds-legacy-upgrade-123")
+        );
+        legacy_loaded.save_to_disk(Some(&legacy_file)).unwrap();
+        let upgraded_raw = std::fs::read_to_string(&legacy_file).unwrap();
+        assert!(!upgraded_raw.contains("sk-ds-legacy-upgrade-123"));
+        assert!(upgraded_raw.contains("\"hgb_vault_v1\": true"));
     }
 }

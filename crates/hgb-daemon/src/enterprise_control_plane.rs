@@ -924,7 +924,7 @@ fn init_level_up_subsystems(
         bind_addr: "127.0.0.1:0".to_string(),
         vector_dimension: DEFAULT_COGNITION_VECTOR_DIM,
         sparse_sketch_k: 24,
-        shared_hmac_secret: b"hagibis-cognition-mesh-default-32b".to_vec(),
+        shared_hmac_secret: hgb_core::secret_vault::load_or_create_host_hmac_secret(rt)?,
         storage_dir: rt.join("cognition_mesh"),
         request_timeout_ms: 2500,
     };

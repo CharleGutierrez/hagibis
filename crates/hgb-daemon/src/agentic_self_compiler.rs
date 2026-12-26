@@ -362,6 +362,7 @@ use std::collections::HashMap;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn test_self_compilation_wat_and_sandbox_hot_patch() {

@@ -265,16 +265,14 @@ impl OpenAiCompatibleProvider {
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
         let hgb_dir = std::path::PathBuf::from(&home).join(".hgb");
 
-        // 1. Check ~/.hgb/credentials.json
+        // 1. Check ~/.hgb/credentials.json (encrypted vault or legacy plaintext)
         let creds_file = hgb_dir.join("credentials.json");
         if creds_file.exists() {
-            if let Ok(content) = std::fs::read_to_string(&creds_file) {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
-                    if let Some(key) = v.get(field).and_then(|k| k.as_str()) {
-                        let trimmed = key.trim();
-                        if !trimmed.is_empty() && !trimmed.starts_with("your_") {
-                            return Some(trimmed.to_string());
-                        }
+            if let Ok(map) = crate::secret_vault::read_secret_json_map(&creds_file) {
+                if let Some(key) = map.get(field).and_then(|k| k.as_str()) {
+                    let trimmed = key.trim();
+                    if !trimmed.is_empty() && !trimmed.starts_with("your_") {
+                        return Some(trimmed.to_string());
                     }
                 }
             }
@@ -340,38 +338,11 @@ impl OpenAiCompatibleProvider {
             let _ = std::fs::set_permissions(&hgb_dir, std::fs::Permissions::from_mode(0o700));
         }
 
-        let write_secret = |path: &std::path::Path, content: &str| -> Result<()> {
-            use std::io::Write;
-            let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut f = opts.open(&tmp)?;
-            f.write_all(content.as_bytes())?;
-            let _ = f.sync_all();
-            std::fs::rename(&tmp, path)?;
-            Ok(())
-        };
-
         let creds_file = hgb_dir.join("credentials.json");
-        let mut map: serde_json::Map<String, serde_json::Value> = if creds_file.exists() {
-            let cnt = std::fs::read_to_string(&creds_file).unwrap_or_default();
-            serde_json::from_str(&cnt).unwrap_or_default()
-        } else {
-            serde_json::Map::new()
-        };
+        let mut map = crate::secret_vault::read_secret_json_map(&creds_file).unwrap_or_default();
 
         map.insert(field.to_string(), serde_json::Value::String(key.trim().to_string()));
-        let serialized = serde_json::to_string_pretty(&map).map_err(|e| HgbError::Serialization(e.to_string()))?;
-        write_secret(&creds_file, &serialized)?;
-
-        if field == "openai_api_key" {
-            let _ = write_secret(&hgb_dir.join("openai_key"), key.trim());
-        }
+        crate::secret_vault::write_secret_json_map(&creds_file, &map)?;
 
         Ok(())
     }

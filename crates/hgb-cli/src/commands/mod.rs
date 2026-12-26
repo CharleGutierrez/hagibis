@@ -1,5 +1,10 @@
 //! Extracted CLI command helpers (Phase 2 monolith modularization).
 
+pub(crate) mod eval;
+pub(crate) mod mesh;
+pub(crate) mod ops;
+pub(crate) mod tool_onboard;
+
 use std::path::PathBuf;
 use colored::Colorize;
 use hgb_core::{HgbRequest, HgbResponse};

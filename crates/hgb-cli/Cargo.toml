@@ -18,6 +18,8 @@ hgb-core = { workspace = true }
 hgb-daemon = { workspace = true }
 hgb-nextgen = { workspace = true }
 hgb-storage = { workspace = true }
+hgb-mesh = { workspace = true }
+hgb-autopoietic = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

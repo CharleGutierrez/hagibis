@@ -897,6 +897,7 @@ fn current_epoch_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn create_mock_sysfs_environment(temp_dir: &Path) -> HardwareLoopPaths {
         let sysfs = temp_dir.join("sys");

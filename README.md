@@ -630,3 +630,32 @@ at your option.
 <p align="center">
   <strong>Put on the winged sandals of Talaria. Command the velocity revolution with Hagibis. 🪽</strong>
 </p>
+
+---
+
+## Hagibis v2.1 General Autonomous Cognitive OS
+
+### 8 GB / 2-Core Laptop-Safe Build Profile
+```bash
+CARGO_TARGET_DIR=/var/tmp/hagibis-target \
+CARGO_BUILD_JOBS=1 OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1 \
+cargo test -- --test-threads=1
+```
+Keep `incremental = true` and pause/abort heavy jobs if `MemAvailable < 1000 MB`, `/var/tmp` free `< 5120 MB`, or any thermal zone `>= 78°C`.
+
+### Core v2.1 CLI Workflows
+- **Locked Eval & Promotion Gate:** `hgb eval run [--domain all|coding|logic|sysops|tools|planning|safety] [--candidate-adapter <file.json>] [--baseline] [--promote] [--json]` and `hgb eval history [--limit 20] [--json]`.
+- **Turnkey Remote Mesh Offload:** `hgb mesh worker --listen <addr> [--gpu] [--token <secret>]` and `hgb mesh pair <peer-addr> --token <one-time-code>` (`is_confidential_pii` workloads always stay local).
+- **Safe Autonomous Tool Onboarding:** `hgb tool onboard <openapi-or-spec.json> [--db-path <path>] [--json]` (validates SSRF/size/shell-injection policies + WASM/WIT compilation + fuzz probes).
+- **Online Backup, Restore & Self-Healing Doctor:** `hgb backup <archive.bkp.gz>`, `hgb restore <archive.bkp.gz>`, and `hgb doctor --json [--fix] [--dry-run]`.
+- **One-Command Install:** `bash scripts/install.sh [--home <dir>] [--skip-build] [--dry-run]` installs `hgb`, `hgbd`, `hgb-otel`, and `hgbd.service` (`MemoryHigh=768M` / `MemoryMax=1280M`).
+
+### Encrypted Secret Vault (`hgb_vault_v1`)
+All `~/.hgb/credentials.json` reads/writes across `hgb-core` (`openai_compatible`, `codex_oauth`) and `hgb-nextgen` (`cloud_settings`) use `hgb_core::secret_vault` (BLAKE3 keyed XOF stream + Encrypt-then-MAC, `0o600` key & file permissions, `0o700` dir). Legacy plaintext JSON files are read transparently and upgraded on next save.
+
+### Honest Capability Execution Modes (`ExecutionMode`)
+Reported by `hgb doctor --json` and `GET /api/cognitive/capabilities`:
+- `REAL_KERNEL`: Kernel/hardware enforcement active (e.g., eBPF with `CAP_BPF`/`euid=0`, `/dev/kvm`+`firecracker`, `perf_event_paranoid <= 1`).
+- `REAL_LOCAL`: Verified local software/device execution (e.g., Landlock, `libhgb_mojo_governor.so`, in-process Wasmtime, `/dev/dri/renderD128`).
+- `REMOTE_MESH`: Offloaded to a paired authenticated remote peer.
+- `SIMULATED_FALLBACK`: Unprivileged or hardware-absent graceful fallback.

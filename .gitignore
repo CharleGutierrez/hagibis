@@ -39,3 +39,8 @@ bolt.log
 node_modules/
 dist/
 .wrangler/
+
+# Stray test/build artifacts
+tool_module.wasm
+SKILL.md
+*.tmp.*

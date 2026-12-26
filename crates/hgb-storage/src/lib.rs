@@ -793,6 +793,7 @@ pub use local_overlay_resilience::{
 // General Autonomous Cognitive OS (Step 2 + Live Runtime Facade)
 pub mod causal_world_model;
 pub mod cognitive_runtime;
+pub mod db_migrations;
 
 
 

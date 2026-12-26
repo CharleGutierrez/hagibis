@@ -291,16 +291,54 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let dispatch_res: Result<(), Box<dyn std::error::Error>> = match command {
         Commands::Classic | Commands::Chat => unreachable!(),
         Commands::Cockpit { .. } => unreachable!(),
-        Commands::Doctor { json } => {
+        Commands::Doctor { json, fix, dry_run } => {
             let doctor = hgb_core::HgbDoctor::new();
             let diag = doctor.run_diagnostics().await;
+            let capabilities = hgb_core::execution_mode::probe_host_capabilities();
+            let fix_actions = if fix {
+                commands::ops::run_doctor_fix(dry_run)
+            } else {
+                Vec::new()
+            };
             if json {
-                println!("{}", serde_json::to_string_pretty(&diag)?);
+                let mut val = serde_json::to_value(&diag)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "capabilities".to_string(),
+                        serde_json::to_value(&capabilities)?,
+                    );
+                    if fix {
+                        obj.insert("fix_actions".to_string(), serde_json::to_value(&fix_actions)?);
+                        obj.insert("dry_run".to_string(), serde_json::Value::Bool(dry_run));
+                    }
+                }
+                println!("{}", serde_json::to_string_pretty(&val)?);
             } else {
                 println!("{}", diag.format_terminal());
+                println!("\n{}", "  Honest Capability Execution Modes:".cyan().bold());
+                for cap in &capabilities {
+                    let badge = match cap.mode {
+                        hgb_core::execution_mode::ExecutionMode::RealKernel => cap.mode.as_str().green().bold(),
+                        hgb_core::execution_mode::ExecutionMode::RealLocal => cap.mode.as_str().cyan().bold(),
+                        hgb_core::execution_mode::ExecutionMode::RemoteMesh => cap.mode.as_str().magenta().bold(),
+                        hgb_core::execution_mode::ExecutionMode::SimulatedFallback => cap.mode.as_str().yellow().bold(),
+                    };
+                    println!("    [{}] {:24} — {}", badge, cap.subsystem, cap.evidence);
+                }
+                if fix {
+                    println!("\n{}", if dry_run { "  Planned Repairs (--dry-run):" } else { "  Applied Repairs:" }.yellow().bold());
+                    for a in &fix_actions {
+                        println!("    - {a}");
+                    }
+                }
             }
             Ok(())
         }
+        Commands::Mesh { action } => commands::mesh::handle_mesh_command(action).await,
+        Commands::Tool { action } => commands::tool_onboard::handle_tool_command(action),
+        Commands::Backup { output } => commands::ops::handle_backup(&output),
+        Commands::Restore { archive } => commands::ops::handle_restore(&archive),
+        Commands::Eval { action } => commands::eval::handle_eval_command(action),
         Commands::Resume { id } => {
             let ws = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
             let mut state = match id {

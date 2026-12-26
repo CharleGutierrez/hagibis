@@ -232,8 +232,8 @@ Restart=always
 RestartSec=10s
 StartLimitIntervalSec=300
 StartLimitBurst=5
-MemoryHigh=1536M
-MemoryMax=2048M
+MemoryHigh=768M
+MemoryMax=1280M
 CPUQuota=100%
 Nice=15
 StandardOutput=journal
@@ -365,6 +365,8 @@ mod tests {
         let unit = AmbientDaemonService::generate_systemd_unit(Some("/usr/local/bin/hgbd"));
         assert!(unit.contains("[Unit]"));
         assert!(unit.contains("ExecStart=/usr/local/bin/hgbd --ambient"));
+        assert!(unit.contains("MemoryHigh=768M"));
+        assert!(unit.contains("MemoryMax=1280M"));
         assert!(unit.contains("WantedBy=default.target"));
     }
 }

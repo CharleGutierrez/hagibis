@@ -737,6 +737,7 @@ impl ActorSupervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn test_actor_message_passing_and_cross_agent_routing() {

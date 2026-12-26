@@ -615,6 +615,9 @@ impl HardwareAwareDynamicCompiler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hgb_core::dynatune_adaptive_strategy::{
+        BatteryPowerState, DEFAULT_THERMAL_THROTTLE_TEMP_C, EPP_PERFORMANCE,
+    };
     use tempfile::tempdir;
 
     fn make_test_telemetry(

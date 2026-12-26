@@ -893,6 +893,7 @@ impl MicroVmRuntimeController for ProductionMicroVmController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hgb_core::ebpf_telemetry::{MemoryAccessType, RegisterDump};
 
     #[test]
     fn test_cycle_detector_period_one_tight_loop() {

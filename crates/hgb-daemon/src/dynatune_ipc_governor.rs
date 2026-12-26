@@ -962,6 +962,7 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::os::unix::net::UnixListener;
+    use std::time::Instant;
     use tempfile::tempdir;
 
     fn setup_mock_sysfs(root: &Path) {

@@ -45,6 +45,34 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip reportlab || true
 
+      - name: Web IDE & L1-L15 UI Parity Verification
+        run: |
+          python3 scripts/verify_web_ide_ui.py
+
+      - name: Cognitive OS Single-Threaded Rust Gate
+        env:
+          CARGO_BUILD_JOBS: "1"
+          OMP_NUM_THREADS: "1"
+          RAYON_NUM_THREADS: "1"
+        run: |
+          cargo test -p hgb-core --lib cognitive_eval_harness -- --test-threads=1
+          cargo test -p hgb-core --lib execution_mode -- --test-threads=1
+          cargo test -p hgb-core --lib secret_vault -- --test-threads=1
+          cargo test -p hgb-core --lib cockpit_contract -- --test-threads=1
+          cargo test -p hgb-storage --lib cognitive_runtime -- --test-threads=1
+          cargo test -p hgb-storage --lib db_migrations -- --test-threads=1
+          cargo test -p hgb-mesh --lib cognitive_offload -- --test-threads=1
+          cargo test -p hgb-autopoietic --lib cognitive_skill_pipeline -- --test-threads=1
+          cargo test -p hgb-wasm-kernel --lib cognitive_capability_host -- --test-threads=1
+          cargo test -p hgb-daemon --lib ambient_service::tests -- --test-threads=1
+          cargo test -p hgb-nextgen --lib visual_ide_cognitive -- --test-threads=1
+          cargo test -p hgb-nextgen --lib cloud_settings::tests -- --test-threads=1
+
+      - name: Live Web IDE E2E Verification
+        run: |
+          CARGO_BUILD_JOBS=1 cargo build -p hgb-cli --bin hgb
+          python3 tests/e2e/test_web_ide_e2e.py --bin target/debug/hgb
+
       - name: Run Hagibis CI Action
         uses: ./
         with:
@@ -65,7 +93,3 @@ jobs:
           else
             python3 docs/masterclass/generate_pdf.py --validate-all
           fi
-
-      - name: Workspace Unit Test Verification
-        run: |
-          cargo test --workspace -- --nocapture

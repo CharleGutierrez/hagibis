@@ -113,6 +113,71 @@ pub struct OnboardedToolReport {
     pub approved: bool,
 }
 
+/// Parses either a standard OpenAPI 3.x JSON spec or a direct Hagibis `ExternalToolSpec`.
+pub fn parse_openapi_or_tool_spec(raw_json: &str) -> Result<ExternalToolSpec> {
+    if raw_json.len() > 32 * 1024 {
+        return Err(HgbError::Security(
+            "tool specification exceeds 32 KiB safety cap".into(),
+        ));
+    }
+    if let Ok(direct) = serde_json::from_str::<ExternalToolSpec>(raw_json) {
+        return Ok(direct);
+    }
+    let val: Value = serde_json::from_str(raw_json)
+        .map_err(|e| HgbError::Serialization(format!("invalid OpenAPI/tool JSON: {e}")))?;
+    let title = val
+        .pointer("/info/title")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| HgbError::InvalidInput("OpenAPI spec missing info.title".into()))?;
+    let safe_title = title
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+        .collect::<String>()
+        .trim_matches('_')
+        .chars()
+        .take(48)
+        .collect::<String>();
+    let description = val
+        .pointer("/info/description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Onboarded OpenAPI tool")
+        .to_string();
+    let endpoint_url = val
+        .pointer("/servers/0/url")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let mut params = BTreeMap::new();
+    if let Some(paths) = val.get("paths").and_then(|p| p.as_object()) {
+        for (_route, methods) in paths.iter().take(4) {
+            if let Some(obj) = methods.as_object() {
+                for (_m, op) in obj.iter().take(2) {
+                    if let Some(arr) = op.get("parameters").and_then(|p| p.as_array()) {
+                        for p in arr.iter().take(8) {
+                            if let Some(pname) = p.get("name").and_then(|v| v.as_str()) {
+                                let ptype = p
+                                    .pointer("/schema/type")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("string");
+                                params.insert(pname.to_string(), ptype.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if params.is_empty() {
+        params.insert("input_json".to_string(), "string".to_string());
+    }
+    Ok(ExternalToolSpec {
+        name: if safe_title.is_empty() { "openapi_tool".into() } else { safe_title },
+        description,
+        endpoint_url,
+        params,
+        sample_payload: serde_json::json!({ "probe": true }),
+    })
+}
+
 /// Safely validates, fuzz-probes, and compiles an unfamiliar tool/device spec into a WASM adapter.
 pub struct AutonomousToolOnboarder;
 
@@ -211,6 +276,8 @@ fn validate_safe_endpoint_url(url: &str) -> Result<()> {
         || host == "localhost"
         || host.starts_with("10.")
         || host.starts_with("192.168.")
+        || host.starts_with("[fc00:")
+        || host.starts_with("[fe80:")
     {
         return Err(HgbError::Security(format!(
             "endpoint host blocked by SSRF policy: '{host}'"
@@ -322,5 +389,29 @@ mod tests {
             ..ok_spec.clone()
         };
         assert!(AutonomousToolOnboarder::onboard_from_spec(&cmd_spec).is_err());
+    }
+
+    #[test]
+    fn test_parse_and_onboard_openapi_3_spec_and_reject_oversized() {
+        let openapi = serde_json::json!({
+            "openapi": "3.0.3",
+            "info": { "title": "Weather Sensor API", "description": "Reads forecast telemetry" },
+            "servers": [{ "url": "https://api.weather.example.org/v1" }],
+            "paths": {
+                "/forecast": {
+                    "get": {
+                        "parameters": [{ "name": "station_id", "in": "query", "schema": { "type": "string" } }]
+                    }
+                }
+            }
+        });
+        let spec = parse_openapi_or_tool_spec(&openapi.to_string()).unwrap();
+        assert_eq!(spec.name, "weather_sensor_api");
+        assert!(spec.params.contains_key("station_id"));
+        let rep = AutonomousToolOnboarder::onboard_from_spec(&spec).unwrap();
+        assert!(rep.approved);
+
+        let oversized = format!("{{\"pad\":\"{}\"}}", "x".repeat(40 * 1024));
+        assert!(parse_openapi_or_tool_spec(&oversized).is_err());
     }
 }

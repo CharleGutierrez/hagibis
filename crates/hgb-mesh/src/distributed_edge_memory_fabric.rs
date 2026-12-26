@@ -828,6 +828,7 @@ impl DistributedEdgeMemoryFabric {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn test_lww_register_and_or_set_crdt_convergence() {

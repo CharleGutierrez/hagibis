@@ -208,16 +208,9 @@ impl CodexAuthEngine {
             .map_err(|e| HgbError::Serialization(e.to_string()))?;
         write_secret_atomic(&dedicated_path, &json_str)?;
 
-        // 2. Also update ~/.hgb/credentials.json for unified discoverability
+        // 2. Also update ~/.hgb/credentials.json (encrypted vault) for unified discoverability
         let creds_file = hgb_dir.join("credentials.json");
-        let mut map: serde_json::Map<String, serde_json::Value> = if creds_file.exists() {
-            std::fs::read_to_string(&creds_file)
-                .ok()
-                .and_then(|c| serde_json::from_str(&c).ok())
-                .unwrap_or_default()
-        } else {
-            serde_json::Map::new()
-        };
+        let mut map = crate::secret_vault::read_secret_json_map(&creds_file).unwrap_or_default();
 
         map.insert("codex_access_token".to_string(), serde_json::Value::String(creds.access_token.clone()));
         if let Some(ref r) = creds.refresh_token {
@@ -230,9 +223,7 @@ impl CodexAuthEngine {
             map.insert("codex_email".to_string(), serde_json::Value::String(e.clone()));
         }
 
-        let updated = serde_json::to_string_pretty(&map)
-            .map_err(|e| HgbError::Serialization(e.to_string()))?;
-        write_secret_atomic(&creds_file, &updated)?;
+        crate::secret_vault::write_secret_json_map(&creds_file, &map)?;
 
         Ok(())
     }
@@ -257,28 +248,26 @@ impl CodexAuthEngine {
             return Some(creds);
         }
 
-        // 3. Fallback to ~/.hgb/credentials.json
+        // 3. Fallback to ~/.hgb/credentials.json (encrypted vault or legacy plaintext)
         let creds_file = Self::hgb_dir().join("credentials.json");
         if creds_file.exists() {
-            if let Ok(c) = std::fs::read_to_string(&creds_file) {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&c) {
-                    if let Some(tok) = v.get("codex_access_token").and_then(|t| t.as_str()) {
-                        if !tok.trim().is_empty() {
-                            let account_id = v.get("codex_account_id").and_then(|a| a.as_str()).map(String::from);
-                            let refresh_token = v.get("codex_refresh_token").and_then(|r| r.as_str()).map(String::from);
-                            let email = v.get("codex_email").and_then(|e| e.as_str()).map(String::from);
-                            let (e2, exp) = Self::extract_jwt_claims(tok);
-                            return Some(CodexCredentials {
-                                access_token: tok.to_string(),
-                                refresh_token,
-                                account_id,
-                                id_token: None,
-                                email: email.or(e2),
-                                expires_at: exp,
-                                last_refreshed: None,
-                                client_id: CODEX_CLIENT_ID.to_string(),
-                            });
-                        }
+            if let Ok(map) = crate::secret_vault::read_secret_json_map(&creds_file) {
+                if let Some(tok) = map.get("codex_access_token").and_then(|t| t.as_str()) {
+                    if !tok.trim().is_empty() {
+                        let account_id = map.get("codex_account_id").and_then(|a| a.as_str()).map(String::from);
+                        let refresh_token = map.get("codex_refresh_token").and_then(|r| r.as_str()).map(String::from);
+                        let email = map.get("codex_email").and_then(|e| e.as_str()).map(String::from);
+                        let (e2, exp) = Self::extract_jwt_claims(tok);
+                        return Some(CodexCredentials {
+                            access_token: tok.to_string(),
+                            refresh_token,
+                            account_id,
+                            id_token: None,
+                            email: email.or(e2),
+                            expires_at: exp,
+                            last_refreshed: None,
+                            client_id: CODEX_CLIENT_ID.to_string(),
+                        });
                     }
                 }
             }

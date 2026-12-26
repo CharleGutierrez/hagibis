@@ -586,7 +586,7 @@ impl InteractiveCommandCatalog {
             },
             CommandEntry {
                 name: "mcp-mesh",
-                aliases: &["mesh"],
+                aliases: &["mcp_mesh"],
                 category: "MCP/Mesh",
                 syntax: "hgb mcp-mesh [--sync] [--call <tool>] [--node <id>] [--args <json>] [--status]",
                 description: "Unified MCP Mesh Network: distributed peer discovery via BLAKE3 IDs, mutual auth handshakes, tool aggregation, and mutation vector sync.",

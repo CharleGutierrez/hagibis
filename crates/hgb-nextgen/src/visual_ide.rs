@@ -441,6 +441,8 @@ pub struct VisualIdeServer {
     pub alignment_gate: Arc<hgb_core::sovereign_alignment_gate::SovereignAlignmentGate>,
     pub(crate) cognitive_runtime: Arc<hgb_storage::cognitive_runtime::CognitiveRuntime>,
     pub cognitive_eval_suite_hash: String,
+    pub(crate) hitl_challenges: Arc<std::sync::Mutex<std::collections::HashMap<String, crate::visual_ide_cognitive::HitlChallenge>>>,
+    pub(crate) hitl_signing_key: [u8; 32],
 }
 
 #[derive(Serialize)]
@@ -884,6 +886,11 @@ impl VisualIdeServer {
         let cognitive_eval_suite_hash =
             hgb_core::cognitive_eval_harness::LockedBenchmarkSuite::default_v1_suite()
                 .manifest_blake3;
+        let hitl_challenges = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let hitl_signing_key = hgb_core::secret_vault::load_or_create_key_bytes(
+            &workspace_root.join(".hgb").join("hitl_signing.key"),
+        )
+        .unwrap_or_else(|_| *blake3::hash(uuid::Uuid::new_v4().as_bytes()).as_bytes());
         let control_handler = Arc::new(VisualIdeCockpitControlHandler {
             workspace_root: workspace_root.clone(),
             ebpf_policy: ebpf_policy.clone(),
@@ -921,6 +928,8 @@ impl VisualIdeServer {
             alignment_gate,
             cognitive_runtime,
             cognitive_eval_suite_hash,
+            hitl_challenges,
+            hitl_signing_key,
         }
     }
 
@@ -1101,6 +1110,16 @@ impl VisualIdeServer {
             .route("/api/cognitive/status", get(Self::handle_cognitive_status))
             .route("/api/cognitive/runtime", get(Self::handle_cognitive_runtime))
             .route("/api/cognitive/kill_switch", post(Self::handle_cognitive_kill_switch))
+            .route("/api/cognitive/eval/run", post(Self::handle_cognitive_eval_run))
+            .route("/api/cognitive/eval/history", get(Self::handle_cognitive_eval_history))
+            .route("/api/cognitive/adapter/promote", post(Self::handle_cognitive_adapter_promote))
+            .route("/api/cognitive/pipeline/step", post(Self::handle_cognitive_pipeline_step))
+            .route("/api/cognitive/capabilities", get(Self::handle_cognitive_capabilities))
+            .route("/api/cognitive/hitl/request", post(Self::handle_cognitive_hitl_request))
+            .route("/api/cognitive/hitl/approve", post(Self::handle_cognitive_hitl_approve))
+            .route("/api/cognitive/telemetry_v2", get(Self::handle_cognitive_telemetry_v2))
+            .route("/api/cognitive/mesh/peers", get(Self::handle_cognitive_mesh_peers))
+            .route("/api/cognitive/flight_recorder", get(Self::handle_cognitive_flight_recorder))
             .layer(axum::middleware::from_fn_with_state(
                 self.clone(),
                 Self::auth_middleware,

@@ -2079,8 +2079,28 @@
                             <span>Eval Lock: <strong id="cog-suite-hash">--</strong></span>
                             <span>System-2 Budget: <strong id="cog-s2-budget">--</strong></span>
                             <span>Kill-Switch: <strong id="cog-ks-state">RELEASED</strong></span>
+                            <button type="button" class="btn btn-sm" onclick="runCognitiveEvalSuite()">Run Eval</button>
+                            <button type="button" class="btn btn-sm" onclick="checkCognitivePromoteGate()">Promote Gate</button>
+                            <button type="button" class="btn btn-sm" onclick="openHitlApprovalModal('promote_live_adapter', 'MODEL_PROMOTION')">HITL Approve</button>
+                            <button type="button" class="btn btn-sm" onclick="refreshCognitiveFlightRecorder()">Flight Recorder</button>
                             <button type="button" id="cog-ks-toggle-btn" class="btn btn-sm" style="margin-left:auto; background:#7f1d1d; color:#fecaca;" onclick="toggleCognitiveKillSwitch()">Engage Kill-Switch</button>
                             <button type="button" class="btn btn-sm" onclick="refreshCognitiveStatus()">Refresh</button>
+                        </div>
+                        <div id="cog-eval-scorecard" style="margin-top:6px; font-size:11px; font-family:monospace; color:#cbd5e1;">Eval Scorecard: click "Run Eval" to execute locked 12-case multi-domain harness.</div>
+                        <div id="cog-capabilities-badges" style="margin-top:6px; display:flex; flex-wrap:wrap; gap:6px; font-size:10px; font-family:monospace;"></div>
+                    </div>
+
+                    <div id="hitl-approval-modal" style="display:none; position:fixed; inset:0; background:rgba(2,6,23,0.78); z-index:9999; align-items:center; justify-content:center;">
+                        <div style="background:#0f172a; border:1px solid #334155; border-radius:8px; padding:16px; width:min(520px, 92vw); font-family:monospace; font-size:12px; color:#e2e8f0;">
+                            <div style="font-weight:700; margin-bottom:8px; color:#fbbf24;">Cryptographic HITL Approval Required</div>
+                            <div id="hitl-modal-action" style="margin-bottom:6px;">Action: --</div>
+                            <div id="hitl-modal-challenge" style="margin-bottom:6px; word-break:break-all; color:#94a3b8; font-size:11px;">Payload: --</div>
+                            <input id="hitl-modal-signature" type="text" class="settings-input" style="width:100%; margin-bottom:10px;" placeholder="Enter 64-hex BLAKE3 operator signature">
+                            <div style="display:flex; gap:8px; justify-content:flex-end;">
+                                <button type="button" class="btn btn-sm" onclick="closeHitlApprovalModal()">Cancel</button>
+                                <button type="button" class="btn btn-sm btn-primary" onclick="submitHitlApproval()">Verify &amp; Approve</button>
+                            </div>
+                            <div id="hitl-modal-status" style="margin-top:6px; font-size:11px; color:#94a3b8;"></div>
                         </div>
                     </div>
 
@@ -2502,7 +2522,7 @@
                                 <input type="password" id="cfg-anthropic-key" autocomplete="new-password" class="settings-input" style="flex:1; min-width:0;" placeholder="sk-ant-api03-...">
                                 <button class="btn" type="button" aria-label="Toggle API key visibility" title="Show/Hide API key" onclick="togglePasswordVisibility('cfg-anthropic-key')"><i class="fa fa-eye"></i></button>
                             </form>
-                            <span style="font-size:11px; color:#71717a;">Keys are stored locally in ~/.hgb/credentials.json (0600 file / 0700 dir permissions, plaintext JSON).</span>
+                            <span style="font-size:11px; color:#71717a;">Keys are stored locally in ~/.hgb/credentials.json (BLAKE3 encrypted vault, 0600 file / 0700 dir permissions).</span>
                         </div>
                         <div class="settings-group">
                             <label class="settings-label">Base URL (API Endpoint)</label>
@@ -3617,6 +3637,16 @@
                 'ws_ticket': ['/api/auth/ws_ticket', 'POST', {}],
                 'get_cognitive_status': ['/api/cognitive/status', 'GET'],
                 'toggle_cognitive_kill_switch': ['/api/cognitive/kill_switch', 'POST', args],
+                'cognitive_eval_run': ['/api/cognitive/eval/run', 'POST', args],
+                'cognitive_eval_history': ['/api/cognitive/eval/history', 'GET'],
+                'cognitive_adapter_promote': ['/api/cognitive/adapter/promote', 'POST', args],
+                'cognitive_pipeline_step': ['/api/cognitive/pipeline/step', 'POST', args],
+                'cognitive_capabilities': ['/api/cognitive/capabilities', 'GET'],
+                'cognitive_hitl_request': ['/api/cognitive/hitl/request', 'POST', args],
+                'cognitive_hitl_approve': ['/api/cognitive/hitl/approve', 'POST', args],
+                'cognitive_telemetry_v2': ['/api/cognitive/telemetry_v2', 'GET'],
+                'cognitive_mesh_peers': ['/api/cognitive/mesh/peers', 'GET'],
+                'cognitive_flight_recorder': ['/api/cognitive/flight_recorder', 'GET'],
             };
             const config = routeMap[cmd];
             if (!config) throw new Error('Unknown command: ' + cmd);
@@ -11407,6 +11437,17 @@ sim_out = execute_scenario(scenario_name)
             cockpitRenderProcessPipelineSvg();
             const stage = stages[processAnimatorState.step];
             appendCockpitLog(`[ANIM:${spec.tierLabel}] Stage ${processAnimatorState.step + 1}/${stages.length}: ${stage.name} - ${stage.desc}`, '#38bdf8');
+            const cogLayerMatch = (spec.tierLabel || '').match(/^(L1[2-5])\b/);
+            if (cogLayerMatch) {
+                try {
+                    const receipt = await apiInvoke('cognitive_pipeline_step', { layer: cogLayerMatch[1] });
+                    if (receipt && receipt.summary) {
+                        appendCockpitLog(`[RECEIPT:${cogLayerMatch[1]}] ${receipt.summary}`, '#4ade80');
+                    }
+                } catch (_cogErr) {
+                    appendCockpitLog(`[RECEIPT:${cogLayerMatch[1]}] offline fallback (no live receipt)`, '#94a3b8');
+                }
+            }
             if (stage && stage.control) {
                 const ack = await cockpitSendControl(stage.control);
                 if (myRunId !== (processAnimatorState.runId || 0)) return false;
@@ -12083,8 +12124,106 @@ sim_out = execute_scenario(scenario_name)
                 window.__hgbCogKillSwitch = engaged;
                 if (ksEl) ksEl.textContent = engaged ? 'ENGAGED' : 'RELEASED';
                 if (btnEl) btnEl.textContent = engaged ? 'Release Kill-Switch' : 'Engage Kill-Switch';
+                await refreshCognitiveCapabilities();
             } catch (_e) {
                 // ignore when cockpit is disconnected
+            }
+        }
+
+        async function refreshCognitiveCapabilities() {
+            const container = document.getElementById('cog-capabilities-badges');
+            if (!container) return;
+            try {
+                const capData = await apiInvoke('cognitive_capabilities', {});
+                const caps = Array.isArray(capData.capabilities) ? capData.capabilities : [];
+                container.innerHTML = caps.map((c) => {
+                    const mode = String(c.mode || 'SIMULATED_FALLBACK');
+                    const color = mode === 'REAL_KERNEL' ? '#4ade80' : mode === 'REAL_LOCAL' ? '#38bdf8' : mode === 'REMOTE_MESH' ? '#c084fc' : '#fbbf24';
+                    const safeName = String(c.subsystem || '').replace(/[<>&"']/g, '');
+                    const safeEv = String(c.evidence || '').replace(/[<>&"']/g, '');
+                    return `<span title="${safeEv}" style="border:1px solid ${color}; color:${color}; border-radius:4px; padding:1px 6px;">${safeName}: ${mode}</span>`;
+                }).join('');
+            } catch (_e) {
+                // offline
+            }
+        }
+
+        async function runCognitiveEvalSuite() {
+            const el = document.getElementById('cog-eval-scorecard');
+            if (el) el.textContent = 'Running locked 12-case multi-domain eval suite...';
+            try {
+                const res = await apiInvoke('cognitive_eval_run', { domain: 'all', set_baseline: true });
+                const pct = ((Number(res.overall_score || 0)) * 100).toFixed(1);
+                if (el) el.textContent = `Eval OK: ${res.run_id} | overall=${pct}% (${res.cases_evaluated} cases) | lock=${String(res.manifest_blake3 || '').slice(0, 12)}`;
+            } catch (e) {
+                if (el) el.textContent = 'Eval failed: ' + (e.message || e);
+            }
+        }
+
+        async function checkCognitivePromoteGate() {
+            const el = document.getElementById('cog-eval-scorecard');
+            try {
+                const res = await apiInvoke('cognitive_adapter_promote', { candidate_id: 'cockpit-check' });
+                if (el) el.textContent = `Promotion Gate: ${res.approved ? 'APPROVED' : 'BLOCKED'} | score=${((Number(res.overall_score || 0)) * 100).toFixed(1)}%`;
+            } catch (e) {
+                if (el) el.textContent = 'Promotion Gate BLOCKED: ' + (e.message || e);
+            }
+        }
+
+        async function openHitlApprovalModal(actionSummary, riskClass) {
+            const modal = document.getElementById('hitl-approval-modal');
+            const actEl = document.getElementById('hitl-modal-action');
+            const chEl = document.getElementById('hitl-modal-challenge');
+            const stEl = document.getElementById('hitl-modal-status');
+            if (!modal) return;
+            modal.style.display = 'flex';
+            if (stEl) stEl.textContent = 'Requesting single-use nonce...';
+            try {
+                const ch = await apiInvoke('cognitive_hitl_request', { action_summary: actionSummary, risk_class: riskClass });
+                window.__hgbPendingHitlId = ch.challenge_id;
+                if (actEl) actEl.textContent = `Action: ${ch.action_summary} (${ch.risk_class})`;
+                if (chEl) chEl.textContent = `Payload: ${ch.signing_payload}`;
+                if (stEl) stEl.textContent = `Expires at epoch ${ch.expires_at_epoch_s}.`;
+            } catch (e) {
+                if (stEl) stEl.textContent = 'Challenge request failed: ' + (e.message || e);
+            }
+        }
+
+        function closeHitlApprovalModal() {
+            const modal = document.getElementById('hitl-approval-modal');
+            if (modal) modal.style.display = 'none';
+            window.__hgbPendingHitlId = null;
+        }
+
+        async function submitHitlApproval() {
+            const sigInput = document.getElementById('hitl-modal-signature');
+            const stEl = document.getElementById('hitl-modal-status');
+            const cid = window.__hgbPendingHitlId;
+            if (!cid) return;
+            try {
+                const res = await apiInvoke('cognitive_hitl_approve', {
+                    challenge_id: cid,
+                    signature_hex: (sigInput ? sigInput.value : '').trim(),
+                });
+                if (stEl) stEl.textContent = `APPROVED (audit=${String(res.audit_hash || '').slice(0, 12)})`;
+                await refreshCognitiveStatus();
+            } catch (e) {
+                if (stEl) stEl.textContent = 'REJECTED: ' + (e.message || e);
+            }
+        }
+
+        async function refreshCognitiveFlightRecorder() {
+            const el = document.getElementById('cog-eval-scorecard');
+            try {
+                const fr = await apiInvoke('cognitive_flight_recorder', {});
+                const mp = await apiInvoke('cognitive_mesh_peers', {});
+                const ckpts = Array.isArray(fr.checkpoints) ? fr.checkpoints.length : 0;
+                const peers = Array.isArray(mp.peers) ? mp.peers.length : 0;
+                if (el) {
+                    el.textContent = `Flight Recorder: temp=${Number(fr.thermal_c || 0).toFixed(1)}C | RAM=${fr.ram_avail_mb || 0}MB | ckpts=${ckpts} | mesh=${mp.mode || 'LOCAL_SOVEREIGN'} (${peers} peers)`;
+                }
+            } catch (e) {
+                if (el) el.textContent = 'Flight Recorder unavailable: ' + (e.message || e);
             }
         }
 

@@ -30,6 +30,75 @@ pub(crate) struct Cli {
 }
 
 #[derive(Subcommand, Debug, Clone)]
+pub enum MeshSubcommand {
+    /// Run a lightweight remote compute worker for non-PII Cognitive OS offload
+    Worker {
+        #[arg(long, default_value = "127.0.0.1:9455")]
+        listen: String,
+        #[arg(long)]
+        gpu: bool,
+        #[arg(long, default_value_t = 0)]
+        vram_mb: u64,
+        #[arg(long)]
+        token: String,
+        #[arg(long)]
+        worker_id: Option<String>,
+    },
+    /// Pair this control host with a remote Hagibis mesh worker
+    Pair {
+        peer_addr: String,
+        #[arg(long)]
+        token: String,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum ToolSubcommand {
+    /// Safely validate, fuzz-probe, and onboard an OpenAPI/JSON tool spec into Procedural Memory
+    Onboard {
+        spec_path: PathBuf,
+        #[arg(long)]
+        db_path: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum EvalSubcommand {
+    /// Run the locked BLAKE3 multi-domain benchmark harness
+    Run {
+        /// Domain filter: all|coding|logic|sysops|tools|planning|safety
+        #[arg(long, default_value = "all")]
+        domain: String,
+        /// Optional path to candidate adapter eval response JSON
+        #[arg(long)]
+        candidate_adapter: Option<PathBuf>,
+        /// Record this run as the active promotion baseline if approved
+        #[arg(long)]
+        baseline: bool,
+        /// Enforce automated promotion gate against latest baseline
+        #[arg(long)]
+        promote: bool,
+        /// Emit structured JSON report
+        #[arg(long)]
+        json: bool,
+        /// Optional override path to SQLite trajectory ledger
+        #[arg(long)]
+        db_path: Option<PathBuf>,
+    },
+    /// Show recent persisted Cognitive OS evaluation runs
+    History {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        db_path: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
 pub enum ModelSubcommand {
     /// Switch resident daemon's active model
     Switch {
@@ -621,6 +690,34 @@ pub(crate) enum Commands {
         /// Output diagnosis report in JSON format
         #[arg(long)]
         json: bool,
+        /// Auto-repair permissions and systemd resource caps
+        #[arg(long)]
+        fix: bool,
+        /// Print planned --fix actions without modifying disk
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Turnkey remote GPU / multi-node mesh worker & pairing
+    Mesh {
+        #[command(subcommand)]
+        action: MeshSubcommand,
+    },
+
+    /// Safe autonomous external tool onboarding into Procedural Memory
+    Tool {
+        #[command(subcommand)]
+        action: ToolSubcommand,
+    },
+
+    /// Online WAL-safe backup of ~/.hgb/*.db into a BLAKE3-verified gzip bundle
+    Backup {
+        output: PathBuf,
+    },
+
+    /// Restore a BLAKE3-verified Hagibis backup bundle into ~/.hgb
+    Restore {
+        archive: PathBuf,
     },
 
     /// Resume Cockpit session from disk (.hgb/sessions/)
@@ -1114,7 +1211,7 @@ pub(crate) enum Commands {
     },
 
     /// Superpower 3: Unified MCP Mesh Network (Distributed tools, node discovery, mutation vectors)
-    #[command(name = "mcp-mesh", alias = "mesh")]
+    #[command(name = "mcp-mesh", alias = "mcp_mesh")]
     McpMesh {
         /// Synchronize tools and discovery across all peers
         #[arg(long)]
@@ -1714,6 +1811,12 @@ pub(crate) enum Commands {
     /// 1-Click IDE Onboarding & MCP Configuration (Cursor, VS Code, Windsurf)
     #[command(alias = "ide-setup")]
     Setup(setup_ide::SetupArgs),
+
+    /// Locked multi-domain Cognitive OS evaluation harness & promotion gate
+    Eval {
+        #[command(subcommand)]
+        action: EvalSubcommand,
+    },
 
     /// Native Claude Code Onboarding & Conversational Systems Diagnostics Bridge
     #[command(alias = "claude-code")]

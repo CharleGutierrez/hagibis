@@ -259,6 +259,7 @@ impl DistributedClusterMeshCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hgb_core::cluster_mesh_protocol::{GpuAccelerationType, NodeRole};
 
     #[tokio::test]
     async fn test_cluster_mesh_coordinator_dispatch_and_routing() {

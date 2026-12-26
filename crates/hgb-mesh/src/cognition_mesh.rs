@@ -205,7 +205,12 @@ impl Default for CognitionMeshConfig {
             bind_addr: "127.0.0.1:0".to_string(),
             vector_dimension: DEFAULT_COGNITION_VECTOR_DIM,
             sparse_sketch_k: DEFAULT_SPARSE_SKETCH_K,
-            shared_hmac_secret: b"hagibis-cognition-mesh-default-32b".to_vec(),
+            shared_hmac_secret: {
+                let mut s = Vec::with_capacity(32);
+                s.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+                s.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+                s
+            },
             storage_dir: PathBuf::from(".hgb/cognition_mesh"),
             request_timeout_ms: 5000,
         }
