@@ -3,9 +3,8 @@
 //! Systems-level daemon service managing cluster peer discovery, Raft consensus heartbeats,
 //! vector memory synchronization, and decentralized multi-agent workflow scheduling across nodes.
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
@@ -15,15 +14,14 @@ use hgb_core::error::{HgbError, Result};
 use hgb_mesh::{
     AgentMemoryUpdate, AutopoieticPatchCommit, CircuitBreakerTransition,
     ConsensusCoordinatorConfig, ConsensusMediatedMeshCoordinator,
-    VectorShardAllocation,
 };
 use hgb_npu_router::{
     DistributedMeshRouterConfig, DistributedNpuMeshRouter, DistributedVectorEmbeddingResult,
     DistributedWasmAstResult, HeterogeneousHardwareProfile, ThermalPowerTelemetryProvider,
 };
 use hgb_nextgen::p2p_raft_mesh_network::{
-    DistributedWorkflowPlan, DistributedWorkflowStep, MeshPeerIdentity,
-    P2pRaftMeshNetwork, PeerNodeTelemetry, RaftClusterCommand, RaftRole,
+    DistributedWorkflowPlan, DistributedWorkflowStep,
+    P2pRaftMeshNetwork,
 };
 
 /// Service configuration for the distributed agent cluster

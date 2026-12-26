@@ -948,7 +948,7 @@ pub async fn handle_client_message(
                 let namespace = arguments.get("namespace").and_then(|v| v.as_str()).unwrap_or("default");
 
                 let vector = hgb_core::deterministic_semantic_embedding(content, hgb_storage::vector_mcp_memory_mesh::DEFAULT_VECTOR_DIM);
-                let mut item = hgb_storage::vector_mcp_memory_mesh::MemoryItem::new(category, title, content, vector)
+                let item = hgb_storage::vector_mcp_memory_mesh::MemoryItem::new(category, title, content, vector)
                     .with_namespace(namespace)
                     .with_metadata(metadata)
                     .with_symbols(symbols);

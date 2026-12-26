@@ -16,7 +16,7 @@ use std::sync::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
-use crate::error::{HgbError, Result};
+use crate::error::Result;
 
 /// Default buffer capacity of the broadcast ring channel
 pub const DEFAULT_EVENT_BUS_CAPACITY: usize = 4096;

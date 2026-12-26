@@ -21,7 +21,7 @@ use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use hgb_core::{HgbError, Result};
 use serde::{Deserialize, Serialize};
@@ -1138,7 +1138,7 @@ mod tests {
         }
 
         let q_emb = generate_synthetic_embedding(32, 42);
-        let start = Instant::now();
+        let start = std::time::Instant::now();
         let _results = index.query_hybrid("latency testing memory mapped", &q_emb, 5).expect("hybrid query");
         let elapsed = start.elapsed();
 

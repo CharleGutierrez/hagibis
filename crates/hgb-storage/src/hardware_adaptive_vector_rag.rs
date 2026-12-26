@@ -9,10 +9,10 @@
 //!   - Thermal Throttle (> 80°C): 1-Bit Binary quantization (Hamming distance with popcnt),
 //!     guaranteeing sub-10ms retrieval latency without CPU thermal runaway.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use hgb_core::dynatune_bridge::DynatuneBridge;

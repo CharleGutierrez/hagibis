@@ -11,16 +11,14 @@
 //!   during token generation bursts and downscales to powersave when idle to maximize battery life.
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-use crate::dynatune_bridge::{DynatuneBridge, ScalingMode};
-use crate::error::{HgbError, Result};
+use crate::dynatune_bridge::DynatuneBridge;
+use crate::error::Result;
 
 pub const DEFAULT_EPSILON: f32 = 1e-5;
 pub const DEFAULT_MAX_CONTEXT_LEN: usize = 4096;

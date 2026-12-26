@@ -8,7 +8,7 @@
 //! 5. Provides an RAII guard to restore previous environment states cleanly upon exit.
 
 use crate::error::{HgbError, Result};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;

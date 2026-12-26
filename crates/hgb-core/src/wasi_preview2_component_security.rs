@@ -8,9 +8,9 @@
 //! - Eliminates supply-chain, tool-poisoning, and prompt-injection escape vectors by intercepting
 //!   and validating all database queries, filesystem paths, and network egress attempts before execution.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 

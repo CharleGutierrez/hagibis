@@ -20,7 +20,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -266,7 +266,7 @@ impl CgroupV2Manager {
             return None;
         }
 
-        let mut mgr = Self {
+        let mgr = Self {
             cgroup_dir,
             is_active: true,
         };
@@ -1091,7 +1091,7 @@ impl FirecrackerHardwareRunner {
 
     /// Execute untrusted code inside microVM jail matching `microvm-firecracker.wit:execute`
     pub async fn execute(&self, spec: ExecSpec) -> Result<ExecReport, String> {
-        let start = Instant::now();
+        let _start = Instant::now();
 
         // 1. Resolve target jail
         let target_vm_id = match spec.vm_id {

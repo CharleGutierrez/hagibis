@@ -131,7 +131,7 @@ impl EbpfAutonomicHealer {
                         component_id, report.duration_ms
                     ));
                 }
-                AutonomicActionKind::ThrottleAgentLoops { throttle_factor, ref reason } => {
+                AutonomicActionKind::ThrottleAgentLoops { throttle_factor, reason: _ } => {
                     let pct = ((throttle_factor * 100.0).clamp(10.0, 100.0)) as u32;
                     self.agent_throttle_pct.store(pct, Ordering::Release);
                     action_summary.push_str(&format!(
@@ -139,7 +139,7 @@ impl EbpfAutonomicHealer {
                         throttle_factor, pct
                     ));
                 }
-                AutonomicActionKind::DrainSocketBacklog { closed_sockets_hint, ref reason } => {
+                AutonomicActionKind::DrainSocketBacklog { closed_sockets_hint, reason: _ } => {
                     action_summary.push_str(&format!(
                         " | Drained socket backlog; reclaimed ~{} idle TCP connections",
                         closed_sockets_hint

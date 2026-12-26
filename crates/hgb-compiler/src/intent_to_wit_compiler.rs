@@ -23,7 +23,7 @@
 //!    Instantiates and executes compiled `.wasm` exports directly in `wasmtime` with fuel
 //!    metering so callers receive an execution-verified receipt before hot deployment.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};

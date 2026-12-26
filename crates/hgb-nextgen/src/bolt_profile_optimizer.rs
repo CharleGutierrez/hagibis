@@ -11,15 +11,14 @@
 //!   agent decision loops by an estimated 10%–18%
 //! - Verifies ELF relocation retention (`-Wl,-q`) and binary execution integrity
 
-use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::{self};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use hgb_core::error::{HgbError, Result};
+use hgb_core::error::Result;
 
 /// Configuration for an LLVM BOLT basic block layout optimization pass
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -409,7 +408,7 @@ impl BoltProfileOptimizer {
     }
 
     fn extract_percentage(text: &str) -> Option<f64> {
-        let mut parts = text.split(|c: char| c == '(' || c == '%' || c == ' ' || c == ',');
+        let parts = text.split(|c: char| c == '(' || c == '%' || c == ' ' || c == ',');
         for p in parts {
             let trimmed = p.trim().trim_matches(|c: char| c == '+' || c == '-' || c == '%');
             if let Ok(val) = trimmed.parse::<f64>() {

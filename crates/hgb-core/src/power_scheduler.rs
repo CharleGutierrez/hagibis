@@ -14,13 +14,11 @@
 //!    `performance`, `powersave`, and `balanced` based on active load.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::dynatune_synergy::{DynatuneSynergyEngine, HardwareSafeguardReport, ThermalSeverity};
-use crate::error::{HgbError, Result};
 
 /// Power state and thermal headroom profile for Ollama inference
 #[derive(Debug, Clone, Serialize, Deserialize)]

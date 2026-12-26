@@ -25,17 +25,16 @@
 //!    - Invariant 4: **Deterministic Idempotence** (re-synthesizing produces matching BLAKE3 hashes).
 //!    - Built-in randomized property generator and verification engine.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use quote::{quote, ToTokens};
+use quote::quote;
 use serde::{Deserialize, Serialize};
 use syn::visit_mut::VisitMut;
 use syn::{
-    parse_file, Attribute, Expr, ExprCall, ExprLit, ExprMethodCall, ExprPath, File,
-    FnArg, Ident, ImplItem, Item, ItemEnum, ItemFn, ItemImpl, ItemStruct, ItemTrait,
-    ItemUse, Lit, Pat, PatIdent, ReturnType, Stmt, Type, UseTree, Visibility,
+    parse_file, Expr, ExprLit, File, Item, ItemFn,
+    ItemUse, Lit, Pat, PatIdent, ReturnType, Stmt, UseTree, Visibility,
 };
 
 // ==============================================================================
@@ -964,7 +963,7 @@ impl VisitMut for FixUnderscoreInLoopVisitor {
 
         // Check if expression is binary comparison: `centroids.len() < _ + 1`
         if let Expr::Binary(bin) = expr {
-            let left_str = quote!(#bin.left).to_string();
+            let _left_str = quote!(#bin.left).to_string();
             let right_str = quote!(#bin.right).to_string();
             if right_str.contains('_') {
                 let new_expr: Expr = syn::parse_quote!(centroids.len() < step + 1);

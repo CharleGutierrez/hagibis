@@ -24,7 +24,7 @@ use crate::agent_reach::{
 };
 use crate::error::{MeshError, Result};
 use crate::pbft_consensus::{
-    CodeMutationAuditor, MutationProposal, PbftConsensusEngine, PbftMessage, PbftNodeId,
+    MutationProposal, PbftConsensusEngine, PbftMessage, PbftNodeId,
     PbftSequenceNumber, PbftViewId,
 };
 use crate::secure_transport::{compute_sha256, compute_sha256_hex, NodeIdentity};
@@ -1000,7 +1000,7 @@ impl DistributedAgentOrchestrator {
 
         // 3. If accepted, craft PBFT Prepare message
         if vote.decision == VoteDecision::Accept && vote.risk_score < 0.85 {
-            let mut pbft = self.pbft_engine.write().map_err(|e| MeshError::LockError(e.to_string()))?;
+            let pbft = self.pbft_engine.write().map_err(|e| MeshError::LockError(e.to_string()))?;
             let digest = debate.proposal.canonical_digest();
 
             // Prepare signature

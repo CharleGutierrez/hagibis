@@ -187,7 +187,7 @@ impl TelemetryVectorBridge {
         snapshot: HardwareKernelTelemetrySnapshot,
         action_taken: &str,
     ) -> Result<String> {
-        let seq = self.sequence.fetch_add(1, Ordering::SeqCst);
+        let _seq = self.sequence.fetch_add(1, Ordering::SeqCst);
         let id = snapshot.snapshot_id.clone();
         let embedding = snapshot.to_embedding_vector(DEFAULT_TELEMETRY_VECTOR_DIM);
 

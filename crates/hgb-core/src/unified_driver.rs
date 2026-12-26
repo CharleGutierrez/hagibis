@@ -225,7 +225,7 @@ impl UnifiedAutonomousDriver {
         // -------------------------------------------------------------------
         // STEP 1: Zero-Risk Isolated OverlayFS Sandbox Creation in /dev/shm
         // -------------------------------------------------------------------
-        let mut base_sandbox = OverlaySandbox::new(&self.workspace_root)?;
+        let base_sandbox = OverlaySandbox::new(&self.workspace_root)?;
 
         // Determine target file path
         let target_rel_path = target_file

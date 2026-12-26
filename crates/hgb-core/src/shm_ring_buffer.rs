@@ -233,7 +233,7 @@ impl ShmRingProducer {
         }
 
         let file = OpenOptions::new().read(true).write(true).open(path)?;
-        let mut mmap = unsafe { MmapMut::map_mut(&file)? };
+        let mmap = unsafe { MmapMut::map_mut(&file)? };
 
         if mmap.len() < HEADER_SIZE {
             return Err(HgbError::Storage("SHM file too small for header".to_string()));
@@ -465,7 +465,7 @@ impl ShmRingConsumer {
         }
 
         let file = OpenOptions::new().read(true).write(true).open(path)?;
-        let mut mmap = unsafe { MmapMut::map_mut(&file)? };
+        let mmap = unsafe { MmapMut::map_mut(&file)? };
 
         if mmap.len() < HEADER_SIZE {
             return Err(HgbError::Storage("SHM file too small for header".to_string()));
@@ -795,7 +795,7 @@ impl ShmRingBuffer {
         let mmap_consumer = unsafe { MmapMut::map_mut(&file_consumer)? };
 
         self.unlink_on_drop = false;
-        let mut this = std::mem::ManuallyDrop::new(self);
+        let this = std::mem::ManuallyDrop::new(self);
         let mmap = unsafe { std::ptr::read(&this.mmap) };
         let name = unsafe { std::ptr::read(&this.name) };
         let path = unsafe { std::ptr::read(&this.path) };

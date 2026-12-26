@@ -10,7 +10,7 @@
 //! - `merge(&mut self, remote: &CrdtSyncDocument) -> MergeReport`: Deterministic reconciliation with zero data loss.
 //! - Cloudflare Workers Edge Bridge: Export delta sync JSON payload compatible with edge key-value or Durable Objects endpoints configured in `wrangler.toml`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::time::SystemTime;
 use blake3::Hasher;
 use serde::{Deserialize, Serialize};

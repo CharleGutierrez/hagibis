@@ -13,7 +13,6 @@
 //! - **Structured Feedback Loop**: Returns `EvalVerdict::Approved { score, metrics }` or
 //!   `EvalVerdict::Rejected { errors, suggested_refinement }` with automated AST refinement guidance.
 
-use chrono::Utc;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -546,7 +545,7 @@ impl EvalDrivenGate {
     /// Execute test suite inside the speculative sandbox
     fn run_speculative_tests(
         &self,
-        sandbox: &SpeculativeRamOverlay,
+        _sandbox: &SpeculativeRamOverlay,
         filter: Option<&str>,
     ) -> Result<(usize, usize, String)> {
         let mut cmd = Command::new("cargo");

@@ -21,8 +21,7 @@
 //!    - Orchestrates recursive thought loops with deterministic memory safety,
 //!      sub-millisecond step transitions, zero GC pauses, and BLAKE3 consensus certificates.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,7 +29,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
-use crate::error::{HgbError, Result};
+use crate::error::Result;
 
 /// Default token warning threshold percentage (80%)
 pub const DEFAULT_TOKEN_WARN_THRESHOLD_PCT: f64 = 0.80;
@@ -414,7 +413,7 @@ impl NativeAutonomousLoopEngine {
     /// Execute a recursive autonomous thought and tool execution step
     pub async fn execute_loop_step(
         &self,
-        step_name: &str,
+        _step_name: &str,
         prompt_tokens: usize,
         candidate: CandidateOutput,
     ) -> Result<ReflectionVerdict> {

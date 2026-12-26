@@ -23,21 +23,18 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
 
 use axum::response::sse::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use hgb_core::closed_loop_wasm_reflection::{
-    ClosedLoopWasmReflectionEngine, ReflectionAstFixer, ReflectionAttempt,
-    ReflectionConsensusCertificate, ReflectionDiagnostic, ReflectionDiagnosticAnalyzer,
-    ReflectionEngineConfig, ReflectionErrorKind, ReflectionSessionReport,
+    ClosedLoopWasmReflectionEngine, ReflectionAttempt,
+    ReflectionConsensusCertificate, ReflectionSessionReport,
     DEFAULT_MAX_REFLECTION_RETRIES, DEFAULT_REFLECTION_GAS_BUDGET,
-    MAX_REFLECTION_RETRIES_CEILING,
 };
-use hgb_core::error::{HgbError, Result};
-use hgb_core::multitenant_wasm_sandbox::{LanguageKind, TenantExecutionResult, TenantSessionManager};
+use hgb_core::error::Result;
+use hgb_core::multitenant_wasm_sandbox::{LanguageKind, TenantSessionManager};
 use crate::mcp_sse_server::McpSseState;
 pub use crate::pillar3_telemetry_actuator::{
     AnomalyBreachKind, ClosedLoopTelemetryActuator, MicrovmDynamicResourceController,

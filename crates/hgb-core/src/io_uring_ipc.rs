@@ -10,18 +10,15 @@
 //! - LLM token streams (streaming token deltas)
 //! - Daemon RPC commands and responses
 
-use std::fs::OpenOptions;
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::shm_ring_buffer::{
-    resolve_shm_path, ShmRingBuffer, ShmRingConsumer, ShmRingProducer, DEFAULT_SHM_CAPACITY,
+    ShmRingBuffer, ShmRingConsumer, ShmRingProducer,
 };
 use crate::{HgbError, Result};
 

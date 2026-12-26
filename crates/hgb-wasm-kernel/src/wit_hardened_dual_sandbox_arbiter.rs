@@ -12,7 +12,6 @@
 //! - `security-audit-sink`: Cryptographic SHA-256 hash-chained audit ledger verification
 
 use std::collections::HashSet;
-use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};

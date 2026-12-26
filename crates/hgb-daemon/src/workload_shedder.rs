@@ -49,7 +49,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
 
-use hgb_core::error::{HgbError, Result};
+use hgb_core::error::Result;
 
 /// CPU temperature threshold where peak thermal shedding triggers (78.0°C)
 pub const THERMAL_PEAK_THRESHOLD_C: f64 = 78.0;

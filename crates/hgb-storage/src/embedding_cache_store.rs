@@ -309,7 +309,7 @@ impl EmbeddingCacheStore {
         }
 
         // 2. Second pass: Query SQLite for missing keys in a single transaction
-        let now_ms = std::time::SystemTime::now()
+        let _now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);

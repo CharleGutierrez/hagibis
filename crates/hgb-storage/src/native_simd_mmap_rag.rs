@@ -578,7 +578,7 @@ pub fn calculate_layout(dimension: usize, max_capacity: usize) -> (usize, usize,
 pub fn resolve_rag_storage_path(custom_path: Option<&Path>) -> PathBuf {
     if let Some(path) = custom_path {
         if let Some(parent) = path.parent() {
-            if (parent.as_os_str().is_empty() || parent.exists() || std::fs::create_dir_all(parent).is_ok()) {
+            if parent.as_os_str().is_empty() || parent.exists() || std::fs::create_dir_all(parent).is_ok() {
                 return path.to_path_buf();
             }
         } else {

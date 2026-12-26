@@ -10,14 +10,14 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 
 use libp2p::{
@@ -30,9 +30,8 @@ use libp2p::{
 };
 
 use crate::error::{HgbError, Result};
-use crate::microvm_sandbox_executor::{EphemeralExecSpec, FirecrackerEphemeralSandbox};
+use crate::microvm_sandbox_executor::FirecrackerEphemeralSandbox;
 use crate::microvm_swarm_orchestrator::{MicroVmSwarmOrchestrator, SwarmTask, TaskComplexity};
-use crate::wasm_hot_pool::WasmHotPool;
 
 pub const SWARM_FRAME_MAGIC: u32 = 0x48474246; // "HGBF"
 pub const SWARM_FRAME_HEADER_SIZE: usize = 4 + 4 + 32; // Magic (4B) + Payload Length (4B) + Blake3 Checksum (32B) = 40B

@@ -12,14 +12,14 @@
 //! - Zero centralized database bottleneck: autonomous agent nodes in edge clusters share
 //!   episodic memories, vector contexts, and transactional states instantly.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use libp2p::identity::PublicKey;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use tokio::sync::RwLock;
 
 use crate::error::{MeshError, Result};

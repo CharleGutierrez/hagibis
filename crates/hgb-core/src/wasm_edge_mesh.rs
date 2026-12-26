@@ -5,7 +5,7 @@
 //! graphs, route fragments based on live telemetry and cryptographic BLAKE3 integrity,
 //! and aggregate asynchronous outcomes with automatic failover.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};

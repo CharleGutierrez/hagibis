@@ -38,25 +38,25 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, Mutex, Notify, RwLock};
+use tokio::net::TcpListener;
+use tokio::sync::{oneshot, Mutex, Notify, RwLock};
 
 use hgb_core::error::{HgbError, Result};
 use hgb_core::microvm_sandbox_executor::{
-    EphemeralExecSpec, EphemeralExecResult, FirecrackerEphemeralSandbox,
+    EphemeralExecSpec, FirecrackerEphemeralSandbox,
 };
 use hgb_core::multitenant_wasm_sandbox::{
-    LanguageKind, TenantExecutionResult, TenantSessionManager,
+    LanguageKind, TenantSessionManager,
 };
 use hgb_core::p2p_swarm_federation::{
-    encode_swarm_frame, read_swarm_frame, write_swarm_frame, SWARM_FRAME_MAGIC,
+    read_swarm_frame, write_swarm_frame,
 };
 
 /// MCP Canonical Tool Names
@@ -1237,7 +1237,7 @@ impl DistributedSwarmOrchestrator {
         cluster_id: &str,
     ) -> Option<SwarmRpcMessage> {
         match msg {
-            SwarmRpcMessage::Ping { from_node_id, .. } => {
+            SwarmRpcMessage::Ping { from_node_id: _, .. } => {
                 let local_guard = nodes.read().await;
                 if let Some(profile) = local_guard.values().next() {
                     Some(SwarmRpcMessage::Pong {

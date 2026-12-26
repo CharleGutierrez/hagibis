@@ -19,22 +19,18 @@
 //!      and invariant verification.
 //!    - Maintains an immutable audit history with HMAC / keyed BLAKE3 cryptographic verification.
 
-use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use blake3::Hasher as Blake3Hasher;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use hgb_core::error::{HgbError, Result as HgbCoreResult};
 
 // ==============================================================================
 // 1. Errors & Status Types

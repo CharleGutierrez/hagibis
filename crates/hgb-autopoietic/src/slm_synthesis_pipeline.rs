@@ -4,14 +4,13 @@
 //! structured patch candidates resolving bottlenecks (preallocating vectors, unrolling loops,
 //! introducing atomic caches, and bounding timeouts) while guaranteeing strict syntax invariants.
 
-use std::path::{Path, PathBuf};
-use quote::ToTokens;
+use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
-use hgb_core::error::{HgbError, Result};
-use hgb_wasm_kernel::wasi_nn_gpu::{ExecutionTarget, GraphEncoding, WasiNnGuestContext, WasiNnGuestModel};
+use hgb_core::error::Result;
+use hgb_wasm_kernel::wasi_nn_gpu::{ExecutionTarget, GraphEncoding};
 
-use crate::ast_patcher::{AstFunctionTarget, AstPatcher, SyntaxInvariantValidator};
+use crate::ast_patcher::{AstFunctionTarget, SyntaxInvariantValidator};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OptimizationStrategy {

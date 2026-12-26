@@ -48,7 +48,7 @@ impl PluginFabric {
 
         let (success, output) = match result {
             Ok(s) => (true, s),
-            Err(e) => {
+            Err(_e) => {
                 // If it doesn't return a string, let's just execute as chunk
                 match lua.load(&script).exec() {
                     Ok(_) => (true, "Plugin executed successfully".to_string()),

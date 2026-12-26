@@ -1414,7 +1414,7 @@ impl Drop for DynatuneWorkloadGuard {
     fn drop(&mut self) {
         if self.active {
             if !self.safeguard.is_throttled() {
-                let prev_cnt = self.fuse.active_heavy_tasks.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cnt| {
+                let prev_cnt = self.fuse.active_heavy_tasks.try_update(Ordering::SeqCst, Ordering::SeqCst, |cnt| {
                     Some(cnt.saturating_sub(1))
                 });
                 if let Ok(count_before) = prev_cnt {

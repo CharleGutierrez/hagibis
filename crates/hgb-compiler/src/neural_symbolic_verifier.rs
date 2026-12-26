@@ -30,7 +30,7 @@
 //!    - Captures concrete counterexample models ($\mathcal{M} \models \Gamma \land \neg P$) when refutations occur.
 //!    - Records execution metrics: pivots, decisions, conflicts, duration.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io::Write as IoWrite;
 use std::process::{Command, Stdio};
@@ -1412,7 +1412,7 @@ impl SimplexSolver {
         }
 
         // Substitute nb in all other tableau rows:
-        for (&other_b, row) in self.tableau.iter_mut() {
+        for (&_other_b, row) in self.tableau.iter_mut() {
             if let Some(a_other_nb) = row.remove(&nb) {
                 for (&k, &coeff) in &new_nb_row {
                     let entry = row.entry(k).or_insert_with(Rational::zero);

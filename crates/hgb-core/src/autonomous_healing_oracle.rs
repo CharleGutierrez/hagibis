@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -733,7 +733,7 @@ impl LlmPatchSynthesizer {
 
     /// Extract patch diff or replacement code from LLM completion string.
     pub fn extract_patch_from_llm_response(
-        workspace_root: &Path,
+        _workspace_root: &Path,
         target_file: &Path,
         original_content: &str,
         llm_resp: &str,
@@ -787,7 +787,7 @@ impl LlmPatchSynthesizer {
 
     /// Applies a basic unified diff hunk to an original string.
     pub fn apply_unified_diff_to_string(original: &str, diff: &str) -> Option<String> {
-        let mut orig_lines: Vec<String> = original.lines().map(|s| s.to_string()).collect();
+        let _orig_lines: Vec<String> = original.lines().map(|s| s.to_string()).collect();
 
         let mut in_hunk = false;
         let mut removed_lines = Vec::new();
@@ -980,7 +980,7 @@ impl LlmPatchSynthesizer {
             }
         }
 
-        let mut patched_content = if let Some(wc) = whole_content_patched {
+        let patched_content = if let Some(wc) = whole_content_patched {
             wc
         } else {
             let mut new_lines = Vec::new();
@@ -1079,7 +1079,7 @@ impl AutonomousHealingOracle {
 
     /// Execute compiler check and capture stdout/stderr.
     pub fn execute_compiler_check(&self) -> Result<(bool, i32, String, String)> {
-        let (mut cmd, args) = if let Some(ref custom) = self.custom_check_cmd {
+        let (cmd, args) = if let Some(ref custom) = self.custom_check_cmd {
             ("sh".to_string(), vec!["-c".to_string(), custom.clone()])
         } else {
             match self.target {

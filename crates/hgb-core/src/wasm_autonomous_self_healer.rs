@@ -29,8 +29,6 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use wasmtime::*;
 
-use crate::autonomous_state_machine::DpoDistillationRecord;
-use crate::autonomous_watchdog::RecoveryStory;
 use crate::error::{HgbError, Result};
 use crate::wasm_hot_pool::{WasmHotExecReport, WasmHotPool, DEFAULT_WASM_FUEL};
 use crate::wasm_plugin_sandbox::{
@@ -747,7 +745,7 @@ impl WasmAutonomousSelfHealer {
                     }
                     WasmTrapKind::Unreachable => {
                         // Locate unreachable opcode: 0x00 in code body
-                        if let Some(pos) = patched.windows(2).position(|w| w == [0x00, 0x0b]) {
+                        if let Some(_pos) = patched.windows(2).position(|w| w == [0x00, 0x0b]) {
                             // Replace unreachable (0x00) with i32.const 0 (0x41, 0x00)
                             // Or generate clean return
                             let clean = generate_clean_wasm_binary(0, "run");

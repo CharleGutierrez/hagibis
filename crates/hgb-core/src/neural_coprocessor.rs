@@ -9,15 +9,13 @@
 //! to dynamically select model quantization (Q8_0/FP16 vs Q4_K_M vs Q2_K) and manage fallback chains under thermal stress.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::dynatune_synergy::DynatuneSynergyEngine;
-use crate::error::Result;
-use crate::power_scheduler::AdaptivePowerScheduler;
 use crate::providers::ollama::OllamaProvider;
 use crate::wasm_hot_pool::WasmHotPool;
 

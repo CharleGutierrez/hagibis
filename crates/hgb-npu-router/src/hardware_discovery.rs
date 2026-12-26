@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{NpuRouterError, Result};
+use crate::error::Result;
 
 /// Known GPU vendors identified via PCI vendor IDs
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

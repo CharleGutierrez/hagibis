@@ -1188,6 +1188,7 @@ pub struct HagibisRepl {
     human_mode: bool,
     human_profile: hgb_core::humanizer::HumanToneProfile,
     humanizer: hgb_core::humanizer::HagibisHumanizer,
+    cognitive_runtime: std::sync::Arc<hgb_storage::cognitive_runtime::CognitiveRuntime>,
 }
 
 impl HagibisRepl {
@@ -1196,13 +1197,33 @@ impl HagibisRepl {
         let human_mode = std::env::var("HGB_HUMAN")
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+        let wm_path = hgb_core::posix_runtime::default_hgb_dir().join("causal_world_model.db");
+        let ws_dir = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+        let jail = hgb_core::path_jail::PathJail::new(&ws_dir)
+            .unwrap_or_else(|_| hgb_core::path_jail::PathJail::new(std::env::temp_dir()).expect("temp path jail"));
+        let gate = std::sync::Arc::new(hgb_core::sovereign_alignment_gate::SovereignAlignmentGate::new(
+            hgb_core::sovereign_alignment_gate::CapabilityBudget::default(),
+            jail,
+            Vec::new(),
+        ));
+        let cognitive_runtime = std::sync::Arc::new(hgb_storage::cognitive_runtime::CognitiveRuntime::open(&wm_path, gate));
         Self {
             client,
             model: initial_model,
             human_mode,
             human_profile: hgb_core::humanizer::HumanToneProfile::Conversational,
             humanizer: hgb_core::humanizer::HagibisHumanizer::default(),
+            cognitive_runtime,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_cognitive_runtime(
+        mut self,
+        rt: std::sync::Arc<hgb_storage::cognitive_runtime::CognitiveRuntime>,
+    ) -> Self {
+        self.cognitive_runtime = rt;
+        self
     }
 
     #[allow(dead_code)]
@@ -3750,10 +3771,26 @@ impl HagibisRepl {
     }
 
     async fn execute_prompt(&self, prompt: &str) -> Result<(), Box<dyn std::error::Error>> {
+        if let Err(reason) = self.cognitive_runtime.check_action_allowed("cli_repl_prompt", 0.0) {
+            eprintln!("{} Cognitive OS alignment gate blocked prompt: {}", "⛔ BLOCKED:".red().bold(), reason);
+            return Err(format!("alignment gate blocked: {}", reason).into());
+        }
+        let cog_ctx = self
+            .cognitive_runtime
+            .pre_turn_context(prompt, "cli_repl", 55.0, 4096)
+            .ok();
+        let enriched_prompt = match cog_ctx {
+            Some(ref ctx) if !ctx.injected_guidance.is_empty() => {
+                format!("{}\n\n{}", ctx.injected_guidance, prompt)
+            }
+            _ => prompt.to_string(),
+        };
+
         let model_str = self.model.as_deref().unwrap_or("gemini-2.5-flash");
         let is_local = hgb_core::OllamaProvider::is_ollama_model(model_str);
+        let started = std::time::Instant::now();
         let req = HgbRequest::Prompt {
-            prompt: prompt.to_string(),
+            prompt: enriched_prompt,
             model: self.model.clone(),
             provider: None,
             stream: false,
@@ -3795,6 +3832,20 @@ impl HagibisRepl {
         let resp = self.dispatch(req).await;
         spinner_active.store(false, std::sync::atomic::Ordering::Relaxed);
         let _ = spinner_handle.await;
+
+        let latency_ms = started.elapsed().as_millis() as u64;
+        let (succeeded, err_reason) = match &resp {
+            HgbResponse::Error(msg) => (false, Some(msg.as_str())),
+            _ => (true, None),
+        };
+        let _ = self.cognitive_runtime.record_turn_outcome(
+            prompt,
+            "cli_repl",
+            "repl_prompt_dispatch",
+            succeeded,
+            err_reason,
+            latency_ms,
+        );
 
         self.render_response(resp);
         Ok(())
@@ -6616,5 +6667,17 @@ mod tests {
         // Can be called multiple times safely without panic or deadlock
         install_terminal_panic_hook();
         install_terminal_panic_hook();
+    }
+
+    #[tokio::test]
+    async fn test_repl_kill_switch_blocks_execute_prompt() {
+        let tmp = std::env::temp_dir().join(format!("hgb-repl-ks-{}", uuid::Uuid::new_v4().simple()));
+        let rt = std::sync::Arc::new(hgb_storage::cognitive_runtime::CognitiveRuntime::in_memory(&tmp));
+        rt.alignment_gate.set_kill_switch(true, "cli kill-switch gate test");
+        let repl = HagibisRepl::new(HgbClient::new()).with_cognitive_runtime(rt.clone());
+        let res = repl.execute_prompt("rm -rf /tmp/never-runs").await;
+        assert!(res.is_err(), "kill switch must block CLI REPL prompt execution");
+        assert!(res.unwrap_err().to_string().contains("alignment gate blocked"));
+        assert!(rt.runtime_telemetry()["actions_blocked"].as_u64().unwrap() >= 1);
     }
 }

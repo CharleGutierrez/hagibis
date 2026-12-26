@@ -26,8 +26,8 @@
 //!   Safe decompilation, format detection, ELF/PE/WASM symbol and section extraction,
 //!   Shannon entropy calculation, and WIT interface synthesis per `reverse_engineer_anything.wit`.
 
-use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::collections::HashSet;
+use std::fs::{self};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -37,7 +37,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use wasmtime::{Caller, Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{Caller, Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
 use crate::canonical_abi_shm_views::AbiError;
 use crate::dynamic_capability_manager::DynamicCapabilityManager;

@@ -17,7 +17,7 @@
 //!    automatic failover and local/peer re-dispatch, and produces unified execution reports
 //!    (`DistributedExecutionReport`) sealed with BLAKE3 cryptographic provenance.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};

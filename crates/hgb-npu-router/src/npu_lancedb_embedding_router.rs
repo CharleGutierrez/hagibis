@@ -34,7 +34,7 @@ use hgb_storage::lancedb_vector_engine::{
 
 use crate::error::{NpuRouterError, Result};
 use crate::npu_dma_engine::{
-    DmaBufferAllocator, DmaPageAlignment, DmaTensorDispatcher, DmaTransferReceipt,
+    DmaTensorDispatcher, DmaTransferReceipt,
 };
 
 /// Standard vector dimensionality for compiler failure AST patterns (64-D)

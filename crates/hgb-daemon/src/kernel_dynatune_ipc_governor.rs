@@ -13,17 +13,16 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use hgb_core::dynatune_bridge::{
     CompleteHardwareTelemetry, DynatuneBridge, ScalingMode, WorkloadCategory,
-    BATTERY_CRITICAL_THRESHOLD_PCT, BURST_MGLRU_MIN_TTL_MS, EPP_BALANCE_PERFORMANCE,
-    EPP_BALANCE_POWER, EPP_PERFORMANCE, EPP_POWER, THERMAL_CRITICAL_TEMP_C,
-    THERMAL_SAFE_HEADROOM_C, THERMAL_THROTTLE_THRESHOLD_C,
+    BATTERY_CRITICAL_THRESHOLD_PCT, BURST_MGLRU_MIN_TTL_MS,
+    EPP_BALANCE_POWER, EPP_PERFORMANCE, EPP_POWER, THERMAL_CRITICAL_TEMP_C, THERMAL_THROTTLE_THRESHOLD_C,
 };
-use hgb_core::error::{HgbError, Result};
+use hgb_core::error::Result;
 
 pub const DEFAULT_TELEMETRY_RING_CAPACITY: usize = 64;
 

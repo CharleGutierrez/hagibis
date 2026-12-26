@@ -22,12 +22,11 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use chrono::Utc;
-use memmap2::{Mmap, MmapMut};
+use memmap2::MmapMut;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -639,7 +638,7 @@ impl ZeroCopyLanceDbMmapEngine {
 
         // 2. Write vector bytes directly into mmap region
         let vec_start = header_lock.vector_offset as usize + (slot_idx * self.dimension * std::mem::size_of::<f32>());
-        let vec_end = vec_start + (self.dimension * std::mem::size_of::<f32>());
+        let _vec_end = vec_start + (self.dimension * std::mem::size_of::<f32>());
 
         let slice_dest = unsafe {
             std::slice::from_raw_parts_mut(

@@ -10,14 +10,13 @@
 //!   explicitly granted `allow_network: true` with strict hostname filtering.
 //! - Defense-in-depth against lexical directory traversal and symlink jailbreak attempts.
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
-use wasmtime::{Caller, Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{Caller, Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
 use crate::error::{HgbError, Result};
-use crate::wasm_gas_metering::{GasMeterEngine, GAS_LIMIT_EXCEEDED_DIAGNOSTIC};
+use crate::wasm_gas_metering::GAS_LIMIT_EXCEEDED_DIAGNOSTIC;
 
 /// Recorded capability security violation event
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

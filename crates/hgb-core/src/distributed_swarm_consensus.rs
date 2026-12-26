@@ -13,7 +13,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -216,7 +215,7 @@ impl DistributedSwarmConsensus {
     pub async fn trigger_leader_election(&self) -> Result<bool> {
         let mut role = self.role.write().await;
         *role = ConsensusRole::Candidate;
-        let new_term = self.current_term.fetch_add(1, Ordering::SeqCst) + 1;
+        let _new_term = self.current_term.fetch_add(1, Ordering::SeqCst) + 1;
 
         let mut voted = self.voted_for.write().await;
         *voted = Some(self.self_node_id.clone());

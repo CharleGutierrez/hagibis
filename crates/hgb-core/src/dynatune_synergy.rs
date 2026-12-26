@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{HgbError, Result};
+use crate::error::Result;
 
 /// Thermal severity classification
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

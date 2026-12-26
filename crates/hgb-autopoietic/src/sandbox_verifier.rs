@@ -3,14 +3,12 @@
 //! Executes the test suite inside an ephemeral volatile sandbox without touching production binaries,
 //! certifying First-Green exit code 0 and preventing latency/panic regressions before hot-reloading.
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
-use hgb_core::error::{HgbError, Result};
-use hgb_core::microvm_sandbox_executor::{EphemeralExecResult, EphemeralExecSpec, FirecrackerEphemeralSandbox};
+use hgb_core::error::Result;
+use hgb_core::microvm_sandbox_executor::FirecrackerEphemeralSandbox;
 use hgb_core::overlayfs_sandbox::OverlaySandbox;
 
 use crate::ast_patcher::AstPatcher;

@@ -10,14 +10,12 @@
 //! 4. **Long-Term Semantic Codebase Retrieval (`hagibis_vectorize_codebase`, `hagibis_semantic_code_search`)**:
 //!    LanceDB columnar vector retrieval + AST token chunking.
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use blake3::Hasher as Blake3Hasher;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -25,11 +23,10 @@ use hgb_core::error::{HgbError, Result};
 use hgb_core::rig_agent_orchestrator::{
     RigAgent, RigProviderConfig, RigProviderKind, ToolDefinition,
 };
-use hgb_core::trace::{TraceEvent, TraceEventKind, TraceRingBuffer};
+use hgb_core::trace::{TraceEventKind, TraceRingBuffer};
 
 use crate::long_term_semantic_memory::{
-    DeterministicSemanticEmbedder, LongTermSemanticMemoryIndex, MemorySearchQuery,
-    MemorySearchResult, SemanticMemoryItem,
+    DeterministicSemanticEmbedder, LongTermSemanticMemoryIndex, MemorySearchQuery, SemanticMemoryItem,
 };
 
 // ==============================================================================

@@ -8,10 +8,9 @@
 //! - Zero-failure resilient failover: if a remote spot instance drops or times out, seamlessly finishes execution on the local host
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -196,7 +195,7 @@ impl FederatedMicrovmMeshCoordinator {
 
     /// Dispatch task across the federated mesh with automatic local fallback
     pub fn dispatch_task(&self, task: &FederatedMicrovmTask) -> Result<FederatedMicrovmResult> {
-        let start = Instant::now();
+        let _start = Instant::now();
         let target_node = self.select_optimal_node(task)?;
 
         // If local node is selected, execute directly inside local sandbox

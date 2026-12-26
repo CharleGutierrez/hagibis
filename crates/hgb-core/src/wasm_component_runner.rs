@@ -18,11 +18,10 @@
 //! 4. **Host Safety Guarantee**:
 //!    - Untrusted user scripts and dynamically synthesized tools are trapped on fault without crashing host.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use wasmtime::*;
@@ -34,7 +33,7 @@ use hgb_wasm_kernel::{
 
 use crate::error::{HgbError, Result};
 use crate::precompiled_wasm_cache::PrecompiledWasmCache;
-use crate::wasm_capability_sandbox::{WasmCapabilityHostState, WasmCapabilityPolicy};
+use crate::wasm_capability_sandbox::WasmCapabilityPolicy;
 use crate::wasm_gas_metering::GAS_LIMIT_EXCEEDED_DIAGNOSTIC;
 
 /// Default maximum memory pages for sandboxed component execution (32 MiB = 512 pages)

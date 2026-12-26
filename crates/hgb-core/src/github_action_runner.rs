@@ -8,13 +8,11 @@
 //! 5. Emits formatted GitHub Flavored Markdown (GFM) status tables to `$GITHUB_STEP_SUMMARY` and outputs to `$GITHUB_OUTPUT`.
 
 use crate::blast_radius::{ArchitecturalBlastRadiusReport, BlastRadiusRadar};
-use crate::error::{HgbError, Result};
-use crate::slopsquatting_firewall::{FirewallAuditReport, SlopsquattingFirewall};
+use crate::error::Result;
+use crate::slopsquatting_firewall::SlopsquattingFirewall;
 use chrono::Utc;
-use colored::Colorize;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -244,6 +242,7 @@ impl GitHubActionRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     struct TestDir(PathBuf);
     impl TestDir {

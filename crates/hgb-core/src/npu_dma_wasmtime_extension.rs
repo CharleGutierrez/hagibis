@@ -12,8 +12,8 @@
 //! - `hgb_npu_dma_sync(buffer_id, offset, len, direction) -> i32`: Cache flush & invalidation barrier.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
-use wasmtime::{Caller, Engine, Linker, Memory, MemoryType, Module, Store};
+use std::sync::{Mutex, OnceLock};
+use wasmtime::{Caller, Linker};
 
 /// Host-managed DMA buffer entry
 struct HostDmaBuffer {
@@ -253,6 +253,7 @@ pub fn link_npu_dma_extension<T: 'static>(linker: &mut Linker<T>) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wasmtime::{Engine, Memory, MemoryType, Store};
 
     #[test]
     fn test_host_dma_pool_lifecycle() {

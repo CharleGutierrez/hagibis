@@ -9,7 +9,6 @@
 //! - Returns structured execution result: exit code, duration, gas consumed, stdout, stderr, and security attestation.
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use axum::response::sse::Event;
 use serde::{Deserialize, Serialize};
@@ -20,7 +19,7 @@ use hgb_core::multitenant_wasm_sandbox::{
     LanguageKind, SandboxSecurityAttestation, StreamChunk, StreamKind, TenantExecutionResult,
     TenantSessionManager,
 };
-use hgb_core::error::{HgbError, Result};
+use hgb_core::error::Result;
 use crate::mcp_sse_server::McpSseState;
 use crate::server::CockpitHudTelemetry;
 

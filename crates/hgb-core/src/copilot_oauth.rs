@@ -7,7 +7,7 @@
 use crate::error::{HgbError, Result};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const COPILOT_CLIENT_ID: &str = "Iv1.b507a08c87ecfe81";

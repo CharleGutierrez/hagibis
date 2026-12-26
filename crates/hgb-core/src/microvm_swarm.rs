@@ -272,7 +272,7 @@ impl EphemeralSandboxSwarm {
         // Automatic Zero-Failure Fallback: Rootless Linux CoW OverlaySandbox + Landlock LSM
         let guest_sandbox_dir = std::env::temp_dir().join(&sandbox_id);
         let _ = fs::create_dir_all(&guest_sandbox_dir);
-        let mut sandbox = OverlaySandbox::new(&guest_sandbox_dir)?;
+        let sandbox = OverlaySandbox::new(&guest_sandbox_dir)?;
         let startup_latency_us = startup_start.elapsed().as_micros() as u64;
 
         let exec_start = Instant::now();

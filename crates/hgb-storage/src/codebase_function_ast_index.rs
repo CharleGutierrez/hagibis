@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use hgb_core::error::{HgbError, Result};
 use crate::lancedb_vector_engine::{
-    DistanceMetric, LanceDbVectorEngine, SearchQuery, SearchResult, VectorRecord,
+    DistanceMetric, LanceDbVectorEngine, SearchQuery, VectorRecord,
 };
 
 /// Partition / table name for codebase function AST vectors

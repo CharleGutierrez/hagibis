@@ -501,7 +501,7 @@ impl CompilerInterceptor {
         let mut current_line = 0;
         let mut current_col = 0;
 
-        for (idx, line) in lines.iter().enumerate() {
+        for (_idx, line) in lines.iter().enumerate() {
             let trimmed = line.trim();
             if trimmed.starts_with("File \"") {
                 if let Some(end_quote) = trimmed[6..].find('\"') {

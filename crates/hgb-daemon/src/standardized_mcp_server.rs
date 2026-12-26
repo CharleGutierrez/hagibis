@@ -45,7 +45,6 @@ use hgb_wasm_kernel::multitenant_component_sandbox::{
     MultiTenantComponentSandbox, PathJailedMount, TenantSandboxPolicy, HGB_EVAL_OP_PING,
 };
 
-use crate::cockpit_wasm_host::build_cockpit_wasm_snapshot;
 use crate::enterprise_control_plane::EnterpriseControlPlane;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -1422,7 +1421,7 @@ async fn handle_mcp_sse(
 
 fn async_stream_channel(
     endpoint_uri: String,
-    mut rx: mpsc::Receiver<String>,
+    rx: mpsc::Receiver<String>,
     sessions: Arc<TokioMutex<HashMap<String, mpsc::Sender<String>>>>,
     session_id: String,
 ) -> impl Stream<Item = std::result::Result<Event, Infallible>> {

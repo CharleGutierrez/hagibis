@@ -18,7 +18,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use futures_util::stream::{self, Stream};
+use futures_util::stream::Stream;
 use hgb_core::cloud_fabric::{FabricChatRequest, FabricMessage, UniversalCloudFabric};
 use hgb_core::token_shredder::TokenShredder;
 use serde::{Deserialize, Serialize};

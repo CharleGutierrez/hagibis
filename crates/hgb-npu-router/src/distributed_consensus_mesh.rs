@@ -20,28 +20,24 @@
 //!   All offload proposals and completion receipts are checksummed with SHA-256 and committed
 //!   to quorum before state machine finalization.
 
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
 use hgb_mesh::{
-    ConsensusCoordinatorConfig, ConsensusMediatedMeshCoordinator, DistributedLogEntry,
+    ConsensusMediatedMeshCoordinator,
     DistributedOffloadProposal, DistributedOffloadReceipt, DistributedOffloadWorkload,
-    HeterogeneousHardwareProfile, MeshConsensusState, NodeHardwareTelemetry, RaftCommand, RaftRole,
+    HeterogeneousHardwareProfile, NodeHardwareTelemetry,
 };
 
 use crate::error::{NpuRouterError, Result};
-use crate::governor_bridge::GovernorBridge;
-use crate::hardware_discovery::HardwareInventory;
 use crate::speculative_thermal_router::{
-    LiveThermalPowerTelemetry, PowerProfile, SpeculativeBackendTarget, SpeculativeExecutionRouter,
+    LiveThermalPowerTelemetry, SpeculativeBackendTarget, SpeculativeExecutionRouter,
     SpeculativeTask, SpeculativeTaskKind, SpeculativeTaskPriority, TelemetryReceipt,
-    ThermalPowerTelemetryProvider, ThermalZoneStatus,
+    ThermalPowerTelemetryProvider,
 };
 
 /// Configuration for the distributed NPU consensus mesh router

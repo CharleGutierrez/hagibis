@@ -5,11 +5,10 @@
 //! reserving expensive cloud APIs strictly for heavy architectural reasoning.
 //! Ensures 100% offline operability, sub-second latency, and zero cloud spend.
 
-use std::path::{Path, PathBuf};
 use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{HgbError, Result};
+use crate::error::Result;
 use crate::providers::ollama::OllamaProvider;
 use crate::traits::HgbProvider;
 

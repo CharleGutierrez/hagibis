@@ -16,13 +16,12 @@
 //! - **Polyglot Interoperability**: Direct binary ABI shared with Python (`observability-otel`),
 //!   Zig (`hgb-wasm-kernel`), and Rust (`hgb-daemon`).
 
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use memmap2::MmapMut;
 use serde::{Deserialize, Serialize};
@@ -676,6 +675,7 @@ impl ZeroCopySpscRingBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn test_record_size_and_alignment() {

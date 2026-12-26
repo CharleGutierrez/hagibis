@@ -13,14 +13,14 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 
 use crate::error::{HgbError, Result};
 use crate::dynamic_skill_mcp_hot_reloader::{
-    DynamicSkillRegistry, DynamicSkillTool, WitFunction, WitParam, WitSpec,
+    DynamicSkillRegistry, DynamicSkillTool, WitSpec,
 };
 
 /// Represents a dynamic WASM plugin discovered in `plugins/wasm/`

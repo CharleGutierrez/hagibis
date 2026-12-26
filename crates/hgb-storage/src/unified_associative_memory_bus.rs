@@ -27,14 +27,13 @@
 //! - **Zero Mocks**: 100% production-ready systems code with full persistence, thread-safe
 //!   concurrency, and complete schemas.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use blake3::Hasher as Blake3Hasher;
-use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -43,13 +42,13 @@ use uuid::Uuid;
 use hgb_core::{HgbError, Result};
 
 use crate::lancedb_ivf_pq_quantizer::{
-    IvfPqConfig, LanceDbIvfPqQuantizer, MetricKind as IvfPqMetricKind,
+    IvfPqConfig, LanceDbIvfPqQuantizer,
 };
 use crate::lancedb_vector_engine::{
-    DistanceMetric, LanceDbVectorEngine, SearchQuery, SearchResult, VectorRecord,
+    DistanceMetric, LanceDbVectorEngine, VectorRecord,
 };
 use crate::synapse_unified_fabric::{
-    RelationalRecord, RrfConfig, SynapseConfig, SynapticFabric,
+    RelationalRecord, SynapticFabric,
 };
 
 // ============================================================================

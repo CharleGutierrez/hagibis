@@ -8,7 +8,7 @@
 //! 4. Issues a cryptographically signed `SecurityCertificate` using Blake3 integrity hashing.
 
 use crate::error::Result;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 /// Vulnerability severity levels

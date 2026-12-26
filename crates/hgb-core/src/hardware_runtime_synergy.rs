@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use crate::error::{HgbError, Result};
+use crate::error::Result;
 
 pub const DEFAULT_OLLAMA_PROBE_URL: &str = "http://127.0.0.1:11434/api/tags";
 pub const DEFAULT_OLLAMA_SHOW_URL: &str = "http://127.0.0.1:11434/api/show";

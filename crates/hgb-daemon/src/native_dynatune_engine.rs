@@ -12,7 +12,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 /// System telemetry snapshot captured directly from `dynatune` hardware monitors.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -307,7 +307,7 @@ impl NativeDynatuneCoordinator {
 
         // Attempt dynatune optimization pass or powerprofilesctl switch
         let mut executed = false;
-        let mut err_msg = None;
+        let err_msg = None;
 
         // Try powerprofilesctl command if available
         if let Ok(status) = std::process::Command::new("powerprofilesctl")

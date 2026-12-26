@@ -14,14 +14,13 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, RwLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use hgb_core::error::{HgbError, Result};
-use hgb_core::telemetry_tracing::{get_global_buffer, ActiveTelemetryBuffer, SpanRecord, SpanStatus};
 
 pub const DEFAULT_PGO_PROFILE_TRIGGER_INVOCATIONS: u64 = 250;
 pub const DEFAULT_PGO_COOLDOWN_SECONDS: u64 = 600; // 10 minutes between production PGO runs

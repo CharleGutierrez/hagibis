@@ -17,16 +17,13 @@
 
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use chrono::Utc;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
 use crate::error::{NpuRouterError, Result};
-use crate::npu_dma_engine::{
-    DmaBufferAllocator, DmaPageAlignment, DmaTensorDispatcher, DmaTransferReceipt,
-};
+use crate::npu_dma_engine::DmaTensorDispatcher;
 
 /// LanceDB standard vector embedding dimensionality (768-D)
 pub const LANCEDB_EMBEDDING_DIM: usize = 768;

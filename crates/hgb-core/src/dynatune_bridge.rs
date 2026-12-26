@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{HgbError, Result};
+use crate::error::Result;
 
 /// Thermal throttling threshold where automatic downscaling and concurrency throttling engage
 pub const THERMAL_THROTTLE_THRESHOLD_C: f64 = 78.0;

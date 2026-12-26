@@ -10,16 +10,14 @@
 //! - Self-healing failover migration when peer heartbeats expire.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use hgb_core::error::{HgbError, Result};
-use hgb_storage::lancedb_vector_engine::{DistanceMetric, LanceDbVectorEngine, SearchQuery, VectorRecord};
 
 pub const HEARTBEAT_TIMEOUT_MS: u64 = 15000; // 15 seconds
 

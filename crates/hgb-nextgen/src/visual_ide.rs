@@ -50,7 +50,7 @@ fn consume_ws_ticket(ticket: &str) -> bool {
     false
 }
 
-fn get_checkpoint_mgr() -> &'static Mutex<SwarmCheckpointManager> {
+pub(crate) fn get_checkpoint_mgr() -> &'static Mutex<SwarmCheckpointManager> {
     CHECKPOINT_MGR.get_or_init(|| Mutex::new(SwarmCheckpointManager::new()))
 }
 
@@ -85,7 +85,7 @@ fn linux_syscall_name(nr: u32) -> &'static str {
 }
 
 /// Read host available & total RAM in MB from `/proc/meminfo` (Linux)
-fn read_host_ram_mb() -> (u64, u64) {
+pub(crate) fn read_host_ram_mb() -> (u64, u64) {
     let Ok(raw) = std::fs::read_to_string("/proc/meminfo") else {
         return (4096, 8192);
     };
@@ -439,6 +439,7 @@ pub struct VisualIdeServer {
     pub dynatune: Arc<hgb_core::dynatune_bridge::DynatuneBridge>,
     pub ebpf_policy: Arc<tokio::sync::RwLock<hgb_core::ebpf_syscall_sandbox::EbpfSyscallPolicy>>,
     pub alignment_gate: Arc<hgb_core::sovereign_alignment_gate::SovereignAlignmentGate>,
+    pub(crate) cognitive_runtime: Arc<hgb_storage::cognitive_runtime::CognitiveRuntime>,
     pub cognitive_eval_suite_hash: String,
 }
 
@@ -875,6 +876,11 @@ impl VisualIdeServer {
             cog_jail,
             Vec::new(),
         ));
+        let wm_db_path = workspace_root.join(".hgb").join("causal_world_model.db");
+        let cognitive_runtime = Arc::new(hgb_storage::cognitive_runtime::CognitiveRuntime::open(
+            &wm_db_path,
+            Arc::clone(&alignment_gate),
+        ));
         let cognitive_eval_suite_hash =
             hgb_core::cognitive_eval_harness::LockedBenchmarkSuite::default_v1_suite()
                 .manifest_blake3;
@@ -913,6 +919,7 @@ impl VisualIdeServer {
             dynatune,
             ebpf_policy,
             alignment_gate,
+            cognitive_runtime,
             cognitive_eval_suite_hash,
         }
     }
@@ -1092,6 +1099,7 @@ impl VisualIdeServer {
             .route("/api/memory/immunity", get(Self::handle_memory_immunity))
             // General Autonomous Cognitive OS (Steps 1, 3, 7): locked eval status, audit chain & kill-switch
             .route("/api/cognitive/status", get(Self::handle_cognitive_status))
+            .route("/api/cognitive/runtime", get(Self::handle_cognitive_runtime))
             .route("/api/cognitive/kill_switch", post(Self::handle_cognitive_kill_switch))
             .layer(axum::middleware::from_fn_with_state(
                 self.clone(),
@@ -2214,8 +2222,32 @@ impl VisualIdeServer {
             content: prompt_full.clone(),
         });
 
-        match cloud.dispatch_chat(&msgs, Some("You are Hagibis Visual Copilot, an expert AI pair-programmer.")).await {
+        let cog_t0 = Instant::now();
+        let (avail_mb, _) = read_host_ram_mb();
+        let pre_ctx = match state.cognitive_runtime.pre_turn_context(&prompt_full, "coding", 55.0, avail_mb) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                return (
+                    StatusCode::LOCKED,
+                    Json(serde_json::json!({ "error": e, "kill_switch_engaged": true })),
+                )
+                    .into_response();
+            }
+        };
+        let sys_prompt = match pre_ctx.as_ref().map(|c| c.injected_guidance.as_str()).filter(|s| !s.is_empty()) {
+            Some(guidance) => format!("You are Hagibis Visual Copilot, an expert AI pair-programmer.\n\n{guidance}"),
+            None => "You are Hagibis Visual Copilot, an expert AI pair-programmer.".to_string(),
+        };
+        match cloud.dispatch_chat(&msgs, Some(&sys_prompt)).await {
             Ok(text) => {
+                let _ = state.cognitive_runtime.record_turn_outcome(
+                    &payload.prompt,
+                    "coding",
+                    &format!("ide_chat:{}", cloud.active_model),
+                    true,
+                    None,
+                    cog_t0.elapsed().as_millis() as u64,
+                );
                 (StatusCode::OK, Json(serde_json::json!({
                     "response": text,
                     "model": cloud.active_model,
@@ -3517,16 +3549,48 @@ impl VisualIdeServer {
         }
         let mut cloud = state.cloud_settings.read().await.clone();
         Self::apply_role_or_requested_model(&state, &mut cloud, "composer", payload.model.as_deref()).await;
-        match crate::ide_agent_engine::IdeAgentEngine::run_autonomous_agent_with_cloud(
-            &payload.task,
+        let cog_t0 = Instant::now();
+        let (avail_mb, _) = read_host_ram_mb();
+        let pre_ctx = state
+            .cognitive_runtime
+            .pre_turn_context(&payload.task, "coding", 55.0, avail_mb)
+            .ok();
+        let task_with_mem = match pre_ctx.as_ref().map(|c| c.injected_guidance.as_str()).filter(|s| !s.is_empty()) {
+            Some(g) => format!("{}\n\n{}", g, payload.task),
+            None => payload.task.clone(),
+        };
+        match crate::ide_agent_engine::IdeAgentEngine::run_autonomous_agent_with_cognitive(
+            &task_with_mem,
             payload.files,
             payload.verify_command,
             payload.max_iterations.unwrap_or(3),
             &state.workspace_root,
             Some(&cloud),
+            Some(&state.cognitive_runtime),
         ).await {
-            Ok(report) => (StatusCode::OK, Json(report)).into_response(),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+            Ok(report) => {
+                let ok = report.final_status == "verified_success";
+                let _ = state.cognitive_runtime.record_turn_outcome(
+                    &payload.task,
+                    "coding",
+                    "autonomous_agent",
+                    ok,
+                    if ok { None } else { Some(&report.final_status) },
+                    cog_t0.elapsed().as_millis() as u64,
+                );
+                (StatusCode::OK, Json(report)).into_response()
+            }
+            Err(e) => {
+                let _ = state.cognitive_runtime.record_turn_outcome(
+                    &payload.task,
+                    "coding",
+                    "autonomous_agent",
+                    false,
+                    Some(&e),
+                    cog_t0.elapsed().as_millis() as u64,
+                );
+                (StatusCode::INTERNAL_SERVER_ERROR, e).into_response()
+            }
         }
     }
 
@@ -5113,8 +5177,27 @@ impl VisualIdeServer {
         // Clone CloudSettings and drop read lock BEFORE awaiting network dispatch
         let mut cloud = state.cloud_settings.read().await.clone();
         Self::apply_role_or_requested_model(&state, &mut cloud, "composer", req.model.as_deref()).await;
-        match cloud.dispatch_chat(&msgs, Some(&system_prompt)).await {
+        let cog_t0 = Instant::now();
+        let (avail_mb, _) = read_host_ram_mb();
+        let eff_sys = match state
+            .cognitive_runtime
+            .pre_turn_context(&req.prompt, "coding", 55.0, avail_mb)
+            .ok()
+            .filter(|c| !c.injected_guidance.is_empty())
+        {
+            Some(c) => format!("{}\n\n{}", system_prompt, c.injected_guidance),
+            None => system_prompt.clone(),
+        };
+        match cloud.dispatch_chat(&msgs, Some(&eff_sys)).await {
             Ok(resp) => {
+                let _ = state.cognitive_runtime.record_turn_outcome(
+                    &req.prompt,
+                    "coding",
+                    "agent_chat_step",
+                    true,
+                    None,
+                    cog_t0.elapsed().as_millis() as u64,
+                );
                 if let Some(call) = crate::agent_loop::AgentLoopEngine::parse_tool_call(&resp) {
                     let thought_text = if let Some(start) = resp.find("```tool_call") {
                         let rest = &resp[start + 12..];
@@ -6072,7 +6155,7 @@ impl VisualIdeServer {
             cmd.process_group(0);
         }
 
-        let mut child = match cmd.spawn() {
+        let child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
@@ -7781,82 +7864,6 @@ finally:
             .header(axum::http::header::CACHE_CONTROL, "no-cache")
             .body(axum::body::Body::from_stream(stream))
             .unwrap_or_else(|_| (StatusCode::OK, "").into_response())
-    }
-
-    async fn handle_cognitive_status(
-        State(state): State<Arc<Self>>,
-    ) -> impl IntoResponse {
-        let hw = state.dynatune.read_complete_hardware_telemetry();
-        let (avail_mb, _total_mb) = read_host_ram_mb();
-        let thermal_c = if hw.cpu_pkg_temp_c > 0.0 { hw.cpu_pkg_temp_c } else { 45.0 };
-        let effective_avail = if hw.memory_available_mb > 0 { hw.memory_available_mb } else { avail_mb };
-        let budget_decision = hgb_core::system2_planner::TestTimeComputeBudget::default()
-            .scale_for_difficulty(0.5, 0.5, thermal_c, effective_avail);
-        let align_snap = state.alignment_gate.status_snapshot(12);
-        (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "suite_manifest_blake3": state.cognitive_eval_suite_hash,
-                "alignment": align_snap,
-                "system2_budget": {
-                    "allowed": budget_decision.allowed,
-                    "reason": budget_decision.reason,
-                    "max_nodes": budget_decision.effective_budget.max_nodes,
-                    "max_depth": budget_decision.effective_budget.max_depth,
-                    "thermal_c": thermal_c,
-                    "avail_ram_mb": effective_avail,
-                },
-            })),
-        )
-            .into_response()
-    }
-
-    async fn handle_cognitive_kill_switch(
-        State(state): State<Arc<Self>>,
-        Json(payload): Json<serde_json::Value>,
-    ) -> impl IntoResponse {
-        let engaged = payload.get("engaged").and_then(|v| v.as_bool()).unwrap_or(true);
-        let reason = payload
-            .get("reason")
-            .and_then(|v| v.as_str())
-            .unwrap_or("operator toggled kill switch via cockpit");
-        let trigger_rollback = payload
-            .get("trigger_rollback")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        state.alignment_gate.set_kill_switch(engaged, reason);
-        let (latest_checkpoint, rollback_applied, rollback_error) = if trigger_rollback {
-            match get_checkpoint_mgr().lock() {
-                Ok(mgr) => {
-                    let newest_id = mgr.get_checkpoints().last().map(|c| c.checkpoint_id.clone());
-                    if engaged {
-                        match mgr.rollback_latest_files() {
-                            Ok(rep) => (Some(rep.checkpoint_id), true, None),
-                            Err(e) => (newest_id, false, Some(e.to_string())),
-                        }
-                    } else {
-                        (newest_id, false, None)
-                    }
-                }
-                Err(e) => (None, false, Some(format!("Checkpoint manager lock poisoned: {}", e))),
-            }
-        } else {
-            (None, false, None)
-        };
-        let snap = state.alignment_gate.status_snapshot(8);
-        (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "ok": true,
-                "kill_switch_engaged": snap.kill_switch_engaged,
-                "chain_valid": snap.chain_valid,
-                "latest_audit_hash": snap.latest_audit_hash,
-                "rollback_checkpoint_available": latest_checkpoint,
-                "rollback_applied": rollback_applied,
-                "rollback_error": rollback_error,
-            })),
-        )
-            .into_response()
     }
 
     async fn handle_memory_lancedb_query(

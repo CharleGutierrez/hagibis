@@ -12,13 +12,13 @@
 //!   - sysctl memory watermark and swappiness parameters
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use hgb_core::error::{HgbError, Result};
+use hgb_core::error::Result;
 use hgb_storage::telemetry_vector_bridge::{
     HardwareKernelTelemetrySnapshot, TelemetryVectorBridge,
 };

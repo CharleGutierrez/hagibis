@@ -10,18 +10,14 @@
 //! 4. **Long-Term Semantic Codebase Retrieval (`hagibis_vectorize_codebase`, `hagibis_semantic_code_search`)**:
 //!    Declarative schemas and dispatcher interface matching `hagibis.mcp.json`.
 
-use std::collections::HashMap;
 use std::fs;
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Read;
 use std::time::Duration;
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use async_trait::async_trait;
-use blake3::Hasher as Blake3Hasher;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

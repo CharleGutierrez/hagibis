@@ -7,7 +7,7 @@
 //! 4. Seamless bidirectional JSON-RPC routing between agents and sandboxed tool runtimes.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};

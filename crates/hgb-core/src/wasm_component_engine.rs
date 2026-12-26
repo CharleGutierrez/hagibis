@@ -10,10 +10,8 @@
 //! - Fuel metering and instruction limits (`GasMeterEngine`)
 //! - Capabilities-based virtual filesystem and network sandboxing (`WasmCapabilitySandbox`)
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use serde::{Deserialize, Serialize};
-use wasmtime::{Config, Engine, Instance, Linker, Module, Store};
+use std::path::PathBuf;
+use wasmtime::{Config, Engine, Linker, Module, Store};
 
 use hgb_wasm_kernel::{AgentToolInvocation, AgentToolOutput};
 

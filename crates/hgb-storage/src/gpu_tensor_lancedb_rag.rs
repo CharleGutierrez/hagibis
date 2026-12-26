@@ -16,7 +16,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -24,7 +24,7 @@ use memmap2::MmapMut;
 use serde::{Deserialize, Serialize};
 
 use hgb_core::error::{HgbError, Result};
-use crate::lancedb_vector_engine::{DistanceMetric, LanceDbVectorEngine, SearchQuery, VectorRecord};
+use crate::lancedb_vector_engine::{LanceDbVectorEngine, SearchQuery, VectorRecord};
 
 /// Magic header identifier for GPU Tensor SHM frames: "HGB_TENS" (0x4847425F54454E53)
 pub const GPU_TENSOR_MAGIC: u64 = 0x4847425F54454E53;
@@ -551,7 +551,7 @@ mod tests {
         let lancedb_dir = temp_dir.path().join("lancedb");
 
         let lancedb = Arc::new(
-            LanceDbVectorEngine::open_or_create(&lancedb_dir, 384, DistanceMetric::Cosine)
+            LanceDbVectorEngine::open_or_create(&lancedb_dir, 384, crate::lancedb_vector_engine::DistanceMetric::Cosine)
                 .expect("open or create lancedb"),
         );
 

@@ -4,13 +4,12 @@
 //! and SLM inference across heterogeneous accelerators.
 
 use std::sync::{Arc, RwLock};
-use tracing::info;
 
 use crate::accelerator_backend::{
     AcceleratorComputeBackend, OffloadDecision, OffloadReceipt, OffloadTarget,
     WorkloadRequest, WorkloadType,
 };
-use crate::error::{NpuRouterError, Result};
+use crate::error::Result;
 use crate::governor_bridge::GovernorBridge;
 use crate::hardware_auto_quantizer::QuantizationMode;
 use crate::hardware_discovery::HardwareInventory;
@@ -54,7 +53,7 @@ impl NpuOffloadRouter {
     }
 
     /// Evaluates live thermal & power state and decides the optimal compute target
-    pub fn route_workload(&self, req: &WorkloadRequest, queue_depth: usize) -> OffloadDecision {
+    pub fn route_workload(&self, _req: &WorkloadRequest, queue_depth: usize) -> OffloadDecision {
         let telemetry = self.governor.poll_telemetry();
 
         // 1. Thermal Throttling or low headroom (<15°C) -> Offload to GPU/NPU

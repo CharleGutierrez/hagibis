@@ -23,11 +23,11 @@
 //! - **Cryptographic Proof Receipt**:
 //!   Generates deterministic SHA-256/BLAKE3 proof certificates for auditable provenance.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::path::Path;
+use std::time::Instant;
 
 use chrono::Utc;
 use regex::Regex;
@@ -459,7 +459,7 @@ impl FormalVerificationEngine {
 
     /// Verifies complete source code against all formal invariants.
     pub fn verify_source(&self, source_code: &str, target_name: &str) -> VerificationReport {
-        let start_time = Instant::now();
+        let _start_time = Instant::now();
         let lines: Vec<&str> = source_code.lines().collect();
 
         let mut vcs = Vec::new();
@@ -1053,7 +1053,7 @@ impl FormalVerificationEngine {
         lines: &[&str],
         _env: &SymbolicEnvironment,
         vcs: &mut Vec<VerificationCondition>,
-        violations: &mut Vec<VerificationViolation>,
+        _violations: &mut Vec<VerificationViolation>,
         proofs: &mut Vec<VerificationProof>,
     ) {
         let tag_invariant_re = Regex::new(r"//\s*@invariant:\s*(.+)").unwrap();

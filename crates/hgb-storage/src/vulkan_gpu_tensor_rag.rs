@@ -8,17 +8,16 @@
 //! - Parallelized chunked dot-product and cosine distance compute kernels with 8-lane / 16-lane vectorization.
 //! - Bypasses heap serialization bottlenecks by operating over contiguous memory-mapped float buffers.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::RwLock;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use hgb_core::error::{HgbError, Result};
-use crate::lancedb_vector_engine::{DistanceMetric, LanceDbVectorEngine, VectorRecord};
+use crate::lancedb_vector_engine::VectorRecord;
 
 pub const DEFAULT_GPU_VECTOR_DIM: usize = 128;
 pub const DRM_INTEL_RENDER_NODE: &str = "/dev/dri/renderD128";

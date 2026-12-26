@@ -21,19 +21,19 @@
 //!    - Weighted linear interpolation and Reciprocal Rank Fusion (RRF) with sub-millisecond retrieval latency.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use blake3::Hasher as Blake3Hasher;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 use hgb_core::error::{HgbError, Result};
 use crate::lancedb_vector_engine::{
-    dot_product, l2_distance, l2_distance_sq, DistanceMetric, LanceDbVectorEngine,
+    DistanceMetric, LanceDbVectorEngine,
     SearchQuery as LanceSearchQuery, VectorRecord as LanceVectorRecord,
 };
 

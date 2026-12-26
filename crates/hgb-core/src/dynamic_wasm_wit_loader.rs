@@ -22,7 +22,7 @@ use std::time::Instant;
 use chrono::Utc;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use wasmtime::{Config, Engine, Linker, Module, Store};
+use wasmtime::{Config, Engine, Module};
 
 use hgb_wasm_kernel::{
     generate_freestanding_zig_tool, CompilationOutcome, SandboxPolicy, ToolSpec,

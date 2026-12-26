@@ -13,17 +13,14 @@
 //!   re-leases in-flight tasks to standby nodes with zero data loss.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use hgb_core::error::{HgbError, Result};
-use hgb_storage::raft_state_mesh::{RaftCommand, RaftRole, RaftStateMesh};
+use hgb_storage::raft_state_mesh::{RaftCommand, RaftStateMesh};
 
 /// Default node heartbeat timeout threshold in milliseconds (10 seconds)
 pub const DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS: u64 = 10_000;
@@ -225,7 +222,7 @@ impl DistributedMicrovmMesh {
 
         // If backed by Raft, propose cluster membership change
         if let Some(ref raft) = self.raft_mesh {
-            if let Ok(mut r) = raft.lock() {
+            if let Ok(r) = raft.lock() {
                 let _ = r.propose(RaftCommand::AddNode {
                     node_id,
                     address: addr,
@@ -312,8 +309,8 @@ impl DistributedMicrovmMesh {
         let start = Instant::now();
         let target_node_id = self.schedule_optimal_node(&spec)?;
         let task_id = spec.task_id.clone();
-        let payload_len = spec.payload.len();
-        let isolation = spec.isolation;
+        let _payload_len = spec.payload.len();
+        let _isolation = spec.isolation;
 
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)

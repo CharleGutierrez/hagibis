@@ -30,20 +30,19 @@
 //!   - Flags concurrency regressions (unprotected shared state, missing circuit breaker bounds).
 //!   - Produces prescriptive refactoring proposals with unified diff recommendations.
 
-use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::collections::HashMap;
+use std::fs::{self};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use blake3::Hasher as Blake3Hasher;
 use serde::{Deserialize, Serialize};
 
 use hgb_core::error::{HgbError, Result};
 use crate::lancedb_vector_engine::{
-    dot_product, l2_distance, DistanceMetric, LanceDbVectorEngine, SearchQuery as LanceSearchQuery,
-    SearchResult as LanceSearchResult, VectorRecord as LanceVectorRecord,
+    DistanceMetric, LanceDbVectorEngine, SearchQuery as LanceSearchQuery, VectorRecord as LanceVectorRecord,
 };
 
 /// Default dimensionality for codebase vector embeddings (128-D)
@@ -928,7 +927,7 @@ impl CodebaseVectorRagEngine {
     }
 
     /// Index all source files in `crates/`, `scripts/`, `skills/`, and `docs/`
-    pub fn index_workspace<P: AsRef<Path>>(&self, workspace_root: P, force: bool) -> Result<CodebaseIndexReport> {
+    pub fn index_workspace<P: AsRef<Path>>(&self, workspace_root: P, _force: bool) -> Result<CodebaseIndexReport> {
         let start = Instant::now();
         let root = workspace_root.as_ref();
         let mut report = CodebaseIndexReport::default();

@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use libp2p::futures::StreamExt;
 use libp2p::mdns;
 use libp2p::swarm::SwarmEvent;
-use libp2p::{Multiaddr, PeerId, Swarm};
+use libp2p::{Multiaddr, PeerId};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, RwLock};
 
@@ -348,8 +348,8 @@ impl HgbMeshNode {
         self.shutdown_tx = Some(shutdown_tx);
 
         // 5. Wait for the initial NewListenAddr event to determine exact bound port
-        let mut bound_addr = self.config.listen_multiaddr.clone();
-        let mut initial_wait = tokio::time::Instant::now();
+        let bound_addr = self.config.listen_multiaddr.clone();
+        let _initial_wait = tokio::time::Instant::now();
 
         // Background Swarm Event Loop
         tokio::spawn(async move {

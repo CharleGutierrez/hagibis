@@ -21,10 +21,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
-use ndarray::{Array1, Array2};
 use serde::{Deserialize, Serialize};
 
-use crate::dynatune_bridge::{DynatuneBridge, HostPowerState, ScalingMode, WorkloadCategory};
+use crate::dynatune_bridge::{DynatuneBridge, HostPowerState, WorkloadCategory};
 use crate::error::{HgbError, Result};
 use crate::npu_native::HyperLocalNpu;
 

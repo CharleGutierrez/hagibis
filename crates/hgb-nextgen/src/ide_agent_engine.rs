@@ -566,6 +566,22 @@ impl IdeAgentEngine {
         root: &Path,
         cloud_opt: Option<&crate::cloud_settings::CloudSettings>,
     ) -> Result<AgentExecutionReport, String> {
+        Self::run_autonomous_agent_with_cognitive(
+            task, files, verify_cmd, max_iters, root, cloud_opt, None,
+        )
+        .await
+    }
+
+    /// Autonomous Agent Loop wired to live `CognitiveRuntime` (causal memory + metacognitive stall/cycle shifts).
+    pub async fn run_autonomous_agent_with_cognitive(
+        task: &str,
+        files: Vec<String>,
+        verify_cmd: Option<String>,
+        max_iters: usize,
+        root: &Path,
+        cloud_opt: Option<&crate::cloud_settings::CloudSettings>,
+        cognitive_opt: Option<&hgb_storage::cognitive_runtime::CognitiveRuntime>,
+    ) -> Result<AgentExecutionReport, String> {
         let max_iters = max_iters.clamp(1, 10);
         let client = reqwest::Client::new();
         let cmd = verify_cmd.unwrap_or_else(|| "cargo check".to_string());
@@ -916,15 +932,45 @@ impl IdeAgentEngine {
 
                     if report.timed_out {
                         last_error_log = format!("Verification command timed out after 45s: {}", cmd);
+                        if let Some(cog) = cognitive_opt {
+                            let _ = cog.observe_step(&format!("timeout:{cmd}"), false, 0.3, iter as i64);
+                        }
                         break;
                     }
                     if exit_code == 0 && !current_plans.is_empty() {
+                        if let Some(cog) = cognitive_opt {
+                            let _ = cog.observe_step(&format!("verify_ok:{cmd}"), true, 0.9, (iter + 1) as i64);
+                        }
                         success = true;
                         break;
                     } else if exit_code == 0 && current_plans.is_empty() {
                         break;
                     } else {
                         last_error_log = combined;
+                        if let Some(cog) = cognitive_opt {
+                            let sig = format!(
+                                "verify_fail:{}:{}",
+                                cmd,
+                                blake3::hash(last_error_log.as_bytes()).to_hex()[..12].to_string()
+                            );
+                            let dir = cog.observe_step(&sig, false, 0.5, iter as i64);
+                            if let Some(hint) = dir.strategy_hint {
+                                last_error_log = format!("{hint}\n\n{last_error_log}");
+                            }
+                            if dir.should_abort_loop {
+                                steps.push(AgentStep {
+                                    step_number: steps.len() + 1,
+                                    action: "Metacognition loop abort".to_string(),
+                                    thought: "Aborted runaway failure streak via CognitiveRuntime".to_string(),
+                                    command: None,
+                                    command_exit_code: None,
+                                    command_output: None,
+                                    files_modified: files.clone(),
+                                    status: "aborted".to_string(),
+                                });
+                                break;
+                            }
+                        }
                     }
                 }
                 Err(e) => {

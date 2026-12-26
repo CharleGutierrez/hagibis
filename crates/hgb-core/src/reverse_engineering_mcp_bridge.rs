@@ -25,11 +25,11 @@
 //!    - Incepts MCP tool invocations with dynamic risk scoring, provenance checks, and Merkle audit ledger logging.
 
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -39,11 +39,10 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{HgbError, Result};
 use crate::hardware_enforced_microvm_isolation::{
-    HardwareEnforcedMicrovmIsolationEngine, MicrovmExecutionReport, MicrovmExecutionRequest,
+    HardwareEnforcedMicrovmIsolationEngine, MicrovmExecutionRequest,
 };
 use crate::zero_trust_mcp_pep_gateway::{
-    AgentContext, HumanApprovalToken, McpContentItem, McpToolCallRequest, McpToolCallResponse,
-    PepDecisionType, PepProxyResult, ZeroTrustMcpPepGateway,
+    HumanApprovalToken, McpContentItem, McpToolCallRequest, McpToolCallResponse, PepProxyResult, ZeroTrustMcpPepGateway,
 };
 
 // ==============================================================================
@@ -1257,7 +1256,7 @@ impl DecompilerEngine {
     fn demangle_symbol(name: &str) -> Option<String> {
         if name.starts_with("_R") || name.starts_with("_ZN") {
             // Simplified clean demangle heuristic
-            let mut cleaned = name.replace("_R", "").replace("_ZN", "");
+            let cleaned = name.replace("_R", "").replace("_ZN", "");
             // Filter digits
             let tokens: Vec<&str> = cleaned
                 .split(|c: char| !c.is_alphanumeric() && c != '_')
@@ -2301,6 +2300,7 @@ impl ReverseEngineeringMcpBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::zero_trust_mcp_pep_gateway::AgentContext;
     use std::io::Write;
     use tempfile::tempdir;
 

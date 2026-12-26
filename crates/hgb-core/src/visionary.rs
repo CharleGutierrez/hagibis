@@ -20,7 +20,7 @@ impl GridNetwork for PeerToPeerGrid {
     fn join_grid(&self, seed_node: &str) -> Result<usize, Box<dyn Error>> {
         println!("Joining P2P Hagibis Grid via {}... (Max peers: {})", seed_node, self.max_peers);
         
-        use libp2p::{identity, PeerId, SwarmBuilder};
+        
         use libp2p::mdns;
         use libp2p::swarm::SwarmEvent;
         use tokio::runtime::Runtime;

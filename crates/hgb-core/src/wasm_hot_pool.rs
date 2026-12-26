@@ -17,7 +17,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use wasmtime::*;
 
@@ -26,7 +25,6 @@ use crate::hardware_aware_workload_router::{HardwareAwareWorkloadRouter, Workloa
 use crate::wasm_plugin_kernel::{WasmPluginHostState, WasmPluginManifest};
 use crate::wasm_plugin_sandbox::PluginCapabilities;
 use crate::wasm_pgo_jit::WasmPgoJitEngine;
-use crate::zig_wasm_agent_compiler::ZigWasmAgentCompiler;
 
 /// Default fuel allocated for sandboxed execution (10 million instructions)
 pub const DEFAULT_WASM_FUEL: u64 = 10_000_000;

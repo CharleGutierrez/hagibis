@@ -14,7 +14,7 @@
 //!   whenever `/dev/kvm` is absent, unprivileged, or container-restricted.
 
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -27,15 +27,13 @@ use tokio::sync::RwLock;
 
 use hgb_core::error::{HgbError, Result};
 use hgb_core::firecracker_microvm_pipeline::{
-    CodeExecutionSpec, EphemeralMicrovmJail, ExecutionReport,
-    FirecrackerMicrovmConfig, FirecrackerMicrovmPipeline,
-    FirecrackerSocketBridge, IsolationBackend, SnapshotPrewarmReport, DEFAULT_FIRECRACKER_BIN,
+    CodeExecutionSpec, EphemeralMicrovmJail, FirecrackerMicrovmPipeline, IsolationBackend, SnapshotPrewarmReport,
 };
 use hgb_core::microvm_canary_rollback::{
     CanaryDeployOutcome, CanaryRollbackConfig, MicrovmCanaryRollbackController,
 };
 use hgb_core::protocol::{
-    FirecrackerExecReport, FirecrackerProvisionReport, FirecrackerTeardownReport,
+    FirecrackerProvisionReport, FirecrackerTeardownReport,
 };
 
 /// Base directory for socket multiplexing
@@ -383,7 +381,7 @@ impl FirecrackerMicroVmRunner {
             }
         } else {
             // Landlock RAM CoW backend
-            if let Ok(mut ephem) = EphemeralMicrovmJail::new(IsolationBackend::LandlockRamCow) {
+            if let Ok(ephem) = EphemeralMicrovmJail::new(IsolationBackend::LandlockRamCow) {
                 // Link socket path
                 let _ = std::os::unix::fs::symlink(&ephem.socket_path, &socket_path);
                 inner_jail = Some(ephem);
@@ -485,7 +483,7 @@ impl FirecrackerMicroVmRunner {
             self.execute_wasm(code, stdin, timeout_ms).await?
         } else {
             // Dispatched via Firecracker / Landlock RAM CoW pipeline
-            let mut spec = CodeExecutionSpec {
+            let spec = CodeExecutionSpec {
                 code: code.to_string(),
                 language: language.to_string(),
                 args: args.to_vec(),
@@ -577,7 +575,7 @@ impl FirecrackerMicroVmRunner {
     async fn execute_wasm(
         &self,
         code_or_wat: &str,
-        stdin: Option<&str>,
+        _stdin: Option<&str>,
         timeout_ms: u64,
     ) -> Result<FirecrackerExecutionReport> {
         let start = Instant::now();
@@ -651,7 +649,7 @@ impl FirecrackerMicroVmRunner {
             }
         });
 
-        let mut linker = wasmtime::Linker::new(&engine);
+        let linker = wasmtime::Linker::new(&engine);
         let instance = match linker.instantiate(&mut store, &module) {
             Ok(inst) => inst,
             Err(e) => {

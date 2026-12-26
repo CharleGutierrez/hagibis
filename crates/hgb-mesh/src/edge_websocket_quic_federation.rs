@@ -11,10 +11,8 @@
 //!   * Local node executes task in Firecracker microVM or Wasm sandbox and replies with signed execution result.
 //! - Zero-config edge rendezvous with dynamic discovery and fallback resolution.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

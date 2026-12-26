@@ -7,7 +7,7 @@
 //! and dynamically synthesizes a strict default-deny Seccomp filter while
 //! unconditionally scrubbing all lethal/dangerous host syscall attack vectors.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};

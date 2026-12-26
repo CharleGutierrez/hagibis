@@ -3,12 +3,10 @@
 //! Real structural AST parser, pattern-matching query engine, and deterministic
 //! code rewriter with bracket & syntax invariant validation before writing back to disk.
 
-use std::fs;
-use std::path::Path;
 use quote::ToTokens;
 use serde::{Deserialize, Serialize};
 use syn::visit::Visit;
-use syn::{Item, ItemFn, ItemImpl, ItemStruct, ReturnType, Type, Visibility};
+use syn::{Item, ItemFn, ItemImpl, ItemStruct, ReturnType, Visibility};
 
 /// Structural information of an extracted AST symbol
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -764,6 +764,10 @@ impl MojoGovernorBridge {
         candidates.push(PathBuf::from("/var/tmp/hagibis-target/release/libhgb_mojo_governor.so"));
         candidates.push(PathBuf::from("/home/toshiba/hagibis/target/release/libhgb_mojo_governor.so"));
         candidates.push(PathBuf::from("/var/tmp/hagibis-target/debug/libhgb_mojo_governor.so"));
+        candidates.push(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/release/libhgb_mojo_governor.so"),
+        );
         candidates.push(PathBuf::from("target/release/libhgb_mojo_governor.so"));
         candidates.push(PathBuf::from("target/debug/libhgb_mojo_governor.so"));
         candidates.push(PathBuf::from("../target/release/libhgb_mojo_governor.so"));

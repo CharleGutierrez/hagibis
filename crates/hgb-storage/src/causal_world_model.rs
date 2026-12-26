@@ -627,6 +627,109 @@ impl CausalWorldModel {
             }
         }
     }
+
+    /// Returns live row counts across all 3 memory tiers and causal belief graph.
+    pub fn counts(&self) -> Result<(u64, u64, u64, u64)> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let episodes: i64 = conn.query_row("SELECT COUNT(*) FROM episodic_memory", [], |r| r.get(0))?;
+        let facts: i64 = conn.query_row("SELECT COUNT(*) FROM semantic_memory", [], |r| r.get(0))?;
+        let skills: i64 = conn.query_row("SELECT COUNT(*) FROM procedural_memory", [], |r| r.get(0))?;
+        let edges: i64 = conn.query_row("SELECT COUNT(*) FROM causal_belief_edges", [], |r| r.get(0))?;
+        Ok((
+            episodes.max(0) as u64,
+            facts.max(0) as u64,
+            skills.max(0) as u64,
+            edges.max(0) as u64,
+        ))
+    }
+
+    /// Returns recent episodes for a domain (most recent first), bounded to `limit`.
+    pub fn query_recent_episodes(
+        &self,
+        task_domain: &str,
+        limit: usize,
+    ) -> Result<Vec<EpisodicMemoryRecord>> {
+        let capped = limit.clamp(1, 32) as i64;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT episode_id, task_domain, precondition, action_taken, observed_effect,
+                    env_diff_summary, failure_root_cause, succeeded, timestamp_ms, consolidated, blake3_hash
+             FROM episodic_memory
+             WHERE task_domain = ?1
+             ORDER BY timestamp_ms DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![task_domain, capped], |r| {
+            Ok(EpisodicMemoryRecord {
+                episode_id: r.get(0)?,
+                task_domain: r.get(1)?,
+                precondition: r.get(2)?,
+                action_taken: r.get(3)?,
+                observed_effect: r.get(4)?,
+                env_diff_summary: r.get(5)?,
+                failure_root_cause: r.get(6)?,
+                succeeded: r.get::<_, i64>(7)? != 0,
+                timestamp_ms: r.get::<_, i64>(8)?.max(0) as u64,
+                consolidated: r.get::<_, i64>(9)? != 0,
+                blake3_hash: r.get(10)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Returns top active (non-invalidated) causal beliefs matching a precondition across all actions.
+    pub fn query_beliefs_for_precondition(
+        &self,
+        precondition: &str,
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<CausalBeliefEdge>> {
+        let capped = limit.clamp(1, 32) as i64;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT edge_id, precondition, action, observed_effect, alpha, beta, support_count, contradiction_count, invalidated, last_observed_ms
+             FROM causal_belief_edges
+             WHERE precondition = ?1 AND invalidated = 0
+             ORDER BY last_observed_ms DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![precondition, capped], |r| {
+            let alpha: f64 = r.get(4)?;
+            let beta: f64 = r.get(5)?;
+            let last_ms = r.get::<_, i64>(9)?.max(0) as u64;
+            let raw = alpha / (alpha + beta);
+            let age_ms = now_ms.saturating_sub(last_ms) as f64;
+            let decay = (0.5_f64).powf(age_ms / self.half_life_ms);
+            Ok(CausalBeliefEdge {
+                edge_id: r.get(0)?,
+                precondition: r.get(1)?,
+                action: r.get(2)?,
+                observed_effect: r.get(3)?,
+                alpha,
+                beta,
+                raw_confidence: raw,
+                decayed_confidence: raw * decay,
+                support_count: r.get::<_, i64>(6)?.max(0) as u64,
+                contradiction_count: r.get::<_, i64>(7)?.max(0) as u64,
+                invalidated: r.get::<_, i64>(8)? != 0,
+                last_observed_ms: last_ms,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out.sort_by(|a, b| {
+            b.decayed_confidence
+                .partial_cmp(&a.decayed_confidence)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        Ok(out)
+    }
 }
 
 #[cfg(test)]

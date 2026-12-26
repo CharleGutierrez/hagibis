@@ -8,7 +8,7 @@
 //! - Regression test suite recommendations.
 //! - Formatted TrueColor/ANSI terminal radar visualizer.
 
-use crate::error::{HgbError, Result};
+use crate::error::Result;
 use colored::Colorize;
 use regex::Regex;
 use serde::{Deserialize, Serialize};

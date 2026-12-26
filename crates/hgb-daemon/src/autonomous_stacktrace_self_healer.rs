@@ -11,8 +11,6 @@
 //!   via `DaemonWasmHotReloader` without downtime.
 //! - Persists verified fixes back to the episodic memory bus as `PatchResolution` events.
 
-use std::collections::HashMap;
-use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -20,14 +18,13 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use hgb_core::error::{HgbError, Result};
+use hgb_core::error::Result;
 use hgb_core::firecracker_microvm_pipeline::{
-    CodeExecutionSpec, ExecutionReport, FirecrackerMicrovmConfig,
-    FirecrackerMicrovmPipeline, IsolationBackend,
+    CodeExecutionSpec,
+    FirecrackerMicrovmPipeline,
 };
 use hgb_storage::realtime_episodic_memory_bus::{
     EpisodicEvent, EpisodicEventType, EpisodicRecallQuery, RealtimeEpisodicMemoryBus,
-    DEFAULT_EPISODIC_VECTOR_DIM,
 };
 use crate::zero_overhead_wasm_reloader::DaemonWasmHotReloader;
 
@@ -322,7 +319,7 @@ impl AutonomousStacktraceSelfHealer {
     /// Execute candidate patch inside an isolated Firecracker microVM sandbox
     fn verify_in_firecracker_sandbox(
         &self,
-        diagnostic: &InterceptedDiagnostic,
+        _diagnostic: &InterceptedDiagnostic,
         patch: &SynthesizedPatchCandidate,
     ) -> Result<MicrovmSandboxVerification> {
         let start = Instant::now();

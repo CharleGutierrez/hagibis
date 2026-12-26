@@ -22,8 +22,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use wasmtime::{Caller, Config, Engine, Linker, Module, OptLevel, Store, StoreLimits, StoreLimitsBuilder};
 
-use crate::error::{HgbError, Result as HgbResult};
-use crate::microvm_sandbox_executor::{EphemeralExecResult, EphemeralExecSpec, FirecrackerEphemeralSandbox};
+use crate::microvm_sandbox_executor::{EphemeralExecSpec, FirecrackerEphemeralSandbox};
 
 // ==============================================================================
 // 1. DATA TYPES & ENUMS

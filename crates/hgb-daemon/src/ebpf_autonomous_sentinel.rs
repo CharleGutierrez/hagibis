@@ -7,8 +7,8 @@
 //! autonomous self-healing for WASM sandboxes and microVM runtimes.
 
 use hgb_core::ebpf_telemetry::{
-    FileIoTelemetry, MemoryAccessType, MemoryViolationTelemetry, MonitoredTarget,
-    PatchStrategy, RegisterDump, RemediationDirective, RemediationReceipt,
+    FileIoTelemetry, MemoryViolationTelemetry, MonitoredTarget,
+    PatchStrategy, RemediationDirective, RemediationReceipt,
     SentinelAnomaly, SocketTelemetry, SyscallTelemetry,
 };
 use std::collections::{HashMap, VecDeque};

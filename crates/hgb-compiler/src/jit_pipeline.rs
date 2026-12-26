@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use wasmtime::{Engine, Instance, Linker, Module, Store, Val};
+use wasmtime::{Engine, Linker, Module, Store, Val};
 
 use crate::hot_trace_profiler::{ExecutionTier, HotTraceProfiler, PromotionPolicy, TierTransition};
 use crate::native_cache::{CacheError, NativeExecutionCache};

@@ -9,8 +9,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::net::TcpStream;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::connect_async;
 
 static RPC_REQ_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -241,7 +240,7 @@ impl CdpClient {
 
         // 2. Navigate to target URL
         let nav_req = CdpRequest::navigate(target_url);
-        let nav_id = nav_req.id;
+        let _nav_id = nav_req.id;
         write.send(tokio_tungstenite::tungstenite::Message::Text(serde_json::to_string(&nav_req).unwrap())).await
             .map_err(|e| e.to_string())?;
 

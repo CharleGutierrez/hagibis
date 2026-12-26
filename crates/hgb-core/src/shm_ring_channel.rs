@@ -10,13 +10,13 @@
 //! - Structured protocol request / response RPC dispatching
 //! - Zero-copy binary slices
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{HgbRequest, HgbResponse};
 use crate::shm_ring_buffer::{
-    resolve_ring_path_for_pid, resolve_ring_path, resolve_shm_path,
+    resolve_ring_path_for_pid, resolve_ring_path,
     ShmRingBuffer, ShmRingConsumer, ShmRingProducer, DEFAULT_SHM_CAPACITY,
 };
 use crate::{HgbError, Result};

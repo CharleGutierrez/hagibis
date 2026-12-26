@@ -1024,7 +1024,7 @@ impl UnifiedZeroCopyTensorBridge {
             return Err(NpuRouterError::InvalidPayload("Vector records list is empty".into()));
         }
 
-        for (i, rec) in records.iter().enumerate() {
+        for (_i, rec) in records.iter().enumerate() {
             if rec.vector.len() != dim {
                 return Err(NpuRouterError::DimensionMismatch {
                     expected: dim,

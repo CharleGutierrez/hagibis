@@ -11,13 +11,12 @@ use std::time::Instant;
 use chrono::Utc;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info};
 use uuid::Uuid;
 
-use crate::accelerator_backend::{AcceleratorComputeBackend, OffloadDecision, OffloadReceipt, OffloadTarget, WorkloadRequest, WorkloadType};
-use crate::dynamic_benchmarker::{BenchmarkTarget, BenchmarkWorkload, DynamicHardwareBenchmarker};
-use crate::error::{NpuRouterError, Result};
-use crate::governor_bridge::{GovernorBridge, LiveTelemetrySample};
+use crate::accelerator_backend::{AcceleratorComputeBackend, OffloadReceipt, OffloadTarget, WorkloadType};
+use crate::dynamic_benchmarker::DynamicHardwareBenchmarker;
+use crate::error::Result;
+use crate::governor_bridge::GovernorBridge;
 use crate::hardware_discovery::HardwareInventory;
 
 /// Execution target classification for a workload shard

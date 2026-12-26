@@ -5,14 +5,13 @@
 //! detection, and deterministic source-code frame tracing.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
-use hgb_core::error::{HgbError, Result};
 
 pub const DEFAULT_P99_LATENCY_THRESHOLD_MS: f64 = 200.0;
 pub const DEFAULT_PANIC_RATE_THRESHOLD: f64 = 0.01;

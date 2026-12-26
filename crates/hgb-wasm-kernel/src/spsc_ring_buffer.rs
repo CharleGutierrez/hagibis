@@ -6,19 +6,17 @@
 //! 2. Strict cryptographic validation (BLAKE3 + Ed25519) on all incoming WASM component/module payloads.
 //! 3. Wasmtime fuel consumption and epoch-based interruption preemption.
 
-use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 
 #[cfg(not(target_arch = "wasm32"))]
-use wasmtime::{self, AsContext, AsContextMut, StoreContextMut};
+use wasmtime::{self};
 
 use crate::canonical_abi_shm_views::{
     verify_alignment, AbiError, CachePadded, CanonicalMemorySlice, MemoryAccessMode, PodCopy,
-    CANONICAL_ALIGNMENT_DEFAULT, CANONICAL_HEADER_SIZE, SPSC_RING_CONTROL_HEADER_SIZE,
+    CANONICAL_ALIGNMENT_DEFAULT,
     SPSC_RING_ELEMENT_HEADER_SIZE, SPSC_RING_MAGIC, WASM_PAGE_SIZE_BYTES,
 };
 

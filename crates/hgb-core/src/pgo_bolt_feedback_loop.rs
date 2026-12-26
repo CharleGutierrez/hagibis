@@ -9,15 +9,13 @@
 //! - **Post-Swap Regression Supervision & Automatic Rollback**: Continuous health probe monitoring post-swap latency deltas and rolling back automatically upon SLA regressions (>15%).
 //! - **Cryptographic BLAKE3 Audit Trail**: Immutable hash chain of all optimization cycles, trigger causes, and binary layout transformations.
 
-use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock, RwLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -315,7 +313,7 @@ impl TriggerEvaluationEngine {
             "-Cllvm-args=-inline-threshold=500".to_string(),
         ];
 
-        let mut bolt_flags = vec![
+        let bolt_flags = vec![
             BOLT_FLAG_REORDER_BLOCKS.to_string(),
             BOLT_FLAG_REORDER_FUNCTIONS.to_string(),
             BOLT_FLAG_SPLIT_FUNCTIONS.to_string(),

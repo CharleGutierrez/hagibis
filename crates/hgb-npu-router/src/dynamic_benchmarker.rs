@@ -11,17 +11,16 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info};
 
 use crate::accelerator_backend::OffloadTarget;
-use crate::error::{NpuRouterError, Result};
+use crate::error::Result;
 use crate::governor_bridge::{GovernorBridge, LiveTelemetrySample};
-use crate::hardware_discovery::{AcceleratorDevice, AcceleratorType, GpuVendor, HardwareInventory, NpuVendor, SimdFeatureSet};
+use crate::hardware_discovery::{AcceleratorType, GpuVendor, HardwareInventory, NpuVendor, SimdFeatureSet};
 
 /// Target accelerator classification for micro-benchmarking
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

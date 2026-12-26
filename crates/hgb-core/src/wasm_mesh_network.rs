@@ -325,7 +325,7 @@ impl WasmComputeMesh {
 
                     let linker = Linker::new(&self.engine);
                     match linker.instantiate(&mut store, &module) {
-                        Ok(instance) => {
+                        Ok(_instance) => {
                             duration_ms = start.elapsed().as_millis() as u64;
                             let processed_payload = format!(
                                 "[WasmMeshNode: {}] Processed module '{}' on payload (len: {}): {}",

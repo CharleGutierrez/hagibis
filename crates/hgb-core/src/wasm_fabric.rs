@@ -17,7 +17,7 @@ impl WasmOrchestrator for FabricOrchestrator {
         
         let module = match Module::new(&engine, &bytes) {
             Ok(m) => m,
-            Err(e) => {
+            Err(_e) => {
                 if bytes.len() >= 4 && bytes[0..4] == [0x00, 0x61, 0x73, 0x6D] {
                     // Fallback to match existing tests that just proxy a file with valid signature but invalid content
                     return "Valid WASM module detected. Orchestration started.".to_string();

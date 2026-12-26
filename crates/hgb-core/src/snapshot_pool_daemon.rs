@@ -22,7 +22,7 @@
 //!      hosts without root or `/dev/kvm` access.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -30,14 +30,13 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
-use crate::error::{HgbError, Result};
+use crate::error::Result;
 use crate::microvm_sandbox_executor::{
-    EphemeralExecResult, EphemeralExecSpec, FirecrackerEphemeralSandbox,
+    EphemeralExecResult, EphemeralExecSpec,
 };
 use crate::microvm_snapshot_cache::{
-    BaseSnapshotTemplate, CowMemoryRegion, MemoryBackendType, MicrovmSnapshotPool,
-    MicrovmSnapshotPoolConfig, MicrovmSnapshotPoolMetrics, PooledMicrovm, PooledMicrovmState,
-    SnapshotResumeLatencyReport, UffdCapability, VirtualizationProbe,
+    MemoryBackendType, MicrovmSnapshotPool,
+    MicrovmSnapshotPoolConfig, PooledMicrovm, UffdCapability, VirtualizationProbe,
 };
 
 // ==============================================================================
@@ -259,7 +258,7 @@ impl SnapshotPoolDaemon {
     /// and dirty page sanitization
     pub async fn health_check(&self) -> Result<PoolHealthCheck> {
         let start = Instant::now();
-        let mut instance = self.acquire_prewarmed().await?;
+        let instance = self.acquire_prewarmed().await?;
         let probe_duration = start.elapsed();
         let probe_duration_us = probe_duration.as_micros() as u64;
         let latency_sub_5ms = probe_duration < Duration::from_millis(5);

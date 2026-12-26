@@ -476,7 +476,7 @@ impl McpMultiModelMeshRouter {
 
         // Verify owning node availability
         let nodes_lock = self.nodes.read().await;
-        let owner_node = nodes_lock.get(&tool.owning_node_id).cloned();
+        let _owner_node = nodes_lock.get(&tool.owning_node_id).cloned();
         drop(nodes_lock);
 
         let executor_node_id = tool.owning_node_id.clone();

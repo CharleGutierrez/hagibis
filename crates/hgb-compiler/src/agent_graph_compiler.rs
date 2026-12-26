@@ -16,7 +16,7 @@ use crate::intent_to_wit_compiler::{
     CompiledIntentArtifact, IntentCompileBackend, IntentCompileRequest, IntentToWitCompiler,
     IntentToWitConfig, IntentWasmVal,
 };
-use crate::unslop_sanitizer::{UnslopMode, UnslopSanitizer};
+use crate::unslop_sanitizer::UnslopSanitizer;
 
 /// Capability class declared on an agent node's WIT boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -11,10 +11,10 @@
 //! - **Adaptive PID Controller**: Modulates backoff dampening and tripping thresholds dynamically to eliminate resonant thrashing.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{self, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::fs::{self};
+use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};

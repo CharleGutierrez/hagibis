@@ -17,7 +17,6 @@
 //! Generates cryptographic BLAKE3 `SwarmConsensusCertificate` with all actor votes, audit notes,
 //! and DPO training pair metadata.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -25,9 +24,8 @@ use std::time::Instant;
 use async_trait::async_trait;
 use blake3::Hasher;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::sync::{oneshot, RwLock};
 
-use crate::microvm_swarm::{EphemeralSandboxSwarm, IsolatedExecutionSpec};
 use crate::overlayfs_sandbox::OverlaySandbox;
 use crate::{HgbError, Result};
 
@@ -236,7 +234,7 @@ impl PlannerActor {
     async fn create_surgical_plan(
         &self,
         task: &str,
-        context: &str,
+        _context: &str,
         workspace: &Path,
     ) -> Result<WorkPlan> {
         let mut work_units = Vec::new();

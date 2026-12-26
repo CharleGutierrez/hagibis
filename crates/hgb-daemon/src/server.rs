@@ -248,6 +248,7 @@ pub struct DaemonState {
     pub ebpf_policy: Arc<tokio::sync::RwLock<hgb_core::ebpf_syscall_sandbox::EbpfSyscallPolicy>>,
     pub ebpf_counters: Arc<tokio::sync::RwLock<hgb_core::ebpf_syscall_sandbox::EbpfSandboxCounters>>,
     pub ebpf_ring_events: Arc<tokio::sync::RwLock<std::collections::VecDeque<hgb_core::ebpf_syscall_sandbox::EbpfRingEventDto>>>,
+    pub cognitive_runtime: Arc<hgb_storage::cognitive_runtime::CognitiveRuntime>,
 }
 
 impl DaemonState {
@@ -689,6 +690,17 @@ impl DaemonState {
             ebpf_policy: Arc::new(tokio::sync::RwLock::new(hgb_core::ebpf_syscall_sandbox::EbpfSyscallPolicy::strict())),
             ebpf_counters: Arc::new(tokio::sync::RwLock::new(hgb_core::ebpf_syscall_sandbox::EbpfSandboxCounters::default())),
             ebpf_ring_events: Arc::new(tokio::sync::RwLock::new(std::collections::VecDeque::with_capacity(128))),
+            cognitive_runtime: {
+                let wm_path = hgb_core::posix_runtime::default_hgb_dir().join("causal_world_model.db");
+                let jail = hgb_core::path_jail::PathJail::new(&ws_dir)
+                    .unwrap_or_else(|_| hgb_core::path_jail::PathJail::new(std::env::temp_dir()).expect("temp path jail"));
+                let gate = Arc::new(hgb_core::sovereign_alignment_gate::SovereignAlignmentGate::new(
+                    hgb_core::sovereign_alignment_gate::CapabilityBudget::default(),
+                    jail,
+                    Vec::new(),
+                ));
+                Arc::new(hgb_storage::cognitive_runtime::CognitiveRuntime::open(&wm_path, gate))
+            },
         }
     }
 
@@ -1521,6 +1533,9 @@ impl HagibisDaemon {
                 }
             }
             HgbRequest::Prompt { prompt, model, .. } => {
+                if let Err(reason) = state.cognitive_runtime.check_action_allowed("daemon_prompt", 0.0) {
+                    return HgbResponse::Error(format!("Cognitive OS Alignment Gate blocked request: {}", reason));
+                }
                 let _adaptive_guard = state.governor_watchdog.acquire_workload_guard(hgb_core::hardware_aware_workload_router::WorkloadKind::HeavyInference).ok();
                 let _hw_guard = state.hw_optimizer.optimize_for_workload(hgb_core::dynamic_governor::WorkloadKind::LocalLlmInference).ok();
                 use hgb_core::HgbProvider;
@@ -1536,6 +1551,11 @@ impl HagibisDaemon {
                     .unwrap_or_else(|| raw_req_model.to_string());
 
                 let mut final_prompt = prompt.clone();
+                if let Ok(cog_ctx) = state.cognitive_runtime.pre_turn_context(&prompt, "daemon", 55.0, 4096) {
+                    if !cog_ctx.injected_guidance.is_empty() {
+                        final_prompt = format!("{}\n\n{}", cog_ctx.injected_guidance, final_prompt);
+                    }
+                }
 
                 // Universal Prompt Auto-Grounding:
                 // Concurrently inspects web URLs, folders, storage partitions, LAN hosts, local files, and host system specs
@@ -5490,7 +5510,7 @@ impl HagibisDaemon {
             }
 
             // Pillar 4: Native Self-Healing Autonomous Daemon Loops (Masterclass Chapter 8)
-            HgbRequest::NativeSelfHeal { check, test, bench, auto_apply, max_retries, target_crate, target_file } => {
+            HgbRequest::NativeSelfHeal { check: _, test, bench, auto_apply, max_retries, target_crate, target_file } => {
                 let retries = max_retries.unwrap_or(crate::native_self_healing_daemon::DEFAULT_MAX_RETRIES);
                 let engine = &state.native_self_healing_daemon;
 
@@ -6489,9 +6509,10 @@ mod tests {
         let state = Arc::new(DaemonState::new(socket_path));
         let ws = WorkspaceIdentity::from_path(&tmp);
 
+        let isolated_wasm = tmp.join("tool_module.wasm");
         let req = HgbRequest::DaemonSelfHealTrigger {
             command: Some("wasm trap repair".to_string()),
-            target_file: Some("tool_module.wasm".to_string()),
+            target_file: Some(isolated_wasm.to_string_lossy().into_owned()),
         }.with_envelope(uuid::Uuid::new_v4().to_string(), Some(ws));
 
         let resp = HagibisDaemon::handle_request(&state, req).await;

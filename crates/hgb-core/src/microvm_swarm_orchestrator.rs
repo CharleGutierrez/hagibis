@@ -14,7 +14,7 @@
 //! - Aggregates high-fidelity telemetry (`SwarmExecutionOutcome`): duration, memory, blast radius, stdout/stderr, and exit code.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;

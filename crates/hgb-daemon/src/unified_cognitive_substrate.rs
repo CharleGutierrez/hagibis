@@ -9,7 +9,7 @@
 //! - Plugins 1–4: Playwright/Headless Chrome Visual Agent, Omniroute Multi-Provider Router, Headroom Context Governor, HagibisHumanizer
 //! - Enterprise NL-MCP Bridges: Oracle Autonomous Database 23ai PL/SQL Query & Microsoft Power Automate Flow Dispatch
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
@@ -21,7 +21,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::Mutex as TokioMutex;
 
@@ -43,7 +43,7 @@ use hgb_mesh::federated_privacy::{
     SmpcRoundCoordinator,
 };
 use hgb_mesh::secure_transport::NodeIdentity;
-use hgb_npu_router::predictive_pgo_router::{PredictivePgoRouter, PredictiveTelemetrySample};
+use hgb_npu_router::predictive_pgo_router::PredictivePgoRouter;
 use hgb_wasm_kernel::dynamic_capability_manager::DynamicCapabilityManager;
 use hgb_wasm_kernel::multitenant_component_sandbox::{
     AllowedNetEndpoint, MultiTenantComponentSandbox, PathJailedMount, TenantSandboxPolicy,
@@ -95,7 +95,7 @@ use hgb_nextgen::telemetry_websocket_hub::{
     TieredExecHudState, VectorFabricHudState,
 };
 use hgb_npu_router::mojo_accelerator_bridge::{
-    MojoNpuAcceleratorBridge, OnlinePredictiveNpuModel, OnlinePredictiveSample,
+    OnlinePredictiveNpuModel, OnlinePredictiveSample,
 };
 use hgb_npu_router::omniroute_router::{
     OmnirouteRequest, OmnirouteRouter, PrivacySensitivity, TaskComplexity,

@@ -16,8 +16,8 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -326,7 +326,7 @@ impl DistributedMcpMeshRouter {
     pub async fn register_swarm_peer(
         &self,
         node_id: String,
-        listen_addr: SocketAddr,
+        _listen_addr: SocketAddr,
         load_score: f32,
     ) {
         let mut backends = self.backends.write().await;
@@ -350,7 +350,7 @@ impl DistributedMcpMeshRouter {
         &self,
         provider_name: String,
         model_name: String,
-        endpoint: String,
+        _endpoint: String,
     ) {
         let mut backends = self.backends.write().await;
         backends.insert(

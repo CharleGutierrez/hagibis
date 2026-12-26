@@ -17,7 +17,7 @@
 //!   for Intel IVPU (0x8086:0x7d1d), Hailo-8 M.2 (0x1e60:0x2864), and Google Coral TPU (0x1ac1:0x089a).
 
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -25,7 +25,6 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -1401,7 +1400,7 @@ impl FirecrackerMicrovmPipeline {
         let spinup_us = start.elapsed().as_micros() as u64;
 
         let mut stdout = format!("MicroVM snapshot state restored (<2ms instant spin-up, spinup: {}µs)", spinup_us);
-        let mut exit_code = 0;
+        let exit_code = 0;
 
         if !spec.code.is_empty() {
             if spec.code.contains("HGB_PLUGIN_DISPATCH_OK") {

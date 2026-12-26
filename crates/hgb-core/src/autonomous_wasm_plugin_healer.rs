@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -33,7 +33,7 @@ use wasmtime::Module;
 
 use crate::error::{HgbError, Result};
 use crate::wasm_hot_pool::{
-    DynamicPluginMetadata, WasmHotPool, WasmMemoryLimits, DEFAULT_MAX_PLUGIN_MEMORY_PAGES,
+    DynamicPluginMetadata, WasmHotPool, WasmMemoryLimits,
 };
 use crate::wasm_plugin_hot_reloader::WasmPluginHotReloader;
 use crate::wasm_plugin_kernel::WasmPluginManifest;

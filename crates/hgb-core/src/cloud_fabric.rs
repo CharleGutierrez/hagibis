@@ -12,7 +12,7 @@
 
 use crate::copilot_oauth::{CopilotAuthEngine, CopilotChatMessage, CopilotChatRequest};
 use crate::error::{HgbError, Result};
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -498,7 +498,7 @@ impl UniversalCloudFabric {
                 None => continue,
             };
 
-            let attempt_start = Instant::now();
+            let _attempt_start = Instant::now();
             let result = self.execute_provider_call(&desc, request).await;
 
             match result {

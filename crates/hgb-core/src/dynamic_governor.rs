@@ -18,13 +18,13 @@
 //!   down to "balance_performance" or throttling task parallelism to prevent hardware damage.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
-use crate::{HgbError, Result};
+use crate::Result;
 
 pub const THERMAL_THROTTLE_THRESHOLD_C: f64 = 80.0;
 pub const THERMAL_RELAX_THRESHOLD_C: f64 = 72.0;

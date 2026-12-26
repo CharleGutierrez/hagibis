@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::process::Command;
 use std::fs;
-use std::path::Path;
 
 /// Supported Backend-as-a-Service graduation targets
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

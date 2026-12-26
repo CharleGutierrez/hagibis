@@ -787,7 +787,7 @@ impl<'a> WitParser<'a> {
                         if let Token::Ident(decl) = self.peek() {
                             if decl == "import" || decl == "export" {
                                 self.advance()?;
-                                let item_name = self.expect_ident()?;
+                                let _item_name = self.expect_ident()?;
                                 if self.peek() == &Token::Colon {
                                     self.advance()?;
                                     let _ty = self.parse_type()?;

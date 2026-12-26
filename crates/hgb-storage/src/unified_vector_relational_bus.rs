@@ -14,7 +14,7 @@
 //!   with SIMD cosine similarity over past actions, error signatures, and decision branches.
 //! - **Hot Path Memory Ring Cache**: In-DRAM MRU cache for active trajectory queries under 100 microseconds.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use hgb_core::{HgbError, Result};
 use crate::lancedb_vector_engine::{
-    DistanceMetric, LanceDbVectorEngine, SearchQuery, SearchResult, VectorRecord,
+    DistanceMetric, LanceDbVectorEngine, SearchQuery, VectorRecord,
 };
 
 /// Default embedding dimension for trajectory projection

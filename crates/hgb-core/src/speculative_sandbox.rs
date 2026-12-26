@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// A proposed file patch to test speculatively
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

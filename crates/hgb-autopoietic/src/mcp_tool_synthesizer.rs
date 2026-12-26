@@ -19,8 +19,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use hgb_core::dynamic_skill_mcp_hot_reloader::{
-    DynamicSkillRegistry, DynamicSkillTool, WitFunction as DynamicWitFunction,
-    WitParam as DynamicWitParam, WitSpec,
+    DynamicSkillRegistry, DynamicSkillTool, WitSpec,
 };
 use hgb_core::error::{HgbError, Result};
 

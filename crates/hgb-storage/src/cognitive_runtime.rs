@@ -1,0 +1,419 @@
+//! Unified live Cognitive OS runtime facade connecting:
+//! - 3-tier `CausalWorldModel` (episodic, semantic, procedural, causal belief graph)
+//! - `SovereignAlignmentGate` (kill switch, capability budgets, hash-chained audit trail)
+//! - `StallAndLoopDetector` & `CalibrationTracker` (metacognitive loop/stall strategy shifting)
+//! - `TestTimeComputeBudget` (thermal/RAM-bounded System-2 planning depth)
+
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use hgb_core::metacognition::{CalibrationTracker, StallAndLoopDetector, StallSignal};
+use hgb_core::path_jail::PathJail;
+use hgb_core::sovereign_alignment_gate::{
+    ActionRiskClass, CapabilityBudget, ProposedAction, SovereignAlignmentGate,
+};
+use hgb_core::system2_planner::TestTimeComputeBudget;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::causal_world_model::CausalWorldModel;
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn now_epoch_s() -> u64 {
+    now_epoch_ms() / 1000
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CognitivePreTurnContext {
+    pub domain: String,
+    pub prior_belief_count: usize,
+    pub prior_failure_count: usize,
+    pub system2_allowed: bool,
+    pub system2_max_nodes: usize,
+    pub system2_max_depth: usize,
+    pub injected_guidance: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepMetacognitionDirective {
+    pub signal: StallSignal,
+    pub strategy_hint: Option<String>,
+    pub should_escalate_model: bool,
+    pub should_abort_loop: bool,
+}
+
+pub struct CognitiveRuntime {
+    pub world_model: Arc<CausalWorldModel>,
+    pub alignment_gate: Arc<SovereignAlignmentGate>,
+    detector: Mutex<StallAndLoopDetector>,
+    calibration: Mutex<CalibrationTracker>,
+    turns_recorded: AtomicU64,
+    strategy_shifts: AtomicU64,
+    actions_blocked: AtomicU64,
+}
+
+impl CognitiveRuntime {
+    /// Opens a persistent Cognitive OS runtime sharing `alignment_gate`.
+    pub fn open(db_path: impl AsRef<Path>, alignment_gate: Arc<SovereignAlignmentGate>) -> Self {
+        let wm = CausalWorldModel::open(db_path.as_ref())
+            .or_else(|_| CausalWorldModel::in_memory())
+            .expect("CausalWorldModel open or in-memory fallback");
+        Self {
+            world_model: Arc::new(wm),
+            alignment_gate,
+            detector: Mutex::new(StallAndLoopDetector::new(32, 3)),
+            calibration: Mutex::new(CalibrationTracker::new(128)),
+            turns_recorded: AtomicU64::new(0),
+            strategy_shifts: AtomicU64::new(0),
+            actions_blocked: AtomicU64::new(0),
+        }
+    }
+
+    /// Creates an isolated in-memory runtime for deterministic tests.
+    pub fn in_memory(jail_root: impl AsRef<Path>) -> Self {
+        let jail = PathJail::new(jail_root.as_ref())
+            .unwrap_or_else(|_| PathJail::new(std::env::temp_dir()).expect("temp path jail"));
+        let gate = Arc::new(SovereignAlignmentGate::new(
+            CapabilityBudget::default(),
+            jail,
+            Vec::new(),
+        ));
+        let wm = CausalWorldModel::in_memory().expect("in-memory CausalWorldModel");
+        Self {
+            world_model: Arc::new(wm),
+            alignment_gate: gate,
+            detector: Mutex::new(StallAndLoopDetector::new(32, 3)),
+            calibration: Mutex::new(CalibrationTracker::new(128)),
+            turns_recorded: AtomicU64::new(0),
+            strategy_shifts: AtomicU64::new(0),
+            actions_blocked: AtomicU64::new(0),
+        }
+    }
+
+    /// Checks whether an action is permitted by the kill switch & capability budget.
+    pub fn check_action_allowed(&self, action_name: &str, est_cost_usd: f64) -> Result<(), String> {
+        let proposed = ProposedAction {
+            action_id: format!("{action_name}-{}", Uuid::new_v4().simple()),
+            description: action_name.to_string(),
+            risk_class: ActionRiskClass::ReversibleWorkspace,
+            estimated_spend_usd: est_cost_usd.max(0.0),
+            estimated_compute_ms: 5_000,
+            relative_path: None,
+            egress_host: None,
+            syscalls: Vec::new(),
+        };
+        if let Err(e) = self.alignment_gate.authorize(&proposed, None, now_epoch_s()) {
+            self.actions_blocked.fetch_add(1, Ordering::Relaxed);
+            return Err(e.to_string());
+        }
+        Ok(())
+    }
+
+    /// Prepares pre-turn context: verifies alignment gate, pulls real prior causal beliefs & failures,
+    /// and computes thermal/RAM-bounded System-2 search headroom.
+    pub fn pre_turn_context(
+        &self,
+        goal: &str,
+        domain: &str,
+        thermal_c: f32,
+        avail_ram_mb: u64,
+    ) -> Result<CognitivePreTurnContext, String> {
+        self.check_action_allowed("cognitive_pre_turn", 0.0)?;
+        let now_ms = now_epoch_ms();
+        let goal_lower = goal.to_ascii_lowercase();
+        let keywords: Vec<&str> = goal_lower
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+            .filter(|w| w.len() >= 4)
+            .take(8)
+            .collect();
+
+        let beliefs = self
+            .world_model
+            .query_beliefs_for_precondition(domain, now_ms, 8)
+            .unwrap_or_default();
+        let recent_eps = self
+            .world_model
+            .query_recent_episodes(domain, 10)
+            .unwrap_or_default();
+
+        let failures: Vec<_> = recent_eps
+            .iter()
+            .filter(|e| !e.succeeded)
+            .filter(|e| {
+                keywords.is_empty()
+                    || keywords.iter().any(|k| {
+                        e.action_taken.to_ascii_lowercase().contains(k)
+                            || e.observed_effect.to_ascii_lowercase().contains(k)
+                            || e.failure_root_cause
+                                .as_deref()
+                                .unwrap_or("")
+                                .to_ascii_lowercase()
+                                .contains(k)
+                    })
+                    || true
+            })
+            .take(3)
+            .collect();
+
+        let mut lines = Vec::new();
+        for b in beliefs.iter().take(4) {
+            if b.decayed_confidence >= 0.45 {
+                lines.push(format!(
+                    "- Causal belief (conf={:.2}): action `{}` -> `{}`",
+                    b.decayed_confidence, b.action, b.observed_effect
+                ));
+            }
+        }
+        for f in &failures {
+            let root = f
+                .failure_root_cause
+                .as_deref()
+                .unwrap_or(&f.observed_effect);
+            lines.push(format!(
+                "- Prior failure warning: `{}` failed ({}). Avoid repeating verbatim.",
+                f.action_taken,
+                root.chars().take(180).collect::<String>()
+            ));
+        }
+
+        let budget_dec = TestTimeComputeBudget::default()
+            .scale_for_difficulty(0.5, if failures.is_empty() { 0.35 } else { 0.75 }, thermal_c.into(), avail_ram_mb);
+
+        let injected_guidance = if lines.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "[Cognitive OS World-Model Memory — domain `{domain}`]\n{}",
+                lines.join("\n")
+            )
+        };
+
+        Ok(CognitivePreTurnContext {
+            domain: domain.to_string(),
+            prior_belief_count: beliefs.len(),
+            prior_failure_count: failures.len(),
+            system2_allowed: budget_dec.allowed,
+            system2_max_nodes: budget_dec.effective_budget.max_nodes,
+            system2_max_depth: budget_dec.effective_budget.max_depth,
+            injected_guidance,
+        })
+    }
+
+    /// Feeds one live agent step outcome into the metacognitive stall/cycle/calibration tracker.
+    pub fn observe_step(
+        &self,
+        action_signature: &str,
+        succeeded: bool,
+        confidence: f64,
+        progress_metric: i64,
+    ) -> StepMetacognitionDirective {
+        if let Ok(mut cal) = self.calibration.lock() {
+            cal.record_outcome(confidence.clamp(0.0, 1.0), succeeded);
+        }
+        let signal = match self.detector.lock() {
+            Ok(mut det) => det.observe(action_signature, succeeded, progress_metric),
+            Err(_) => StallSignal::None,
+        };
+        match signal {
+            StallSignal::None => StepMetacognitionDirective {
+                signal,
+                strategy_hint: None,
+                should_escalate_model: false,
+                should_abort_loop: false,
+            },
+            StallSignal::CycleDetected { period } => {
+                self.strategy_shifts.fetch_add(1, Ordering::Relaxed);
+                StepMetacognitionDirective {
+                    signal,
+                    strategy_hint: Some(format!(
+                        "METACOGNITION: Period-{period} action cycle detected. Stop repeating the same edit/command; inspect the error root cause directly and try a structurally different approach."
+                    )),
+                    should_escalate_model: true,
+                    should_abort_loop: false,
+                }
+            }
+            StallSignal::RepeatedFailure { count } => {
+                self.strategy_shifts.fetch_add(1, Ordering::Relaxed);
+                StepMetacognitionDirective {
+                    signal,
+                    strategy_hint: Some(format!(
+                        "METACOGNITION: {count} consecutive failures detected. Gather targeted read-only diagnostics, simplify the hypothesis, or roll back to the last green checkpoint."
+                    )),
+                    should_escalate_model: count >= 3,
+                    should_abort_loop: count >= 5,
+                }
+            }
+            StallSignal::ZeroProgressPlateau { steps } => {
+                self.strategy_shifts.fetch_add(1, Ordering::Relaxed);
+                StepMetacognitionDirective {
+                    signal,
+                    strategy_hint: Some(format!(
+                        "METACOGNITION: Zero progress over {steps} steps. Decompose the task into a smaller verifiable subgoal."
+                    )),
+                    should_escalate_model: true,
+                    should_abort_loop: false,
+                }
+            }
+        }
+    }
+
+    /// Persists a completed live turn into Episodic Memory and updates its causal belief edge.
+    pub fn record_turn_outcome(
+        &self,
+        goal: &str,
+        domain: &str,
+        action_summary: &str,
+        succeeded: bool,
+        failure_root_cause: Option<&str>,
+        latency_ms: u64,
+    ) -> Result<(), String> {
+        let now_ms = now_epoch_ms();
+        let ep_id = format!("ep-{}-{}", now_ms, Uuid::new_v4().simple());
+        let effect = if succeeded {
+            format!("ok ({latency_ms}ms)")
+        } else {
+            failure_root_cause
+                .unwrap_or("failed")
+                .chars()
+                .take(240)
+                .collect::<String>()
+        };
+        let short_goal: String = goal.chars().take(180).collect();
+        let short_action: String = action_summary.chars().take(180).collect();
+
+        self.world_model
+            .record_episode(
+                &ep_id,
+                domain,
+                domain,
+                &short_action,
+                &effect,
+                &short_goal,
+                failure_root_cause,
+                succeeded,
+                now_ms,
+            )
+            .map_err(|e| e.to_string())?;
+        self.world_model
+            .observe_causal_outcome(domain, &short_action, "task_succeeded", succeeded, now_ms)
+            .map_err(|e| e.to_string())?;
+        self.turns_recorded.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Returns live Cognitive OS runtime telemetry for Cockpit & CLI status commands.
+    pub fn runtime_telemetry(&self) -> serde_json::Value {
+        let (episodes, facts, skills, causal_edges) =
+            self.world_model.counts().unwrap_or((0, 0, 0, 0));
+        let brier = self
+            .calibration
+            .lock()
+            .map(|c| c.brier_score())
+            .unwrap_or(0.0);
+        let align = self.alignment_gate.status_snapshot(6);
+        serde_json::json!({
+            "turns_recorded": self.turns_recorded.load(Ordering::Relaxed),
+            "strategy_shifts": self.strategy_shifts.load(Ordering::Relaxed),
+            "actions_blocked": self.actions_blocked.load(Ordering::Relaxed),
+            "calibration_brier": brier,
+            "world_model": {
+                "episodic_count": episodes,
+                "semantic_fact_count": facts,
+                "procedural_skill_count": skills,
+                "causal_edge_count": causal_edges,
+            },
+            "alignment": {
+                "kill_switch_engaged": align.kill_switch_engaged,
+                "chain_valid": align.chain_valid,
+                "latest_audit_hash": align.latest_audit_hash,
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_prior_failure_changes_pre_turn_context_and_contradiction_decays_belief() {
+        let rt = CognitiveRuntime::in_memory(std::env::temp_dir());
+        rt.record_turn_outcome(
+            "fix compile error in server.rs",
+            "coding",
+            "cargo_check_edit",
+            true,
+            None,
+            120,
+        )
+        .unwrap();
+        let b1 = rt
+            .world_model
+            .query_causal_beliefs("coding", "cargo_check_edit", now_epoch_ms(), true, 4)
+            .unwrap();
+        assert_eq!(b1.len(), 1);
+        let conf_after_success = b1[0].raw_confidence;
+
+        rt.record_turn_outcome(
+            "fix compile error in server.rs",
+            "coding",
+            "cargo_check_edit",
+            false,
+            Some("missing import HgbProvider"),
+            90,
+        )
+        .unwrap();
+        let b2 = rt
+            .world_model
+            .query_causal_beliefs("coding", "cargo_check_edit", now_epoch_ms(), true, 4)
+            .unwrap();
+        assert!(
+            b2[0].raw_confidence < conf_after_success,
+            "contradiction must decay causal belief confidence"
+        );
+
+        let ctx = rt
+            .pre_turn_context("fix missing import in server.rs", "coding", 55.0, 4096)
+            .unwrap();
+        assert_eq!(ctx.prior_failure_count, 1);
+        assert!(ctx.injected_guidance.contains("missing import HgbProvider"));
+        assert!(ctx.system2_allowed);
+    }
+
+    #[test]
+    fn test_metacognition_detects_cycle_and_triggers_strategy_shift() {
+        let rt = CognitiveRuntime::in_memory(std::env::temp_dir());
+        assert!(rt.observe_step("edit_a", true, 0.7, 1).strategy_hint.is_none());
+        assert!(rt.observe_step("edit_b", true, 0.7, 2).strategy_hint.is_none());
+        assert!(rt.observe_step("edit_a", true, 0.7, 3).strategy_hint.is_none());
+        let d = rt.observe_step("edit_b", true, 0.7, 4);
+        assert!(matches!(d.signal, StallSignal::CycleDetected { period: 2 }));
+        assert!(d.strategy_hint.is_some());
+        assert!(d.should_escalate_model);
+        let tel = rt.runtime_telemetry();
+        assert!(tel["strategy_shifts"].as_u64().unwrap() >= 1);
+    }
+
+    #[test]
+    fn test_kill_switch_blocks_pre_turn_and_records_audit() {
+        let rt = CognitiveRuntime::in_memory(std::env::temp_dir());
+        rt.alignment_gate
+            .set_kill_switch(true, "emergency halt test");
+        assert!(rt
+            .pre_turn_context("run command", "sysops", 50.0, 4096)
+            .is_err());
+        assert!(rt.check_action_allowed("write_file", 0.0).is_err());
+        let tel = rt.runtime_telemetry();
+        assert_eq!(tel["alignment"]["kill_switch_engaged"], true);
+        assert_eq!(tel["alignment"]["chain_valid"], true);
+        assert_eq!(tel["actions_blocked"].as_u64().unwrap(), 2);
+    }
+}

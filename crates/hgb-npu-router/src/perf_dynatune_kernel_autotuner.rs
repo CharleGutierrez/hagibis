@@ -22,13 +22,9 @@
 //!    - Provides native high-performance specialized fallback execution for vector cosine
 //!      similarity, GEMM FP32, sparse attention, token embeddings, and WAL checksums.
 
-use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::fs::{self};
+use std::path::Path;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use hgb_core::pgo_bolt_feedback_loop::{
     global_mojo_npu_pgo_policy, HostPmuTelemetrySample, MojoPgoPolicyAction,
@@ -36,7 +32,6 @@ use hgb_core::pgo_bolt_feedback_loop::{
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info, warn};
 
 // Import error types from hgb-npu-router or define local fallback for standalone portability
 use crate::error::{NpuRouterError, Result};

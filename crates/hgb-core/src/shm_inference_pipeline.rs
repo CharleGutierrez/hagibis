@@ -281,7 +281,7 @@ impl ZeroCopyTensorStream {
             return Err(HgbError::Storage("Inference stream SHM file truncated or invalid capacity".into()));
         }
 
-        let mut stream = Self {
+        let stream = Self {
             stream_id: stream_id.to_string(),
             path: path.to_path_buf(),
             mmap,

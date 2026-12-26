@@ -22,20 +22,16 @@ use std::time::Instant;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use wasmtime::{
-    Caller, Config, Engine, Instance, Linker, Module, OptLevel, Store, StoreLimits,
+    Caller, Config, Engine, Linker, Module, OptLevel, Store, StoreLimits,
     StoreLimitsBuilder,
 };
 
 use crate::error::{HgbError, Result};
 use crate::wasm_shm_wit_bridge::{
-    ShmBridgeError, ShmBufferDescriptor, ShmTensorDType, ShmTensorMeta, WasmShmFrameHeader,
-    WasmShmWitBridge, FRAME_TYPE_CONTEXT, FRAME_TYPE_RAW_BYTES, FRAME_TYPE_TENSOR,
-    FRAME_TYPE_TOKENS, HGB_WSHM_MAGIC, SHM_FLAG_READWRITE, SHM_FLAG_ZERO_COPY_VERIFIED,
-    SHM_FRAME_HEADER_SIZE, RAW_TENSOR_HEADER_SIZE,
+    ShmTensorDType, ShmTensorMeta,
+    WasmShmWitBridge, SHM_FLAG_READWRITE, SHM_FLAG_ZERO_COPY_VERIFIED, RAW_TENSOR_HEADER_SIZE,
 };
-use crate::wit_type_safe_agent_validator::{
-    WitFunction, WitInterface, WitParser, WitWorld,
-};
+use crate::wit_type_safe_agent_validator::WitParser;
 
 /// Default fuel limit allocated per component execution (20,000,000 instructions)
 pub const DEFAULT_SKILL_FUEL_LIMIT: u64 = 20_000_000;

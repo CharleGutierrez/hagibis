@@ -12,7 +12,7 @@ use crate::overlayfs_sandbox::OverlaySandbox;
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Status of an individual diff hunk during cherry-picking
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

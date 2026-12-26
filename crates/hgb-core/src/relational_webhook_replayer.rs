@@ -107,7 +107,7 @@ impl RelationalWebhookReplayer {
 
         match service {
             ProxyServiceKind::StripePayment => {
-                let session_id = format!("cs_test_{}", now);
+                let _session_id = format!("cs_test_{}", now);
                 let payment_intent = format!("pi_3M{}", now);
                 let prompt = format!("Generate a valid Stripe JSON response for a payment intent. Include id: '{}', status: 'succeeded', amount: 4900, currency: 'usd'. Only output valid JSON.", payment_intent);
                 let fallback = serde_json::json!({

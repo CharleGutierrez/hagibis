@@ -5,12 +5,10 @@
 //! 2. FLOPS benchmark engine: Measures raw GFLOPS / TFLOPS throughput across quantized tensor representations.
 //! 3. `GgufModelManager`: Canonical storage in `~/.hgb/models/`, GGUF model downloading, BLAKE3 checksum verification, and tensor table inspection.
 
-use crate::error::{HgbError, Result};
-use chrono::Utc;
-use colored::Colorize;
+use crate::error::Result;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 

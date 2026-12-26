@@ -19,7 +19,6 @@
 //!   (offset, length) is passed over UDS socket, eliminating serialization and kernel copy overhead.
 
 use std::fs::OpenOptions;
-use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{fence, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -28,7 +27,7 @@ use std::time::Instant;
 use memmap2::MmapMut;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 
 use crate::{HgbError, Result};

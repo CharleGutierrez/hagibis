@@ -25,18 +25,16 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::response::sse::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use hgb_core::error::{HgbError, Result};
-use crate::mcp_sse_server::McpSseState;
 
 /// Canonical MCP tool name for neural hardware boost
 pub const NEURAL_HARDWARE_BOOST_TOOL_NAME: &str = "hgb_neural_hardware_boost";

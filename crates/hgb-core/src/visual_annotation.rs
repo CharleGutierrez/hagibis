@@ -263,7 +263,7 @@ impl VisualAnnotationParser {
                     comp_name, source_file, ann.intent_prompt
                 ));
             } else {
-                let directive = format!(
+                let _directive = format!(
                     "Apply annotation '{}': {}",
                     ann.label, ann.intent_prompt
                 );

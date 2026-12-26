@@ -107,7 +107,7 @@ pub fn synthesize_vibe_chime_pcm(kind: VibeChimeKind, sample_rate: u32) -> Vec<i
 
             for i in 0..total_samples {
                 let t = i as f32 / sample_rate as f32;
-                let env = (1.0 - t / duration_secs);
+                let env = 1.0 - t / duration_secs;
                 let freq = 880.0 + (880.0 * (t / duration_secs));
                 let val = (t * freq * 2.0 * std::f32::consts::PI).sin();
                 let pcm_val = (val * env * 22000.0).clamp(-32767.0, 32767.0) as i16;

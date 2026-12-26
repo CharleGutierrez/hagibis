@@ -8,7 +8,7 @@
 //! - 100% production Rust code (strictly NO synthetic mocks or stubs).
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 

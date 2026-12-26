@@ -4,15 +4,14 @@
 //! pre-patch AST hash, post-patch AST hash, OTel verification metrics, and sandbox logs
 //! into an append-only BLAKE3 Merkle chain.
 
-use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
-use hgb_core::error::{HgbError, Result};
+use hgb_core::error::Result;
 use crate::provenance_merkle_ledger::{AuthorIdentity, PatchProvenanceRecord, ProvenanceMerkleLedger};
 
 pub const GENESIS_PARENT_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";

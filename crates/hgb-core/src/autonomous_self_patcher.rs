@@ -136,7 +136,7 @@ impl AutonomousSelfPatcher {
         let _ = fs::create_dir_all(&patch_sandbox_dir);
 
         let res = (|| -> Result<bool> {
-            let mut sandbox = OverlaySandbox::new(&patch_sandbox_dir)?;
+            let sandbox = OverlaySandbox::new(&patch_sandbox_dir)?;
             let target_in_merged = sandbox.merged_path().join(target_relative_path);
 
             if let Some(parent) = target_in_merged.parent() {

@@ -9,29 +9,23 @@
 //! - 100% production Rust code (strictly NO synthetic mocks or stubs).
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self};
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use hgb_core::dynatune_adaptive_strategy::{
-    evaluate_execution_strategy, evaluate_pgo_bolt_trigger, BatteryPowerState,
-    BoltBlockReordering, BoltFunctionReordering, DynatuneTelemetryReader,
+    evaluate_execution_strategy, evaluate_pgo_bolt_trigger, DynatuneTelemetryReader,
     ExecutionStrategy, ExecutionStrategyDecision, HardwareTelemetrySnapshot,
     HardwareThresholds, PgoBoltRecompilationPlan, PgoBoltTriggerEvaluation,
-    WorkloadAffinity, CGROUP_CPU_MAX_PERIOD_US, DEFAULT_BATTERY_HEALTHY_RECOMPILATION_PCT,
-    DEFAULT_BATTERY_LOW_THRESHOLD_PCT, DEFAULT_PGO_HOT_PATH_INVOCATION_THRESHOLD,
-    DEFAULT_PGO_RECOMPILATION_COOLDOWN_SECS, DEFAULT_PSI_MEMORY_PRESSURE_THRESHOLD,
-    DEFAULT_THERMAL_CRITICAL_TEMP_C, DEFAULT_THERMAL_SAFE_RECOMPILATION_TEMP_C,
-    DEFAULT_THERMAL_THROTTLE_TEMP_C, EPP_BALANCE_PERFORMANCE, EPP_BALANCE_POWER,
-    EPP_PERFORMANCE, EPP_POWER, GOVERNOR_PERFORMANCE, GOVERNOR_POWERSAVE,
+    WorkloadAffinity, CGROUP_CPU_MAX_PERIOD_US, GOVERNOR_PERFORMANCE, GOVERNOR_POWERSAVE,
 };
 use hgb_core::{HgbError, Result};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
-use tracing::{debug, error, info, instrument, warn};
+use tracing::{debug, info};
 use wasmtime::{Config, Engine, Instance as WasmInstance, Module, Store};
 
 /// Default sysfs base directory for Linux cpufreq scaling policies

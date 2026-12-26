@@ -25,13 +25,12 @@
 //! - **CaldoAI Untangle Rules**:
 //!   Tier 2 storage crate importing only from Tier 1 (`hgb-core`) and Tier 0 (`hgb-wasm-kernel`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::marker::PhantomData;
 use std::os::raw::c_int;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
-use std::time::Instant;
 
 use rusqlite::ffi;
 use rusqlite::functions::FunctionFlags;
@@ -1567,7 +1566,7 @@ impl SynapseQueryPlanner {
     pub fn execute_sql_query<T, F>(
         &self,
         sql: &str,
-        params: &[&(dyn rusqlite::ToSql)],
+        params: &[&dyn rusqlite::ToSql],
         mapper: F,
     ) -> Result<Vec<T>>
     where

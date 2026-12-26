@@ -5,7 +5,6 @@
 //! arbiter that automatically routes background tasks to local Ollama when budget
 //! thresholds are reached.
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use chrono::{DateTime, Datelike, Utc};

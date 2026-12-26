@@ -12,10 +12,9 @@
 //!      with Ed25519 + BLAKE3 `ProvenanceMerkleLedger` sign-off and ORDS outbox persistence
 //! 3. **eBPF / AF_XDP Mesh & Mojo Neural Compaction Telemetry** (`/api/v1/mesh/*`, `/api/v1/mojo/*`)
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
@@ -1454,7 +1453,9 @@ pub struct SectionAHealingTriggerRequest {
 }
 
 fn default_repo_uri() -> String {
-    "file:///home/toshiba/hagibis".to_string()
+    std::env::current_dir()
+        .map(|p| format!("file://{}", p.display()))
+        .unwrap_or_else(|_| "file://.".to_string())
 }
 
 fn default_severity_level() -> String {
@@ -4591,10 +4592,14 @@ async fn handle_storage_hygiene_auto_prune(
     Json(req): Json<StorageHygieneAutoPruneRequest>,
 ) -> (StatusCode, Json<Value>) {
     let ws_script = state.workspace_root.join("scripts").join("build-hygiene.sh");
+    let manifest_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/build-hygiene.sh");
     let script_path = if ws_script.exists() {
         ws_script
+    } else if manifest_script.exists() {
+        manifest_script
     } else {
-        PathBuf::from("/home/toshiba/hagibis/scripts/build-hygiene.sh")
+        PathBuf::from("scripts/build-hygiene.sh")
     };
 
     if !script_path.exists() {

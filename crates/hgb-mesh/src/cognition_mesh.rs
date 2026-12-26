@@ -53,7 +53,7 @@ use crate::multi_agent_mesh_orchestrator::{
 };
 pub use crate::multi_agent_mesh_orchestrator::FederatedSubtaskSpec;
 use crate::pbft_consensus::{
-    MutationProposal, PbftConsensusEngine, PbftMessage, PbftSequenceNumber, PbftViewId,
+    MutationProposal, PbftConsensusEngine, PbftMessage, PbftViewId,
 };
 use crate::quorum_circuit_breaker::{
     BuilderConfigPatch, CircuitBreakerState, FailureModeKind, ImmunitySignature, PeerEndorsement,

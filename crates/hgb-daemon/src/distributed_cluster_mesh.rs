@@ -6,17 +6,15 @@
 //! 3. Thermal- and load-aware dispatching: offloads to idle peers when local host is hot or saturated.
 //! 4. Transparent local/peer failover: guarantees task execution even during network partitions.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use tokio::sync::RwLock;
 
 use hgb_core::cluster_mesh_protocol::{
-    ClusterHeartbeat, ClusterMeshTopology, ClusterNodeId, ClusterPeerDescriptor,
-    GpuAccelerationType, NodeCapacityDescriptor, NodeRole, OffloadTaskKind,
+    ClusterMeshTopology, ClusterNodeId, ClusterPeerDescriptor, NodeCapacityDescriptor, OffloadTaskKind,
     OffloadWorkloadOutcome, OffloadWorkloadRequest, WireGuardMeshEnvelope,
     DEFAULT_PEER_TIMEOUT_MS,
 };

@@ -11,14 +11,13 @@
 
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{fence, Ordering};
 use std::sync::Arc;
 
 use memmap2::MmapMut;
 use serde::{Deserialize, Serialize};
 
 use hgb_core::error::{HgbError, Result};
-use crate::lancedb_vector_engine::{DistanceMetric, LanceDbVectorEngine, SearchQuery, VectorRecord};
 
 /// Magic header identifier for Neural Pipeline SHM frames: "HGB_NEUR" (0x4847425F4E455552)
 pub const NEURAL_PIPELINE_MAGIC: u64 = 0x4847425F4E455552;

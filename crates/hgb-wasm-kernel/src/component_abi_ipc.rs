@@ -883,7 +883,7 @@ pub struct CanonicalLinearArena {
 impl CanonicalLinearArena {
     /// Allocate a new page-aligned anonymous shared mmap linear arena.
     pub fn new_anonymous(capacity_bytes: usize) -> Result<Self, AbiError> {
-        let mut backing = MmapLinearBacking::new_anonymous(capacity_bytes)?;
+        let backing = MmapLinearBacking::new_anonymous(capacity_bytes)?;
         let mem = unsafe { std::slice::from_raw_parts_mut(backing.ptr.as_ptr(), backing.len) };
         init_cabi_arena_header(mem, CABI_ARENA_FLAG_SHARED_MMAP | CABI_ARENA_FLAG_SIMD_64, 1)?;
         Ok(Self {
@@ -899,7 +899,7 @@ impl CanonicalLinearArena {
         capacity_bytes: usize,
         unlink_on_drop: bool,
     ) -> Result<Self, AbiError> {
-        let mut backing = MmapLinearBacking::new_shared_file(path.as_ref(), capacity_bytes, unlink_on_drop)?;
+        let backing = MmapLinearBacking::new_shared_file(path.as_ref(), capacity_bytes, unlink_on_drop)?;
         let mem = unsafe { std::slice::from_raw_parts_mut(backing.ptr.as_ptr(), backing.len) };
         init_cabi_arena_header(mem, CABI_ARENA_FLAG_SHARED_MMAP | CABI_ARENA_FLAG_SIMD_64, 1)?;
         Ok(Self {

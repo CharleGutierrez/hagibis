@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
-use wasmtime::{Engine, Instance, Memory, Module, Store};
+use wasmtime::{Engine, Instance, Module, Store};
 
 use crate::error::{HgbError, Result};
 
@@ -89,7 +89,7 @@ impl WasmLiveHotpatcher {
             .map_err(|e| HgbError::Execution(format!("Wasm live compilation failed for {}: {}", module_name, e)))?;
 
         let mut slots = self.active_slots.write().map_err(|e| HgbError::Execution(e.to_string()))?;
-        let (prev_gen, mut memory_snapshot) = if let Some(old_slot) = slots.get(module_name) {
+        let (prev_gen, memory_snapshot) = if let Some(old_slot) = slots.get(module_name) {
             (old_slot.generation, old_slot.last_memory_snapshot.clone())
         } else {
             (0, None)

@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use thiserror::Error;
-use wasmtime::{AsContextMut, Caller, Engine, Linker, Store};
+use wasmtime::{AsContextMut, Caller, Engine, Linker};
 
 /// DRM render node for Intel HD Graphics on Toshiba Dynabook VC72/B
 pub const INTEL_GPU_RENDER_NODE: &str = "/dev/dri/renderD128";

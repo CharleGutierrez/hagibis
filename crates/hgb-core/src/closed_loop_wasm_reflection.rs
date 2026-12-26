@@ -17,7 +17,6 @@
 //! 6. **Cryptographic Consensus Verification**: On first-green execution (exit code 0, 0 traps, assertions verified),
 //!    issues an immutable BLAKE3 / Ed25519 `ReflectionConsensusCertificate`.
 
-use std::collections::HashMap;
 use std::fmt::Write as FmtWrite;
 use std::sync::Arc;
 use std::time::Instant;
@@ -26,9 +25,9 @@ use chrono::Utc;
 use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{HgbError, Result};
+use crate::error::Result;
 use crate::multitenant_wasm_sandbox::{
-    LanguageKind, StreamChunk, TenantExecutionResult, TenantIsolationPolicy, TenantSessionManager,
+    LanguageKind, TenantExecutionResult, TenantSessionManager,
 };
 
 /// Default maximum reflection iterations before giving up
@@ -522,7 +521,7 @@ fn extract_line_col_wat(text: &str) -> (Option<usize>, Option<usize>) {
         let after = &text[pos + 4..];
         let num_str: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
         col = num_str.parse::<usize>().ok();
-    } else if let Some(pos) = text.find(':') {
+    } else if let Some(_pos) = text.find(':') {
         // e.g. "4:12"
         let parts: Vec<&str> = text.split(':').collect();
         if parts.len() >= 3 {

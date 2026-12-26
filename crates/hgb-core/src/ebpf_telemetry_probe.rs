@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Known path to sibling kernel optimizer script
 pub const KERNEL_OPTIMIZER_CTL: &str = "../kernel-optimizer/dynabook-kernel-ctl";

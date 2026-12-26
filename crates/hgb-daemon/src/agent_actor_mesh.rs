@@ -25,8 +25,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::sync::{mpsc, RwLock};
 
 use hgb_core::error::{HgbError, Result};
 use hgb_storage::actor_checkpoint_store::{
@@ -524,7 +523,7 @@ impl ActorSupervisor {
     pub async fn checkpoint_all(&self) -> Result<usize> {
         let actors = self.active_actors.read().await;
         let mut count = 0;
-        for (id, handle) in actors.iter() {
+        for (_id, handle) in actors.iter() {
             if handle.is_alive() {
                 if handle.mailbox_tx.send(ActorMessage::StateCheckpointRequest).await.is_ok() {
                     count += 1;
@@ -660,7 +659,7 @@ impl ActorSupervisor {
         tokio::spawn(async move {
             while let Some(event) = supervisor_rx.recv().await {
                 match event {
-                    SupervisorEvent::Heartbeat { actor_id, step_index, status } => {
+                    SupervisorEvent::Heartbeat { actor_id, step_index, status: _ } => {
                         let actors = active_actors.read().await;
                         if let Some(handle) = actors.get(&actor_id) {
                             handle.current_step.store(step_index, Ordering::Relaxed);
@@ -700,7 +699,7 @@ impl ActorSupervisor {
                         }
                     }
 
-                    SupervisorEvent::ActorCompleted { actor_id, goal_id } => {
+                    SupervisorEvent::ActorCompleted { actor_id, goal_id: _ } => {
                         let actors = active_actors.read().await;
                         if let Some(handle) = actors.get(&actor_id) {
                             *handle.status.write().await = ActorHealthStatus::Idle;

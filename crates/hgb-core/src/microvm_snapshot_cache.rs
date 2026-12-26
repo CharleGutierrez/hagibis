@@ -555,7 +555,7 @@ impl UffdMemoryHandler {
     }
 
     /// Simulate resolving a page fault for testing descriptor mechanics without kernel UFFD
-    pub fn simulate_page_fault_resolution(&self, dst_addr: u64, page_data: &[u8], is_zero: bool) -> Result<usize> {
+    pub fn simulate_page_fault_resolution(&self, _dst_addr: u64, page_data: &[u8], is_zero: bool) -> Result<usize> {
         let start_time = Instant::now();
         if is_zero {
             self.stats.page_faults_total.fetch_add(1, Ordering::Relaxed);
@@ -1087,7 +1087,7 @@ resume_engine = "{}"
 
         let mut memory_region = None;
         let mut uffd_handler = None;
-        let mut overlay = None;
+        let overlay = None;
 
         match self.backend_type {
             MemoryBackendType::UffdLazyPaging => {
@@ -1204,8 +1204,8 @@ resume_engine = "{}"
         instance.last_resume_duration_us = elapsed_us;
 
         // Register in active map
-        let mut active = self.active_instances.lock().unwrap();
-        let inst_id = instance.instance_id.clone();
+        let _active = self.active_instances.lock().unwrap();
+        let _inst_id = instance.instance_id.clone();
 
         // Update metrics
         let mut metrics = self.metrics.lock().unwrap();
@@ -1273,14 +1273,14 @@ resume_engine = "{}"
     pub fn evict(&self, instance_id: &str) -> Result<()> {
         let mut idle = self.idle_pool.lock().unwrap();
         if let Some(pos) = idle.iter().position(|vm| vm.instance_id == instance_id) {
-            let mut vm = idle.remove(pos);
+            let vm = idle.remove(pos);
             drop(idle);
             return self.evict_instance(vm);
         }
         drop(idle);
 
         let mut active = self.active_instances.lock().unwrap();
-        if let Some(mut vm) = active.remove(instance_id) {
+        if let Some(vm) = active.remove(instance_id) {
             drop(active);
             return self.evict_instance(vm);
         }
@@ -1327,7 +1327,7 @@ resume_engine = "{}"
         let sandbox_id = format!("vm_fast_{}", &hash[0..12]);
 
         // 1. Acquire instance from hot pool (< 10ms fast path)
-        let mut vm = self.acquire()?;
+        let vm = self.acquire()?;
 
         // Handle native WebAssembly / WAT workloads in hot-pool instance
         if spec.language.eq_ignore_ascii_case("wasm") || spec.language.eq_ignore_ascii_case("wat") {

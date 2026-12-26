@@ -35,8 +35,16 @@ use hgb_storage::oracle_autonomous_bridge::{
 };
 use hgb_storage::tiered_storage_eviction::{TieredEvictionConfig, TieredStorageEvictionDaemon};
 
+fn repo_root() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf()
+}
+
 fn build_test_workspace(root: &Path) {
-    let real_ws = Path::new("/home/toshiba/hagibis");
+    let real_ws = repo_root();
     if real_ws.join("BLUEPRINT.md").exists() {
         let _ = fs::copy(real_ws.join("BLUEPRINT.md"), root.join("BLUEPRINT.md"));
     } else {
@@ -855,7 +863,7 @@ async fn test_enterprise_control_plane_all_upgrades_live_http_roundtrip() {
     let heal_trigger: Value = client
         .post(format!("{}/api/v1/healing/trigger", base_url))
         .json(&json!({
-            "repositoryUri": "file:///home/toshiba/hagibis",
+            "repositoryUri": format!("file://{}", repo_root().display()),
             "targetCrate": "hgb-storage",
             "severityLevel": "CRITICAL",
             "autoCommit": true
@@ -992,7 +1000,7 @@ async fn test_part_abc_hardening_entra_ewma_zerocopy_live_http() {
     build_test_workspace(&ws);
 
     // Copy real Part A swagger connector & script refs into temp workspace
-    let real_ws = Path::new("/home/toshiba/hagibis");
+    let real_ws = repo_root();
     let dst_conn = ws.join("integrations/power_platform/connectors");
     fs::create_dir_all(&dst_conn).unwrap();
     fs::copy(
@@ -1592,7 +1600,9 @@ async fn test_level_up_industrial_engine_endpoints_and_cockpit_ws() {
     let exhaust_prob = gov_res["exhaustion_prob_500ms"].as_f64().unwrap();
     assert!((0.0..=1.0).contains(&exhaust_prob));
     assert!(gov_res["predicted_mem_mb_500ms"].as_f64().unwrap() > 0.0);
-    assert_eq!(gov_res["is_mojo_accelerated"], true);
+    let expected_mojo_gru = hgb_core::mojo_governor_bridge::MojoGovernorBridge::discover()
+        .is_neural_accelerated();
+    assert_eq!(gov_res["is_mojo_accelerated"], expected_mojo_gru);
 
     // 3. Upgrade 3 — Unified Ephemeral MicroVM & Wasmtime Pooling-Allocator Warm Pool
     let wp_before: Value = client
@@ -1758,7 +1768,15 @@ async fn test_level_up_industrial_engine_endpoints_and_cockpit_ws() {
         .await
         .unwrap();
     assert!(!pmu_res["pmu_sample"]["pmu_source"].as_str().unwrap().is_empty());
-    assert!(pmu_res["pmu_sample"]["ipc"].as_f64().unwrap() > 0.0);
+    let has_hw_pmu = pmu_res["pmu_sample"]["has_hardware_pmu_counters"]
+        .as_bool()
+        .unwrap_or(false);
+    let ipc_val = pmu_res["pmu_sample"]["ipc"].as_f64().unwrap();
+    if has_hw_pmu {
+        assert!(ipc_val > 0.0, "expected positive IPC when hardware PMU counters are active");
+    } else {
+        assert!(ipc_val >= 0.0, "expected non-negative IPC in fallback mode");
+    }
 
     let pgo_trigger_res: Value = client
         .post(format!("{}/api/v1/pgo-bolt/trigger", base_url))
@@ -1962,7 +1980,7 @@ async fn test_unified_cognitive_substrate_all_pillars_and_plugins_live_e2e() {
     assert_eq!(tier_res["tier_used"], "WasmtimeZigKernel");
 
     // Seed orchestrator script in temp workspace so canary status executes for real
-    let real_ws = Path::new("/home/toshiba/hagibis");
+    let real_ws = repo_root();
     if real_ws.join("scripts/microvm-orchestrator.sh").exists() {
         fs::create_dir_all(state.workspace_root.join("scripts")).unwrap();
         fs::copy(

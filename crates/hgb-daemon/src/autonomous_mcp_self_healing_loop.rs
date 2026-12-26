@@ -34,8 +34,7 @@ use tokio::sync::Mutex;
 
 use hgb_core::error::{HgbError, Result};
 use crate::native_self_healing_daemon::{
-    generate_unified_diff, AutonomousConsensusCertificate, CandidatePatch,
-    DiagnosticLocation, HealingIncidentReport, IncidentKind, NativeSelfHealingDaemon,
+    generate_unified_diff, NativeSelfHealingDaemon,
     RamCowOverlaySandbox, VerificationResult,
 };
 use crate::pgo_feedback_loop::{
@@ -950,7 +949,7 @@ impl AutonomousMcpSelfHealingLoop {
         // 2. Fallback: Parse human-readable Rustc stderr output
         let mut pending: Option<ParsedDiagnostic> = None;
 
-        let mut flush_pending = |pending: &mut Option<ParsedDiagnostic>, out: &mut Vec<ParsedDiagnostic>| {
+        let flush_pending = |pending: &mut Option<ParsedDiagnostic>, out: &mut Vec<ParsedDiagnostic>| {
             if let Some(mut diag) = pending.take() {
                 diag.suggested_fix = Self::suggest_rust_fix(diag.error_code.as_deref(), &diag.message);
                 out.push(diag);

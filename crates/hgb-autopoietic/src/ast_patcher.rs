@@ -10,7 +10,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use quote::ToTokens;
 use serde::{Deserialize, Serialize};
-use syn::visit::Visit;
 use syn::{Item, ItemFn, ReturnType, Visibility};
 
 use hgb_core::error::{HgbError, Result};
@@ -422,7 +421,7 @@ impl AstPatcher {
     }
 
     pub fn audit_codebase_dag(
-        workspace_root: &Path,
+        _workspace_root: &Path,
         crate_dependencies: &HashMap<String, Vec<String>>,
     ) -> Result<()> {
         let mut visited = HashSet::new();

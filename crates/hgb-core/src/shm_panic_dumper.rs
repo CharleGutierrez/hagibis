@@ -22,7 +22,7 @@ use std::time::SystemTime;
 use memmap2::MmapMut;
 use serde::{Deserialize, Serialize};
 
-use crate::{HgbError, Result};
+use crate::Result;
 
 /// Magic identifier for Hagibis Panic Dump ("HGBPANIC")
 pub const SHM_PANIC_MAGIC: u64 = 0x48474250414E4943;
