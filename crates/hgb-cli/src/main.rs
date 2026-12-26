@@ -4388,11 +4388,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                             println!("{}", "═══════════════════════════════════════════════════════════════".green());
                         }
                         Err(e) => {
-                            return Err(anyhow::anyhow!(
+                            return Err(format!(
                                 "Enterprise license verification failed (refusing to write {}): {}",
                                 lic_path.display(),
                                 e
-                            ));
+                            ).into());
                         }
                     }
                     Ok(())
