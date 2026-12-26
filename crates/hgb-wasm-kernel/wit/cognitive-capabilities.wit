@@ -1,0 +1,75 @@
+package hagibis:cognitive-capabilities@0.1.0;
+
+/// Unified typed multimodal capability interfaces for the Hagibis Cognitive OS.
+/// Every modality executes behind explicit capability tokens, path jails, and SSRF firewalls.
+
+interface types {
+    enum modality {
+        code-exec,
+        shell-sandbox,
+        gui-browser,
+        vision-perception,
+        audio-voice,
+        document-io,
+        external-api,
+        iot-sensor,
+    }
+
+    record capability-receipt {
+        modality: modality,
+        ok: bool,
+        payload-json: string,
+        audit-digest: string,
+    }
+}
+
+interface code-exec {
+    use types.{capability-receipt};
+    execute-wasm: func(module-id: string, args-json: string) -> result<capability-receipt, string>;
+}
+
+interface shell-sandbox {
+    use types.{capability-receipt};
+    run-restricted: func(command: string, timeout-ms: u64) -> result<capability-receipt, string>;
+}
+
+interface gui-browser {
+    use types.{capability-receipt};
+    dispatch-ui-action: func(action-kind: string, selector: string, value: string) -> result<capability-receipt, string>;
+}
+
+interface vision-perception {
+    use types.{capability-receipt};
+    inspect-frame: func(frame-ref: string, prompt: string) -> result<capability-receipt, string>;
+}
+
+interface audio-voice {
+    use types.{capability-receipt};
+    transcribe-or-speak: func(mode: string, payload-ref: string) -> result<capability-receipt, string>;
+}
+
+interface document-io {
+    use types.{capability-receipt};
+    read-or-write-doc: func(mode: string, jailed-path: string, content: string) -> result<capability-receipt, string>;
+}
+
+interface external-api {
+    use types.{capability-receipt};
+    invoke-endpoint: func(url: string, method: string, body-json: string) -> result<capability-receipt, string>;
+}
+
+interface iot-sensor {
+    use types.{capability-receipt};
+    read-sensor: func(sensor-id: string) -> result<capability-receipt, string>;
+}
+
+world cognitive-capability-host {
+    export code-exec;
+    export shell-sandbox;
+    export gui-browser;
+    export vision-perception;
+    export audio-voice;
+    export document-io;
+    export external-api;
+    export iot-sensor;
+}

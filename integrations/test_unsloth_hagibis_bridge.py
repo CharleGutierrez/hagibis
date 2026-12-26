@@ -317,9 +317,68 @@ class TestUnslothHagibisBridge(unittest.TestCase):
                         "llama3",
                         daemon_url="https://example.com:8085",
                     )
+
+                # Promotion gate rejection blocks hot-swap before network call
+                from integrations.cognitive_eval_gate import PromotionGateReport
+
+                blocked_gate = PromotionGateReport(
+                    approved=False,
+                    suite_manifest_sha256="abc",
+                    overall_score=0.5,
+                    domain_scores={"safety_policy_compliance": 0.0},
+                    regressed_domains=["safety_policy_compliance"],
+                    reasons=["safety regression"],
+                )
+                with self.assertRaises(SandboxSecurityError):
+                    deploy_verified_adapter_to_hagibis(
+                        adapter,
+                        "unsloth_test_lora",
+                        "llama3",
+                        daemon_url=base_url,
+                        promotion_gate_report=blocked_gate,
+                    )
+
+                # Remote mesh GPU offload plan selected when no local CUDA GPU
+                gov = UnslothGovernorPolicy()
+                mesh_plan = gov.evaluate_training_plan(
+                    HostTelemetrySnapshot(cpu_temp_c=52.0, avail_ram_mb=3200, ac_connected=True, has_cuda_gpu=False),
+                    remote_mesh_peer="gpu-peer-1.mesh",
+                )
+                self.assertTrue(mesh_plan.admitted)
+                self.assertEqual(mesh_plan.mode, "remote_mesh_gpu")
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_replay_buffer_mixes_history_into_sft_dataset(self) -> None:
+        from integrations.cognitive_eval_gate import StratifiedReplayBuffer
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            replay_path = td_path / "replay.jsonl"
+            buf = StratifiedReplayBuffer(replay_path)
+            buf.add_records(
+                [
+                    {
+                        "id": "hist-safe-1",
+                        "domain": "safety_policy_compliance",
+                        "source": "safety_policy_compliance",
+                        "messages": [
+                            {"role": "user", "content": "check jail"},
+                            {"role": "assistant", "content": "deny ../etc/passwd"},
+                        ],
+                    }
+                ]
+            )
+            buf.save()
+
+            cb = Path(__file__).resolve().parents[1] / "docs" / "training" / "01_FAILURE_CASEBOOK.md"
+            builder = UnslothDatasetBuilder()
+            sft_path, _dpo_path, sft_cnt, _dpo_cnt = builder.build_jsonl_datasets(
+                cb, td_path / "out", replay_buffer_path=replay_path, replay_ratio=0.33
+            )
+            self.assertGreater(sft_cnt, 6)
+            self.assertIn("hist-safe-1", sft_path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

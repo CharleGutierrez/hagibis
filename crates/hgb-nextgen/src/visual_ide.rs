@@ -438,6 +438,8 @@ pub struct VisualIdeServer {
     pub otel_trace_store: Arc<crate::otel_exporter::OtelTraceStore>,
     pub dynatune: Arc<hgb_core::dynatune_bridge::DynatuneBridge>,
     pub ebpf_policy: Arc<tokio::sync::RwLock<hgb_core::ebpf_syscall_sandbox::EbpfSyscallPolicy>>,
+    pub alignment_gate: Arc<hgb_core::sovereign_alignment_gate::SovereignAlignmentGate>,
+    pub cognitive_eval_suite_hash: String,
 }
 
 #[derive(Serialize)]
@@ -866,6 +868,16 @@ impl VisualIdeServer {
         let ebpf_policy = Arc::new(tokio::sync::RwLock::new(
             hgb_core::ebpf_syscall_sandbox::EbpfSyscallPolicy::strict(),
         ));
+        let cog_jail = hgb_core::path_jail::PathJail::new(&workspace_root)
+            .unwrap_or_else(|_| hgb_core::path_jail::PathJail::new(".").expect("path jail"));
+        let alignment_gate = Arc::new(hgb_core::sovereign_alignment_gate::SovereignAlignmentGate::new(
+            hgb_core::sovereign_alignment_gate::CapabilityBudget::default(),
+            cog_jail,
+            Vec::new(),
+        ));
+        let cognitive_eval_suite_hash =
+            hgb_core::cognitive_eval_harness::LockedBenchmarkSuite::default_v1_suite()
+                .manifest_blake3;
         let control_handler = Arc::new(VisualIdeCockpitControlHandler {
             workspace_root: workspace_root.clone(),
             ebpf_policy: ebpf_policy.clone(),
@@ -900,6 +912,8 @@ impl VisualIdeServer {
             otel_trace_store,
             dynatune,
             ebpf_policy,
+            alignment_gate,
+            cognitive_eval_suite_hash,
         }
     }
 
@@ -1076,6 +1090,9 @@ impl VisualIdeServer {
             .route("/api/agent/stream", post(Self::handle_agent_stream))
             .route("/api/memory/lancedb/query", get(Self::handle_memory_lancedb_query))
             .route("/api/memory/immunity", get(Self::handle_memory_immunity))
+            // General Autonomous Cognitive OS (Steps 1, 3, 7): locked eval status, audit chain & kill-switch
+            .route("/api/cognitive/status", get(Self::handle_cognitive_status))
+            .route("/api/cognitive/kill_switch", post(Self::handle_cognitive_kill_switch))
             .layer(axum::middleware::from_fn_with_state(
                 self.clone(),
                 Self::auth_middleware,
@@ -7711,6 +7728,70 @@ finally:
             .unwrap_or_else(|_| (StatusCode::OK, "").into_response())
     }
 
+    async fn handle_cognitive_status(
+        State(state): State<Arc<Self>>,
+    ) -> impl IntoResponse {
+        let hw = state.dynatune.read_complete_hardware_telemetry();
+        let (avail_mb, _total_mb) = read_host_ram_mb();
+        let thermal_c = if hw.cpu_pkg_temp_c > 0.0 { hw.cpu_pkg_temp_c } else { 45.0 };
+        let effective_avail = if hw.memory_available_mb > 0 { hw.memory_available_mb } else { avail_mb };
+        let budget_decision = hgb_core::system2_planner::TestTimeComputeBudget::default()
+            .scale_for_difficulty(0.5, 0.5, thermal_c, effective_avail);
+        let align_snap = state.alignment_gate.status_snapshot(12);
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "suite_manifest_blake3": state.cognitive_eval_suite_hash,
+                "alignment": align_snap,
+                "system2_budget": {
+                    "allowed": budget_decision.allowed,
+                    "reason": budget_decision.reason,
+                    "max_nodes": budget_decision.effective_budget.max_nodes,
+                    "max_depth": budget_decision.effective_budget.max_depth,
+                    "thermal_c": thermal_c,
+                    "avail_ram_mb": effective_avail,
+                },
+            })),
+        )
+            .into_response()
+    }
+
+    async fn handle_cognitive_kill_switch(
+        State(state): State<Arc<Self>>,
+        Json(payload): Json<serde_json::Value>,
+    ) -> impl IntoResponse {
+        let engaged = payload.get("engaged").and_then(|v| v.as_bool()).unwrap_or(true);
+        let reason = payload
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("operator toggled kill switch via cockpit");
+        let trigger_rollback = payload
+            .get("trigger_rollback")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        state.alignment_gate.set_kill_switch(engaged, reason);
+        let latest_checkpoint = if trigger_rollback {
+            get_checkpoint_mgr()
+                .lock()
+                .ok()
+                .and_then(|mgr| mgr.get_checkpoints().first().map(|c| c.checkpoint_id.clone()))
+        } else {
+            None
+        };
+        let snap = state.alignment_gate.status_snapshot(8);
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "kill_switch_engaged": snap.kill_switch_engaged,
+                "chain_valid": snap.chain_valid,
+                "latest_audit_hash": snap.latest_audit_hash,
+                "rollback_checkpoint_available": latest_checkpoint,
+            })),
+        )
+            .into_response()
+    }
+
     async fn handle_memory_lancedb_query(
         State(state): State<Arc<Self>>,
         Query(params): Query<HashMap<String, String>>,
@@ -8955,5 +9036,60 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let got = std::fs::read_to_string(&cf).unwrap();
         assert_eq!(got, "line1\n||||||| divider\n================\nline2_survives\n");
+    }
+
+    #[tokio::test]
+    async fn test_cognitive_routes_auth_and_kill_switch() {
+        let ws = tempfile::tempdir().unwrap();
+        let server = Arc::new(
+            VisualIdeServer::new(4173, ws.path().to_path_buf())
+                .with_auth_token(Some("cog-secret-token".into())),
+        );
+        let app = server.clone().router();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // Unauthenticated GET /api/cognitive/status must return 401
+        let unauth_resp = client
+            .get(format!("{base}/api/cognitive/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated GET /api/cognitive/status succeeds with suite hash + valid chain
+        let ok_resp = client
+            .get(format!("{base}/api/cognitive/status"))
+            .header("Authorization", "Bearer cog-secret-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let body: serde_json::Value = ok_resp.json().await.unwrap();
+        assert!(body["alignment"]["chain_valid"].as_bool().unwrap());
+        assert!(!body["suite_manifest_blake3"].as_str().unwrap().is_empty());
+
+        // Authenticated POST /api/cognitive/kill_switch engages and preserves audit chain
+        let ks_resp = client
+            .post(format!("{base}/api/cognitive/kill_switch"))
+            .header("Authorization", "Bearer cog-secret-token")
+            .json(&serde_json::json!({
+                "engaged": true,
+                "reason": "test halt",
+                "trigger_rollback": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ks_resp.status(), StatusCode::OK);
+        let ks_body: serde_json::Value = ks_resp.json().await.unwrap();
+        assert_eq!(ks_body["kill_switch_engaged"], true);
+        assert_eq!(ks_body["chain_valid"], true);
+        task.abort();
     }
 }

@@ -2523,3 +2523,9 @@ pub mod ffi_safety;
 pub use ffi_safety::{
     catch_ffi_panic, write_ffi_error_message, HgbFfiError, HgbFfiStatus, HGB_FFI_ERR_MSG_CAP,
 };
+
+// General Autonomous Cognitive OS (Steps 1, 3, 5, 7)
+pub mod cognitive_eval_harness;
+pub mod system2_planner;
+pub mod metacognition;
+pub mod sovereign_alignment_gate;

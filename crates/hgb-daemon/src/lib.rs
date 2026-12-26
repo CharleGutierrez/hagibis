@@ -1088,3 +1088,6 @@ pub use purple_team_security::{
     PurpleTeamSecurityController, PurpleTeamSecurityStatus, SecurityAnomalyEvaluationReceipt,
     SecurityAnomalyEvaluationRequest, SecurityIncidentRecord,
 };
+
+// General Autonomous Cognitive OS (Step 2b)
+pub mod memory_consolidation_worker;

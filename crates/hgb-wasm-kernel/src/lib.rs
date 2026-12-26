@@ -141,6 +141,9 @@ pub use erp_connector_sandbox::{
     ErpWasmConnectorSandbox, ErpWasmExecutionReport, ErpWitSchemaReport, ERP_CONNECTORS_WIT_SOURCE,
 };
 
+// General Autonomous Cognitive OS (Step 6a)
+pub mod cognitive_capability_host;
+
 /// Tool input/output manifest exported by the WASM guest
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PluginManifest {

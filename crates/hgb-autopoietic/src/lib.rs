@@ -22,6 +22,7 @@ pub mod pq_dilithium;
 pub mod zk_semantic_equivalence;
 pub mod state_transition_provenance;
 pub mod agentic_tool_loop;
+pub mod cognitive_skill_pipeline;
 
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -447,6 +447,46 @@ impl EvalDrivenGate {
         (passed, errors)
     }
 
+    /// Evaluate a speculative patch and record a tamper-evident canonical trajectory into `TrajectoryLedger`.
+    pub fn evaluate_and_record_trajectory(
+        &self,
+        spec: &EvalSpec,
+        ledger: &hgb_core::cognitive_eval_harness::TrajectoryLedger,
+        domain: hgb_core::cognitive_eval_harness::EvalDomain,
+    ) -> Result<EvalVerdict> {
+        let verdict = self.evaluate(spec)?;
+        let (ok, score, obs) = match &verdict {
+            EvalVerdict::Approved { score, metrics } => (
+                true,
+                *score,
+                serde_json::json!({ "approved": true, "duration_ms": metrics.duration_ms, "tests_passed": metrics.tests_passed }).to_string(),
+            ),
+            EvalVerdict::Rejected { errors, .. } => (
+                false,
+                0.0,
+                serde_json::json!({ "approved": false, "errors": errors }).to_string(),
+            ),
+        };
+        let rec = hgb_core::cognitive_eval_harness::CanonicalTrajectoryRecord::new(
+            format!("eval:{}", uuid::Uuid::new_v4()),
+            "eval_driven_gate",
+            spec.target_file.to_string_lossy().into_owned(),
+            domain,
+            serde_json::json!({ "target_file": spec.target_file }).to_string(),
+            "Verify proposed patch satisfies deterministic assertions and Rust AST syntax",
+            vec!["stage_overlay".into(), "check_assertions".into(), "verify_ast_syntax".into()],
+            serde_json::json!({ "content_bytes": spec.proposed_content.len() }).to_string(),
+            obs,
+            ok,
+            score,
+            0,
+            0.0,
+            0.0,
+        );
+        ledger.record_trajectory(&rec)?;
+        Ok(verdict)
+    }
+
     /// Perform fast syntax check based on file extension
     fn verify_syntax(&self, file_path: &Path, content: &str) -> (bool, Option<String>) {
         let ext = file_path.extension().and_then(|s| s.to_str()).unwrap_or("");
@@ -493,7 +533,10 @@ impl EvalDrivenGate {
                 } else if bracket_depth != 0 {
                     (false, Some(format!("Unbalanced square brackets in Rust code (depth: {})", bracket_depth)))
                 } else {
-                    (true, None)
+                    match hgb_core::cognitive_eval_harness::validate_rust_syntax(content) {
+                        Ok(()) => (true, None),
+                        Err(e) => (false, Some(format!("Invalid Rust AST syntax: {}", e))),
+                    }
                 }
             }
             _ => (true, None),

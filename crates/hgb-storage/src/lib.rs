@@ -790,6 +790,9 @@ pub use local_overlay_resilience::{
     ReadSource, WriteCommitMode,
 };
 
+// General Autonomous Cognitive OS (Step 2)
+pub mod causal_world_model;
+
 
 
 

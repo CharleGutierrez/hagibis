@@ -43,6 +43,10 @@ from integrations.unified_sandbox_policy import (  # noqa: E402
     load_unified_policy,
     verify_cross_runtime_parity,
 )
+from integrations.cognitive_eval_gate import (  # noqa: E402
+    PromotionGateReport,
+    StratifiedReplayBuffer,
+)
 
 GGUF_MAGIC = b"GGUF"
 UNSLOTH_EXPORT_MANIFEST_NAME = "unsloth_export_manifest.json"
@@ -294,8 +298,15 @@ def deploy_verified_adapter_to_hagibis(
     ollama_url: Optional[str] = None,
     gatekeeper_token: str = "",
     repo_root: Path = _REPO_ROOT,
+    promotion_gate_report: Optional[PromotionGateReport] = None,
+    post_swap_health_ok: bool = True,
 ) -> Dict[str, Any]:
     """Validates unified_sandbox_policy.toml and deploys verified LoRA weights atomically."""
+    if promotion_gate_report is not None and not promotion_gate_report.approved:
+        raise SandboxSecurityError(
+            "Promotion gate rejected adapter deployment: "
+            + "; ".join(promotion_gate_report.reasons)
+        )
     _verify_policy_allows_hotswap(repo_root)
     clean_daemon_url = _assert_loopback_policy_url(daemon_url, "daemon")
 
@@ -332,6 +343,21 @@ def deploy_verified_adapter_to_hagibis(
     )
     with urllib.request.urlopen(req, timeout=10) as resp:
         daemon_result = json.loads(resp.read().decode("utf-8"))
+
+    auto_rollback: Optional[Dict[str, Any]] = None
+    if not post_swap_health_ok:
+        auto_rollback = rollback_model_weights_in_daemon(
+            daemon_url=clean_daemon_url,
+            gatekeeper_token=gatekeeper_token,
+        )
+        return {
+            "daemon": daemon_result,
+            "ollama": None,
+            "auto_rollback": auto_rollback,
+            "rolled_back": True,
+            "blake3_hex": artifact.blake3_hex,
+            "sha256_hex": artifact.sha256_hex,
+        }
 
     ollama_result: Optional[Dict[str, Any]] = None
     if ollama_url:
@@ -608,6 +634,8 @@ class UnslothDatasetBuilder:
         otel_source_jsonl: Optional[Path] = None,
         otel_cursor_path: Optional[Path] = None,
         mesh_failure_snapshots: Optional[Sequence[Mapping[str, Any]]] = None,
+        replay_buffer_path: Optional[Path] = None,
+        replay_ratio: float = 0.30,
     ) -> Tuple[Path, Path, int, int]:
         if output_dir.is_symlink():
             raise SandboxSecurityError(f"Refusing symlinked dataset directory: {output_dir}")
@@ -651,6 +679,23 @@ class UnslothDatasetBuilder:
                         "rejected": symptom,
                     }
                 )
+
+        if replay_buffer_path is not None and sft_records:
+            buf = StratifiedReplayBuffer(replay_buffer_path)
+            sft_records = buf.mix_with_replay(sft_records, replay_ratio=replay_ratio)
+            buf.add_records(
+                [
+                    {
+                        "id": r.get("id", ""),
+                        "domain": r.get("source", "general"),
+                        "source": r.get("source", "general"),
+                        "messages": r.get("messages", []),
+                    }
+                    for r in sft_records
+                    if isinstance(r, dict)
+                ]
+            )
+            buf.save(replay_buffer_path)
 
         sft_path = output_dir / "unsloth_sft_chatml.jsonl"
         dpo_path = output_dir / "unsloth_dpo_pairs.jsonl"
@@ -741,6 +786,7 @@ class UnslothGovernorPolicy:
         *,
         thermal_pause_c: float = DEFAULT_THERMAL_PAUSE_C,
         min_avail_ram_mb: int = DEFAULT_MIN_AVAIL_RAM_MB,
+        remote_mesh_peer: Optional[str] = None,
     ) -> UnslothTrainingPlan:
         policy = load_unified_policy(self.repo_root / "deploy" / "policy" / "unified_sandbox_policy.toml")
         wasm_limit = int(policy.get("memory", {}).get("wasm_max_linear_memory_bytes", 268_435_456))
@@ -826,6 +872,23 @@ class UnslothGovernorPolicy:
                 ebpf_enforce_mode=ebpf_mode,
                 wasm_linear_mem_limit_bytes=wasm_limit,
                 reason=f"CUDA 4-bit QLoRA admitted (quant={quant_method})",
+                env_overrides=env_overrides,
+            )
+
+        if remote_mesh_peer and (not snapshot.has_cuda_gpu or snapshot.avail_ram_mb < DEFAULT_FULL_PRECISION_RAM_MB):
+            return UnslothTrainingPlan(
+                admitted=True,
+                mode="remote_mesh_gpu",
+                quant_method=quant_method,
+                lora_r=16,
+                lora_alpha=32,
+                max_seq_len=2048,
+                batch_size=2,
+                grad_accum=4,
+                governor_profile="balanced",
+                ebpf_enforce_mode=ebpf_mode,
+                wasm_linear_mem_limit_bytes=wasm_limit,
+                reason=f"Offloading LoRA replay training to remote mesh GPU peer: {remote_mesh_peer}",
                 env_overrides=env_overrides,
             )
 

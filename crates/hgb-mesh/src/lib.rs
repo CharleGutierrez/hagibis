@@ -206,6 +206,9 @@ pub use external_skill_router::{
     SkillSandboxPolicy, DEFAULT_EXT4_STAGING_ROOT, EXTERNAL_SKILL_SCHEMA_VERSION,
 };
 
+// General Autonomous Cognitive OS (Step 6c)
+pub mod cognitive_offload;
+
 #[cfg(test)]
 mod tests {
     use super::*;

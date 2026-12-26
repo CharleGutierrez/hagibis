@@ -2066,6 +2066,20 @@
                         </div>
                     </div>
 
+                    <div class="cockpit-card" id="cockpit-panel-cognitive-os">
+                        <div class="cockpit-card-title">
+                            <span>Cognitive OS Safety, Eval Lock &amp; Causal Audit</span>
+                            <span id="cog-audit-badge" style="color:#4ade80;">CHAIN OK</span>
+                        </div>
+                        <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; font-size:11px; font-family:monospace;">
+                            <span>Eval Lock: <strong id="cog-suite-hash">--</strong></span>
+                            <span>System-2 Budget: <strong id="cog-s2-budget">--</strong></span>
+                            <span>Kill-Switch: <strong id="cog-ks-state">RELEASED</strong></span>
+                            <button type="button" id="cog-ks-toggle-btn" class="btn btn-sm" style="margin-left:auto; background:#7f1d1d; color:#fecaca;" onclick="toggleCognitiveKillSwitch()">Engage Kill-Switch</button>
+                            <button type="button" class="btn btn-sm" onclick="refreshCognitiveStatus()">Refresh</button>
+                        </div>
+                    </div>
+
                     <div class="cockpit-card">
                         <div class="cockpit-card-title"><span>Control Acknowledgments &amp; Autonomous Thought Chain</span></div>
                         <div id="cockpit-ack-log" class="cockpit-log">Awaiting telemetry stream on /ws/telemetry...</div>
@@ -3583,6 +3597,8 @@
                 'memory_immunity': ['/api/memory/immunity', 'GET'],
                 'cockpit_drills': ['/api/cockpit/drills', 'GET'],
                 'ws_ticket': ['/api/auth/ws_ticket', 'POST', {}],
+                'get_cognitive_status': ['/api/cognitive/status', 'GET'],
+                'toggle_cognitive_kill_switch': ['/api/cognitive/kill_switch', 'POST', args],
             };
             const config = routeMap[cmd];
             if (!config) throw new Error('Unknown command: ' + cmd);
@@ -11873,7 +11889,51 @@ sim_out = execute_scenario(scenario_name)
             }
         }
         window.addEventListener('online', () => {
-            pollServerHealth();
+            async function refreshCognitiveStatus() {
+            if (document.hidden) return;
+            try {
+                const data = await apiInvoke('get_cognitive_status', {});
+                const hashEl = document.getElementById('cog-suite-hash');
+                const badgeEl = document.getElementById('cog-audit-badge');
+                const budgetEl = document.getElementById('cog-s2-budget');
+                const ksEl = document.getElementById('cog-ks-state');
+                const btnEl = document.getElementById('cog-ks-toggle-btn');
+                if (hashEl && data.suite_manifest_blake3) {
+                    hashEl.textContent = String(data.suite_manifest_blake3).slice(0, 12);
+                }
+                const chainValid = Boolean(data.alignment && data.alignment.chain_valid);
+                if (badgeEl) {
+                    badgeEl.textContent = chainValid ? 'CHAIN OK' : 'CHAIN TAMPERED';
+                    badgeEl.style.color = chainValid ? '#4ade80' : '#f87171';
+                }
+                if (budgetEl && data.system2_budget) {
+                    const b = data.system2_budget;
+                    budgetEl.textContent = b.allowed ? `${b.max_nodes}n/${b.max_depth}d` : 'PAUSED';
+                }
+                const engaged = Boolean(data.alignment && data.alignment.kill_switch_engaged);
+                window.__hgbCogKillSwitch = engaged;
+                if (ksEl) ksEl.textContent = engaged ? 'ENGAGED' : 'RELEASED';
+                if (btnEl) btnEl.textContent = engaged ? 'Release Kill-Switch' : 'Engage Kill-Switch';
+            } catch (_e) {
+                // ignore when cockpit is disconnected
+            }
+        }
+
+        async function toggleCognitiveKillSwitch() {
+            const nextState = !Boolean(window.__hgbCogKillSwitch);
+            try {
+                await apiInvoke('toggle_cognitive_kill_switch', {
+                    engaged: nextState,
+                    reason: nextState ? 'operator kill-switch engaged via cockpit' : 'operator released kill-switch',
+                    trigger_rollback: nextState,
+                });
+                await refreshCognitiveStatus();
+            } catch (e) {
+                console.warn('Kill-switch toggle failed:', e);
+            }
+        }
+
+        pollServerHealth();
             if (typeof flushOfflineDrafts === 'function') flushOfflineDrafts();
         });
         window.addEventListener('offline', () => {
@@ -11965,6 +12025,50 @@ sim_out = execute_scenario(scenario_name)
 
         function hgbPrompt(message, defaultValue = '', opts = {}) {
             return showHgbDialog({ ...opts, message, defaultValue, isPrompt: true });
+        }
+
+        async function refreshCognitiveStatus() {
+            if (document.hidden) return;
+            try {
+                const data = await apiInvoke('get_cognitive_status', {});
+                const hashEl = document.getElementById('cog-suite-hash');
+                const badgeEl = document.getElementById('cog-audit-badge');
+                const budgetEl = document.getElementById('cog-s2-budget');
+                const ksEl = document.getElementById('cog-ks-state');
+                const btnEl = document.getElementById('cog-ks-toggle-btn');
+                if (hashEl && data.suite_manifest_blake3) {
+                    hashEl.textContent = String(data.suite_manifest_blake3).slice(0, 12);
+                }
+                const chainValid = Boolean(data.alignment && data.alignment.chain_valid);
+                if (badgeEl) {
+                    badgeEl.textContent = chainValid ? 'CHAIN OK' : 'CHAIN TAMPERED';
+                    badgeEl.style.color = chainValid ? '#4ade80' : '#f87171';
+                }
+                if (budgetEl && data.system2_budget) {
+                    const b = data.system2_budget;
+                    budgetEl.textContent = b.allowed ? `${b.max_nodes}n/${b.max_depth}d` : 'PAUSED';
+                }
+                const engaged = Boolean(data.alignment && data.alignment.kill_switch_engaged);
+                window.__hgbCogKillSwitch = engaged;
+                if (ksEl) ksEl.textContent = engaged ? 'ENGAGED' : 'RELEASED';
+                if (btnEl) btnEl.textContent = engaged ? 'Release Kill-Switch' : 'Engage Kill-Switch';
+            } catch (_e) {
+                // ignore when cockpit is disconnected
+            }
+        }
+
+        async function toggleCognitiveKillSwitch() {
+            const nextState = !Boolean(window.__hgbCogKillSwitch);
+            try {
+                await apiInvoke('toggle_cognitive_kill_switch', {
+                    engaged: nextState,
+                    reason: nextState ? 'operator kill-switch engaged via cockpit' : 'operator released kill-switch',
+                    trigger_rollback: nextState,
+                });
+                await refreshCognitiveStatus();
+            } catch (e) {
+                console.warn('Kill-switch toggle failed:', e);
+            }
         }
 
         pollServerHealth();
