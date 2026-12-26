@@ -65,6 +65,50 @@ pub enum ToolSubcommand {
 }
 
 #[derive(Subcommand, Debug, Clone)]
+pub enum ApexSubcommand {
+    /// Show active Sovereign Apex Governance policy, directive BLAKE3 & truthful host ExecutionMode summary
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compile an Apex-governed payload with enterprise headers and untrusted-input isolation
+    Compile {
+        task: String,
+        #[arg(long)]
+        untrusted_input: Option<String>,
+        #[arg(long)]
+        tenant_id: Option<String>,
+        #[arg(long)]
+        correlation_id: Option<String>,
+        #[arg(long, default_value = "office365")]
+        bus_source: String,
+        #[arg(long)]
+        schema_id: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate subordinate node output for determinism, context integrity, WASM-outbox JSON & exceptions
+    Validate {
+        #[arg(long)]
+        output: Option<String>,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        tenant_id: Option<String>,
+        #[arg(long)]
+        correlation_id: Option<String>,
+        #[arg(long)]
+        bus_source: Option<String>,
+        #[arg(long)]
+        schema_id: Option<String>,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        require_wasm_outbox: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
 pub enum EvalSubcommand {
     /// Run the locked BLAKE3 multi-domain benchmark harness
     Run {
@@ -1811,6 +1855,13 @@ pub(crate) enum Commands {
     /// 1-Click IDE Onboarding & MCP Configuration (Cursor, VS Code, Windsurf)
     #[command(alias = "ide-setup")]
     Setup(setup_ide::SetupArgs),
+
+    /// Sovereign Apex Governance policy status, compiler & subordinate output validator
+    #[command(alias = "apex-gov")]
+    Apex {
+        #[command(subcommand)]
+        action: ApexSubcommand,
+    },
 
     /// Locked multi-domain Cognitive OS evaluation harness & promotion gate
     Eval {

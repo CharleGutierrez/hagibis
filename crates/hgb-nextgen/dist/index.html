@@ -2090,6 +2090,33 @@
                         <div id="cog-capabilities-badges" style="margin-top:6px; display:flex; flex-wrap:wrap; gap:6px; font-size:10px; font-family:monospace;"></div>
                     </div>
 
+                    <div class="cockpit-card" id="cockpit-panel-apex-governance">
+                        <div class="cockpit-card-title">
+                            <span>Sovereign Apex Governance &amp; Enterprise Context</span>
+                            <span id="apex-gov-badge" style="color:#94a3b8;">READY</span>
+                        </div>
+                        <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; font-size:11px; font-family:monospace;">
+                            <span>Directive: <strong id="apex-directive-hash">--</strong></span>
+                            <span>Modes: <strong id="apex-mode-summary">--</strong></span>
+                            <span>Exceptions: <strong id="apex-exception-count">0</strong></span>
+                            <button type="button" class="btn btn-sm" style="margin-left:auto;" onclick="refreshApexGovernanceStatus()">Status</button>
+                            <button type="button" class="btn btn-sm" onclick="runApexCompileTest()">Compile Test</button>
+                            <button type="button" class="btn btn-sm" onclick="runApexValidateTest()">Validate Outbox</button>
+                        </div>
+                        <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; font-size:11px;">
+                            <input id="apex-tenant-input" type="text" class="settings-input" style="width:120px;" value="acme-erp" aria-label="Tenant ID">
+                            <input id="apex-corr-input" type="text" class="settings-input" style="width:110px;" value="corr-001" aria-label="Correlation ID">
+                            <select id="apex-bus-select" class="settings-input" style="width:120px;" aria-label="Bus Source">
+                                <option value="erp">erp</option>
+                                <option value="office365">office365</option>
+                                <option value="oracle_apex">oracle_apex</option>
+                                <option value="wasm_outbox">wasm_outbox</option>
+                            </select>
+                            <input id="apex-output-input" type="text" class="settings-input" style="flex:1; min-width:180px;" value='{"status":"ok","trace_id":"corr-001","correlation_id":"corr-001","tenant_id":"acme-erp"}' aria-label="Node Output">
+                        </div>
+                        <div id="apex-gov-result" style="margin-top:6px; font-size:11px; font-family:monospace; color:#cbd5e1;">Click Status, Compile Test, or Validate Outbox to verify Apex governance.</div>
+                    </div>
+
                     <div id="hitl-approval-modal" style="display:none; position:fixed; inset:0; background:rgba(2,6,23,0.78); z-index:9999; align-items:center; justify-content:center;">
                         <div style="background:#0f172a; border:1px solid #334155; border-radius:8px; padding:16px; width:min(520px, 92vw); font-family:monospace; font-size:12px; color:#e2e8f0;">
                             <div style="font-weight:700; margin-bottom:8px; color:#fbbf24;">Cryptographic HITL Approval Required</div>
@@ -3647,6 +3674,9 @@
                 'cognitive_telemetry_v2': ['/api/cognitive/telemetry_v2', 'GET'],
                 'cognitive_mesh_peers': ['/api/cognitive/mesh/peers', 'GET'],
                 'cognitive_flight_recorder': ['/api/cognitive/flight_recorder', 'GET'],
+                'apex_governance_status': ['/api/cognitive/apex_governance', 'GET'],
+                'apex_governance_compile': ['/api/cognitive/apex_governance/compile', 'POST', args],
+                'apex_governance_validate': ['/api/cognitive/apex_governance/validate', 'POST', args],
             };
             const config = routeMap[cmd];
             if (!config) throw new Error('Unknown command: ' + cmd);
@@ -12125,6 +12155,7 @@ sim_out = execute_scenario(scenario_name)
                 if (ksEl) ksEl.textContent = engaged ? 'ENGAGED' : 'RELEASED';
                 if (btnEl) btnEl.textContent = engaged ? 'Release Kill-Switch' : 'Engage Kill-Switch';
                 await refreshCognitiveCapabilities();
+                await refreshApexGovernanceStatus();
             } catch (_e) {
                 // ignore when cockpit is disconnected
             }
@@ -12241,6 +12272,62 @@ sim_out = execute_scenario(scenario_name)
                 if (typeof toast !== 'undefined' && toast.error) {
                     toast.error('Kill-switch toggle failed: ' + (e.message || e));
                 }
+            }
+        }
+
+        async function refreshApexGovernanceStatus() {
+            try {
+                const data = await apiInvoke('apex_governance_status', {});
+                const bEl = document.getElementById('apex-gov-badge');
+                const hEl = document.getElementById('apex-directive-hash');
+                const mEl = document.getElementById('apex-mode-summary');
+                const eEl = document.getElementById('apex-exception-count');
+                if (bEl) {
+                    bEl.textContent = data.enabled ? 'APEX ACTIVE' : 'DISABLED';
+                    bEl.style.color = data.enabled ? '#4ade80' : '#fbbf24';
+                }
+                if (hEl && data.directive_blake3) hEl.textContent = String(data.directive_blake3).slice(0, 12);
+                if (mEl && data.execution_mode_summary) {
+                    const s = data.execution_mode_summary;
+                    mEl.textContent = `K:${s.real_kernel} L:${s.real_local} F:${s.simulated_fallback}`;
+                }
+                if (eEl) eEl.textContent = String(data.exception_count || 0);
+            } catch (_e) {
+                // ignore offline
+            }
+        }
+
+        async function runApexCompileTest() {
+            const outEl = document.getElementById('apex-gov-result');
+            const tenant = (document.getElementById('apex-tenant-input')?.value || 'acme-erp').trim();
+            const corr = (document.getElementById('apex-corr-input')?.value || 'corr-001').trim();
+            const bus = document.getElementById('apex-bus-select')?.value || 'erp';
+            try {
+                const res = await apiInvoke('apex_governance_compile', {
+                    task_directive: 'process enterprise payload deterministically',
+                    enterprise_context: { tenant_id: tenant, correlation_id: corr, bus_source: bus, schema_id: '1.0' },
+                });
+                if (outEl) outEl.textContent = `Compiled OK: env=${String(res.envelope_blake3 || '').slice(0, 12)} | nonce=${res.boundary_tag} | neutralized=${res.neutralized_count}`;
+            } catch (e) {
+                if (outEl) outEl.textContent = 'Compile failed: ' + (e.message || e);
+            }
+        }
+
+        async function runApexValidateTest() {
+            const outEl = document.getElementById('apex-gov-result');
+            const tenant = (document.getElementById('apex-tenant-input')?.value || 'acme-erp').trim();
+            const corr = (document.getElementById('apex-corr-input')?.value || 'corr-001').trim();
+            const bus = document.getElementById('apex-bus-select')?.value || 'erp';
+            const output = document.getElementById('apex-output-input')?.value || '';
+            try {
+                const res = await apiInvoke('apex_governance_validate', {
+                    output,
+                    expected_context: { tenant_id: tenant, correlation_id: corr, bus_source: bus },
+                });
+                if (outEl) outEl.textContent = `Validate: ${res.valid ? 'COMPLIANT' : 'REJECTED'} | exc=${Boolean(res.checks && res.checks.node_exception_detected)} | violations=${(res.violations || []).length}`;
+                await refreshApexGovernanceStatus();
+            } catch (e) {
+                if (outEl) outEl.textContent = 'Validate failed: ' + (e.message || e);
             }
         }
 

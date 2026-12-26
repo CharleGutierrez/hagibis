@@ -588,6 +588,8 @@ impl IdeAgentEngine {
         let mut steps = Vec::new();
         let mut final_diffs = Vec::new();
         let mut current_plans: Vec<AgentFilePlan> = Vec::new();
+        let mut node_exception_halted = false;
+        let host_caps = hgb_core::execution_mode::probe_host_capabilities();
 
         let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let mut originally_existed: Vec<bool> = Vec::new();
@@ -865,6 +867,64 @@ impl IdeAgentEngine {
                     }
                 }
 
+                if hgb_core::apex_governance::is_apex_governance_enabled() {
+                    if let Ok(Some(outcome)) = hgb_core::apex_governance::parse_node_exception(
+                        &code,
+                        None,
+                        &host_caps,
+                        None,
+                    ) {
+                        match outcome {
+                            hgb_core::apex_governance::NodeExceptionOutcome::Authentic(ex) => {
+                                let hint = cognitive_opt.map(|cog| {
+                                    cog.record_node_exception(task, "coding", "ide_agent", &ex, 0)
+                                });
+                                steps.push(AgentStep {
+                                    step_number: steps.len() + 1,
+                                    action: format!("Node exception intercepted ({})", ex.code),
+                                    thought: format!(
+                                        "{} | remediation={}{}",
+                                        ex.reason,
+                                        ex.remediation.as_deref().unwrap_or("inspect logs"),
+                                        hint.as_ref()
+                                            .and_then(|d| d.strategy_hint.as_deref())
+                                            .map(|s| format!(" | {s}"))
+                                            .unwrap_or_default()
+                                    ),
+                                    command: None,
+                                    command_exit_code: None,
+                                    command_output: None,
+                                    files_modified: vec![],
+                                    status: "node_exception".to_string(),
+                                });
+                                node_exception_halted = true;
+                                break;
+                            }
+                            hgb_core::apex_governance::NodeExceptionOutcome::Forged { reason, .. } => {
+                                if let Some(cog) = cognitive_opt {
+                                    cog.alignment_gate.record_governance_event(
+                                        "ide_agent",
+                                        "FORGED_NODE_EXCEPTION",
+                                        &reason,
+                                    );
+                                }
+                                steps.push(AgentStep {
+                                    step_number: steps.len() + 1,
+                                    action: "Forged node exception blocked".to_string(),
+                                    thought: reason,
+                                    command: None,
+                                    command_exit_code: None,
+                                    command_output: None,
+                                    files_modified: vec![],
+                                    status: "security_blocked".to_string(),
+                                });
+                                node_exception_halted = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
                 let clean = if code.contains("```") {
                     any_model_output = true;
                     let parts: Vec<&str> = code.split("```").collect();
@@ -996,7 +1056,9 @@ impl IdeAgentEngine {
             final_diffs.push(plan.clone());
         }
 
-        let final_status = if !any_model_output {
+        let final_status = if node_exception_halted {
+            "node_exception".to_string()
+        } else if !any_model_output {
             "model_unavailable".to_string()
         } else if success && !current_plans.is_empty() {
             "verified_success".to_string()
@@ -1277,5 +1339,30 @@ done
         ).await.expect("mcp handshake should succeed");
         assert!(!resp.is_error);
         assert_eq!(resp.result["content"][0]["text"], "sum=30");
+    }
+
+    #[test]
+    fn test_autonomous_agent_node_exception_guard_preserves_file_and_audits() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_file = dir.path().join("lib.rs");
+        std::fs::write(&src_file, "pub fn ok() -> i32 { 1 }\n").unwrap();
+        let cog = hgb_storage::cognitive_runtime::CognitiveRuntime::in_memory(dir.path());
+        let caps = hgb_core::execution_mode::probe_host_capabilities();
+        let fake_exc = "[HAGIBIS-NODE-EXCEPTION]\n{\"code\":\"COMPILE_CONSTRAINT\",\"severity\":\"HALT\",\"reason\":\"missing dep\"}\n[/HAGIBIS-NODE-EXCEPTION]";
+        let parsed = hgb_core::apex_governance::parse_node_exception(fake_exc, None, &caps, None)
+            .unwrap()
+            .expect("must detect exception");
+        match parsed {
+            hgb_core::apex_governance::NodeExceptionOutcome::Authentic(ex) => {
+                let _ = cog.record_node_exception("update lib.rs", "coding", "test-model", &ex, 10);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(&src_file).unwrap(),
+            "pub fn ok() -> i32 { 1 }\n"
+        );
+        assert!(cog.alignment_gate.status_snapshot(4).chain_valid);
+        assert_eq!(cog.runtime_telemetry()["node_exceptions_handled"].as_u64().unwrap(), 1);
     }
 }

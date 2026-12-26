@@ -443,6 +443,7 @@ pub struct VisualIdeServer {
     pub cognitive_eval_suite_hash: String,
     pub(crate) hitl_challenges: Arc<std::sync::Mutex<std::collections::HashMap<String, crate::visual_ide_cognitive::HitlChallenge>>>,
     pub(crate) hitl_signing_key: [u8; 32],
+    pub(crate) apex_exception_count: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Serialize)]
@@ -930,6 +931,7 @@ impl VisualIdeServer {
             cognitive_eval_suite_hash,
             hitl_challenges,
             hitl_signing_key,
+            apex_exception_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -1120,6 +1122,9 @@ impl VisualIdeServer {
             .route("/api/cognitive/telemetry_v2", get(Self::handle_cognitive_telemetry_v2))
             .route("/api/cognitive/mesh/peers", get(Self::handle_cognitive_mesh_peers))
             .route("/api/cognitive/flight_recorder", get(Self::handle_cognitive_flight_recorder))
+            .route("/api/cognitive/apex_governance", get(Self::handle_cognitive_apex_governance))
+            .route("/api/cognitive/apex_governance/compile", post(Self::handle_cognitive_apex_compile))
+            .route("/api/cognitive/apex_governance/validate", post(Self::handle_cognitive_apex_validate))
             .layer(axum::middleware::from_fn_with_state(
                 self.clone(),
                 Self::auth_middleware,
@@ -2222,23 +2227,48 @@ impl VisualIdeServer {
         Self::apply_role_or_requested_model(&state, &mut cloud, "chat", payload.model.as_deref()).await;
         let ollama_base = resolved_ollama_base(&cloud);
 
-        let mut msgs: Vec<crate::cloud_settings::ChatMessageItem> = Vec::new();
-        if let Some(hist) = payload.history {
-            let start = hist.len().saturating_sub(30);
-            for m in hist.into_iter().skip(start) {
-                let role = match m.role.as_str() {
-                    "assistant" | "system" | "user" => m.role,
-                    _ => "user".to_string(),
-                };
-                msgs.push(crate::cloud_settings::ChatMessageItem {
-                    role,
-                    content: m.content,
-                });
+        let apex_enabled = hgb_core::apex_governance::is_apex_governance_enabled();
+        let apex_env = if apex_enabled {
+            let hdr = hgb_core::apex_governance::EnterpriseContextHeader::local_default(
+                format!("ide-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+                format!("chat-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+            );
+            let mut pol = hgb_core::apex_governance::ApexGovernancePolicy::default();
+            pol.require_wasm_json_outbox = false;
+            pol.require_metadata_preservation = false;
+            pol.strict_determinism = false;
+            hgb_core::apex_governance::compile_apex_envelope(&pol, &hdr, &prompt_full, None).ok()
+        } else {
+            None
+        };
+        let (msgs, _hist_escalations) = crate::visual_ide_cognitive::sanitize_chat_history_messages(
+            payload.history.map(|v| {
+                v.into_iter()
+                    .map(|m| crate::cloud_settings::ChatMessageItem {
+                        role: m.role,
+                        content: m.content,
+                    })
+                    .collect()
+            }),
+            apex_env.as_ref().map(|e| e.boundary_tag.as_str()).unwrap_or("local-chat"),
+            &state.alignment_gate,
+        );
+        let mut msgs = msgs;
+        let user_content = if let Some(ref env) = apex_env {
+            if env.sanitization.neutralized_count > 0 {
+                state.alignment_gate.record_governance_event(
+                    "ide_chat",
+                    "NEUTRALIZED",
+                    &env.sanitization.summary(),
+                );
             }
-        }
+            env.wrapped_payload.clone()
+        } else {
+            prompt_full.clone()
+        };
         msgs.push(crate::cloud_settings::ChatMessageItem {
             role: "user".to_string(),
-            content: prompt_full.clone(),
+            content: user_content,
         });
 
         let cog_t0 = Instant::now();
@@ -2253,26 +2283,26 @@ impl VisualIdeServer {
                     .into_response();
             }
         };
-        let sys_prompt = match pre_ctx.as_ref().map(|c| c.injected_guidance.as_str()).filter(|s| !s.is_empty()) {
+        let base_sys = match pre_ctx.as_ref().map(|c| c.injected_guidance.as_str()).filter(|s| !s.is_empty()) {
             Some(guidance) => format!("You are Hagibis Visual Copilot, an expert AI pair-programmer.\n\n{guidance}"),
             None => "You are Hagibis Visual Copilot, an expert AI pair-programmer.".to_string(),
         };
+        let sys_prompt = match apex_env.as_ref() {
+            Some(env) => format!("{}\n\n{base_sys}", env.system_prompt),
+            None => base_sys,
+        };
         match cloud.dispatch_chat(&msgs, Some(&sys_prompt)).await {
             Ok(text) => {
-                let _ = state.cognitive_runtime.record_turn_outcome(
+                let elapsed_ms = cog_t0.elapsed().as_millis() as u64;
+                crate::visual_ide_cognitive::finalize_chat_response(
+                    &state,
                     &payload.prompt,
-                    "coding",
-                    &format!("ide_chat:{}", cloud.active_model),
-                    true,
-                    None,
-                    cog_t0.elapsed().as_millis() as u64,
-                );
-                (StatusCode::OK, Json(serde_json::json!({
-                    "response": text,
-                    "model": cloud.active_model,
-                    "provider": cloud.active_provider,
-                    "status": "success"
-                }))).into_response()
+                    &cloud.active_model,
+                    &cloud.active_provider,
+                    &text,
+                    apex_env.as_ref(),
+                    elapsed_ms,
+                )
             }
             Err(e) => {
                 if !matches!(cloud.resolve_effective_provider().as_str(), "ollama" | "in-process") {

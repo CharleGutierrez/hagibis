@@ -58,6 +58,7 @@ pub struct CognitiveRuntime {
     turns_recorded: AtomicU64,
     strategy_shifts: AtomicU64,
     actions_blocked: AtomicU64,
+    node_exceptions_handled: AtomicU64,
 }
 
 impl CognitiveRuntime {
@@ -74,6 +75,7 @@ impl CognitiveRuntime {
             turns_recorded: AtomicU64::new(0),
             strategy_shifts: AtomicU64::new(0),
             actions_blocked: AtomicU64::new(0),
+            node_exceptions_handled: AtomicU64::new(0),
         }
     }
 
@@ -95,6 +97,7 @@ impl CognitiveRuntime {
             turns_recorded: AtomicU64::new(0),
             strategy_shifts: AtomicU64::new(0),
             actions_blocked: AtomicU64::new(0),
+            node_exceptions_handled: AtomicU64::new(0),
         }
     }
 
@@ -309,6 +312,37 @@ impl CognitiveRuntime {
         Ok(())
     }
 
+    /// Records a structured authentic `[HAGIBIS-NODE-EXCEPTION]`, audits it in the
+    /// BLAKE3 hash chain, feeds `StallAndLoopDetector` / `CalibrationTracker`, and
+    /// persists the failure in `CausalWorldModel` so subsequent turns adjust strategy.
+    pub fn record_node_exception(
+        &self,
+        goal: &str,
+        domain: &str,
+        model_id: &str,
+        ex: &hgb_core::apex_governance::HagibisNodeException,
+        latency_ms: u64,
+    ) -> StepMetacognitionDirective {
+        self.alignment_gate.record_governance_event(
+            &format!("node_exception:{}", ex.code),
+            "NODE_EXCEPTION",
+            &ex.audit_summary(model_id),
+        );
+        let sig = format!("node_exception:{}:{}:{}", ex.code, ex.subsystem, ex.reason_hash12());
+        let dir = self.observe_step(&sig, false, 0.15, 0);
+        let root_cause = format!("[HAGIBIS-NODE-EXCEPTION] {}: {}", ex.code, ex.reason);
+        let _ = self.record_turn_outcome(
+            goal,
+            domain,
+            &format!("node_exception:{model_id}:{}", ex.code),
+            false,
+            Some(&root_cause),
+            latency_ms,
+        );
+        self.node_exceptions_handled.fetch_add(1, Ordering::Relaxed);
+        dir
+    }
+
     /// Returns live Cognitive OS runtime telemetry for Cockpit & CLI status commands.
     pub fn runtime_telemetry(&self) -> serde_json::Value {
         let (episodes, facts, skills, causal_edges) =
@@ -323,6 +357,7 @@ impl CognitiveRuntime {
             "turns_recorded": self.turns_recorded.load(Ordering::Relaxed),
             "strategy_shifts": self.strategy_shifts.load(Ordering::Relaxed),
             "actions_blocked": self.actions_blocked.load(Ordering::Relaxed),
+            "node_exceptions_handled": self.node_exceptions_handled.load(Ordering::Relaxed),
             "calibration_brier": brier,
             "world_model": {
                 "episodic_count": episodes,
@@ -415,5 +450,41 @@ mod tests {
         assert_eq!(tel["alignment"]["kill_switch_engaged"], true);
         assert_eq!(tel["alignment"]["chain_valid"], true);
         assert_eq!(tel["actions_blocked"].as_u64().unwrap(), 2);
+    }
+
+    #[test]
+    fn test_record_node_exception_triggers_strategy_shift_and_audits() {
+        let rt = CognitiveRuntime::in_memory(std::env::temp_dir());
+        let ex = hgb_core::apex_governance::HagibisNodeException {
+            code: "ERP_SCHEMA_DRIFT".into(),
+            severity: hgb_core::apex_governance::ExceptionSeverity::Halt,
+            reason: "missing invoice_id column".into(),
+            subsystem: "ebpf_syscall_sandbox".into(),
+            reported_execution_mode: Some("REAL_KERNEL".into()),
+            effective_execution_mode: Some(hgb_core::execution_mode::ExecutionMode::SimulatedFallback),
+            execution_mode_corrected: true,
+            remediation: Some("refresh ERP schema cache".into()),
+            turn_nonce: Some("abc".into()),
+            nonce_verified: true,
+            trace_id: Some("tr-1".into()),
+            correlation_id: Some("corr-1".into()),
+            tenant_id: Some("acme".into()),
+            raw_block: "{}".into(),
+        };
+        let _ = rt.record_node_exception("sync erp", "erp", "test-model", &ex, 50);
+        let _ = rt.record_node_exception("sync erp", "erp", "test-model", &ex, 50);
+        let d3 = rt.record_node_exception("sync erp", "erp", "test-model", &ex, 50);
+        assert!(matches!(
+            d3.signal,
+            StallSignal::CycleDetected { period: 1 } | StallSignal::RepeatedFailure { .. }
+        ));
+        assert!(d3.should_escalate_model);
+        assert!(d3.strategy_hint.is_some());
+        let tel = rt.runtime_telemetry();
+        assert_eq!(tel["node_exceptions_handled"].as_u64().unwrap(), 3);
+        assert!(tel["strategy_shifts"].as_u64().unwrap() >= 1);
+        assert_eq!(tel["alignment"]["chain_valid"], true);
+        let ctx = rt.pre_turn_context("sync erp", "erp", 50.0, 4096).unwrap();
+        assert!(ctx.injected_guidance.contains("ERP_SCHEMA_DRIFT"));
     }
 }

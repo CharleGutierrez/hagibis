@@ -54,7 +54,12 @@ impl OfficeResilienceQueue {
                  last_error TEXT NOT NULL DEFAULT ''
              );
              CREATE INDEX IF NOT EXISTS idx_office_queue_doc
-                 ON office_offline_queue (document_id, seq);",
+                 ON office_offline_queue (document_id, seq);
+             CREATE TABLE IF NOT EXISTS office_offline_context (
+                 op_id TEXT PRIMARY KEY,
+                 context_json TEXT NOT NULL,
+                 context_blake3 TEXT NOT NULL
+             );",
         )
         .map_err(|e| OfficeBridgeError::Storage(format!("init queue schema: {}", e)))?;
 
@@ -152,7 +157,7 @@ impl OfficeResilienceQueue {
         Ok(ops)
     }
 
-    /// Removes a successfully replayed operation by `op_id`.
+    /// Removes a successfully replayed operation by `op_id` and cleans its sidecar context.
     pub fn mark_replayed(&self, op_id: &str) -> OfficeResult<()> {
         let guard = self
             .conn
@@ -161,7 +166,67 @@ impl OfficeResilienceQueue {
         guard
             .execute("DELETE FROM office_offline_queue WHERE op_id = ?1", params![op_id])
             .map_err(|e| OfficeBridgeError::Storage(format!("delete replayed op: {}", e)))?;
+        let _ = guard.execute(
+            "DELETE FROM office_offline_context WHERE op_id = ?1",
+            params![op_id],
+        );
         Ok(())
+    }
+
+    /// Enqueues an offline operation alongside its validated `EnterpriseContextHeader`.
+    pub fn enqueue_with_context(
+        &self,
+        cmd: &OfficeSyncCommand,
+        ctx: &hgb_core::apex_governance::EnterpriseContextHeader,
+        reason: &str,
+    ) -> OfficeResult<QueuedOfficeOp> {
+        ctx.validate()
+            .map_err(|e| OfficeBridgeError::WitValidation(e.to_string()))?;
+        let op = self.enqueue(cmd, reason)?;
+        let json = serde_json::to_string(ctx)
+            .map_err(|e| OfficeBridgeError::Storage(format!("serialize context: {e}")))?;
+        let digest = ctx.canonical_digest();
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| OfficeBridgeError::Storage("queue mutex poisoned".to_string()))?;
+        guard
+            .execute(
+                "INSERT OR REPLACE INTO office_offline_context (op_id, context_json, context_blake3)
+                 VALUES (?1, ?2, ?3)",
+                params![op.op_id, json, digest],
+            )
+            .map_err(|e| OfficeBridgeError::Storage(format!("insert offline context: {e}")))?;
+        Ok(op)
+    }
+
+    /// Retrieves the preserved `EnterpriseContextHeader` for a queued operation.
+    pub fn lookup_context(
+        &self,
+        op_id: &str,
+    ) -> OfficeResult<Option<hgb_core::apex_governance::EnterpriseContextHeader>> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| OfficeBridgeError::Storage("queue mutex poisoned".to_string()))?;
+        let mut stmt = guard
+            .prepare("SELECT context_json FROM office_offline_context WHERE op_id = ?1")
+            .map_err(|e| OfficeBridgeError::Storage(format!("prepare lookup_context: {e}")))?;
+        let mut rows = stmt
+            .query(params![op_id])
+            .map_err(|e| OfficeBridgeError::Storage(format!("query lookup_context: {e}")))?;
+        if let Some(row) = rows
+            .next()
+            .map_err(|e| OfficeBridgeError::Storage(format!("read lookup_context: {e}")))?
+        {
+            let raw: String = row
+                .get(0)
+                .map_err(|e| OfficeBridgeError::Storage(format!("decode context col: {e}")))?;
+            let ctx = serde_json::from_str(&raw)
+                .map_err(|e| OfficeBridgeError::Storage(format!("parse context json: {e}")))?;
+            return Ok(Some(ctx));
+        }
+        Ok(None)
     }
 
     /// Increments failure attempt counter and updates `last_error` when replay fails.

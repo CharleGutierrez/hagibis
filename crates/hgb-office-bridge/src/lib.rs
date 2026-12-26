@@ -8,6 +8,7 @@
 //! - OpenTelemetry span emission & adaptive PID circuit breaker telemetry (`telemetry_governor`)
 //! - WASI 0.2 Component Model WIT schema verification (`validate_office_wit_contract`)
 
+pub mod apex_context;
 pub mod graph_client;
 pub mod oss_drivers;
 pub mod oss_governor;
@@ -277,6 +278,45 @@ impl OfficeBridgeEngine {
                 Err(err)
             }
         }
+    }
+
+    /// Saves an Office revision governed by an `EnterpriseContextHeader`, enforcing tenant
+    /// isolation and stamping `enterprise_context` + `context_blake3` into `raft_proposal`.
+    pub async fn save_document_governed(
+        &self,
+        cmd: OfficeSyncCommand,
+        ctx: hgb_core::apex_governance::EnterpriseContextHeader,
+    ) -> OfficeResult<(
+        GraphSyncReceipt,
+        serde_json::Value,
+        OfficeOtelSpan,
+        hgb_core::apex_governance::EnterpriseContextHeader,
+    )> {
+        ctx.validate()
+            .map_err(|e| OfficeBridgeError::WitValidation(e.to_string()))?;
+        if cmd.tenant_id != ctx.tenant_id {
+            return Err(OfficeBridgeError::WitValidation(format!(
+                "cross-tenant context mismatch: cmd='{}' ctx='{}'",
+                cmd.tenant_id, ctx.tenant_id
+            )));
+        }
+        let (receipt, mut raft_proposal, span) = self.save_document(cmd).await?;
+        if let Some(obj) = raft_proposal.as_object_mut() {
+            let meta = obj
+                .entry("metadata".to_string())
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(meta_obj) = meta.as_object_mut() {
+                meta_obj.insert(
+                    "enterprise_context".to_string(),
+                    serde_json::to_value(&ctx).unwrap_or_default(),
+                );
+                meta_obj.insert(
+                    "context_blake3".to_string(),
+                    serde_json::Value::String(ctx.canonical_digest()),
+                );
+            }
+        }
+        Ok((receipt, raft_proposal, span, ctx))
     }
 
     /// Saves an Office revision via Graph/Office.js, triggering incremental diff snapshots + LanceDB indexing,

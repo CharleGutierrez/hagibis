@@ -2523,6 +2523,7 @@ pub use ffi_safety::{
 };
 
 // General Autonomous Cognitive OS (Steps 1, 3, 5, 7)
+pub mod apex_governance;
 pub mod cockpit_contract;
 pub mod cognitive_eval_harness;
 pub mod execution_mode;

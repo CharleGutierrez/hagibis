@@ -369,6 +369,28 @@ impl SovereignAlignmentGate {
         self.budget.allowed_egress_hosts.iter().any(|allowed| allowed.eq_ignore_ascii_case(&h))
     }
 
+    /// Appends a bounded, sanitized governance/security/exception event to the BLAKE3
+    /// hash-chained audit trail without consuming capability spend or compute budgets.
+    pub fn record_governance_event(&self, action_id: &str, decision: &str, reason: &str) {
+        let clean_action: String = action_id
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(128)
+            .collect();
+        let clean_decision: String = decision
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        let clean_reason: String = reason
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(512)
+            .collect();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::append_audit_locked(&mut g, &clean_action, &clean_decision, &clean_reason);
+    }
+
     fn record_audit(&self, action_id: &str, decision: &str, reason: &str) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::append_audit_locked(&mut g, action_id, decision, reason);

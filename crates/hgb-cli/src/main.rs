@@ -338,6 +338,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Tool { action } => commands::tool_onboard::handle_tool_command(action),
         Commands::Backup { output } => commands::ops::handle_backup(&output),
         Commands::Restore { archive } => commands::ops::handle_restore(&archive),
+        Commands::Apex { action } => commands::apex::handle_apex_command(action),
         Commands::Eval { action } => commands::eval::handle_eval_command(action),
         Commands::Resume { id } => {
             let ws = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));

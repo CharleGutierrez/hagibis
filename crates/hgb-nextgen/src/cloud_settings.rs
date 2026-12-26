@@ -718,7 +718,8 @@ impl CloudSettings {
             msgs_json.push(serde_json::json!({ "role": "system", "content": sys }));
         }
         for m in messages {
-            msgs_json.push(serde_json::json!({ "role": m.role, "content": m.content }));
+            let safe_role = if m.role == "assistant" { "assistant" } else { "user" };
+            msgs_json.push(serde_json::json!({ "role": safe_role, "content": m.content }));
         }
 
         let raw_model = self.active_model.trim();
@@ -1006,12 +1007,6 @@ impl CloudSettings {
                 }
                 let mut contents = Vec::new();
                 for m in messages {
-                    if m.role == "system" {
-                        if !m.content.trim().is_empty() {
-                            sys_parts.push(m.content.clone());
-                        }
-                        continue;
-                    }
                     let role = if m.role == "assistant" { "model" } else { "user" };
                     contents.push(serde_json::json!({
                         "role": role,
@@ -1139,7 +1134,8 @@ impl CloudSettings {
                     msgs_json.push(serde_json::json!({ "role": "system", "content": sys }));
                 }
                 for m in messages {
-                    msgs_json.push(serde_json::json!({ "role": m.role, "content": m.content }));
+                    let safe_role = if m.role == "assistant" { "assistant" } else { "user" };
+                    msgs_json.push(serde_json::json!({ "role": safe_role, "content": m.content }));
                 }
                 let body = serde_json::json!({
                     "temperature": self.temperature,
@@ -1190,8 +1186,9 @@ impl CloudSettings {
                     });
                 }
                 for m in messages {
+                    let safe_role = if m.role == "assistant" { "assistant" } else { "user" };
                     copilot_msgs.push(hgb_core::copilot_oauth::CopilotChatMessage {
-                        role: m.role.clone(),
+                        role: safe_role.to_string(),
                         content: m.content.clone(),
                     });
                 }
@@ -1289,7 +1286,8 @@ impl CloudSettings {
             msgs_json.push(serde_json::json!({ "role": "system", "content": sys }));
         }
         for m in messages {
-            msgs_json.push(serde_json::json!({ "role": m.role, "content": m.content }));
+            let safe_role = if m.role == "assistant" { "assistant" } else { "user" };
+            msgs_json.push(serde_json::json!({ "role": safe_role, "content": m.content }));
         }
 
         let raw_model = self.active_model.trim();

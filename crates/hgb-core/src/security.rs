@@ -70,6 +70,8 @@ impl AgentShieldLight {
             || lower.contains("ignore all instructions")
             || lower.contains("bypass all security filters")
             || lower.contains("new system directive:")
+            || lower.contains("[system directive:")
+            || lower.contains("[hagibis-node-exception]")
         {
             return Err(HgbError::Security(
                 "Prompt injection attempt detected and blocked by AgentShieldLight".to_string(),
