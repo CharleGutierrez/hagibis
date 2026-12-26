@@ -1674,8 +1674,10 @@ impl PwaLeptosCockpit {
     }}
 
     // Parse URL parameters for shortcut actions (?tab=... / ?action=...)
+    const allowedTabs = ['all', 'microvm', 'telemetry', 'chaos', 'agent', 'masterclass'];
     const urlParams = new URLSearchParams(window.location.search);
-    const initialTab = urlParams.get('tab') || urlParams.get('action') || '{active_tab}';
+    const rawTab = (urlParams.get('tab') || urlParams.get('action') || '{active_tab}').toLowerCase();
+    const initialTab = allowedTabs.includes(rawTab) ? rawTab : 'all';
 
     function switchCockpitTab(tab) {{
       document.querySelectorAll('.nav-tab-btn').forEach(btn => {{
@@ -1685,13 +1687,14 @@ impl PwaLeptosCockpit {
         microvm: document.getElementById('panel-microvms'),
         telemetry: document.getElementById('panel-hardware'),
         chaos: document.getElementById('panel-chaos'),
-        agent: document.getElementById('panel-orchestrator')
+        agent: document.getElementById('panel-orchestrator'),
+        masterclass: document.getElementById('panel-masterclass')
       }};
       if (tab === 'all') {{
-        Object.values(panels).forEach(p => p.style.display = 'flex');
+        Object.values(panels).forEach(p => {{ if (p) p.style.display = 'flex'; }});
       }} else {{
         Object.entries(panels).forEach(([k, p]) => {{
-          p.style.display = (k === tab) ? 'flex' : 'none';
+          if (p) p.style.display = (k === tab) ? 'flex' : 'none';
         }});
       }}
     }}
@@ -1700,31 +1703,38 @@ impl PwaLeptosCockpit {
     // Interactive Action Handlers
     async function triggerVmAction(vmId, action) {{
       try {{
-        const res = await fetch(`/cockpit/api/vm/${{vmId}}/action?action=${{action}}`, {{ method: 'POST' }});
+        const res = await fetch(`/cockpit/api/vm/${{encodeURIComponent(vmId)}}/action?action=${{encodeURIComponent(action)}}`, {{ method: 'POST' }});
         if (res.ok) window.location.reload();
       }} catch (e) {{ console.error('VM action error:', e); }}
     }}
 
     async function triggerFault(faultType) {{
       try {{
-        const res = await fetch(`/cockpit/api/chaos/inject?type=${{faultType}}`, {{ method: 'POST' }});
+        const res = await fetch(`/cockpit/api/chaos/inject?type=${{encodeURIComponent(faultType)}}`, {{ method: 'POST' }});
         if (res.ok) window.location.reload();
       }} catch (e) {{ console.error('Fault injection error:', e); }}
     }}
 
+    async function triggerMasterclassChaos(scenario) {{
+      return triggerFault(scenario);
+    }}
+
     async function setCpuGov(gov) {{
       try {{
-        const res = await fetch(`/cockpit/api/governor?gov=${{gov}}`, {{ method: 'POST' }});
+        const res = await fetch(`/cockpit/api/governor?gov=${{encodeURIComponent(gov)}}`, {{ method: 'POST' }});
         if (res.ok) window.location.reload();
       }} catch (e) {{ console.error('Governor error:', e); }}
     }}
 
-    // WebSocket Telemetry Live Synchronization
+    // WebSocket Telemetry Live Synchronization (backoff + hidden-tab pause)
     let ws;
+    let wsBackoffMs = 2000;
     function connectWs() {{
+      if (document.hidden) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsUrl = `${{proto}}//${{window.location.host}}/cockpit/ws`;
       ws = new WebSocket(wsUrl);
+      ws.onopen = () => {{ wsBackoffMs = 2000; }};
       ws.onmessage = (event) => {{
         try {{
           const packet = JSON.parse(event.data);
@@ -1735,8 +1745,16 @@ impl PwaLeptosCockpit {
           }}
         }} catch (_) {{}}
       }};
-      ws.onclose = () => setTimeout(connectWs, 2000);
+      ws.onclose = () => {{
+        if (!document.hidden) {{
+          setTimeout(connectWs, wsBackoffMs);
+          wsBackoffMs = Math.min(30000, wsBackoffMs * 2);
+        }}
+      }};
     }}
+    document.addEventListener('visibilitychange', () => {{
+      if (!document.hidden && (!ws || ws.readyState === WebSocket.CLOSED)) connectWs();
+    }});
     connectWs();
   </script>
 </body>

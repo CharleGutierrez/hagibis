@@ -1030,20 +1030,12 @@ class UnslothTrainerBridge:
                     raise RuntimeError("Unsloth save_pretrained_gguf produced no .gguf artifact")
                 gguf_filename = exported.name
                 gguf_path = export_dir / gguf_filename
-                gguf_path.write_bytes(exported.read_bytes())
-            except ImportError:
-                self._write_dry_run_gguf_v3(
-                    gguf_path,
-                    base_model=base_model,
-                    quant_method=plan.quant_method,
-                    dataset_samples=dataset_samples,
-                )
-                self._write_dry_run_safetensors_adapter(
-                    adapter_dir,
-                    base_model=base_model,
-                    plan=plan,
-                    dataset_samples=dataset_samples,
-                )
+                import shutil
+                shutil.copyfile(exported, gguf_path)
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Unsloth runtime is not installed in this Python environment; re-run with dry_run=True for synthetic validation."
+                ) from exc
         else:
             self._write_dry_run_gguf_v3(
                 gguf_path,

@@ -137,13 +137,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if cli.ambient {
         let ws = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let ambient = hgb_daemon::AmbientDaemonService::new(&ws);
+        let ambient = std::sync::Arc::new(hgb_daemon::AmbientDaemonService::new(&ws));
         let stop_sig = ambient.stop_handle();
         tokio::spawn(async move {
             let mut consecutive_idle = 0;
             while stop_sig.load(std::sync::atomic::Ordering::Relaxed) {
                 tokio::time::sleep(tokio::time::Duration::from_secs(30)).await;
-                ambient.tick(&mut consecutive_idle);
+                let amb_clone = std::sync::Arc::clone(&ambient);
+                let idle_in = consecutive_idle;
+                if let Ok(idle_out) = tokio::task::spawn_blocking(move || {
+                    let mut idle = idle_in;
+                    amb_clone.tick(&mut idle);
+                    idle
+                })
+                .await
+                {
+                    consecutive_idle = idle_out;
+                }
             }
         });
         if !cli.quiet {

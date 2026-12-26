@@ -31,6 +31,11 @@ get_target_profile() {
 
 case "$ACTION" in
     performance|turbo|boost)
+        _MAX_TEMP=$(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -nr | head -n 1)
+        if [ -z "$_MAX_TEMP" ] || [ "$_MAX_TEMP" -ge 78000 ]; then
+            echo "🛡️ [Hagibis Thermal Protection] Refusing performance mode (temp=${_MAX_TEMP:-unreadable}, limit=78000mC); applying powersave." >&2
+            exec "$0" powersave
+        fi
         echo "🚀 [Hagibis Bare-Metal Bridge] Boosting CPU to High-Performance..."
         for epp in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
             if [ -w "$epp" ]; then

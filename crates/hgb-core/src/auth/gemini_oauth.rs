@@ -168,15 +168,17 @@ impl GeminiOAuthManager {
         {
             use std::io::Write;
             use std::os::unix::fs::OpenOptionsExt;
+            let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
             let mut file = fs::OpenOptions::new()
                 .write(true)
                 .create(true)
                 .truncate(true)
                 .mode(0o600)
-                .open(&path)
+                .open(&tmp_path)
                 .map_err(HgbError::Io)?;
             file.write_all(json.as_bytes()).map_err(HgbError::Io)?;
             file.sync_all().map_err(HgbError::Io)?;
+            fs::rename(&tmp_path, &path).map_err(HgbError::Io)?;
         }
 
         #[cfg(not(unix))]
@@ -439,9 +441,15 @@ impl GeminiOAuthManager {
                             let received_error = parsed_query.get("error").cloned();
 
                             if let Some(err) = received_error {
+                                let escaped_err = err
+                                    .replace('&', "&amp;")
+                                    .replace('<', "&lt;")
+                                    .replace('>', "&gt;")
+                                    .replace('"', "&quot;")
+                                    .replace('\'', "&#39;");
                                 let body = format!(
                                     "<!DOCTYPE html><html><body style=\"font-family:sans-serif;background:#0f172a;color:#f87171;text-align:center;padding:50px;\"><h1>Authentication Failed</h1><p>Google returned error: {}</p></body></html>",
-                                    err
+                                    escaped_err
                                 );
                                 let resp = format!("HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                                 let _ = socket.write_all(resp.as_bytes()).await;

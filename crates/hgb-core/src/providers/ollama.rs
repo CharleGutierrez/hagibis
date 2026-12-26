@@ -606,17 +606,33 @@ impl OllamaProvider {
             .ok()
             .and_then(|v| v.parse::<u64>().ok());
 
+        let low_spec_max_ctx: u64 = 8192;
+        let max_safe_ctx: u64 = if std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|raw| {
+                raw.lines()
+                    .find(|l| l.starts_with("MemTotal:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
+            .map(|kb| kb <= 9_437_184)
+            .unwrap_or(true)
+        {
+            low_spec_max_ctx
+        } else {
+            65536
+        };
         let ctx = match env_ctx {
             Some(explicit) => {
                 if est_prompt_tokens > explicit {
-                    est_prompt_tokens.next_power_of_two().max(explicit).min(65536)
+                    est_prompt_tokens.next_power_of_two().max(explicit).min(max_safe_ctx)
                 } else {
                     explicit
                 }
             }
             None => {
                 if est_prompt_tokens > default_ctx {
-                    est_prompt_tokens.next_power_of_two().max(default_ctx).min(65536)
+                    est_prompt_tokens.next_power_of_two().max(default_ctx).min(max_safe_ctx)
                 } else {
                     default_ctx
                 }

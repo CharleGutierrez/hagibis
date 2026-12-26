@@ -200,8 +200,10 @@ impl AzureOpenAiProvider {
     pub fn credential_status(&self) -> String {
         match &self.auth {
             AzureAuth::ApiKey(k) => {
-                let masked = if k.len() > 8 {
-                    format!("{}...{}", &k[..4], &k[k.len() - 4..])
+                let masked = if k.chars().count() > 8 {
+                    let prefix: String = k.chars().take(4).collect();
+                    let suffix: String = k.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+                    format!("{}...{}", prefix, suffix)
                 } else {
                     "configured".to_string()
                 };
@@ -216,7 +218,9 @@ impl AzureOpenAiProvider {
     /// Build the full Azure OpenAI REST endpoint URL
     pub fn endpoint_url(&self) -> String {
         if let Some(ref custom) = self.custom_endpoint {
-            if custom.contains("?") {
+            if custom.contains("api-version=") {
+                custom.clone()
+            } else if custom.contains('?') {
                 format!("{}&api-version={}", custom, self.api_version)
             } else {
                 format!("{}?api-version={}", custom, self.api_version)

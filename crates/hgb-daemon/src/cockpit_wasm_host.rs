@@ -207,7 +207,12 @@ pub const COCKPIT_WASM_HOST_HTML: &str = r##"<!DOCTYPE html>
         body: JSON.stringify({ action: action, payload: payloadObj || {} })
       });
       const data = await resp.json();
+      if (!resp.ok) {
+        console.warn("Control rejected:", resp.status, data);
+        return data;
+      }
       renderTelemetryPayload(data);
+      return data;
     } catch (err) {
       console.error("Control dispatch failed:", err);
     }
@@ -294,6 +299,13 @@ pub const COCKPIT_WASM_HOST_HTML: &str = r##"<!DOCTYPE html>
       statusBadge.className = "pill live";
       await refreshSnapshot();
       connectTelemetryWs();
+      document.addEventListener("visibilitychange", function() {
+        if (!document.hidden && !activeWs) {
+          wsBackoffMs = 2000;
+          connectTelemetryWs();
+          refreshSnapshot();
+        }
+      });
       setInterval(refreshSnapshot, 3000);
     } catch (err) {
       statusBadge.textContent = "WASM Load Error: " + err;
@@ -410,7 +422,7 @@ pub async fn build_cockpit_wasm_snapshot(state: &Arc<EnterpriseControlPlane>) ->
     };
 
     let (npu_pct, igpu_pct, cpu_pct, thermal_c, pred_thermal_500ms) = {
-        let mut router = state.cognitive_substrate.pgo_router.lock().unwrap();
+        let mut router = state.cognitive_substrate.pgo_router.lock().unwrap_or_else(|e| e.into_inner());
         let sample = router.poll_sample(router.history.last());
         let (fc, pol) = router.model.decide_pgo_policy(&sample, "all", None);
         (
@@ -445,7 +457,7 @@ pub async fn build_cockpit_wasm_snapshot(state: &Arc<EnterpriseControlPlane>) ->
                     .clone()
                     .unwrap_or_else(|| "hgbd-local-npu".to_string()),
                 "mojo_accelerated": pkt.neural_governor.is_mojo_accelerated,
-                "thermal_status": if thermal_c >= 80.0 {
+                "thermal_status": if thermal_c >= 78.0 {
                     "Critical"
                 } else if thermal_c >= 70.0 {
                     "Elevated"
@@ -514,17 +526,33 @@ pub async fn build_cockpit_wasm_snapshot(state: &Arc<EnterpriseControlPlane>) ->
         obj.insert("office365".to_string(), office_snap);
 
         obj.insert(
+            "agent_swarm".to_string(),
+            json!([
+                {
+                    "id": "primary-governor",
+                    "role": "MojoPidGovernor",
+                    "status": if pkt.neural_governor.exhaustion_prob_500ms >= 0.7 { "SHEDDING" } else { "ACTIVE" },
+                    "thermal_c": thermal_c,
+                    "queue_depth": 0
+                }
+            ]),
+        );
+
+        let lookahead_action = if pkt.neural_governor.exhaustion_prob_500ms >= 0.7 {
+            "PREEMPTIVE_SHED"
+        } else {
+            "NOMINAL"
+        };
+        obj.insert(
             "forecast".to_string(),
             json!({
                 "spike_prob_500ms": pkt.neural_governor.exhaustion_prob_500ms,
                 "pred_mem_mb_500ms": pkt.neural_governor.predicted_mem_mb_500ms,
                 "pred_p99_ms_500ms": pkt.neural_governor.predicted_p99_ms_500ms,
                 "pred_thermal_c_500ms": pred_thermal_500ms,
-                "recommended_action": if pkt.neural_governor.exhaustion_prob_500ms >= 0.7 {
-                    "PREEMPTIVE_SHED"
-                } else {
-                    "NOMINAL"
-                },
+                "recommended_action": lookahead_action,
+                "action_label": lookahead_action,
+                "npu_clock_gate_pct": if pkt.neural_governor.exhaustion_prob_500ms >= 0.7 { 50 } else { 100 },
             }),
         );
     }

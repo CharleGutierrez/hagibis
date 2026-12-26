@@ -1670,8 +1670,8 @@ impl CockpitVibeManager {
                 let engine = hgb_core::web_browser::WebBrowserEngine::default();
                 match engine.browse_url_sync(url, 1500) {
                     Ok(page) => {
-                        let snippet = if page.markdown.len() > 300 {
-                            format!("{}...", &page.markdown[..300])
+                        let snippet = if page.markdown.chars().count() > 300 {
+                            format!("{}...", page.markdown.chars().take(300).collect::<String>())
                         } else {
                             page.markdown
                         };
@@ -2200,7 +2200,7 @@ impl CockpitVibeManager {
                     table_name: plan.table_name,
                     added_columns_count: plan.added_columns.len(),
                     is_destructive: plan.is_destructive,
-                    wal_hash_preview: plan.wal_snapshot_hash[..8].to_string(),
+                    wal_hash_preview: plan.wal_snapshot_hash.chars().take(8).collect::<String>(),
                 }))
             }
             "/zeroproxy" => {
@@ -7347,7 +7347,12 @@ impl CockpitState {
 
             terminal.draw(|f| self.render_ui(f))?;
 
-            if event::poll(Duration::from_millis(50))? {
+            let poll_wait = if self.is_processing {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(250)
+            };
+            if event::poll(poll_wait)? {
                 match event::read()? {
                     Event::Paste(text) => {
                         self.insert_str(&text);
@@ -7896,13 +7901,19 @@ impl CockpitState {
                                             }
                                         }
                                         "/verify" => {
-                                            let mut gate = hgb_core::verification_gate::VerificationGate::new(".");
-                                            gate.auto_detect_invariants();
-                                            match gate.verify_and_heal::<fn(&[hgb_core::verification_gate::VerificationStepResult], usize) -> hgb_core::Result<Option<String>>>(None) {
-                                                Ok(cert) => {
-                                                    self.add_system_notice(format!("🛡️ Verification Gate: {} | Hash: {} | Summary: {}", cert.status, &cert.integrity_hash[..12.min(cert.integrity_hash.len())], cert.summary));
+                                            let res = tokio::task::spawn_blocking(|| {
+                                                let mut gate = hgb_core::verification_gate::VerificationGate::new(".");
+                                                gate.auto_detect_invariants();
+                                                gate.verify_and_heal::<fn(&[hgb_core::verification_gate::VerificationStepResult], usize) -> hgb_core::Result<Option<String>>>(None)
+                                            })
+                                            .await;
+                                            match res {
+                                                Ok(Ok(cert)) => {
+                                                    let h: String = cert.integrity_hash.chars().take(12).collect();
+                                                    self.add_system_notice(format!("🛡️ Verification Gate: {} | Hash: {} | Summary: {}", cert.status, h, cert.summary));
                                                 }
-                                                Err(e) => self.add_system_notice(format!("Verification Gate execution error: {}", e)),
+                                                Ok(Err(e)) => self.add_system_notice(format!("Verification Gate execution error: {}", e)),
+                                                Err(e) => self.add_system_notice(format!("Verification Gate task failed: {}", e)),
                                             }
                                         }
                                         "/fix" => {

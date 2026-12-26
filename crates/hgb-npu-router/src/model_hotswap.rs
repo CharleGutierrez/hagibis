@@ -123,7 +123,7 @@ impl Default for HotSwapTelemetryInput {
             mem_used_pct: 45.0,
             mem_available_mb: 4096.0,
             thermal_c: 58.0,
-            thermal_limit_c: 82.0,
+            thermal_limit_c: 78.0,
             headroom_margin_mb: 256.0,
         }
     }
@@ -653,6 +653,15 @@ impl ModelHotSwapManager {
                 "Cannot evict any active model slot: all loaded models are currently pinned".into(),
             ));
         }
+        let remaining_mb: f64 = guard.values().map(|s| s.entry.estimated_ram_mb).sum();
+        if required_mb > 0.0
+            && (remaining_mb + required_mb) > self.config.max_resident_budget_mb
+        {
+            return Err(NpuRouterError::ExecutionFailed(format!(
+                "Resident RAM budget exceeded ({:.1} + {:.1} > {:.1} MB) after evicting unpinned slots",
+                remaining_mb, required_mb, self.config.max_resident_budget_mb
+            )));
+        }
 
         if !evicted.is_empty() {
             self.evictions.fetch_add(evicted.len() as u64, Ordering::AcqRel);
@@ -678,6 +687,7 @@ impl ModelHotSwapManager {
 
     /// Explicitly unloads an unpinned model slot.
     pub async fn unload(&self, model_id: &str) -> Result<bool> {
+        let _swap_guard = self.swap_lock.lock().await;
         let mut guard = self
             .slots
             .write()
@@ -692,6 +702,10 @@ impl ModelHotSwapManager {
             return Ok(false);
         }
         guard.remove(model_id);
+        drop(guard);
+        if let Ok(mut hist) = self.active_history.write() {
+            hist.retain(|id| id != model_id);
+        }
         Ok(true)
     }
 

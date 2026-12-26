@@ -614,7 +614,7 @@ impl CockpitControlHandler for DaemonCockpitControlHandler {
                     .get("thermal_limit_c")
                     .and_then(|v| v.as_f64())
                     .unwrap_or(78.0)
-                    .clamp(50.0, 95.0);
+                    .clamp(50.0, 78.0);
                 let telemetry = HotSwapTelemetryInput::sample_host(256.0, thermal_limit_c);
                 match self.model_hotswap.rollback_to_previous(&telemetry).await {
                     Ok(receipt) => {

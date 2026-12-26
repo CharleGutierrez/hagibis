@@ -88,7 +88,7 @@ fi
 
 echo "=== [5/5] Predictive PGO / BOLT Optimizer ==="
 if [ "$WITH_PGO_BUILD" = true ]; then
-    HGB_LOCK_CARGO_BUILD_JOBS=true CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+    HGB_LOCK_CARGO_BUILD_JOBS=true CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}" OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1 CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
         bash "$SCRIPT_DIR/pgo-bolt-optimize.sh" all --ci --verify
 else
     bash "$SCRIPT_DIR/pgo-bolt-optimize.sh" --status --json

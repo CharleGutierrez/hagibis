@@ -163,12 +163,26 @@ impl PathJail {
                             canon.display()
                         )));
                     }
-                } else if !resolved.starts_with(&canonical_root) {
-                    return Err(HgbError::Security(format!(
-                        "Path boundary violation: broken symlink '{}' points outside jail root: '{}'",
-                        target.display(),
-                        resolved.display()
-                    )));
+                } else {
+                    // Normalize lexical `.` / `..` segments before comparing against jail root
+                    // so broken relative symlinks like `<root>/sub/../../../etc/missing` cannot pass.
+                    let mut norm = PathBuf::new();
+                    for comp in resolved.components() {
+                        match comp {
+                            Component::ParentDir => {
+                                norm.pop();
+                            }
+                            Component::CurDir => {}
+                            other => norm.push(other.as_os_str()),
+                        }
+                    }
+                    if !norm.starts_with(&canonical_root) {
+                        return Err(HgbError::Security(format!(
+                            "Path boundary violation: broken symlink '{}' points outside jail root: '{}'",
+                            target.display(),
+                            norm.display()
+                        )));
+                    }
                 }
             }
         }

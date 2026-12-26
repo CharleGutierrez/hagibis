@@ -1634,7 +1634,7 @@ fn detect_internal_passwords_and_secrets(text: &str, out: &mut Vec<PiiScanFindin
         }
     }
 
-    // Known API key prefixes
+    // Known API key prefixes (scan ALL occurrences so a short decoy prefix never masks a real key)
     let bytes = text.as_bytes();
     for (prefix, min_len) in [
         ("sk_live_", 16usize),
@@ -1642,11 +1642,15 @@ fn detect_internal_passwords_and_secrets(text: &str, out: &mut Vec<PiiScanFindin
         ("sk-", 24),
         ("ghp_", 24),
         ("gho_", 24),
+        ("github_pat_", 24),
         ("xoxb-", 20),
         ("xoxp-", 20),
         ("AIza", 28),
+        ("AKIA", 20),
     ] {
-        if let Some(pos) = text.find(prefix) {
+        let mut search_from = 0usize;
+        while let Some(rel) = text[search_from..].find(prefix) {
+            let pos = search_from + rel;
             let prev_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
             let mut end = pos + prefix.len();
             while end < bytes.len()
@@ -1663,6 +1667,7 @@ fn detect_internal_passwords_and_secrets(text: &str, out: &mut Vec<PiiScanFindin
                     offset: pos,
                 });
             }
+            search_from = pos + prefix.len();
         }
     }
 }
@@ -1872,7 +1877,7 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
     }
 
     let decoded = if is_chunked {
-        decode_chunked_body(body_bytes)?
+        decode_chunked_body(body_bytes, MAX_HTTP_BODY_BYTES)?
     } else if let Some(cl) = content_len {
         body_bytes[..body_bytes.len().min(cl)].to_vec()
     } else {
@@ -1895,7 +1900,7 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>> {
+fn decode_chunked_body(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut cursor = 0usize;
     while cursor < raw.len() {
@@ -1912,6 +1917,13 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>> {
             break;
         }
         let end = (cursor + chunk_size).min(raw.len());
+        let chunk_len = end - cursor;
+        if out.len().saturating_add(chunk_len) > max_bytes {
+            return Err(NpuRouterError::ExecutionFailed(format!(
+                "HTTP chunked body exceeds safe ceiling {} bytes",
+                max_bytes
+            )));
+        }
         out.extend_from_slice(&raw[cursor..end]);
         cursor = end;
         if raw.get(cursor..cursor + 2) == Some(b"\r\n") {

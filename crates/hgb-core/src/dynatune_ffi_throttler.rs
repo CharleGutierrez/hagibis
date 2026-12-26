@@ -718,17 +718,11 @@ pub struct CDynatuneHardwareReport {
     pub cpu_psi_avg10: f64,
 }
 
-static mut GLOBAL_ARBITER: Option<HardwareThrottleArbiter> = None;
-static GLOBAL_ARBITER_INIT: std::sync::Once = std::sync::Once::new();
+static GLOBAL_ARBITER: std::sync::OnceLock<std::sync::Mutex<HardwareThrottleArbiter>> =
+    std::sync::OnceLock::new();
 
-fn get_or_init_arbiter() -> &'static mut HardwareThrottleArbiter {
-    unsafe {
-        GLOBAL_ARBITER_INIT.call_once(|| {
-            GLOBAL_ARBITER = Some(HardwareThrottleArbiter::new());
-        });
-        #[allow(static_mut_refs)]
-        GLOBAL_ARBITER.as_mut().expect("Global arbiter initialized")
-    }
+fn get_or_init_arbiter() -> &'static std::sync::Mutex<HardwareThrottleArbiter> {
+    GLOBAL_ARBITER.get_or_init(|| std::sync::Mutex::new(HardwareThrottleArbiter::new()))
 }
 
 /// Sample hardware and populate CDynatuneHardwareReport.
@@ -741,8 +735,12 @@ pub unsafe extern "C" fn dynatune_sample_hardware_ffi(
         return -1;
     }
 
-    let arbiter = get_or_init_arbiter();
-    let report = arbiter.evaluate_and_tune();
+    let report = {
+        let mut arbiter = get_or_init_arbiter()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        arbiter.evaluate_and_tune()
+    };
 
     (*out_report).cpu_temp_c = report.cpu_temp_c;
     (*out_report).is_throttling = if report.is_throttling { 1 } else { 0 };
@@ -762,8 +760,12 @@ pub unsafe extern "C" fn dynatune_sample_hardware_ffi(
 /// Returns recommended active worker count (1 to 4).
 #[no_mangle]
 pub extern "C" fn dynatune_request_worker_concurrency_ffi(requested_workers: u32) -> u32 {
-    let arbiter = get_or_init_arbiter();
-    let report = arbiter.evaluate_and_tune();
+    let report = {
+        let mut arbiter = get_or_init_arbiter()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        arbiter.evaluate_and_tune()
+    };
     let max_allowed = report.active_workers as u32;
 
     if requested_workers == 0 {
@@ -776,7 +778,9 @@ pub extern "C" fn dynatune_request_worker_concurrency_ffi(requested_workers: u32
 /// Returns currently recommended cooling cooldown in milliseconds.
 #[no_mangle]
 pub extern "C" fn dynatune_get_cooldown_ms_ffi() -> u64 {
-    let arbiter = get_or_init_arbiter();
+    let arbiter = get_or_init_arbiter()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     arbiter.cooling_cooldown_ms()
 }
 
@@ -784,8 +788,12 @@ pub extern "C" fn dynatune_get_cooldown_ms_ffi() -> u64 {
 /// Returns milliseconds slept.
 #[no_mangle]
 pub extern "C" fn dynatune_apply_cooling_cooldown_ffi() -> u64 {
-    let arbiter = get_or_init_arbiter();
-    let ms = arbiter.cooling_cooldown_ms();
+    let ms = {
+        let arbiter = get_or_init_arbiter()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        arbiter.cooling_cooldown_ms()
+    };
     if ms > 0 {
         std::thread::sleep(Duration::from_millis(ms));
     }
@@ -796,8 +804,12 @@ pub extern "C" fn dynatune_apply_cooling_cooldown_ffi() -> u64 {
 /// Returns 0 on success, negative error code on failure.
 #[no_mangle]
 pub extern "C" fn dynatune_pin_calling_thread_ffi() -> i32 {
-    let arbiter = get_or_init_arbiter();
-    let snapshot = arbiter.sample_hardware();
+    let snapshot = {
+        let arbiter = get_or_init_arbiter()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        arbiter.sample_hardware()
+    };
     if snapshot.efficient_cores.is_empty() {
         return 0;
     }

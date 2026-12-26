@@ -2044,6 +2044,11 @@
                                     <option value="extreme_mojo_hysteresis_psi">L4 Extreme: Mojo Homeostatic 500ms-Ahead OOM/PSI Suppression</option>
                                     <option value="impossible_non_terminating_spec">L5 Frontier-Hard (Halting/Undecidable): Bounded Fuel + Landlock Sandbox Guard</option>
                                     <option value="impossible_split_brain_consensus">L6 Frontier-Hard (FLP/CAP Partition): Merkle Anti-Entropy &amp; Linearizable Converge</option>
+                                    <option value="super_complex_microvm_overlayfs">L7 Super-Complex: Firecracker MicroVM + OverlayFS Dual-Sandbox Handoff</option>
+                                    <option value="super_complex_zero_copy_npu_dma">L8 Super-Complex: Zero-Copy WASI-NN / Arrow / SHM SPSC + NPU DMA Pipeline</option>
+                                    <option value="extreme_unsloth_qlora_hotswap">L9 Extreme: Unsloth QLoRA to GGUF/SafeTensors WASM/NPU Hot-Swap</option>
+                                    <option value="extreme_autopoietic_ast_pgo_bolt">L10 Extreme: Autopoietic SLM AST Synthesis + PGO/BOLT Self-Recompile</option>
+                                    <option value="impossible_council_chrono_phantom">L11 Frontier-Hard: Council-of-Elders Debate + ChronoWarp 4D + Phantom Swarm</option>
                                 </select>
                                 <button type="button" id="cockpit-proc-play-btn" class="btn btn-sm btn-primary" onclick="cockpitPlayAnimatedProcess()"><i class="fa fa-play"></i> Animate</button>
                                 <button type="button" id="cockpit-proc-step-btn" class="btn btn-sm" onclick="cockpitStepAnimatedProcess()"><i class="fa fa-forward-step"></i> Step</button>
@@ -2436,7 +2441,11 @@
                             <select id="cfg-active-provider" class="settings-input" style="cursor:pointer;">
                                 <option value="auto">Smart Auto-Route (Model-Aware Local/Frontier)</option>
                                 <option value="ollama">Ollama (Local Self-Hosted)</option>
-                                <option value="local_openai">Local OpenAI Server (llama.cpp / LM Studio / vLLM / SGLang)</option>
+                                <option value="local_openai">Local OpenAI Server (Custom URL)</option>
+                                <option value="llamacpp">llama.cpp Server (:8080)</option>
+                                <option value="lmstudio">LM Studio (:1234)</option>
+                                <option value="vllm">vLLM Server (:8000)</option>
+                                <option value="sglang">SGLang Server (:30000)</option>
                                 <option value="in-process">In-Process GGUF (Local Fallback)</option>
                                 <option value="anthropic">Anthropic (Claude)</option>
                                 <option value="openai">OpenAI (GPT / o-series)</option>
@@ -5267,10 +5276,15 @@
             const modelInput = document.getElementById('cfg-active-model');
             const tempSlider = document.getElementById('cfg-temperature');
 
+            const activeProv = provSel ? provSel.value : 'ollama';
             const payload = {
-                active_provider: provSel ? provSel.value : 'ollama',
-                active_model: (modelInput && modelInput.value.trim()) ? modelInput.value.trim() : 'qwen2.5-coder:1.5b',
+                active_provider: activeProv,
+                active_model: (modelInput && modelInput.value.trim()) ? modelInput.value.trim() : (activeProv === 'ollama' ? 'qwen2.5-coder:1.5b' : 'auto'),
                 temperature: tempSlider ? parseFloat(tempSlider.value) : 0.2,
+                fim_model: currentCloudSettings?.fim_model || null,
+                chat_model: currentCloudSettings?.chat_model || null,
+                composer_model: currentCloudSettings?.composer_model || null,
+                rca_model: currentCloudSettings?.rca_model || null,
                 anthropic_api_key: document.getElementById('cfg-anthropic-key')?.value.trim() || null,
                 anthropic_base_url: document.getElementById('cfg-anthropic-url')?.value.trim() || null,
                 openai_api_key: document.getElementById('cfg-openai-key')?.value.trim() || null,
@@ -10263,7 +10277,7 @@ sim_out = execute_scenario(scenario_name)
             try {
                 const devMem = (typeof navigator !== 'undefined' && navigator.deviceMemory) ? Number(navigator.deviceMemory) : 8;
                 const availRam = Number(cockpitState.latestPacket?.available_ram_mb || 4096);
-                const py = (devMem > 8 && availRam > 2048) ? await initPyodidePwaSimulator() : null;
+                const py = (devMem >= 8 && availRam > 2048) ? await initPyodidePwaSimulator() : null;
                 if (py) {
                     term.textContent += "[Pyodide WASM] Running Python simulation in-browser...\n";
                     if (py.globals && typeof py.globals.set === 'function') {
@@ -11161,11 +11175,67 @@ sim_out = execute_scenario(scenario_name)
                     { name: 'Linearizable OK', desc: 'Confirm zero split-brain divergence across cluster mesh', control: null },
                 ],
             },
+            super_complex_microvm_overlayfs: {
+                tierLabel: 'L7 Super-Complex',
+                tierStyle: { bg: '#164e63', fg: '#a5f3fc' },
+                stages: [
+                    { name: 'Snapshot Repo', desc: 'Capture bounded workspace snapshot without touching /dev/shm', control: null },
+                    { name: 'Overlay CoW Cap', desc: 'Mirror workspace with 64 MiB total / 8 MiB file safety caps', control: { action: 'execute_tiered_task', tier: 'microvm', task: 'overlayfs_cow_preflight', capability: 'fs:cow' } },
+                    { name: 'Jail Boot', desc: 'Spawn isolated ephemeral sandbox with PGID guard', control: { action: 'execute_tiered_task', tier: 'microvm', task: 'microvm_jail_boot', capability: 'vm:exec' } },
+                    { name: 'Seccomp/eBPF Gate', desc: 'Enforce syscall allowlist & IMDS SSRF block inside jail', control: { action: 'apply_ebpf_policy', mode: 'enforce_kill' } },
+                    { name: 'Atomic Merge', desc: 'Promote verified diff atomically or roll back on fault', control: { action: 'canary_rollback' } },
+                ],
+            },
+            super_complex_zero_copy_npu_dma: {
+                tierLabel: 'L8 Super-Complex',
+                tierStyle: { bg: '#1e3a8a', fg: '#bfdbfe' },
+                stages: [
+                    { name: 'Arrow Columnar', desc: 'Pin aligned zero-copy Apache Arrow f32 tensor buffers', control: null },
+                    { name: 'SHM SPSC Ring', desc: 'Reserve bounded lock-free SPSC slot with spin timeout guard', control: null },
+                    { name: 'WASI-NN Fuel Cap', desc: 'Execute guest tensor kernel under StoreLimits + fuel ceiling', control: { action: 'execute_tiered_task', tier: 'wasm', task: 'wasi_nn_zero_copy_infer', capability: 'wasm:invoke' } },
+                    { name: 'NPU DMA Route', desc: 'Schedule DMA transfer respecting thermal <=78C headroom', control: { action: 'lookahead_probe' } },
+                    { name: 'Zero-Copy Verify', desc: 'Confirm 0 tensor copies and bounded resident RAM', control: null },
+                ],
+            },
+            extreme_unsloth_qlora_hotswap: {
+                tierLabel: 'L9 Extreme',
+                tierStyle: { bg: '#581c87', fg: '#f3e8ff' },
+                stages: [
+                    { name: 'Failure Dataset', desc: 'Curate instruction tuning batch from failure casebook & OTel traces', control: { action: 'sync_vector_fabric', payload: { failure_snapshot: true } } },
+                    { name: 'QLoRA Bounded', desc: 'Execute 4-bit LoRA export with streaming copy (no RAM spike)', control: null },
+                    { name: 'BLAKE3 & Shape', desc: 'Verify SafeTensors tensor geometry, disjoint spans, and BLAKE3 digest', control: null },
+                    { name: 'RAM Budget Check', desc: 'Enforce <=1536 MB / 2-model resident budget & <=78C thermal gate', control: { action: 'governor_mode', mode: 'balanced' } },
+                    { name: 'Atomic Swap', desc: 'Swap adapter or roll back cleanly on SLA breach', control: { action: 'rollback_model_weights' } },
+                ],
+            },
+            extreme_autopoietic_ast_pgo_bolt: {
+                tierLabel: 'L10 Extreme',
+                tierStyle: { bg: '#7c2d12', fg: '#fed7aa' },
+                stages: [
+                    { name: 'AST Diagnostic', desc: 'Capture compiler/runtime trace & map hot AST symbol paths', control: { action: 'predictive_pgo_advice' } },
+                    { name: 'SLM Patch Synth', desc: 'Synthesize minimal candidate patch preserving unsafe invariants', control: null },
+                    { name: 'Sandbox Verify', desc: 'Compile & verify with CARGO_BUILD_JOBS=1 inside isolated sandbox', control: { action: 'execute_tiered_task', tier: 'wasm', task: 'ast_policy_static_check', capability: 'wasm:invoke' } },
+                    { name: 'ThinLTO+PGO', desc: 'Rebuild hot layout with ThinLTO (safe for 8GB host RAM)', control: { action: 'trigger_pgo_bolt', mode: 'auto' } },
+                    { name: 'Rollback Ready', desc: 'Seal provenance receipt & arm canary rollback handle', control: { action: 'canary_rollback' } },
+                ],
+            },
+            impossible_council_chrono_phantom: {
+                tierLabel: 'L11 Frontier-Hard',
+                tierStyle: { bg: '#134e4a', fg: '#99f6e4' },
+                stages: [
+                    { name: 'Fork 4D Snapshot', desc: 'Capture ChronoWarp atomic checkpoint before speculative debate', control: null },
+                    { name: 'Council Critique', desc: 'Run multi-agent adversarial review over proposed change', control: { action: 'propose_bft_workflow', workflow: 'Council critique round', simulate_byzantine: false } },
+                    { name: 'Phantom Load', desc: 'Replay synthetic traffic percentiles against candidate state', control: { action: 'inject_chaos', kind: 'latency_spike', intensity: 0.3 } },
+                    { name: 'Consensus Verdict', desc: 'Gate promotion on 2f+1 honest quorum + SLA compliance', control: { action: 'propose_bft_workflow', workflow: 'Seal council verdict', simulate_byzantine: false } },
+                    { name: 'Commit or Rewind', desc: 'Commit verified winner or rewind cleanly in <50ms', control: { action: 'ebpf_quarantine_rollback' } },
+                ],
+            },
         };
 
         const processAnimatorState = {
             key: 'super_complex_closed_loop',
             step: -1,
+            failedStage: -1,
             playing: false,
             timerId: null,
         };
@@ -11188,20 +11258,21 @@ sim_out = execute_scenario(scenario_name)
             const parts = [];
             stages.forEach((st, idx) => {
                 const x = startX + idx * (boxW + gap);
-                const isDone = idx < processAnimatorState.step;
-                const isCur = idx === processAnimatorState.step;
+                const isFailed = idx === processAnimatorState.failedStage;
+                const isDone = !isFailed && idx < processAnimatorState.step;
+                const isCur = !isFailed && idx === processAnimatorState.step;
                 if (idx > 0) {
                     const prevX = startX + (idx - 1) * (boxW + gap) + boxW;
-                    const edgeCol = isDone || isCur ? '#38bdf8' : '#334155';
+                    const edgeCol = isFailed ? '#ef4444' : ((isDone || isCur) ? '#38bdf8' : '#334155');
                     const dash = isCur && !reducedMotion ? ' stroke-dasharray="4 3"' : '';
-                    parts.push(`<line x1="${prevX}" y1="48" x2="${x}" y2="48" stroke="${edgeCol}" stroke-width="${isCur ? 3 : 2}"${dash} />`);
+                    parts.push(`<line x1="${prevX}" y1="48" x2="${x}" y2="48" stroke="${edgeCol}" stroke-width="${(isCur || isFailed) ? 3 : 2}"${dash} />`);
                 }
-                const fill = isCur ? '#0c4a6e' : (isDone ? '#064e3b' : '#18181b');
-                const stroke = isCur ? '#38bdf8' : (isDone ? '#10b981' : '#3f3f46');
-                const textCol = isCur ? '#f0f9ff' : (isDone ? '#6ee7b7' : '#cbd5e1');
+                const fill = isFailed ? '#7f1d1d' : (isCur ? '#0c4a6e' : (isDone ? '#064e3b' : '#18181b'));
+                const stroke = isFailed ? '#ef4444' : (isCur ? '#38bdf8' : (isDone ? '#10b981' : '#3f3f46'));
+                const textCol = isFailed ? '#fecaca' : (isCur ? '#f0f9ff' : (isDone ? '#6ee7b7' : '#cbd5e1'));
                 parts.push(
                     `<g data-stage-idx="${idx}">` +
-                    `<rect x="${x}" y="20" width="${boxW}" height="56" rx="6" fill="${fill}" stroke="${stroke}" stroke-width="${isCur ? 2.5 : 1.5}" />` +
+                    `<rect x="${x}" y="20" width="${boxW}" height="56" rx="6" fill="${fill}" stroke="${stroke}" stroke-width="${(isCur || isFailed) ? 2.5 : 1.5}" />` +
                     `<text x="${x + boxW / 2}" y="42" fill="#94a3b8" font-size="9" text-anchor="middle" font-family="monospace">STAGE ${idx + 1}</text>` +
                     `<text x="${x + boxW / 2}" y="59" fill="${textCol}" font-size="10" font-weight="bold" text-anchor="middle" font-family="monospace">${escapeHtml(st.name)}</text>` +
                     `</g>`
@@ -11231,6 +11302,7 @@ sim_out = execute_scenario(scenario_name)
                 processAnimatorState.timerId = null;
             }
             processAnimatorState.step = -1;
+            processAnimatorState.failedStage = -1;
             const playBtn = document.getElementById('cockpit-proc-play-btn');
             if (playBtn) playBtn.innerHTML = '<i class="fa fa-play"></i> Animate';
             cockpitRenderProcessPipelineSvg();
@@ -11246,6 +11318,7 @@ sim_out = execute_scenario(scenario_name)
                 if (playBtn) playBtn.innerHTML = '<i class="fa fa-play"></i> Animate';
                 return false;
             }
+            processAnimatorState.failedStage = -1;
             processAnimatorState.step += 1;
             cockpitRenderProcessPipelineSvg();
             const stage = stages[processAnimatorState.step];
@@ -11254,6 +11327,8 @@ sim_out = execute_scenario(scenario_name)
                 const ack = await cockpitSendControl(stage.control);
                 if (myRunId !== (processAnimatorState.runId || 0)) return false;
                 if (ack && ack.ok === false) {
+                    processAnimatorState.failedStage = processAnimatorState.step;
+                    cockpitRenderProcessPipelineSvg();
                     appendCockpitLog(`[ANIM ERR] Stage ${processAnimatorState.step + 1} (${stage.name}) rejected: ${ack.message || 'control failed'}`, '#ef4444');
                     processAnimatorState.playing = false;
                     const playBtn = document.getElementById('cockpit-proc-play-btn');

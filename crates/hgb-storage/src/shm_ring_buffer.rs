@@ -72,8 +72,17 @@ unsafe impl Send for ShmRingBuffer {}
 // SAFETY: Shared `&self` access uses lock-free atomic CAS reservation + commit cursors.
 unsafe impl Sync for ShmRingBuffer {}
 
+const MAX_SHM_RING_CAPACITY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SHM_COMMIT_SPINS: usize = 1_000_000;
+
 impl ShmRingBuffer {
     pub fn new(name: &str, capacity: usize) -> Result<Self> {
+        if capacity == 0 || capacity > MAX_SHM_RING_CAPACITY_BYTES {
+            return Err(HgbError::Storage(format!(
+                "SHM Ring Buffer capacity {} out of safe bounds (1..={})",
+                capacity, MAX_SHM_RING_CAPACITY_BYTES
+            )));
+        }
         let shm_dir = Path::new("/dev/shm");
         let path = if shm_dir.is_dir() && OpenOptions::new().write(true).open("/dev/null").is_ok() {
             shm_dir.join(format!("hgb_ring_{}", name))
@@ -246,8 +255,19 @@ impl ShmRingBuffer {
                         self.write_ring_bytes(w_res as usize + 4, bytes);
                     }
                     fence(Ordering::Release);
+                    let mut spins = 0usize;
                     while self.write_head_atomic().load(Ordering::Acquire) != w_res {
-                        std::hint::spin_loop();
+                        spins += 1;
+                        if spins >= MAX_SHM_COMMIT_SPINS {
+                            return Err(HgbError::Storage(
+                                "SHM Ring Buffer write commit wait timed out (stalled producer)".to_string(),
+                            ));
+                        }
+                        if spins % 1024 == 0 {
+                            std::thread::yield_now();
+                        } else {
+                            std::hint::spin_loop();
+                        }
                     }
                     self.write_head_atomic().store(next_res, Ordering::Release);
                     self.total_pushes.fetch_add(1, Ordering::Relaxed);
@@ -315,8 +335,19 @@ impl ShmRingBuffer {
                         self.read_ring_bytes(r_res as usize + 4, &mut out);
                     }
                     fence(Ordering::Release);
+                    let mut spins = 0usize;
                     while self.read_head_atomic().load(Ordering::Acquire) != r_res {
-                        std::hint::spin_loop();
+                        spins += 1;
+                        if spins >= MAX_SHM_COMMIT_SPINS {
+                            return Err(HgbError::Storage(
+                                "SHM Ring Buffer read commit wait timed out (stalled consumer)".to_string(),
+                            ));
+                        }
+                        if spins % 1024 == 0 {
+                            std::thread::yield_now();
+                        } else {
+                            std::hint::spin_loop();
+                        }
                     }
                     self.read_head_atomic().store(next_r_res, Ordering::Release);
                     self.total_pops.fetch_add(1, Ordering::Relaxed);
@@ -338,13 +369,28 @@ impl ShmRingBuffer {
         if r_head >= w_head {
             return Ok(0); // Buffer empty
         }
+        let unread = w_head - r_head;
+        if unread < 4 {
+            return Err(HgbError::Storage(
+                "SHM Ring Buffer corrupt unread frame (<4 bytes)".to_string(),
+            ));
+        }
 
         let mut len_bytes = [0u8; 4];
-        // SAFETY: `r_head < w_head` guarantees at least 4 bytes written by producer.
+        // SAFETY: `r_head + 4 <= w_head` verified above.
         unsafe {
             self.read_ring_bytes(r_head, &mut len_bytes);
         }
         let msg_len = u32::from_le_bytes(len_bytes) as usize;
+        let consumed = match 4usize.checked_add(msg_len) {
+            Some(c) if msg_len > 0 && c <= unread => c,
+            _ => {
+                return Err(HgbError::Storage(format!(
+                    "SHM Ring Buffer corrupt frame length {} (unread {})",
+                    msg_len, unread
+                )));
+            }
+        };
         let copy_len = msg_len.min(buf.len());
 
         // SAFETY: Payload slice `[r_head + 4 .. r_head + 4 + copy_len)` was published before `w_head`.
@@ -352,7 +398,7 @@ impl ShmRingBuffer {
             self.read_ring_bytes(r_head + 4, &mut buf[..copy_len]);
         }
 
-        let next_r = (r_head + 4 + msg_len) as u64;
+        let next_r = (r_head + consumed) as u64;
         fence(Ordering::Release);
         self.read_reserve_atomic().store(next_r, Ordering::Release);
         self.read_head_atomic().store(next_r, Ordering::Release);

@@ -193,7 +193,7 @@ class MojoPowerApexKernelBridge:
                 )
             )
             return _PARTITION_CODE_TO_MODE.get(code, PARTITION_ISOLATED)
-        if temp_c >= 82.0 or mem_pct >= 92.0:
+        if temp_c >= 78.0 or mem_pct >= 92.0:
             return PARTITION_ISOLATED
         apex_down = apex_fail_rate >= 0.5
         cloud_down = cloud_fail_rate >= 0.5

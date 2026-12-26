@@ -683,20 +683,34 @@ pub const WEBGPU_COCKPIT_HTML: &str = r##"<!DOCTYPE html>
         try {
           const adapter = await navigator.gpu.requestAdapter();
           if (adapter) {
-            backendEl.textContent = '🚀 WebGPU Hardware Render Pipeline (WGSL)';
-            backendEl.style.color = '#10b981';
+            backendEl.textContent = 'Canvas2D Direct Accelerate (WebGPU adapter detected)';
+            backendEl.style.color = '#38bdf8';
           }
         } catch(e) {
-          backendEl.textContent = '⚡ Canvas2D Direct Accelerate (Fallback)';
+          backendEl.textContent = 'Canvas2D Direct Accelerate (Fallback)';
         }
       } else {
-        backendEl.textContent = '⚡ Canvas2D Direct Accelerate (Fallback)';
+        backendEl.textContent = 'Canvas2D Direct Accelerate (Fallback)';
       }
     }
     initGraphics();
 
-    // 3D/2D force simulation loop
-    function render() {
+    // 3D/2D force simulation loop (throttled to <=10Hz, pauses when hidden/reduced-motion)
+    let lastRenderTs = 0;
+    const prefersReducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    function render(ts) {
+      if (document.hidden) {
+        setTimeout(() => requestAnimationFrame(render), 500);
+        return;
+      }
+      if (prefersReducedMotion && lastRenderTs > 0) {
+        return;
+      }
+      if (ts && lastRenderTs && (ts - lastRenderTs) < 100) {
+        requestAnimationFrame(render);
+        return;
+      }
+      lastRenderTs = ts || performance.now();
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       const cx = canvas.width / 2;
       const cy = canvas.height / 2;
@@ -740,19 +754,51 @@ pub const WEBGPU_COCKPIT_HTML: &str = r##"<!DOCTYPE html>
         ctx.fillText(n.label || n.id, px + 12, py + 4);
       });
 
-      requestAnimationFrame(render);
+      if (!prefersReducedMotion) {
+        setTimeout(() => requestAnimationFrame(render), 100);
+      }
     }
     requestAnimationFrame(render);
 
-    // WebSocket connection
-    const hgbToken = new URLSearchParams(window.location.search).get('token') || sessionStorage.getItem('hgb_token') || '';
-    if (hgbToken) sessionStorage.setItem('hgb_token', hgbToken);
+    // WebSocket connection with backoff and URL token scrubbing
+    const urlParams = new URLSearchParams(window.location.search);
+    const urlTok = urlParams.get('token') || urlParams.get('hgb_token');
+    if (urlTok) {
+      sessionStorage.setItem('hgb_token', urlTok);
+      if (window.history && window.history.replaceState) {
+        urlParams.delete('token');
+        urlParams.delete('hgb_token');
+        const qs = urlParams.toString();
+        window.history.replaceState(null, '', window.location.pathname + (qs ? '?' + qs : '') + window.location.hash);
+      }
+    }
+    const hgbToken = sessionStorage.getItem('hgb_token') || '';
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/cockpit/ws${hgbToken ? '?token=' + encodeURIComponent(hgbToken) : ''}`);
-
-    ws.onmessage = (event) => {
-      try {
-        const snap = JSON.parse(event.data);
+    let ws = null;
+    let wsBackoff = 2000;
+    function connectCockpitWs() {
+      if (document.hidden) return;
+      ws = new WebSocket(`${proto}//${window.location.host}/cockpit/ws${hgbToken ? '?token=' + encodeURIComponent(hgbToken) : ''}`);
+      ws.onopen = () => {
+        wsBackoff = 2000;
+        const el = document.getElementById('backendStatus');
+        if (el) el.textContent = 'CONNECTED';
+      };
+      ws.onerror = () => {
+        const el = document.getElementById('backendStatus');
+        if (el) el.textContent = 'WS ERROR';
+      };
+      ws.onclose = () => {
+        const el = document.getElementById('backendStatus');
+        if (el) el.textContent = 'RECONNECTING...';
+        if (!document.hidden) {
+          setTimeout(connectCockpitWs, wsBackoff);
+          wsBackoff = Math.min(30000, wsBackoff * 2);
+        }
+      };
+      ws.onmessage = (event) => {
+        try {
+          const snap = JSON.parse(event.data);
         nodes = snap.nodes || [];
         edges = snap.edges || [];
         document.getElementById('tempVal').textContent = snap.host_temp_c ? snap.host_temp_c.toFixed(1) + ' °C' : '--';
@@ -763,8 +809,15 @@ pub const WEBGPU_COCKPIT_HTML: &str = r##"<!DOCTYPE html>
         if (snap.latest_agent_thought) {
           document.getElementById('thoughtLog').textContent = snap.latest_agent_thought;
         }
-      } catch(e) {}
-    };
+        } catch(e) {}
+      };
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && (!ws || ws.readyState === WebSocket.CLOSED)) {
+        connectCockpitWs();
+      }
+    });
+    connectCockpitWs();
 
     // Steering buttons
     async function sendSteer(cmd, payload = {}) {
@@ -773,15 +826,19 @@ pub const WEBGPU_COCKPIT_HTML: &str = r##"<!DOCTYPE html>
         headers['Authorization'] = 'Bearer ' + hgbToken;
         headers['X-Hgb-Token'] = hgbToken;
       }
-      const res = await fetch('/cockpit/api/steer', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ command: cmd, payload, sender: 'WebGpuCockpitUI' })
-      });
       try {
+        const res = await fetch('/cockpit/api/steer', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ command: cmd, payload, sender: 'WebGpuCockpitUI' })
+        });
         const ack = await res.json();
-        document.getElementById('thoughtLog').textContent = `[ACK] ${ack.command}: ${ack.message}`;
-      } catch (_) {}
+        document.getElementById('thoughtLog').textContent = res.ok
+          ? `[ACK] ${ack.command}: ${ack.message}`
+          : `[ERR HTTP ${res.status}] ${ack.message || ack.error || 'steer failed'}`;
+      } catch (err) {
+        document.getElementById('thoughtLog').textContent = `[ERR] ${err}`;
+      }
     }
 
     document.getElementById('btnSpawn').onclick = () => sendSteer('spawn_microvm');

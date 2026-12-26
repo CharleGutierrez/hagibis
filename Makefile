@@ -224,7 +224,7 @@ pgo-release:
 		echo "ERROR: Profile data $(PGO_DATA_DIR)/merged.profdata not found. Run 'make pgo-train' and 'make pgo-merge' first." >&2; \
 		exit 1; \
 	fi
-	RUSTFLAGS="-Cprofile-use=$(PGO_DATA_DIR)/merged.profdata -Cllvm-args=-pgo-warn-missing-function -Clto=fat -Ccodegen-units=1 -Ctarget-cpu=native $(BOLT_RELOC_FLAGS)" cargo build --release -p hgb-cli -p hgb-daemon -p hgb-wasm-kernel
+	CARGO_BUILD_JOBS=1 OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1 RUSTFLAGS="-Cprofile-use=$(PGO_DATA_DIR)/merged.profdata -Cllvm-args=-pgo-warn-missing-function -Clto=thin -Ccodegen-units=1 -Ctarget-cpu=native $(BOLT_RELOC_FLAGS)" cargo build --release -p hgb-cli -p hgb-daemon -p hgb-wasm-kernel
 	@mkdir -p target/release
 	@cp -f $(CARGO_TARGET_DIR)/release/hgb target/release/hgb 2>/dev/null || true
 	@cp -f $(CARGO_TARGET_DIR)/release/hgbd target/release/hgbd 2>/dev/null || true
@@ -327,16 +327,17 @@ pgo-bolt-dynatune:
 	@echo "======================================================================"
 	@echo " [PGO-BOLT-Dynatune] Initializing Hardware-Coordinated PGO + BOLT Pipeline"
 	@echo "======================================================================"
-	@echo "[PGO-BOLT-Dynatune] 1. Pre-training hook: Setting performance governor..."
+	@echo "[PGO-BOLT-Dynatune] 1. Checking thermal headroom before setting governor..."
+	@TEMP=$$(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -nr | head -n 1); \
+	if [ -n "$$TEMP" ] && [ "$$TEMP" -ge 78000 ]; then \
+		echo "ERROR: CPU thermal threshold high ($$(expr $$TEMP / 1000)°C >= 78°C). Aborting PGO+BOLT run." >&2; \
+		exit 1; \
+	fi
+	@echo "[PGO-BOLT-Dynatune] 2. Pre-training hook: Setting performance governor..."
 	@if [ -x "/home/toshiba/My AI Project/kernel-optimizer/dynabook-kernel-ctl" ]; then \
 		"/home/toshiba/My AI Project/kernel-optimizer/dynabook-kernel-ctl" profile performance 2>/dev/null || true; \
 	elif [ -f "scripts/cpu-governor.sh" ]; then \
 		bash scripts/cpu-governor.sh performance 2>/dev/null || true; \
-	fi
-	@echo "[PGO-BOLT-Dynatune] 2. Checking thermal headroom..."
-	@TEMP=$$(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -nr | head -n 1); \
-	if [ -n "$$TEMP" ] && [ "$$TEMP" -ge 78000 ]; then \
-		echo "WARNING: CPU thermal threshold high ($$(expr $$TEMP / 1000)°C >= 78°C). Throttling pre-run..." >&2; \
 	fi
 	@echo "[PGO-BOLT-Dynatune] 3. Running complete PGO + BOLT pipeline..."
 	$(MAKE) pgo-bolt
@@ -364,16 +365,17 @@ pgo-dynatune:
 	@echo "======================================================================"
 	@echo " [PGO-Dynatune] Initializing Hardware-Coordinated PGO Pipeline"
 	@echo "======================================================================"
-	@echo "[PGO-Dynatune] 1. Pre-training hook: Querying hardware & setting performance profile..."
+	@echo "[PGO-Dynatune] 1. Checking thermal headroom before setting governor..."
+	@TEMP=$$(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -nr | head -n 1); \
+	if [ -n "$$TEMP" ] && [ "$$TEMP" -ge 78000 ]; then \
+		echo "ERROR: CPU thermal threshold high ($$(expr $$TEMP / 1000)°C >= 78°C). Aborting PGO run." >&2; \
+		exit 1; \
+	fi
+	@echo "[PGO-Dynatune] 2. Pre-training hook: Querying hardware & setting performance profile..."
 	@if [ -x "/home/toshiba/My AI Project/kernel-optimizer/dynabook-kernel-ctl" ]; then \
 		"/home/toshiba/My AI Project/kernel-optimizer/dynabook-kernel-ctl" profile performance 2>/dev/null || true; \
 	elif [ -f "scripts/cpu-governor.sh" ]; then \
 		bash scripts/cpu-governor.sh performance 2>/dev/null || true; \
-	fi
-	@echo "[PGO-Dynatune] 2. Checking thermal headroom..."
-	@TEMP=$$(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -nr | head -n 1); \
-	if [ -n "$$TEMP" ] && [ "$$TEMP" -ge 78000 ]; then \
-		echo "WARNING: CPU thermal threshold high ($$(expr $$TEMP / 1000)°C >= 78°C). Throttling pre-run..." >&2; \
 	fi
 	@echo "[PGO-Dynatune] 3. Running instrumented build and training..."
 	$(MAKE) pgo-build

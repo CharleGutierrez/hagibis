@@ -1380,11 +1380,9 @@ async fn probe_gemini_live_models(
     oauth_token: Option<&str>,
 ) -> Vec<(String, String)> {
     let req = if let Some(key) = api_key {
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models?key={}&pageSize=100",
-            key
-        );
-        client.get(url)
+        client
+            .get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100")
+            .header("x-goog-api-key", key)
     } else if let Some(tok) = oauth_token {
         client
             .get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100")

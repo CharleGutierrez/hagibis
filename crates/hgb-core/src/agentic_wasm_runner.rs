@@ -225,6 +225,7 @@ struct ArrowHostState {
     allow_write: bool,
     read_ops: u64,
     write_ops: u64,
+    limits: wasmtime::StoreLimits,
 }
 
 // SAFETY: Pointers inside `ArrowHostState` live strictly within the enclosing synchronous Wasm call.
@@ -430,6 +431,14 @@ impl AgenticWasmPluginRunner {
                 limits.initial_pages
             )));
         }
+        if let Some(max_pages) = limits.maximum_pages {
+            if max_pages > allowed_pages {
+                return Err(HgbError::SandboxViolation(format!(
+                    "Plugin '{name}' max memory {} pages exceeds capability cap {allowed_pages} pages",
+                    max_pages
+                )));
+            }
+        }
 
         let module = Module::new(&self.engine, wasm_bytes)
             .map_err(|e| HgbError::Execution(format!("Wasm compilation failed for '{name}': {e}")))?;
@@ -516,12 +525,20 @@ impl AgenticWasmPluginRunner {
             write_ptrs.insert(col_id, (s.as_mut_ptr(), s.len()));
         }
 
+        let max_mem_bytes = usize::try_from(plugin.capabilities.max_memory_bytes)
+            .unwrap_or(DEFAULT_PLUGIN_MAX_MEMORY_BYTES as usize);
+        let store_limits = wasmtime::StoreLimitsBuilder::new()
+            .memory_size(max_mem_bytes)
+            .instances(1)
+            .tables(4)
+            .build();
         let host_state = ArrowHostState {
             read_cols: read_ptrs,
             write_cols: write_ptrs,
             allow_write: plugin.capabilities.allow_arrow_write,
             read_ops: 0,
             write_ops: 0,
+            limits: store_limits,
         };
 
         let engine = self.engine.clone();
@@ -541,6 +558,7 @@ impl AgenticWasmPluginRunner {
             }
 
             let mut store = Store::new(&engine, host_state);
+            store.limiter(|s| &mut s.limits);
             store
                 .set_fuel(fuel_limit)
                 .map_err(|e| HgbError::Execution(format!("Failed to seed Wasm fuel: {e}")))?;

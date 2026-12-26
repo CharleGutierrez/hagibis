@@ -212,6 +212,14 @@ impl EbpfSyscallPolicy {
 
         // Match each denied syscall; on hit jump cleanly to deny_ret right after ALLOW
         let count = denied.len();
+        if count > u8::MAX as usize - 1 {
+            return vec![
+                bpf_stmt(BPF_LD | BPF_W | BPF_ABS, 4),
+                bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_CURRENT, 1, 0),
+                bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+                bpf_stmt(BPF_RET | BPF_K, deny_ret),
+            ];
+        }
         for (idx, nr) in denied.into_iter().enumerate() {
             let remaining = (count - 1 - idx) as u8;
             // jt = remaining + 1 skips over remaining comparisons and the ALLOW return -> lands on deny_ret

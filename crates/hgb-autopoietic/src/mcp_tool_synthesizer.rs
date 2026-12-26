@@ -282,13 +282,17 @@ impl WitSynthesizer {
         )
     }
 
-    /// Derives the primary exported function name from a tool name
+    /// Derives the primary exported function name from a tool name (strictly sanitized to `[a-zA-Z0-9_]`)
     pub fn derive_function_name(tool_name: &str) -> String {
-        let clean = tool_name
+        let stripped = tool_name
             .trim_start_matches("hgb_")
             .trim_start_matches("skill_")
             .trim_start_matches("plugin_")
             .replace('-', "_");
+        let clean: String = stripped
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
         if clean.is_empty() {
             "execute".to_string()
         } else {

@@ -323,14 +323,33 @@ impl CopilotAuthEngine {
         Ok(session)
     }
 
-    /// Saves credentials to local cache file.
+    /// Saves credentials atomically with mode 0600 on Unix.
     pub fn save_credentials(&self, creds: &CopilotCredentials) -> Result<()> {
         if let Some(parent) = self.cache_path.parent() {
             let _ = std::fs::create_dir_all(parent);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
         let json = serde_json::to_string_pretty(creds)
             .map_err(|e| HgbError::Serialization(format!("Failed to serialize credentials: {e}")))?;
-        std::fs::write(&self.cache_path, json)?;
+        let tmp_path = self.cache_path.with_extension(format!("tmp.{}", std::process::id()));
+        {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp_path)?;
+            f.write_all(json.as_bytes())?;
+            let _ = f.sync_all();
+        }
+        std::fs::rename(&tmp_path, &self.cache_path)?;
         Ok(())
     }
 
@@ -357,6 +376,13 @@ impl CopilotAuthEngine {
 
     /// Gets active session token, automatically refreshing if expired using cached GitHub token.
     pub async fn get_valid_session_token(&self) -> Result<String> {
+        static COPILOT_REFRESH_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        let _refresh_guard = COPILOT_REFRESH_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+
         let mut creds = match self.load_credentials()? {
             Some(c) => c,
             None => {
@@ -402,7 +428,12 @@ impl CopilotAuthEngine {
         let endpoint = if creds.api_endpoint.is_empty() {
             COPILOT_CHAT_API_DEFAULT.to_string()
         } else {
-            format!("{}/chat/completions", creds.api_endpoint.trim_end_matches('/'))
+            let trimmed = creds.api_endpoint.trim_end_matches('/');
+            if trimmed.ends_with("/chat/completions") {
+                trimmed.to_string()
+            } else {
+                format!("{}/chat/completions", trimmed)
+            }
         };
 
         let mut headers = HeaderMap::new();

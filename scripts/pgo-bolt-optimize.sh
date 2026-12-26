@@ -363,6 +363,9 @@ for k, v in items.items():
     print(f"{k}={shlex.quote(v)}")
 PY
 )"
+        if [ "$_TOTAL_RAM_MB" -le 9216 ]; then
+            PREDICTIVE_RECOMMENDED_JOBS=1
+        fi
         export HGB_NPU_WEIGHT HGB_IGPU_WEIGHT HGB_CPU_WEIGHT
         export HGB_NPU_ROUTING_ADVICE_FILE="$NPU_ROUTING_ADVICE_FILE"
         export HGB_PGO_BUILD_INTENSITY="$PREDICTIVE_BUILD_INTENSITY"
@@ -553,6 +556,7 @@ optimize_binary() {
                 cp -f "$CACHED_PROFDATA" "$MERGED_PROFDATA"
             else
                 echo "• [Phase 1/4] Compiling $BIN_NAME with LLVM PGO instrumentation..."
+                CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}" OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1 \
                 RUSTFLAGS="-Cprofile-generate=$PGO_PROFDATA_DIR -Ctarget-cpu=native" \
                     cargo build --offline --release -p "$PKG_NAME" --bin "$BIN_NAME" --target-dir "$TARGET_DIR"
                 
@@ -580,7 +584,8 @@ optimize_binary() {
 
                 if [ "$PREDICTIVE_WORKLOAD_FOCUS" != "low_thermal_wasm_simd_lite" ] || [ "$WORKLOAD_PROFILE" = true ]; then
                     echo "  • Training on hgb-core benchmark kernels (pgo_workload.rs)..."
-                    cargo bench -p hgb-core --bench pgo_workload --target-dir "$TARGET_DIR" -- --nocapture 2>/dev/null || true
+                    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}" OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1 \
+                        cargo bench -p hgb-core --bench pgo_workload --target-dir "$TARGET_DIR" -- --nocapture 2>/dev/null || true
                 fi
 
                 # Masterclass chapter training (skip heavy full chapter sweep during profile-only thermal throttling unless --workload-profile)

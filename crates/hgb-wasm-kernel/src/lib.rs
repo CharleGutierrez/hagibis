@@ -275,10 +275,12 @@ pub fn fs_read(path: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let mut data = std::fs::read(path).map_err(|e| e.to_string())?;
-        if data.len() > max_bytes {
-            data.truncate(max_bytes);
-        }
+        use std::io::Read;
+        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let mut data = Vec::new();
+        file.take(max_bytes as u64)
+            .read_to_end(&mut data)
+            .map_err(|e| e.to_string())?;
         Ok(data)
     }
 }

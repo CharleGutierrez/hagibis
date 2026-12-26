@@ -819,7 +819,7 @@ offload_via_archive() {
         ext="tar.zst"
         tmp_archive="${archive_dir}/.${asset_id}.tmp.$$.${RANDOM}.${ext}"
         final_archive="${archive_dir}/${asset_id}.${ext}"
-        tar -C "$parent_dir" -cf - "$base_name" | zstd -q -T0 -3 -o "$tmp_archive"
+        tar -C "$parent_dir" -cf - "$base_name" | zstd -q -T1 -3 -o "$tmp_archive"
     else
         codec="gzip"
         ext="tar.gz"

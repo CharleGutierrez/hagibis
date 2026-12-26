@@ -49,7 +49,9 @@ class NonceReplayGuard:
                 cutoff = now_ms - max_skew_ms
                 self._seen = {k: v for k, v in self._seen.items() if v >= cutoff}
                 if len(self._seen) >= self._max:
-                    self._seen.clear()
+                    keep_n = max(1, self._max // 2)
+                    newest = sorted(self._seen.items(), key=lambda kv: kv[1], reverse=True)[:keep_n]
+                    self._seen = dict(newest)
             self._seen[nonce] = int(ts_ms)
             return True
 
@@ -278,9 +280,12 @@ def verify_mcp_invocation_zero_trust(
         raise ZeroTrustMcpError("Missing _signed_policy envelope in strict zero-trust mode")
 
     if signed_env is not None:
-        env_tool, _ = verify_mcp_payload(eff_secret, signed_env, replay_guard=replay_guard)
+        env_tool, env_args = verify_mcp_payload(eff_secret, signed_env, replay_guard=replay_guard)
         if env_tool != tool_name:
             raise ZeroTrustMcpError(f"Signed envelope tool '{env_tool}' != requested '{tool_name}'")
+        unsigned_args = {k: v for k, v in arguments.items() if k not in ("_capability_token", "_signed_envelope", "_signed_policy")}
+        if isinstance(env_args, dict) and env_args != unsigned_args:
+            raise ZeroTrustMcpError("Signed envelope arguments do not match requested tool arguments")
     elif eff_strict:
         raise ZeroTrustMcpError("Missing _signed_envelope in strict zero-trust mode")
 

@@ -733,14 +733,15 @@ function renderTelemetry(snap) {
     document.getElementById('metric-patches').innerText = snap.self_healing.total_patches_applied;
   }
   const stream = document.getElementById('thought-stream');
+  const esc = (s) => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   if (snap.recent_thoughts) {
     stream.innerHTML = snap.recent_thoughts.slice(-15).reverse().map(t => `
       <div class="thought-card">
         <div class="thought-header">
-          <span>${t.agent_role} [${t.agent_id}]</span>
-          <span>CONF: ${(t.confidence_score * 100).toFixed(0)}%</span>
+          <span>${esc(t.agent_role)} [${esc(t.agent_id)}]</span>
+          <span>CONF: ${(Number(t.confidence_score || 0) * 100).toFixed(0)}%</span>
         </div>
-        <div>${t.hypothesis}</div>
+        <div>${esc(t.hypothesis)}</div>
       </div>
     `).join('');
   }

@@ -4833,7 +4833,10 @@ impl VisualIdeServer {
                     })),
                 ).into_response();
             }
-            if !matches!(prov.as_str(), "ollama" | "local_openai") {
+            if !matches!(
+                prov.as_str(),
+                "ollama" | "local_openai" | "llamacpp" | "lmstudio" | "vllm" | "sglang" | "in-process" | "in-process-gguf"
+            ) {
                 let parsed = match reqwest::Url::parse(url) {
                     Ok(u) => u,
                     Err(_) => {
@@ -7772,7 +7775,12 @@ finally:
                     { "id": "extreme_byzantine_pbft", "tier": "L3 Extreme", "title": "Byzantine 3f+1 Swarm Consensus & Equivocation Rejection", "stages": ["Propose DAG", "Equivocation Trap", "View Change", "2f+1 Quorum", "Ledger Seal"] },
                     { "id": "extreme_mojo_hysteresis_psi", "tier": "L4 Extreme", "title": "Mojo Homeostatic 500ms-Ahead OOM/PSI Suppression", "stages": ["OOM/PSI Surge", "Deadband Clamp", "Govern Override", "Slab Reclaim", "Restore Balanced"] },
                     { "id": "impossible_non_terminating_spec", "tier": "L5 Frontier-Hard", "title": "Bounded Fuel + Landlock Halting Guard", "stages": ["Unbounded Spec", "Fuel Ceiling", "Process Group", "Bounded Halt", "Proof Certificate"] },
-                    { "id": "impossible_split_brain_consensus", "tier": "L6 Frontier-Hard", "title": "FLP/CAP Split-Brain Merkle Anti-Entropy Converge", "stages": ["Link Partition", "Fence Minority", "Merkle Diff", "Witness Converge", "Linearizable OK"] }
+                    { "id": "impossible_split_brain_consensus", "tier": "L6 Frontier-Hard", "title": "FLP/CAP Split-Brain Merkle Anti-Entropy Converge", "stages": ["Link Partition", "Fence Minority", "Merkle Diff", "Witness Converge", "Linearizable OK"] },
+                    { "id": "super_complex_microvm_overlayfs", "tier": "L7 Super-Complex", "title": "Firecracker MicroVM + OverlayFS Dual-Sandbox Handoff", "stages": ["Snapshot Repo", "Overlay CoW Cap", "Jail Boot", "Seccomp/eBPF Gate", "Atomic Merge"] },
+                    { "id": "super_complex_zero_copy_npu_dma", "tier": "L8 Super-Complex", "title": "Zero-Copy WASI-NN / Arrow / SHM SPSC + NPU DMA Pipeline", "stages": ["Arrow Columnar", "SHM SPSC Ring", "WASI-NN Fuel Cap", "NPU DMA Route", "Zero-Copy Verify"] },
+                    { "id": "extreme_unsloth_qlora_hotswap", "tier": "L9 Extreme", "title": "Unsloth QLoRA to GGUF/SafeTensors WASM/NPU Hot-Swap", "stages": ["Failure Dataset", "QLoRA Bounded", "BLAKE3 & Shape", "RAM Budget Check", "Atomic Swap"] },
+                    { "id": "extreme_autopoietic_ast_pgo_bolt", "tier": "L10 Extreme", "title": "Autopoietic SLM AST Synthesis + PGO/BOLT Self-Recompile", "stages": ["AST Diagnostic", "SLM Patch Synth", "Sandbox Verify", "ThinLTO+PGO", "Rollback Ready"] },
+                    { "id": "impossible_council_chrono_phantom", "tier": "L11 Frontier-Hard", "title": "Council-of-Elders Debate + ChronoWarp 4D + Phantom Swarm", "stages": ["Fork 4D Snapshot", "Council Critique", "Phantom Load", "Consensus Verdict", "Commit or Rewind"] }
                 ]
             })),
         )

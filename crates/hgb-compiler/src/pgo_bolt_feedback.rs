@@ -566,7 +566,7 @@ impl OptimizationPassSynthesizer {
         rustc_flags.push(format!("-C inline-threshold={}", inline_threshold));
         rustc_flags.push("-C target-cpu=native".to_string());
         rustc_flags.push("-C opt-level=3".to_string());
-        rustc_flags.push("-C lto=fat".to_string());
+        rustc_flags.push("-C lto=thin".to_string());
         rustc_flags.push("-C codegen-units=1".to_string());
         // Linker relocation preservation for BOLT
         rustc_flags.push("-C link-arg=-Wl,-q".to_string());
@@ -724,9 +724,10 @@ impl PgoOptimizationManifest {
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self, PgoFeedbackError> {
-        let mut file = File::open(path)?;
+        const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+        let file = File::open(path)?;
         let mut content = String::new();
-        file.read_to_string(&mut content)?;
+        file.take(MAX_MANIFEST_BYTES).read_to_string(&mut content)?;
         let manifest: Self = serde_json::from_str(&content)?;
         Ok(manifest)
     }

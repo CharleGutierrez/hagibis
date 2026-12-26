@@ -175,16 +175,38 @@ impl CodexAuthEngine {
         })
     }
 
-    /// Save credentials into Hagibis persistent storage (`~/.hgb/codex_auth.json` and `~/.hgb/credentials.json`)
+    /// Save credentials atomically with mode 0600 into Hagibis persistent storage.
     pub fn save_credentials(creds: &CodexCredentials) -> Result<()> {
         let hgb_dir = Self::hgb_dir();
         std::fs::create_dir_all(&hgb_dir).map_err(HgbError::Io)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&hgb_dir, std::fs::Permissions::from_mode(0o700));
+        }
+
+        let write_secret_atomic = |path: &PathBuf, content: &str| -> Result<()> {
+            use std::io::Write;
+            let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp).map_err(HgbError::Io)?;
+            f.write_all(content.as_bytes()).map_err(HgbError::Io)?;
+            let _ = f.sync_all();
+            std::fs::rename(&tmp, path).map_err(HgbError::Io)?;
+            Ok(())
+        };
 
         // 1. Save dedicated codex_auth.json
         let dedicated_path = hgb_dir.join("codex_auth.json");
         let json_str = serde_json::to_string_pretty(creds)
             .map_err(|e| HgbError::Serialization(e.to_string()))?;
-        std::fs::write(&dedicated_path, json_str).map_err(HgbError::Io)?;
+        write_secret_atomic(&dedicated_path, &json_str)?;
 
         // 2. Also update ~/.hgb/credentials.json for unified discoverability
         let creds_file = hgb_dir.join("credentials.json");
@@ -210,7 +232,7 @@ impl CodexAuthEngine {
 
         let updated = serde_json::to_string_pretty(&map)
             .map_err(|e| HgbError::Serialization(e.to_string()))?;
-        std::fs::write(&creds_file, updated).map_err(HgbError::Io)?;
+        write_secret_atomic(&creds_file, &updated)?;
 
         Ok(())
     }
@@ -270,8 +292,15 @@ impl CodexAuthEngine {
         Self::load_credentials().is_some()
     }
 
-    /// Refresh token using auth.openai.com
+    /// Refresh token using auth.openai.com (serialized to avoid rotating-token races)
     pub async fn refresh_tokens(&self, creds: &mut CodexCredentials) -> Result<bool> {
+        static CODEX_REFRESH_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        let _refresh_guard = CODEX_REFRESH_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+
         let refresh_token = match &creds.refresh_token {
             Some(r) if !r.trim().is_empty() => r.clone(),
             _ => return Ok(false),
@@ -534,6 +563,15 @@ impl CodexAuthEngine {
                                     }
                                 }
                             }
+                        }
+                        "error" | "response.failed" => {
+                            let msg = val
+                                .get("error")
+                                .and_then(|e| e.get("message").or_else(|| e.as_str().map(|_| e)))
+                                .or_else(|| val.get("message"))
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| data_part.to_string());
+                            return Err(HgbError::Provider(format!("Codex stream error: {}", msg)));
                         }
                         _ => {}
                     }

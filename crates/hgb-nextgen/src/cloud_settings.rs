@@ -539,8 +539,23 @@ impl CloudSettings {
             }
         }
 
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| format!("Serialization error: {}", e))?;
+        let json = {
+            let mut merged = if file_path.exists() {
+                std::fs::read_to_string(&file_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw).ok())
+                    .unwrap_or_default()
+            } else {
+                serde_json::Map::new()
+            };
+            if let Ok(serde_json::Value::Object(new_fields)) = serde_json::to_value(self) {
+                for (k, v) in new_fields {
+                    merged.insert(k, v);
+                }
+            }
+            serde_json::to_string_pretty(&merged)
+                .map_err(|e| format!("Serialization error: {}", e))?
+        };
 
         // Determine parent directory and unique temporary file path in the same directory for atomic rename
         let parent = file_path.parent().unwrap_or_else(|| Path::new("."));
@@ -858,6 +873,10 @@ impl CloudSettings {
                     if self.groq_api_key.is_some() { return "groq".to_string(); }
                     if self.openrouter_api_key.is_some() { return "openrouter".to_string(); }
                     if self.nvidia_api_key.is_some() { return "nvidia".to_string(); }
+                    if self.azure_api_key.is_some() { return "azure".to_string(); }
+                    if self.local_openai_base_url.as_deref().map(|u| !u.trim().is_empty() && u.trim() != "http://127.0.0.1:8080/v1").unwrap_or(false) {
+                        return "local_openai".to_string();
+                    }
                     return "ollama".to_string();
                 }
             }
@@ -1209,15 +1228,20 @@ impl CloudSettings {
                     .ok_or_else(|| "GitHub Copilot returned empty completion".to_string())
             }
             "local_openai" | "llamacpp" | "lmstudio" | "vllm" | "sglang" => {
-                let base = self.local_openai_base_url.as_deref()
+                let default_port_url = match provider.as_str() {
+                    "lmstudio" => "http://127.0.0.1:1234/v1",
+                    "vllm" => "http://127.0.0.1:8000/v1",
+                    "sglang" => "http://127.0.0.1:30000/v1",
+                    _ => "http://127.0.0.1:8080/v1",
+                };
+                let configured = self.local_openai_base_url.as_deref()
                     .map(str::trim)
-                    .filter(|u| !u.is_empty())
-                    .unwrap_or(match provider.as_str() {
-                        "lmstudio" => "http://127.0.0.1:1234/v1",
-                        "vllm" => "http://127.0.0.1:8000/v1",
-                        "sglang" => "http://127.0.0.1:30000/v1",
-                        _ => "http://127.0.0.1:8080/v1",
-                    });
+                    .filter(|u| !u.is_empty());
+                let base = match (provider.as_str(), configured) {
+                    ("lmstudio" | "vllm" | "sglang", Some("http://127.0.0.1:8080/v1")) => default_port_url,
+                    (_, Some(u)) => u,
+                    (_, None) => default_port_url,
+                };
                 is_restricted_local_endpoint_url(base)?;
                 effective.dispatch_openai_compatible(
                     &client,
