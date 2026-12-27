@@ -154,14 +154,14 @@ async def buffered_append_async(
             await fh.write(payload_line)
             await fh.flush()
             fileno = fh.fileno()
-        try:
-            await asyncio.wait_for(
-                asyncio.to_thread(os.fsync, fileno),
-                timeout=max(0.01, float(fsync_timeout_secs)),
-            )
-            return True
-        except (asyncio.TimeoutError, OSError):
-            return False
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(os.fsync, fileno),
+                    timeout=max(0.01, float(fsync_timeout_secs)),
+                )
+                return True
+            except (asyncio.TimeoutError, OSError):
+                return False
 
     try:
         await asyncio.wait_for(
@@ -188,6 +188,10 @@ class OutboxRecord:
     max_attempts: int = 5
     last_error: str = ""
     status: str = OutboxStatus.PENDING.value
+    lease_owner: str = ""
+    lease_token: str = ""
+    lease_expires_at_ms: int = 0
+    traceparent: str = ""
 
 
 def canonical_json_bytes(payload: Any) -> bytes:
@@ -301,7 +305,8 @@ class PersistentTransactionalOutbox:
                 last_error TEXT NOT NULL DEFAULT '',
                 lease_owner TEXT NOT NULL DEFAULT '',
                 lease_token TEXT NOT NULL DEFAULT '',
-                lease_expires_at_ms INTEGER NOT NULL DEFAULT 0
+                lease_expires_at_ms INTEGER NOT NULL DEFAULT 0,
+                traceparent TEXT NOT NULL DEFAULT ''
             );
             CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_active_idem
                 ON outbox_messages (idempotency_key)
@@ -334,6 +339,7 @@ class PersistentTransactionalOutbox:
             ("lease_owner", "ALTER TABLE outbox_messages ADD COLUMN lease_owner TEXT NOT NULL DEFAULT '';"),
             ("lease_token", "ALTER TABLE outbox_messages ADD COLUMN lease_token TEXT NOT NULL DEFAULT '';"),
             ("lease_expires_at_ms", "ALTER TABLE outbox_messages ADD COLUMN lease_expires_at_ms INTEGER NOT NULL DEFAULT 0;"),
+            ("traceparent", "ALTER TABLE outbox_messages ADD COLUMN traceparent TEXT NOT NULL DEFAULT '';"),
         )
         changed = False
         for col, ddl in migrations:
@@ -413,6 +419,10 @@ class PersistentTransactionalOutbox:
             updated_at_ms=int(r[10]),
             next_attempt_at_ms=int(r[11]),
             last_error=str(r[12]),
+            lease_owner=str(r[13]) if len(r) > 13 else "",
+            lease_token=str(r[14]) if len(r) > 14 else "",
+            lease_expires_at_ms=int(r[15]) if len(r) > 15 else 0,
+            traceparent=str(r[16]) if len(r) > 16 else "",
         )
 
     def _recover_expired_leases_locked(self, now_ms: int) -> None:
@@ -547,8 +557,15 @@ class PersistentTransactionalOutbox:
             except OutboxBackpressureError:
                 remaining.extend(lines[idx:])
                 break
-            except Exception:
-                # Corrupt spill line skipped safely
+            except Exception as exc:
+                self.quarantine_poisoned_payload(
+                    idempotency_key=f"corrupt-spill-{uuid.uuid4().hex[:12]}",
+                    channel="spill_recovery",
+                    operation="drain_disk_spill",
+                    entity_id=f"line-{idx}",
+                    payload={"raw_line": line[:2048]},
+                    error=f"Corrupt disk spill JSONL line: {exc}",
+                )
                 continue
         with self._lock:
             if remaining:
@@ -690,6 +707,8 @@ class PersistentTransactionalOutbox:
         max_attempts: Optional[int] = None,
         next_attempt_at_ms: int = 0,
         op_prefix: str = "outbox-op",
+        traceparent: str = "",
+        dedup_completed: bool = False,
     ) -> OutboxRecord:
         if not self.rate_limiter.try_acquire():
             raise OutboxRateLimitError(
@@ -704,108 +723,162 @@ class PersistentTransactionalOutbox:
             )
         op_id = f"{op_prefix}-{uuid.uuid4().hex[:16]}"
 
-        with self._lock:
-            existing = self._conn.execute(
-                """
-                SELECT op_id, idempotency_key, channel, operation, entity_id, payload_json,
-                       status, attempts, max_attempts, created_at_ms, updated_at_ms,
-                       next_attempt_at_ms, last_error
-                FROM outbox_messages
-                WHERE idempotency_key = ? AND status IN ('PENDING', 'IN_FLIGHT')
-                LIMIT 1
-                """,
-                (idempotency_key,),
-            ).fetchone()
-            if existing:
-                return self._row_to_record(existing)
+        def _tx() -> OutboxRecord:
+            with self._lock:
+                self._conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    if dedup_completed:
+                        done = self._conn.execute(
+                            "SELECT updated_at_ms FROM outbox_idempotency_ledger "
+                            "WHERE idempotency_key = ? AND status = 'COMPLETED'",
+                            (idempotency_key,),
+                        ).fetchone()
+                        if done:
+                            self._conn.commit()
+                            return OutboxRecord(
+                                op_id=f"completed-{idempotency_key[:16]}",
+                                idempotency_key=idempotency_key,
+                                channel=channel,
+                                operation=operation,
+                                entity_id=entity_id,
+                                payload=payload,
+                                created_at_ms=int(done[0]),
+                                updated_at_ms=int(done[0]),
+                                status=OutboxStatus.DELIVERED.value,
+                                traceparent=traceparent,
+                            )
 
-            active_row = self._conn.execute(
-                "SELECT COUNT(*) FROM outbox_messages WHERE status IN ('PENDING', 'IN_FLIGHT')"
-            ).fetchone()
-            active_count = int(active_row[0]) if active_row else 0
-            if active_count >= self.max_pending_messages:
-                if self.spill_to_disk(idempotency_key, channel, operation, entity_id, payload, reason):
-                    return OutboxRecord(
-                        op_id=f"spill-{uuid.uuid4().hex[:16]}",
-                        idempotency_key=idempotency_key,
-                        channel=channel,
-                        operation=operation,
-                        entity_id=entity_id,
-                        payload=payload,
-                        created_at_ms=now_ms,
-                        updated_at_ms=now_ms,
-                        next_attempt_at_ms=int(next_attempt_at_ms),
-                        attempts=0,
-                        max_attempts=eff_max_attempts,
-                        last_error=f"spilled_to_disk:{reason[:256]}",
-                        status=OutboxStatus.PENDING.value,
+                    existing = self._conn.execute(
+                        """
+                        SELECT op_id, idempotency_key, channel, operation, entity_id, payload_json,
+                               status, attempts, max_attempts, created_at_ms, updated_at_ms,
+                               next_attempt_at_ms, last_error, lease_owner, lease_token,
+                               lease_expires_at_ms, traceparent
+                        FROM outbox_messages
+                        WHERE idempotency_key = ? AND status IN ('PENDING', 'IN_FLIGHT')
+                        LIMIT 1
+                        """,
+                        (idempotency_key,),
+                    ).fetchone()
+                    if existing:
+                        self._conn.commit()
+                        return self._row_to_record(existing)
+
+                    active_row = self._conn.execute(
+                        "SELECT COUNT(*) FROM outbox_messages WHERE status IN ('PENDING', 'IN_FLIGHT')"
+                    ).fetchone()
+                    active_count = int(active_row[0]) if active_row else 0
+                    if active_count >= self.max_pending_messages:
+                        self._conn.rollback()
+                        if self.spill_to_disk(idempotency_key, channel, operation, entity_id, payload, reason):
+                            return OutboxRecord(
+                                op_id=f"spill-{uuid.uuid4().hex[:16]}",
+                                idempotency_key=idempotency_key,
+                                channel=channel,
+                                operation=operation,
+                                entity_id=entity_id,
+                                payload=payload,
+                                created_at_ms=now_ms,
+                                updated_at_ms=now_ms,
+                                next_attempt_at_ms=int(next_attempt_at_ms),
+                                attempts=0,
+                                max_attempts=eff_max_attempts,
+                                last_error=f"spilled_to_disk:{reason[:256]}",
+                                status=OutboxStatus.PENDING.value,
+                                traceparent=traceparent,
+                            )
+                        raise OutboxBackpressureError(
+                            f"Outbox backpressure ceiling reached ({active_count}/{self.max_pending_messages})"
+                        )
+
+                    self._conn.execute(
+                        """
+                        INSERT INTO outbox_messages (
+                            op_id, idempotency_key, channel, operation, entity_id,
+                            payload_json, status, attempts, max_attempts,
+                            created_at_ms, updated_at_ms, next_attempt_at_ms, last_error, traceparent
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, 'PENDING', 0, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            op_id,
+                            idempotency_key,
+                            channel,
+                            operation,
+                            entity_id,
+                            payload_json,
+                            eff_max_attempts,
+                            now_ms,
+                            now_ms,
+                            int(next_attempt_at_ms),
+                            reason[:512],
+                            traceparent[:128],
+                        ),
                     )
-                raise OutboxBackpressureError(
-                    f"Outbox backpressure ceiling reached ({active_count}/{self.max_pending_messages})"
-                )
+                    self._conn.commit()
+                except sqlite3.IntegrityError:
+                    self._conn.rollback()
+                    dup = self._conn.execute(
+                        """
+                        SELECT op_id, idempotency_key, channel, operation, entity_id, payload_json,
+                               status, attempts, max_attempts, created_at_ms, updated_at_ms,
+                               next_attempt_at_ms, last_error, lease_owner, lease_token,
+                               lease_expires_at_ms, traceparent
+                        FROM outbox_messages
+                        WHERE idempotency_key = ? AND status IN ('PENDING', 'IN_FLIGHT')
+                        LIMIT 1
+                        """,
+                        (idempotency_key,),
+                    ).fetchone()
+                    if dup:
+                        return self._row_to_record(dup)
+                    raise
+                except Exception:
+                    self._conn.rollback()
+                    raise
 
-            self._conn.execute(
-                """
-                INSERT INTO outbox_messages (
-                    op_id, idempotency_key, channel, operation, entity_id,
-                    payload_json, status, attempts, max_attempts,
-                    created_at_ms, updated_at_ms, next_attempt_at_ms, last_error
+                if self.ring is not None:
+                    staged = {
+                        "op_id": op_id,
+                        "idempotency_key": idempotency_key,
+                        "channel": channel,
+                        "operation": operation,
+                        "entity_id": entity_id,
+                        "payload": payload,
+                        "created_at_ms": now_ms,
+                        "traceparent": traceparent,
+                    }
+                    self.ring.push(canonical_json_bytes(staged))
+                self._append_event(
+                    {
+                        "event": "queued_offline",
+                        "op_id": op_id,
+                        "idempotency_key": idempotency_key,
+                        "channel": channel,
+                        "operation": operation,
+                        "reason": reason[:256],
+                        "traceparent": traceparent,
+                        "ts_ms": now_ms,
+                    }
                 )
-                VALUES (?, ?, ?, ?, ?, ?, 'PENDING', 0, ?, ?, ?, ?, ?)
-                """,
-                (
-                    op_id,
-                    idempotency_key,
-                    channel,
-                    operation,
-                    entity_id,
-                    payload_json,
-                    eff_max_attempts,
-                    now_ms,
-                    now_ms,
-                    int(next_attempt_at_ms),
-                    reason[:512],
-                ),
-            )
-            self._conn.commit()
-            if self.ring is not None:
-                staged = {
-                    "op_id": op_id,
-                    "idempotency_key": idempotency_key,
-                    "channel": channel,
-                    "operation": operation,
-                    "entity_id": entity_id,
-                    "payload": payload,
-                    "created_at_ms": now_ms,
-                }
-                self.ring.push(canonical_json_bytes(staged))
-            self._append_event(
-                {
-                    "event": "queued_offline",
-                    "op_id": op_id,
-                    "idempotency_key": idempotency_key,
-                    "channel": channel,
-                    "operation": operation,
-                    "reason": reason[:256],
-                    "ts_ms": now_ms,
-                }
+            return OutboxRecord(
+                op_id=op_id,
+                idempotency_key=idempotency_key,
+                channel=channel,
+                operation=operation,
+                entity_id=entity_id,
+                payload=payload,
+                created_at_ms=now_ms,
+                updated_at_ms=now_ms,
+                next_attempt_at_ms=int(next_attempt_at_ms),
+                attempts=0,
+                max_attempts=eff_max_attempts,
+                last_error=reason[:512],
+                status=OutboxStatus.PENDING.value,
+                traceparent=traceparent,
             )
 
-        return OutboxRecord(
-            op_id=op_id,
-            idempotency_key=idempotency_key,
-            channel=channel,
-            operation=operation,
-            entity_id=entity_id,
-            payload=payload,
-            created_at_ms=now_ms,
-            updated_at_ms=now_ms,
-            next_attempt_at_ms=int(next_attempt_at_ms),
-            attempts=0,
-            max_attempts=eff_max_attempts,
-            last_error=reason[:512],
-            status=OutboxStatus.PENDING.value,
-        )
+        return self._run_with_busy_retry(_tx)
 
     def _count_status(self, status: str, channel: Optional[str] = None) -> int:
         with self._lock:
@@ -929,7 +1002,8 @@ class PersistentTransactionalOutbox:
                         f"""
                         SELECT op_id, idempotency_key, channel, operation, entity_id, payload_json,
                                status, attempts, max_attempts, created_at_ms, updated_at_ms,
-                               next_attempt_at_ms, last_error
+                               next_attempt_at_ms, last_error, lease_owner, lease_token,
+                               lease_expires_at_ms, traceparent
                         FROM outbox_messages
                         WHERE status = ? {chan_clause} {backoff_clause}
                         ORDER BY seq ASC LIMIT ?
@@ -955,6 +1029,9 @@ class PersistentTransactionalOutbox:
                         if cur.rowcount == 1:
                             rec.status = OutboxStatus.IN_FLIGHT.value
                             rec.updated_at_ms = eff_now
+                            rec.lease_owner = owner_val
+                            rec.lease_token = token
+                            rec.lease_expires_at_ms = lease_exp
                             claimed.append(rec)
                     self._conn.commit()
                     return claimed
@@ -1003,40 +1080,107 @@ class PersistentTransactionalOutbox:
 
         return bool(self._run_with_busy_retry(_tx))
 
+    def reap_stale_leases(self, now_ms: Optional[int] = None) -> int:
+        """Reclaims expired IN_FLIGHT leases back to PENDING and returns the count recovered."""
+        eff_now = time.time_ns() // 1_000_000 if now_ms is None else int(now_ms)
+        cutoff = eff_now - self.in_flight_lease_ms
+
+        def _tx() -> int:
+            with self._lock:
+                self._conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    cur = self._conn.execute(
+                        """
+                        UPDATE outbox_messages
+                        SET status = 'PENDING',
+                            updated_at_ms = ?,
+                            lease_owner = '',
+                            lease_token = '',
+                            lease_expires_at_ms = 0
+                        WHERE status = 'IN_FLIGHT'
+                          AND ((lease_expires_at_ms > 0 AND lease_expires_at_ms <= ?)
+                               OR (lease_expires_at_ms = 0 AND updated_at_ms <= ?))
+                        """,
+                        (eff_now, eff_now, cutoff),
+                    )
+                    self._conn.commit()
+                    return int(cur.rowcount)
+                except Exception:
+                    self._conn.rollback()
+                    raise
+
+        return int(self._run_with_busy_retry(_tx))
+
     def mark_delivered(
         self,
         op_id: str,
         *,
         response: Optional[Dict[str, Any]] = None,
-    ) -> None:
+        lease_token: Optional[str] = None,
+    ) -> bool:
         now_ms = time.time_ns() // 1_000_000
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT idempotency_key, channel, operation, entity_id FROM outbox_messages WHERE op_id = ?",
-                (op_id,),
-            ).fetchone()
-            self._conn.execute(
-                "UPDATE outbox_messages SET status = 'DELIVERED', updated_at_ms = ? WHERE op_id = ?",
-                (now_ms, op_id),
-            )
-            if row and response is not None:
-                raw_json = json.dumps(response, sort_keys=True, default=str)
-                digest = hashlib.blake2b(raw_json.encode("utf-8"), digest_size=32).hexdigest()
-                self._conn.execute(
-                    """
-                    INSERT INTO outbox_idempotency_ledger
-                        (idempotency_key, channel, operation, entity_id, status, response_json, response_blake2b, created_at_ms, updated_at_ms)
-                    VALUES (?, ?, ?, ?, 'COMPLETED', ?, ?, ?, ?)
-                    ON CONFLICT(idempotency_key) DO UPDATE SET
-                        status='COMPLETED',
-                        response_json=excluded.response_json,
-                        response_blake2b=excluded.response_blake2b,
-                        updated_at_ms=excluded.updated_at_ms
-                    """,
-                    (row[0], row[1], row[2], row[3], raw_json, digest, now_ms, now_ms),
-                )
-            self._conn.commit()
-            self._append_event({"event": "replayed", "op_id": op_id, "ts_ms": now_ms})
+
+        def _tx() -> bool:
+            with self._lock:
+                self._conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    if lease_token is not None:
+                        cur = self._conn.execute(
+                            """
+                            UPDATE outbox_messages
+                            SET status = 'DELIVERED',
+                                updated_at_ms = ?,
+                                lease_owner = '',
+                                lease_token = '',
+                                lease_expires_at_ms = 0
+                            WHERE op_id = ? AND status = 'IN_FLIGHT' AND lease_token = ?
+                            """,
+                            (now_ms, op_id, lease_token),
+                        )
+                    else:
+                        cur = self._conn.execute(
+                            """
+                            UPDATE outbox_messages
+                            SET status = 'DELIVERED',
+                                updated_at_ms = ?,
+                                lease_owner = '',
+                                lease_token = '',
+                                lease_expires_at_ms = 0
+                            WHERE op_id = ?
+                            """,
+                            (now_ms, op_id),
+                        )
+                    if cur.rowcount == 0:
+                        self._conn.rollback()
+                        return False
+                    row = self._conn.execute(
+                        "SELECT idempotency_key, channel, operation, entity_id FROM outbox_messages WHERE op_id = ?",
+                        (op_id,),
+                    ).fetchone()
+                    if row and response is not None:
+                        raw_json = json.dumps(response, sort_keys=True, default=str)
+                        digest = hashlib.blake2b(raw_json.encode("utf-8"), digest_size=32).hexdigest()
+                        self._conn.execute(
+                            """
+                            INSERT INTO outbox_idempotency_ledger
+                                (idempotency_key, channel, operation, entity_id, status, response_json, response_blake2b, created_at_ms, updated_at_ms)
+                            VALUES (?, ?, ?, ?, 'COMPLETED', ?, ?, ?, ?)
+                            ON CONFLICT(idempotency_key) DO UPDATE SET
+                                status='COMPLETED',
+                                response_json=excluded.response_json,
+                                response_blake2b=excluded.response_blake2b,
+                                updated_at_ms=excluded.updated_at_ms
+                            """,
+                            (row[0], row[1], row[2], row[3], raw_json, digest, now_ms, now_ms),
+                        )
+                    self._conn.commit()
+                except Exception:
+                    self._conn.rollback()
+                    raise
+                self._append_event({"event": "replayed", "op_id": op_id, "ts_ms": now_ms})
+                return True
+
+        return bool(self._run_with_busy_retry(_tx))
 
     def mark_failed(
         self,
@@ -1046,59 +1190,86 @@ class PersistentTransactionalOutbox:
         retryable: bool = True,
         backoff_base_ms: Optional[float] = None,
         backoff_max_ms: Optional[float] = None,
+        retry_after_secs: Optional[float] = None,
         now_ms: Optional[int] = None,
         deterministic_jitter: bool = False,
+        full_jitter: bool = True,
+        lease_token: Optional[str] = None,
     ) -> OutboxStatus:
         eff_now = time.time_ns() // 1_000_000 if now_ms is None else int(now_ms)
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT attempts, max_attempts, idempotency_key FROM outbox_messages WHERE op_id = ?",
-                (op_id,),
-            ).fetchone()
-            if not row:
-                return OutboxStatus.DEAD_LETTER
-            new_attempts = int(row[0]) + 1
-            max_att = max(1, int(row[1]))
-            idem_key = str(row[2])
 
-            if (not retryable) or new_attempts >= max_att:
-                next_status = OutboxStatus.DEAD_LETTER
-                next_attempt_at_ms = eff_now
-            else:
-                next_status = OutboxStatus.PENDING
-                delay_ms = compute_exponential_backoff_ms(
-                    new_attempts,
-                    base_ms=backoff_base_ms or self.default_backoff_base_ms,
-                    max_ms=backoff_max_ms or self.default_backoff_max_ms,
-                    deterministic_key=(idem_key if deterministic_jitter else None),
+        def _tx() -> OutboxStatus:
+            with self._lock:
+                self._conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    row = self._conn.execute(
+                        "SELECT attempts, max_attempts, idempotency_key, status, lease_token FROM outbox_messages WHERE op_id = ?",
+                        (op_id,),
+                    ).fetchone()
+                    if not row:
+                        self._conn.rollback()
+                        return OutboxStatus.DEAD_LETTER
+                    if lease_token is not None and (str(row[3]) != OutboxStatus.IN_FLIGHT.value or str(row[4]) != lease_token):
+                        self._conn.rollback()
+                        return OutboxStatus(str(row[3])) if str(row[3]) in OutboxStatus._value2member_map_ else OutboxStatus.PENDING
+                    new_attempts = int(row[0]) + 1
+                    max_att = max(1, int(row[1]))
+                    idem_key = str(row[2])
+
+                    if (not retryable) or new_attempts >= max_att:
+                        next_status = OutboxStatus.DEAD_LETTER
+                        next_attempt_at_ms = eff_now
+                    else:
+                        next_status = OutboxStatus.PENDING
+                        if full_jitter and not deterministic_jitter:
+                            eff_base = max(1.0, float(backoff_base_ms or self.default_backoff_base_ms))
+                            eff_max = max(eff_base, float(backoff_max_ms or self.default_backoff_max_ms))
+                            cap_ms = min(eff_max, eff_base * (2.0 ** (new_attempts - 1)))
+                            delay_ms = random.random() * cap_ms
+                        else:
+                            delay_ms = compute_exponential_backoff_ms(
+                                new_attempts,
+                                base_ms=backoff_base_ms or self.default_backoff_base_ms,
+                                max_ms=backoff_max_ms or self.default_backoff_max_ms,
+                                deterministic_key=(idem_key if deterministic_jitter else None),
+                            )
+                        if retry_after_secs is not None and retry_after_secs > 0.0:
+                            delay_ms = max(delay_ms, float(retry_after_secs) * 1000.0)
+                        next_attempt_at_ms = eff_now + int(round(delay_ms))
+
+                    self._conn.execute(
+                        """
+                        UPDATE outbox_messages
+                        SET attempts = ?,
+                            status = ?,
+                            last_error = ?,
+                            updated_at_ms = ?,
+                            next_attempt_at_ms = ?,
+                            lease_owner = '',
+                            lease_token = '',
+                            lease_expires_at_ms = 0
+                        WHERE op_id = ?
+                        """,
+                        (new_attempts, next_status.value, error[:512], eff_now, next_attempt_at_ms, op_id),
+                    )
+                    self._conn.commit()
+                except Exception:
+                    self._conn.rollback()
+                    raise
+                self._append_event(
+                    {
+                        "event": "replay_failed",
+                        "op_id": op_id,
+                        "status": next_status.value,
+                        "attempts": new_attempts,
+                        "next_attempt_at_ms": next_attempt_at_ms,
+                        "error": error[:256],
+                        "ts_ms": eff_now,
+                    }
                 )
-                next_attempt_at_ms = eff_now + int(round(delay_ms))
+                return next_status
 
-            self._conn.execute(
-                """
-                UPDATE outbox_messages
-                SET attempts = ?,
-                    status = ?,
-                    last_error = ?,
-                    updated_at_ms = ?,
-                    next_attempt_at_ms = ?
-                WHERE op_id = ?
-                """,
-                (new_attempts, next_status.value, error[:512], eff_now, next_attempt_at_ms, op_id),
-            )
-            self._conn.commit()
-            self._append_event(
-                {
-                    "event": "replay_failed",
-                    "op_id": op_id,
-                    "status": next_status.value,
-                    "attempts": new_attempts,
-                    "next_attempt_at_ms": next_attempt_at_ms,
-                    "error": error[:256],
-                    "ts_ms": eff_now,
-                }
-            )
-            return next_status
+        return self._run_with_busy_retry(_tx)
 
     def requeue_dead_letter(self, op_id: str) -> bool:
         now_ms = time.time_ns() // 1_000_000

@@ -1,32 +1,61 @@
-/target
-**/*.rs.bk
-*.log
-.env
-.DS_Store
-/run/
-*.sock
-*.db
-.hagibis/
-.hgb/
-**/.hgb/
-test_app/
-**/test_app/
+# ==============================================================================
+# Hagibis (.gitignore) — Polyglot Rust / Zig / Python / eBPF / WASM Hygiene
+# ==============================================================================
 
-__pycache__/
-*.pyc
-/logs/
-*.a
-*.o
-*.so
-*.wasm.o
-scripts/execve_shim.so
-.zig-cache/
-zig-out/
+# --- Rust & Cargo Build Artifacts ---
+/target/
+crates/*/target/
+**/*.rs.bk
+*.rlib
+*.rmeta
+*.dwo
+*.pdb
 .cargo/
 **/crates/*/.cargo/
-skills/vector-lancedb/failing_ast_snapshots/
 
-# Profiling and Binary Optimization Artifacts (PGO/BOLT)
+# --- Zig Build & Cache Artifacts ---
+.zig-cache/
+zig-cache/
+zig-out/
+
+# --- Python Bytecode, Test/Lint Caches & Virtualenvs ---
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.tox/
+.nox/
+.eggs/
+*.egg-info/
+.coverage
+.coverage.*
+htmlcov/
+.venv/
+venv/
+env/
+ENV/
+
+# --- eBPF, Native C/C++/Mojo Objects & Shared Libraries ---
+*.bpf.o
+*.o
+*.a
+*.so
+*.so.*
+scripts/execve_shim.so
+
+# --- WebAssembly Artifacts (stray builds) ---
+*.wasm
+*.wasm.o
+*.wasm.map
+tool_module.wasm
+# Preserve shipped tracked WASM bundles verified via `git ls-files '*.wasm'`
+!assets/hgb_cockpit_wasm.wasm
+!crates/hgb-daemon/tool_module.wasm
+
+# --- Profiling & Binary Optimization Artifacts (PGO / BOLT) ---
 *.profraw
 *.profdata
 perf.data*
@@ -35,12 +64,29 @@ bolt.log
 /tmp/hgb_*
 /dev/shm/hgb_*
 
-# Web Worker & Node Artifacts
-node_modules/
-dist/
-.wrangler/
-
-# Stray test/build artifacts
-tool_module.wasm
-SKILL.md
+# --- Runtime State, Logs, Databases & Local Secrets ---
+*.log
+.env
+.DS_Store
+/run/
+/logs/
+*.sock
+*.db
+.hagibis/
+.hgb/
+**/.hgb/
+test_app/
+**/test_app/
+skills/vector-lancedb/failing_ast_snapshots/
 *.tmp.*
+
+# --- Web Worker & Node Artifacts (Preserve tracked PWA assets in crates/hgb-nextgen/dist/) ---
+node_modules/
+/dist/
+.wrangler/
+!crates/hgb-nextgen/dist/
+!crates/hgb-nextgen/dist/**
+
+# --- Stray Root Manifests (Preserve tracked skills/*/SKILL.md) ---
+/SKILL.md
+!skills/**/SKILL.md

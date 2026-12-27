@@ -42,7 +42,13 @@ _MIME_MAP: Dict[str, str] = {
 
 
 class GraphNetworkDropoutError(RuntimeError):
-    """Raised when Graph connectivity fails or returns 5xx / timeout."""
+    """Raised when Graph connectivity fails or returns 429 / 5xx / timeout."""
+
+    def __init__(self, message: str, *, retry_after_secs: Optional[float] = None, status_code: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.retry_after_secs = retry_after_secs
+        self.status_code = status_code
+        self.retryable = True
 
 
 class GraphConflictError(RuntimeError):
@@ -217,8 +223,15 @@ class OfficeGraphClient:
             with urllib.request.urlopen(req, timeout=self.config.timeout_s) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            if exc.code >= 500:
-                raise GraphNetworkDropoutError(f"Graph GET HTTP {exc.code}: {exc.reason}") from exc
+            if exc.code == 429 or exc.code >= 500:
+                from integrations.erp_suite.resilience_guard import parse_retry_after_secs
+
+                ra = parse_retry_after_secs(exc.headers.get("Retry-After") if exc.headers else None)
+                raise GraphNetworkDropoutError(
+                    f"Graph GET HTTP {exc.code}: {exc.reason}",
+                    retry_after_secs=ra,
+                    status_code=exc.code,
+                ) from exc
             raise RuntimeError(f"Graph GET HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')}") from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise GraphNetworkDropoutError(f"Graph GET transport failure: {exc}") from exc
@@ -275,8 +288,15 @@ class OfficeGraphClient:
             remote_etag = exc.headers.get("ETag") or exc.headers.get("eTag") or ""
             if exc.code == 412:
                 raise GraphConflictError(cmd.document_id, if_match, remote_etag) from exc
-            if exc.code >= 500:
-                raise GraphNetworkDropoutError(f"Graph PUT HTTP {exc.code}: {exc.reason}") from exc
+            if exc.code == 429 or exc.code >= 500:
+                from integrations.erp_suite.resilience_guard import parse_retry_after_secs
+
+                ra = parse_retry_after_secs(exc.headers.get("Retry-After") if exc.headers else None)
+                raise GraphNetworkDropoutError(
+                    f"Graph PUT HTTP {exc.code}: {exc.reason}",
+                    retry_after_secs=ra,
+                    status_code=exc.code,
+                ) from exc
             raise RuntimeError(f"Graph PUT HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')}") from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise GraphNetworkDropoutError(f"Graph PUT transport failure: {exc}") from exc

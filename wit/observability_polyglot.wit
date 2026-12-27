@@ -220,7 +220,7 @@ interface lockfree-buffer {
     use types.{span-record, latency-percentiles};
 
     /// Appends a completed span into the ring buffer with zero locking overhead
-    push-span: func(record: span-record) -> bool;
+    push-span: func(%record: span-record) -> bool;
 
     /// Drains up to `max-records` from the buffer in FIFO order
     drain-spans: func(max-records: u32) -> list<span-record>;

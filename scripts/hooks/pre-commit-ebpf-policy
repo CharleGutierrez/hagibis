@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Hagibis Pre-Commit Hook: eBPF Policy Drift, .bpf.o Freshness & WIT Contract Gate
+# Install via: make install-hooks
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+STAGED="$(git diff --cached --name-only --diff-filter=ACMR)"
+
+if [[ -z "$STAGED" ]]; then
+    exit 0
+fi
+
+export PYTHONPYCACHEPREFIX="${PYTHONPYCACHEPREFIX:-${HGB_BUILD_ROOT:-/var/tmp/hagibis-builds}/pycache}"
+
+NEED_EBPF=0
+NEED_WIT=0
+
+while IFS= read -r f; do
+    case "$f" in
+        deploy/ebpf/*|deploy/policy/*|deploy/systemd/*|crates/hgb-core/src/ebpf_syscall_sandbox.rs|crates/hgb-core/firecracker.toml)
+            NEED_EBPF=1
+            ;;
+        wit/*|*/wit/*.wit|plugins/wasm/*.wit)
+            NEED_WIT=1
+            ;;
+    esac
+done <<< "$STAGED"
+
+if [[ "$NEED_EBPF" -eq 1 ]]; then
+    echo "[pre-commit] Running eBPF policy drift & .bpf.o freshness linter..."
+    OBJ_ARG=()
+    OUT_OF_TREE_OBJ="${HGB_BUILD_ROOT:-/var/tmp/hagibis-builds}/ebpf/hgb_syscall_sandbox.bpf.o"
+    if [[ -f "$OUT_OF_TREE_OBJ" ]]; then
+        OBJ_ARG=(--object "$OUT_OF_TREE_OBJ")
+    fi
+    python3 "$REPO_ROOT/scripts/lint_ebpf_policy.py" --root "$REPO_ROOT" "${OBJ_ARG[@]}"
+fi
+
+if [[ "$NEED_WIT" -eq 1 ]]; then
+    echo "[pre-commit] Running WASI 0.2 WIT contract validator..."
+    python3 "$REPO_ROOT/scripts/validate_wit.py" --root "$REPO_ROOT"
+fi

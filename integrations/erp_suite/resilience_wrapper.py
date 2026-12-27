@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -123,6 +124,8 @@ class QueuedErpOperation:
     attempts: int = 0
     last_error: str = ""
     status: str = "PENDING"
+    lease_token: str = ""
+    traceparent: str = ""
 
 
 @dataclass
@@ -359,7 +362,7 @@ class ErpCircuitGovernor:
             if extra:
                 skill_entry.update(extra)
             data.setdefault("skills", {})[f"erp:{self.provider}"] = skill_entry
-            tmp = self.registry_path.with_suffix(".json.tmp")
+            tmp = self.registry_path.parent / f".{self.registry_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
             tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
             tmp.replace(self.registry_path)
 
@@ -496,11 +499,62 @@ class ErpStorageFallbackQueue:
             for r in recs
         ]
 
-    def mark_replayed(self, op_id: str) -> None:
-        self.outbox.mark_delivered(op_id)
+    def claim_due_batch(
+        self,
+        max_batch: int = 32,
+        provider: Optional[str] = None,
+        *,
+        respect_backoff: bool = True,
+        lease_owner: str = "",
+    ) -> List[QueuedErpOperation]:
+        recs = self.outbox.claim_due_batch(
+            max_batch=max_batch,
+            channel=provider,
+            respect_backoff=respect_backoff,
+            lease_owner=lease_owner,
+        )
+        return [
+            QueuedErpOperation(
+                op_id=r.op_id,
+                idempotency_key=r.idempotency_key,
+                provider=r.channel,
+                operation=r.operation,
+                entity_id=r.entity_id,
+                payload=r.payload,
+                created_at_ms=r.created_at_ms,
+                attempts=r.attempts,
+                last_error=r.last_error,
+                status=r.status,
+                lease_token=r.lease_token,
+                traceparent=r.traceparent,
+            )
+            for r in recs
+        ]
 
-    def mark_retry_failed(self, op_id: str, error: str, *, retryable: bool = True) -> OutboxStatus:
-        return self.outbox.mark_failed(op_id, error, retryable=retryable)
+    def release_lease(self, op_id: str, lease_token: str) -> bool:
+        if not lease_token:
+            return False
+        return self.outbox.release_lease(op_id, lease_token)
+
+    def mark_replayed(self, op_id: str, *, lease_token: Optional[str] = None) -> bool:
+        return self.outbox.mark_delivered(op_id, lease_token=lease_token)
+
+    def mark_retry_failed(
+        self,
+        op_id: str,
+        error: str,
+        *,
+        retryable: bool = True,
+        retry_after_secs: Optional[float] = None,
+        lease_token: Optional[str] = None,
+    ) -> OutboxStatus:
+        return self.outbox.mark_failed(
+            op_id,
+            error,
+            retryable=retryable,
+            retry_after_secs=retry_after_secs,
+            lease_token=lease_token,
+        )
 
     def quarantine_poisoned_payload(
         self,
@@ -962,22 +1016,30 @@ class ErpResilienceWrapper:
         max_batch: int = 32,
     ) -> ErpReplayReport:
         """Replays pending offline ERP operations from `hgb-storage` WAL/SHM queue idempotently."""
+        from integrations.erp_suite.resilience_guard import classify_enterprise_error
+
         t0 = time.perf_counter()
-        batch = self.storage_queue.peek_batch(max_batch=max_batch, provider=self.provider)
+        batch = self.storage_queue.claim_due_batch(
+            max_batch=max_batch,
+            provider=self.provider,
+            lease_owner=f"erp-wrapper-{self.provider}-{threading.get_ident()}",
+        )
         replayed = 0
         failed = 0
         skipped = 0
         last_error = ""
 
-        for op in batch:
+        for idx, op in enumerate(batch):
             cached = self.storage_queue.get_idempotent_result(op.idempotency_key)
             if cached is not None:
-                self.storage_queue.mark_replayed(op.op_id)
+                self.storage_queue.mark_replayed(op.op_id, lease_token=op.lease_token or None)
                 skipped += 1
                 continue
             allowed, cb_state = self.circuit.allow_request()
             if not allowed:
                 last_error = f"Circuit breaker {cb_state} stopped replay"
+                for rest in batch[idx:]:
+                    self.storage_queue.release_lease(rest.op_id, rest.lease_token)
                 break
             op_ok = False
             op_last_exc: Optional[Exception] = None
@@ -990,17 +1052,16 @@ class ErpResilienceWrapper:
                     self.storage_queue.record_idempotent_result(
                         op.idempotency_key, op.provider, op.operation, op.entity_id, resp
                     )
-                    self.storage_queue.mark_replayed(op.op_id)
+                    self.storage_queue.mark_replayed(op.op_id, lease_token=op.lease_token or None)
                     replayed += 1
                     op_ok = True
                     break
                 except Exception as exc:  # noqa: BLE001
                     op_last_exc = exc
-                    retryable = getattr(exc, "retryable", True)
-                    status_code = getattr(exc, "status_code", None)
-                    is_rl = status_code == 429 or "429" in str(exc) or "rate" in str(exc).lower()
+                    cls = classify_enterprise_error(exc)
+                    is_rl = cls.status_code == 429 or "429" in str(exc) or "rate" in str(exc).lower()
                     self.pid_governor.record_outcome(ok=False, rate_limited=is_rl)
-                    if not retryable or attempt >= max_replay_attempts:
+                    if not cls.retryable or attempt >= max_replay_attempts:
                         break
                     if self.retry_policy.sleep_enabled:
                         jitter_ms = compute_exponential_backoff_ms(
@@ -1009,15 +1070,21 @@ class ErpResilienceWrapper:
                             max_ms=self.retry_policy.max_delay_ms,
                             jitter_ratio=0.25,
                         )
-                        retry_after = getattr(exc, "retry_after_secs", None)
-                        delay_s = max(float(retry_after or 0.0), jitter_ms / 1000.0)
+                        delay_s = max(float(cls.retry_after_secs or 0.0), jitter_ms / 1000.0)
                         await asyncio.sleep(delay_s)
             if not op_ok and op_last_exc is not None:
                 failed += 1
+                cls = classify_enterprise_error(op_last_exc)
                 last_error = str(op_last_exc)
-                retryable_flag = bool(getattr(op_last_exc, "retryable", True))
-                self.circuit.record_failure(op_last_exc, check_flapping=False)
-                self.storage_queue.mark_retry_failed(op.op_id, last_error, retryable=retryable_flag)
+                if cls.trip_circuit:
+                    self.circuit.record_failure(op_last_exc, check_flapping=False)
+                self.storage_queue.mark_retry_failed(
+                    op.op_id,
+                    last_error,
+                    retryable=cls.retryable,
+                    retry_after_secs=cls.retry_after_secs,
+                    lease_token=op.lease_token or None,
+                )
 
         return ErpReplayReport(
             replayed_count=replayed,
@@ -1041,6 +1108,7 @@ _SHARED_ERP_WRAPPERS: Dict[str, ErpResilienceWrapper] = {}
 def get_shared_erp_resilience_wrapper(
     provider: str,
     *,
+    protocol: str = "generic",
     state_dir: Optional[Path] = None,
 ) -> ErpResilienceWrapper:
     """Returns a keyed singleton `ErpResilienceWrapper` for standardized ERP resilience."""
@@ -1056,7 +1124,7 @@ def get_shared_erp_resilience_wrapper(
             eff_dir = paths.outbox_dir / f"erp_{key}"
         else:
             eff_dir = Path(state_dir)
-        wrapper = ErpResilienceWrapper(provider=key, state_dir=eff_dir)
+        wrapper = ErpResilienceWrapper(provider=key, protocol=protocol, state_dir=eff_dir)
         _SHARED_ERP_WRAPPERS[key] = wrapper
         return wrapper
 

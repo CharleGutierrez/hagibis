@@ -42,6 +42,7 @@ class QueuedOfficeMutation:
     enqueued_at_ms: int
     attempts: int = 0
     last_error: str = ""
+    lease_token: str = ""
 
 
 @dataclass
@@ -233,13 +234,47 @@ class OfficeOfflineResilienceQueue:
             for r in recs
         ]
 
-    def mark_replayed(self, op_id: str) -> None:
-        self.outbox.mark_delivered(op_id)
+    def claim_due_batch(
+        self, max_batch: int = 32, *, respect_backoff: bool = True, lease_owner: str = ""
+    ) -> List[QueuedOfficeMutation]:
+        recs = self.outbox.claim_due_batch(
+            max_batch=max_batch,
+            respect_backoff=respect_backoff,
+            lease_owner=lease_owner,
+        )
+        return [
+            QueuedOfficeMutation(
+                op_id=r.op_id,
+                document_id=r.entity_id,
+                app=r.channel,
+                payload=r.payload,
+                enqueued_at_ms=r.created_at_ms,
+                attempts=r.attempts,
+                last_error=r.last_error,
+                lease_token=r.lease_token,
+            )
+            for r in recs
+        ]
+
+    def mark_replayed(self, op_id: str, *, lease_token: Optional[str] = None) -> bool:
+        return self.outbox.mark_delivered(op_id, lease_token=lease_token)
 
     def mark_failed(
-        self, op_id: str, error_msg: str, *, retryable: bool = True
+        self,
+        op_id: str,
+        error_msg: str,
+        *,
+        retryable: bool = True,
+        retry_after_secs: Optional[float] = None,
+        lease_token: Optional[str] = None,
     ) -> OutboxStatus:
-        return self.outbox.mark_failed(op_id, error_msg, retryable=retryable)
+        return self.outbox.mark_failed(
+            op_id,
+            error_msg,
+            retryable=retryable,
+            retry_after_secs=retry_after_secs,
+            lease_token=lease_token,
+        )
 
     def drain(
         self,
@@ -254,17 +289,32 @@ class OfficeOfflineResilienceQueue:
         failed = 0
         last_error = ""
 
-        for op in self.peek_batch(max_batch, respect_backoff=respect_backoff):
+        batch = self.claim_due_batch(
+            max_batch,
+            respect_backoff=respect_backoff,
+            lease_owner=f"o365-drain-{threading.get_ident()}",
+        )
+        for idx, op in enumerate(batch):
             try:
                 replay_fn(op)
-                self.mark_replayed(op.op_id)
+                self.mark_replayed(op.op_id, lease_token=op.lease_token or None)
                 replayed += 1
             except Exception as exc:  # noqa: BLE001
                 failed += 1
                 last_error = str(exc)
                 retryable = getattr(exc, "retryable", True)
-                self.mark_failed(op.op_id, last_error, retryable=retryable)
+                retry_after = getattr(exc, "retry_after_secs", None)
+                self.mark_failed(
+                    op.op_id,
+                    last_error,
+                    retryable=retryable,
+                    retry_after_secs=retry_after,
+                    lease_token=op.lease_token or None,
+                )
                 if stop_on_error:
+                    for rest in batch[idx + 1 :]:
+                        if rest.lease_token:
+                            self.outbox.release_lease(rest.op_id, rest.lease_token)
                     break
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0

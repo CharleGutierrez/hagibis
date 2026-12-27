@@ -451,7 +451,7 @@ class OtelSinkDaemon:
             circuit_state=circuit_state,
             extra_attributes=extra_attributes,
         )
-        return self._forward_event(event)
+        return self._forward_event(event, write_jsonl=True)
 
     def emit_oss_office_span(
         self,

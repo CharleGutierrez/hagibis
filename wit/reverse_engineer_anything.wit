@@ -10,7 +10,7 @@ interface types {
     }
 
     enum binary-arch {
-        x86-64,
+        x8664,
         aarch64,
         wasm32,
         riscv64,

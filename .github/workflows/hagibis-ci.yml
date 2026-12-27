@@ -49,6 +49,32 @@ jobs:
         run: |
           python3 scripts/verify_web_ide_ui.py
 
+      - name: Build Hygiene & Artifact Isolation Gate
+        env:
+          PYTHONPYCACHEPREFIX: /tmp/hagibis-ci-pycache
+        run: |
+          python3 -m unittest tests/test_build_hygiene.py -v
+
+      - name: WIT Contract & Validation Gate
+        env:
+          PYTHONPYCACHEPREFIX: /tmp/hagibis-ci-pycache
+        run: |
+          python3 scripts/validate_wit.py --root .
+          python3 -m unittest tests/test_wit_contracts.py -v
+
+      - name: eBPF Policy Drift & Freshness Gate
+        env:
+          PYTHONPYCACHEPREFIX: /tmp/hagibis-ci-pycache
+        run: |
+          python3 scripts/lint_ebpf_policy.py --root . --check-git-timestamps
+          python3 -m unittest tests/test_ebpf_policy_linter.py -v
+
+      - name: Enterprise Outbox & Resilience Gate
+        env:
+          PYTHONPYCACHEPREFIX: /tmp/hagibis-ci-pycache
+        run: |
+          python3 -m unittest tests/test_enterprise_outbox_resilience.py -v
+
       - name: Cognitive OS Single-Threaded Rust Gate
         env:
           CARGO_BUILD_JOBS: "1"

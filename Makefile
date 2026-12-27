@@ -1,17 +1,64 @@
 # Hagibis (hgb) High-Performance Autonomous Engine Makefile
-# Profile-Guided Optimization (PGO), Fat LTO, LLVM BOLT, Build, Hygiene & Test Automation
+# Out-of-Tree Build Isolation (Rust, Zig, Python, eBPF, WASM), 8 GB Host Safety Guards,
+# PGO/BOLT, Build Hygiene & Test Automation
 
 SHELL := /usr/bin/env bash
-# Default CARGO_TARGET_DIR on native fast ext4 storage at /var/tmp/hagibis-target
-ifeq ($(origin CARGO_TARGET_DIR), undefined)
-  CARGO_TARGET_DIR := $(shell if mkdir -p /var/tmp/hagibis-target 2>/dev/null; then echo "/var/tmp/hagibis-target"; elif [ -n "$$HOME" ] && mkdir -p "$$HOME/.cargo-target-hagibis" 2>/dev/null; then echo "$$HOME/.cargo-target-hagibis"; else echo "/tmp/target"; fi)
-endif
-export CARGO_TARGET_DIR
 
-PGO_DATA_DIR ?= /tmp/pgo-data
-BOLT_DATA_DIR ?= /tmp/bolt-data
+# ------------------------------------------------------------------------------
+# Out-of-Tree Native POSIX Build Roots (Never compile onto removable vfat USB)
+# ------------------------------------------------------------------------------
+ifeq ($(origin CARGO_TARGET_DIR), undefined)
+  CARGO_TARGET_DIR := $(shell if mkdir -p /var/tmp/hagibis-target 2>/dev/null; then echo "/var/tmp/hagibis-target"; elif [ -n "$$HOME" ] && mkdir -p "$$HOME/.cargo-target-hagibis" 2>/dev/null; then echo "$$HOME/.cargo-target-hagibis"; else echo "/tmp/hagibis-target"; fi)
+endif
+HGB_BUILD_ROOT ?= /var/tmp/hagibis-builds
+
+# 8 GB RAM / 2-Core Intel i3 Concurrency & Incremental Compilation Caps
+CARGO_BUILD_JOBS  ?= 1
+OMP_NUM_THREADS   ?= 1
+RAYON_NUM_THREADS ?= 1
+CARGO_INCREMENTAL ?= 1
+
+# Subsystem Out-of-Tree Directories
+HGB_ZIG_CACHE_DIR        ?= $(HGB_BUILD_ROOT)/zig/local-cache
+HGB_ZIG_GLOBAL_CACHE_DIR ?= $(HGB_BUILD_ROOT)/zig/global-cache
+HGB_ZIG_OUT_DIR          ?= $(HGB_BUILD_ROOT)/zig/out
+HGB_WASM_OUT_DIR         ?= $(HGB_BUILD_ROOT)/wasm
+HGB_COCKPIT_TARGET_DIR   ?= $(HGB_BUILD_ROOT)/cockpit-target
+WASM_CACHE_DIR           ?= $(HGB_BUILD_ROOT)/wasm-cache
+HGB_EBPF_OUT_DIR         ?= $(HGB_BUILD_ROOT)/ebpf
+HGB_EBPF_OBJ             ?= $(HGB_EBPF_OUT_DIR)/hgb_syscall_sandbox.bpf.o
+HGB_EBPF_SANDBOX_OBJECT  ?= $(HGB_EBPF_OBJ)
+HGB_SHIM_OUT_DIR         ?= $(HGB_BUILD_ROOT)/shim
+HGB_SHIM_SO              ?= $(HGB_SHIM_OUT_DIR)/execve_shim.so
+HGB_SKILLS_OUT_DIR       ?= $(HGB_BUILD_ROOT)/skills
+
+# Python Out-of-Tree Bytecode & Tool Caches
+PYTHONPYCACHEPREFIX ?= $(HGB_BUILD_ROOT)/pycache
+PYTEST_CACHE_DIR    ?= $(HGB_BUILD_ROOT)/pytest-cache
+MYPY_CACHE_DIR      ?= $(HGB_BUILD_ROOT)/mypy-cache
+RUFF_CACHE_DIR      ?= $(HGB_BUILD_ROOT)/ruff-cache
+
+# 8 GB Host Safety Guard Thresholds
+HGB_MIN_FREE_RAM_MB  ?= 1000
+HGB_MIN_FREE_DISK_MB ?= 5120
+HGB_MAX_DISK_PCT     ?= 95
+HGB_MAX_TEMP_MC      ?= 78000
+
+ZIG_LOCAL_CACHE_DIR  := $(HGB_ZIG_CACHE_DIR)
+ZIG_GLOBAL_CACHE_DIR := $(HGB_ZIG_GLOBAL_CACHE_DIR)
+
+export CARGO_TARGET_DIR HGB_BUILD_ROOT
+export CARGO_BUILD_JOBS OMP_NUM_THREADS RAYON_NUM_THREADS CARGO_INCREMENTAL
+export ZIG_LOCAL_CACHE_DIR ZIG_GLOBAL_CACHE_DIR
+export HGB_WASM_OUT_DIR HGB_COCKPIT_TARGET_DIR WASM_CACHE_DIR
+export HGB_EBPF_OUT_DIR HGB_EBPF_OBJ HGB_EBPF_SANDBOX_OBJECT
+export HGB_SKILLS_OUT_DIR
+export PYTHONPYCACHEPREFIX PYTEST_CACHE_DIR MYPY_CACHE_DIR RUFF_CACHE_DIR
+
+PGO_DATA_DIR  ?= $(HGB_BUILD_ROOT)/pgo-data
+BOLT_DATA_DIR ?= $(HGB_BUILD_ROOT)/bolt-data
 LLVM_PROFDATA ?= $(shell command -v llvm-profdata 2>/dev/null || find $(shell rustc --print sysroot 2>/dev/null)/lib/rustlib/ -name llvm-profdata 2>/dev/null | head -n 1)
-LLVM_BOLT ?= $(shell command -v llvm-bolt 2>/dev/null || find /usr/lib/llvm-*/bin/ -name llvm-bolt 2>/dev/null | head -n 1)
+LLVM_BOLT     ?= $(shell command -v llvm-bolt 2>/dev/null || find /usr/lib/llvm-*/bin/ -name llvm-bolt 2>/dev/null | head -n 1)
 
 # Relocation preservation flags required for LLVM BOLT post-link transformations
 BOLT_RELOC_FLAGS ?= -Clink-arg=-Wl,--emit-relocs
@@ -21,15 +68,26 @@ ifneq ($(shell command -v sccache 2>/dev/null),)
 export RUSTC_WRAPPER ?= sccache
 endif
 
-# Preload execution shim only when running on non-POSIX/VFAT mounts (not needed on native POSIX filesystems)
-FS_TYPE := $(shell stat -f -c %T . 2>/dev/null || true)
+# Preload execution shim only when running on non-POSIX/VFAT mounts (prefer out-of-tree shim)
+FS_TYPE := $(shell findmnt -T . -o FSTYPE -n 2>/dev/null || stat -f -c %T . 2>/dev/null || true)
 ifeq ($(filter ext% btrfs xfs tmpfs zfs,$(FS_TYPE)),)
-ifneq ($(wildcard scripts/execve_shim.so),)
+ifneq ($(wildcard $(HGB_SHIM_SO)),)
+export LD_PRELOAD := $(HGB_SHIM_SO):$(LD_PRELOAD)
+else ifneq ($(wildcard scripts/execve_shim.so),)
 export LD_PRELOAD := $(CURDIR)/scripts/execve_shim.so:$(LD_PRELOAD)
 endif
 endif
 
-.PHONY: all check test check-posix check-ffi ebpf verify-ebpf verify-asi execve-shim security-integrity sync-backup release release-fast pgo bolt pgo-bolt ci-pgo-bolt pgo-bolt-auto-ci regression-bench-check pgo-bench pgo-bolt-dynatune pgo-bolt-verify pgo-build pgo-train pgo-merge pgo-release pgo-dynatune hygiene clean-tiered clean-cache prune-targets clean help untangle skill\:lint skill\:test skill\:build skill-lint skill-test skill-build test-masterclass self-heal-build self-heal-bench chaos-ci
+.PHONY: all check test host-health check-host-health ensure-build-dirs \
+	zig-build zig-test wit-validate wasm-build ebpf ebpf-lint verify-ebpf install-hooks \
+	python-test test-build-hygiene clean-artifacts-dry-run clean-artifacts clean-builds \
+	check-posix check-ffi verify-asi execve-shim security-integrity sync-backup \
+	release release-fast mojo-build pgo bolt pgo-bolt ci-pgo-bolt pgo-bolt-auto-ci \
+	regression-bench-check pgo-bench pgo-bolt-dynatune pgo-bolt-verify \
+	pgo-build pgo-train pgo-merge pgo-release pgo-dynatune \
+	hygiene clean-tiered clean-cache prune-targets clean help untangle \
+	skill\:lint skill\:test skill\:build skill-lint skill-test skill-build \
+	test-masterclass self-heal-build self-heal-bench chaos-ci
 
 all: check test
 
@@ -83,10 +141,76 @@ help:
 	@echo "   make clean                  - Clean build artifacts, profiles, caches, and skill outputs"
 	@echo "======================================================================"
 
-check:
+ensure-build-dirs:
+	@mkdir -p \
+		"$(CARGO_TARGET_DIR)" \
+		"$(HGB_ZIG_CACHE_DIR)" \
+		"$(HGB_ZIG_GLOBAL_CACHE_DIR)" \
+		"$(HGB_ZIG_OUT_DIR)" \
+		"$(HGB_WASM_OUT_DIR)" \
+		"$(HGB_COCKPIT_TARGET_DIR)" \
+		"$(WASM_CACHE_DIR)" \
+		"$(HGB_EBPF_OUT_DIR)" \
+		"$(HGB_SHIM_OUT_DIR)" \
+		"$(HGB_SKILLS_OUT_DIR)" \
+		"$(PYTHONPYCACHEPREFIX)" \
+		"$(PYTEST_CACHE_DIR)" \
+		"$(MYPY_CACHE_DIR)" \
+		"$(RUFF_CACHE_DIR)"
+
+# 8 GB RAM / 2-Core Intel i3 / Disk / Thermal / Non-VFAT Build Guard
+host-health: ensure-build-dirs
+	@echo "[Host Health] Verifying 8 GB RAM, native POSIX build roots, disk headroom & CPU thermals..."
+	@for dir in "$(CARGO_TARGET_DIR)" "$(HGB_BUILD_ROOT)"; do \
+		REAL_DIR="$$(readlink -f "$$dir" 2>/dev/null || echo "$$dir")"; \
+		REAL_CUR="$$(readlink -f "$(CURDIR)" 2>/dev/null || echo "$(CURDIR)")"; \
+		if [ "$$REAL_DIR" = "$$REAL_CUR" ] || [[ "$$REAL_DIR" == "$$REAL_CUR"/* ]]; then \
+			echo "ERROR: Build dir '$$REAL_DIR' is inside workspace '$$REAL_CUR' (vfat risk)." >&2; \
+			exit 1; \
+		fi; \
+		FS="$$(findmnt -T "$$REAL_DIR" -o FSTYPE -n 2>/dev/null || stat -f -c %T "$$REAL_DIR" 2>/dev/null || echo unknown)"; \
+		case "$$FS" in \
+			vfat|msdos|exfat|fat*) \
+				echo "ERROR: Build dir '$$REAL_DIR' resides on non-POSIX filesystem '$$FS'." >&2; \
+				exit 1 ;; \
+		esac; \
+		AVAIL_MB="$$(df -Pm "$$REAL_DIR" | awk 'NR==2 {print $$4}')"; \
+		USED_PCT="$$(df -Pm "$$REAL_DIR" | awk 'NR==2 {gsub("%","",$$5); print $$5}')"; \
+		if [ -n "$$AVAIL_MB" ] && [ "$$AVAIL_MB" -lt "$(HGB_MIN_FREE_DISK_MB)" ]; then \
+			echo "ERROR: Low disk space on $$REAL_DIR ($${AVAIL_MB} MiB < $(HGB_MIN_FREE_DISK_MB) MiB)." >&2; \
+			exit 1; \
+		fi; \
+		if [ -n "$$USED_PCT" ] && [ "$$USED_PCT" -ge "$(HGB_MAX_DISK_PCT)" ]; then \
+			echo "ERROR: Disk pressure on $$REAL_DIR ($${USED_PCT}% >= $(HGB_MAX_DISK_PCT)%). Run 'make hygiene'." >&2; \
+			exit 1; \
+		fi; \
+		echo "  ✔ POSIX Root: $$REAL_DIR (fs=$$FS, avail=$${AVAIL_MB}MiB, used=$${USED_PCT}%)"; \
+	done
+	@MEM_AVAIL_KB="$$(awk '/^MemAvailable:/ {print $$2}' /proc/meminfo 2>/dev/null || echo 0)"; \
+	MEM_AVAIL_MB="$$((MEM_AVAIL_KB / 1024))"; \
+	if [ "$$MEM_AVAIL_MB" -gt 0 ] && [ "$$MEM_AVAIL_MB" -lt "$(HGB_MIN_FREE_RAM_MB)" ] && [ "$${HGB_ALLOW_LOW_RAM:-0}" != "1" ]; then \
+		echo "ERROR: Low MemAvailable ($${MEM_AVAIL_MB} MiB < $(HGB_MIN_FREE_RAM_MB) MiB). Set HGB_ALLOW_LOW_RAM=1 to override." >&2; \
+		exit 1; \
+	fi; \
+	echo "  ✔ RAM Headroom: $${MEM_AVAIL_MB} MiB available (min=$(HGB_MIN_FREE_RAM_MB) MiB)"
+	@MAX_TEMP="$$(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -nr | head -n 1 || true)"; \
+	if [ -n "$$MAX_TEMP" ] && [[ "$$MAX_TEMP" =~ ^[0-9]+$$ ]]; then \
+		TEMP_C="$$((MAX_TEMP / 1000))"; \
+		if [ "$$MAX_TEMP" -ge "$(HGB_MAX_TEMP_MC)" ]; then \
+			echo "ERROR: CPU thermal guard triggered ($${TEMP_C}°C >= $$(( $(HGB_MAX_TEMP_MC) / 1000 ))°C)." >&2; \
+			exit 1; \
+		fi; \
+		echo "  ✔ Thermal Headroom: $${TEMP_C}°C (< $$(( $(HGB_MAX_TEMP_MC) / 1000 ))°C)"; \
+	fi
+	@echo "  ✔ Build Caps: CARGO_BUILD_JOBS=$(CARGO_BUILD_JOBS) OMP_NUM_THREADS=$(OMP_NUM_THREADS) RAYON_NUM_THREADS=$(RAYON_NUM_THREADS) CARGO_INCREMENTAL=$(CARGO_INCREMENTAL)"
+	@echo "  ✔ Python Cache: PYTHONPYCACHEPREFIX=$(PYTHONPYCACHEPREFIX)"
+
+check-host-health: host-health
+
+check: host-health
 	cargo check --workspace
 
-test:
+test: host-health
 	cargo test --workspace
 
 # Pillar 1: POSIX Environment & Filesystem Compliance Check
@@ -97,17 +221,17 @@ check-posix:
 	@echo "======================================================================"
 	@bash scripts/check-posix-env.sh
 
-# Cyber-Resilience: Build seccomp-BPF execve interception shim and verify integrity
-execve-shim: scripts/execve_shim.so
+# Cyber-Resilience: Build seccomp-BPF execve interception shim out-of-tree
+execve-shim: $(HGB_SHIM_SO)
 
-scripts/execve_shim.so: scripts/execve_shim.c
-	@echo "[Security] Compiling scripts/execve_shim.so..."
+$(HGB_SHIM_SO): scripts/execve_shim.c | ensure-build-dirs
+	@echo "[Security] Compiling $< -> $@ (out-of-tree)..."
 	@if command -v zig >/dev/null 2>&1; then \
-		zig cc -target x86_64-linux-gnu -shared -fPIC -O2 -D_FORTIFY_SOURCE=3 -fstack-protector-strong -fno-strict-overflow -Wall -Wextra -Werror $< -o $@ -ldl -lpthread; \
+		zig cc -target x86_64-linux-gnu -shared -fPIC -O2 -D_FORTIFY_SOURCE=3 -fstack-protector-strong -fno-strict-overflow -Wall -Wextra -Werror "$<" -o "$@" -ldl -lpthread; \
 	else \
-		$(CC) -shared -fPIC -O2 -Wall -Wextra -Werror $< -o $@ -ldl -lpthread; \
+		$(CC) -shared -fPIC -O2 -Wall -Wextra -Werror "$<" -o "$@" -ldl -lpthread; \
 	fi
-	@chmod 755 $@
+	@chmod 755 "$@"
 
 security-integrity: execve-shim
 	@echo "======================================================================"
@@ -225,10 +349,6 @@ pgo-release:
 		exit 1; \
 	fi
 	CARGO_BUILD_JOBS=1 OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1 RUSTFLAGS="-Cprofile-use=$(PGO_DATA_DIR)/merged.profdata -Cllvm-args=-pgo-warn-missing-function -Clto=off -Ccodegen-units=16 $(BOLT_RELOC_FLAGS)" cargo build --release -p hgb-cli -p hgb-daemon -p hgb-wasm-kernel
-	@mkdir -p target/release
-	@cp -f $(CARGO_TARGET_DIR)/release/hgb target/release/hgb 2>/dev/null || true
-	@cp -f $(CARGO_TARGET_DIR)/release/hgbd target/release/hgbd 2>/dev/null || true
-	@cp -f $(CARGO_TARGET_DIR)/release/hgb-wasm-kernel target/release/hgb-wasm-kernel 2>/dev/null || true
 
 # Compile Mojo modules into shared libraries at /var/tmp/hagibis-target/release/
 mojo-build:
@@ -237,9 +357,6 @@ mojo-build:
 	@echo " Output: $(CARGO_TARGET_DIR)/release/libhgb_mojo_npu.so & libhgb_mojo_governor.so"
 	@echo "======================================================================"
 	bash scripts/mojo-build.sh --target-dir "$(CARGO_TARGET_DIR)/release"
-	@mkdir -p target/release
-	@cp -f "$(CARGO_TARGET_DIR)/release/libhgb_mojo_npu.so" target/release/ 2>/dev/null || true
-	@cp -f "$(CARGO_TARGET_DIR)/release/libhgb_mojo_governor.so" target/release/ 2>/dev/null || true
 
 # LLVM BOLT post-link binary layout super-optimization across all 3 binaries
 bolt:
@@ -479,7 +596,7 @@ skill\:build:
 	@echo "======================================================================"
 	@echo " [Skill Build] Building Skill Artifacts & Compiling WASM Components"
 	@echo "======================================================================"
-	@mkdir -p target/skills
+	@mkdir -p "$(HGB_SKILLS_OUT_DIR)"
 	@if [ -d "skills" ]; then \
 		python3 skills/build_skills.py; \
 	fi
@@ -529,9 +646,9 @@ storage-hygiene:
 	@echo "======================================================================"
 	bash scripts/build-hygiene.sh --all
 
-clean:
+clean: clean-artifacts-dry-run
 	cargo clean
-	rm -rf $(PGO_DATA_DIR) $(BOLT_DATA_DIR) target/skills
+	rm -rf "$(HGB_BUILD_ROOT)"
 	bash scripts/build-hygiene.sh --clean-cache 2>/dev/null || true
 
 # ==============================================================================
@@ -620,19 +737,92 @@ check-ffi:
 	fi
 	@echo "✔ [FFI Audit] C-ABI header compiles cleanly with 0 warnings and 100% Mojo symbol coverage."
 
-ebpf: deploy/ebpf/hgb_syscall_sandbox.bpf.o
+# ==============================================================================
+# Out-of-Tree Zig, WASM, WIT, eBPF, Python & Artifact Hygiene Targets
+# ==============================================================================
 
-deploy/ebpf/hgb_syscall_sandbox.bpf.o: deploy/ebpf/hgb_syscall_sandbox.bpf.c
-	@echo "[eBPF] Compiling $< -> $@ (-Wall -Wextra -Werror)..."
+zig-build: host-health
+	@echo "[Zig] Building crates/hgb-wasm-kernel out-of-tree -> $(HGB_ZIG_OUT_DIR)"
+	@(cd crates/hgb-wasm-kernel && zig build \
+		--cache-dir "$(HGB_ZIG_CACHE_DIR)" \
+		--global-cache-dir "$(HGB_ZIG_GLOBAL_CACHE_DIR)" \
+		-p "$(HGB_ZIG_OUT_DIR)" \
+		--release=small)
+	@if [ -f "$(HGB_ZIG_OUT_DIR)/bin/hgb_kernel.wasm" ]; then \
+		cp -f "$(HGB_ZIG_OUT_DIR)/bin/hgb_kernel.wasm" "$(HGB_WASM_OUT_DIR)/hgb_kernel.wasm"; \
+		echo "  ✔ Staged $(HGB_WASM_OUT_DIR)/hgb_kernel.wasm"; \
+	fi
+
+zig-test: host-health
+	@echo "[Zig] Running host unit tests for crates/hgb-wasm-kernel (out-of-tree cache)..."
+	@(cd crates/hgb-wasm-kernel && zig build test \
+		--cache-dir "$(HGB_ZIG_CACHE_DIR)" \
+		--global-cache-dir "$(HGB_ZIG_GLOBAL_CACHE_DIR)" \
+		-p "$(HGB_ZIG_OUT_DIR)")
+
+wit-validate: ensure-build-dirs
+	@echo "[WIT] Validating WASI 0.2 WIT contracts..."
+	@python3 scripts/validate_wit.py --root "$(CURDIR)"
+
+wasm-build: host-health
+	@echo "[WASM] Building WebAssembly kernels & components out-of-tree -> $(HGB_WASM_OUT_DIR)"
+	@bash scripts/build_wasm_components.sh
+
+ebpf: host-health $(HGB_EBPF_OBJ)
+
+$(HGB_EBPF_OBJ): deploy/ebpf/hgb_syscall_sandbox.bpf.c | ensure-build-dirs
+	@echo "[eBPF] Compiling $< -> $@ (out-of-tree, -Wall -Wextra -Werror)..."
 	@if command -v zig >/dev/null 2>&1; then \
-		zig cc -target bpfel-freestanding-none -O2 -Wall -Wextra -Werror -c -I/usr/include -I/usr/include/x86_64-linux-gnu "$<" -o "$@"; \
+		zig cc -target bpfel-freestanding-none -O2 -Wall -Wextra -Werror -c \
+			-I/usr/include -I/usr/include/x86_64-linux-gnu "$<" -o "$@"; \
 	else \
 		clang -target bpf -O2 -Wall -Wextra -Werror -c "$<" -o "$@"; \
 	fi
 
+ebpf-lint: ebpf
+	@echo "[eBPF Lint] Auditing policy/C/Rust/systemd drift & $(HGB_EBPF_OBJ)..."
+	@python3 scripts/lint_ebpf_policy.py --root "$(CURDIR)" --object "$(HGB_EBPF_OBJ)" --require-bpf-obj
+
 verify-ebpf: ebpf
-	@echo "[eBPF] Running Rust ELF verifier and seccomp-BPF unit tests..."
-	@cargo test --offline -p hgb-core --lib ebpf_syscall_sandbox
+	@echo "[eBPF] Running Rust ELF verifier and seccomp-BPF unit tests against $(HGB_EBPF_OBJ)..."
+	@HGB_EBPF_SANDBOX_OBJECT="$(HGB_EBPF_OBJ)" cargo test --offline -p hgb-core --lib ebpf_syscall_sandbox -- --test-threads=1
+
+install-hooks:
+	@echo "[Hooks] Installing pre-commit eBPF/WIT drift hook..."
+	@if [ ! -d .git/hooks ]; then echo "ERROR: .git/hooks missing." >&2; exit 1; fi
+	@if [ -f .git/hooks/pre-commit ] && [ "$${HGB_FORCE_HOOKS:-0}" != "1" ]; then \
+		echo "WARNING: .git/hooks/pre-commit already exists. Set HGB_FORCE_HOOKS=1 to overwrite."; \
+	else \
+		cp -f scripts/hooks/pre-commit-ebpf-policy .git/hooks/pre-commit; \
+		chmod +x .git/hooks/pre-commit 2>/dev/null || true; \
+		echo "  ✔ Installed .git/hooks/pre-commit"; \
+	fi
+
+python-test: ensure-build-dirs
+	@echo "[Python] Running test suite with PYTHONPYCACHEPREFIX=$(PYTHONPYCACHEPREFIX)..."
+	@if command -v pytest >/dev/null 2>&1; then \
+		pytest -o cache_dir="$(PYTEST_CACHE_DIR)" -q; \
+	else \
+		python3 -m unittest discover -s tests -p "test_*.py" -v; \
+	fi
+
+test-build-hygiene: ensure-build-dirs
+	@echo "[Hygiene Test] Running tests/test_build_hygiene.py (isolated pycache)..."
+	@if command -v pytest >/dev/null 2>&1; then \
+		pytest -o cache_dir="$(PYTEST_CACHE_DIR)" tests/test_build_hygiene.py -v; \
+	else \
+		python3 -m unittest tests/test_build_hygiene.py -v; \
+	fi
+
+clean-artifacts-dry-run:
+	@bash scripts/clean_artifacts.sh --dry-run
+
+clean-artifacts:
+	@bash scripts/clean_artifacts.sh --apply
+
+clean-builds:
+	@echo "[Clean] Removing out-of-tree build root $(HGB_BUILD_ROOT)..."
+	@rm -rf "$(HGB_BUILD_ROOT)"
 
 verify-asi: check-ffi verify-ebpf
 	@echo "[ASI Verify] Building Mojo shared libs, Wasm kernels, and Cockpit Wasm tests..."
