@@ -137,6 +137,10 @@ build_zig_kernel() {
     fi
     cp -f "$src_wasm" "$ARTIFACTS_DIR/hgb_kernel.wasm"
     echo "  ✔ Built $ARTIFACTS_DIR/hgb_kernel.wasm"
+    if [[ "$SYNC_ASSETS" == "true" ]]; then
+        cp -f "$src_wasm" "$WORKSPACE_ROOT/crates/hgb-nextgen/dist/hgb_kernel.wasm"
+        echo "  ✔ Synced $WORKSPACE_ROOT/crates/hgb-nextgen/dist/hgb_kernel.wasm (--sync-assets)"
+    fi
 }
 
 build_cockpit_wasm() {

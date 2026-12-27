@@ -2273,7 +2273,7 @@ async fn handle_multitenant_sandbox_exec(
         sandbox.execute_plugin_consolidated(&policy, &payload_bytes, entry, req.input_text.as_bytes())
     } else {
         const ZIG_WASM_CANDIDATE: &[u8] =
-            include_bytes!("../../hgb-wasm-kernel/zig-out/bin/hgb_kernel.wasm");
+            include_bytes!("../../hgb-nextgen/dist/hgb_kernel.wasm");
         sandbox.execute_zig_kernel_eval(
             &policy,
             ZIG_WASM_CANDIDATE,

@@ -58,7 +58,7 @@ const DEFAULT_WAT_COMPUTE: &str = r#"(module
   )
 )"#;
 const DEFAULT_ZIG_WASM_KERNEL: &[u8] =
-    include_bytes!("../../hgb-wasm-kernel/zig-out/bin/hgb_kernel.wasm");
+    include_bytes!("../../hgb-nextgen/dist/hgb_kernel.wasm");
 
 #[derive(Clone)]
 pub enum McpRuntimeBackend {
