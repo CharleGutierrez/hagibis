@@ -65,6 +65,36 @@ pub enum ToolSubcommand {
 }
 
 #[derive(Subcommand, Debug, Clone)]
+pub enum BrowserSubcommand {
+    /// Show live Hagibis-Firefox bridge socket, service, and Native Messaging install status
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send a low-latency framed ping over AF_UNIX to the live bridge daemon
+    Ping {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install the Firefox Native Messaging host wrapper & manifest (standard + Snap)
+    Install,
+    /// Publish a topic/payload command to the live Hagibis-Firefox IPC bus
+    Send {
+        #[arg(long)]
+        topic: String,
+        #[arg(long, default_value = "{}")]
+        payload: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage the hgb-firefox-bridge.service systemd user unit
+    Service {
+        #[arg(value_parser = ["start", "stop", "restart", "status"])]
+        action: String,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
 pub enum ApexSubcommand {
     /// Show active Sovereign Apex Governance policy, directive BLAKE3 & truthful host ExecutionMode summary
     Status {
@@ -1733,7 +1763,7 @@ pub(crate) enum Commands {
     },
 
     /// Browser Snoop: inspect devserver runtime errors, unhandled DOM exceptions, and CDP console
-    #[command(alias = "snoop", alias = "browser")]
+    #[command(alias = "snoop")]
     BrowserSnoop {
         /// Optional target URL to probe (e.g. http://localhost:3000)
         #[arg(short, long)]
@@ -1855,6 +1885,12 @@ pub(crate) enum Commands {
     /// 1-Click IDE Onboarding & MCP Configuration (Cursor, VS Code, Windsurf)
     #[command(alias = "ide-setup")]
     Setup(setup_ide::SetupArgs),
+
+    /// Hagibis-Firefox BiDi/Marionette/MV3 zero-gap bridge control & diagnostics
+    Browser {
+        #[command(subcommand)]
+        action: BrowserSubcommand,
+    },
 
     /// Sovereign Apex Governance policy status, compiler & subordinate output validator
     #[command(alias = "apex-gov")]

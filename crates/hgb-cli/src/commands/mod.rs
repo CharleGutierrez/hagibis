@@ -1,6 +1,7 @@
 //! Extracted CLI command helpers (Phase 2 monolith modularization).
 
 pub(crate) mod apex;
+pub(crate) mod browser;
 pub(crate) mod eval;
 pub(crate) mod mesh;
 pub(crate) mod ops;

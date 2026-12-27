@@ -1,0 +1,38 @@
+[Unit]
+Description=Hagibis-Firefox BiDi/Marionette/MV3 Zero-Gap Bridge Daemon
+Documentation=https://github.com/CharleGutierrez/hagibis
+After=media-toshiba-Lexar.mount hagibis.service network.target
+Wants=media-toshiba-Lexar.mount hagibis.service
+JobTimeoutSec=10s
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/hagibis/paths.env
+EnvironmentFile=-/etc/hagibis/paths.env
+WorkingDirectory=-/media/toshiba/Lexar/hagibis
+Environment=HGB_ROOT=/media/toshiba/Lexar/hagibis
+Environment=PYTHONPYCACHEPREFIX=/var/tmp/hagibis-builds/pycache
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -m bridge.daemon --mode bridge --watch /media/toshiba/Lexar/hagibis --watch-subdir bridge --watch-subdir crates/hgb-nextgen/dist --ws-port 8765
+Restart=always
+RestartSec=5s
+Nice=10
+MemoryAccounting=yes
+MemoryHigh=128M
+MemoryMax=256M
+CPUWeight=80
+CPUQuota=25%
+TasksMax=64
+# User systemd service runs unprivileged (`CapabilityBoundingSet=` requires CAP_SETPCAP -> 218/CAPABILITIES)
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

@@ -2117,6 +2117,23 @@
                         <div id="apex-gov-result" style="margin-top:6px; font-size:11px; font-family:monospace; color:#cbd5e1;">Click Status, Compile Test, or Validate Outbox to verify Apex governance.</div>
                     </div>
 
+                    <div class="cockpit-card" id="cockpit-panel-firefox-bridge">
+                        <div class="cockpit-card-title">
+                            <span>Firefox Zero-Gap Bridge (BiDi / Marionette / MV3)</span>
+                            <span id="ff-bridge-badge" style="color:#94a3b8;">UNKNOWN</span>
+                        </div>
+                        <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; font-size:11px; font-family:monospace;">
+                            <span>Service: <strong id="ff-bridge-service">--</strong></span>
+                            <span>Native Host: <strong id="ff-bridge-native">--</strong></span>
+                            <span>Snap Host: <strong id="ff-bridge-snap">--</strong></span>
+                            <button type="button" class="btn btn-sm" style="margin-left:auto;" onclick="refreshBrowserBridgeStatus()">Refresh</button>
+                            <button type="button" class="btn btn-sm" onclick="pingBrowserBridge()">Ping Bridge</button>
+                            <button type="button" class="btn btn-sm" onclick="sendBrowserBridgeCommand('tab_list')">List Tabs</button>
+                            <button type="button" class="btn btn-sm" onclick="sendBrowserBridgeCommand('get_semantic_dom')">Semantic DOM</button>
+                        </div>
+                        <div id="ff-bridge-result" style="margin-top:6px; font-size:11px; font-family:monospace; color:#cbd5e1;">Click Refresh or Ping Bridge to check live Firefox bridge status.</div>
+                    </div>
+
                     <div id="hitl-approval-modal" style="display:none; position:fixed; inset:0; background:rgba(2,6,23,0.78); z-index:9999; align-items:center; justify-content:center;">
                         <div style="background:#0f172a; border:1px solid #334155; border-radius:8px; padding:16px; width:min(520px, 92vw); font-family:monospace; font-size:12px; color:#e2e8f0;">
                             <div style="font-weight:700; margin-bottom:8px; color:#fbbf24;">Cryptographic HITL Approval Required</div>
@@ -3677,6 +3694,8 @@
                 'apex_governance_status': ['/api/cognitive/apex_governance', 'GET'],
                 'apex_governance_compile': ['/api/cognitive/apex_governance/compile', 'POST', args],
                 'apex_governance_validate': ['/api/cognitive/apex_governance/validate', 'POST', args],
+                'browser_bridge_status': ['/api/browser/status', 'GET'],
+                'browser_bridge_command': ['/api/browser/command', 'POST', args],
             };
             const config = routeMap[cmd];
             if (!config) throw new Error('Unknown command: ' + cmd);
@@ -12328,6 +12347,53 @@ sim_out = execute_scenario(scenario_name)
                 await refreshApexGovernanceStatus();
             } catch (e) {
                 if (outEl) outEl.textContent = 'Validate failed: ' + (e.message || e);
+            }
+        }
+
+        async function refreshBrowserBridgeStatus() {
+            const bEl = document.getElementById('ff-bridge-badge');
+            const sEl = document.getElementById('ff-bridge-service');
+            const nEl = document.getElementById('ff-bridge-native');
+            const snEl = document.getElementById('ff-bridge-snap');
+            const outEl = document.getElementById('ff-bridge-result');
+            try {
+                const data = await apiInvoke('browser_bridge_status', {});
+                if (bEl) {
+                    bEl.textContent = data.connected ? 'CONNECTED' : 'OFFLINE';
+                    bEl.style.color = data.connected ? '#4ade80' : '#fbbf24';
+                }
+                if (sEl) sEl.textContent = data.service_active ? 'active' : 'inactive';
+                if (nEl) nEl.textContent = data.native_host_installed ? 'installed' : 'missing';
+                if (snEl) snEl.textContent = data.snap_host_installed ? 'installed' : 'missing';
+                if (outEl) {
+                    outEl.textContent = data.connected
+                        ? `Socket OK: ${data.socket_path} | pong_ts=${data.pong_ts_ms || '--'}`
+                        : `Bridge offline: ${data.error || 'unreachable'}`;
+                }
+            } catch (e) {
+                if (outEl) outEl.textContent = 'Status failed: ' + (e.message || e);
+            }
+        }
+
+        async function pingBrowserBridge() {
+            const outEl = document.getElementById('ff-bridge-result');
+            try {
+                const res = await apiInvoke('browser_bridge_command', { command: 'ping' });
+                const ts = res.ack && res.ack.ts_ms ? res.ack.ts_ms : '--';
+                if (outEl) outEl.textContent = `PONG OK | ts_ms=${ts}`;
+                await refreshBrowserBridgeStatus();
+            } catch (e) {
+                if (outEl) outEl.textContent = 'Ping failed: ' + (e.message || e);
+            }
+        }
+
+        async function sendBrowserBridgeCommand(cmd) {
+            const outEl = document.getElementById('ff-bridge-result');
+            try {
+                const res = await apiInvoke('browser_bridge_command', { command: cmd });
+                if (outEl) outEl.textContent = `Dispatched '${res.topic || cmd}' | delivered=${res.delivered || 0}`;
+            } catch (e) {
+                if (outEl) outEl.textContent = `Command '${cmd}' failed: ` + (e.message || e);
             }
         }
 

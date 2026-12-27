@@ -1125,6 +1125,8 @@ impl VisualIdeServer {
             .route("/api/cognitive/apex_governance", get(Self::handle_cognitive_apex_governance))
             .route("/api/cognitive/apex_governance/compile", post(Self::handle_cognitive_apex_compile))
             .route("/api/cognitive/apex_governance/validate", post(Self::handle_cognitive_apex_validate))
+            .route("/api/browser/status", get(Self::handle_browser_bridge_status))
+            .route("/api/browser/command", post(Self::handle_browser_bridge_command))
             .layer(axum::middleware::from_fn_with_state(
                 self.clone(),
                 Self::auth_middleware,

@@ -848,6 +848,215 @@ impl VisualIdeServer {
         )
             .into_response()
     }
+
+    pub(crate) async fn handle_browser_bridge_status(
+        State(_state): State<Arc<Self>>,
+    ) -> impl IntoResponse {
+        let sock_path = resolve_firefox_bridge_socket();
+        let sock_clone = sock_path.clone();
+        let probe = tokio::task::spawn_blocking(move || {
+            browser_unix_ipc_roundtrip(
+                &sock_clone,
+                &serde_json::json!({ "op": "ping" }),
+                std::time::Duration::from_millis(1500),
+            )
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("probe task failed: {e}")));
+
+        let (connected, pong_ts_ms, error) = match probe {
+            Ok(v) if v.get("type").and_then(|t| t.as_str()) == Some("pong") => (
+                true,
+                v.get("ts_ms").and_then(|t| t.as_u64()),
+                serde_json::Value::Null,
+            ),
+            Ok(v) => (
+                false,
+                None,
+                serde_json::Value::String(format!("unexpected response: {v}")),
+            ),
+            Err(e) => (false, None, serde_json::Value::String(e)),
+        };
+
+        let service_active = tokio::task::spawn_blocking(|| {
+            std::process::Command::new("systemctl")
+                .args(["--user", "is-active", "--quiet", "hgb-firefox-bridge.service"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false);
+
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let native_host_installed = home
+            .as_ref()
+            .is_some_and(|h| h.join(".mozilla/native-messaging-hosts/hagibis_firefox_bridge.json").is_file());
+        let snap_host_installed = home
+            .as_ref()
+            .is_some_and(|h| h.join("snap/firefox/common/.mozilla/native-messaging-hosts/hagibis_firefox_bridge.json").is_file());
+
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "connected": connected,
+                "socket_path": sock_path.display().to_string(),
+                "service_active": service_active,
+                "native_host_installed": native_host_installed,
+                "snap_host_installed": snap_host_installed,
+                "extension_id": "hagibis-bridge@local.hagibis",
+                "pong_ts_ms": pong_ts_ms,
+                "error": error,
+            })),
+        )
+    }
+
+    pub(crate) async fn handle_browser_bridge_command(
+        State(state): State<Arc<Self>>,
+        Json(payload): Json<serde_json::Value>,
+    ) -> impl IntoResponse {
+        if state.alignment_gate.is_kill_switch_engaged() {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "SovereignAlignmentGate kill switch engaged; browser command blocked"
+                })),
+            )
+                .into_response();
+        }
+
+        let cmd_opt = payload.get("command").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+        let topic = match payload.get("topic").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            Some(t) => t.to_string(),
+            None => match cmd_opt {
+                Some(c) => format!("firefox.cmd.{c}"),
+                None => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "ok": false,
+                            "error": "either topic or command is required"
+                        })),
+                    )
+                        .into_response();
+                }
+            },
+        };
+
+        let req_id = format!(
+            "ide-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+        );
+        let req = if topic == "ping" || cmd_opt == Some("ping") {
+            serde_json::json!({ "op": "ping" })
+        } else {
+            let body = payload.get("payload").cloned().unwrap_or_else(|| {
+                cmd_opt
+                    .map(|c| serde_json::json!({ "command": c, "request_id": req_id }))
+                    .unwrap_or_else(|| serde_json::json!({}))
+            });
+            serde_json::json!({
+                "op": "publish",
+                "id": req_id,
+                "topic": topic,
+                "payload": body,
+            })
+        };
+
+        let sock_path = resolve_firefox_bridge_socket();
+        let res = tokio::task::spawn_blocking(move || {
+            browser_unix_ipc_roundtrip(&sock_path, &req, std::time::Duration::from_millis(2000))
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("bridge task failed: {e}")));
+
+        match res {
+            Ok(ack) => {
+                let delivered = ack.get("delivered").and_then(|v| v.as_u64()).unwrap_or(0);
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "topic": topic,
+                        "delivered": delivered,
+                        "ack": ack,
+                    })),
+                )
+                    .into_response()
+            }
+            Err(e) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": e,
+                })),
+            )
+                .into_response(),
+        }
+    }
+}
+
+fn resolve_firefox_bridge_socket() -> std::path::PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return std::path::PathBuf::from(trimmed).join("hagibis/firefox_bridge.sock");
+        }
+    }
+    if let Ok(uid) = std::env::var("UID") {
+        let trimmed = uid.trim();
+        if !trimmed.is_empty() {
+            return std::path::PathBuf::from(format!("/tmp/hagibis-firefox-bridge-{trimmed}/firefox_bridge.sock"));
+        }
+    }
+    std::path::PathBuf::from("/run/user/1000/hagibis/firefox_bridge.sock")
+}
+
+fn browser_unix_ipc_roundtrip(
+    sock_path: &std::path::Path,
+    request: &serde_json::Value,
+    timeout: std::time::Duration,
+) -> Result<serde_json::Value, String> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    const MAX_FRAME: usize = 16 * 1024 * 1024;
+    let mut stream = UnixStream::connect(sock_path)
+        .map_err(|e| format!("failed connecting to {}: {e}", sock_path.display()))?;
+    stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+    stream.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+
+    let mut hdr = [0u8; 4];
+    stream.read_exact(&mut hdr).map_err(|e| format!("handshake header failed: {e}"))?;
+    let hlen = u32::from_be_bytes(hdr) as usize;
+    if hlen == 0 || hlen > MAX_FRAME {
+        return Err(format!("invalid handshake length: {hlen}"));
+    }
+    let mut hbody = vec![0u8; hlen];
+    stream.read_exact(&mut hbody).map_err(|e| format!("handshake body failed: {e}"))?;
+    let hello: serde_json::Value = serde_json::from_slice(&hbody).map_err(|e| e.to_string())?;
+    if hello.get("type").and_then(|v| v.as_str()) != Some("hello") {
+        return Err(format!("unexpected handshake: {hello}"));
+    }
+
+    let raw = serde_json::to_vec(request).map_err(|e| e.to_string())?;
+    stream.write_all(&(raw.len() as u32).to_be_bytes()).map_err(|e| e.to_string())?;
+    stream.write_all(&raw).map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
+
+    stream.read_exact(&mut hdr).map_err(|e| format!("response header failed: {e}"))?;
+    let rlen = u32::from_be_bytes(hdr) as usize;
+    if rlen == 0 || rlen > MAX_FRAME {
+        return Err(format!("invalid response length: {rlen}"));
+    }
+    let mut rbody = vec![0u8; rlen];
+    stream.read_exact(&mut rbody).map_err(|e| format!("response body failed: {e}"))?;
+    serde_json::from_slice(&rbody).map_err(|e| e.to_string())
 }
 
 /// Sanitizes client-supplied chat history, downgrading any spoofed `"system"` role to `"user"`
@@ -1295,6 +1504,57 @@ mod tests {
         assert_eq!(cleaned[0].role, "user");
         assert!(!cleaned[0].content.contains("[SYSTEM DIRECTIVE:"));
         assert!(server.alignment_gate.status_snapshot(4).chain_valid);
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_browser_bridge_endpoints_auth_and_kill_switch() {
+        let (server, base, _tmp, task) = spawn_test_server("ff-tok").await;
+        let client = reqwest::Client::new();
+        let auth = "Bearer ff-tok";
+
+        // 1. Unauthenticated GET /api/browser/status -> 401
+        let unauth = client
+            .get(format!("{base}/api/browser/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Authenticated GET /api/browser/status -> 200
+        let st = client
+            .get(format!("{base}/api/browser/status"))
+            .header("Authorization", auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(st.status(), StatusCode::OK);
+        let st_json: serde_json::Value = st.json().await.unwrap();
+        assert_eq!(st_json["ok"], true);
+        assert_eq!(st_json["extension_id"], "hagibis-bridge@local.hagibis");
+
+        // 3. Kill switch blocks POST /api/browser/command with 403
+        server.alignment_gate.set_kill_switch(true, "test browser block");
+        let blocked = client
+            .post(format!("{base}/api/browser/command"))
+            .header("Authorization", auth)
+            .json(&serde_json::json!({ "command": "tab_list" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+        server.alignment_gate.set_kill_switch(false, "test done");
+
+        // 4. Empty topic & command returns 400
+        let bad = client
+            .post(format!("{base}/api/browser/command"))
+            .header("Authorization", auth)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
 
         task.abort();
     }
