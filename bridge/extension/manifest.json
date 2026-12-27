@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Hagibis AI — Firefox Zero-Gap Bridge",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Local-only zero-gap bridge uniting Hagibis AI with Firefox: internal process & memory control, Necko request interception/blocking, containers, tab lifecycle, browsingData, history/sessions, add-ons, proxy/DNS/privacy, Semantic DOM, scripting, HMR & telemetry.",
   "browser_specific_settings": {
     "gecko": {

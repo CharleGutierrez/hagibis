@@ -5,6 +5,7 @@ const PIPELINE_STAGES = [
   "L9", "L10", "L11", "L12", "L13", "L14", "L15", "L16",
 ];
 let currentIdeUrl = "http://127.0.0.1:4173";
+let currentCockpitUrl = "http://127.0.0.1:8998/cockpit";
 let lastMacroSteps = [];
 let killSwitchEngaged = false;
 let animRunning = false;
@@ -160,6 +161,7 @@ async function refreshStatus() {
     const st = await browser.runtime.sendMessage({ type: "hagibis_ui_get_status" });
     if (!st) return;
     if (st.settings && st.settings.ideUrl) currentIdeUrl = st.settings.ideUrl;
+    if (st.settings && st.settings.cockpitUrl) currentCockpitUrl = st.settings.cockpitUrl;
     const badge = document.getElementById("status-badge");
     if (badge) {
       badge.textContent = st.connected ? "CONNECTED" : "OFFLINE";
@@ -238,6 +240,10 @@ document.getElementById("btn-sidebar").addEventListener("click", async () => {
   } else {
     setOutput("Sidebar API unavailable in this context.");
   }
+});
+
+document.getElementById("btn-open-cockpit").addEventListener("click", () => {
+  browser.tabs.create({ url: currentCockpitUrl });
 });
 
 document.getElementById("btn-open-ide").addEventListener("click", () => {

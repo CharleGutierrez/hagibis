@@ -41,6 +41,8 @@ async function loadOptions() {
     badge.className = st.connected ? "badge ok" : "badge err";
     const s = st.settings || {};
     const streams = s.streams || {};
+    const modelUrlEl = document.getElementById("opt-model-url");
+    if (modelUrlEl) modelUrlEl.value = s.modelUrl || "http://127.0.0.1:11434";
     document.getElementById("opt-ide-url").value = s.ideUrl || "http://127.0.0.1:4173";
     document.getElementById("opt-ide-token").value = s.ideToken || "";
     document.getElementById("opt-hmr").checked = s.hmrEnabled !== false;
@@ -79,12 +81,19 @@ function isLoopbackHttpUrl(raw) {
 }
 
 document.getElementById("opt-save").addEventListener("click", async () => {
+  const modelUrlEl = document.getElementById("opt-model-url");
+  const modelUrl = (modelUrlEl ? modelUrlEl.value.trim() : "") || "http://127.0.0.1:11434";
+  if (!isLoopbackHttpUrl(modelUrl)) {
+    document.getElementById("opt-feedback").textContent = "Model Switcher URL must be loopback http://127.0.0.1|localhost.";
+    return;
+  }
   const ideUrl = document.getElementById("opt-ide-url").value.trim() || "http://127.0.0.1:4173";
   if (!isLoopbackHttpUrl(ideUrl)) {
     document.getElementById("opt-feedback").textContent = "IDE URL must be loopback http://127.0.0.1|localhost.";
     return;
   }
   const settings = {
+    modelUrl: modelUrl.replace(/\/+$/, ""),
     ideUrl: ideUrl.replace(/\/+$/, ""),
     ideToken: document.getElementById("opt-ide-token").value.trim(),
     hmrEnabled: document.getElementById("opt-hmr").checked,
@@ -103,9 +112,21 @@ document.getElementById("opt-save").addEventListener("click", async () => {
 });
 
 document.getElementById("opt-test").addEventListener("click", async () => {
+  const modelUrlEl = document.getElementById("opt-model-url");
+  const typedModelUrl = ((modelUrlEl ? modelUrlEl.value.trim() : "") || "http://127.0.0.1:11434").replace(/\/+$/, "");
   const typedUrl = document.getElementById("opt-ide-url").value.trim().replace(/\/+$/, "") || "http://127.0.0.1:4173";
   const typedToken = document.getElementById("opt-ide-token").value.trim();
   const nativePing = await browser.runtime.sendMessage({ type: "hagibis_ui_ping" });
+  let modelCheck = { ok: false, skipped: true };
+  if (isLoopbackHttpUrl(typedModelUrl)) {
+    try {
+      const probePath = /:11434$/i.test(typedModelUrl) ? "/api/tags" : "/api/models";
+      const resp = await fetch(`${typedModelUrl}${probePath}`, { method: "GET" });
+      modelCheck = { ok: resp.ok, status: resp.status, url: typedModelUrl };
+    } catch (err) {
+      modelCheck = { ok: false, error: String(err && err.message ? err.message : err) };
+    }
+  }
   let ideCheck = { ok: false, skipped: true };
   if (isLoopbackHttpUrl(typedUrl)) {
     try {
@@ -119,7 +140,7 @@ document.getElementById("opt-test").addEventListener("click", async () => {
     ideCheck = { ok: false, error: "ide_url_must_be_loopback" };
   }
   // Does not overwrite unsaved form inputs!
-  document.getElementById("opt-diag").textContent = JSON.stringify({ native_ping: nativePing, ide_probe: ideCheck }, null, 2);
+  document.getElementById("opt-diag").textContent = JSON.stringify({ native_ping: nativePing, model_probe: modelCheck, ide_probe: ideCheck }, null, 2);
 });
 
 loadOptions();

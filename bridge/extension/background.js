@@ -8,6 +8,9 @@ const MAX_UI_EVENTS = 60;
 const SETTINGS_STORAGE_KEY = "hagibis_bridge_settings_v1";
 
 const DEFAULT_SETTINGS = {
+  modelUrl: "http://127.0.0.1:11434",
+  selectedModel: "qwen2.5-coder:1.5b",
+  cockpitUrl: "http://127.0.0.1:8998/cockpit",
   ideUrl: "http://127.0.0.1:4173",
   ideToken: "",
   hmrEnabled: true,
@@ -65,6 +68,9 @@ const bridgeState = {
   lastRttMs: null,
   recentEvents: [],
   settings: {
+    modelUrl: DEFAULT_SETTINGS.modelUrl,
+    selectedModel: DEFAULT_SETTINGS.selectedModel,
+    cockpitUrl: DEFAULT_SETTINGS.cockpitUrl,
     ideUrl: DEFAULT_SETTINGS.ideUrl,
     ideToken: DEFAULT_SETTINGS.ideToken,
     hmrEnabled: DEFAULT_SETTINGS.hmrEnabled,
@@ -143,6 +149,9 @@ function loadSettings() {
       const saved = res && res[SETTINGS_STORAGE_KEY];
       if (!saved || typeof saved !== "object") return bridgeState.settings;
       bridgeState.settings = {
+        modelUrl: typeof saved.modelUrl === "string" && saved.modelUrl.trim() ? saved.modelUrl.trim() : DEFAULT_SETTINGS.modelUrl,
+        selectedModel: typeof saved.selectedModel === "string" && saved.selectedModel.trim() ? saved.selectedModel.trim() : DEFAULT_SETTINGS.selectedModel,
+        cockpitUrl: typeof saved.cockpitUrl === "string" && saved.cockpitUrl.trim() ? saved.cockpitUrl.trim() : DEFAULT_SETTINGS.cockpitUrl,
         ideUrl: typeof saved.ideUrl === "string" && saved.ideUrl.trim() ? saved.ideUrl.trim() : DEFAULT_SETTINGS.ideUrl,
         ideToken: typeof saved.ideToken === "string" ? saved.ideToken.trim() : "",
         hmrEnabled: saved.hmrEnabled !== false,
@@ -243,6 +252,15 @@ function isStreamAllowedBySettings(type) {
 
 function saveSettings(next) {
   const merged = {
+    modelUrl: (next && typeof next.modelUrl === "string" && next.modelUrl.trim())
+      ? next.modelUrl.trim().replace(/\/+$/, "")
+      : (bridgeState.settings.modelUrl || DEFAULT_SETTINGS.modelUrl),
+    selectedModel: (next && typeof next.selectedModel === "string" && next.selectedModel.trim())
+      ? next.selectedModel.trim()
+      : (bridgeState.settings.selectedModel || DEFAULT_SETTINGS.selectedModel),
+    cockpitUrl: (next && typeof next.cockpitUrl === "string" && next.cockpitUrl.trim())
+      ? next.cockpitUrl.trim()
+      : (bridgeState.settings.cockpitUrl || DEFAULT_SETTINGS.cockpitUrl),
     ideUrl: (next && typeof next.ideUrl === "string" && next.ideUrl.trim())
       ? next.ideUrl.trim()
       : bridgeState.settings.ideUrl,
@@ -1750,33 +1768,72 @@ async function runUiAction(action, params) {
     return { ok: resp.ok, status: resp.status, data: body };
   }
   if (action === "ide_models") {
-    const baseUrl = assertLoopbackIdeUrl(bridgeState.settings.ideUrl);
+    const modelBase = assertLoopbackIdeUrl(bridgeState.settings.modelUrl || DEFAULT_SETTINGS.modelUrl);
+    const isOllamaPort = /:11434$/i.test(modelBase);
+    if (isOllamaPort) {
+      const resp = await fetch(`${modelBase}/api/tags`, { method: "GET" });
+      const raw = await resp.json().catch(() => ({}));
+      const list = Array.isArray(raw.models)
+        ? raw.models.map((m) => ({
+            id: m.name || m.model || "",
+            provider: "ollama",
+            size: m.size || 0,
+          })).filter((m) => m.id)
+        : [];
+      const active = bridgeState.settings.selectedModel || (list[0] ? list[0].id : "");
+      return {
+        ok: resp.ok,
+        status: resp.status,
+        source: "ollama",
+        endpoint: modelBase,
+        data: { active_model: active, models: list },
+      };
+    }
     const headers = {};
     if (bridgeState.settings.ideToken) {
       headers.Authorization = `Bearer ${bridgeState.settings.ideToken}`;
     }
-    const resp = await fetch(`${baseUrl}/api/models`, { method: "GET", headers });
+    const resp = await fetch(`${modelBase}/api/models`, { method: "GET", headers });
     const data = await resp.json().catch(() => ({}));
-    return { ok: resp.ok, status: resp.status, data };
+    return { ok: resp.ok, status: resp.status, source: "web_ide", endpoint: modelBase, data };
   }
   if (action === "ide_select_model") {
-    const baseUrl = assertLoopbackIdeUrl(bridgeState.settings.ideUrl);
+    const modelBase = assertLoopbackIdeUrl(bridgeState.settings.modelUrl || DEFAULT_SETTINGS.modelUrl);
+    const chosen = String(p.model || "").trim();
+    if (!chosen) return { ok: false, error: "empty_model" };
+    await saveSettings({ selectedModel: chosen });
+    const isOllamaPort = /:11434$/i.test(modelBase);
+    if (isOllamaPort) {
+      // Best-effort sync to Web IDE if running, never failing Ollama selection when IDE is closed
+      try {
+        const ideBase = assertLoopbackIdeUrl(bridgeState.settings.ideUrl);
+        const headers = { "Content-Type": "application/json" };
+        if (bridgeState.settings.ideToken) headers.Authorization = `Bearer ${bridgeState.settings.ideToken}`;
+        await fetch(`${ideBase}/api/model/select`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ model: chosen, provider: p.provider || "ollama" }),
+        });
+      } catch (_) {}
+      return {
+        ok: true,
+        status: 200,
+        source: "ollama",
+        endpoint: modelBase,
+        data: { ok: true, active_model: chosen, provider: p.provider || "ollama" },
+      };
+    }
     const headers = { "Content-Type": "application/json" };
     if (bridgeState.settings.ideToken) {
       headers.Authorization = `Bearer ${bridgeState.settings.ideToken}`;
     }
-    const body = {
-      model: String(p.model || "").trim(),
-      provider: p.provider ? String(p.provider).trim() : undefined,
-    };
-    if (!body.model) return { ok: false, error: "empty_model" };
-    const resp = await fetch(`${baseUrl}/api/model/select`, {
+    const resp = await fetch(`${modelBase}/api/model/select`, {
       method: "POST",
       headers,
-      body: JSON.stringify(body),
+      body: JSON.stringify({ model: chosen, provider: p.provider ? String(p.provider).trim() : undefined }),
     });
     const data = await resp.json().catch(() => ({}));
-    return { ok: resp.ok, status: resp.status, data };
+    return { ok: resp.ok, status: resp.status, source: "web_ide", endpoint: modelBase, data };
   }
   if (action === "pipeline_step") {
     const baseUrl = assertLoopbackIdeUrl(bridgeState.settings.ideUrl);
@@ -1800,6 +1857,27 @@ async function runUiAction(action, params) {
     const title = tab ? tab.title || "" : "";
     postNative({ type: "ai_prompt", prompt, url, title, ts_ms: Date.now() });
     if (p.use_ide !== false && typeof fetch === "function") {
+      try {
+        const modelBase = assertLoopbackIdeUrl(bridgeState.settings.modelUrl || DEFAULT_SETTINGS.modelUrl);
+        if (/:11434$/i.test(modelBase)) {
+          const model = String(p.model || bridgeState.settings.selectedModel || DEFAULT_SETTINGS.selectedModel).trim();
+          const content = url ? `[Page: ${url}]\n${prompt}` : prompt;
+          const resp = await fetch(`${modelBase}/api/chat`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              model,
+              messages: [{ role: "user", content }],
+              stream: false,
+              keep_alive: "2m",
+            }),
+          });
+          if (resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            return { ok: true, mode: "ollama", model, endpoint: modelBase, data };
+          }
+        }
+      } catch (_) {}
       try {
         const baseUrl = assertLoopbackIdeUrl(bridgeState.settings.ideUrl);
         const headers = { "Content-Type": "application/json" };

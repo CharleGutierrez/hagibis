@@ -2173,7 +2173,7 @@ vm.runInNewContext(bgCode, sandbox);
         ext_dir = _REPO_ROOT / "bridge" / "extension"
         val = validate_extension_dir(ext_dir)
         self.assertTrue(val["ok"])
-        self.assertEqual(val["version"], "0.4.0")
+        self.assertEqual(val["version"], "0.4.1")
         self.assertEqual(val["js_checked"], 8)
         for req_perm in ("downloads", "bookmarks", "clipboardWrite", "contextMenus", "nativeMessaging"):
             self.assertIn(req_perm, val["permissions"])
@@ -2194,7 +2194,7 @@ vm.runInNewContext(bgCode, sandbox);
             xpi_path = Path(td) / "hagibis-v030.xpi"
             pkg = build_xpi(ext_dir, output_path=xpi_path, install_copy=False)
             self.assertTrue(pkg["ok"])
-            self.assertEqual(pkg["version"], "0.4.0")
+            self.assertEqual(pkg["version"], "0.4.1")
             self.assertGreaterEqual(pkg["file_count"], 18)
             with zipfile.ZipFile(xpi_path, "r") as zf:
                 names = set(zf.namelist())
@@ -2445,7 +2445,7 @@ vm.runInNewContext(bgCode, bgSandbox);
 
         ext_dir = _REPO_ROOT / "bridge" / "extension"
         manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "0.4.0")
+        self.assertEqual(manifest["version"], "0.4.1")
         main_cs = [cs for cs in manifest["content_scripts"] if cs.get("world") == "MAIN"]
         self.assertEqual(len(main_cs), 1)
         self.assertIn("page_hook.js", main_cs[0]["js"])
@@ -2551,7 +2551,7 @@ vm.runInNewContext(bgCode, bgSandbox);
         # 2. Manifest v0.4.0 permissions check (no Chrome-only "debugger")
         ext_dir = _REPO_ROOT / "bridge" / "extension"
         manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "0.4.0")
+        self.assertEqual(manifest["version"], "0.4.1")
         perms = set(manifest["permissions"])
         for req_perm in (
             "webRequestBlocking",
@@ -2646,7 +2646,12 @@ const sandbox = {
   Date, Math, JSON, Array, Object, String, Number, Boolean, Promise, Map, Set, RegExp, URL,
   setTimeout, clearTimeout,
   TextDecoder, TextEncoder, Uint8Array,
-  fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+  fetch: async (url) => {
+    if (String(url).includes(':11434/api/tags')) {
+      return { ok: true, status: 200, json: async () => ({ models: [{ name: 'qwen2.5-coder:1.5b', size: 986062089 }] }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  },
   browser: {
     runtime: {
       id: 'hagibis-bridge@local.hagibis',
@@ -2714,6 +2719,17 @@ vm.runInNewContext(bgCode, sandbox);
   const procs = await run('firefox_proc_list');
   assert.strictEqual(procs.ok, true);
   assert.strictEqual(procs.count, 2);
+
+  // Default Model Switcher points to Ollama :11434
+  const st0 = await onMsg({ type: 'hagibis_ui_get_status' }, {});
+  assert.strictEqual(st0.settings.modelUrl, 'http://127.0.0.1:11434');
+  const mods = await run('ide_models');
+  assert.strictEqual(mods.ok, true);
+  assert.strictEqual(mods.source, 'ollama');
+  assert.strictEqual(mods.data.models[0].id, 'qwen2.5-coder:1.5b');
+  const sel = await run('ide_select_model', { model: 'phi3:3.8b', provider: 'ollama' });
+  assert.strictEqual(sel.ok, true);
+  assert.strictEqual(sel.data.active_model, 'phi3:3.8b');
 
   // Necko blocking & response header rewrite
   const nr = await run('net_rule_add', { url_pattern: 'ads.example', block: true, resp_headers: { 'X-Hgb': '1' } });

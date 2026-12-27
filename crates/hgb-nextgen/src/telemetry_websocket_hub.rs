@@ -1899,9 +1899,26 @@ impl TelemetryWebSocketHub {
             .and_then(|h| h.to_str().ok())
             .map(|s| s.to_string());
         let port = hub.listen_addr.port();
+        // When pwa_cockpit_routes() is mounted on multiple daemon ports (e.g. :8084, :8085, :8998),
+        // accept same-origin loopback Host ports while continuing to block cross-port CSRF origins.
+        let host_port: Option<u16> = req
+            .headers()
+            .get(axum::http::header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|host| {
+                let parsed = reqwest::Url::parse(&format!("http://{host}")).ok()?;
+                match parsed.host_str() {
+                    Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1") => {
+                        parsed.port_or_known_default()
+                    }
+                    _ => None,
+                }
+            });
 
         if let Some(ref origin) = origin_header {
-            if !Self::is_allowed_origin(origin, port) {
+            let allowed = Self::is_allowed_origin(origin, port)
+                || host_port.is_some_and(|hp| Self::is_allowed_origin(origin, hp));
+            if !allowed {
                 let mut resp = Response::new(axum::body::Body::from(
                     "Forbidden: Invalid CORS Origin",
                 ));
