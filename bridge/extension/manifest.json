@@ -1,0 +1,41 @@
+{
+  "manifest_version": 3,
+  "name": "Hagibis Firefox Local Bridge",
+  "version": "0.1.0",
+  "description": "Local-only DOM mutation, runtime error, network telemetry, state-sync, and CSS/DOM HMR bridge for Hagibis.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "hagibis-bridge@local.hagibis",
+      "strict_min_version": "128.0"
+    }
+  },
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "webNavigation",
+    "webRequest",
+    "tabs",
+    "cookies",
+    "storage",
+    "alarms",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "<all_urls>",
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content_bridge.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ]
+}

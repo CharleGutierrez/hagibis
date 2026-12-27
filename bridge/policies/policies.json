@@ -1,0 +1,52 @@
+{
+  "policies": {
+    "DisableTelemetry": true,
+    "DisableFirefoxStudies": true,
+    "DisablePocket": true,
+    "DontCheckDefaultBrowser": true,
+    "OverrideFirstRunPage": "",
+    "OverridePostUpdatePage": "",
+    "ExtensionSettings": {
+      "hagibis-bridge@local.hagibis": {
+        "installation_mode": "allowed",
+        "updates_disabled": true
+      }
+    },
+    "Preferences": {
+      "devtools.debugger.remote-enabled": {
+        "Value": true,
+        "Status": "default"
+      },
+      "devtools.chrome.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "remote.active-protocols": {
+        "Value": 3,
+        "Status": "default"
+      },
+      "dom.ipc.processCount": {
+        "Value": 2,
+        "Status": "default"
+      },
+      "browser.cache.disk.enable": {
+        "Value": false,
+        "Status": "default"
+      },
+      "toolkit.telemetry.enabled": {
+        "Value": false,
+        "Status": "locked"
+      },
+      "datareporting.healthreport.uploadEnabled": {
+        "Value": false,
+        "Status": "locked"
+      }
+    },
+    "_security_notes": [
+      "Loopback-only binding (127.0.0.1) + 256-bit bearer token auth enforced by bridge/ipc_bus.py.",
+      "devtools.chrome.enabled is locked false to prevent untrusted privileged chrome-context eval.",
+      "Content sandbox remains enabled (MOZ_DISABLE_CONTENT_SANDBOX=0).",
+      "On stock Firefox release builds, sideload bridge/extension/ temporarily via Marionette Addon:Install (temporary=true)."
+    ]
+  }
+}

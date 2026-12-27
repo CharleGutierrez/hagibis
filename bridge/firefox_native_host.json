@@ -1,0 +1,9 @@
+{
+  "name": "hagibis_firefox_bridge",
+  "description": "Hagibis Local Firefox Telemetry, DOM & HMR Native Messaging Host",
+  "path": "__WRAPPER_PATH__",
+  "type": "stdio",
+  "allowed_extensions": [
+    "hagibis-bridge@local.hagibis"
+  ]
+}

@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""Mozilla Firefox Native Messaging Host relaying to Hagibis LocalIpcBus over AF_UNIX."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import struct
+import sys
+import time
+from collections import deque
+from pathlib import Path
+from typing import Any, BinaryIO, Dict, Optional
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from bridge import EXTENSION_ID, default_unix_socket_path  # noqa: E402
+from bridge.ipc_bus import unix_recv_json, unix_send_json  # noqa: E402
+
+MAX_NATIVE_MSG_BYTES = 1024 * 1024  # Exact Mozilla Host -> Extension 1 MiB ceiling
+SAFE_OUTBOUND_LIMIT = MAX_NATIVE_MSG_BYTES - 128
+
+
+def _setup_logging() -> logging.Logger:
+    log_dir = Path.home() / ".hgb" / "logs"
+    handlers: list[logging.Handler] = [logging.StreamHandler(sys.stderr)]
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        handlers.append(logging.FileHandler(log_dir / "native_host.log", encoding="utf-8"))
+    except OSError:
+        pass
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        handlers=handlers,
+    )
+    return logging.getLogger("hagibis.bridge.native_host")
+
+
+LOGGER = _setup_logging()
+
+
+def read_native_message(stream: BinaryIO) -> Optional[Dict[str, Any]]:
+    """Reads one 4-byte little-endian length-prefixed JSON message from Firefox stdin."""
+    hdr = stream.read(4)
+    if not hdr:
+        return None
+    if len(hdr) != 4:
+        raise EOFError("Truncated native messaging length prefix")
+    (length,) = struct.unpack("<I", hdr)
+    if length == 0 or length > MAX_NATIVE_MSG_BYTES:
+        raise ValueError(f"Native message size {length} outside allowed 1..{MAX_NATIVE_MSG_BYTES} range")
+    raw = stream.read(length)
+    if len(raw) != length:
+        raise EOFError("Truncated native messaging JSON body")
+    obj = json.loads(raw.decode("utf-8"))
+    if not isinstance(obj, dict):
+        raise ValueError("Native message root JSON must be an object")
+    return obj
+
+
+def write_native_message(stream: BinaryIO, payload: Dict[str, Any]) -> None:
+    """Writes one 4-byte little-endian length-prefixed JSON message to Firefox stdout."""
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if len(raw) > SAFE_OUTBOUND_LIMIT:
+        err_payload = {
+            "type": "bridge_error",
+            "error": "outbound_payload_too_large",
+            "byte_len": len(raw),
+            "max_bytes": SAFE_OUTBOUND_LIMIT,
+        }
+        raw = json.dumps(err_payload, separators=(",", ":")).encode("utf-8")
+    stream.write(struct.pack("<I", len(raw)) + raw)
+    stream.flush()
+
+
+class NativeMessagingBridge:
+    def __init__(self, unix_sock_path: Optional[Path] = None) -> None:
+        self.unix_sock_path = unix_sock_path or default_unix_socket_path()
+        self._stdout_lock = asyncio.Lock()
+        self._ipc_writer: Optional[asyncio.StreamWriter] = None
+        self._pending_to_ipc: deque[Dict[str, Any]] = deque(maxlen=256)
+        self._stop_event = asyncio.Event()
+
+    async def _send_to_firefox(self, msg: Dict[str, Any]) -> None:
+        async with self._stdout_lock:
+            await asyncio.to_thread(write_native_message, sys.stdout.buffer, msg)
+
+    async def _ipc_pump(self) -> None:
+        backoff = 0.5
+        while not self._stop_event.is_set():
+            if not self.unix_sock_path.exists():
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2.0, 10.0)
+                continue
+            try:
+                reader, writer = await asyncio.open_unix_connection(str(self.unix_sock_path))
+                self._ipc_writer = writer
+                backoff = 0.5
+                LOGGER.info("Connected to LocalIpcBus at %s", self.unix_sock_path)
+                await unix_send_json(
+                    writer,
+                    {"op": "subscribe", "topics": ["firefox.cmd.*", "firefox.hmr.*", "hmr.*"]},
+                )
+                while self._pending_to_ipc and not self._stop_event.is_set():
+                    queued = self._pending_to_ipc.popleft()
+                    try:
+                        await unix_send_json(writer, queued)
+                    except (ConnectionError, OSError):
+                        self._pending_to_ipc.appendleft(queued)
+                        raise
+                while not self._stop_event.is_set():
+                    evt = await unix_recv_json(reader)
+                    if evt.get("type") == "event":
+                        await self._send_to_firefox(
+                            {
+                                "type": "ipc_command",
+                                "topic": evt.get("topic"),
+                                "payload": evt.get("payload", {}),
+                                "ts_ms": evt.get("ts_ms"),
+                            }
+                        )
+            except (asyncio.IncompleteReadError, ConnectionError, OSError, ValueError) as exc:
+                LOGGER.warning("IPC bus connection dropped (%s); reconnecting in %.1fs", exc, backoff)
+            finally:
+                if self._ipc_writer is not None:
+                    self._ipc_writer.close()
+                    try:
+                        await self._ipc_writer.wait_closed()
+                    except OSError:
+                        pass
+                    self._ipc_writer = None
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2.0, 10.0)
+
+    async def _stdin_pump(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                msg = await asyncio.to_thread(read_native_message, sys.stdin.buffer)
+            except (EOFError, ValueError, json.JSONDecodeError) as exc:
+                LOGGER.error("Invalid/closed Firefox native stdin: %s", exc)
+                break
+            if msg is None:
+                LOGGER.info("Firefox closed native messaging port (EOF)")
+                break
+
+            mtype = str(msg.get("type", "event")).strip() or "event"
+            if mtype == "ping":
+                now_ms = int(time.time() * 1000)
+                await self._send_to_firefox(
+                    {
+                        "type": "pong",
+                        "request_id": msg.get("request_id"),
+                        "client_ts_ms": msg.get("client_ts_ms"),
+                        "host_ts_ms": now_ms,
+                        "ts_ms": now_ms,
+                    }
+                )
+                continue
+
+            envelope = {
+                "op": "publish",
+                "topic": f"firefox.ext.{mtype}",
+                "payload": msg,
+            }
+            if self._ipc_writer is not None:
+                try:
+                    await unix_send_json(self._ipc_writer, envelope)
+                except (ConnectionError, OSError) as exc:
+                    LOGGER.warning("Failed forwarding extension message to IPC bus: %s", exc)
+                    self._pending_to_ipc.append(envelope)
+                    await self._send_to_firefox(
+                        {
+                            "type": "bridge_status",
+                            "ipc_connected": False,
+                            "queued_type": mtype,
+                            "queued_count": len(self._pending_to_ipc),
+                        }
+                    )
+            else:
+                self._pending_to_ipc.append(envelope)
+                await self._send_to_firefox(
+                    {
+                        "type": "bridge_status",
+                        "ipc_connected": False,
+                        "queued_type": mtype,
+                        "queued_count": len(self._pending_to_ipc),
+                    }
+                )
+        self._stop_event.set()
+
+    async def run(self) -> None:
+        if len(sys.argv) >= 3 and sys.argv[2] != EXTENSION_ID:
+            LOGGER.error("Rejected unauthorized extension ID: %r", sys.argv[2])
+            return
+        await self._send_to_firefox(
+            {"type": "host_ready", "pid": os.getpid(), "extension_id": EXTENSION_ID}
+        )
+        ipc_task = asyncio.create_task(self._ipc_pump())
+        try:
+            await self._stdin_pump()
+        finally:
+            self._stop_event.set()
+            ipc_task.cancel()
+            await asyncio.gather(ipc_task, return_exceptions=True)
+
+
+def main() -> None:
+    asyncio.run(NativeMessagingBridge().run())
+
+
+if __name__ == "__main__":
+    main()
