@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Hagibis Firefox Bridge</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body class="popup-body">
+  <header class="header">
+    <div class="brand">
+      <img src="icons/hagibis.svg" alt="Hagibis">
+      <div>
+        <div class="brand-title">Hagibis AI Bridge</div>
+        <div class="brand-sub" id="ext-meta">v0.3.1 • hgb-ff-mv3-v1</div>
+      </div>
+    </div>
+    <span class="badge warn" id="status-badge">CHECKING</span>
+  </header>
+
+  <section class="stats-row">
+    <div><span class="stat-label">HOST PID</span><span class="stat-val" id="stat-pid">--</span></div>
+    <div><span class="stat-label">RTT</span><span class="stat-val" id="stat-rtt">--</span></div>
+    <div><span class="stat-label">QUEUED</span><span class="stat-val" id="stat-queue">0</span></div>
+    <div><span class="stat-label">EVENTS</span><span class="stat-val" id="stat-events">0</span></div>
+  </section>
+
+  <nav class="toolbar">
+    <button type="button" class="btn primary" id="btn-ping">Ping</button>
+    <button type="button" class="btn" id="btn-reconnect">Reconnect</button>
+    <button type="button" class="btn" id="btn-send-ctx">Send Page</button>
+    <button type="button" class="btn" id="btn-screenshot">Shot</button>
+    <button type="button" class="btn" id="btn-pick-element">Pick</button>
+    <button type="button" class="btn kill-btn" id="btn-kill-switch">Kill-Switch</button>
+    <button type="button" class="btn" id="btn-sidebar">Sidebar</button>
+    <button type="button" class="btn" id="btn-open-ide">Web IDE</button>
+    <button type="button" class="btn" id="btn-options">Options</button>
+  </nav>
+
+  <div class="tabs" role="tablist">
+    <button type="button" class="tab-btn active" data-tab="perception">Perception</button>
+    <button type="button" class="tab-btn" data-tab="control">Control</button>
+    <button type="button" class="tab-btn" data-tab="network">Net &amp; State</button>
+    <button type="button" class="tab-btn" data-tab="telemetry">AI &amp; Log</button>
+  </div>
+
+  <section class="panel active" id="panel-perception">
+    <div class="card">
+      <div class="card-title">Semantic Viewport DOM, Intelligence &amp; HMR</div>
+      <div class="inline-actions">
+        <button type="button" class="btn primary" id="btn-semantic-dom">Extract Semantic DOM</button>
+        <button type="button" class="btn" id="btn-extract-intel">Markdown/Tables/A11y</button>
+        <button type="button" class="btn" id="btn-hmr-reload">HMR Reload</button>
+        <button type="button" class="btn" id="btn-copy-output">Copy Output</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title">Shadow DOM &amp; Iframe Query</div>
+      <div class="row">
+        <input type="text" id="input-dom-selector" value="button, a, input" placeholder="CSS selector">
+        <button type="button" class="btn" id="btn-dom-query">Query</button>
+        <button type="button" class="btn" id="btn-highlight-el">Highlight</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title">Computed Style Inspector</div>
+      <div class="row">
+        <input type="text" id="input-style-selector" value="body" placeholder="CSS selector">
+        <button type="button" class="btn" id="btn-computed-style">Inspect</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel" id="panel-control">
+    <div class="card">
+      <div class="card-title">
+        <span>Scripting Engine (browser.scripting)</span>
+        <select id="select-world" style="width:auto;">
+          <option value="ISOLATED">ISOLATED</option>
+          <option value="MAIN">MAIN</option>
+        </select>
+      </div>
+      <textarea id="input-script-code">return { title: document.title, url: location.href };</textarea>
+      <div class="row" style="margin-top:6px;">
+        <button type="button" class="btn primary" id="btn-exec-script">Execute Script</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title">Synthetic Event Dispatcher</div>
+      <div class="row">
+        <input type="text" id="input-event-selector" placeholder="#selector">
+        <select id="select-event-kind" style="width:110px;">
+          <option value="click">click</option>
+          <option value="input">input</option>
+          <option value="scroll">scroll</option>
+          <option value="mouseover">mouseover</option>
+        </select>
+      </div>
+      <div class="row">
+        <input type="text" id="input-event-text" placeholder="Text (for input event)">
+        <button type="button" class="btn" id="btn-dispatch-event">Dispatch</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title">
+        <span>Action Macro Recorder</span>
+        <span class="muted" id="macro-status">idle</span>
+      </div>
+      <div class="inline-actions">
+        <button type="button" class="btn primary" id="btn-macro-start">Record</button>
+        <button type="button" class="btn danger" id="btn-macro-stop">Stop</button>
+        <button type="button" class="btn" id="btn-macro-replay">Replay</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title">
+        <span>Tabs, Bookmarks &amp; Downloads</span>
+        <button type="button" class="btn" id="btn-tab-list">Refresh Tabs</button>
+      </div>
+      <div class="inline-actions" style="margin-bottom:6px;">
+        <button type="button" class="btn" id="btn-bookmark-save">Bookmark Capture</button>
+        <button type="button" class="btn" id="btn-download-list">List Downloads</button>
+      </div>
+      <div id="tab-list-container" class="muted">Click Refresh Tabs to list tabs.</div>
+    </div>
+  </section>
+
+  <section class="panel" id="panel-network">
+    <div class="card">
+      <div class="card-title">Fetch / XHR Network Mock</div>
+      <div class="row">
+        <input type="text" id="input-mock-pattern" value="/api/mock" placeholder="URL substring">
+        <input type="number" id="input-mock-status" value="200" style="width:70px;">
+      </div>
+      <textarea id="input-mock-body">{"status":"MOCKED_BY_HAGIBIS"}</textarea>
+      <div class="inline-actions" style="margin-top:6px;">
+        <button type="button" class="btn primary" id="btn-set-mock">Add Mock</button>
+        <button type="button" class="btn danger" id="btn-clear-mocks">Clear Mocks</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title">Session State Sync (Cookies / Storage / IndexedDB)</div>
+      <div class="inline-actions" style="margin-bottom:6px;">
+        <button type="button" class="btn primary" id="btn-export-state">Export State</button>
+        <button type="button" class="btn" id="btn-storage-inspect">Inspect Storage</button>
+        <button type="button" class="btn danger" id="btn-clear-storage">Clear Site Storage</button>
+      </div>
+      <textarea id="input-import-state" placeholder='Paste {"cookies":[...],"dom_state":{...}} JSON to import'></textarea>
+      <div class="row" style="margin-top:6px;">
+        <button type="button" class="btn" id="btn-import-state">Import State JSON</button>
+      </div>
+      <div class="muted">Password, file, and hidden inputs are strictly excluded.</div>
+    </div>
+  </section>
+
+  <section class="panel" id="panel-telemetry">
+    <div class="card">
+      <div class="card-title">
+        <span>AI Model Switcher (Local → Frontier)</span>
+        <span class="badge" id="active-model-badge">--</span>
+      </div>
+      <div class="row">
+        <select id="select-ai-model" aria-label="Select AI Model">
+          <option value="">Load models from IDE…</option>
+        </select>
+        <button type="button" class="btn" id="btn-refresh-models">Load</button>
+        <button type="button" class="btn primary" id="btn-apply-model">Use</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title">
+        <span>Process Animator (L1 → L16)</span>
+        <div class="inline-actions">
+          <button type="button" class="btn primary" id="btn-anim-run">Animate</button>
+          <button type="button" class="btn danger" id="btn-anim-stop">Stop</button>
+        </div>
+      </div>
+      <svg viewBox="0 0 320 6" width="100%" height="6" aria-hidden="true">
+        <line x1="0" y1="3" x2="320" y2="3" stroke="#1e293b" stroke-width="2" />
+        <line id="proc-svg-progress" x1="0" y1="3" x2="0" y2="3" stroke="#22d3ee" stroke-width="2" />
+      </svg>
+      <div class="proc-grid" id="proc-grid"></div>
+      <div class="proc-caption" id="proc-caption">Click Animate or any stage L1–L16 to probe live Hagibis.</div>
+    </div>
+    <div class="card">
+      <div class="card-title">Ask Hagibis AI &amp; Cognitive OS</div>
+      <div class="row">
+        <input type="text" id="input-ai-prompt" placeholder="Ask Hagibis about this page...">
+        <button type="button" class="btn primary" id="btn-ask-hagibis">Ask</button>
+      </div>
+      <div class="inline-actions">
+        <button type="button" class="btn" id="btn-ide-status">IDE Status</button>
+      </div>
+      <img id="shot-preview" class="shot-preview" alt="Captured tab screenshot">
+    </div>
+    <div class="card">
+      <div class="card-title">
+        <span>Live Telemetry Ring Buffer</span>
+        <button type="button" class="btn danger" id="btn-clear-events">Clear</button>
+      </div>
+      <div class="event-list" id="event-list"></div>
+    </div>
+  </section>
+
+  <pre class="output" id="output-box">Ready. Click any action to communicate with Firefox or the Hagibis native host.</pre>
+  <script src="popup.js"></script>
+</body>
+</html>

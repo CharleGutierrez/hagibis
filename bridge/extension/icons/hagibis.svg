@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Hagibis AI Firefox Bridge">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#172554"/>
+    </linearGradient>
+    <linearGradient id="wing" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="60%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="26" fill="url(#bg)" stroke="#22d3ee" stroke-width="4"/>
+  <path d="M64 16 L104 34 L98 78 L64 112 L30 78 L24 34 Z" fill="none" stroke="#334155" stroke-width="3"/>
+  <path d="M28 74 C44 50, 68 38, 102 32 C84 48, 74 58, 66 72 C76 66, 88 64, 98 64 C78 78, 62 88, 42 92 L50 76 C40 78, 34 78, 28 74 Z" fill="url(#wing)"/>
+  <circle cx="64" cy="96" r="5" fill="#4ade80"/>
+</svg>

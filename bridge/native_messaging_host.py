@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import logging.handlers
 import os
 import struct
 import sys
@@ -21,8 +22,10 @@ if str(_REPO_ROOT) not in sys.path:
 from bridge import EXTENSION_ID, default_unix_socket_path  # noqa: E402
 from bridge.ipc_bus import unix_recv_json, unix_send_json  # noqa: E402
 
-MAX_NATIVE_MSG_BYTES = 1024 * 1024  # Exact Mozilla Host -> Extension 1 MiB ceiling
-SAFE_OUTBOUND_LIMIT = MAX_NATIVE_MSG_BYTES - 128
+MAX_INBOUND_NATIVE_BYTES = 16 * 1024 * 1024  # Firefox -> Host stdin allows >1 MiB (e.g. screenshots)
+MAX_OUTBOUND_NATIVE_BYTES = 1024 * 1024  # Exact Mozilla Host -> Extension 1 MiB ceiling
+MAX_NATIVE_MSG_BYTES = MAX_OUTBOUND_NATIVE_BYTES  # Backwards-compat alias for outbound 1 MiB cap
+SAFE_OUTBOUND_LIMIT = MAX_OUTBOUND_NATIVE_BYTES - 128
 
 
 def _setup_logging() -> logging.Logger:
@@ -30,7 +33,14 @@ def _setup_logging() -> logging.Logger:
     handlers: list[logging.Handler] = [logging.StreamHandler(sys.stderr)]
     try:
         log_dir.mkdir(parents=True, exist_ok=True)
-        handlers.append(logging.FileHandler(log_dir / "native_host.log", encoding="utf-8"))
+        handlers.append(
+            logging.handlers.RotatingFileHandler(
+                log_dir / "native_host.log",
+                maxBytes=2 * 1024 * 1024,
+                backupCount=2,
+                encoding="utf-8",
+            )
+        )
     except OSError:
         pass
     logging.basicConfig(
@@ -39,6 +49,24 @@ def _setup_logging() -> logging.Logger:
         handlers=handlers,
     )
     return logging.getLogger("hagibis.bridge.native_host")
+
+
+def _discover_local_ide_token(port: int = 4173) -> Optional[str]:
+    """Reads per-session IDE bearer token from ~/.hgb/ide_session_<port>.json if owned by current UID."""
+    try:
+        cand = Path.home() / ".hgb" / f"ide_session_{port}.json"
+        if not cand.is_file():
+            return None
+        st = cand.stat()
+        if st.st_uid != os.getuid():
+            return None
+        data = json.loads(cand.read_text(encoding="utf-8"))
+        tok = data.get("token")
+        if isinstance(tok, str) and tok.strip():
+            return tok.strip()
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    return None
 
 
 LOGGER = _setup_logging()
@@ -52,8 +80,8 @@ def read_native_message(stream: BinaryIO) -> Optional[Dict[str, Any]]:
     if len(hdr) != 4:
         raise EOFError("Truncated native messaging length prefix")
     (length,) = struct.unpack("<I", hdr)
-    if length == 0 or length > MAX_NATIVE_MSG_BYTES:
-        raise ValueError(f"Native message size {length} outside allowed 1..{MAX_NATIVE_MSG_BYTES} range")
+    if length == 0 or length > MAX_INBOUND_NATIVE_BYTES:
+        raise ValueError(f"Native message size {length} outside allowed 1..{MAX_INBOUND_NATIVE_BYTES} range")
     raw = stream.read(length)
     if len(raw) != length:
         raise EOFError("Truncated native messaging JSON body")
@@ -197,9 +225,15 @@ class NativeMessagingBridge:
         if len(sys.argv) >= 3 and sys.argv[2] != EXTENSION_ID:
             LOGGER.error("Rejected unauthorized extension ID: %r", sys.argv[2])
             return
-        await self._send_to_firefox(
-            {"type": "host_ready", "pid": os.getpid(), "extension_id": EXTENSION_ID}
-        )
+        ready_msg: Dict[str, Any] = {
+            "type": "host_ready",
+            "pid": os.getpid(),
+            "extension_id": EXTENSION_ID,
+        }
+        ide_tok = _discover_local_ide_token(4173)
+        if ide_tok:
+            ready_msg["ide_token"] = ide_tok
+        await self._send_to_firefox(ready_msg)
         ipc_task = asyncio.create_task(self._ipc_pump())
         try:
             await self._stdin_pump()

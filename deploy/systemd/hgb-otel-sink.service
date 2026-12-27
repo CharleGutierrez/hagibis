@@ -11,7 +11,7 @@ EnvironmentFile=-%h/.config/hagibis/paths.env
 EnvironmentFile=-/etc/hagibis/paths.env
 WorkingDirectory=-/media/toshiba/Lexar/hagibis
 Environment=HGB_ROOT=/media/toshiba/Lexar/hagibis
-Environment=LD_LIBRARY_PATH=%h/.local/lib:/var/tmp/hagibis-lexar-target/release
+Environment=LD_LIBRARY_PATH=%h/.local/lib:/var/tmp/hagibis-target/release
 Environment=HGB_OTEL_SPOOL_DIR=%h/.hgb/otel_sinks
 Environment=HGB_SWARM_OTEL_ENABLED=1
 Environment=HGB_WEB_AGENT_OTEL_ENABLED=1
@@ -22,7 +22,9 @@ Nice=10
 MemoryAccounting=yes
 MemoryHigh=64M
 MemoryMax=128M
+MemorySwapMax=64M
 CPUWeight=80
+CPUQuota=20%
 TasksMax=64
 # User systemd service runs unprivileged (`CapabilityBoundingSet=` requires CAP_SETPCAP -> 218/CAPABILITIES)
 NoNewPrivileges=yes

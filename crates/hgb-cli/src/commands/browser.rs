@@ -14,7 +14,23 @@ const EXTENSION_ID: &str = "hagibis-bridge@local.hagibis";
 const SERVICE_NAME: &str = "hgb-firefox-bridge.service";
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+fn effective_uid_string() -> Option<String> {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                let mut parts = rest.split_whitespace();
+                let _real = parts.next();
+                if let Some(eff) = parts.next().or(_real) {
+                    return Some(eff.to_string());
+                }
+            }
+        }
+    }
+    std::env::var("UID").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
 pub fn resolve_bridge_socket_path() -> PathBuf {
+    let uid = effective_uid_string().unwrap_or_else(|| "1000".to_string());
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
         let trimmed = xdg.trim();
         if !trimmed.is_empty() {
@@ -22,16 +38,17 @@ pub fn resolve_bridge_socket_path() -> PathBuf {
             if p.exists() {
                 return p;
             }
-            return p;
         }
     }
-    if let Ok(uid) = std::env::var("UID") {
-        let trimmed = uid.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(format!("/tmp/hagibis-firefox-bridge-{trimmed}/firefox_bridge.sock"));
-        }
+    let shared = PathBuf::from(format!("/run/user/{uid}/hagibis/firefox_bridge.sock"));
+    if shared.exists() {
+        return shared;
     }
-    PathBuf::from("/run/user/1000/hagibis/firefox_bridge.sock")
+    let tmp = PathBuf::from(format!("/tmp/hagibis-firefox-bridge-{uid}/firefox_bridge.sock"));
+    if tmp.exists() {
+        return tmp;
+    }
+    shared
 }
 
 fn read_frame(stream: &mut UnixStream) -> Result<serde_json::Value, String> {
@@ -66,6 +83,50 @@ fn write_frame(stream: &mut UnixStream, msg: &serde_json::Value) -> Result<(), S
         .flush()
         .map_err(|e| format!("failed flushing IPC frame: {e}"))?;
     Ok(())
+}
+
+/// Publishes a command after subscribing to `firefox.ext.*`, returning `(ack, optional_correlated_reply)`.
+pub fn unix_ipc_publish_and_wait(
+    sock_path: &Path,
+    request: &serde_json::Value,
+    request_id: &str,
+    timeout: Duration,
+) -> Result<(serde_json::Value, Option<serde_json::Value>), String> {
+    let mut stream = UnixStream::connect(sock_path)
+        .map_err(|e| format!("failed connecting to {}: {e}", sock_path.display()))?;
+    stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+    stream.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+
+    let hello = read_frame(&mut stream)?;
+    if hello.get("type").and_then(|v| v.as_str()) != Some("hello") {
+        return Err(format!("unexpected IPC handshake frame: {hello}"));
+    }
+    write_frame(
+        &mut stream,
+        &serde_json::json!({ "op": "subscribe", "topics": ["firefox.ext.*"] }),
+    )?;
+    let _sub_ack = read_frame(&mut stream)?;
+    write_frame(&mut stream, request)?;
+    let ack = read_frame(&mut stream)?;
+    let delivered = ack.get("delivered").and_then(|v| v.as_u64()).unwrap_or(0);
+    if delivered == 0 {
+        return Ok((ack, None));
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        match read_frame(&mut stream) {
+            Ok(frame) => {
+                if frame.get("type").and_then(|v| v.as_str()) == Some("event") {
+                    let payload = frame.get("payload").unwrap_or(&serde_json::Value::Null);
+                    if payload.get("request_id").and_then(|v| v.as_str()) == Some(request_id) {
+                        return Ok((ack, Some(payload.clone())));
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    Ok((ack, None))
 }
 
 /// Performs one synchronous framed roundtrip (`hello` -> request -> response) against `LocalIpcBus`.
@@ -234,17 +295,26 @@ pub(crate) fn handle_browser_command(
                 "topic": topic,
                 "payload": parsed_payload,
             });
-            let resp = unix_ipc_roundtrip(&sock_path, &req, Duration::from_secs(3))
+            let (ack, reply) = unix_ipc_publish_and_wait(&sock_path, &req, &req_id, Duration::from_secs(3))
                 .map_err(|e| format!("bridge send failed: {e}"))?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&resp)?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ack": ack,
+                        "reply": reply,
+                    }))?
+                );
             } else {
                 println!(
                     "Published '{}' -> delivered={} (id={})",
                     topic,
-                    resp.get("delivered").and_then(|v| v.as_u64()).unwrap_or(0),
+                    ack.get("delivered").and_then(|v| v.as_u64()).unwrap_or(0),
                     req_id
                 );
+                if let Some(r) = reply {
+                    println!("{}", serde_json::to_string_pretty(&r)?);
+                }
             }
             Ok(())
         }

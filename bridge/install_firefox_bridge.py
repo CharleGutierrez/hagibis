@@ -38,6 +38,8 @@ def install_native_host(
     wrapper_body = (
         "#!/bin/sh\n"
         "# Auto-generated POSIX wrapper (workspace lives on vfat where +x is unavailable)\n"
+        "export PYTHONDONTWRITEBYTECODE=1\n"
+        "export PYTHONPYCACHEPREFIX=/var/tmp/hagibis-builds/pycache\n"
         f'exec "{py}" -u "{host_script}" "$@"\n'
     )
     wrapper.write_text(wrapper_body, encoding="utf-8")

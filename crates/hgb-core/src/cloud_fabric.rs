@@ -359,7 +359,9 @@ impl UniversalCloudFabric {
 
         match &desc.id {
             ProviderId::LocalOllama => {
-                let url = format!("{}/api/tags", desc.base_url);
+                let base = desc.base_url.trim().trim_end_matches('/');
+                let base = base.strip_suffix("/v1").unwrap_or(base).trim_end_matches('/');
+                let url = format!("{}/api/tags", base);
                 match self.client.get(&url).timeout(Duration::from_secs(2)).send().await {
                     Ok(res) if res.status().is_success() => ProviderHealthReport {
                         provider_id: desc.id.as_str().to_string(),

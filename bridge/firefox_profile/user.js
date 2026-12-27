@@ -46,9 +46,9 @@ user_pref("devtools.debugger.prompt-connection", false);
 // when inspecting privileged browser chrome during trusted local debugging.
 user_pref("devtools.chrome.enabled", false);
 
-// --- Unthrottled Telemetry & Background Timing ---
-user_pref("dom.min_background_timeout_value", 4);
-user_pref("dom.timeout.enable_budget_timer_throttling", false);
+// --- Background Timer Throttling (8 GB / 2-Core Safe) ---
+user_pref("dom.min_background_timeout_value", 250);
+user_pref("dom.timeout.enable_budget_timer_throttling", true);
 user_pref("network.websocket.max-connections", 200);
 
 // --- 8 GB RAM Host Safety & Process Caps ---

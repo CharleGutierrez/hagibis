@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Hagibis AI DevTools Panel</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body class="devtools-body">
+  <div class="card">
+    <div class="card-title">
+      <span>Hagibis AI — DevTools Symbiosis Panel</span>
+      <span class="badge warn" id="dt-badge">CHECKING</span>
+    </div>
+    <div class="inline-actions">
+      <button type="button" class="btn primary" id="dt-refresh">Refresh</button>
+      <button type="button" class="btn" id="dt-ping">Ping Host</button>
+      <button type="button" class="btn" id="dt-semantic-dom">Semantic DOM</button>
+      <button type="button" class="btn" id="dt-extract-intel">MD/Tables/A11y</button>
+      <button type="button" class="btn" id="dt-screenshot">Screenshot</button>
+      <button type="button" class="btn" id="dt-pick-element">Pick Element</button>
+      <button type="button" class="btn danger" id="dt-send-healer">Send Error + DOM to Self-Healer</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Inspected Window Eval (browser.devtools.inspectedWindow)</div>
+    <textarea id="dt-eval-code">({ title: document.title, url: location.href, forms: document.forms.length })</textarea>
+    <div class="row" style="margin-top:6px;">
+      <button type="button" class="btn primary" id="dt-eval-run">Evaluate in Page</button>
+    </div>
+  </div>
+
+  <pre class="output" id="dt-output" style="margin:0; max-height:280px;">DevTools panel ready.</pre>
+  <script src="devtools_panel.js"></script>
+</body>
+</html>

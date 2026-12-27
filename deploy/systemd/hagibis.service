@@ -12,7 +12,6 @@ Type=simple
 EnvironmentFile=-%h/.config/hagibis/paths.env
 EnvironmentFile=-/etc/hagibis/paths.env
 WorkingDirectory=-%h/.hgb
-WorkingDirectory=-/media/toshiba/Lexar/hagibis
 Environment=PYTHONUNBUFFERED=1
 Environment=HGB_ROOT=/media/toshiba/Lexar/hagibis
 Environment=LD_LIBRARY_PATH=%h/.local/lib:/var/tmp/hagibis-target/release

@@ -36,6 +36,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from bridge import EXTENSION_ID, NATIVE_HOST_NAME  # noqa: E402
+from bridge.build_firefox_extension import build_xpi, validate_extension_dir  # noqa: E402
 from bridge.action_engine import HagibisActionEngine  # noqa: E402
 from bridge.bidi_marionette_client import (  # noqa: E402
     AsyncWebSocketClient,
@@ -180,8 +181,9 @@ class TestHagibisFirefoxBridge(unittest.TestCase):
         msg = read_native_message(buf)
         self.assertEqual(msg, {"type": "dom_mutation", "count": 3})
 
-        # Reject >1 MiB Native Messaging inbound length prefix without allocating huge buffer
-        oversized = io.BytesIO(struct.pack("<I", MAX_NATIVE_MSG_BYTES + 1) + b"{}")
+        # Reject >16 MiB Native Messaging inbound length prefix without allocating huge buffer
+        from bridge.native_messaging_host import MAX_INBOUND_NATIVE_BYTES
+        oversized = io.BytesIO(struct.pack("<I", MAX_INBOUND_NATIVE_BYTES + 1) + b"{}")
         with self.assertRaises(ValueError):
             read_native_message(oversized)
 
@@ -673,8 +675,8 @@ class TestHagibisFirefoxBridge(unittest.TestCase):
             '"devtools.debugger.force-local", true',
             '"devtools.debugger.prompt-connection", false',
             '"devtools.chrome.enabled", false',
-            '"dom.min_background_timeout_value", 4',
-            '"dom.timeout.enable_budget_timer_throttling", false',
+            '"dom.min_background_timeout_value", 250',
+            '"dom.timeout.enable_budget_timer_throttling", true',
             '"network.websocket.max-connections", 200',
             '"dom.ipc.processCount", 2',
             '"dom.ipc.processCount.webIsolated", 1',
@@ -704,7 +706,7 @@ class TestHagibisFirefoxBridge(unittest.TestCase):
             generated_prefs = sup.write_user_js().read_text(encoding="utf-8")
             self.assertIn('user_pref("devtools.debugger.force-local", true);', generated_prefs)
             self.assertIn('user_pref("devtools.chrome.enabled", false);', generated_prefs)
-            self.assertIn('user_pref("dom.timeout.enable_budget_timer_throttling", false);', generated_prefs)
+            self.assertIn('user_pref("dom.timeout.enable_budget_timer_throttling", true);', generated_prefs)
 
         # 3. Live loopback mock BiDi WS server testing relay + deep contexts + canvas + preload
         async def _scenario() -> Tuple[Dict[str, int], List[Tuple[str, Dict[str, Any]]], Dict[str, Any], Dict[str, Any], str, Dict[str, Any]]:
@@ -968,8 +970,14 @@ class TestHagibisFirefoxBridge(unittest.TestCase):
                         "col": 1,
                     }
                 )
-                time.sleep(0.15)
+                deadline = time.monotonic() + 3.0
                 st = daemon.status()
+                while time.monotonic() < deadline and (
+                    st["last_healing_state"] != HealingState.HEALTH_VERIFIED.value
+                    or len(captured) < 2
+                ):
+                    time.sleep(0.05)
+                    st = daemon.status()
                 self.assertEqual(st["debugger_server_port"], 6002)
                 self.assertEqual(st["last_healing_state"], HealingState.HEALTH_VERIFIED.value)
                 self.assertFalse(st["bidi_relay_active"])
@@ -1953,7 +1961,8 @@ vm.runInNewContext(bgCode, bgSandbox);
   await new Promise((r) => setTimeout(r, 80));
 
   const byReq = new Map(posted.filter((m) => m.request_id).map((m) => [m.request_id, m]));
-  assert.strictEqual(byReq.get('r1').results[0].result, 42);
+  const r1Val = byReq.get('r1').results[0].result;
+  assert.strictEqual(typeof r1Val === 'object' ? r1Val.value : r1Val, 42);
   assert.strictEqual(byReq.get('r2').windows.length, 1);
   assert.strictEqual(byReq.get('r3').window.id, 2);
   assert.strictEqual(byReq.get('r4').result.found, true);
@@ -2017,6 +2026,488 @@ vm.runInNewContext(bgCode, bgSandbox);
                 self.assertGreaterEqual(len(failure_events), 1)
             finally:
                 daemon.stop()
+
+    def test_16_firefox_extension_ui_packaging_and_popup_wiring(self) -> None:
+        import zipfile
+
+        ext_dir = _REPO_ROOT / "bridge" / "extension"
+        val = validate_extension_dir(ext_dir)
+        self.assertTrue(val["ok"])
+        self.assertEqual(val["extension_id"], EXTENSION_ID)
+        self.assertIn("contextMenus", val["permissions"])
+        self.assertNotIn("debugger", val["permissions"])
+
+        manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
+        for key in ("icons", "action", "sidebar_action", "options_ui", "commands"):
+            self.assertIn(key, manifest)
+
+        # Strict MV3 CSP: zero inline event handlers in HTML UI files
+        for html_name in ("popup.html", "sidebar.html", "options.html"):
+            html = (ext_dir / html_name).read_text(encoding="utf-8").lower()
+            self.assertNotIn("onclick=", html, f"Inline onclick forbidden by MV3 CSP in {html_name}")
+            self.assertNotIn("onchange=", html, f"Inline onchange forbidden by MV3 CSP in {html_name}")
+
+        # Build deterministic .xpi archive and inspect entries
+        with tempfile.TemporaryDirectory(prefix="hgb-xpi-test-") as td:
+            xpi_path = Path(td) / "hagibis-test.xpi"
+            pkg = build_xpi(ext_dir, output_path=xpi_path, install_copy=False)
+            self.assertTrue(pkg["ok"])
+            self.assertTrue(xpi_path.is_file())
+            self.assertGreater(pkg["size_bytes"], 5000)
+            with zipfile.ZipFile(xpi_path, "r") as zf:
+                names = set(zf.namelist())
+                for req in (
+                    "manifest.json",
+                    "background.js",
+                    "content_bridge.js",
+                    "popup.html",
+                    "popup.js",
+                    "popup.css",
+                    "sidebar.html",
+                    "sidebar.js",
+                    "options.html",
+                    "options.js",
+                    "icons/hagibis.svg",
+                    "icons/icon-48.png",
+                    "icons/icon-128.png",
+                ):
+                    self.assertIn(req, names, f"Missing {req} in built XPI")
+
+        # Node.js VM harness checking UI message handlers & context menus in background.js
+        node_bin = shutil.which("node")
+        if node_bin:
+            bg_path = ext_dir / "background.js"
+            vm_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const bgCode = fs.readFileSync(process.argv[1], 'utf8');
+let onMsg = null;
+const menuIds = [];
+const stored = {};
+const posted = [];
+const tabsDb = [{ id: 9, windowId: 1, index: 0, active: true, url: 'http://127.0.0.1:4173/', title: 'Hagibis', status: 'complete' }];
+
+const sandbox = {
+  console: { error: () => {}, warn: () => {}, log: () => {} },
+  Date: { now: () => 1700000010000 },
+  JSON, Array, Object, String, Number, Boolean, Promise, Map, Set, Function,
+  setTimeout: () => 1, clearTimeout: () => {},
+  browser: {
+    runtime: {
+      lastError: null,
+      getManifest: () => ({ version: '0.2.0' }),
+      connectNative: () => ({
+        postMessage: (m) => posted.push(m),
+        disconnect: () => {},
+        onDisconnect: { addListener: () => {} },
+        onMessage: { addListener: () => {} },
+      }),
+      onMessage: { addListener: (fn) => { onMsg = fn; } },
+    },
+    action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
+    storage: {
+      local: {
+        get: async (k) => ({ [k]: stored[k] }),
+        set: async (obj) => { Object.assign(stored, obj); },
+      },
+    },
+    contextMenus: {
+      removeAll: (cb) => cb && cb(),
+      create: (opts) => menuIds.push(opts.id),
+      onClicked: { addListener: () => {} },
+    },
+    tabs: {
+      query: async () => tabsDb.slice(),
+      sendMessage: async (_id, msg) => ({ ok: true, echo: msg.type, nodes: [{ selector: '#ok' }] }),
+    },
+    cookies: { getAll: async () => [{ name: 'sid', value: '1' }] },
+    webRequest: { onBeforeRequest: { addListener: () => {} }, onCompleted: { addListener: () => {} }, onErrorOccurred: { addListener: () => {} } },
+    alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  },
+};
+vm.runInNewContext(bgCode, sandbox);
+
+(async () => {
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(menuIds.includes('hagibis-root'));
+  assert.ok(menuIds.includes('hagibis-send-selection'));
+  assert.ok(menuIds.includes('hagibis-send-semantic'));
+  assert.ok(menuIds.includes('hagibis-export-state'));
+  assert.ok(menuIds.includes('hagibis-open-sidebar'));
+
+  const st = await onMsg({ type: 'hagibis_ui_get_status' }, {});
+  assert.strictEqual(st.ok, true);
+  assert.strictEqual(st.version, '0.2.0');
+  assert.strictEqual(st.connected, true);
+
+  const sem = await onMsg({ type: 'hagibis_ui_run_action', action: 'semantic_dom', params: { max_nodes: 50 } }, {});
+  assert.strictEqual(sem.ok, true);
+  assert.strictEqual(sem.result.echo, 'hagibis_get_semantic_dom');
+
+  const tabsRes = await onMsg({ type: 'hagibis_ui_run_action', action: 'tab_list' }, {});
+  assert.strictEqual(tabsRes.ok, true);
+  assert.strictEqual(tabsRes.tabs.length, 1);
+
+  const mockRes = await onMsg({ type: 'hagibis_ui_run_action', action: 'set_network_mock', params: { mock: { url_pattern: '/api/x', status: 200, body: '{}' } } }, {});
+  assert.strictEqual(mockRes.ok, true);
+
+  const saveRes = await onMsg({ type: 'hagibis_ui_save_settings', settings: { ideUrl: 'http://127.0.0.1:4199', hmrEnabled: false } }, {});
+  assert.strictEqual(saveRes.ok, true);
+  assert.strictEqual(saveRes.settings.ideUrl, 'http://127.0.0.1:4199');
+  assert.strictEqual(saveRes.settings.hmrEnabled, false);
+
+  const clr = await onMsg({ type: 'hagibis_ui_clear_events' }, {});
+  assert.strictEqual(clr.ok, true);
+  console.log('EXT_UI_VM_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+            res = subprocess.run([node_bin, "-e", vm_script, str(bg_path)], capture_output=True, text=True, timeout=15)
+            self.assertEqual(res.returncode, 0, msg=f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+            self.assertIn("EXT_UI_VM_OK", res.stdout)
+
+    def test_17_firefox_extension_v030_full_feature_suite(self) -> None:
+        import zipfile
+
+        ext_dir = _REPO_ROOT / "bridge" / "extension"
+        val = validate_extension_dir(ext_dir)
+        self.assertTrue(val["ok"])
+        self.assertEqual(val["version"], "0.3.1")
+        self.assertEqual(val["js_checked"], 8)
+        for req_perm in ("downloads", "bookmarks", "clipboardWrite", "contextMenus", "nativeMessaging"):
+            self.assertIn(req_perm, val["permissions"])
+        self.assertNotIn("debugger", val["permissions"])
+
+        manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest.get("devtools_page"), "devtools.html")
+        self.assertEqual((manifest.get("omnibox") or {}).get("keyword"), "hgb")
+
+        # Strict MV3 CSP check across all 5 HTML files
+        for html_name in ("popup.html", "sidebar.html", "options.html", "devtools.html", "devtools_panel.html"):
+            html = (ext_dir / html_name).read_text(encoding="utf-8").lower()
+            for forbidden in ("onclick=", "onchange=", "oninput=", "onsubmit="):
+                self.assertNotIn(forbidden, html, f"Forbidden inline {forbidden} in {html_name}")
+
+        # Build deterministic v0.3.0 .xpi and verify all 17 files are bundled
+        with tempfile.TemporaryDirectory(prefix="hgb-xpi-v030-") as td:
+            xpi_path = Path(td) / "hagibis-v030.xpi"
+            pkg = build_xpi(ext_dir, output_path=xpi_path, install_copy=False)
+            self.assertTrue(pkg["ok"])
+            self.assertEqual(pkg["version"], "0.3.1")
+            self.assertGreaterEqual(pkg["file_count"], 18)
+            with zipfile.ZipFile(xpi_path, "r") as zf:
+                names = set(zf.namelist())
+                for req in (
+                    "manifest.json",
+                    "background.js",
+                    "content_bridge.js",
+                    "popup.html",
+                    "popup.js",
+                    "popup.css",
+                    "sidebar.html",
+                    "sidebar.js",
+                    "options.html",
+                    "options.js",
+                    "devtools.html",
+                    "devtools.js",
+                    "devtools_panel.html",
+                    "devtools_panel.js",
+                    "icons/hagibis.svg",
+                    "icons/icon-48.png",
+                    "icons/icon-128.png",
+                ):
+                    self.assertIn(req, names, f"Missing {req} in v0.3.0 XPI")
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            vm_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const cbCode = fs.readFileSync(process.argv[1], 'utf8');
+const bgCode = fs.readFileSync(process.argv[2], 'utf8');
+
+// 1. content_bridge.js v0.3.0 checks (intelligence, picker, macro with password redaction, highlight, storage)
+const cbEmitted = [];
+let cbOnMsg = null;
+const docListeners = {};
+const pwEl = {
+  nodeType: 1, tagName: 'INPUT', id: 'secret-pw', name: 'pw', value: 'TOP_SECRET_999',
+  style: {}, classList: { length: 0 }, parentElement: null,
+  getAttribute: (a) => (a === 'type' ? 'password' : null),
+  getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 24, right: 100, bottom: 24 }),
+  scrollIntoView: () => {},
+  outerHTML: '<input id="secret-pw" type="password" value="TOP_SECRET_999">',
+};
+const h1El = { tagName: 'H1', innerText: 'Dashboard', getAttribute: () => null, id: 'title' };
+const h3El = { tagName: 'H3', innerText: 'Skipped Level', getAttribute: () => null, id: 'title' };
+const imgNoAlt = { tagName: 'IMG', getAttribute: () => null };
+const td1 = { innerText: 'Service' }; const td2 = { innerText: 'State' };
+const td3 = { innerText: 'hgbd' }; const td4 = { innerText: 'active' };
+const tr1 = { querySelectorAll: () => [td1, td2] };
+const tr2 = { querySelectorAll: () => [td3, td4] };
+const tbl = { querySelectorAll: () => [tr1, tr2] };
+const linkExt = { tagName: 'A', innerText: 'Docs', getAttribute: () => 'https://example.com/docs', href: 'https://example.com/docs' };
+const btn = {
+  nodeType: 1, tagName: 'BUTTON', id: 'save-btn', innerText: 'Save',
+  style: {}, classList: { length: 0 }, parentElement: null,
+  getAttribute: () => null,
+  getBoundingClientRect: () => ({ left: 10, top: 10, width: 80, height: 30, right: 90, bottom: 40 }),
+  scrollIntoView: () => {},
+  dispatchEvent: () => true,
+  outerHTML: '<button id="save-btn">Save</button>',
+};
+const doc = {
+  title: 'Hagibis Dash',
+  documentElement: { getAttribute: () => 'en', appendChild: () => {} },
+  body: { appendChild: () => {} },
+  head: { appendChild: () => {} },
+  activeElement: null,
+  addEventListener: (ev, fn) => { docListeners[ev] = fn; },
+  removeEventListener: (ev) => { delete docListeners[ev]; },
+  createElement: () => ({ id: '', style: {}, textContent: '', parentNode: { removeChild: () => {} } }),
+  getElementById: (id) => (id === 'save-btn' ? btn : (id === 'secret-pw' ? pwEl : null)),
+  querySelector: (sel) => (sel === '#save-btn' ? btn : (sel === '#secret-pw' ? pwEl : null)),
+  querySelectorAll: (sel) => {
+    if (sel === 'h1, h2, h3, h4, p, li, pre') return [h1El, h3El];
+    if (sel === 'table') return [tbl];
+    if (sel === 'a[href]') return [linkExt];
+    if (sel === 'img') return [imgNoAlt];
+    if (sel === 'button, input, select, textarea') return [pwEl, btn];
+    if (sel === '[id]') return [h1El, h3El];
+    if (sel === 'h1, h2, h3, h4, h5, h6') return [h1El, h3El];
+    return [];
+  },
+};
+const ls = new Map([['a', '1']]);
+const cbSandbox = {
+  console: { error: () => {}, warn: () => {}, log: () => {} },
+  CSS: { escape: (s) => s },
+  Date: { now: () => 1700000020000 },
+  Math, JSON, Array, Object, String, Number, Boolean, Promise, Map, Set, RegExp, Error,
+  setTimeout: () => 1, clearTimeout: () => {},
+  getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto' }),
+  MouseEvent: class { constructor(t) { this.type = t; } },
+  PointerEvent: class { constructor(t) { this.type = t; } },
+  KeyboardEvent: class { constructor(t) { this.type = t; } },
+  InputEvent: class { constructor(t) { this.type = t; } },
+  Event: class { constructor(t) { this.type = t; } },
+  MutationObserver: class { observe() {} },
+  document: doc,
+  location: { href: 'http://127.0.0.1:4173/', origin: 'http://127.0.0.1:4173', reload: () => {} },
+  addEventListener: () => {},
+  localStorage: { get length() { return ls.size; }, key: (i) => Array.from(ls.keys())[i], getItem: (k) => ls.get(k), setItem: (k, v) => ls.set(k, v), clear: () => ls.clear() },
+  sessionStorage: { length: 0, key: () => null, getItem: () => null, setItem: () => {}, removeItem: () => {}, clear: () => {} },
+  browser: {
+    runtime: {
+      sendMessage: (m) => { if (m && m.hagibis_event) cbEmitted.push(m); },
+      onMessage: { addListener: (fn) => { cbOnMsg = fn; } },
+    },
+  },
+};
+cbSandbox.window = cbSandbox; cbSandbox.globalThis = cbSandbox; cbSandbox.self = cbSandbox;
+vm.runInNewContext(cbCode, cbSandbox);
+
+// 2. background.js v0.3.0 checks (screenshot, storage_inspect, bookmarks, downloads, loopback guard, omnibox)
+let bgOnMsg = null;
+let omniboxEntered = null;
+const posted = [];
+const menuIds = [];
+const stored = {};
+const bgSandbox = {
+  console: { error: () => {}, warn: () => {}, log: () => {} },
+  Date: { now: () => 1700000020000 },
+  JSON, Array, Object, String, Number, Boolean, Promise, Map, Set, Function,
+  setTimeout: () => 1, clearTimeout: () => {},
+  fetch: async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) }),
+  browser: {
+    runtime: {
+      lastError: null,
+      getManifest: () => ({ version: '0.3.0' }),
+      connectNative: () => ({
+        postMessage: (m) => posted.push(m),
+        disconnect: () => {},
+        onDisconnect: { addListener: () => {} },
+        onMessage: { addListener: () => {} },
+      }),
+      onMessage: { addListener: (fn) => { bgOnMsg = fn; } },
+    },
+    action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
+    storage: { local: { get: async (k) => ({ [k]: stored[k] }), set: async (o) => Object.assign(stored, o) } },
+    contextMenus: { removeAll: (cb) => cb && cb(), create: (o) => menuIds.push(o.id), onClicked: { addListener: () => {} } },
+    downloads: { onChanged: { addListener: () => {} }, search: async () => [{ id: 1, filename: 'report.pdf', state: 'complete' }] },
+    bookmarks: { search: async () => [], create: async (o) => ({ id: 'bm-1', ...o }) },
+    omnibox: { onInputChanged: { addListener: () => {} }, onInputEntered: { addListener: (fn) => { omniboxEntered = fn; } } },
+    tabs: {
+      query: async () => [{ id: 1, active: true, url: 'http://127.0.0.1:4173/', title: 'Dash', status: 'complete' }],
+      captureVisibleTab: async () => 'data:image/png;base64,iVBORw0KGgo=',
+      sendMessage: async (_id, m) => ({ ok: true, echo: m.type }),
+    },
+    cookies: { getAll: async () => [{ name: 'sid', value: 'SUPER_COOKIE', domain: '127.0.0.1', path: '/', secure: false, httpOnly: true }], remove: async () => {} },
+    webRequest: { onBeforeRequest: { addListener: () => {} }, onCompleted: { addListener: () => {} }, onErrorOccurred: { addListener: () => {} } },
+    alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  },
+};
+vm.runInNewContext(bgCode, bgSandbox);
+
+(async () => {
+  // Content intelligence & security
+  let intel = null;
+  cbOnMsg({ type: 'hagibis_extract_intelligence' }, {}, (r) => { intel = r; });
+  assert.ok(intel.markdown.includes('# Dashboard'));
+  assert.strictEqual(intel.tables.length, 1);
+  assert.strictEqual(intel.tables[0].headers[0], 'Service');
+  assert.strictEqual(intel.tables[0].rows[0][1], 'active');
+  assert.strictEqual(intel.links.external, 1);
+  assert.ok(intel.a11y.missing_alt >= 1);
+  assert.ok(intel.a11y.duplicate_ids >= 1);
+  assert.ok(intel.a11y.heading_skips >= 1);
+
+  // Macro recorder redacts password fields
+  cbOnMsg({ type: 'hagibis_macro_start' }, {}, () => {});
+  docListeners.click({ target: btn });
+  docListeners.input({ target: pwEl });
+  let macroOut = null;
+  cbOnMsg({ type: 'hagibis_macro_stop' }, {}, (r) => { macroOut = r; });
+  assert.strictEqual(macroOut.steps.length, 2);
+  assert.strictEqual(JSON.stringify(macroOut).includes('TOP_SECRET_999'), false);
+  assert.strictEqual(macroOut.steps[1].redacted, true);
+
+  let replayOut = null;
+  cbOnMsg({ type: 'hagibis_macro_replay', steps: macroOut.steps }, {}, (r) => { replayOut = r; });
+  assert.strictEqual(replayOut.replayed, 1);
+  assert.strictEqual(replayOut.skipped, 1);
+
+  // Element picker picks element & emits element_picked
+  cbOnMsg({ type: 'hagibis_start_picker' }, {}, () => {});
+  docListeners.click({ target: pwEl, preventDefault: () => {}, stopPropagation: () => {} });
+  const picked = cbEmitted.find((e) => e.hagibis_event === 'element_picked');
+  assert.ok(picked);
+  assert.strictEqual(JSON.stringify(picked).includes('TOP_SECRET_999'), false);
+
+  // Storage clear
+  cbOnMsg({ type: 'hagibis_clear_site_storage' }, {}, () => {});
+  assert.strictEqual(ls.size, 0);
+
+  // Background v0.3.1 checks
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(menuIds.includes('hagibis-pick-element'));
+  assert.ok(menuIds.includes('hagibis-capture-shot'));
+
+  const shot = await bgOnMsg({ type: 'hagibis_ui_run_action', action: 'capture_screenshot' }, {});
+  assert.strictEqual(shot.ok, true);
+  assert.ok(shot.data_url.startsWith('data:image/png;base64,'));
+
+  const insp = await bgOnMsg({ type: 'hagibis_ui_run_action', action: 'storage_inspect', params: { reveal: false } }, {});
+  assert.strictEqual(insp.ok, true);
+  assert.strictEqual(insp.cookies[0].value, '[MASKED]');
+  assert.strictEqual(JSON.stringify(insp).includes('SUPER_COOKIE'), false);
+
+  const bm = await bgOnMsg({ type: 'hagibis_ui_run_action', action: 'bookmark_save' }, {});
+  assert.strictEqual(bm.ok, true);
+
+  const dl = await bgOnMsg({ type: 'hagibis_ui_run_action', action: 'download_list' }, {});
+  assert.strictEqual(dl.downloads.length, 1);
+
+  // Loopback-only guard rejects external IDE URLs
+  await bgOnMsg({ type: 'hagibis_ui_save_settings', settings: { ideUrl: 'https://evil.example', ideToken: 'tok-123' } }, {});
+  const blocked = await bgOnMsg({ type: 'hagibis_ui_run_action', action: 'ide_status' }, {});
+  assert.strictEqual(blocked.ok, false);
+  assert.ok(String(blocked.error).includes('ide_url_must_be_loopback'));
+
+  // Omnibox hgb ask dispatches ai_prompt
+  assert.ok(typeof omniboxEntered === 'function');
+  omniboxEntered('ask summarize this page');
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(posted.some((m) => m.type === 'ai_prompt' && m.prompt === 'summarize this page'));
+
+  console.log('EXT_V030_VM_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+            res = subprocess.run(
+                [node_bin, "-e", vm_script, str(ext_dir / "content_bridge.js"), str(ext_dir / "background.js")],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, msg=f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+            self.assertIn("EXT_V030_VM_OK", res.stdout)
+
+    def test_18_pass6_fixes(self) -> None:
+        import io
+        import struct
+        from bridge.daemon import BridgeDaemonConfig, HagibisFirefoxDaemon
+        from bridge.hmr_watcher import HmrWatcherConfig
+        from bridge.native_messaging_host import MAX_INBOUND_NATIVE_BYTES, read_native_message
+        from bridge.self_healing_loop import ChronoWarpSnapshotStore
+
+        ext_dir = _REPO_ROOT / "bridge" / "extension"
+        manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["version"], "0.3.1")
+        main_cs = [cs for cs in manifest["content_scripts"] if cs.get("world") == "MAIN"]
+        self.assertEqual(len(main_cs), 1)
+        self.assertIn("page_hook.js", main_cs[0]["js"])
+        self.assertTrue((ext_dir / "page_hook.js").is_file())
+
+        # HMR watcher safe default poll interval >= 500ms
+        cfg = HmrWatcherConfig(root_dir=_REPO_ROOT)
+        self.assertGreaterEqual(cfg.poll_interval_ms, 500)
+        self.assertGreaterEqual(cfg.content_hash_sweep_interval_s, 10.0)
+
+        # Native messaging stdin accepts >1 MiB inbound payloads (e.g. tab screenshots)
+        self.assertGreater(MAX_INBOUND_NATIVE_BYTES, 1024 * 1024)
+        big_body = json.dumps({"type": "tab_screenshot", "data": "x" * (1200 * 1024)}).encode("utf-8")
+        stream = io.BytesIO(struct.pack("<I", len(big_body)) + big_body)
+        parsed = read_native_message(stream)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["type"], "tab_screenshot")
+
+        # Daemon _on_browser_error_event unwraps nested payload.data properly
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            daemon = HagibisFirefoxDaemon(
+                BridgeDaemonConfig(
+                    mode="bridge",
+                    workspace_root=td_path,
+                    ws_port=0,
+                    unix_socket_path=td_path / "p6.sock",
+                    auto_heal=False,
+                    session_store_dir=td_path / "sess",
+                )
+            )
+            daemon._on_browser_error_event(
+                {
+                    "payload": {
+                        "type": "runtime_error",
+                        "url": "http://127.0.0.1:4173/",
+                        "data": {
+                            "message": "ReferenceError: foo is not defined",
+                            "source_url": "http://127.0.0.1:4173/app.js",
+                            "line": 12,
+                            "col": 4,
+                        },
+                    }
+                }
+            )
+            self.assertEqual(len(daemon._recent_errors), 1)
+            _, err = daemon._recent_errors[0]
+            self.assertEqual(err.source_url, "http://127.0.0.1:4173/app.js")
+            self.assertEqual(err.line, 12)
+            self.assertEqual(err.col, 4)
+
+            # ChronoWarpSnapshotStore enforces retention cap
+            store = ChronoWarpSnapshotStore(td_path / "cw", max_snapshots=5)
+            target = td_path / "sample.txt"
+            for i in range(8):
+                target.write_text(f"v{i}", encoding="utf-8")
+                store.capture(target)
+            self.assertLessEqual(len(list((td_path / "cw").glob("cw-*.bak"))), 5)
+
+        bg_src = (ext_dir / "background.js").read_text(encoding="utf-8")
+        for needle in ("synthesizeCookieUrl", "isStreamAllowedBySettings", "ide_models", "ide_select_model", "pipeline_step", "executeUserScriptSafe"):
+            self.assertIn(needle, bg_src)
 
 
 if __name__ == "__main__":

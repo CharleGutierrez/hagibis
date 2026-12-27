@@ -66,8 +66,19 @@
   }
 
   function captureDomSnapshot() {
-    const html = document.documentElement ? document.documentElement.outerHTML : "";
-    return html.slice(0, MAX_DOM_SNAPSHOT_BYTES);
+    if (!document.documentElement) return "";
+    try {
+      const clone = document.documentElement.cloneNode(true);
+      if (clone && typeof clone.querySelectorAll === "function") {
+        clone.querySelectorAll('input[type="password"], input[type="hidden"]').forEach((el) => {
+          el.setAttribute("value", "[REDACTED]");
+          if ("value" in el) el.value = "[REDACTED]";
+        });
+      }
+      return String(clone.outerHTML || "").slice(0, MAX_DOM_SNAPSHOT_BYTES);
+    } catch (_) {
+      return String(document.documentElement.outerHTML || "").slice(0, MAX_DOM_SNAPSHOT_BYTES);
+    }
   }
 
   function isSensitiveElement(el) {
@@ -684,25 +695,10 @@
     if (mutationQueue.length === 0) return;
     const batch = mutationQueue.splice(0, MAX_MUTATION_BATCH);
     mutationQueue.length = 0;
-    let semanticCount = 0;
-    let semanticPreview = [];
-    try {
-      const sem = serializeSemanticViewport(64);
-      if (sem && Array.isArray(sem.nodes)) {
-        semanticCount = sem.nodes.length;
-        semanticPreview = sem.nodes.slice(0, 8).map((n) => ({
-          selector: n.selector,
-          tag: n.tag,
-          role: n.role,
-          interactable: n.interactable,
-        }));
-      }
-    } catch (_) {}
+    // Do NOT run serializeSemanticViewport() here — it forces synchronous layout reflow on every mutation tick.
     emit("dom_mutation", {
       count: batch.length,
       diffs: batch,
-      semantic_node_count: semanticCount,
-      semantic_preview: semanticPreview,
     });
   }
 
@@ -914,11 +910,17 @@
               contentType = String(resp.headers.get("content-type") || "").toLowerCase();
             }
           } catch (_) {}
-          if (
-            resp &&
-            typeof resp.clone === "function" &&
-            !contentType.includes("text/event-stream")
-          ) {
+          const textCapAllowed = (() => {
+            if (!contentType) return false;
+            const isText = contentType.includes("text/") || contentType.includes("json") || contentType.includes("javascript") || contentType.includes("xml");
+            if (!isText || contentType.includes("text/event-stream")) return false;
+            try {
+              const cl = resp && resp.headers && typeof resp.headers.get === "function" ? resp.headers.get("content-length") : null;
+              if (cl !== null && cl !== "" && Number.isFinite(Number(cl)) && Number(cl) > 262144) return false;
+            } catch (_) {}
+            return true;
+          })();
+          if (resp && typeof resp.clone === "function" && textCapAllowed) {
             try {
               resp.clone().text().then(
                 (text) => {
@@ -1174,7 +1176,15 @@
 
     if (typeof requestAnimationFrame === "function") {
       let lastRaf = nowPerf();
+      let rafActive = false;
+      const scheduleFrame = () => {
+        if (rafActive || (typeof document !== "undefined" && document.hidden)) return;
+        rafActive = true;
+        try { requestAnimationFrame(onFrame); } catch (_) { rafActive = false; }
+      };
       const onFrame = (ts) => {
+        rafActive = false;
+        if (typeof document !== "undefined" && document.hidden) return;
         const cur = typeof ts === "number" ? ts : nowPerf();
         const gap = cur - lastRaf;
         lastRaf = cur;
@@ -1187,9 +1197,17 @@
           }
           scheduleLayoutFlush();
         }
-        try { requestAnimationFrame(onFrame); } catch (_) {}
+        scheduleFrame();
       };
-      try { requestAnimationFrame(onFrame); } catch (_) {}
+      if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+        document.addEventListener("visibilitychange", () => {
+          if (!document.hidden) {
+            lastRaf = nowPerf();
+            scheduleFrame();
+          }
+        });
+      }
+      scheduleFrame();
     }
   })();
 
@@ -1308,15 +1326,19 @@
 
   async function exportDomState() {
     const ls = {};
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      ls[k] = localStorage.getItem(k);
-    }
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        ls[k] = localStorage.getItem(k);
+      }
+    } catch (_) {}
     const ss = {};
-    for (let i = 0; i < sessionStorage.length; i++) {
-      const k = sessionStorage.key(i);
-      ss[k] = sessionStorage.getItem(k);
-    }
+    try {
+      for (let i = 0; i < sessionStorage.length; i++) {
+        const k = sessionStorage.key(i);
+        ss[k] = sessionStorage.getItem(k);
+      }
+    } catch (_) {}
     const idb = await exportIndexedDb();
     return {
       origin: window.location.origin,
@@ -1329,11 +1351,399 @@
 
   async function importDomState(domState) {
     const st = domState || {};
-    Object.entries(st.localStorage || {}).forEach(([k, v]) => localStorage.setItem(k, String(v)));
-    Object.entries(st.sessionStorage || {}).forEach(([k, v]) => sessionStorage.setItem(k, String(v)));
+    try {
+      Object.entries(st.localStorage || {}).forEach(([k, v]) => localStorage.setItem(k, String(v)));
+    } catch (_) {}
+    try {
+      Object.entries(st.sessionStorage || {}).forEach(([k, v]) => sessionStorage.setItem(k, String(v)));
+    } catch (_) {}
     if (st.indexedDB) await importIndexedDb(st.indexedDB);
     if (st.form) restoreFormState(st.form);
     return { restored: true };
+  }
+
+  // =========================================================================
+  // v0.3.0: Visual Element Picker, Macro Recorder, Page Intelligence, Storage
+  // =========================================================================
+  let pickerActive = false;
+  let pickerOverlay = null;
+  let pickerMoveHandler = null;
+  let pickerClickHandler = null;
+  let pickerKeyHandler = null;
+
+  function ensurePickerOverlay() {
+    if (pickerOverlay) return pickerOverlay;
+    if (!document.createElement || !document.documentElement) return null;
+    const el = document.createElement("div");
+    el.id = "__hgb_picker_overlay__";
+    if (el.style) {
+      el.style.position = "fixed";
+      el.style.pointerEvents = "none";
+      el.style.zIndex = "2147483647";
+      el.style.border = "2px solid #22d3ee";
+      el.style.background = "rgba(34, 211, 238, 0.14)";
+      el.style.boxSizing = "border-box";
+      el.style.display = "none";
+    }
+    const parent = document.body || document.documentElement;
+    if (parent && parent.appendChild) parent.appendChild(el);
+    pickerOverlay = el;
+    return el;
+  }
+
+  function stopElementPicker() {
+    pickerActive = false;
+    if (pickerMoveHandler && document.removeEventListener) {
+      document.removeEventListener("mousemove", pickerMoveHandler, true);
+    }
+    if (pickerClickHandler && document.removeEventListener) {
+      document.removeEventListener("click", pickerClickHandler, true);
+    }
+    if (pickerKeyHandler && document.removeEventListener) {
+      document.removeEventListener("keydown", pickerKeyHandler, true);
+    }
+    pickerMoveHandler = null;
+    pickerClickHandler = null;
+    pickerKeyHandler = null;
+    if (pickerOverlay && pickerOverlay.parentNode) {
+      try { pickerOverlay.parentNode.removeChild(pickerOverlay); } catch (_) {}
+    }
+    pickerOverlay = null;
+    return { ok: true, active: false };
+  }
+
+  function startElementPicker() {
+    stopElementPicker();
+    pickerActive = true;
+    const overlay = ensurePickerOverlay();
+
+    pickerMoveHandler = (ev) => {
+      if (!pickerActive || !overlay || !overlay.style) return;
+      const target = ev.target;
+      if (!target || target === overlay || !target.getBoundingClientRect) return;
+      const r = target.getBoundingClientRect();
+      overlay.style.display = "block";
+      overlay.style.left = `${Math.round(r.left)}px`;
+      overlay.style.top = `${Math.round(r.top)}px`;
+      overlay.style.width = `${Math.round(r.width)}px`;
+      overlay.style.height = `${Math.round(r.height)}px`;
+    };
+
+    pickerClickHandler = (ev) => {
+      if (!pickerActive) return;
+      if (ev.preventDefault) ev.preventDefault();
+      if (ev.stopPropagation) ev.stopPropagation();
+      const target = ev.target;
+      const sel = cssPath(target);
+      const isSensitive = isSensitiveElement(target) || isPasswordInput(target);
+      let excerpt = "";
+      if (target && typeof target.outerHTML === "string") {
+        if (isSensitive) {
+          excerpt = `<input type="${String((target.getAttribute && target.getAttribute("type")) || "password")}" value="[REDACTED]">`;
+        } else if (typeof target.cloneNode === "function") {
+          try {
+            const c = target.cloneNode(true);
+            if (c && typeof c.querySelectorAll === "function") {
+              c.querySelectorAll('input[type="password"], input[type="hidden"]').forEach((n) => {
+                n.setAttribute("value", "[REDACTED]");
+                if ("value" in n) n.value = "[REDACTED]";
+              });
+            }
+            excerpt = String(c.outerHTML || "").slice(0, 1024);
+          } catch (_) {
+            excerpt = target.outerHTML.slice(0, 1024);
+          }
+        } else {
+          excerpt = target.outerHTML.slice(0, 1024);
+        }
+      }
+      const payload = {
+        selector: sel,
+        tag: target && target.tagName ? target.tagName.toLowerCase() : "",
+        id: (target && target.id) || null,
+        text: isSensitive ? "" : String((target && (target.innerText || target.textContent)) || "").trim().slice(0, 256),
+        outer_html_excerpt: excerpt,
+        rect: computeElementGeometry(target),
+        styles: getComputedStyleInfo(sel, null).styles || {},
+      };
+      emit("element_picked", payload);
+      stopElementPicker();
+      highlightSelector(sel, 1200);
+    };
+
+    pickerKeyHandler = (ev) => {
+      if (ev.key === "Escape") stopElementPicker();
+    };
+
+    if (document.addEventListener) {
+      document.addEventListener("mousemove", pickerMoveHandler, true);
+      document.addEventListener("click", pickerClickHandler, true);
+      document.addEventListener("keydown", pickerKeyHandler, true);
+    }
+    return { ok: true, active: true };
+  }
+
+  function highlightSelector(selector, durationMs) {
+    const sel = String(selector || "").trim();
+    const el = findElementPiercingShadow(sel);
+    if (!el) return { ok: false, selector: sel, found: false };
+    if (typeof el.scrollIntoView === "function") {
+      try { el.scrollIntoView({ block: "center", inline: "center" }); } catch (_) {}
+    }
+    const prevOutline = el.style ? el.style.outline : "";
+    const prevOffset = el.style ? el.style.outlineOffset : "";
+    if (el.style) {
+      el.style.outline = "3px solid #22d3ee";
+      el.style.outlineOffset = "2px";
+      setTimeout(() => {
+        try {
+          el.style.outline = prevOutline;
+          el.style.outlineOffset = prevOffset;
+        } catch (_) {}
+      }, Math.max(200, Math.min(10000, Number(durationMs || 2000))));
+    }
+    return { ok: true, selector: sel, found: true };
+  }
+
+  const MAX_MACRO_STEPS = 200;
+  let macroRecording = false;
+  let macroSteps = [];
+  let macroClickHandler = null;
+  let macroInputHandler = null;
+  let macroChangeHandler = null;
+  let macroSubmitHandler = null;
+
+  function recordMacroStep(kind, target, extra) {
+    if (!macroRecording || !target || macroSteps.length >= MAX_MACRO_STEPS) return;
+    const isPw = isPasswordInput(target);
+    const step = {
+      kind,
+      selector: cssPath(target),
+      tag: target.tagName ? target.tagName.toLowerCase() : "",
+      ts_ms: Date.now(),
+      ...(extra || {}),
+    };
+    if (kind === "input" || kind === "change") {
+      step.value = isPw ? "[REDACTED]" : String(target.value !== undefined ? target.value : "").slice(0, 512);
+      if (isPw) step.redacted = true;
+    }
+    macroSteps.push(step);
+  }
+
+  function startMacroRecording() {
+    stopMacroRecording();
+    macroSteps = [];
+    macroRecording = true;
+    macroClickHandler = (ev) => recordMacroStep("click", ev.target);
+    macroInputHandler = (ev) => recordMacroStep("input", ev.target);
+    macroChangeHandler = (ev) => recordMacroStep("change", ev.target);
+    macroSubmitHandler = (ev) => recordMacroStep("submit", ev.target);
+    if (document.addEventListener) {
+      document.addEventListener("click", macroClickHandler, true);
+      document.addEventListener("input", macroInputHandler, true);
+      document.addEventListener("change", macroChangeHandler, true);
+      document.addEventListener("submit", macroSubmitHandler, true);
+    }
+    return { ok: true, recording: true };
+  }
+
+  function stopMacroRecording() {
+    macroRecording = false;
+    if (document.removeEventListener) {
+      if (macroClickHandler) document.removeEventListener("click", macroClickHandler, true);
+      if (macroInputHandler) document.removeEventListener("input", macroInputHandler, true);
+      if (macroChangeHandler) document.removeEventListener("change", macroChangeHandler, true);
+      if (macroSubmitHandler) document.removeEventListener("submit", macroSubmitHandler, true);
+    }
+    macroClickHandler = macroInputHandler = macroChangeHandler = macroSubmitHandler = null;
+    return { ok: true, recording: false, steps: macroSteps.slice() };
+  }
+
+  function getMacroSteps() {
+    return { ok: true, recording: macroRecording, steps: macroSteps.slice() };
+  }
+
+  function replayMacroSteps(steps) {
+    const list = Array.isArray(steps) ? steps.slice(0, MAX_MACRO_STEPS) : [];
+    const results = [];
+    let replayed = 0;
+    let skipped = 0;
+    let prevInputKey = "";
+    for (const step of list) {
+      if (!step || !step.selector || step.redacted || step.value === "[REDACTED]") {
+        skipped += 1;
+        results.push({ ok: false, skipped: true, reason: "redacted_or_invalid", selector: step && step.selector });
+        continue;
+      }
+      if (step.kind === "click") {
+        prevInputKey = "";
+        results.push(dispatchSyntheticEvent({ selector: step.selector, event_kind: "click" }));
+        replayed += 1;
+      } else if (step.kind === "input" || step.kind === "change") {
+        const key = `${step.selector}\0${String(step.value ?? "")}`;
+        if (step.kind === "change" && key === prevInputKey) {
+          skipped += 1;
+          results.push({ ok: true, skipped: true, reason: "dedup_change_after_input", selector: step.selector });
+          continue;
+        }
+        prevInputKey = key;
+        const el = findElementPiercingShadow(step.selector);
+        const inpType = el && el.getAttribute ? String(el.getAttribute("type") || "").toLowerCase() : "";
+        if (el && (inpType === "checkbox" || inpType === "radio")) {
+          const wantChecked = step.checked === true || step.value === "true" || step.value === "on";
+          if (Boolean(el.checked) !== wantChecked) {
+            el.checked = wantChecked;
+            if (typeof Event === "function") el.dispatchEvent(new Event("change", { bubbles: true }));
+          }
+          results.push({ ok: true, selector: step.selector, checked: Boolean(el.checked) });
+          replayed += 1;
+        } else {
+          results.push(dispatchSyntheticEvent({ selector: step.selector, event_kind: "input", text: step.value || "" }));
+          replayed += 1;
+        }
+      } else if (step.kind === "submit") {
+        prevInputKey = "";
+        const form = findElementPiercingShadow(step.selector);
+        if (form) {
+          try {
+            if (typeof form.requestSubmit === "function") form.requestSubmit();
+            else if (typeof form.submit === "function") form.submit();
+            else if (typeof Event === "function") form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+            results.push({ ok: true, selector: step.selector, submitted: true });
+            replayed += 1;
+          } catch (err) {
+            results.push({ ok: false, selector: step.selector, error: String(err && err.message || err) });
+          }
+        } else {
+          skipped += 1;
+          results.push({ ok: false, skipped: true, reason: "form_not_found", selector: step.selector });
+        }
+      } else {
+        skipped += 1;
+        results.push({ ok: false, skipped: true, reason: `unsupported_kind:${step.kind}` });
+      }
+    }
+    return { ok: true, replayed, skipped, results };
+  }
+
+  function extractPageIntelligence() {
+    const safeQsa = (sel) => {
+      try { return Array.from(document.querySelectorAll(sel) || []); } catch (_) { return []; }
+    };
+    const metaDescEl = safeQsa('meta[name="description"]')[0];
+    const metaKwEl = safeQsa('meta[name="keywords"]')[0];
+    const canonEl = safeQsa('link[rel="canonical"]')[0];
+    const meta = {
+      description: metaDescEl && metaDescEl.getAttribute ? (metaDescEl.getAttribute("content") || "") : "",
+      keywords: metaKwEl && metaKwEl.getAttribute ? (metaKwEl.getAttribute("content") || "") : "",
+      canonical: canonEl && canonEl.getAttribute ? (canonEl.getAttribute("href") || "") : "",
+      lang: document.documentElement && document.documentElement.getAttribute ? (document.documentElement.getAttribute("lang") || "") : "",
+    };
+
+    // Clean Markdown extraction from headings, paragraphs, list items, code, links
+    const mdLines = [];
+    if (document.title) mdLines.push(`# ${String(document.title).trim()}`);
+    safeQsa("h1, h2, h3, h4, p, li, pre").forEach((el) => {
+      if (mdLines.length >= 250) return;
+      const tag = el.tagName ? el.tagName.toLowerCase() : "";
+      const txt = String(el.innerText || el.textContent || "").trim().replace(/\s+/g, " ");
+      if (!txt) return;
+      if (tag === "h1") mdLines.push(`# ${txt}`);
+      else if (tag === "h2") mdLines.push(`## ${txt}`);
+      else if (tag === "h3") mdLines.push(`### ${txt}`);
+      else if (tag === "h4") mdLines.push(`#### ${txt}`);
+      else if (tag === "li") mdLines.push(`- ${txt}`);
+      else if (tag === "pre") mdLines.push("```\n" + txt.slice(0, 600) + "\n```");
+      else mdLines.push(txt);
+    });
+    const markdown = mdLines.join("\n\n").slice(0, 16384);
+
+    // Table -> JSON extraction
+    const tables = [];
+    safeQsa("table").slice(0, 20).forEach((tbl, idx) => {
+      const trs = tbl.querySelectorAll ? Array.from(tbl.querySelectorAll("tr") || []) : [];
+      if (!trs.length) return;
+      const readCells = (tr) => (tr.querySelectorAll
+        ? Array.from(tr.querySelectorAll("th, td") || []).map((c) => String(c.innerText || c.textContent || "").trim())
+        : []);
+      const headers = readCells(trs[0]);
+      const rows = trs.slice(1, 51).map(readCells);
+      tables.push({ index: idx, headers, rows });
+    });
+
+    // Links inventory
+    const allLinks = safeQsa("a[href]");
+    let internal = 0;
+    let external = 0;
+    const sample = [];
+    const curOrigin = (window.location && window.location.origin) || "";
+    allLinks.forEach((a) => {
+      const href = a.getAttribute ? (a.getAttribute("href") || "") : (a.href || "");
+      const isExt = /^https?:\/\//i.test(href) && curOrigin && !href.startsWith(curOrigin);
+      if (isExt) external += 1;
+      else internal += 1;
+      if (sample.length < 30) {
+        sample.push({
+          text: String(a.innerText || a.textContent || "").trim().slice(0, 80),
+          href: String(href).slice(0, 256),
+        });
+      }
+    });
+
+    // A11y audit
+    let missingAlt = 0;
+    safeQsa("img").forEach((img) => {
+      const alt = img.getAttribute ? img.getAttribute("alt") : null;
+      if (alt === null || alt === undefined || String(alt).trim() === "") missingAlt += 1;
+    });
+    let unlabeledControls = 0;
+    safeQsa("button, input, select, textarea").forEach((ctrl) => {
+      const type = ctrl.getAttribute ? String(ctrl.getAttribute("type") || "").toLowerCase() : "";
+      if (type === "hidden") return;
+      const aria = ctrl.getAttribute ? ctrl.getAttribute("aria-label") : "";
+      const txt = String(ctrl.innerText || ctrl.textContent || "").trim();
+      const ph = ctrl.getAttribute ? ctrl.getAttribute("placeholder") : "";
+      if (!aria && !txt && !ph) unlabeledControls += 1;
+    });
+    const idCounts = Object.create(null);
+    safeQsa("[id]").forEach((el) => {
+      if (el.id) idCounts[el.id] = (idCounts[el.id] || 0) + 1;
+    });
+    const duplicateIds = Object.keys(idCounts).filter((k) => idCounts[k] > 1).length;
+    let headingSkips = 0;
+    let lastLevel = 0;
+    safeQsa("h1, h2, h3, h4, h5, h6").forEach((h) => {
+      const lvl = parseInt(String(h.tagName || "H1").slice(1), 10) || 1;
+      if (lastLevel > 0 && lvl > lastLevel + 1) headingSkips += 1;
+      lastLevel = lvl;
+    });
+    const score = Math.max(0, 100 - missingAlt * 10 - unlabeledControls * 10 - duplicateIds * 8 - headingSkips * 5);
+
+    return {
+      url: (window.location && window.location.href) || "",
+      title: document.title || "",
+      meta,
+      markdown,
+      tables,
+      links: { total: allLinks.length, internal, external, sample },
+      a11y: {
+        missing_alt: missingAlt,
+        unlabeled_controls: unlabeledControls,
+        duplicate_ids: duplicateIds,
+        heading_skips: headingSkips,
+        score,
+      },
+    };
+  }
+
+  function clearSiteStorage() {
+    try {
+      if (typeof localStorage !== "undefined" && typeof localStorage.clear === "function") localStorage.clear();
+    } catch (_) {}
+    try {
+      if (typeof sessionStorage !== "undefined" && typeof sessionStorage.clear === "function") sessionStorage.clear();
+    } catch (_) {}
+    return { ok: true, cleared: true };
   }
 
   // Commands from background.js
@@ -1352,7 +1762,7 @@
         if (!styleEl) {
           styleEl = document.createElement("style");
           styleEl.id = id;
-          document.head.appendChild(styleEl);
+          (document.head || document.documentElement).appendChild(styleEl);
         }
         styleEl.textContent = msg.css;
         sendResponse({ ok: true, mode: "css_hot_swap", id });
@@ -1390,15 +1800,66 @@
       return true;
     }
     if (msg.type === "hagibis_set_network_mock") {
-      sendResponse(addNetworkMock(msg.mock || msg));
+      const rule = msg.mock || msg;
+      try {
+        window.postMessage({ __hgb_bridge__: "to_page", type: "add_mock", rule }, "*");
+      } catch (_) {}
+      sendResponse(addNetworkMock(rule));
       return true;
     }
     if (msg.type === "hagibis_clear_network_mocks") {
+      try {
+        window.postMessage({ __hgb_bridge__: "to_page", type: "clear_mocks" }, "*");
+      } catch (_) {}
       sendResponse(clearNetworkMocks());
+      return true;
+    }
+    if (msg.type === "hagibis_start_picker") {
+      sendResponse(startElementPicker());
+      return true;
+    }
+    if (msg.type === "hagibis_stop_picker") {
+      sendResponse(stopElementPicker());
+      return true;
+    }
+    if (msg.type === "hagibis_highlight_selector") {
+      sendResponse(highlightSelector(msg.selector, msg.duration_ms));
+      return true;
+    }
+    if (msg.type === "hagibis_macro_start") {
+      sendResponse(startMacroRecording());
+      return true;
+    }
+    if (msg.type === "hagibis_macro_stop") {
+      sendResponse(stopMacroRecording());
+      return true;
+    }
+    if (msg.type === "hagibis_macro_get") {
+      sendResponse(getMacroSteps());
+      return true;
+    }
+    if (msg.type === "hagibis_macro_replay") {
+      sendResponse(replayMacroSteps(msg.steps));
+      return true;
+    }
+    if (msg.type === "hagibis_extract_intelligence") {
+      sendResponse(extractPageIntelligence());
+      return true;
+    }
+    if (msg.type === "hagibis_clear_site_storage") {
+      sendResponse(clearSiteStorage());
       return true;
     }
     return false;
   });
+
+  // Relay telemetry emitted by MAIN-world page_hook.js to background.js
+  if (typeof window.addEventListener === "function") {
+    window.addEventListener("message", (ev) => {
+      if (ev.source !== window || !ev.data || ev.data.__hgb_bridge__ !== "from_page") return;
+      emit(String(ev.data.event || "event"), ev.data.data || {});
+    });
+  }
 
   // Restore saved form state if we just reloaded via HMR
   try {

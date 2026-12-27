@@ -1,0 +1,42 @@
+[Unit]
+Description=Ollama AI Model Server (Dynabook VC72 Optimized)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/home/toshiba/.local/bin/ollama serve
+Restart=always
+RestartSec=5s
+Nice=12
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+
+Environment="OLLAMA_NUM_PARALLEL=1"
+Environment="OLLAMA_MAX_LOADED_MODELS=1"
+Environment="OLLAMA_NUM_THREADS=2"
+Environment="OMP_NUM_THREADS=2"
+Environment="OLLAMA_KEEP_ALIVE=5m"
+Environment="OLLAMA_FLASH_ATTENTION=1"
+Environment="OLLAMA_HOST=127.0.0.1:11434"
+
+# Memory & CPU safeguards against OOM freezes on 8 GB / 2-core hosts
+MemoryAccounting=yes
+MemoryHigh=3072M
+MemoryMax=4096M
+MemorySwapMax=512M
+CPUQuota=140%
+TasksMax=128
+ManagedOOMMemoryPressure=auto
+ManagedOOMMemoryPressureLimit=85%
+
+# Unprivileged systemd hardening (matches unified_sandbox_policy.toml)
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=default.target

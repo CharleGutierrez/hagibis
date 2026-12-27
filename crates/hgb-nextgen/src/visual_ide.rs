@@ -227,8 +227,27 @@ impl crate::telemetry_websocket_hub::CockpitControlHandler for VisualIdeCockpitC
             "tune_mojo_pid" => {
                 let mut pkt = hub.get_latest().await;
                 let (ok, mut msg) = crate::telemetry_websocket_hub::apply_mojo_pid_tuning(&mut pkt, &req);
-                let mojo_lib_present = self.workspace_root.join("libhgb_mojo_governor.so").exists()
-                    || Path::new("/usr/local/lib/libhgb_mojo_governor.so").exists();
+                let mojo_lib_present = {
+                    let mut cands: Vec<std::path::PathBuf> = Vec::new();
+                    for var in ["HGB_MOJO_GOVERNOR_LIB_PATH", "HGB_MOJO_GOVERNOR_LIB"] {
+                        if let Ok(v) = std::env::var(var) {
+                            let t = v.trim();
+                            if !t.is_empty() {
+                                cands.push(std::path::PathBuf::from(t));
+                            }
+                        }
+                    }
+                    if let Ok(home) = std::env::var("HOME") {
+                        cands.push(std::path::PathBuf::from(home).join(".local/lib/libhgb_mojo_governor.so"));
+                    }
+                    if let Ok(td) = std::env::var("CARGO_TARGET_DIR") {
+                        cands.push(std::path::PathBuf::from(td).join("release/libhgb_mojo_governor.so"));
+                    }
+                    cands.push(std::path::PathBuf::from("/var/tmp/hagibis-target/release/libhgb_mojo_governor.so"));
+                    cands.push(self.workspace_root.join("libhgb_mojo_governor.so"));
+                    cands.push(std::path::PathBuf::from("/usr/local/lib/libhgb_mojo_governor.so"));
+                    cands.into_iter().any(|p| p.exists())
+                };
                 pkt.neural_governor.is_mojo_accelerated = mojo_lib_present;
                 if ok {
                     msg = format!("{} [backend={}]", msg, if mojo_lib_present { "mojo_simd" } else { "rust_pid_fallback" });
@@ -482,6 +501,8 @@ pub struct TabCommitPayload {
 pub struct ChatPayload {
     pub prompt: String,
     pub context: Option<String>,
+    #[serde(default)]
+    pub context_url: Option<String>,
     pub model: Option<String>,
     pub history: Option<Vec<ChatMessage>>,
 }
@@ -1288,6 +1309,10 @@ impl VisualIdeServer {
     }
 
     pub fn is_allowed_origin(origin: &str, server_port: u16) -> bool {
+        // Local Firefox WebExtension requests still pass strict Bearer auth_middleware.
+        if origin.starts_with("moz-extension://") {
+            return true;
+        }
         let Ok(parsed) = reqwest::Url::parse(origin) else {
             return false;
         };
@@ -2219,8 +2244,17 @@ impl VisualIdeServer {
             return resp;
         }
         let prompt_clone = payload.prompt.clone();
+        let url_prefix = payload
+            .context_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(|u| format!("[Browser URL: {}]\n", u))
+            .unwrap_or_default();
         let prompt_full = if let Some(ctx) = payload.context {
-            format!("Code Context:\n```\n{}\n```\n\nTask: {}\nProvide direct, surgical code corrections.", ctx, prompt_clone)
+            format!("{}Code Context:\n```\n{}\n```\n\nTask: {}\nProvide direct, surgical code corrections.", url_prefix, ctx, prompt_clone)
+        } else if !url_prefix.is_empty() {
+            format!("{}{}", url_prefix, prompt_clone)
         } else {
             prompt_clone
         };
@@ -3516,6 +3550,21 @@ impl VisualIdeServer {
                 other => other,
             }
             .to_string();
+            const KNOWN_PROVIDERS: &[&str] = &[
+                "auto", "ollama", "in-process", "local_openai", "llamacpp", "lmstudio", "vllm",
+                "sglang", "openai", "anthropic", "gemini", "deepseek", "xai", "mistral", "groq",
+                "openrouter", "nvidia", "azure", "codex", "copilot",
+            ];
+            if !KNOWN_PROVIDERS.contains(&norm_prov.as_str()) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": format!("unknown provider '{}'", norm_prov) })),
+                )
+                    .into_response();
+            }
+            if matches!(norm_prov.as_str(), "lmstudio" | "vllm" | "sglang" | "llamacpp") {
+                settings.local_openai_base_url = None;
+            }
             settings.active_provider = norm_prov;
             settings.active_model = chosen.to_string();
         } else {
@@ -4309,8 +4358,17 @@ impl VisualIdeServer {
             return resp;
         }
         let prompt_clone = payload.prompt.clone();
+        let url_prefix = payload
+            .context_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(|u| format!("[Browser URL: {}]\n", u))
+            .unwrap_or_default();
         let prompt_full = if let Some(ctx) = payload.context {
-            format!("Code Context:\n```\n{}\n```\n\nTask: {}\nProvide direct, surgical code corrections.", ctx, prompt_clone)
+            format!("{}Code Context:\n```\n{}\n```\n\nTask: {}\nProvide direct, surgical code corrections.", url_prefix, ctx, prompt_clone)
+        } else if !url_prefix.is_empty() {
+            format!("{}{}", url_prefix, prompt_clone)
         } else {
             prompt_clone
         };
@@ -4320,20 +4378,18 @@ impl VisualIdeServer {
         let requested = cloud.active_model.clone();
         let effective_provider = cloud.resolve_effective_provider();
 
-        let mut messages: Vec<crate::cloud_settings::ChatMessageItem> = Vec::new();
-        if let Some(hist) = payload.history {
-            let start = hist.len().saturating_sub(30);
-            for m in hist.into_iter().skip(start) {
-                let role = match m.role.as_str() {
-                    "assistant" | "system" | "user" => m.role,
-                    _ => "user".to_string(),
-                };
-                messages.push(crate::cloud_settings::ChatMessageItem {
-                    role,
-                    content: m.content,
-                });
-            }
-        }
+        let (mut messages, _hist_escalations) = crate::visual_ide_cognitive::sanitize_chat_history_messages(
+            payload.history.map(|v| {
+                v.into_iter()
+                    .map(|m| crate::cloud_settings::ChatMessageItem {
+                        role: m.role,
+                        content: m.content,
+                    })
+                    .collect()
+            }),
+            "local-chat-stream",
+            &state.alignment_gate,
+        );
         messages.push(crate::cloud_settings::ChatMessageItem {
             role: "user".to_string(),
             content: prompt_full.clone(),
@@ -4941,11 +4997,17 @@ impl VisualIdeServer {
             }
         }
 
-        // Preserve existing Role-Based AI Router slots when omitted by partial Settings modal saves
+        // Preserve existing Role-Based AI Router slots & safety guardrails when omitted by partial Settings saves
         if updated.fim_model.is_none() { updated.fim_model = settings.fim_model.clone(); }
         if updated.chat_model.is_none() { updated.chat_model = settings.chat_model.clone(); }
         if updated.composer_model.is_none() { updated.composer_model = settings.composer_model.clone(); }
         if updated.rca_model.is_none() { updated.rca_model = settings.rca_model.clone(); }
+        if (updated.thermal_pause_c - 78.0).abs() < f32::EPSILON && (settings.thermal_pause_c - 78.0).abs() >= f32::EPSILON {
+            updated.thermal_pause_c = settings.thermal_pause_c;
+        }
+        if (updated.max_daily_cost_usd - 5.0).abs() < f64::EPSILON && (settings.max_daily_cost_usd - 5.0).abs() >= f64::EPSILON {
+            updated.max_daily_cost_usd = settings.max_daily_cost_usd;
+        }
         updated.thermal_pause_c = updated.thermal_pause_c.clamp(55.0, 95.0);
         updated.max_daily_cost_usd = updated.max_daily_cost_usd.clamp(0.0, 10_000.0);
 
@@ -5210,20 +5272,27 @@ impl VisualIdeServer {
             .unwrap_or_default();
         let prompt_with_system = format!("User Request: {}{}", req.prompt, active_ctx);
 
-        let mut msgs = vec![crate::cloud_settings::ChatMessageItem {
-            role: "user".to_string(),
-            content: prompt_with_system,
-        }];
-        if let Some(hist) = req.history {
-            let start = hist.len().saturating_sub(16);
-            for h in hist.into_iter().skip(start) {
-                let role = match h.role.as_str() {
-                    "assistant" | "system" | "user" => h.role,
-                    _ => "user".to_string(),
-                };
-                msgs.push(crate::cloud_settings::ChatMessageItem { role, content: h.content });
-            }
-        }
+        let (mut msgs, _hist_escalations) = crate::visual_ide_cognitive::sanitize_chat_history_messages(
+            req.history.map(|v| {
+                let skip = v.len().saturating_sub(16);
+                v.into_iter()
+                    .skip(skip)
+                    .map(|h| crate::cloud_settings::ChatMessageItem {
+                        role: h.role,
+                        content: h.content,
+                    })
+                    .collect()
+            }),
+            "agent-chat-step",
+            &state.alignment_gate,
+        );
+        msgs.insert(
+            0,
+            crate::cloud_settings::ChatMessageItem {
+                role: "user".to_string(),
+                content: prompt_with_system,
+            },
+        );
 
         // Clone CloudSettings and drop read lock BEFORE awaiting network dispatch
         let mut cloud = state.cloud_settings.read().await.clone();
@@ -8107,6 +8176,7 @@ pub struct AgentApproveRequest {
 
 #[derive(Deserialize)]
 pub struct AgentAutoApproveToggle {
+    #[serde(alias = "auto_approve")]
     pub enabled: bool,
 }
 

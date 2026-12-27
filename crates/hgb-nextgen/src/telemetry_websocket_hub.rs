@@ -17,7 +17,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
-use axum::response::{Html, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
@@ -1651,8 +1651,11 @@ impl TelemetryWebSocketHub {
         self.listen_addr
     }
 
-    /// Validate CORS Origin against local loopback addresses and server port
+    /// Validate CORS Origin against local loopback addresses and server port, plus local Firefox extension origins.
     pub fn is_allowed_origin(origin: &str, server_port: u16) -> bool {
+        if origin.starts_with("moz-extension://") {
+            return true;
+        }
         let Ok(parsed) = reqwest::Url::parse(origin) else {
             return false;
         };
@@ -1791,6 +1794,62 @@ impl TelemetryWebSocketHub {
                         (status, Json(ack))
                     },
                 ),
+            )
+            .route(
+                "/api/agent/approve_tool",
+                post(
+                    |State(hub): State<Arc<Self>>, Json(req): Json<serde_json::Value>| async move {
+                        let approved = req.get("approved").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let ctrl = match serde_json::from_value::<CockpitControlRequest>(
+                            serde_json::json!({
+                                "action": if approved {
+                                    "approve_pending_tool"
+                                } else {
+                                    "deny_pending_tool"
+                                },
+                                "payload": req,
+                            }),
+                        ) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(serde_json::json!({
+                                        "ok": false,
+                                        "error": format!("invalid control request: {e}"),
+                                    })),
+                                )
+                                    .into_response();
+                            }
+                        };
+                        let ack = hub.dispatch_control(ctrl).await;
+                        let status = if ack.ok {
+                            StatusCode::OK
+                        } else {
+                            StatusCode::BAD_REQUEST
+                        };
+                        (status, Json(ack)).into_response()
+                    },
+                ),
+            )
+            .route(
+                "/api/homeostasis/flight_recorder",
+                get(|State(hub): State<Arc<Self>>| async move {
+                    let st = hub.get_latest().await;
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "source": "cockpit_telemetry_hub",
+                            "epoch_ms": st.epoch_ms,
+                            "timestamp_iso": st.timestamp_iso,
+                            "consolidation_status": st.consolidation_status,
+                            "memory_psi_avg10": st.memory_psi_avg10,
+                            "ebpf_safety": st.ebpf_safety,
+                            "neural_governor": st.neural_governor,
+                        })),
+                    )
+                }),
             )
             .route(
                 "/health",
@@ -2234,12 +2293,13 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
       --muted: #94a3b8;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    html, body { max-width: 100%; overflow-x: hidden; }
     body { background: radial-gradient(circle at top right, #0c172b 0%, var(--bg) 60%); color: var(--text); min-height: 100vh; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
     header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
     h1 { font-size: 16px; font-weight: 700; color: var(--accent); display: flex; align-items: center; gap: 8px; }
     .badge { padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; border: 1px solid var(--border); background: #0f172a; color: var(--text); white-space: nowrap; }
     .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(205px, 1fr)); gap: 10px; }
-    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 6px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 6px; min-width: 0; max-width: 100%; }
     .card.highlight-focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35); }
     .card-title { font-size: 10px; text-transform: uppercase; letter-spacing: 0.75px; color: var(--muted); display: flex; justify-content: space-between; align-items: center; gap: 6px; }
     .metric { font-size: 20px; font-weight: 700; color: var(--text); }
@@ -2260,8 +2320,9 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
     .controls-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
     .form-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
     input[type="text"], input[type="password"], select, textarea {
-      background: #090e1a; color: var(--text); border: 1px solid #334155; border-radius: 6px; padding: 6px 9px; font-size: 11px; min-width: 0;
+      background: #090e1a; color: var(--text); border: 1px solid #334155; border-radius: 6px; padding: 6px 9px; font-size: 11px; min-width: 0; max-width: 100%;
     }
+    svg { max-width: 100%; height: auto; }
     input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     button { background: #1e293b; color: var(--text); border: 1px solid #334155; border-radius: 6px; padding: 6px 10px; font-size: 11px; font-weight: 600; cursor: pointer; }
     button:hover { border-color: var(--accent); }
@@ -2536,7 +2597,7 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
         <button type="button" class="btn-warn" onclick="sendControl({action:'ebpf_quarantine_rollback'})" aria-label="Emergency Quarantine Rollback">Emergency Rollback</button>
         <button type="button" class="btn-accent" onclick="mobileOpsDumpFlightRecorder()" aria-label="Dump Flight Recorder">Flight Recorder Dump</button>
         <label style="font-size:11px; color:var(--muted); display:flex; align-items:center; gap:4px; margin-left:auto;">
-          <input id="pwa-auto-orbit-cb" type="checkbox" onchange="togglePwaAutoOrbit()"> Auto-Orbit 3D
+          <input id="pwa-auto-orbit-cb" type="checkbox" aria-label="Toggle Auto-Orbit 3D" onchange="togglePwaAutoOrbit()"> Auto-Orbit 3D
         </label>
       </div>
     </div>
@@ -2544,7 +2605,7 @@ pub const COCKPIT_PWA_HTML: &str = r##"<!DOCTYPE html>
     <div class="card" id="panel-process-animator" style="grid-column: 1 / -1;">
       <div class="card-title"><span>Complex-to-Frontier-Hard Process Animator</span><span id="proc-complexity-badge" class="badge">L1 Super-Complex</span></div>
       <div class="form-row">
-        <select id="proc-select" style="flex:1;" aria-label="Select Complex Process Pipeline" onchange="selectAnimatedProcess(this.value)">
+        <select id="proc-select" style="flex:1; min-width:0; max-width:100%; width:100%;" aria-label="Select Complex Process Pipeline" onchange="selectAnimatedProcess(this.value)">
           <option value="super_complex_closed_loop">L1 Super-Complex: Closed-Loop Self-Healing &amp; Zero-Drop Hot-Reload</option>
           <option value="super_complex_ebpf_ssrf">L2 Super-Complex: eBPF Ring Syscall Trap &amp; IMDS SSRF Rollback</option>
           <option value="extreme_byzantine_pbft">L3 Extreme: Byzantine 3f+1 Swarm Consensus &amp; Equivocation Rejection</option>

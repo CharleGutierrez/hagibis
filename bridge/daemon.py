@@ -174,14 +174,24 @@ class HagibisFirefoxDaemon:
             if outcome.status == "healed" and outcome.rel_path:
                 ext = Path(outcome.rel_path).suffix.lower()
                 event_type = "css_hot_swap" if ext == ".css" else "js_reload"
+                hmr_payload: Dict[str, Any] = {
+                    "command": "hmr_apply",
+                    "rel_path": outcome.rel_path,
+                    "event_type": event_type,
+                    "preserve_state": True,
+                }
+                if event_type == "css_hot_swap":
+                    try:
+                        css_file = (self.config.workspace_root / outcome.rel_path).resolve()
+                        css_file.relative_to(self.config.workspace_root.resolve())
+                        raw_css = css_file.read_bytes()
+                        if len(raw_css) <= 128 * 1024:
+                            hmr_payload["inline_content"] = raw_css.decode("utf-8", errors="replace")
+                    except (OSError, ValueError):
+                        pass
                 self.ipc_bus.publish_threadsafe(
                     "firefox.hmr.apply",
-                    {
-                        "command": "hmr_apply",
-                        "rel_path": outcome.rel_path,
-                        "event_type": event_type,
-                        "preserve_state": True,
-                    },
+                    hmr_payload,
                     source="daemon",
                 )
         except Exception:
@@ -190,24 +200,28 @@ class HagibisFirefoxDaemon:
             self._healing_in_progress.clear()
 
     def _on_browser_error_event(self, envelope: Dict[str, Any]) -> None:
-        payload = envelope.get("payload", envelope)
+        raw_payload = envelope.get("payload", envelope)
+        if not isinstance(raw_payload, dict):
+            raw_payload = {}
+        nested = raw_payload.get("data")
+        payload = nested if isinstance(nested, dict) else raw_payload
         try:
-            line = max(1, int(payload.get("line", 1) or 1))
+            line = max(1, int(payload.get("line", raw_payload.get("line", 1)) or 1))
         except (TypeError, ValueError):
             line = 1
         try:
-            col = max(1, int(payload.get("col", 1) or 1))
+            col = max(1, int(payload.get("col", raw_payload.get("col", 1)) or 1))
         except (TypeError, ValueError):
             col = 1
         err = BrowserErrorPayload(
-            message=str(payload.get("message", "Unknown browser error")),
-            source_url=str(payload.get("source_url", "")),
+            message=str(payload.get("message", raw_payload.get("message", "Unknown browser error"))),
+            source_url=str(payload.get("source_url", raw_payload.get("source_url", raw_payload.get("url", "")))),
             line=line,
             col=col,
-            stack=str(payload.get("stack", "")),
-            dom_snapshot=str(payload.get("dom_snapshot", "")),
-            console_tail=list(payload.get("console_tail", [])),
-            error_type=str(payload.get("error_type", "runtime_error")),
+            stack=str(payload.get("stack", raw_payload.get("stack", ""))),
+            dom_snapshot=str(payload.get("dom_snapshot", raw_payload.get("dom_snapshot", ""))),
+            console_tail=list(payload.get("console_tail", raw_payload.get("console_tail", []))),
+            error_type=str(payload.get("error_type", raw_payload.get("error_type", "runtime_error"))),
         )
         with self._errors_lock:
             self._recent_errors.append((time.monotonic(), err))
@@ -228,8 +242,34 @@ class HagibisFirefoxDaemon:
             self._heal_threads.append(worker)
         worker.start()
 
+    async def _reconnect_bidi_after_restart(self) -> None:
+        if self.config.remote_debugging_port <= 0:
+            return
+        try:
+            if self.bidi_client is not None:
+                try:
+                    await self.bidi_client.close()
+                except Exception:
+                    pass
+                self.bidi_client = None
+            client = WebDriverBiDiClient(
+                f"ws://127.0.0.1:{self.config.remote_debugging_port}/session",
+                timeout=20.0,
+            )
+            await client.connect()
+            await client.session_new({"alwaysMatch": {"webSocketUrl": True}})
+            self.attach_bidi_client(client)
+            await client.subscribe()
+            try:
+                await client.install_page_telemetry_preload()
+            except WebDriverBiDiError as exc:
+                LOGGER.warning("Preload telemetry script rejected after restart: %s", exc)
+        except Exception as exc:
+            LOGGER.warning("Failed reconnecting BiDi client after Firefox restart: %s", exc)
+
     async def _start_live_firefox(self) -> None:
         assert self.supervisor is not None
+        self.supervisor.on_restart = self._reconnect_bidi_after_restart
         await self.supervisor.start()
         self.supervisor.start_watchdog()
         if self.config.remote_debugging_port > 0:

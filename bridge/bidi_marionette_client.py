@@ -1225,12 +1225,20 @@ class WebDriverBiDiClient:
                 if (typeof requestAnimationFrame === 'function') {
                     let lastRaf = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
                     let lastSpikeEmit = 0;
+                    let rafActive = false;
+                    const scheduleRaf = () => {
+                        if (rafActive || (typeof document !== 'undefined' && document.hidden)) return;
+                        rafActive = true;
+                        try { requestAnimationFrame(tick); } catch (_) { rafActive = false; }
+                    };
                     const tick = (ts) => {
+                        rafActive = false;
+                        if (typeof document !== 'undefined' && document.hidden) return;
                         const now = typeof ts === 'number' ? ts : Date.now();
                         const gap = now - lastRaf;
                         lastRaf = now;
                         const wallNow = Date.now();
-                        if (gap > 50 && wallNow - lastSpikeEmit >= 200) {
+                        if (gap > 50 && wallNow - lastSpikeEmit >= 250) {
                             lastSpikeEmit = wallNow;
                             emit({
                                 kind: 'layout_thrash',
@@ -1239,9 +1247,17 @@ class WebDriverBiDiClient:
                                 ts_ms: wallNow
                             });
                         }
-                        try { requestAnimationFrame(tick); } catch (_) {}
+                        scheduleRaf();
                     };
-                    try { requestAnimationFrame(tick); } catch (_) {}
+                    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+                        document.addEventListener('visibilitychange', () => {
+                            if (!document.hidden) {
+                                lastRaf = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+                                scheduleRaf();
+                            }
+                        });
+                    }
+                    scheduleRaf();
                 }
             } catch (_) {}
         }"""
@@ -1577,8 +1593,8 @@ class FirefoxSessionSupervisor:
             "devtools.debugger.force-local": True,
             "devtools.debugger.prompt-connection": False,
             "devtools.chrome.enabled": bool(self.config.allow_chrome_debugger),
-            "dom.min_background_timeout_value": 4,
-            "dom.timeout.enable_budget_timer_throttling": False,
+            "dom.min_background_timeout_value": 250,
+            "dom.timeout.enable_budget_timer_throttling": True,
             "network.websocket.max-connections": 200,
             "browser.tabs.remote.autostart": True,
             "dom.ipc.processCount": 2,
@@ -1718,7 +1734,7 @@ class FirefoxSessionSupervisor:
             if self._stop.is_set():
                 break
             crashed = self._proc is None or self._proc.poll() is not None
-            rss_mb = 0.0 if crashed else self.current_rss_mb()
+            rss_mb = 0.0 if crashed else await asyncio.to_thread(self.current_rss_mb)
             rss_exceeded = rss_mb > float(self.config.max_rss_mb)
 
             if not crashed and not rss_exceeded:

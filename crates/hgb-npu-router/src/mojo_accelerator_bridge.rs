@@ -367,15 +367,36 @@ impl MojoNpuAcceleratorBridge {
         let mut candidates = Vec::new();
 
         // 1. Explicit environment variable override
-        if let Ok(env_path) = std::env::var("HGB_MOJO_NPU_LIB_PATH") {
-            candidates.push(PathBuf::from(env_path));
+        for var in ["HGB_MOJO_NPU_LIB_PATH", "HGB_MOJO_NPU_LIB"] {
+            if let Ok(env_path) = std::env::var(var) {
+                let trimmed = env_path.trim();
+                if !trimmed.is_empty() {
+                    candidates.push(PathBuf::from(trimmed));
+                }
+            }
         }
 
-        // 2. High-performance ext4 target release / debug dirs
+        // 2. User-local installed library dir & active CARGO_TARGET_DIR
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                candidates.push(PathBuf::from(trimmed).join(".local/lib/libhgb_mojo_npu.so"));
+            }
+        }
+        if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
+            let trimmed = target_dir.trim();
+            if !trimmed.is_empty() {
+                candidates.push(PathBuf::from(trimmed).join("release/libhgb_mojo_npu.so"));
+            }
+        }
+
+        // 3. High-performance ext4 target release / debug dirs
         candidates.push(PathBuf::from("/var/tmp/hagibis-target/release/libhgb_mojo_npu.so"));
+        candidates.push(PathBuf::from("/var/tmp/hagibis-lexar-target/release/libhgb_mojo_npu.so"));
         candidates.push(PathBuf::from("/var/tmp/hagibis-target/debug/libhgb_mojo_npu.so"));
 
-        // 3. Local cargo target dirs
+        // 4. Local & manifest-relative cargo target dirs
+        candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/release/libhgb_mojo_npu.so"));
         candidates.push(PathBuf::from("target/release/libhgb_mojo_npu.so"));
         candidates.push(PathBuf::from("target/debug/libhgb_mojo_npu.so"));
         candidates.push(PathBuf::from("../target/release/libhgb_mojo_npu.so"));

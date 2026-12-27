@@ -189,10 +189,11 @@ class HmrWatcherConfig:
     watch_subdirs: Tuple[str, ...] = ()
     ignored_dirs: frozenset[str] = DEFAULT_IGNORED_DIRS
     watched_extensions: frozenset[str] = DEFAULT_WATCHED_EXTS
-    poll_interval_ms: int = 60
+    poll_interval_ms: int = 750
     debounce_ms: int = 75
     max_file_bytes: int = MAX_INLINE_HMR_BYTES
     vfat_content_hash: Optional[bool] = None
+    content_hash_sweep_interval_s: float = 15.0
     topic: str = "hmr.update"
 
 
@@ -223,6 +224,7 @@ class HmrFileWatcher:
         self._thread: Optional[threading.Thread] = None
         self._state: Dict[str, _FileFingerprint] = {}
         self._pending: Dict[str, Tuple[str, float]] = {}
+        self._last_hash_sweep_monotonic: float = 0.0
         self._emitted_count = 0
         self._scan_count = 0
         self._capture_js = build_form_state_capture_js()
@@ -246,15 +248,15 @@ class HmrFileWatcher:
                 roots.append(cand)
         return roots
 
-    def _compute_sha256(self, path: Path, size: int) -> str:
+    def _compute_sha256(self, path: Path, size: int, mtime_ns: int = 0) -> str:
         if size > self.config.max_file_bytes:
-            return f"oversize:{size}"
+            return f"oversize:{size}:{mtime_ns}"
         try:
             return hashlib.sha256(path.read_bytes()).hexdigest()
         except OSError:
             return ""
 
-    def _scan_tree(self) -> Dict[str, _FileFingerprint]:
+    def _scan_tree(self, *, force_hash_sweep: bool = False) -> Dict[str, _FileFingerprint]:
         snapshot: Dict[str, _FileFingerprint] = {}
         ignored = self.config.ignored_dirs
         exts = self.config.watched_extensions
@@ -263,7 +265,7 @@ class HmrFileWatcher:
         while stack:
             cur = stack.pop()
             if cur.is_file():
-                self._record_file(cur, exts, snapshot)
+                self._record_file(cur, exts, snapshot, force_hash_sweep=force_hash_sweep)
                 continue
             try:
                 with os.scandir(cur) as it:
@@ -274,12 +276,19 @@ class HmrFileWatcher:
                                 continue
                             stack.append(Path(entry.path))
                         elif entry.is_file(follow_symlinks=False):
-                            self._record_entry(entry, exts, snapshot)
+                            self._record_entry(entry, exts, snapshot, force_hash_sweep=force_hash_sweep)
             except OSError:
                 continue
         return snapshot
 
-    def _record_file(self, path: Path, exts: frozenset[str], out: Dict[str, _FileFingerprint]) -> None:
+    def _record_file(
+        self,
+        path: Path,
+        exts: frozenset[str],
+        out: Dict[str, _FileFingerprint],
+        *,
+        force_hash_sweep: bool = False,
+    ) -> None:
         if path.suffix.lower() not in exts:
             return
         try:
@@ -288,12 +297,20 @@ class HmrFileWatcher:
         except (OSError, ValueError):
             return
         prev = self._state.get(rel)
-        if prev is not None and prev.mtime_ns == st.st_mtime_ns and prev.size == st.st_size and not self._use_content_hash:
-            out[rel] = prev
-            return
-        out[rel] = _FileFingerprint(st.st_mtime_ns, st.st_size, self._compute_sha256(path, st.st_size))
+        if prev is not None and prev.mtime_ns == st.st_mtime_ns and prev.size == st.st_size:
+            if not self._use_content_hash or not force_hash_sweep or st.st_size > self.config.max_file_bytes:
+                out[rel] = prev
+                return
+        out[rel] = _FileFingerprint(st.st_mtime_ns, st.st_size, self._compute_sha256(path, st.st_size, st.st_mtime_ns))
 
-    def _record_entry(self, entry: os.DirEntry[str], exts: frozenset[str], out: Dict[str, _FileFingerprint]) -> None:
+    def _record_entry(
+        self,
+        entry: os.DirEntry[str],
+        exts: frozenset[str],
+        out: Dict[str, _FileFingerprint],
+        *,
+        force_hash_sweep: bool = False,
+    ) -> None:
         p = Path(entry.path)
         if p.suffix.lower() not in exts:
             return
@@ -303,15 +320,17 @@ class HmrFileWatcher:
         except (OSError, ValueError):
             return
         prev = self._state.get(rel)
-        if prev is not None and prev.mtime_ns == st.st_mtime_ns and prev.size == st.st_size and not self._use_content_hash:
-            out[rel] = prev
-            return
-        out[rel] = _FileFingerprint(st.st_mtime_ns, st.st_size, self._compute_sha256(p, st.st_size))
+        if prev is not None and prev.mtime_ns == st.st_mtime_ns and prev.size == st.st_size:
+            if not self._use_content_hash or not force_hash_sweep or st.st_size > self.config.max_file_bytes:
+                out[rel] = prev
+                return
+        out[rel] = _FileFingerprint(st.st_mtime_ns, st.st_size, self._compute_sha256(p, st.st_size, st.st_mtime_ns))
 
     def prime(self) -> int:
-        snap = self._scan_tree()
+        snap = self._scan_tree(force_hash_sweep=True)
         with self._lock:
             self._state = snap
+            self._last_hash_sweep_monotonic = time.monotonic()
         return len(snap)
 
     @staticmethod
@@ -356,7 +375,16 @@ class HmrFileWatcher:
 
     def poll_once(self, *, flush_immediately: bool = False) -> List[HmrEvent]:
         now_mono = time.monotonic()
-        current = self._scan_tree()
+        force_sweep = (
+            self._use_content_hash
+            and (
+                flush_immediately
+                or (now_mono - self._last_hash_sweep_monotonic) >= max(1.0, float(self.config.content_hash_sweep_interval_s))
+            )
+        )
+        current = self._scan_tree(force_hash_sweep=force_sweep)
+        if force_sweep:
+            self._last_hash_sweep_monotonic = now_mono
         ready_events: List[HmrEvent] = []
 
         with self._lock:

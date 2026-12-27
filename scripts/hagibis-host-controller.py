@@ -54,20 +54,23 @@ DEFAULT_OTEL_SINK = Path("/tmp/hgb_otel_events.jsonl")
 PROFILE_CGROUP_POLICIES: Dict[str, Dict[str, str]] = {
     "performance": {
         "CPUWeight": "120",
-        "CPUQuota": "120%",
-        "MemoryHigh": "1280M",
+        "CPUQuota": "100%",
+        "MemoryHigh": "768M",
     },
     "balanced": {
         "CPUWeight": "100",
-        "CPUQuota": "100%",
-        "MemoryHigh": "1024M",
+        "CPUQuota": "90%",
+        "MemoryHigh": "768M",
     },
     "powersave": {
         "CPUWeight": "60",
-        "CPUQuota": "75%",
-        "MemoryHigh": "768M",
+        "CPUQuota": "65%",
+        "MemoryHigh": "512M",
     },
 }
+
+OLLAMA_UNIT = "ollama.service"
+FIREFOX_BRIDGE_UNIT = "hgb-firefox-bridge.service"
 
 
 @dataclass
@@ -276,6 +279,31 @@ def apply_thermal_downclock(
         if proc.returncode != 0:
             cgroup_ok = False
 
+    # Best-effort companion throttling for Ollama and Firefox Bridge during thermal/RAM pressure
+    aux_policies = (
+        (OLLAMA_UNIT, "60%" if pct < 100 else "140%", "2560M" if pct < 100 else "3584M"),
+        (FIREFOX_BRIDGE_UNIT, "15%" if pct < 100 else "30%", "128M" if pct < 100 else "256M"),
+    )
+    aux_throttled: Dict[str, bool] = {}
+    for aux_unit, aux_quota, aux_mem in aux_policies:
+        try:
+            ap = subprocess.run(
+                [
+                    "systemctl",
+                    "--user",
+                    "set-property",
+                    aux_unit,
+                    f"CPUQuota={aux_quota}",
+                    f"MemoryHigh={aux_mem}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            aux_throttled[aux_unit] = ap.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            aux_throttled[aux_unit] = False
+
     sysfs_downclocked = False
     gov_script = repo_root / "scripts" / "cpu-governor.sh"
     if gov_script.is_file() and _sysfs_cpufreq_writable():
@@ -291,6 +319,7 @@ def apply_thermal_downclock(
         "max_freq_pct": pct,
         "target_workers": max(1, int(target_workers)),
         "cgroup_shed_applied": cgroup_ok,
+        "aux_units_throttled": aux_throttled,
         "sysfs_downclock_applied": sysfs_downclocked,
     }
 

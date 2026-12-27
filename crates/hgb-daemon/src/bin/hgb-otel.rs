@@ -1014,9 +1014,11 @@ pub async fn run_cycle(
     let replayed = spool.replay_pending(client, 64).await;
     let pending = spool.pending_count().await;
     let next_interval_ms = if sample.thresholds_breached.is_empty() {
-        cli.interval_ms.max(250)
+        cli.interval_ms.max(500)
+    } else if sample.max_temp_c >= 78.0 {
+        (cli.interval_ms.saturating_mul(3) / 2).clamp(1000, 5000)
     } else {
-        (cli.interval_ms / 2).max(250)
+        cli.interval_ms.max(500)
     };
 
     CycleReport {

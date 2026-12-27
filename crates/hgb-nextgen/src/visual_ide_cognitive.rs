@@ -314,6 +314,7 @@ impl VisualIdeServer {
     ) -> impl IntoResponse {
         let layer = payload
             .get("layer")
+            .or_else(|| payload.get("stage"))
             .and_then(|v| v.as_str())
             .unwrap_or("L12")
             .to_ascii_uppercase();
@@ -371,6 +372,52 @@ impl VisualIdeServer {
                     "max_nodes": b.effective_budget.max_nodes,
                     "max_depth": b.effective_budget.max_depth,
                     "checkpoints": ckpt_count,
+                })
+            }
+            "L16" => {
+                let sock_path = resolve_firefox_bridge_socket();
+                let sock_clone = sock_path.clone();
+                let ping_res = tokio::task::spawn_blocking(move || {
+                    browser_unix_ipc_roundtrip(
+                        &sock_clone,
+                        &serde_json::json!({ "op": "ping" }),
+                        std::time::Duration::from_millis(1200),
+                    )
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("probe task failed: {e}")));
+                let connected = matches!(
+                    ping_res,
+                    Ok(ref v) if v.get("type").and_then(|t| t.as_str()) == Some("pong")
+                );
+                let svc_active = tokio::task::spawn_blocking(|| {
+                    std::process::Command::new("systemctl")
+                        .args(["--user", "is-active", "--quiet", "hgb-firefox-bridge.service"])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false)
+                })
+                .await
+                .unwrap_or(false);
+                let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+                let ext_xpi = home
+                    .as_ref()
+                    .is_some_and(|h| h.join(".hgb/extensions/hagibis-firefox-bridge.xpi").is_file());
+                serde_json::json!({
+                    "layer": "L16",
+                    "ok": connected,
+                    "passed": connected,
+                    "connected": connected,
+                    "service_active": svc_active,
+                    "extension_xpi_installed": ext_xpi,
+                    "socket_path": sock_path.display().to_string(),
+                    "summary": format!(
+                        "FirefoxBridge={} | Service={} | XPI={} | {}",
+                        if connected { "CONNECTED" } else { "OFFLINE" },
+                        if svc_active { "ACTIVE" } else { "INACTIVE" },
+                        if ext_xpi { "INSTALLED" } else { "MISSING" },
+                        sock_path.display()
+                    ),
                 })
             }
             _ => {
@@ -969,14 +1016,26 @@ impl VisualIdeServer {
         };
 
         let sock_path = resolve_firefox_bridge_socket();
+        let req_id_for_wait = req_id.clone();
+        let expect_reply = topic != "ping" && cmd_opt != Some("ping");
         let res = tokio::task::spawn_blocking(move || {
-            browser_unix_ipc_roundtrip(&sock_path, &req, std::time::Duration::from_millis(2000))
+            if expect_reply {
+                browser_unix_ipc_publish_and_wait(
+                    &sock_path,
+                    &req,
+                    &req_id_for_wait,
+                    std::time::Duration::from_millis(2500),
+                )
+            } else {
+                browser_unix_ipc_roundtrip(&sock_path, &req, std::time::Duration::from_millis(2000))
+                    .map(|ack| (ack, None))
+            }
         })
         .await
         .unwrap_or_else(|e| Err(format!("bridge task failed: {e}")));
 
         match res {
-            Ok(ack) => {
+            Ok((ack, reply)) => {
                 let delivered = ack.get("delivered").and_then(|v| v.as_u64()).unwrap_or(0);
                 (
                     StatusCode::OK,
@@ -985,6 +1044,7 @@ impl VisualIdeServer {
                         "topic": topic,
                         "delivered": delivered,
                         "ack": ack,
+                        "reply": reply,
                     })),
                 )
                     .into_response()
@@ -1001,20 +1061,104 @@ impl VisualIdeServer {
     }
 }
 
+fn effective_uid_string() -> Option<String> {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                let mut parts = rest.split_whitespace();
+                let _real = parts.next();
+                if let Some(eff) = parts.next().or(_real) {
+                    return Some(eff.to_string());
+                }
+            }
+        }
+    }
+    std::env::var("UID").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
 fn resolve_firefox_bridge_socket() -> std::path::PathBuf {
+    let uid = effective_uid_string().unwrap_or_else(|| "1000".to_string());
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
         let trimmed = xdg.trim();
         if !trimmed.is_empty() {
-            return std::path::PathBuf::from(trimmed).join("hagibis/firefox_bridge.sock");
+            let p = std::path::PathBuf::from(trimmed).join("hagibis/firefox_bridge.sock");
+            if p.exists() {
+                return p;
+            }
         }
     }
-    if let Ok(uid) = std::env::var("UID") {
-        let trimmed = uid.trim();
-        if !trimmed.is_empty() {
-            return std::path::PathBuf::from(format!("/tmp/hagibis-firefox-bridge-{trimmed}/firefox_bridge.sock"));
+    let shared = std::path::PathBuf::from(format!("/run/user/{uid}/hagibis/firefox_bridge.sock"));
+    if shared.exists() {
+        return shared;
+    }
+    let tmp = std::path::PathBuf::from(format!("/tmp/hagibis-firefox-bridge-{uid}/firefox_bridge.sock"));
+    if tmp.exists() {
+        return tmp;
+    }
+    shared
+}
+
+fn browser_unix_ipc_publish_and_wait(
+    sock_path: &std::path::Path,
+    request: &serde_json::Value,
+    request_id: &str,
+    timeout: std::time::Duration,
+) -> Result<(serde_json::Value, Option<serde_json::Value>), String> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    const MAX_FRAME: usize = 16 * 1024 * 1024;
+    let mut stream = UnixStream::connect(sock_path)
+        .map_err(|e| format!("failed connecting to {}: {e}", sock_path.display()))?;
+    stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+    stream.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+
+    let read_one = |s: &mut UnixStream| -> Result<serde_json::Value, String> {
+        let mut hdr = [0u8; 4];
+        s.read_exact(&mut hdr).map_err(|e| format!("read header failed: {e}"))?;
+        let len = u32::from_be_bytes(hdr) as usize;
+        if len == 0 || len > MAX_FRAME {
+            return Err(format!("invalid frame length: {len}"));
+        }
+        let mut body = vec![0u8; len];
+        s.read_exact(&mut body).map_err(|e| format!("read body failed: {e}"))?;
+        serde_json::from_slice(&body).map_err(|e| e.to_string())
+    };
+    let write_one = |s: &mut UnixStream, msg: &serde_json::Value| -> Result<(), String> {
+        let raw = serde_json::to_vec(msg).map_err(|e| e.to_string())?;
+        s.write_all(&(raw.len() as u32).to_be_bytes()).map_err(|e| e.to_string())?;
+        s.write_all(&raw).map_err(|e| e.to_string())?;
+        s.flush().map_err(|e| e.to_string())
+    };
+
+    let hello = read_one(&mut stream)?;
+    if hello.get("type").and_then(|v| v.as_str()) != Some("hello") {
+        return Err(format!("unexpected handshake: {hello}"));
+    }
+    // Subscribe BEFORE publishing so fast extension replies are never missed.
+    write_one(&mut stream, &serde_json::json!({ "op": "subscribe", "topics": ["firefox.ext.*"] }))?;
+    let _sub_ack = read_one(&mut stream)?;
+    write_one(&mut stream, request)?;
+    let ack = read_one(&mut stream)?;
+    let delivered = ack.get("delivered").and_then(|v| v.as_u64()).unwrap_or(0);
+    if delivered == 0 {
+        return Ok((ack, None));
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        match read_one(&mut stream) {
+            Ok(frame) => {
+                if frame.get("type").and_then(|v| v.as_str()) == Some("event") {
+                    let payload = frame.get("payload").unwrap_or(&serde_json::Value::Null);
+                    if payload.get("request_id").and_then(|v| v.as_str()) == Some(request_id) {
+                        return Ok((ack, Some(payload.clone())));
+                    }
+                }
+            }
+            Err(_) => break,
         }
     }
-    std::path::PathBuf::from("/run/user/1000/hagibis/firefox_bridge.sock")
+    Ok((ack, None))
 }
 
 fn browser_unix_ipc_roundtrip(

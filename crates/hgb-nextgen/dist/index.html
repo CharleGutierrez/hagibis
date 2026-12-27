@@ -1388,7 +1388,7 @@
                     </div>
                     <div style="display:flex; justify-content:space-between; align-items:center; font-size:11px;">
                         <label style="display:flex; align-items:center; gap:5px; color:#a1a1aa; cursor:pointer;" title="Auto-run tests when file is saved (Continuous TDD Loop)">
-                            <input type="checkbox" id="test-tdd-watch-toggle" onchange="toggleTddWatch(this.checked)">
+                            <input type="checkbox" id="test-tdd-watch-toggle" aria-label="Toggle TDD watch mode" onchange="toggleTddWatch(this.checked)">
                             <span>TDD Watch Loop</span>
                         </label>
                         <div id="test-metrics-bar" style="color:#71717a; font-size:10px;">
@@ -1525,12 +1525,12 @@
                             <option value="Disabled">Disabled</option>
                         </select>
                         <div style="display:grid; grid-template-columns:1fr 1fr; gap:4px; margin-bottom:6px; font-size:11px;">
-                            <label><input type="checkbox" id="ebpf-deny-imds" checked> Deny IMDS SSRF</label>
-                            <label><input type="checkbox" id="ebpf-deny-ptrace" checked> Deny ptrace</label>
-                            <label><input type="checkbox" id="ebpf-deny-mounts" checked> Deny priv mounts</label>
-                            <label><input type="checkbox" id="ebpf-deny-kmod" checked> Deny kernel mod</label>
-                            <label><input type="checkbox" id="ebpf-audit-exec" checked> Audit exec</label>
-                            <label><input type="checkbox" id="ebpf-dyn-map-only"> Dynamic map only</label>
+                            <label><input type="checkbox" id="ebpf-deny-imds" aria-label="Deny IMDS SSRF" checked> Deny IMDS SSRF</label>
+                            <label><input type="checkbox" id="ebpf-deny-ptrace" aria-label="Deny ptrace" checked> Deny ptrace</label>
+                            <label><input type="checkbox" id="ebpf-deny-mounts" aria-label="Deny privileged mounts" checked> Deny priv mounts</label>
+                            <label><input type="checkbox" id="ebpf-deny-kmod" aria-label="Deny kernel modules" checked> Deny kernel mod</label>
+                            <label><input type="checkbox" id="ebpf-audit-exec" aria-label="Audit exec syscalls" checked> Audit exec</label>
+                            <label><input type="checkbox" id="ebpf-dyn-map-only" aria-label="Dynamic map only"> Dynamic map only</label>
                         </div>
                         <input type="text" id="ebpf-allowed-syscalls" placeholder="Allowed syscalls (comma-sep nr)" style="width:100%; background:#09090b; border:1px solid #3f3f46; color:#f4f4f5; padding:4px 6px; border-radius:4px; font-size:10px; margin-bottom:6px;">
                         <div style="display:flex; gap:4px; margin-bottom:4px;">
@@ -1713,7 +1713,7 @@
                     <!-- Autonomous Self-Healing Agent Options -->
                     <div style="display:flex; align-items:center; gap:12px; margin-bottom:12px; background:#18181b; padding:8px 12px; border-radius:6px; border:1px solid #27272a;">
                         <label style="display:flex; align-items:center; gap:6px; font-size:12px; cursor:pointer;">
-                            <input type="checkbox" id="composer-agent-mode" checked>
+                            <input type="checkbox" id="composer-agent-mode" aria-label="Toggle composer agent mode" checked>
                             <strong>Autonomous Self-Healing Agent Loop (Landlock LSM)</strong>
                         </label>
                         <div style="display:flex; align-items:center; gap:6px; margin-left:auto; font-size:11px;">
@@ -1753,7 +1753,7 @@
                             <button class="btn btn-sm preview-btn-active" id="preset-full" onclick="setPreviewViewport('100%')" title="Full Responsive (100%)"><i class="fa fa-expand"></i> 100%</button>
                         </div>
                         <label style="display:flex; align-items:center; gap:4px; font-size:10px; color:#a1a1aa; cursor:pointer;" title="Auto-reload preview whenever workspace files are saved">
-                            <input type="checkbox" id="preview-auto-reload-toggle" checked>
+                            <input type="checkbox" id="preview-auto-reload-toggle" aria-label="Toggle preview auto reload" checked>
                             <span>Live Reload</span>
                         </label>
                         <button class="btn btn-sm" onclick="openPreviewExternal()" title="Open URL in External Browser"><i class="fa fa-arrow-up-right-from-square"></i></button>
@@ -1851,7 +1851,7 @@
                             <div class="cockpit-card-title">
                                 <span>3D Cognition Mesh, MicroVMs, Hot-WASM, PBFT, Shards &amp; Tiers</span>
                                 <div style="display:flex; gap:6px; align-items:center;">
-                                    <label style="font-size:10px; color:#94a3b8; display:flex; align-items:center; gap:3px;"><input type="checkbox" id="cockpit-auto-orbit-cb" onchange="toggleCockpitAutoOrbit()"> Auto-Orbit</label>
+                                    <label style="font-size:10px; color:#94a3b8; display:flex; align-items:center; gap:3px;"><input type="checkbox" id="cockpit-auto-orbit-cb" aria-label="Toggle 3D cockpit auto-orbit" onchange="toggleCockpitAutoOrbit()"> Auto-Orbit</label>
                                     <span id="cockpit-route-target" style="color:#38bdf8;">Target: core</span>
                                 </div>
                             </div>
@@ -2053,6 +2053,7 @@
                                     <option value="cognitive_causal_world_model">L13 Cognitive OS: 3-Tier Causal World Model &amp; Belief Decay</option>
                                     <option value="cognitive_system2_mcts_verify">L14 Cognitive OS: System-2 MCTS Speculative Search &amp; Formal Verify</option>
                                     <option value="cognitive_metacognition_alignment">L15 Cognitive OS: Metacognitive Council, Safe Onboarding &amp; Kill-Switch</option>
+                                    <option value="firefox_zero_gap_symbiosis">L16 Firefox Symbiosis: BiDi/Marionette/MV3 Zero-Gap Bridge &amp; HMR</option>
                                 </select>
                                 <button type="button" id="cockpit-proc-play-btn" class="btn btn-sm btn-primary" onclick="cockpitPlayAnimatedProcess()"><i class="fa fa-play"></i> Animate</button>
                                 <button type="button" id="cockpit-proc-step-btn" class="btn btn-sm" onclick="cockpitStepAnimatedProcess()"><i class="fa fa-forward-step"></i> Step</button>
@@ -2226,7 +2227,7 @@
                     <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:11px;">
                         <button type="button" class="btn btn-primary" style="padding:2px 8px; font-size:10px;" onclick="refreshOtelCorrelatedTraces()"><i class="fa fa-rotate-right"></i> Sync OTel + HW</button>
                         <button type="button" class="btn" style="padding:2px 8px; font-size:10px; background:#2e1065; border-color:#7c3aed; color:#ddd6fe;" onclick="runIdeAutonomousRca(false)"><i class="fa fa-microscope"></i> Run Autonomous RCA</button>
-                        <label style="display:flex; align-items:center; gap:4px; color:#cbd5e1;"><input type="checkbox" id="otel-errors-only" onchange="refreshOtelCorrelatedTraces()"> Errors Only</label>
+                        <label style="display:flex; align-items:center; gap:4px; color:#cbd5e1;"><input type="checkbox" id="otel-errors-only" aria-label="Show OTel errors only" onchange="refreshOtelCorrelatedTraces()"> Errors Only</label>
                         <input type="text" id="otel-span-filter" placeholder="Filter span (mcp, rollback, ebpf...)" onkeydown="if(event.key==='Enter') refreshOtelCorrelatedTraces()" style="background:#09090b; border:1px solid #3f3f46; color:#f4f4f5; padding:2px 8px; border-radius:4px; font-size:11px; width:190px;">
                         <span id="otel-hw-correlation-bar" style="margin-left:auto; color:#38bdf8; font-family:monospace; font-size:10px;">CPU: --°C | PSI: --% | Deleted Libs: 0</span>
                     </div>
@@ -2264,11 +2265,11 @@
                 <!-- Phase 7A: Autonomous Agentic Tool-Use Loop Controls -->
                 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px; font-size:11px;">
                     <label style="display:flex; align-items:center; gap:5px; cursor:pointer; color:#38bdf8;" title="Devin / Claude Code Autonomous Tool Execution Loop">
-                        <input type="checkbox" id="agent-loop-mode" style="cursor:pointer;">
+                        <input type="checkbox" id="agent-loop-mode" aria-label="Toggle agent loop mode" style="cursor:pointer;">
                         <i class="fa fa-robot"></i> <strong>Devin Autonomous Mode</strong>
                     </label>
                     <label style="display:flex; align-items:center; gap:4px; cursor:pointer; color:#a1a1aa; font-size:10px;" title="Auto-Approve safe tools without asking">
-                        <input type="checkbox" id="agent-auto-approve" onchange="syncAgentAutoApprove(this.checked)">
+                        <input type="checkbox" id="agent-auto-approve" aria-label="Toggle agent auto-approve" onchange="syncAgentAutoApprove(this.checked)">
                         <span>Auto-Approve</span>
                     </label>
                 </div>
@@ -5398,6 +5399,8 @@
                 chat_model: currentCloudSettings?.chat_model || null,
                 composer_model: currentCloudSettings?.composer_model || null,
                 rca_model: currentCloudSettings?.rca_model || null,
+                thermal_pause_c: typeof currentCloudSettings?.thermal_pause_c === 'number' ? currentCloudSettings.thermal_pause_c : 78.0,
+                max_daily_cost_usd: typeof currentCloudSettings?.max_daily_cost_usd === 'number' ? currentCloudSettings.max_daily_cost_usd : 5.0,
                 anthropic_api_key: document.getElementById('cfg-anthropic-key')?.value.trim() || null,
                 anthropic_base_url: document.getElementById('cfg-anthropic-url')?.value.trim() || null,
                 openai_api_key: document.getElementById('cfg-openai-key')?.value.trim() || null,
@@ -11393,6 +11396,17 @@ sim_out = execute_scenario(scenario_name)
                     { name: 'BLAKE3 Audit Seal', desc: 'Append hash-chained record with live kill-switch readiness', control: null },
                 ],
             },
+            firefox_zero_gap_symbiosis: {
+                tierLabel: 'L16 Firefox Symbiosis',
+                tierStyle: { bg: '#0c4a6e', fg: '#bae6fd' },
+                stages: [
+                    { name: 'Native Host IPC', desc: 'Verify AF_UNIX LocalIpcBus & hgb-firefox-bridge.service', control: null },
+                    { name: 'MV3 MAIN Hook', desc: 'Confirm page_hook.js fetch/XHR/WS/error telemetry bridge', control: null },
+                    { name: 'Semantic DOM', desc: 'Extract viewport DOM & Shadow/iframe nodes on demand', control: null },
+                    { name: 'HMR State Sync', desc: 'Hot-swap CSS/JS while preserving cookies & form state', control: null },
+                    { name: 'Self-Heal Gate', desc: 'PathJail + SovereignAlignmentGate verified patch loop', control: null },
+                ],
+            },
         };
 
         const processAnimatorState = {
@@ -11422,13 +11436,17 @@ sim_out = execute_scenario(scenario_name)
             stages.forEach((st, idx) => {
                 const x = startX + idx * (boxW + gap);
                 const isFailed = idx === processAnimatorState.failedStage;
-                const isDone = !isFailed && idx < processAnimatorState.step;
-                const isCur = !isFailed && idx === processAnimatorState.step;
+                const isComplete = Boolean(processAnimatorState.completed) && idx === stages.length - 1;
+                const isDone = !isFailed && (idx < processAnimatorState.step || isComplete);
+                const isCur = !isFailed && !isComplete && idx === processAnimatorState.step;
                 if (idx > 0) {
                     const prevX = startX + (idx - 1) * (boxW + gap) + boxW;
                     const edgeCol = isFailed ? '#ef4444' : ((isDone || isCur) ? '#38bdf8' : '#334155');
+                    const animEl = isCur && !reducedMotion
+                        ? '<animate attributeName="stroke-dashoffset" from="14" to="0" dur="0.7s" repeatCount="indefinite" />'
+                        : '';
                     const dash = isCur && !reducedMotion ? ' stroke-dasharray="4 3"' : '';
-                    parts.push(`<line x1="${prevX}" y1="48" x2="${x}" y2="48" stroke="${edgeCol}" stroke-width="${(isCur || isFailed) ? 3 : 2}"${dash} />`);
+                    parts.push(`<line x1="${prevX}" y1="48" x2="${x}" y2="48" stroke="${edgeCol}" stroke-width="${(isCur || isFailed) ? 3 : 2}"${dash}>${animEl}</line>`);
                 }
                 const fill = isFailed ? '#7f1d1d' : (isCur ? '#0c4a6e' : (isDone ? '#064e3b' : '#18181b'));
                 const stroke = isFailed ? '#ef4444' : (isCur ? '#38bdf8' : (isDone ? '#10b981' : '#3f3f46'));
@@ -11466,6 +11484,7 @@ sim_out = execute_scenario(scenario_name)
             }
             processAnimatorState.step = -1;
             processAnimatorState.failedStage = -1;
+            processAnimatorState.completed = false;
             const playBtn = document.getElementById('cockpit-proc-play-btn');
             if (playBtn) playBtn.innerHTML = '<i class="fa fa-play"></i> Animate';
             cockpitRenderProcessPipelineSvg();
@@ -11482,16 +11501,22 @@ sim_out = execute_scenario(scenario_name)
                 return false;
             }
             processAnimatorState.failedStage = -1;
+            processAnimatorState.completed = false;
             processAnimatorState.step += 1;
             cockpitRenderProcessPipelineSvg();
             const stage = stages[processAnimatorState.step];
             appendCockpitLog(`[ANIM:${spec.tierLabel}] Stage ${processAnimatorState.step + 1}/${stages.length}: ${stage.name} - ${stage.desc}`, '#38bdf8');
-            const cogLayerMatch = (spec.tierLabel || '').match(/^(L1[2-5])\b/);
+            const cogLayerMatch = (spec.tierLabel || '').match(/^(L1[2-6])\b/);
             if (cogLayerMatch) {
                 try {
                     const receipt = await apiInvoke('cognitive_pipeline_step', { layer: cogLayerMatch[1] });
                     if (receipt && receipt.summary) {
-                        appendCockpitLog(`[RECEIPT:${cogLayerMatch[1]}] ${receipt.summary}`, '#4ade80');
+                        const ok = receipt.ok !== false && receipt.passed !== false;
+                        appendCockpitLog(`[RECEIPT:${cogLayerMatch[1]}] ${receipt.summary}`, ok ? '#4ade80' : '#f59e0b');
+                        if (!ok && processAnimatorState.step + 1 >= stages.length) {
+                            processAnimatorState.failedStage = processAnimatorState.step;
+                            cockpitRenderProcessPipelineSvg();
+                        }
                     }
                 } catch (_cogErr) {
                     appendCockpitLog(`[RECEIPT:${cogLayerMatch[1]}] offline fallback (no live receipt)`, '#94a3b8');
@@ -11509,6 +11534,10 @@ sim_out = execute_scenario(scenario_name)
                     if (playBtn) playBtn.innerHTML = '<i class="fa fa-play"></i> Animate';
                     return false;
                 }
+            }
+            if (processAnimatorState.step + 1 >= stages.length) {
+                processAnimatorState.completed = true;
+                cockpitRenderProcessPipelineSvg();
             }
             return myRunId === (processAnimatorState.runId || 0) && processAnimatorState.step + 1 < stages.length;
         }
@@ -12391,13 +12420,22 @@ sim_out = execute_scenario(scenario_name)
             const outEl = document.getElementById('ff-bridge-result');
             try {
                 const res = await apiInvoke('browser_bridge_command', { command: cmd });
-                if (outEl) outEl.textContent = `Dispatched '${res.topic || cmd}' | delivered=${res.delivered || 0}`;
+                if (outEl) {
+                    if (res && res.reply) {
+                        outEl.textContent = JSON.stringify(res.reply, null, 2).slice(0, 600);
+                    } else {
+                        outEl.textContent = `Dispatched '${res.topic || cmd}' | delivered=${res.delivered || 0}`;
+                    }
+                }
             } catch (e) {
                 if (outEl) outEl.textContent = `Command '${cmd}' failed: ` + (e.message || e);
             }
         }
 
         pollServerHealth();
+        if (typeof refreshBrowserBridgeStatus === 'function') {
+            refreshBrowserBridgeStatus();
+        }
         setInterval(() => {
             if (!document.hidden) pollServerHealth();
         }, 20000);

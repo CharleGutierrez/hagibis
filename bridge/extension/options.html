@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Hagibis Firefox Bridge — Options</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body class="options-body">
+  <div class="header" style="border-radius:8px; margin-bottom:14px; border:1px solid var(--border);">
+    <div class="brand">
+      <img src="icons/hagibis.svg" alt="Hagibis">
+      <div>
+        <div class="brand-title">Hagibis AI — Firefox Bridge Options</div>
+        <div class="brand-sub">Native Messaging Host: hagibis_firefox_bridge • v0.3.0</div>
+      </div>
+    </div>
+    <span class="badge warn" id="opt-badge">CHECKING</span>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Connection &amp; Web IDE (Loopback Only)</div>
+    <div class="row">
+      <label for="opt-ide-url" style="min-width:150px;">Hagibis Web IDE URL</label>
+      <input type="text" id="opt-ide-url" value="http://127.0.0.1:4173">
+    </div>
+    <div class="row">
+      <label for="opt-ide-token" style="min-width:150px;">Web IDE Bearer Token</label>
+      <input type="password" id="opt-ide-token" placeholder="Optional loopback-only token">
+    </div>
+    <div class="muted" style="margin-bottom:6px;">Security invariant: Bearer tokens are only sent to http://127.0.0.1, localhost, or [::1].</div>
+    <div class="toggle-line">
+      <span>Enable HMR Hot-Reload &amp; State Preservation</span>
+      <input type="checkbox" id="opt-hmr" checked>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Telemetry Streams</div>
+    <div class="toggle-line"><span>DOM Mutations &amp; Semantic Previews</span><input type="checkbox" id="opt-dom" checked></div>
+    <div class="toggle-line"><span>WebSocket Frame Inspector</span><input type="checkbox" id="opt-ws" checked></div>
+    <div class="toggle-line"><span>Layout Thrash (CLS / Jank)</span><input type="checkbox" id="opt-layout" checked></div>
+    <div class="toggle-line"><span>AJAX / Fetch Activity &amp; Mocks</span><input type="checkbox" id="opt-ajax" checked></div>
+    <div class="toggle-line"><span>WebNavigation Lifecycle</span><input type="checkbox" id="opt-webnav" checked></div>
+    <div class="toggle-line"><span>Tab Lifecycle Events</span><input type="checkbox" id="opt-tabs" checked></div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Per-Domain Persistent Auto-Rules</div>
+    <div class="row">
+      <input type="text" id="opt-rule-host" placeholder="Host (e.g. 127.0.0.1 or app.local)">
+      <input type="text" id="opt-rule-mock-url" placeholder="Optional mock URL pattern">
+      <input type="number" id="opt-rule-mock-status" value="200" style="width:74px;">
+    </div>
+    <textarea id="opt-rule-css" placeholder="Optional CSS injected automatically on matching host"></textarea>
+    <textarea id="opt-rule-mock-body" placeholder='Optional mock JSON body e.g. {"mock":true}' style="margin-top:6px;"></textarea>
+    <div class="row" style="margin-top:6px;">
+      <button type="button" class="btn" id="opt-rule-add">Add Rule</button>
+    </div>
+    <div id="opt-rules-list" class="muted" style="margin-top:8px;">No per-domain rules configured.</div>
+  </div>
+
+  <div class="card">
+    <div class="inline-actions">
+      <button type="button" class="btn primary" id="opt-save">Save Settings</button>
+      <button type="button" class="btn" id="opt-test">Test Native Connection</button>
+      <span class="muted" id="opt-feedback"></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Omnibox &amp; DevTools Quick Reference</div>
+    <pre class="output" style="margin:0;">Address bar (keyword: hgb):
+  hgb ping        Ping Native Messaging host
+  hgb ide         Open Hagibis Web IDE
+  hgb dom         Extract semantic viewport DOM
+  hgb md          Extract Markdown / tables / A11y
+  hgb pick        Activate visual element picker
+  hgb shot        Capture visible tab screenshot
+  hgb ask &lt;text&gt;  Ask Hagibis AI about active tab
+
+DevTools: Press F12 -> open the "Hagibis AI" tab.</pre>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Local Setup Diagnostics</div>
+    <pre class="output" id="opt-diag" style="margin:0;">Run:
+python3 bridge/install_firefox_bridge.py
+systemctl --user status hgb-firefox-bridge.service
+hgb browser status --json</pre>
+  </div>
+
+  <script src="options.js"></script>
+</body>
+</html>

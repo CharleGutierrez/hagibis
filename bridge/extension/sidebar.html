@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Hagibis Symbiosis Sidebar</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body class="sidebar-body">
+  <div class="card">
+    <div class="card-title">
+      <span>Hagibis Symbiosis</span>
+      <span class="badge warn" id="sb-badge">CHECKING</span>
+    </div>
+    <div class="muted" id="sb-stats">PID -- • RTT -- • Queue 0</div>
+    <div class="inline-actions" style="margin-top:8px;">
+      <button type="button" class="btn primary" id="sb-send-ctx">Send Page</button>
+      <button type="button" class="btn" id="sb-semantic">Semantic DOM</button>
+      <button type="button" class="btn" id="sb-intel">MD/Tables</button>
+      <button type="button" class="btn" id="sb-pick">Pick</button>
+      <button type="button" class="btn" id="sb-shot">Shot</button>
+      <button type="button" class="btn" id="sb-macro">Rec Macro</button>
+      <button type="button" class="btn" id="sb-export">Export State</button>
+      <button type="button" class="btn" id="sb-ping">Ping</button>
+      <button type="button" class="btn" id="sb-copy">Copy</button>
+    </div>
+    <img id="sb-shot-preview" class="shot-preview" alt="Tab screenshot">
+  </div>
+
+  <div class="card">
+    <div class="card-title">
+      <span>AI Model Switcher</span>
+      <span class="badge" id="sb-model-badge">--</span>
+    </div>
+    <div class="row">
+      <select id="sb-model-select" aria-label="Select AI Model">
+        <option value="">Load models…</option>
+      </select>
+      <button type="button" class="btn" id="sb-model-load">Load</button>
+      <button type="button" class="btn primary" id="sb-model-use">Use</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Ask Hagibis AI</div>
+    <div class="row">
+      <input type="text" id="sb-prompt" placeholder="Ask about this tab...">
+      <button type="button" class="btn primary" id="sb-ask">Ask</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">
+      <span>Telemetry Stream</span>
+      <button type="button" class="btn danger" id="sb-clear">Clear</button>
+    </div>
+    <div class="inline-actions" style="margin-bottom:8px;">
+      <button type="button" class="btn active-filter" data-filter="all">All</button>
+      <button type="button" class="btn" data-filter="error">Errors</button>
+      <button type="button" class="btn" data-filter="network">Network</button>
+      <button type="button" class="btn" data-filter="dom">DOM</button>
+      <button type="button" class="btn" data-filter="tab">Tabs</button>
+    </div>
+    <div class="event-list" id="sb-events" style="max-height:320px;"></div>
+  </div>
+
+  <pre class="output" id="sb-output">Sidebar live. Auto-polling every 2s.</pre>
+  <script src="sidebar.js"></script>
+</body>
+</html>

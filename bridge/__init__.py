@@ -50,7 +50,14 @@ def resolve_posix_runtime_dir() -> Path:
     candidates = []
     xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
     if xdg:
-        candidates.append(Path(xdg) / "hagibis")
+        xdg_path = Path(xdg)
+        # Snap Firefox confines XDG_RUNTIME_DIR under /run/user/<uid>/snap.firefox;
+        # prefer the shared host /run/user/<uid>/hagibis socket dir when present.
+        if "snap." in xdg_path.name:
+            candidates.append(Path(f"/run/user/{uid}/hagibis"))
+        candidates.append(xdg_path / "hagibis")
+    else:
+        candidates.append(Path(f"/run/user/{uid}/hagibis"))
     candidates.append(Path(f"/tmp/hagibis-firefox-bridge-{uid}"))
 
     for cand in candidates:

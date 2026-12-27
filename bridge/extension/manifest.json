@@ -1,13 +1,18 @@
 {
   "manifest_version": 3,
-  "name": "Hagibis Firefox Local Bridge",
-  "version": "0.1.0",
-  "description": "Local-only DOM mutation, runtime error, network telemetry, state-sync, and CSS/DOM HMR bridge for Hagibis.",
+  "name": "Hagibis AI — Firefox Zero-Gap Bridge",
+  "version": "0.3.1",
+  "description": "Local-only zero-gap bridge uniting Hagibis AI with Firefox: Semantic DOM, Shadow DOM/iframe query, scripting, synthetic events, network mocks, session state sync, HMR, sidebar & telemetry.",
   "browser_specific_settings": {
     "gecko": {
       "id": "hagibis-bridge@local.hagibis",
       "strict_min_version": "128.0"
     }
+  },
+  "icons": {
+    "48": "icons/icon-48.png",
+    "96": "icons/hagibis.svg",
+    "128": "icons/icon-128.png"
   },
   "permissions": [
     "activeTab",
@@ -18,6 +23,10 @@
     "cookies",
     "storage",
     "alarms",
+    "contextMenus",
+    "downloads",
+    "bookmarks",
+    "clipboardWrite",
     "nativeMessaging"
   ],
   "host_permissions": [
@@ -30,7 +39,52 @@
   "background": {
     "scripts": ["background.js"]
   },
+  "action": {
+    "default_title": "Hagibis Firefox Bridge",
+    "default_icon": {
+      "48": "icons/icon-48.png",
+      "96": "icons/hagibis.svg"
+    },
+    "default_popup": "popup.html"
+  },
+  "sidebar_action": {
+    "default_title": "Hagibis Symbiosis",
+    "default_icon": {
+      "48": "icons/icon-48.png",
+      "96": "icons/hagibis.svg"
+    },
+    "default_panel": "sidebar.html"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "devtools_page": "devtools.html",
+  "omnibox": {
+    "keyword": "hgb"
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+H"
+      },
+      "description": "Open Hagibis Bridge Popup"
+    },
+    "_execute_sidebar_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+B"
+      },
+      "description": "Toggle Hagibis Symbiosis Sidebar"
+    }
+  },
   "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["page_hook.js"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    },
     {
       "matches": ["http://*/*", "https://*/*"],
       "js": ["content_bridge.js"],

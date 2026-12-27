@@ -272,6 +272,9 @@ pub struct CloudSettings {
     pub thermal_pause_c: f32,
     #[serde(default = "default_max_daily_cost_usd")]
     pub max_daily_cost_usd: f64,
+    /// When true, strictly blocks cloud dispatch and thermal cloud offloading (airgapped local mode).
+    #[serde(default)]
+    pub local_only: bool,
 }
 
 fn default_thermal_pause_c() -> f32 { 78.0 }
@@ -332,6 +335,7 @@ impl Default for CloudSettings {
             rca_model: None,
             thermal_pause_c: default_thermal_pause_c(),
             max_daily_cost_usd: default_max_daily_cost_usd(),
+            local_only: false,
         }
     }
 }
@@ -392,6 +396,8 @@ pub struct CloudSettingsMasked {
     pub thermal_pause_c: f32,
     #[serde(default = "default_max_daily_cost_usd")]
     pub max_daily_cost_usd: f64,
+    #[serde(default)]
+    pub local_only: bool,
 }
 
 fn mask_key(key: Option<&String>) -> Option<String> {
@@ -448,6 +454,35 @@ fn sanitize_http_error(err: &str) -> String {
         return format!("{}&key=[REDACTED]{}", &err[..idx], &rest[end..]);
     }
     err.to_string()
+}
+
+/// Detects high-confidence secrets/credentials in user messages before dispatching to any cloud API.
+pub fn detect_cloud_privacy_violation(messages: &[ChatMessageItem]) -> Option<&'static str> {
+    for m in messages {
+        if m.role == "assistant" {
+            continue;
+        }
+        let s = m.content.as_str();
+        if s.contains("-----BEGIN ") && s.contains("PRIVATE KEY-----") {
+            return Some("pem_private_key");
+        }
+        if s.contains("sk-ant-") || s.contains("sk-proj-") {
+            return Some("llm_api_key");
+        }
+        if s.contains("ghp_") || s.contains("github_pat_") {
+            return Some("github_pat");
+        }
+        if s.contains("sk_live_") {
+            return Some("stripe_live_key");
+        }
+        if let Some(idx) = s.find("AKIA") {
+            let tail = &s[idx + 4..];
+            if tail.len() >= 16 && tail.bytes().take(16).all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
+                return Some("aws_access_key");
+            }
+        }
+    }
+    None
 }
 
 impl CloudSettings {
@@ -627,6 +662,7 @@ impl CloudSettings {
             rca_model: self.rca_model.clone(),
             thermal_pause_c: self.thermal_pause_c,
             max_daily_cost_usd: self.max_daily_cost_usd,
+            local_only: self.local_only,
         }
     }
 
@@ -663,13 +699,18 @@ impl CloudSettings {
                 || p == "in-process-gguf"
                 || p.contains(':')
         };
-        let is_local_ctx = matches!(
+        let explicit_local_provider = matches!(
             self.active_provider.as_str(),
             "ollama" | "local_openai" | "in-process" | "in-process-gguf" | "llamacpp" | "lmstudio" | "vllm" | "sglang"
-        ) || (self.active_provider == "auto" && is_local_pick);
+        );
+        let is_local_ctx = explicit_local_provider || (self.active_provider == "auto" && is_local_pick);
 
         if thermal_hot && is_local_ctx {
-            // Under thermal/PSI pressure, prefer any configured cloud frontier API before clamping local
+            // Never silently offload an explicit local provider or local_only session to cloud APIs.
+            if self.local_only || explicit_local_provider {
+                return ("qwen2.5:0.5b".to_string(), "thermal_lightweight_clamp");
+            }
+            // Under thermal/PSI pressure in auto mode, prefer any configured cloud frontier API before clamping local
             let has_key = |k: &Option<String>| k.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
             if has_key(&self.gemini_api_key) {
                 return ("gemini-2.5-flash".to_string(), "thermal_cloud_offload_gemini");
@@ -709,8 +750,10 @@ impl CloudSettings {
         }
         let url = if trimmed_base.ends_with("/chat/completions") {
             trimmed_base.to_string()
-        } else {
+        } else if trimmed_base.ends_with("/v1") || trimmed_base.ends_with("/openai/v1") {
             format!("{}/chat/completions", trimmed_base)
+        } else {
+            format!("{}/v1/chat/completions", trimmed_base)
         };
 
         let mut msgs_json = Vec::new();
@@ -729,6 +772,14 @@ impl CloudSettings {
             rest.split_once('/').map(|(_, id)| id).unwrap_or(rest)
         } else {
             raw_model
+        };
+        let stripped_model = if stripped_model.is_empty()
+            || stripped_model.eq_ignore_ascii_case("default")
+            || stripped_model.eq_ignore_ascii_case("auto")
+        {
+            "local-model"
+        } else {
+            stripped_model
         };
         let sm_lower = stripped_model.to_ascii_lowercase();
         let omit_temp = sm_lower.starts_with("o1")
@@ -881,6 +932,18 @@ impl CloudSettings {
             "ollama" | "local_openai" | "in-process" | "llamacpp" | "lmstudio" | "vllm" | "sglang"
         );
         if !is_local_provider {
+            if self.local_only {
+                return Err(format!(
+                    "Blocked cloud dispatch to '{}': local_only privacy mode is enabled. Switch to a local provider (e.g. ollama) or disable local_only.",
+                    provider
+                ));
+            }
+            if let Some(kind) = detect_cloud_privacy_violation(messages) {
+                return Err(format!(
+                    "Blocked cloud dispatch: sensitive credential ({}) detected in prompt. Switch to local Ollama mode or redact before sending to cloud.",
+                    kind
+                ));
+            }
             check_daily_cost_budget(self.max_daily_cost_usd)?;
         }
         let ml = effective.active_model.to_ascii_lowercase();
@@ -1446,6 +1509,51 @@ mod tests {
         );
         assert!(validate_http_base_url("file:///etc/passwd", "Test").is_err());
         assert!(validate_http_base_url("https://api.example.com/", "Test").is_ok());
+    }
+
+    #[test]
+    fn test_explicit_local_never_offloads_to_cloud_when_hot() {
+        let mut s = CloudSettings::default();
+        s.active_provider = "ollama".to_string();
+        s.active_model = "qwen2.5-coder:1.5b".to_string();
+        s.gemini_api_key = Some("AIzaSyFakeKeyForTest1234567890".to_string());
+        s.thermal_pause_c = 70.0;
+        let (model, reason) = s.resolve_role_model("chat", 82.0, 0.0);
+        assert_eq!(model, "qwen2.5:0.5b");
+        assert_eq!(reason, "thermal_lightweight_clamp");
+
+        s.active_provider = "auto".to_string();
+        s.local_only = true;
+        let (model2, reason2) = s.resolve_role_model("chat", 82.0, 0.0);
+        assert_eq!(model2, "qwen2.5:0.5b");
+        assert_eq!(reason2, "thermal_lightweight_clamp");
+    }
+
+    #[test]
+    fn test_detect_cloud_privacy_violation() {
+        let pem = vec![ChatMessageItem {
+            role: "user".to_string(),
+            content: "Here is my key:\n-----BEGIN RSA PRIVATE KEY-----\nMII...".to_string(),
+        }];
+        assert_eq!(detect_cloud_privacy_violation(&pem), Some("pem_private_key"));
+
+        let aws = vec![ChatMessageItem {
+            role: "user".to_string(),
+            content: "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE".to_string(),
+        }];
+        assert_eq!(detect_cloud_privacy_violation(&aws), Some("aws_access_key"));
+
+        let pat = vec![ChatMessageItem {
+            role: "user".to_string(),
+            content: "token ghp_abcdefghijklmnopqrstuvwxyz1234".to_string(),
+        }];
+        assert_eq!(detect_cloud_privacy_violation(&pat), Some("github_pat"));
+
+        let clean = vec![ChatMessageItem {
+            role: "user".to_string(),
+            content: "Write a Rust function to reverse a linked list.".to_string(),
+        }];
+        assert_eq!(detect_cloud_privacy_violation(&clean), None);
     }
 
     #[test]

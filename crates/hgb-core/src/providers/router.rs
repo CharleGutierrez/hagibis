@@ -53,26 +53,59 @@ impl HgbProvider for SharedProviderRouter {
         let (provider_key, _) = crate::model_catalog::classify_model_provider(&model_name);
 
         // 1. Ollama & Local models — strictly fail closed instead of leaking local prompts to cloud
+        let is_local_openai_compat = matches!(
+            provider_key,
+            "local-server" | "local_openai" | "llamacpp" | "lmstudio" | "vllm" | "sglang"
+        );
         let is_explicit_local = model_name != "auto"
-            && (matches!(
-                provider_key,
-                "ollama" | "in-process" | "gguf" | "local-server" | "local_openai" | "llamacpp" | "lmstudio" | "vllm" | "sglang"
-            ) || model_name.starts_with("ollama/")
+            && (is_local_openai_compat
+                || matches!(provider_key, "ollama" | "in-process" | "gguf")
+                || model_name.starts_with("ollama/")
                 || model_name.starts_with("local/")
                 || model_name.starts_with("gguf/")
                 || model_name == "in-process-gguf");
         if is_explicit_local {
-            if !OllamaProvider::is_available() {
-                return Err(HgbError::Provider(format!(
-                    "Local model '{}' requested, but local Ollama runtime is offline. Refusing silent failover to cloud provider (privacy airgap).",
-                    model_name
-                )));
-            }
             let actual_model = model_name
                 .strip_prefix("ollama/")
                 .or_else(|| model_name.strip_prefix("gguf/"))
                 .or_else(|| model_name.strip_prefix("local/"))
                 .unwrap_or(&model_name);
+            if is_local_openai_compat {
+                let lower = model_name.to_ascii_lowercase();
+                let base = if lower.starts_with("local/lm-studio/") || provider_key == "lmstudio" {
+                    "http://127.0.0.1:1234/v1/chat/completions"
+                } else if lower.starts_with("local/vllm/") || provider_key == "vllm" {
+                    "http://127.0.0.1:8000/v1/chat/completions"
+                } else if lower.starts_with("local/sglang/") || provider_key == "sglang" {
+                    "http://127.0.0.1:30000/v1/chat/completions"
+                } else {
+                    "http://127.0.0.1:8080/v1/chat/completions"
+                };
+                let api_key = std::env::var("HGB_LOCAL_OPENAI_API_KEY").unwrap_or_default();
+                let prov = OpenAiCompatibleProvider::new_with_url(
+                    crate::providers::openai_compatible::OpenAiCompatibleFlavor::Custom(provider_key.to_string()),
+                    api_key,
+                    base,
+                    provider_key,
+                );
+                let msgs = vec![
+                    ChatMessage::system("You are an expert AI software engineer in Hagibis."),
+                    ChatMessage::user(prompt),
+                ];
+                let trimmed_local = actual_model
+                    .split_once('/')
+                    .map(|(_, id)| id)
+                    .unwrap_or(actual_model);
+                if let Ok(text) = prov.chat_completion(&msgs, Some(trimmed_local), None, None).await {
+                    return Ok(text);
+                }
+            }
+            if !OllamaProvider::is_available() {
+                return Err(HgbError::Provider(format!(
+                    "Local model '{}' requested, but local runtime is offline. Refusing silent failover to cloud provider (privacy airgap).",
+                    model_name
+                )));
+            }
             let prov = OllamaProvider::new(None, Some(actual_model.to_string()));
             return prov.complete(prompt, Some(actual_model)).await;
         }
@@ -98,6 +131,12 @@ impl HgbProvider for SharedProviderRouter {
             if CodexAuthEngine::is_available() {
                 return CodexAuthEngine::new().chat_completion(&model_name, prompt).await;
             }
+            if model_name != "auto" {
+                return Err(HgbError::Provider(format!(
+                    "Provider '{}' selected for model '{}', but credentials are not configured.",
+                    provider_key, model_name
+                )));
+            }
         }
 
         // 3. Anthropic Claude
@@ -105,6 +144,12 @@ impl HgbProvider for SharedProviderRouter {
             if let Some(anth) = AnthropicProvider::auto_discover() {
                 let msgs = vec![AnthropicMessage::user(prompt)];
                 return anth.messages(&msgs, Some(&model_name), None, None, None).await;
+            }
+            if model_name != "auto" {
+                return Err(HgbError::Provider(format!(
+                    "Provider 'anthropic' selected for model '{}', but ANTHROPIC_API_KEY is not configured.",
+                    model_name
+                )));
             }
         }
 
@@ -125,6 +170,17 @@ impl HgbProvider for SharedProviderRouter {
                 ChatMessage::user(prompt),
             ];
             return prov.chat_completion(&msgs, Some(&model_name), None, None).await;
+        }
+        if model_name != "auto"
+            && matches!(
+                provider_key,
+                "deepseek" | "xai" | "mistral" | "groq" | "nvidia" | "openrouter"
+            )
+        {
+            return Err(HgbError::Provider(format!(
+                "Provider '{}' selected for model '{}', but credentials are not configured.",
+                provider_key, model_name
+            )));
         }
 
         // 5. Gemini Cloud Provider
@@ -155,5 +211,17 @@ mod tests {
 
         assert_eq!(key1, key2);
         assert_ne!(key1, key3);
+    }
+
+    #[tokio::test]
+    async fn test_explicit_cloud_provider_fails_closed_without_key() {
+        if std::env::var("DEEPSEEK_API_KEY").is_ok() || std::env::var("OPENROUTER_API_KEY").is_ok() {
+            return;
+        }
+        let router = SharedProviderRouter::new(None);
+        let res = router.complete("hello", Some("deepseek-chat")).await;
+        assert!(res.is_err());
+        let msg = res.unwrap_err().to_string();
+        assert!(msg.contains("deepseek"), "expected deepseek error, got: {msg}");
     }
 }

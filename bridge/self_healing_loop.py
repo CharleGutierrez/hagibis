@@ -287,10 +287,28 @@ def atomic_write_bytes(target: Path, content: bytes) -> None:
 class ChronoWarpSnapshotStore:
     """Atomic pre-patch snapshot and rollback store."""
 
-    def __init__(self, snapshot_dir: Optional[Path] = None) -> None:
+    def __init__(self, snapshot_dir: Optional[Path] = None, *, max_snapshots: int = 50) -> None:
         self.snapshot_dir = (snapshot_dir or (Path.home() / ".hgb" / "chrono_warp")).resolve()
         self.snapshot_dir.mkdir(parents=True, exist_ok=True)
+        self.max_snapshots = max(1, int(max_snapshots))
         self._snapshots: Dict[str, ChronoWarpSnapshot] = {}
+
+    def _prune_old_snapshots(self) -> None:
+        try:
+            bak_files = sorted(
+                self.snapshot_dir.glob("cw-*.bak"),
+                key=lambda p: p.stat().st_mtime_ns,
+            )
+            excess = len(bak_files) - self.max_snapshots
+            for old in bak_files[:max(0, excess)]:
+                old_id = old.stem
+                self._snapshots.pop(old_id, None)
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+        except OSError:
+            pass
 
     def capture(self, target_path: Path) -> ChronoWarpSnapshot:
         raw = target_path.read_bytes()
@@ -306,6 +324,7 @@ class ChronoWarpSnapshotStore:
             created_at_ms=int(time.time() * 1000),
         )
         self._snapshots[snap_id] = snap
+        self._prune_old_snapshots()
         return snap
 
     def rollback(self, snapshot_id: str) -> bool:
