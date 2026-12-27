@@ -30,7 +30,33 @@ const MAX_RECONNECT_MS = 30000;
 const pendingRequests = new Map();
 const pendingEvents = [];
 const pendingUiPings = new Map();
+const pendingHostRpcs = new Map();
 let uiPingSeq = 0;
+let hostRpcSeq = 0;
+let ruleIdSeq = 0;
+let proxyRuleIdSeq = 0;
+const MAX_NECKO_RULES = 64;
+const MAX_PROXY_RULES = 32;
+const MAX_RESPONSE_FILTER_BYTES = 262144; // 256 KiB cap for 8 GB host safety
+const neckoRules = [];
+const proxyRules = [];
+
+const INTERNAL_KERNEL_COMMANDS = new Set([
+  "firefox_proc_list", "firefox_proc_nice", "firefox_proc_terminate", "firefox_mem_pressure",
+  "net_rule_add", "net_rule_list", "net_rule_clear",
+  "container_list", "container_create", "container_remove", "container_open_tab",
+  "tab_discard", "tab_reload", "tab_duplicate", "tab_pin", "tab_mute", "tab_zoom", "tab_move", "tab_save_pdf",
+  "browsing_data_clear",
+  "history_search", "history_delete_url",
+  "sessions_recent", "sessions_restore",
+  "addon_list", "addon_set_enabled",
+  "privacy_get", "privacy_set",
+  "proxy_rule_add", "proxy_rule_list", "proxy_rule_clear",
+  "dns_resolve",
+  "script_register", "script_list", "script_unregister",
+  "css_insert", "css_remove",
+  "download_start", "download_control",
+]);
 
 const bridgeState = {
   connected: false,
@@ -358,6 +384,11 @@ function connectNativeHost() {
       entry.resolve({ ok: false, error: "native_host_disconnected" });
       pendingUiPings.delete(id);
     }
+    for (const [id, entry] of pendingHostRpcs.entries()) {
+      clearTimeout(entry.timer);
+      entry.resolve({ ok: false, error: "native_host_disconnected" });
+      pendingHostRpcs.delete(id);
+    }
     scheduleReconnect();
   });
 
@@ -391,6 +422,16 @@ function connectNativeHost() {
           host_ts_ms: bridgeState.lastPongMs,
           host_pid: bridgeState.hostPid,
         });
+      }
+      return;
+    }
+    if (msg.type === "host_rpc_result") {
+      const id = msg.request_id;
+      if (id && pendingHostRpcs.has(id)) {
+        const entry = pendingHostRpcs.get(id);
+        clearTimeout(entry.timer);
+        pendingHostRpcs.delete(id);
+        entry.resolve(msg.result || { ok: false, error: "empty_host_rpc_result" });
       }
       return;
     }
@@ -859,6 +900,480 @@ async function handleIpcCommand(topic, payload) {
     });
     return;
   }
+
+  if (INTERNAL_KERNEL_COMMANDS.has(cmd)) {
+    const activeTab = await getActiveTabSafe();
+    const tId = (payload && payload.tab_id !== undefined && payload.tab_id !== null && payload.tab_id !== "")
+      ? Number(payload.tab_id)
+      : (activeTab ? activeTab.id : null);
+    const result = await executeInternalKernelCommand(cmd, payload, activeTab, tId);
+    postNative({
+      type: "kernel_cmd_result",
+      command: cmd,
+      request_id: reqId,
+      result,
+      ts_ms: Date.now(),
+    });
+    return;
+  }
+}
+
+function sendHostRpc(rpcType, params) {
+  return new Promise((resolve) => {
+    if (!nativePort) {
+      connectNativeHost();
+    }
+    if (!nativePort) {
+      resolve({ ok: false, error: "native_host_unavailable" });
+      return;
+    }
+    const reqId = `hrpc-${++hostRpcSeq}-${Date.now()}`;
+    const timer = setTimeout(() => {
+      pendingHostRpcs.delete(reqId);
+      resolve({ ok: false, error: "host_rpc_timeout" });
+    }, 3000);
+    pendingHostRpcs.set(reqId, { resolve, timer });
+    const sent = postNative({ ...(params || {}), type: rpcType, request_id: reqId });
+    if (!sent) {
+      clearTimeout(timer);
+      pendingHostRpcs.delete(reqId);
+      resolve({ ok: false, error: "post_failed" });
+    }
+  });
+}
+
+function matchNeckoRule(url, rule) {
+  if (!rule || !rule.url_pattern) return false;
+  const u = String(url || "");
+  if (rule.is_regex) {
+    try { return new RegExp(rule.url_pattern).test(u); } catch (_) { return false; }
+  }
+  return u.includes(rule.url_pattern);
+}
+
+function applyHeaderMutations(existingHeaders, mutations) {
+  if (!Array.isArray(existingHeaders) || !mutations || typeof mutations !== "object") return existingHeaders;
+  const out = existingHeaders.slice();
+  for (const [k, v] of Object.entries(mutations)) {
+    const lk = String(k).toLowerCase();
+    const idx = out.findIndex((h) => h && String(h.name || "").toLowerCase() === lk);
+    if (v === null || v === undefined || v === "") {
+      if (idx >= 0) out.splice(idx, 1);
+    } else if (idx >= 0) {
+      out[idx] = { name: out[idx].name, value: String(v) };
+    } else {
+      out.push({ name: String(k), value: String(v) });
+    }
+  }
+  return out;
+}
+
+function attachResponseBodyRewrite(requestId, findStr, replaceStr) {
+  if (!browser.webRequest || typeof browser.webRequest.filterResponseData !== "function") return;
+  let filter;
+  try {
+    filter = browser.webRequest.filterResponseData(requestId);
+  } catch (_) {
+    return;
+  }
+  const dec = typeof TextDecoder === "function" ? new TextDecoder("utf-8") : null;
+  const enc = typeof TextEncoder === "function" ? new TextEncoder() : null;
+  if (!dec || !enc) return;
+  let totalBytes = 0;
+  let overflow = false;
+  const chunks = [];
+  filter.ondata = (ev) => {
+    const bytes = new Uint8Array(ev.data);
+    totalBytes += bytes.byteLength;
+    if (overflow || totalBytes > MAX_RESPONSE_FILTER_BYTES) {
+      overflow = true;
+      filter.write(bytes);
+      return;
+    }
+    chunks.push(bytes);
+  };
+  filter.onstop = () => {
+    if (!overflow && chunks.length > 0) {
+      const merged = new Uint8Array(totalBytes);
+      let off = 0;
+      for (const c of chunks) { merged.set(c, off); off += c.byteLength; }
+      const txt = dec.decode(merged);
+      const next = txt.split(findStr).join(replaceStr);
+      filter.write(enc.encode(next));
+    }
+    filter.close();
+  };
+  filter.onerror = () => { try { filter.disconnect(); } catch (_) {} };
+}
+
+function matchProxyRule(urlStr) {
+  if (!proxyRules.length) return null;
+  let host = "";
+  try { host = new URL(String(urlStr || "")).hostname.toLowerCase(); } catch (_) { return null; }
+  for (let i = proxyRules.length - 1; i >= 0; i--) {
+    const r = proxyRules[i];
+    const pat = String(r.host_pattern || "").toLowerCase();
+    if (!pat) continue;
+    if (pat === "*" || host === pat || host.endsWith(`.${pat}`) || host.includes(pat)) {
+      if (r.type === "direct") return { type: "direct" };
+      return { type: r.type || "http", host: r.host, port: Number(r.port || 8080) };
+    }
+  }
+  return null;
+}
+
+async function executeInternalKernelCommand(cmd, p, tab, tabId) {
+  const params = p && typeof p === "object" ? p : {};
+
+  // 1. OS-level Firefox Process Tree & Memory Control (via Native Host /proc)
+  if (cmd === "firefox_proc_list") return sendHostRpc("host_proc_list", {});
+  if (cmd === "firefox_mem_pressure") return sendHostRpc("host_mem_pressure", {});
+  if (cmd === "firefox_proc_nice") {
+    return sendHostRpc("host_proc_nice", { pid: Number(params.pid || 0), nice: Number(params.nice ?? 10) });
+  }
+  if (cmd === "firefox_proc_terminate") {
+    return sendHostRpc("host_proc_terminate", { pid: Number(params.pid || 0), force: Boolean(params.force) });
+  }
+
+  // 2. Necko Request-Level Intercept, Blocking, Headers & filterResponseData
+  if (cmd === "net_rule_add") {
+    const pat = String(params.url_pattern || "").trim();
+    if (!pat) return { ok: false, error: "url_pattern_required" };
+    if (neckoRules.length >= MAX_NECKO_RULES) neckoRules.shift();
+    const rule = {
+      id: `nr-${++ruleIdSeq}`,
+      url_pattern: pat.slice(0, 512),
+      is_regex: Boolean(params.is_regex),
+      block: Boolean(params.block),
+      req_headers: params.req_headers && typeof params.req_headers === "object" ? params.req_headers : null,
+      resp_headers: params.resp_headers && typeof params.resp_headers === "object" ? params.resp_headers : null,
+      rewrite_find: typeof params.rewrite_find === "string" ? params.rewrite_find.slice(0, 512) : "",
+      rewrite_replace: typeof params.rewrite_replace === "string" ? params.rewrite_replace.slice(0, 2048) : "",
+    };
+    neckoRules.push(rule);
+    return { ok: true, rule, count: neckoRules.length };
+  }
+  if (cmd === "net_rule_list") return { ok: true, count: neckoRules.length, rules: neckoRules.slice() };
+  if (cmd === "net_rule_clear") {
+    const cleared = neckoRules.length;
+    neckoRules.length = 0;
+    return { ok: true, cleared };
+  }
+
+  // 3. Multi-Account Sandbox Containers (contextualIdentities)
+  if (cmd === "container_list") {
+    if (!browser.contextualIdentities || typeof browser.contextualIdentities.query !== "function") {
+      return { ok: false, error: "contextual_identities_unavailable" };
+    }
+    const list = await browser.contextualIdentities.query({});
+    return { ok: true, containers: list };
+  }
+  if (cmd === "container_create") {
+    if (!browser.contextualIdentities || typeof browser.contextualIdentities.create !== "function") {
+      return { ok: false, error: "contextual_identities_unavailable" };
+    }
+    const name = String(params.name || "").trim();
+    if (!name) return { ok: false, error: "container_name_required" };
+    const created = await browser.contextualIdentities.create({
+      name: name.slice(0, 64),
+      color: String(params.color || "blue"),
+      icon: String(params.icon || "fingerprint"),
+    });
+    return { ok: true, container: created };
+  }
+  if (cmd === "container_remove") {
+    if (!browser.contextualIdentities || typeof browser.contextualIdentities.remove !== "function") {
+      return { ok: false, error: "contextual_identities_unavailable" };
+    }
+    const csid = String(params.cookie_store_id || params.cookieStoreId || "").trim();
+    if (!csid) return { ok: false, error: "cookie_store_id_required" };
+    const removed = await browser.contextualIdentities.remove(csid);
+    return { ok: true, removed };
+  }
+  if (cmd === "container_open_tab") {
+    if (!browser.tabs || typeof browser.tabs.create !== "function") {
+      return { ok: false, error: "tabs_api_unavailable" };
+    }
+    const csid = String(params.cookie_store_id || params.cookieStoreId || "").trim();
+    if (!csid) return { ok: false, error: "cookie_store_id_required" };
+    const createdTab = await browser.tabs.create({
+      url: String(params.url || "about:blank"),
+      cookieStoreId: csid,
+      active: params.active !== false,
+    });
+    return { ok: true, tab: serializeTab(createdTab) };
+  }
+
+  // 4. Full Tab Process Lifecycle & 8 GB Memory Reclamation
+  if (cmd === "tab_discard") {
+    if (!browser.tabs || typeof browser.tabs.discard !== "function") {
+      return { ok: false, error: "tab_discard_unavailable" };
+    }
+    if (params.all_background) {
+      const allTabs = await browser.tabs.query({});
+      const targets = allTabs
+        .filter((t) => t && !t.active && !t.audible && !t.pinned && !t.discarded && typeof t.id === "number")
+        .map((t) => t.id);
+      if (targets.length > 0) await browser.tabs.discard(targets);
+      return { ok: true, discarded_count: targets.length, discarded_ids: targets };
+    }
+    if (tabId === null) return { ok: false, error: "no_target_tab" };
+    await browser.tabs.discard(tabId);
+    return { ok: true, discarded_ids: [tabId] };
+  }
+  if (cmd === "tab_reload") {
+    if (tabId === null || !browser.tabs || typeof browser.tabs.reload !== "function") {
+      return { ok: false, error: "tab_reload_unavailable" };
+    }
+    await browser.tabs.reload(tabId, { bypassCache: Boolean(params.bypass_cache) });
+    return { ok: true, tab_id: tabId, bypass_cache: Boolean(params.bypass_cache) };
+  }
+  if (cmd === "tab_duplicate") {
+    if (tabId === null || !browser.tabs || typeof browser.tabs.duplicate !== "function") {
+      return { ok: false, error: "tab_duplicate_unavailable" };
+    }
+    const dup = await browser.tabs.duplicate(tabId);
+    return { ok: true, tab: serializeTab(dup) };
+  }
+  if (cmd === "tab_pin") {
+    if (tabId === null) return { ok: false, error: "no_target_tab" };
+    const updated = await browser.tabs.update(tabId, { pinned: Boolean(params.pinned) });
+    return { ok: true, tab: serializeTab(updated) };
+  }
+  if (cmd === "tab_mute") {
+    if (tabId === null) return { ok: false, error: "no_target_tab" };
+    const updated = await browser.tabs.update(tabId, { muted: Boolean(params.muted) });
+    return { ok: true, tab: serializeTab(updated) };
+  }
+  if (cmd === "tab_zoom") {
+    if (tabId === null || !browser.tabs || typeof browser.tabs.setZoom !== "function") {
+      return { ok: false, error: "tab_zoom_unavailable" };
+    }
+    const zf = Math.max(0.3, Math.min(5.0, Number(params.zoom_factor || 1.0)));
+    await browser.tabs.setZoom(tabId, zf);
+    return { ok: true, tab_id: tabId, zoom_factor: zf };
+  }
+  if (cmd === "tab_move") {
+    if (tabId === null || !browser.tabs || typeof browser.tabs.move !== "function") {
+      return { ok: false, error: "tab_move_unavailable" };
+    }
+    const moved = await browser.tabs.move(tabId, { index: Number(params.index ?? -1) });
+    return { ok: true, moved };
+  }
+  if (cmd === "tab_save_pdf") {
+    if (!browser.tabs || typeof browser.tabs.saveAsPDF !== "function") {
+      return { ok: false, error: "tab_save_pdf_unavailable" };
+    }
+    const status = await browser.tabs.saveAsPDF(params.page_settings || {});
+    return { ok: true, status };
+  }
+
+  // 5. Browsing Data & Cache Purge
+  if (cmd === "browsing_data_clear") {
+    if (!browser.browsingData || typeof browser.browsingData.remove !== "function") {
+      return { ok: false, error: "browsing_data_unavailable" };
+    }
+    const opts = {};
+    if (typeof params.since_ms === "number" && params.since_ms >= 0) opts.since = params.since_ms;
+    if (Array.isArray(params.hostnames) && params.hostnames.length > 0) opts.hostnames = params.hostnames;
+    const dataTypes = params.data_types && typeof params.data_types === "object"
+      ? params.data_types
+      : { cache: true, serviceWorkers: true };
+    await browser.browsingData.remove(opts, dataTypes);
+    return { ok: true, options: opts, data_types: dataTypes };
+  }
+
+  // 6. History & Sessions Chrono-Warp
+  if (cmd === "history_search") {
+    if (!browser.history || typeof browser.history.search !== "function") {
+      return { ok: false, error: "history_api_unavailable" };
+    }
+    const items = await browser.history.search({
+      text: String(params.query || ""),
+      maxResults: Math.max(1, Math.min(100, Number(params.max_results || 20))),
+    });
+    return { ok: true, count: items.length, items };
+  }
+  if (cmd === "history_delete_url") {
+    if (!browser.history || typeof browser.history.deleteUrl !== "function") {
+      return { ok: false, error: "history_api_unavailable" };
+    }
+    const url = String(params.url || "").trim();
+    if (!url) return { ok: false, error: "url_required" };
+    await browser.history.deleteUrl({ url });
+    return { ok: true, deleted_url: url };
+  }
+  if (cmd === "sessions_recent") {
+    if (!browser.sessions || typeof browser.sessions.getRecentlyClosed !== "function") {
+      return { ok: false, error: "sessions_api_unavailable" };
+    }
+    const recent = await browser.sessions.getRecentlyClosed({
+      maxResults: Math.max(1, Math.min(25, Number(params.max_results || 10))),
+    });
+    return { ok: true, count: recent.length, sessions: recent };
+  }
+  if (cmd === "sessions_restore") {
+    if (!browser.sessions || typeof browser.sessions.restore !== "function") {
+      return { ok: false, error: "sessions_api_unavailable" };
+    }
+    const sid = params.session_id ? String(params.session_id) : undefined;
+    const restored = await browser.sessions.restore(sid);
+    return { ok: true, restored };
+  }
+
+  // 7. Add-ons / Extensions Inspector & Toggle (management)
+  if (cmd === "addon_list") {
+    if (!browser.management || typeof browser.management.getAll !== "function") {
+      return { ok: false, error: "management_api_unavailable" };
+    }
+    const all = await browser.management.getAll();
+    const addons = all.map((a) => ({
+      id: a.id,
+      name: a.name,
+      version: a.version,
+      enabled: Boolean(a.enabled),
+      type: a.type,
+      mayDisable: Boolean(a.mayDisable),
+    }));
+    return { ok: true, count: addons.length, addons };
+  }
+  if (cmd === "addon_set_enabled") {
+    if (!browser.management || typeof browser.management.setEnabled !== "function") {
+      return { ok: false, error: "management_api_unavailable" };
+    }
+    const id = String(params.id || "").trim();
+    if (!id) return { ok: false, error: "addon_id_required" };
+    const selfId = (browser.runtime && browser.runtime.id) || "hagibis-bridge@local.hagibis";
+    if (id === selfId && params.enabled === false && !params.allow_self) {
+      return { ok: false, error: "refused_self_disable" };
+    }
+    await browser.management.setEnabled(id, Boolean(params.enabled));
+    return { ok: true, id, enabled: Boolean(params.enabled) };
+  }
+
+  // 8. Privacy, Dynamic Proxy Routing & Internal DNS
+  if (cmd === "privacy_get") {
+    if (!browser.privacy) return { ok: false, error: "privacy_api_unavailable" };
+    const out = {};
+    for (const [grp, name] of [
+      ["network", "networkPredictionEnabled"],
+      ["network", "peerConnectionEnabled"],
+      ["websites", "cookieConfig"],
+      ["websites", "trackingProtectionMode"],
+      ["websites", "firstPartyIsolate"],
+    ]) {
+      try {
+        if (browser.privacy[grp] && browser.privacy[grp][name] && typeof browser.privacy[grp][name].get === "function") {
+          out[`${grp}.${name}`] = await browser.privacy[grp][name].get({});
+        }
+      } catch (_) {}
+    }
+    return { ok: true, settings: out };
+  }
+  if (cmd === "privacy_set") {
+    if (!browser.privacy) return { ok: false, error: "privacy_api_unavailable" };
+    const grp = String(params.group || "").trim();
+    const key = String(params.key || "").trim();
+    const setting = browser.privacy[grp] && browser.privacy[grp][key];
+    if (!setting || typeof setting.set !== "function") {
+      return { ok: false, error: `unknown_privacy_setting:${grp}.${key}` };
+    }
+    const ok = await setting.set({ value: params.value });
+    return { ok: Boolean(ok), group: grp, key, value: params.value };
+  }
+  if (cmd === "proxy_rule_add") {
+    const hostPat = String(params.host_pattern || "").trim();
+    if (!hostPat) return { ok: false, error: "host_pattern_required" };
+    if (proxyRules.length >= MAX_PROXY_RULES) proxyRules.shift();
+    const pType = String(params.type || "direct").toLowerCase();
+    const rule = {
+      id: `pr-${++proxyRuleIdSeq}`,
+      host_pattern: hostPat,
+      type: ["http", "https", "socks", "socks4", "direct"].includes(pType) ? pType : "direct",
+      host: params.host ? String(params.host) : "",
+      port: Number(params.port || 0),
+    };
+    proxyRules.push(rule);
+    return { ok: true, rule, count: proxyRules.length };
+  }
+  if (cmd === "proxy_rule_list") return { ok: true, count: proxyRules.length, rules: proxyRules.slice() };
+  if (cmd === "proxy_rule_clear") {
+    const cleared = proxyRules.length;
+    proxyRules.length = 0;
+    return { ok: true, cleared };
+  }
+  if (cmd === "dns_resolve") {
+    if (!browser.dns || typeof browser.dns.resolve !== "function") {
+      return { ok: false, error: "dns_api_unavailable" };
+    }
+    const hostname = String(params.hostname || "").trim();
+    if (!hostname) return { ok: false, error: "hostname_required" };
+    const flags = Array.isArray(params.flags) ? params.flags : ["canonical_name"];
+    const record = await browser.dns.resolve(hostname, flags);
+    return { ok: true, hostname, record };
+  }
+
+  // 9. Dynamic Content Scripts, CSS Injection & Download Control
+  if (cmd === "script_register") {
+    if (!browser.scripting || typeof browser.scripting.registerContentScripts !== "function") {
+      return { ok: false, error: "scripting_register_unavailable" };
+    }
+    const spec = params.script && typeof params.script === "object" ? params.script : params;
+    await browser.scripting.registerContentScripts([spec]);
+    return { ok: true, id: spec.id || null };
+  }
+  if (cmd === "script_list") {
+    if (!browser.scripting || typeof browser.scripting.getRegisteredContentScripts !== "function") {
+      return { ok: false, error: "scripting_register_unavailable" };
+    }
+    const scripts = await browser.scripting.getRegisteredContentScripts();
+    return { ok: true, count: scripts.length, scripts };
+  }
+  if (cmd === "script_unregister") {
+    if (!browser.scripting || typeof browser.scripting.unregisterContentScripts !== "function") {
+      return { ok: false, error: "scripting_register_unavailable" };
+    }
+    const ids = Array.isArray(params.ids) ? params.ids : (params.id ? [String(params.id)] : undefined);
+    await browser.scripting.unregisterContentScripts(ids ? { ids } : undefined);
+    return { ok: true, ids: ids || "all" };
+  }
+  if (cmd === "css_insert" || cmd === "css_remove") {
+    if (tabId === null || !browser.scripting) return { ok: false, error: "scripting_css_unavailable" };
+    const css = String(params.css || "");
+    if (!css) return { ok: false, error: "css_required" };
+    if (cmd === "css_insert") {
+      await browser.scripting.insertCSS({ target: { tabId }, css });
+    } else {
+      await browser.scripting.removeCSS({ target: { tabId }, css });
+    }
+    return { ok: true, tab_id: tabId, bytes: css.length };
+  }
+  if (cmd === "download_start") {
+    if (!browser.downloads || typeof browser.downloads.download !== "function") {
+      return { ok: false, error: "downloads_api_unavailable" };
+    }
+    const dlUrl = String(params.url || "").trim();
+    if (!/^https?:\/\//i.test(dlUrl)) {
+      return { ok: false, error: "download_url_must_be_http_or_https" };
+    }
+    const dlOpts = { url: dlUrl };
+    if (params.filename) dlOpts.filename = String(params.filename);
+    const id = await browser.downloads.download(dlOpts);
+    return { ok: true, download_id: id, url: dlUrl };
+  }
+  if (cmd === "download_control") {
+    if (!browser.downloads) return { ok: false, error: "downloads_api_unavailable" };
+    const id = Number(params.download_id);
+    const op = String(params.op || "").toLowerCase();
+    if (!Number.isFinite(id)) return { ok: false, error: "invalid_download_id" };
+    if (op === "pause" && typeof browser.downloads.pause === "function") await browser.downloads.pause(id);
+    else if (op === "resume" && typeof browser.downloads.resume === "function") await browser.downloads.resume(id);
+    else if (op === "cancel" && typeof browser.downloads.cancel === "function") await browser.downloads.cancel(id);
+    else return { ok: false, error: `unsupported_download_op:${op}` };
+    return { ok: true, download_id: id, op };
+  }
+
+  return { ok: false, error: `unknown_kernel_cmd:${cmd}` };
 }
 
 async function getActiveTabSafe() {
@@ -1311,6 +1826,9 @@ async function runUiAction(action, params) {
     if (!tab || tabId === null) return { ok: false, error: "no_active_tab" };
     return applyDomainRulesForTab(tabId, tab.url || "");
   }
+  if (INTERNAL_KERNEL_COMMANDS.has(action)) {
+    return executeInternalKernelCommand(action, p, tab, tabId);
+  }
   return { ok: false, error: `unknown_action:${action}` };
 }
 
@@ -1424,6 +1942,78 @@ browser.webRequest.onErrorOccurred.addListener(
   },
   { urls: ["http://*/*", "https://*/*"] }
 );
+
+// Register blocking Necko interceptors (guarded for non-blocking test mocks)
+try {
+  browser.webRequest.onBeforeRequest.addListener(
+    (details) => {
+      if (neckoRules.length === 0) return;
+      for (const r of neckoRules) {
+        if (!matchNeckoRule(details.url, r)) continue;
+        if (r.block) {
+          postNative({ type: "network_blocked", url: details.url, rule_id: r.id, tab_id: details.tabId, ts_ms: Date.now() });
+          return { cancel: true };
+        }
+        if (r.rewrite_find) {
+          attachResponseBodyRewrite(details.requestId, r.rewrite_find, r.rewrite_replace || "");
+        }
+      }
+    },
+    { urls: ["http://*/*", "https://*/*"] },
+    ["blocking"]
+  );
+} catch (_) {}
+
+if (browser.webRequest && browser.webRequest.onBeforeSendHeaders) {
+  try {
+    browser.webRequest.onBeforeSendHeaders.addListener(
+      (details) => {
+        if (neckoRules.length === 0 || !details.requestHeaders) return;
+        let headers = details.requestHeaders;
+        let changed = false;
+        for (const r of neckoRules) {
+          if (r.req_headers && matchNeckoRule(details.url, r)) {
+            headers = applyHeaderMutations(headers, r.req_headers);
+            changed = true;
+          }
+        }
+        if (changed) return { requestHeaders: headers };
+      },
+      { urls: ["http://*/*", "https://*/*"] },
+      ["blocking", "requestHeaders"]
+    );
+  } catch (_) {}
+}
+
+if (browser.webRequest && browser.webRequest.onHeadersReceived) {
+  try {
+    browser.webRequest.onHeadersReceived.addListener(
+      (details) => {
+        if (neckoRules.length === 0 || !details.responseHeaders) return;
+        let headers = details.responseHeaders;
+        let changed = false;
+        for (const r of neckoRules) {
+          if (r.resp_headers && matchNeckoRule(details.url, r)) {
+            headers = applyHeaderMutations(headers, r.resp_headers);
+            changed = true;
+          }
+        }
+        if (changed) return { responseHeaders: headers };
+      },
+      { urls: ["http://*/*", "https://*/*"] },
+      ["blocking", "responseHeaders"]
+    );
+  } catch (_) {}
+}
+
+if (browser.proxy && browser.proxy.onRequest && typeof browser.proxy.onRequest.addListener === "function") {
+  try {
+    browser.proxy.onRequest.addListener(
+      (details) => matchProxyRule(details.url),
+      { urls: ["http://*/*", "https://*/*"] }
+    );
+  } catch (_) {}
+}
 
 if (browser.tabs && browser.tabs.onCreated) {
   browser.tabs.onCreated.addListener((tab) => {

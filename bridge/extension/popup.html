@@ -11,7 +11,7 @@
       <img src="icons/hagibis.svg" alt="Hagibis">
       <div>
         <div class="brand-title">Hagibis AI Bridge</div>
-        <div class="brand-sub" id="ext-meta">v0.3.1 • hgb-ff-mv3-v1</div>
+        <div class="brand-sub" id="ext-meta">v0.4.0 • hgb-ff-mv3-v1</div>
       </div>
     </div>
     <span class="badge warn" id="status-badge">CHECKING</span>
@@ -40,6 +40,7 @@
     <button type="button" class="tab-btn active" data-tab="perception">Perception</button>
     <button type="button" class="tab-btn" data-tab="control">Control</button>
     <button type="button" class="tab-btn" data-tab="network">Net &amp; State</button>
+    <button type="button" class="tab-btn" data-tab="internals">Internals</button>
     <button type="button" class="tab-btn" data-tab="telemetry">AI &amp; Log</button>
   </div>
 
@@ -149,6 +150,64 @@
         <button type="button" class="btn" id="btn-import-state">Import State JSON</button>
       </div>
       <div class="muted">Password, file, and hidden inputs are strictly excluded.</div>
+    </div>
+  </section>
+
+  <section class="panel" id="panel-internals">
+    <div class="card">
+      <div class="card-title">
+        <span>Firefox Process Tree &amp; 8 GB RAM Saver</span>
+        <span class="badge" id="proc-mem-badge">--</span>
+      </div>
+      <div class="inline-actions" style="margin-bottom:6px;">
+        <button type="button" class="btn primary" id="btn-proc-refresh">Refresh Procs</button>
+        <button type="button" class="btn" id="btn-mem-pressure">Mem Pressure</button>
+        <button type="button" class="btn danger" id="btn-discard-idle">Discard Idle Tabs</button>
+      </div>
+      <div id="proc-tree-list" class="event-list" style="max-height:140px;"></div>
+    </div>
+    <div class="card">
+      <div class="card-title">Necko Intercept, Blocking &amp; Header Rewrite</div>
+      <div class="row">
+        <input type="text" id="input-necko-pattern" value="doubleclick.net" placeholder="URL substring">
+        <label style="display:flex;align-items:center;gap:4px;white-space:nowrap;font-size:10px;">
+          <input type="checkbox" id="chk-necko-block" checked> Block
+        </label>
+      </div>
+      <div class="row">
+        <input type="text" id="input-necko-hdr" placeholder="Resp header e.g. X-Hagibis: 1">
+      </div>
+      <div class="inline-actions">
+        <button type="button" class="btn primary" id="btn-necko-add">Add Rule</button>
+        <button type="button" class="btn" id="btn-necko-list">List</button>
+        <button type="button" class="btn danger" id="btn-necko-clear">Clear</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title">Multi-Account Sandbox Containers</div>
+      <div class="row">
+        <input type="text" id="input-container-name" placeholder="Container name (e.g. HagibisLab)">
+        <button type="button" class="btn primary" id="btn-container-create">Create</button>
+        <button type="button" class="btn" id="btn-container-list">List</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title">Browser Kernel Ops (Cache, History, Add-ons, DNS)</div>
+      <div class="inline-actions" style="margin-bottom:6px;">
+        <button type="button" class="btn danger" id="btn-purge-cache">Purge Cache+SW</button>
+        <button type="button" class="btn" id="btn-sessions-recent">Closed Tabs</button>
+        <button type="button" class="btn" id="btn-sessions-restore">Restore Last</button>
+        <button type="button" class="btn" id="btn-addon-list">Add-ons</button>
+        <button type="button" class="btn" id="btn-privacy-get">Privacy</button>
+      </div>
+      <div class="row">
+        <input type="text" id="input-dns-host" value="localhost" placeholder="Hostname for DNS">
+        <button type="button" class="btn" id="btn-dns-resolve">DNS</button>
+      </div>
+      <div class="row">
+        <input type="text" id="input-history-query" placeholder="History search query">
+        <button type="button" class="btn" id="btn-history-search">History</button>
+      </div>
     </div>
   </section>
 

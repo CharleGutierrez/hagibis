@@ -124,6 +124,12 @@ document.getElementById("sb-macro").addEventListener("click", async () => {
 document.getElementById("sb-export").addEventListener("click", async () => {
   document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("export_state"), null, 2);
 });
+document.getElementById("sb-procs").addEventListener("click", async () => {
+  document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("firefox_proc_list"), null, 2).slice(0, 5000);
+});
+document.getElementById("sb-discard").addEventListener("click", async () => {
+  document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("tab_discard", { all_background: true }), null, 2);
+});
 document.getElementById("sb-ping").addEventListener("click", async () => {
   try {
     const res = await browser.runtime.sendMessage({ type: "hagibis_ui_ping" });

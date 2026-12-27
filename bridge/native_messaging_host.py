@@ -20,6 +20,12 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from bridge import EXTENSION_ID, default_unix_socket_path  # noqa: E402
+from bridge.firefox_process_controller import (  # noqa: E402
+    inspect_memory_pressure,
+    list_firefox_processes,
+    set_process_nice,
+    terminate_content_process,
+)
 from bridge.ipc_bus import unix_recv_json, unix_send_json  # noqa: E402
 
 MAX_INBOUND_NATIVE_BYTES = 16 * 1024 * 1024  # Firefox -> Host stdin allows >1 MiB (e.g. screenshots)
@@ -186,6 +192,40 @@ class NativeMessagingBridge:
                         "client_ts_ms": msg.get("client_ts_ms"),
                         "host_ts_ms": now_ms,
                         "ts_ms": now_ms,
+                    }
+                )
+                continue
+
+            if mtype in ("host_proc_list", "host_proc_nice", "host_proc_terminate", "host_mem_pressure"):
+                if mtype == "host_proc_list":
+                    res = await asyncio.to_thread(list_firefox_processes)
+                elif mtype == "host_proc_nice":
+                    try:
+                        res = await asyncio.to_thread(
+                            set_process_nice,
+                            int(msg.get("pid", 0)),
+                            int(msg.get("nice", 10)),
+                        )
+                    except (TypeError, ValueError) as exc:
+                        res = {"ok": False, "error": f"invalid_args: {exc}"}
+                elif mtype == "host_proc_terminate":
+                    try:
+                        res = await asyncio.to_thread(
+                            terminate_content_process,
+                            int(msg.get("pid", 0)),
+                            force=bool(msg.get("force", False)),
+                        )
+                    except (TypeError, ValueError) as exc:
+                        res = {"ok": False, "error": f"invalid_args: {exc}"}
+                else:
+                    res = await asyncio.to_thread(inspect_memory_pressure)
+                await self._send_to_firefox(
+                    {
+                        "type": "host_rpc_result",
+                        "request_id": msg.get("request_id"),
+                        "rpc": mtype,
+                        "result": res,
+                        "ts_ms": int(time.time() * 1000),
                     }
                 )
                 continue

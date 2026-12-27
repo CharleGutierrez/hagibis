@@ -387,6 +387,93 @@ document.getElementById("btn-apply-model").addEventListener("click", async () =>
 document.getElementById("btn-anim-run").addEventListener("click", animateAllStages);
 document.getElementById("btn-anim-stop").addEventListener("click", () => { animCancel = true; });
 
+async function refreshFirefoxProcs() {
+  const res = await runAction("firefox_proc_list");
+  const container = document.getElementById("proc-tree-list");
+  const badge = document.getElementById("proc-mem-badge");
+  if (!container) return;
+  container.textContent = "";
+  if (!res || !res.ok || !Array.isArray(res.processes)) {
+    if (badge) badge.textContent = "ERR";
+    const msg = document.createElement("div");
+    msg.className = "muted";
+    msg.textContent = (res && res.error) || "Process list unavailable.";
+    container.appendChild(msg);
+    return;
+  }
+  if (badge) badge.textContent = `${res.total_pss_mb || 0}MB / ${res.host_mem_available_mb || 0}MB free`;
+  res.processes.slice(0, 15).forEach((p) => {
+    const row = document.createElement("div");
+    row.className = "tab-item";
+    const label = document.createElement("span");
+    label.className = "tab-item-title";
+    label.textContent = `${p.pid} [${p.role}] ${p.pss_mb}MB ${p.threads}T n=${p.nice}`;
+    const niceBtn = document.createElement("button");
+    niceBtn.type = "button";
+    niceBtn.className = "btn";
+    niceBtn.textContent = "Nice";
+    niceBtn.addEventListener("click", async () => {
+      await runAction("firefox_proc_nice", { pid: p.pid, nice: 15 });
+      await refreshFirefoxProcs();
+    });
+    const killBtn = document.createElement("button");
+    killBtn.type = "button";
+    killBtn.className = "btn danger";
+    killBtn.textContent = "Kill";
+    killBtn.disabled = !p.safe_to_terminate;
+    killBtn.title = p.safe_to_terminate ? "Terminate disposable child process" : "Protected browser process";
+    killBtn.addEventListener("click", async () => {
+      await runAction("firefox_proc_terminate", { pid: p.pid });
+      await refreshFirefoxProcs();
+    });
+    row.appendChild(label);
+    row.appendChild(niceBtn);
+    row.appendChild(killBtn);
+    container.appendChild(row);
+  });
+}
+
+document.getElementById("btn-proc-refresh").addEventListener("click", refreshFirefoxProcs);
+document.getElementById("btn-mem-pressure").addEventListener("click", () => runAction("firefox_mem_pressure"));
+document.getElementById("btn-discard-idle").addEventListener("click", () => runAction("tab_discard", { all_background: true }));
+
+document.getElementById("btn-necko-add").addEventListener("click", () => {
+  const urlPattern = document.getElementById("input-necko-pattern").value.trim();
+  const block = document.getElementById("chk-necko-block").checked;
+  const hdrLine = document.getElementById("input-necko-hdr").value.trim();
+  let respHeaders = null;
+  if (hdrLine.includes(":")) {
+    const idx = hdrLine.indexOf(":");
+    respHeaders = { [hdrLine.slice(0, idx).trim()]: hdrLine.slice(idx + 1).trim() };
+  }
+  runAction("net_rule_add", { url_pattern: urlPattern, block, resp_headers: respHeaders });
+});
+document.getElementById("btn-necko-list").addEventListener("click", () => runAction("net_rule_list"));
+document.getElementById("btn-necko-clear").addEventListener("click", () => runAction("net_rule_clear"));
+
+document.getElementById("btn-container-create").addEventListener("click", () => {
+  const name = document.getElementById("input-container-name").value.trim();
+  if (!name) return;
+  runAction("container_create", { name, color: "toolbar", icon: "circle" });
+});
+document.getElementById("btn-container-list").addEventListener("click", () => runAction("container_list"));
+
+document.getElementById("btn-purge-cache").addEventListener("click", () => {
+  runAction("browsing_data_clear", { data_types: { cache: true, serviceWorkers: true } });
+});
+document.getElementById("btn-sessions-recent").addEventListener("click", () => runAction("sessions_recent", { max_results: 10 }));
+document.getElementById("btn-sessions-restore").addEventListener("click", () => runAction("sessions_restore"));
+document.getElementById("btn-addon-list").addEventListener("click", () => runAction("addon_list"));
+document.getElementById("btn-privacy-get").addEventListener("click", () => runAction("privacy_get"));
+document.getElementById("btn-dns-resolve").addEventListener("click", () => {
+  const hostname = document.getElementById("input-dns-host").value.trim();
+  if (hostname) runAction("dns_resolve", { hostname });
+});
+document.getElementById("btn-history-search").addEventListener("click", () => {
+  const query = document.getElementById("input-history-query").value.trim();
+  runAction("history_search", { query, max_results: 15 });
+});
+
 document.getElementById("btn-clear-events").addEventListener("click", async () => {
   await browser.runtime.sendMessage({ type: "hagibis_ui_clear_events" });
   await refreshStatus();

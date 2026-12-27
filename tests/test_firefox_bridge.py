@@ -2173,7 +2173,7 @@ vm.runInNewContext(bgCode, sandbox);
         ext_dir = _REPO_ROOT / "bridge" / "extension"
         val = validate_extension_dir(ext_dir)
         self.assertTrue(val["ok"])
-        self.assertEqual(val["version"], "0.3.1")
+        self.assertEqual(val["version"], "0.4.0")
         self.assertEqual(val["js_checked"], 8)
         for req_perm in ("downloads", "bookmarks", "clipboardWrite", "contextMenus", "nativeMessaging"):
             self.assertIn(req_perm, val["permissions"])
@@ -2194,7 +2194,7 @@ vm.runInNewContext(bgCode, sandbox);
             xpi_path = Path(td) / "hagibis-v030.xpi"
             pkg = build_xpi(ext_dir, output_path=xpi_path, install_copy=False)
             self.assertTrue(pkg["ok"])
-            self.assertEqual(pkg["version"], "0.3.1")
+            self.assertEqual(pkg["version"], "0.4.0")
             self.assertGreaterEqual(pkg["file_count"], 18)
             with zipfile.ZipFile(xpi_path, "r") as zf:
                 names = set(zf.namelist())
@@ -2445,7 +2445,7 @@ vm.runInNewContext(bgCode, bgSandbox);
 
         ext_dir = _REPO_ROOT / "bridge" / "extension"
         manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "0.3.1")
+        self.assertEqual(manifest["version"], "0.4.0")
         main_cs = [cs for cs in manifest["content_scripts"] if cs.get("world") == "MAIN"]
         self.assertEqual(len(main_cs), 1)
         self.assertIn("page_hook.js", main_cs[0]["js"])
@@ -2508,6 +2508,258 @@ vm.runInNewContext(bgCode, bgSandbox);
         bg_src = (ext_dir / "background.js").read_text(encoding="utf-8")
         for needle in ("synthesizeCookieUrl", "isStreamAllowedBySettings", "ide_models", "ide_select_model", "pipeline_step", "executeUserScriptSafe"):
             self.assertIn(needle, bg_src)
+
+    def test_19_v040_internal_process_and_browser_control(self) -> None:
+        from bridge.daemon import BridgeDaemonConfig, HagibisFirefoxDaemon
+        from bridge.firefox_process_controller import (
+            classify_firefox_role,
+            inspect_memory_pressure,
+            is_safe_child_content_role,
+            list_firefox_processes,
+            set_process_nice,
+            terminate_content_process,
+        )
+        from bridge.ipc_bus import LocalIpcBus
+
+        # 1. Process role classification & strict safety invariants
+        self.assertEqual(classify_firefox_role("firefox", "/snap/firefox/current/usr/lib/firefox/firefox"), "main")
+        self.assertEqual(classify_firefox_role("Isolated Web Co", "/usr/lib/firefox/firefox -contentproc 4 tab"), "isolated_web_content")
+        self.assertEqual(classify_firefox_role("Web Content", "/usr/lib/firefox/firefox -contentproc 2 tab"), "web_content")
+        self.assertEqual(classify_firefox_role("Socket Process", "/usr/lib/firefox/firefox -contentproc 1 socket"), "socket")
+        self.assertEqual(classify_firefox_role("RDD Process", "/usr/lib/firefox/firefox -contentproc 3 rdd"), "rdd")
+        self.assertEqual(classify_firefox_role("WebExtensions", "/usr/lib/firefox/firefox -contentproc 5 tab"), "webextensions")
+        self.assertIsNone(classify_firefox_role("python3", "python3 -m bridge.daemon"))
+
+        self.assertTrue(is_safe_child_content_role("web_content"))
+        self.assertTrue(is_safe_child_content_role("isolated_web_content"))
+        self.assertFalse(is_safe_child_content_role("main"))
+        self.assertFalse(is_safe_child_content_role("socket"))
+        self.assertFalse(is_safe_child_content_role("webextensions"))
+
+        # Real Linux /proc inspection succeeds and refuses unsafe kills/renices
+        snap = list_firefox_processes()
+        self.assertTrue(snap["ok"])
+        self.assertGreater(snap["host_mem_available_mb"], 0)
+        pressure = inspect_memory_pressure()
+        self.assertTrue(pressure["ok"])
+        self.assertIn(pressure["recommendation"], ("ok", "discard_idle_tabs", "throttle_and_discard"))
+
+        self.assertFalse(terminate_content_process(1)["ok"])
+        self.assertFalse(terminate_content_process(os.getpid())["ok"])
+        self.assertFalse(set_process_nice(os.getpid(), 15)["ok"])
+
+        # 2. Manifest v0.4.0 permissions check (no Chrome-only "debugger")
+        ext_dir = _REPO_ROOT / "bridge" / "extension"
+        manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["version"], "0.4.0")
+        perms = set(manifest["permissions"])
+        for req_perm in (
+            "webRequestBlocking",
+            "contextualIdentities",
+            "browsingData",
+            "history",
+            "sessions",
+            "management",
+            "privacy",
+            "proxy",
+            "dns",
+        ):
+            self.assertIn(req_perm, perms)
+        self.assertNotIn("debugger", perms)
+
+        # 3. Daemon handles firefox.cmd.firefox_proc_list IPC request directly
+        with tempfile.TemporaryDirectory() as td:
+            sock = Path(td) / "proc.sock"
+            daemon = HagibisFirefoxDaemon(
+                BridgeDaemonConfig(
+                    mode="bridge",
+                    workspace_root=Path(td),
+                    ws_port=0,
+                    unix_socket_path=sock,
+                    auto_heal=False,
+                    session_store_dir=Path(td) / "sess",
+                ),
+                ipc_bus=LocalIpcBus(ws_port=0, unix_socket_path=sock),
+            )
+            replies: List[Dict[str, Any]] = []
+            daemon.ipc_bus.subscribe("firefox.ext.proc_result", lambda env: replies.append(env.get("payload", env)))
+            daemon.start()
+            try:
+                daemon.ipc_bus.publish_threadsafe(
+                    "firefox.cmd.firefox_proc_list",
+                    {"request_id": "t19-proc-1"},
+                    source="test",
+                )
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and not replies:
+                    time.sleep(0.05)
+                self.assertEqual(len(replies), 1)
+                self.assertEqual(replies[0]["request_id"], "t19-proc-1")
+                self.assertTrue(replies[0]["result"]["ok"])
+            finally:
+                daemon.stop()
+
+        # 4. Node VM test for all v0.4.0 background.js internal-process & browser-kernel APIs
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node binary not available on PATH")
+        vm_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const bgCode = fs.readFileSync(process.argv[1], 'utf8');
+
+const posted = [];
+let onMsg = null;
+let onPortMsg = null;
+let onBeforeReqBlock = null;
+let onHeadersRecv = null;
+let onProxyReq = null;
+const containers = [];
+const discarded = [];
+const insertedCss = [];
+const proxyHits = [];
+const tabsDb = [
+  { id: 1, active: true, audible: false, pinned: false, discarded: false, url: 'https://example.com', title: 'Active' },
+  { id: 2, active: false, audible: false, pinned: false, discarded: false, url: 'https://bg.example', title: 'IdleBg' },
+  { id: 3, active: false, audible: true, pinned: false, discarded: false, url: 'https://audio.example', title: 'Music' },
+];
+const port = {
+  postMessage: (m) => {
+    posted.push(m);
+    if (m.type === 'host_proc_list' && onPortMsg) {
+      setTimeout(() => onPortMsg({
+        type: 'host_rpc_result',
+        request_id: m.request_id,
+        rpc: 'host_proc_list',
+        result: { ok: true, count: 2, total_pss_mb: 240.5, host_mem_available_mb: 4800, processes: [{ pid: 9999, role: 'web_content', pss_mb: 120, threads: 8, nice: 0, safe_to_terminate: true }] },
+      }), 5);
+    }
+  },
+  disconnect: () => {},
+  onMessage: { addListener: (fn) => { onPortMsg = fn; } },
+  onDisconnect: { addListener: () => {} },
+};
+
+const sandbox = {
+  console: { log: () => {}, warn: () => {}, error: () => {} },
+  Date, Math, JSON, Array, Object, String, Number, Boolean, Promise, Map, Set, RegExp, URL,
+  setTimeout, clearTimeout,
+  TextDecoder, TextEncoder, Uint8Array,
+  fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+  browser: {
+    runtime: {
+      id: 'hagibis-bridge@local.hagibis',
+      getManifest: () => ({ version: '0.4.0' }),
+      connectNative: () => port,
+      onMessage: { addListener: (fn) => { onMsg = fn; } },
+      onInstalled: { addListener: () => {} },
+      onStartup: { addListener: () => {} },
+    },
+    tabs: {
+      query: async () => tabsDb.slice(),
+      get: async (id) => tabsDb.find((t) => t.id === id) || tabsDb[0],
+      create: async (opts) => { const t = { id: 9, active: Boolean(opts.active), url: opts.url, cookieStoreId: opts.cookieStoreId }; tabsDb.push(t); return t; },
+      update: async (id, patch) => Object.assign(tabsDb.find((t) => t.id === id) || {}, patch),
+      duplicate: async (id) => ({ id: 10, url: 'https://dup.example', active: false }),
+      reload: async () => {},
+      setZoom: async () => {},
+      move: async () => ({}),
+      discard: async (ids) => { (Array.isArray(ids) ? ids : [ids]).forEach((i) => discarded.push(i)); },
+      saveAsPDF: async () => 'saved',
+      sendMessage: async () => ({ ok: true }),
+    },
+    cookies: { getAll: async () => [], set: async () => {} },
+    storage: { local: { get: async () => ({}), set: async () => {} } },
+    alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+    contextMenus: { removeAll: async () => {}, create: () => {}, onClicked: { addListener: () => {} } },
+    omnibox: { onInputEntered: { addListener: () => {} } },
+    webNavigation: { onCommitted: { addListener: () => {} }, onCompleted: { addListener: () => {} }, onErrorOccurred: { addListener: () => {} } },
+    webRequest: {
+      onBeforeRequest: { addListener: (fn, _f, extra) => { if (extra && extra.includes('blocking')) onBeforeReqBlock = fn; } },
+      onBeforeSendHeaders: { addListener: () => {} },
+      onHeadersReceived: { addListener: (fn) => { onHeadersRecv = fn; } },
+      onCompleted: { addListener: () => {} },
+      onErrorOccurred: { addListener: () => {} },
+    },
+    contextualIdentities: {
+      query: async () => containers.slice(),
+      create: async (spec) => { const c = { ...spec, cookieStoreId: `firefox-container-${containers.length + 1}` }; containers.push(c); return c; },
+      remove: async (id) => ({ cookieStoreId: id }),
+    },
+    browsingData: { remove: async () => {} },
+    history: { search: async () => [{ url: 'https://example.com', title: 'Ex' }], deleteUrl: async () => {} },
+    sessions: { getRecentlyClosed: async () => [{ tab: { sessionId: 's1', url: 'https://old.example' } }], restore: async (sid) => ({ sessionId: sid || 's1' }) },
+    management: { getAll: async () => [{ id: 'hagibis-bridge@local.hagibis', name: 'Hagibis', version: '0.4.0', enabled: true, type: 'extension', mayDisable: true }], setEnabled: async () => {} },
+    privacy: { network: { networkPredictionEnabled: { get: async () => ({ value: false }), set: async () => true } } },
+    proxy: { onRequest: { addListener: (fn) => { onProxyReq = fn; } } },
+    dns: { resolve: async (h) => ({ canonicalName: h, addresses: ['127.0.0.1'] }) },
+    scripting: {
+      executeScript: async () => [],
+      registerContentScripts: async () => {},
+      getRegisteredContentScripts: async () => [{ id: 'dyn-1' }],
+      unregisterContentScripts: async () => {},
+      insertCSS: async (o) => { insertedCss.push(o.css); },
+      removeCSS: async () => {},
+    },
+    downloads: { download: async () => 77, pause: async () => {}, resume: async () => {}, cancel: async () => {}, search: async () => [] },
+  },
+};
+vm.runInNewContext(bgCode, sandbox);
+
+(async () => {
+  const run = (action, params) => onMsg({ type: 'hagibis_ui_run_action', action, params: params || {} }, {});
+
+  // Native host /proc RPC
+  const procs = await run('firefox_proc_list');
+  assert.strictEqual(procs.ok, true);
+  assert.strictEqual(procs.count, 2);
+
+  // Necko blocking & response header rewrite
+  const nr = await run('net_rule_add', { url_pattern: 'ads.example', block: true, resp_headers: { 'X-Hgb': '1' } });
+  assert.strictEqual(nr.ok, true);
+  assert.strictEqual(JSON.stringify(onBeforeReqBlock({ url: 'https://ads.example/banner.js', tabId: 1 })), '{"cancel":true}');
+  const hdrRes = onHeadersRecv({ url: 'https://ads.example/ok', responseHeaders: [] });
+  assert.strictEqual(hdrRes.responseHeaders[0].name, 'X-Hgb');
+  await run('net_rule_clear');
+
+  // Containers
+  const cc = await run('container_create', { name: 'HagibisLab' });
+  assert.strictEqual(cc.ok, true);
+  const ct = await run('container_open_tab', { cookie_store_id: cc.container.cookieStoreId, url: 'https://lab.example' });
+  assert.strictEqual(ct.ok, true);
+  assert.strictEqual((await run('container_list')).containers.length, 1);
+
+  // Tab discard skips active & audible
+  const disc = await run('tab_discard', { all_background: true });
+  assert.strictEqual(JSON.stringify(disc.discarded_ids), '[2]');
+  assert.strictEqual(JSON.stringify(discarded), '[2]');
+
+  // Browsing data, history, sessions, addons (self-disable refused)
+  assert.strictEqual((await run('browsing_data_clear')).ok, true);
+  assert.strictEqual((await run('history_search', { query: 'ex' })).count, 1);
+  assert.strictEqual((await run('sessions_recent')).count, 1);
+  assert.strictEqual((await run('sessions_restore')).ok, true);
+  assert.strictEqual((await run('addon_list')).count, 1);
+  assert.strictEqual((await run('addon_set_enabled', { id: 'hagibis-bridge@local.hagibis', enabled: false })).error, 'refused_self_disable');
+
+  // Privacy, Proxy, DNS, CSS, Downloads (file:// rejected)
+  assert.strictEqual((await run('privacy_get')).settings['network.networkPredictionEnabled'].value, false);
+  await run('proxy_rule_add', { host_pattern: 'internal.local', type: 'http', host: '127.0.0.1', port: 8888 });
+  assert.strictEqual(JSON.stringify(onProxyReq({ url: 'http://app.internal.local/x' })), '{"type":"http","host":"127.0.0.1","port":8888}');
+  assert.strictEqual(JSON.stringify((await run('dns_resolve', { hostname: 'localhost' })).record.addresses), '["127.0.0.1"]');
+  assert.strictEqual((await run('css_insert', { css: 'body{margin:0}' })).ok, true);
+  assert.strictEqual(insertedCss.length, 1);
+  assert.strictEqual((await run('download_start', { url: 'file:///etc/passwd' })).ok, false);
+  assert.strictEqual((await run('download_start', { url: 'https://example.com/a.txt' })).download_id, 77);
+  assert.strictEqual((await run('download_control', { download_id: 77, op: 'cancel' })).ok, true);
+
+  console.log('EXT_V040_INTERNAL_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        res = subprocess.run([node_bin, "-e", vm_script, str(ext_dir / "background.js")], capture_output=True, text=True, timeout=15)
+        self.assertEqual(res.returncode, 0, msg=f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+        self.assertIn("EXT_V040_INTERNAL_OK", res.stdout)
 
 
 if __name__ == "__main__":

@@ -351,6 +351,7 @@ class LocalIpcBus:
             if _topic_matches(pat, topic):
                 for cb in handlers:
                     res = cb(envelope)
+                    delivered += 1
                     if asyncio.iscoroutine(res):
                         asyncio.create_task(res)
         return delivered
@@ -366,7 +367,9 @@ class LocalIpcBus:
             await peer.send_json({"type": "subscribed", "topics": sorted(peer.topics)})
         elif op == "publish":
             topic = str(msg.get("topic", "default")).strip() or "default"
-            payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {"data": msg.get("payload")}
+            payload = dict(msg.get("payload")) if isinstance(msg.get("payload"), dict) else {"data": msg.get("payload")}
+            if "id" in msg and "request_id" not in payload:
+                payload["request_id"] = msg["id"]
             count = await self.publish(topic, payload, source=peer.peer_id, exclude_peer_id=peer.peer_id)
             if "id" in msg:
                 await peer.send_json({"type": "ack", "id": msg["id"], "delivered": count})

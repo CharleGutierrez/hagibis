@@ -29,6 +29,12 @@ from bridge.bidi_marionette_client import (
     WebDriverBiDiError,
     _decode_bidi_remote_value,
 )
+from bridge.firefox_process_controller import (
+    inspect_memory_pressure,
+    list_firefox_processes,
+    set_process_nice,
+    terminate_content_process,
+)
 from bridge.hmr_watcher import HmrEvent, HmrFileWatcher, HmrWatcherConfig
 from bridge.ipc_bus import LocalIpcBus
 from bridge.self_healing_loop import (
@@ -457,12 +463,61 @@ class HagibisFirefoxDaemon:
             loop,
         ).result(timeout=20.0)
 
+    def _on_host_proc_cmd(self, envelope: Dict[str, Any]) -> None:
+        topic = str(envelope.get("topic", ""))
+        payload = envelope.get("payload", {})
+        if not isinstance(payload, dict):
+            payload = {}
+        req_id = payload.get("request_id") or envelope.get("id")
+        cmd = topic.split(".")[-1]
+        if cmd == "firefox_proc_list":
+            result = list_firefox_processes()
+        elif cmd == "firefox_proc_nice":
+            try:
+                result = set_process_nice(int(payload.get("pid", 0)), int(payload.get("nice", 10)))
+            except (TypeError, ValueError) as exc:
+                result = {"ok": False, "error": f"invalid_args: {exc}"}
+        elif cmd == "firefox_proc_terminate":
+            try:
+                result = terminate_content_process(
+                    int(payload.get("pid", 0)),
+                    force=bool(payload.get("force", False)),
+                )
+            except (TypeError, ValueError) as exc:
+                result = {"ok": False, "error": f"invalid_args: {exc}"}
+        elif cmd == "firefox_mem_pressure":
+            result = inspect_memory_pressure()
+        else:
+            result = {"ok": False, "error": f"unknown_proc_cmd:{cmd}"}
+        out: Dict[str, Any] = {
+            "type": "proc_result",
+            "command": cmd,
+            "result": result,
+            "ts_ms": int(time.time() * 1000),
+        }
+        if req_id is not None:
+            out["request_id"] = req_id
+        loop = self.ipc_bus._loop
+        if loop is not None and loop.is_running():
+            try:
+                cur_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                cur_loop = None
+            if cur_loop is loop:
+                loop.create_task(self.ipc_bus.publish("firefox.ext.proc_result", out, source="daemon"))
+                return
+        self.ipc_bus.publish_threadsafe("firefox.ext.proc_result", out, source="daemon")
+
     def start(self) -> None:
         if self._started:
             return
         self._stop_event.clear()
         self.ipc_bus.subscribe("firefox.ext.runtime_error", self._on_browser_error_event)
         self.ipc_bus.subscribe("browser.error", self._on_browser_error_event)
+        self.ipc_bus.subscribe("firefox.cmd.firefox_proc_list", self._on_host_proc_cmd)
+        self.ipc_bus.subscribe("firefox.cmd.firefox_proc_nice", self._on_host_proc_cmd)
+        self.ipc_bus.subscribe("firefox.cmd.firefox_proc_terminate", self._on_host_proc_cmd)
+        self.ipc_bus.subscribe("firefox.cmd.firefox_mem_pressure", self._on_host_proc_cmd)
         self.ipc_bus.start_in_background()
         if self.supervisor is not None:
             loop = self.ipc_bus._loop
