@@ -6,6 +6,19 @@ const PROTOCOL_VERSION = "hgb-ff-mv3-v1";
 const MAX_PENDING_EVENTS = 128;
 const MAX_UI_EVENTS = 60;
 const SETTINGS_STORAGE_KEY = "hagibis_bridge_settings_v1";
+const AI_CHAT_STORAGE_KEY = "hagibis_ai_chat_v1";
+const MAX_AI_HISTORY = 12;
+const MAX_AI_CONTEXT_CHARS = 2200;
+const MAX_AI_ANSWER_CHARS = 32768;
+const MAX_AGENT_STEPS = 25;
+const ALLOWED_AGENT_STEP_KINDS = new Set([
+  "click",
+  "input",
+  "scroll",
+  "highlight",
+  "extract_intelligence",
+  "semantic_dom",
+]);
 
 const DEFAULT_SETTINGS = {
   modelUrl: "http://127.0.0.1:11434",
@@ -15,6 +28,8 @@ const DEFAULT_SETTINGS = {
   ideToken: "",
   hmrEnabled: true,
   domainRules: [],
+  deniedDomains: [],
+  promptSnippets: [],
   streams: {
     dom_mutation: true,
     ws_frame: true,
@@ -29,6 +44,120 @@ let nativePort = null;
 let reconnectDelayMs = 1000;
 let reconnectTimer = null;
 let settingsReadyPromise = null;
+let aiHistoryReadyPromise = null;
+let activeAiAbortController = null;
+let activeAiCancelReason = "";
+
+function cancelActiveAiRequest(reason) {
+  if (!activeAiAbortController) return false;
+  const ctrl = activeAiAbortController;
+  const r = String(reason || "cancelled_by_user");
+  activeAiCancelReason = r;
+  try { ctrl._hgbCancelReason = r; } catch (_) {}
+  activeAiAbortController = null;
+  try { ctrl.abort(); } catch (_) {}
+  return true;
+}
+
+function isSlowOrThinkingModel(name) {
+  return /qwen3|3b|3\.8b|7b|8b|hermes|phi3|2b/i.test(String(name || ""));
+}
+
+function isUltraHeavyCpuModel(name) {
+  return /\bphi3(?::|\b)|3\.8b|4b|7b|8b/i.test(String(name || ""));
+}
+
+function buildOllamaModelOptions(modelName, params, forWarm = false) {
+  const ultra = isUltraHeavyCpuModel(modelName);
+  const heavy = isSlowOrThinkingModel(modelName);
+  const p = params && typeof params === "object" ? params : {};
+  const rawCtx = (p.num_ctx !== undefined && p.num_ctx !== null && p.num_ctx !== "") ? Number(p.num_ctx) : NaN;
+  const defaultCtx = ultra ? 512 : (heavy ? 1024 : 2048);
+  const num_ctx = Number.isFinite(rawCtx) ? Math.max(512, Math.min(8192, Math.round(rawCtx))) : defaultCtx;
+  const rawBatch = (p.num_batch !== undefined && p.num_batch !== null && p.num_batch !== "") ? Number(p.num_batch) : NaN;
+  const defaultBatch = ultra ? 32 : (heavy ? 64 : 128);
+  const num_batch = Number.isFinite(rawBatch) ? Math.max(16, Math.min(512, Math.round(rawBatch))) : defaultBatch;
+  const use_mmap = p.use_mmap !== false;
+  if (forWarm) {
+    return { use_mmap, num_ctx, num_batch };
+  }
+  const rawPred = (p.num_predict !== undefined && p.num_predict !== null && p.num_predict !== "") ? Number(p.num_predict) : NaN;
+  const defaultPred = ultra ? 256 : 1024;
+  const num_predict = Number.isFinite(rawPred) ? Math.max(16, Math.min(4096, Math.round(rawPred))) : defaultPred;
+  return { use_mmap, num_ctx, num_batch, num_predict, temperature: 0.2 };
+}
+
+function joinAiContinuation(prev, next) {
+  const a = String(prev || "");
+  const b = String(next || "");
+  if (!a) return b;
+  if (!b) return a;
+  return /\s$/.test(a) || /^[\s.,;:!?)]/.test(b) ? (a + b) : `${a} ${b}`;
+}
+
+async function readOllamaChatBody(resp, onProgress, partialOut, prefixText = "") {
+  if (resp && resp.body && typeof resp.body.getReader === "function" && typeof TextDecoder === "function") {
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let assembled = "";
+    let thinkingChars = 0;
+    let lastObj = null;
+    const processLine = (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let obj;
+      try { obj = JSON.parse(trimmed); } catch (_) { return; }
+      if (!obj || typeof obj !== "object") return;
+      lastObj = obj;
+      if (obj.message && typeof obj.message === "object") {
+        if (typeof obj.message.content === "string") assembled += obj.message.content;
+        if (typeof obj.message.thinking === "string") thinkingChars += obj.message.thinking.length;
+      } else if (typeof obj.response === "string") {
+        assembled += obj.response;
+      }
+      const combined = assembled ? joinAiContinuation(prefixText, assembled) : prefixText;
+      if (partialOut && typeof partialOut === "object") {
+        partialOut.text = combined;
+        partialOut.thinkingChars = thinkingChars;
+      }
+      if (bridgeState.aiStream && bridgeState.aiStream.active) {
+        bridgeState.aiStream.text = combined.slice(0, MAX_AI_ANSWER_CHARS);
+        bridgeState.aiStream.chars = combined.length;
+        bridgeState.aiStream.thinking_chars = thinkingChars;
+      }
+      if (typeof onProgress === "function") onProgress();
+    };
+    try {
+      while (true) {
+        const chunk = await reader.read();
+        if (!chunk || chunk.done) break;
+        if (chunk.value) {
+          buffer += decoder.decode(chunk.value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() || "";
+          for (const line of lines) processLine(line);
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) processLine(buffer);
+    } finally {
+      try { if (typeof reader.releaseLock === "function") reader.releaseLock(); } catch (_) {}
+    }
+    if (lastObj) {
+      return {
+        ...lastObj,
+        message: {
+          ...((lastObj.message && typeof lastObj.message === "object") ? lastObj.message : {}),
+          role: (lastObj.message && lastObj.message.role) || "assistant",
+          content: assembled || (lastObj.message && typeof lastObj.message.content === "string" ? lastObj.message.content : ""),
+        },
+      };
+    }
+    return {};
+  }
+  return resp.json().catch(() => ({}));
+}
 const MAX_RECONNECT_MS = 30000;
 const pendingRequests = new Map();
 const pendingEvents = [];
@@ -43,6 +172,74 @@ const MAX_PROXY_RULES = 32;
 const MAX_RESPONSE_FILTER_BYTES = 262144; // 256 KiB cap for 8 GB host safety
 const neckoRules = [];
 const proxyRules = [];
+const appliedCssByTab = new Map();
+const MAX_FAILED_REQUESTS = 30;
+const DEV_SCAN_PORTS = [3000, 4173, 5173, 8000, 8080, 8765, 8998, 11434];
+const DENIED_TAB_ACTIONS = new Set([
+  "semantic_dom", "dom_query", "computed_style", "extract_intelligence",
+  "send_page_context", "capture_screenshot", "exec_script", "dispatch_event",
+  "macro_start", "macro_stop", "macro_replay", "run_agent_steps", "export_state",
+  "import_state_json", "clear_site_storage", "bookmark_save", "css_insert",
+  "css_remove", "highlight_selector", "start_picker", "hmr_reload",
+  "apply_domain_rules", "trigger_self_heal", "storage_inspect",
+  "web_vitals", "layout_overflow_check",
+]);
+
+function sanitizeDeniedDomains(list) {
+  if (!Array.isArray(list)) return [];
+  return list
+    .map((x) => String(x || "").trim().toLowerCase().replace(/^https?:\/\//i, "").split(/[/?#:]/)[0])
+    .filter(Boolean)
+    .slice(0, 64);
+}
+
+function sanitizePromptSnippets(list) {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((x) => x && typeof x === "object" && typeof x.name === "string" && typeof x.prompt === "string")
+    .map((x) => ({ name: x.name.trim().slice(0, 40), prompt: x.prompt.trim().slice(0, 600) }))
+    .filter((x) => x.name && x.prompt)
+    .slice(0, 20);
+}
+
+function isDeniedUrl(rawUrl) {
+  const denied = bridgeState.settings && Array.isArray(bridgeState.settings.deniedDomains)
+    ? bridgeState.settings.deniedDomains
+    : [];
+  if (!denied.length || !rawUrl) return false;
+  let host = "";
+  try {
+    host = new URL(String(rawUrl)).hostname.toLowerCase();
+  } catch (_) {
+    const m = String(rawUrl).match(/^https?:\/\/([^/:?#]+)/i);
+    host = m ? m[1].toLowerCase() : "";
+  }
+  if (!host) return false;
+  return denied.some((d) => {
+    const rule = String(d || "").trim().toLowerCase();
+    if (!rule) return false;
+    if (rule.startsWith(".")) return host.endsWith(rule) || host === rule.slice(1);
+    return host === rule || host.endsWith(`.${rule}`);
+  });
+}
+
+function recordFailedRequest(entry) {
+  if (!entry || typeof entry !== "object") return;
+  if (entry.url && isDeniedUrl(entry.url)) return;
+  const item = {
+    url: redactSecrets(String(entry.url || "").slice(0, 400)),
+    method: String(entry.method || "GET").toUpperCase(),
+    status: Number(entry.status || 0),
+    error: redactSecrets(String(entry.error || "").slice(0, 160)),
+    preview: redactSecrets(String(entry.preview || "").slice(0, 240)),
+    tab_id: entry.tab_id !== undefined ? entry.tab_id : null,
+    ts_ms: Number(entry.ts_ms || Date.now()),
+  };
+  bridgeState.failedRequests.unshift(item);
+  if (bridgeState.failedRequests.length > MAX_FAILED_REQUESTS) {
+    bridgeState.failedRequests.length = MAX_FAILED_REQUESTS;
+  }
+}
 
 const INTERNAL_KERNEL_COMMANDS = new Set([
   "firefox_proc_list", "firefox_proc_nice", "firefox_proc_terminate", "firefox_mem_pressure",
@@ -67,6 +264,11 @@ const bridgeState = {
   lastPongMs: null,
   lastRttMs: null,
   recentEvents: [],
+  aiHistory: [],
+  aiHistoryVersion: 0,
+  aiLastError: null,
+  failedRequests: [],
+  aiStream: { active: false, model: "", prompt: "", text: "", chars: 0, thinking_chars: 0, started_ms: 0 },
   settings: {
     modelUrl: DEFAULT_SETTINGS.modelUrl,
     selectedModel: DEFAULT_SETTINGS.selectedModel,
@@ -75,6 +277,8 @@ const bridgeState = {
     ideToken: DEFAULT_SETTINGS.ideToken,
     hmrEnabled: DEFAULT_SETTINGS.hmrEnabled,
     domainRules: [],
+    deniedDomains: [],
+    promptSnippets: [],
     streams: { ...DEFAULT_SETTINGS.streams },
   },
 };
@@ -135,7 +339,236 @@ function assertLoopbackIdeUrl(rawUrl) {
   if (!m) {
     throw new Error("ide_url_must_be_loopback");
   }
+  if (m[2] !== undefined) {
+    const port = Number(m[2]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error("ide_url_must_be_loopback");
+    }
+  }
   return s;
+}
+
+function extractLoopbackOrigin(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  const m = s.match(/^(http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?)(?:[/?#]|$)/i);
+  if (!m) {
+    throw new Error("url_must_be_loopback");
+  }
+  if (m[2] !== undefined) {
+    const port = Number(m[2]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error("url_must_be_loopback");
+    }
+  }
+  return m[1];
+}
+
+function redactSecrets(raw) {
+  let s = String(raw ?? "");
+  if (!s) return s;
+  s = s.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]");
+  s = s.replace(/([?&](?:token|access_token|id_token|refresh_token|api[_-]?key|apikey|secret|password|passwd|code|session[_-]?id)=)[^&#\s"']+/gi, "$1[REDACTED]");
+  s = s.replace(/("(?:password|passwd|secret|token|access_token|refresh_token|id_token|api_key|apiKey|authorization)"\s*:\s*")[^"]*(")/gi, "$1[REDACTED]$2");
+  return s;
+}
+
+function sanitizeNodeListForRelay(nodes) {
+  if (!Array.isArray(nodes)) return nodes;
+  return nodes.map((n) => {
+    if (!n || typeof n !== "object") return n;
+    const copy = { ...n };
+    delete copy.value;
+    return copy;
+  });
+}
+
+let lastActiveWebTabId = null;
+
+function isOwnExtensionUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return false;
+  if (!browser.runtime || typeof browser.runtime.getURL !== "function") return false;
+  try {
+    const base = browser.runtime.getURL("");
+    return Boolean(base) && rawUrl.startsWith(base);
+  } catch (_) {
+    return false;
+  }
+}
+
+function isOwnExtensionTab(tab) {
+  return Boolean(tab && typeof tab.url === "string" && isOwnExtensionUrl(tab.url));
+}
+
+function isPreferredWebTab(tab) {
+  if (!tab || isOwnExtensionTab(tab)) return false;
+  const url = String(tab.url || "");
+  if (/^(about|chrome|moz-extension|view-source|resource):/i.test(url)) return false;
+  return true;
+}
+
+function pickBestWebTab(tabs, preferredOnly = false) {
+  if (!Array.isArray(tabs) || tabs.length === 0) return null;
+  const candidates = tabs.filter((t) => t && !isOwnExtensionTab(t));
+  if (candidates.length === 0) return null;
+  const preferred = candidates.filter(isPreferredWebTab);
+  if (preferredOnly && preferred.length === 0) return null;
+  const pool = preferred.length > 0 ? preferred : candidates;
+  pool.sort((a, b) => {
+    const actDiff = (b.active ? 1 : 0) - (a.active ? 1 : 0);
+    if (actDiff !== 0) return actDiff;
+    return Number(b.lastAccessed || 0) - Number(a.lastAccessed || 0);
+  });
+  return pool[0] || null;
+}
+
+function isExtensionUiSender(sender) {
+  if (sender && sender.id && browser.runtime && browser.runtime.id && sender.id !== browser.runtime.id) {
+    return false;
+  }
+  if (sender && sender.frameId !== undefined && sender.frameId !== 0) {
+    return false;
+  }
+  if (sender && sender.tab) {
+    const senderUrlOk = isOwnExtensionUrl(sender.url);
+    const tabUrlOk = !sender.tab.url || isOwnExtensionUrl(sender.tab.url);
+    return senderUrlOk && tabUrlOk;
+  }
+  if (sender && typeof sender.url === "string" && sender.url && browser.runtime && typeof browser.runtime.getURL === "function") {
+    return isOwnExtensionUrl(sender.url);
+  }
+  return true;
+}
+
+function loadAiHistory() {
+  if (aiHistoryReadyPromise) return aiHistoryReadyPromise;
+  if (!browser.storage || !browser.storage.local || typeof browser.storage.local.get !== "function") {
+    aiHistoryReadyPromise = Promise.resolve(bridgeState.aiHistory);
+    return aiHistoryReadyPromise;
+  }
+  aiHistoryReadyPromise = Promise.resolve(browser.storage.local.get(AI_CHAT_STORAGE_KEY))
+    .then((res) => {
+      const saved = res && res[AI_CHAT_STORAGE_KEY];
+      if (Array.isArray(saved)) {
+        bridgeState.aiHistory = saved
+          .filter((m) => m && typeof m === "object" && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
+          .slice(-MAX_AI_HISTORY)
+          .map((m) => ({
+            role: m.role,
+            content: m.content.slice(0, MAX_AI_ANSWER_CHARS),
+            model: m.model ? String(m.model).slice(0, 80) : undefined,
+            ts_ms: Number(m.ts_ms || Date.now()),
+          }));
+        if (bridgeState.aiHistory.length > 0) {
+          bridgeState.aiHistoryVersion += 1;
+        }
+      }
+      return bridgeState.aiHistory;
+    })
+    .catch(() => bridgeState.aiHistory);
+  return aiHistoryReadyPromise;
+}
+
+function saveAiHistory() {
+  if (bridgeState.aiHistory.length > MAX_AI_HISTORY) {
+    bridgeState.aiHistory = bridgeState.aiHistory.slice(-MAX_AI_HISTORY);
+  }
+  if (browser.storage && browser.storage.local && typeof browser.storage.local.set === "function") {
+    return Promise.resolve(
+      browser.storage.local.set({ [AI_CHAT_STORAGE_KEY]: bridgeState.aiHistory })
+    ).catch(() => {});
+  }
+  return Promise.resolve();
+}
+
+function extractSafeAiAnswer(data) {
+  if (!data || typeof data !== "object") return "";
+  if (data.message && typeof data.message === "object" && typeof data.message.content === "string") {
+    return data.message.content.trim();
+  }
+  for (const key of ["response", "reply", "answer", "content"]) {
+    if (typeof data[key] === "string" && data[key].trim()) {
+      return data[key].trim();
+    }
+  }
+  return "";
+}
+
+function pickSmallestOllamaModel(models) {
+  if (!Array.isArray(models) || models.length === 0) return "";
+  const scored = models
+    .map((m) => {
+      const id = typeof m === "string" ? m : String((m && (m.name || m.model || m.id)) || "").trim();
+      const size = typeof m === "object" && m && Number.isFinite(Number(m.size)) && Number(m.size) > 0
+        ? Number(m.size)
+        : Number.MAX_SAFE_INTEGER;
+      const lower = id.toLowerCase();
+      const preferBonus = /qwen2\.5-coder:1\.5b|1\.5b|1b|qwen|coder/.test(lower) ? 0 : 1;
+      return { id, size, preferBonus };
+    })
+    .filter((x) => x.id);
+  if (!scored.length) return "";
+  scored.sort((a, b) => (a.size - b.size) || (a.preferBonus - b.preferBonus) || a.id.localeCompare(b.id));
+  return scored[0].id;
+}
+
+function pickFastFallbackModel(models) {
+  if (!Array.isArray(models) || models.length === 0) return "";
+  const fast = models
+    .map((m) => {
+      const id = typeof m === "string" ? m : String((m && (m.name || m.model || m.id)) || "").trim();
+      const size = typeof m === "object" && m && Number.isFinite(Number(m.size)) && Number(m.size) > 0
+        ? Number(m.size)
+        : 0;
+      const lower = id.toLowerCase();
+      const rank = lower === "qwen2.5-coder:1.5b" ? 0 : (/coder/.test(lower) ? 1 : 2);
+      return { id, size, rank };
+    })
+    .filter((x) => x.id && x.size > 0 && x.size <= 1250000000);
+  if (!fast.length) return pickSmallestOllamaModel(models);
+  fast.sort((a, b) => (a.rank - b.rank) || (a.size - b.size) || a.id.localeCompare(b.id));
+  return fast[0].id;
+}
+
+async function buildSafeAiPageContext(tab, tabId) {
+  const sections = [];
+  if (tab && (tab.title || tab.url)) {
+    sections.push(`Page: ${redactSecrets(String(tab.title || "").slice(0, 160))}\nURL: ${redactSecrets(String(tab.url || "").slice(0, 300))}`);
+  }
+  if (tabId !== null) {
+    try {
+      const intel = await sendTabMessageSafe(tabId, { type: "hagibis_extract_intelligence" });
+      if (intel && typeof intel === "object") {
+        if (typeof intel.markdown === "string" && intel.markdown.trim()) {
+          sections.push(`Content (Markdown excerpt):\n${intel.markdown.slice(0, 1200)}`);
+        }
+        if (intel.a11y && typeof intel.a11y === "object") {
+          sections.push(`A11y Audit: score=${intel.a11y.score ?? "?"}, missing_alt=${intel.a11y.missing_alt ?? 0}, unlabeled_controls=${intel.a11y.unlabeled_controls ?? 0}, duplicate_ids=${intel.a11y.duplicate_ids ?? 0}, heading_skips=${intel.a11y.heading_skips ?? 0}`);
+        }
+        if (Array.isArray(intel.tables) && intel.tables.length > 0) {
+          sections.push(`Tables: ${intel.tables.length} detected (first headers: ${JSON.stringify(intel.tables[0].headers || []).slice(0, 200)})`);
+        }
+      }
+    } catch (_) {}
+    try {
+      const sem = await sendTabMessageSafe(tabId, { type: "hagibis_get_semantic_dom", max_nodes: 15 });
+      if (sem && Array.isArray(sem.nodes) && sem.nodes.length > 0) {
+        const lines = sem.nodes.slice(0, 15).map((n) => {
+          const roleOrTag = n.role || n.tag || "el";
+          const label = String(n.ariaLabel || n.text || n.placeholder || n.id || "").slice(0, 60);
+          return `- ${roleOrTag} ${n.selector || ""}${label ? ` "${label}"` : ""}`;
+        });
+        sections.push(`Interactive Semantic DOM (${sem.nodes.length} nodes):\n${lines.join("\n")}`);
+      }
+    } catch (_) {}
+  }
+  const relevantEvents = bridgeState.recentEvents
+    .filter((ev) => ev && /error|fail|console/i.test(String(ev.type || "")))
+    .slice(0, 6);
+  if (relevantEvents.length > 0) {
+    const evLines = relevantEvents.map((ev) => `- [${ev.type}] ${redactSecrets(String(ev.detail || ev.url || "").slice(0, 140))}`);
+    sections.push(`Recent Errors/Warnings:\n${evLines.join("\n")}`);
+  }
+  return sections.join("\n\n").slice(0, MAX_AI_CONTEXT_CHARS);
 }
 
 function loadSettings() {
@@ -148,14 +581,30 @@ function loadSettings() {
     .then((res) => {
       const saved = res && res[SETTINGS_STORAGE_KEY];
       if (!saved || typeof saved !== "object") return bridgeState.settings;
+      let modelUrl = DEFAULT_SETTINGS.modelUrl;
+      if (typeof saved.modelUrl === "string" && saved.modelUrl.trim()) {
+        try { modelUrl = assertLoopbackIdeUrl(saved.modelUrl); } catch (_) { modelUrl = DEFAULT_SETTINGS.modelUrl; }
+      }
+      let cockpitUrl = DEFAULT_SETTINGS.cockpitUrl;
+      if (typeof saved.cockpitUrl === "string" && saved.cockpitUrl.trim()) {
+        try { extractLoopbackOrigin(saved.cockpitUrl); cockpitUrl = saved.cockpitUrl.trim(); } catch (_) { cockpitUrl = DEFAULT_SETTINGS.cockpitUrl; }
+      }
+      let ideUrl = DEFAULT_SETTINGS.ideUrl;
+      if (typeof saved.ideUrl === "string" && saved.ideUrl.trim()) {
+        try { ideUrl = assertLoopbackIdeUrl(saved.ideUrl); } catch (_) { ideUrl = DEFAULT_SETTINGS.ideUrl; }
+      }
       bridgeState.settings = {
-        modelUrl: typeof saved.modelUrl === "string" && saved.modelUrl.trim() ? saved.modelUrl.trim() : DEFAULT_SETTINGS.modelUrl,
+        modelUrl,
         selectedModel: typeof saved.selectedModel === "string" && saved.selectedModel.trim() ? saved.selectedModel.trim() : DEFAULT_SETTINGS.selectedModel,
-        cockpitUrl: typeof saved.cockpitUrl === "string" && saved.cockpitUrl.trim() ? saved.cockpitUrl.trim() : DEFAULT_SETTINGS.cockpitUrl,
-        ideUrl: typeof saved.ideUrl === "string" && saved.ideUrl.trim() ? saved.ideUrl.trim() : DEFAULT_SETTINGS.ideUrl,
-        ideToken: typeof saved.ideToken === "string" ? saved.ideToken.trim() : "",
+        cockpitUrl,
+        ideUrl,
+        ideToken: (typeof saved.ideToken === "string" && saved.ideToken.trim())
+          ? saved.ideToken.trim()
+          : bridgeState.settings.ideToken,
         hmrEnabled: saved.hmrEnabled !== false,
         domainRules: sanitizeDomainRules(saved.domainRules),
+        deniedDomains: sanitizeDeniedDomains(saved.deniedDomains),
+        promptSnippets: sanitizePromptSnippets(saved.promptSnippets),
         streams: { ...DEFAULT_SETTINGS.streams, ...(saved.streams || {}) },
       };
       return bridgeState.settings;
@@ -190,32 +639,12 @@ async function sendTabMessageSafe(tabId, message) {
   }
 }
 
-async function executeUserScriptSafe(tabId, world, code, args) {
-  const safeWorld = world === "MAIN" ? "MAIN" : "ISOLATED";
+async function executeUserScriptSafe(tabId, _world, code, args) {
   if (!browser.scripting || typeof browser.scripting.executeScript !== "function") {
     return { ok: false, error: "scripting_api_unavailable", results: [] };
   }
-  if (safeWorld === "ISOLATED") {
-    // MV3 forbids eval / new Function in ISOLATED world; execute safe built-in reads directly or run in MAIN world.
-    try {
-      const results = await browser.scripting.executeScript({
-        target: { tabId },
-        world: "MAIN",
-        func: (src) => {
-          try {
-            // eslint-disable-next-line no-eval
-            return { ok: true, value: (0, eval)(`(function(){ ${src} })()`) };
-          } catch (e) {
-            return { ok: false, error: "csp_blocked_or_eval_failed", detail: String(e && e.message || e) };
-          }
-        },
-        args: [String(code || "return document.title;")],
-      });
-      return { ok: true, tab_id: tabId, world: "MAIN", results };
-    } catch (e) {
-      return { ok: false, error: "scripting_exec_failed", detail: String(e && e.message || e), results: [] };
-    }
-  }
+  // MV3 forbids eval / new Function in ISOLATED world; execute dynamic user code in MAIN world
+  // and explicitly report world: "MAIN" so callers know the actual execution realm.
   try {
     const results = await browser.scripting.executeScript({
       target: { tabId },
@@ -251,33 +680,41 @@ function isStreamAllowedBySettings(type) {
 }
 
 function saveSettings(next) {
-  const merged = {
-    modelUrl: (next && typeof next.modelUrl === "string" && next.modelUrl.trim())
-      ? next.modelUrl.trim().replace(/\/+$/, "")
-      : (bridgeState.settings.modelUrl || DEFAULT_SETTINGS.modelUrl),
-    selectedModel: (next && typeof next.selectedModel === "string" && next.selectedModel.trim())
-      ? next.selectedModel.trim()
-      : (bridgeState.settings.selectedModel || DEFAULT_SETTINGS.selectedModel),
-    cockpitUrl: (next && typeof next.cockpitUrl === "string" && next.cockpitUrl.trim())
-      ? next.cockpitUrl.trim()
-      : (bridgeState.settings.cockpitUrl || DEFAULT_SETTINGS.cockpitUrl),
-    ideUrl: (next && typeof next.ideUrl === "string" && next.ideUrl.trim())
-      ? next.ideUrl.trim()
-      : bridgeState.settings.ideUrl,
-    ideToken: next && typeof next.ideToken === "string"
-      ? next.ideToken.trim()
-      : bridgeState.settings.ideToken,
-    hmrEnabled: next && typeof next.hmrEnabled === "boolean" ? next.hmrEnabled : bridgeState.settings.hmrEnabled,
-    domainRules: next && Array.isArray(next.domainRules)
-      ? sanitizeDomainRules(next.domainRules)
-      : bridgeState.settings.domainRules,
-    streams: { ...DEFAULT_SETTINGS.streams, ...bridgeState.settings.streams, ...((next && next.streams) || {}) },
-  };
-  bridgeState.settings = merged;
-  if (browser.storage && browser.storage.local && typeof browser.storage.local.set === "function") {
-    return browser.storage.local.set({ [SETTINGS_STORAGE_KEY]: merged }).then(() => merged);
-  }
-  return Promise.resolve(merged);
+  return loadSettings().then(() => {
+    const merged = {
+      modelUrl: (next && typeof next.modelUrl === "string" && next.modelUrl.trim())
+        ? next.modelUrl.trim().replace(/\/+$/, "")
+        : (bridgeState.settings.modelUrl || DEFAULT_SETTINGS.modelUrl),
+      selectedModel: (next && typeof next.selectedModel === "string" && next.selectedModel.trim())
+        ? next.selectedModel.trim()
+        : (bridgeState.settings.selectedModel || DEFAULT_SETTINGS.selectedModel),
+      cockpitUrl: (next && typeof next.cockpitUrl === "string" && next.cockpitUrl.trim())
+        ? next.cockpitUrl.trim()
+        : (bridgeState.settings.cockpitUrl || DEFAULT_SETTINGS.cockpitUrl),
+      ideUrl: (next && typeof next.ideUrl === "string" && next.ideUrl.trim())
+        ? next.ideUrl.trim()
+        : bridgeState.settings.ideUrl,
+      ideToken: next && typeof next.ideToken === "string"
+        ? next.ideToken.trim()
+        : bridgeState.settings.ideToken,
+      hmrEnabled: next && typeof next.hmrEnabled === "boolean" ? next.hmrEnabled : bridgeState.settings.hmrEnabled,
+      domainRules: next && Array.isArray(next.domainRules)
+        ? sanitizeDomainRules(next.domainRules)
+        : bridgeState.settings.domainRules,
+      deniedDomains: next && Array.isArray(next.deniedDomains)
+        ? sanitizeDeniedDomains(next.deniedDomains)
+        : bridgeState.settings.deniedDomains,
+      promptSnippets: next && Array.isArray(next.promptSnippets)
+        ? sanitizePromptSnippets(next.promptSnippets)
+        : bridgeState.settings.promptSnippets,
+      streams: { ...DEFAULT_SETTINGS.streams, ...bridgeState.settings.streams, ...((next && next.streams) || {}) },
+    };
+    bridgeState.settings = merged;
+    if (browser.storage && browser.storage.local && typeof browser.storage.local.set === "function") {
+      return browser.storage.local.set({ [SETTINGS_STORAGE_KEY]: merged }).then(() => merged);
+    }
+    return merged;
+  });
 }
 
 async function applyDomainRulesForTab(tabId, url) {
@@ -291,7 +728,7 @@ async function applyDomainRulesForTab(tabId, url) {
     if (rule.host !== "*" && host !== rule.host && !host.endsWith(`.${rule.host}`)) continue;
     if (rule.css) {
       try {
-        await browser.tabs.sendMessage(tabId, {
+        await sendTabMessageSafe(tabId, {
           type: "hagibis_hmr_apply",
           hmr_id: `rule-${rule.host}`,
           css: rule.css,
@@ -301,7 +738,7 @@ async function applyDomainRulesForTab(tabId, url) {
     }
     if (rule.mock_url) {
       try {
-        await browser.tabs.sendMessage(tabId, {
+        await sendTabMessageSafe(tabId, {
           type: "hagibis_set_network_mock",
           mock: {
             url_pattern: rule.mock_url,
@@ -456,7 +893,12 @@ function connectNativeHost() {
     if (msg.type === "ipc_command") {
       recordUiEvent({ type: `cmd:${msg.topic || ""}`, ts_ms: Date.now() });
       handleIpcCommand(msg.topic || "", msg.payload || {}).catch((err) => {
-        postNative({ type: "command_error", topic: msg.topic, error: String(err) });
+        postNative({
+          type: "command_error",
+          topic: msg.topic,
+          request_id: (msg.payload && msg.payload.request_id) || null,
+          error: String(err),
+        });
       });
     }
   });
@@ -478,9 +920,23 @@ function connectNativeHost() {
   }
 }
 
+function parseNumericId(raw) {
+  if (raw === undefined || raw === null || raw === "" || typeof raw === "boolean") return null;
+  const n = Number(raw);
+  return Number.isFinite(n) && Number.isInteger(n) && n >= 0 ? n : null;
+}
+
 async function handleIpcCommand(topic, payload) {
   const cmd = payload.command || topic.split(".").pop();
   const reqId = payload.request_id || null;
+
+  async function resolveTargetTabId() {
+    if (payload && payload.tab_id !== undefined && payload.tab_id !== null && payload.tab_id !== "") {
+      return parseNumericId(payload.tab_id);
+    }
+    const tab = await getActiveTabSafe();
+    return tab && typeof tab.id === "number" ? tab.id : null;
+  }
 
   if (cmd === "ping") {
     postNative({
@@ -518,7 +974,18 @@ async function handleIpcCommand(topic, payload) {
   }
 
   if (cmd === "tab_activate") {
-    const tab = await browser.tabs.update(Number(payload.tab_id), { active: true });
+    const tabId = parseNumericId(payload.tab_id);
+    if (tabId === null) {
+      postNative({
+        type: "tab_activate_result",
+        request_id: reqId,
+        tab: null,
+        error: "invalid_tab_id",
+        ts_ms: Date.now(),
+      });
+      return;
+    }
+    const tab = await browser.tabs.update(tabId, { active: true });
     postNative({
       type: "tab_activate_result",
       request_id: reqId,
@@ -529,7 +996,18 @@ async function handleIpcCommand(topic, payload) {
   }
 
   if (cmd === "tab_close") {
-    const tabId = Number(payload.tab_id);
+    const tabId = parseNumericId(payload.tab_id);
+    if (tabId === null) {
+      postNative({
+        type: "tab_close_result",
+        request_id: reqId,
+        tab_id: null,
+        closed: false,
+        error: "invalid_tab_id",
+        ts_ms: Date.now(),
+      });
+      return;
+    }
     await browser.tabs.remove(tabId);
     postNative({
       type: "tab_close_result",
@@ -542,7 +1020,18 @@ async function handleIpcCommand(topic, payload) {
   }
 
   if (cmd === "tab_navigate") {
-    const tab = await browser.tabs.update(Number(payload.tab_id), { url: String(payload.url) });
+    const tabId = parseNumericId(payload.tab_id);
+    if (tabId === null) {
+      postNative({
+        type: "tab_navigate_result",
+        request_id: reqId,
+        tab: null,
+        error: "invalid_tab_id",
+        ts_ms: Date.now(),
+      });
+      return;
+    }
+    const tab = await browser.tabs.update(tabId, { url: String(payload.url) });
     postNative({
       type: "tab_navigate_result",
       request_id: reqId,
@@ -553,12 +1042,12 @@ async function handleIpcCommand(topic, payload) {
   }
 
   if (cmd === "export_state") {
-    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+    const tab = await getActiveTabSafe();
     const cookies = tab && tab.url ? await browser.cookies.getAll({ url: tab.url }) : [];
     let domState = null;
     if (tab && tab.id) {
       try {
-        domState = await browser.tabs.sendMessage(tab.id, { type: "hagibis_export_dom_state" });
+        domState = await sendTabMessageSafe(tab.id, { type: "hagibis_export_dom_state" });
       } catch (_) {}
     }
     postNative({
@@ -589,7 +1078,7 @@ async function handleIpcCommand(topic, payload) {
         imported += 1;
       } catch (_) {}
     }
-    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+    const tab = await getActiveTabSafe();
     if (tab && tab.id && payload.dom_state) {
       await sendTabMessageSafe(tab.id, {
         type: "hagibis_import_dom_state",
@@ -629,23 +1118,24 @@ async function handleIpcCommand(topic, payload) {
   }
 
   if (cmd === "dom_query") {
-    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
-    if (!tab || !tab.id) return;
-    const res = await browser.tabs.sendMessage(tab.id, {
+    const tabId = await resolveTargetTabId();
+    if (tabId === null) {
+      postNative({
+        type: "dom_query_result",
+        request_id: reqId,
+        tab_id: null,
+        result: null,
+        error: "no_target_tab",
+        ts_ms: Date.now(),
+      });
+      return;
+    }
+    const res = await sendTabMessageSafe(tabId, {
       type: "hagibis_dom_query",
       selector: payload.selector || "*",
     });
-    postNative({ type: "dom_query_result", request_id: reqId, result: res });
+    postNative({ type: "dom_query_result", request_id: reqId, tab_id: tabId, result: res, ts_ms: Date.now() });
     return;
-  }
-
-  async function resolveTargetTabId() {
-    if (payload && payload.tab_id !== undefined && payload.tab_id !== null && payload.tab_id !== "") {
-      const parsed = Number(payload.tab_id);
-      if (Number.isFinite(parsed)) return parsed;
-    }
-    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
-    return tab && typeof tab.id === "number" ? tab.id : null;
   }
 
   if (cmd === "exec_script") {
@@ -750,7 +1240,18 @@ async function handleIpcCommand(topic, payload) {
       });
       return;
     }
-    const win = await browser.windows.update(Number(payload.window_id), { focused: true });
+    const windowId = parseNumericId(payload.window_id);
+    if (windowId === null) {
+      postNative({
+        type: "window_focus_result",
+        request_id: reqId,
+        window: null,
+        error: "invalid_window_id",
+        ts_ms: Date.now(),
+      });
+      return;
+    }
+    const win = await browser.windows.update(windowId, { focused: true });
     postNative({
       type: "window_focus_result",
       request_id: reqId,
@@ -761,7 +1262,18 @@ async function handleIpcCommand(topic, payload) {
   }
 
   if (cmd === "window_close") {
-    const windowId = Number(payload.window_id);
+    const windowId = parseNumericId(payload.window_id);
+    if (windowId === null) {
+      postNative({
+        type: "window_close_result",
+        request_id: reqId,
+        window_id: null,
+        closed: false,
+        error: "invalid_window_id",
+        ts_ms: Date.now(),
+      });
+      return;
+    }
     if (!browser.windows || typeof browser.windows.remove !== "function") {
       postNative({
         type: "window_close_result",
@@ -797,7 +1309,7 @@ async function handleIpcCommand(topic, payload) {
       });
       return;
     }
-    const result = await browser.tabs.sendMessage(tabId, {
+    const result = await sendTabMessageSafe(tabId, {
       type: "hagibis_get_computed_style",
       selector: payload.selector,
       properties: payload.properties,
@@ -825,7 +1337,7 @@ async function handleIpcCommand(topic, payload) {
       });
       return;
     }
-    const result = await browser.tabs.sendMessage(tabId, {
+    const result = await sendTabMessageSafe(tabId, {
       ...payload,
       type: "hagibis_dispatch_synthetic_event",
     });
@@ -852,7 +1364,7 @@ async function handleIpcCommand(topic, payload) {
       });
       return;
     }
-    const result = await browser.tabs.sendMessage(tabId, {
+    const result = await sendTabMessageSafe(tabId, {
       type: "hagibis_get_semantic_dom",
       max_nodes: payload.max_nodes,
     });
@@ -879,7 +1391,7 @@ async function handleIpcCommand(topic, payload) {
       });
       return;
     }
-    const result = await browser.tabs.sendMessage(tabId, {
+    const result = await sendTabMessageSafe(tabId, {
       type: "hagibis_set_network_mock",
       mock: payload.mock || payload,
     });
@@ -906,7 +1418,7 @@ async function handleIpcCommand(topic, payload) {
       });
       return;
     }
-    const result = await browser.tabs.sendMessage(tabId, {
+    const result = await sendTabMessageSafe(tabId, {
       type: "hagibis_clear_network_mocks",
     });
     postNative({
@@ -920,10 +1432,20 @@ async function handleIpcCommand(topic, payload) {
   }
 
   if (INTERNAL_KERNEL_COMMANDS.has(cmd)) {
+    const hasExplicitTab = payload && payload.tab_id !== undefined && payload.tab_id !== null && payload.tab_id !== "";
+    const explicitTabId = hasExplicitTab ? parseNumericId(payload.tab_id) : null;
+    if (hasExplicitTab && explicitTabId === null) {
+      postNative({
+        type: "kernel_cmd_result",
+        command: cmd,
+        request_id: reqId,
+        result: { ok: false, error: "invalid_tab_id" },
+        ts_ms: Date.now(),
+      });
+      return;
+    }
     const activeTab = await getActiveTabSafe();
-    const tId = (payload && payload.tab_id !== undefined && payload.tab_id !== null && payload.tab_id !== "")
-      ? Number(payload.tab_id)
-      : (activeTab ? activeTab.id : null);
+    const tId = explicitTabId !== null ? explicitTabId : (activeTab ? activeTab.id : null);
     const result = await executeInternalKernelCommand(cmd, payload, activeTab, tId);
     postNative({
       type: "kernel_cmd_result",
@@ -934,6 +1456,15 @@ async function handleIpcCommand(topic, payload) {
     });
     return;
   }
+
+  postNative({
+    type: "command_error",
+    topic,
+    command: cmd,
+    request_id: reqId,
+    error: `unknown_command:${cmd}`,
+    ts_ms: Date.now(),
+  });
 }
 
 function sendHostRpc(rpcType, params) {
@@ -991,20 +1522,32 @@ function attachResponseBodyRewrite(requestId, findStr, replaceStr) {
   let filter;
   try {
     filter = browser.webRequest.filterResponseData(requestId);
-  } catch (_) {
+  } catch (err) {
+    console.warn("[Hagibis] filterResponseData failed:", err);
     return;
   }
   const dec = typeof TextDecoder === "function" ? new TextDecoder("utf-8") : null;
   const enc = typeof TextEncoder === "function" ? new TextEncoder() : null;
-  if (!dec || !enc) return;
+  if (!dec || !enc) {
+    try { filter.disconnect(); } catch (_) {}
+    return;
+  }
   let totalBytes = 0;
   let overflow = false;
   const chunks = [];
   filter.ondata = (ev) => {
     const bytes = new Uint8Array(ev.data);
     totalBytes += bytes.byteLength;
-    if (overflow || totalBytes > MAX_RESPONSE_FILTER_BYTES) {
+    if (overflow) {
+      filter.write(bytes);
+      return;
+    }
+    if (totalBytes > MAX_RESPONSE_FILTER_BYTES) {
       overflow = true;
+      for (const c of chunks) {
+        filter.write(c);
+      }
+      chunks.length = 0;
       filter.write(bytes);
       return;
     }
@@ -1130,7 +1673,7 @@ async function executeInternalKernelCommand(cmd, p, tab, tabId) {
     if (params.all_background) {
       const allTabs = await browser.tabs.query({});
       const targets = allTabs
-        .filter((t) => t && !t.active && !t.audible && !t.pinned && !t.discarded && typeof t.id === "number")
+        .filter((t) => t && !t.active && !t.audible && !t.pinned && !t.discarded && !isOwnExtensionUrl(t.url || "") && typeof t.id === "number")
         .map((t) => t.id);
       if (targets.length > 0) await browser.tabs.discard(targets);
       return { ok: true, discarded_count: targets.length, discarded_ids: targets };
@@ -1262,11 +1805,12 @@ async function executeInternalKernelCommand(cmd, p, tab, tabId) {
     const id = String(params.id || "").trim();
     if (!id) return { ok: false, error: "addon_id_required" };
     const selfId = (browser.runtime && browser.runtime.id) || "hagibis-bridge@local.hagibis";
-    if (id === selfId && params.enabled === false && !params.allow_self) {
+    const targetEnabled = Boolean(params.enabled);
+    if (id === selfId && !targetEnabled && !params.allow_self) {
       return { ok: false, error: "refused_self_disable" };
     }
-    await browser.management.setEnabled(id, Boolean(params.enabled));
-    return { ok: true, id, enabled: Boolean(params.enabled) };
+    await browser.management.setEnabled(id, targetEnabled);
+    return { ok: true, id, enabled: targetEnabled };
   }
 
   // 8. Privacy, Dynamic Proxy Routing & Internal DNS
@@ -1336,7 +1880,22 @@ async function executeInternalKernelCommand(cmd, p, tab, tabId) {
     if (!browser.scripting || typeof browser.scripting.registerContentScripts !== "function") {
       return { ok: false, error: "scripting_register_unavailable" };
     }
-    const spec = params.script && typeof params.script === "object" ? params.script : params;
+    const rawSpec = params.script && typeof params.script === "object" ? params.script : params;
+    const allowedKeys = [
+      "id",
+      "matches",
+      "excludeMatches",
+      "js",
+      "css",
+      "allFrames",
+      "runAt",
+      "world",
+      "persistAcrossSessions",
+    ];
+    const spec = {};
+    for (const k of allowedKeys) {
+      if (rawSpec[k] !== undefined) spec[k] = rawSpec[k];
+    }
     await browser.scripting.registerContentScripts([spec]);
     return { ok: true, id: spec.id || null };
   }
@@ -1361,8 +1920,12 @@ async function executeInternalKernelCommand(cmd, p, tab, tabId) {
     if (!css) return { ok: false, error: "css_required" };
     if (cmd === "css_insert") {
       await browser.scripting.insertCSS({ target: { tabId }, css });
+      if (!appliedCssByTab.has(tabId)) appliedCssByTab.set(tabId, new Set());
+      appliedCssByTab.get(tabId).add(css);
     } else {
       await browser.scripting.removeCSS({ target: { tabId }, css });
+      const set = appliedCssByTab.get(tabId);
+      if (set) set.delete(css);
     }
     return { ok: true, tab_id: tabId, bytes: css.length };
   }
@@ -1396,8 +1959,52 @@ async function executeInternalKernelCommand(cmd, p, tab, tabId) {
 
 async function getActiveTabSafe() {
   if (!browser.tabs || typeof browser.tabs.query !== "function") return null;
-  const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
-  return tab || null;
+  let currentTab = null;
+  try {
+    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+    currentTab = tab || null;
+  } catch (_) {}
+  if (currentTab && isPreferredWebTab(currentTab)) {
+    if (typeof currentTab.id === "number") {
+      lastActiveWebTabId = currentTab.id;
+    }
+    return currentTab;
+  }
+  if (lastActiveWebTabId !== null && typeof browser.tabs.get === "function") {
+    try {
+      const remembered = await browser.tabs.get(lastActiveWebTabId);
+      if (remembered && !isOwnExtensionTab(remembered)) {
+        return remembered;
+      }
+      lastActiveWebTabId = null;
+    } catch (_) {
+      lastActiveWebTabId = null;
+    }
+  }
+  let activeAcrossWindows = [];
+  try {
+    activeAcrossWindows = await browser.tabs.query({ active: true });
+    const bestActivePref = pickBestWebTab(activeAcrossWindows, true);
+    if (bestActivePref) {
+      if (typeof bestActivePref.id === "number") {
+        lastActiveWebTabId = bestActivePref.id;
+      }
+      return bestActivePref;
+    }
+  } catch (_) {}
+  try {
+    const allTabs = await browser.tabs.query({});
+    const bestAnyPref = pickBestWebTab(allTabs, true);
+    if (bestAnyPref) {
+      if (typeof bestAnyPref.id === "number") {
+        lastActiveWebTabId = bestAnyPref.id;
+      }
+      return bestAnyPref;
+    }
+    const bestAny = pickBestWebTab(activeAcrossWindows, false) || pickBestWebTab(allTabs, false);
+    if (bestAny) return bestAny;
+  } catch (_) {}
+  return currentTab;
 }
 
 function sendUiPing() {
@@ -1427,27 +2034,203 @@ function sendUiPing() {
 async function runUiAction(action, params) {
   await loadSettings();
   const p = params && typeof params === "object" ? params : {};
+  const hasExplicitTab = p.tab_id !== undefined && p.tab_id !== null && p.tab_id !== "";
+  const explicitTabId = hasExplicitTab ? parseNumericId(p.tab_id) : null;
+  if (hasExplicitTab && explicitTabId === null) {
+    return { ok: false, error: "invalid_tab_id" };
+  }
   let tab = null;
-  if (p.tab_id !== undefined && p.tab_id !== null && p.tab_id !== "") {
-    const parsed = Number(p.tab_id);
-    if (Number.isFinite(parsed) && browser.tabs && typeof browser.tabs.get === "function") {
-      try { tab = await browser.tabs.get(parsed); } catch (_) {}
+  const hasTabsGet = Boolean(browser.tabs && typeof browser.tabs.get === "function");
+  if (explicitTabId !== null && hasTabsGet) {
+    try { tab = await browser.tabs.get(explicitTabId); } catch (_) { tab = null; }
+    if (!tab) {
+      return { ok: false, error: "tab_not_found", tab_id: explicitTabId };
     }
   }
   if (!tab) tab = await getActiveTabSafe();
-  const tabId = p.tab_id !== undefined && p.tab_id !== null && p.tab_id !== "" ? Number(p.tab_id) : (tab ? tab.id : null);
+  const tabId = tab && typeof tab.id === "number"
+    ? tab.id
+    : (explicitTabId !== null && !hasTabsGet ? explicitTabId : null);
+
+  if (DENIED_TAB_ACTIONS.has(action) && tab && tab.url && isDeniedUrl(tab.url)) {
+    let host = "";
+    try { host = new URL(tab.url).hostname; } catch (_) {}
+    return { ok: false, error: "domain_denied_by_user_policy", host };
+  }
+
+  if (action === "failed_requests_list") {
+    return { ok: true, count: bridgeState.failedRequests.length, items: bridgeState.failedRequests.slice() };
+  }
+  if (action === "clear_failed_requests") {
+    bridgeState.failedRequests.length = 0;
+    return { ok: true, cleared: true };
+  }
+  if (action === "web_vitals") {
+    if (tabId === null) return { ok: false, error: "no_active_tab" };
+    return await sendTabMessageSafe(tabId, { type: "hagibis_get_web_vitals" });
+  }
+  if (action === "layout_overflow_check") {
+    if (tabId === null) return { ok: false, error: "no_active_tab" };
+    return await sendTabMessageSafe(tabId, { type: "hagibis_check_layout_overflow" });
+  }
+  if (action === "viewport_preset") {
+    const preset = String(p.preset || "desktop").toLowerCase();
+    const dims = preset === "mobile"
+      ? { width: 390, height: 844 }
+      : (preset === "tablet" ? { width: 768, height: 1024 } : { width: 1440, height: 900 });
+    let resized = false;
+    if (tab && typeof tab.windowId === "number" && browser.windows && typeof browser.windows.update === "function") {
+      try {
+        await browser.windows.update(tab.windowId, dims);
+        resized = true;
+      } catch (_) {}
+    }
+    let overflow = null;
+    if (tabId !== null && (!tab || !isDeniedUrl(tab.url || ""))) {
+      try { overflow = await sendTabMessageSafe(tabId, { type: "hagibis_check_layout_overflow" }); } catch (_) {}
+    }
+    return { ok: true, preset, ...dims, resized, overflow };
+  }
+  if (action === "undo_page_changes") {
+    let cssRemoved = 0;
+    if (tabId !== null && browser.scripting && typeof browser.scripting.removeCSS === "function") {
+      const set = appliedCssByTab.get(tabId);
+      if (set) {
+        for (const css of set) {
+          try { await browser.scripting.removeCSS({ target: { tabId }, css }); cssRemoved += 1; } catch (_) {}
+        }
+        appliedCssByTab.delete(tabId);
+      }
+    }
+    const neckoCleared = neckoRules.length;
+    neckoRules.length = 0;
+    let mocksCleared = false;
+    let highlightsCleared = false;
+    if (tabId !== null) {
+      try { await sendTabMessageSafe(tabId, { type: "hagibis_clear_network_mocks" }); mocksCleared = true; } catch (_) {}
+      try { await sendTabMessageSafe(tabId, { type: "hagibis_clear_highlights" }); highlightsCleared = true; } catch (_) {}
+    }
+    return { ok: true, css_removed: cssRemoved, necko_cleared: neckoCleared, mocks_cleared: mocksCleared, highlights_cleared: highlightsCleared };
+  }
+  if (action === "scan_dev_servers") {
+    if (typeof fetch !== "function") return { ok: false, error: "fetch_unavailable", servers: [] };
+    const checks = DEV_SCAN_PORTS.map(async (port) => {
+      const url = `http://127.0.0.1:${port}/`;
+      const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+      const t = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 700) : null;
+      try {
+        const opts = { method: "GET", redirect: "error" };
+        if (ctrl) opts.signal = ctrl.signal;
+        const resp = await fetch(url, opts);
+        return { port, url, up: true, status: resp.status };
+      } catch (_) {
+        return { port, url, up: false, status: 0 };
+      } finally {
+        if (t !== null) clearTimeout(t);
+      }
+    });
+    const servers = await Promise.all(checks);
+    return { ok: true, servers };
+  }
+  if (action === "ollama_ps") {
+    const modelBase = assertLoopbackIdeUrl(bridgeState.settings.modelUrl || DEFAULT_SETTINGS.modelUrl);
+    if (typeof fetch !== "function") return { ok: false, error: "fetch_unavailable", models: [] };
+    const resp = await fetch(`${modelBase}/api/ps`, { method: "GET", redirect: "error" });
+    const data = await resp.json().catch(() => ({}));
+    return { ok: resp.ok, status: resp.status, models: Array.isArray(data.models) ? data.models : [] };
+  }
+  if (action === "ollama_warm_model") {
+    const modelBase = assertLoopbackIdeUrl(bridgeState.settings.modelUrl || DEFAULT_SETTINGS.modelUrl);
+    const model = String(p.model || bridgeState.settings.selectedModel || DEFAULT_SETTINGS.selectedModel).trim();
+    if (typeof fetch !== "function") return { ok: false, error: "fetch_unavailable" };
+    const t0 = Date.now();
+    const warmOptions = buildOllamaModelOptions(model, p, true);
+    const warmCtrl = typeof AbortController === "function" ? new AbortController() : null;
+    const warmTimer = warmCtrl ? setTimeout(() => { try { warmCtrl.abort(); } catch (_) {} }, 180000) : null;
+    try {
+      const fetchOpts = {
+        method: "POST",
+        redirect: "error",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model, messages: [], keep_alive: "5m", stream: false, options: warmOptions }),
+      };
+      if (warmCtrl) fetchOpts.signal = warmCtrl.signal;
+      const resp = await fetch(`${modelBase}/api/chat`, fetchOpts);
+      return { ok: resp.ok, status: resp.status, model, duration_ms: Date.now() - t0 };
+    } catch (err) {
+      const isAbort = Boolean((warmCtrl && warmCtrl.signal && warmCtrl.signal.aborted) || (err && err.name === "AbortError"));
+      return {
+        ok: false,
+        status: 0,
+        model,
+        duration_ms: Date.now() - t0,
+        error: isAbort ? "warm_timeout" : String((err && err.message) || err),
+      };
+    } finally {
+      if (warmTimer !== null) clearTimeout(warmTimer);
+    }
+  }
+  if (action === "export_bug_report") {
+    const lines = [
+      `# Hagibis Bug Report`,
+      `- **Generated**: ${new Date().toISOString()}`,
+      `- **Title**: ${redactSecrets(String((tab && tab.title) || "Untitled").slice(0, 160))}`,
+      `- **URL**: ${redactSecrets(String((tab && tab.url) || "unknown").slice(0, 300))}`,
+    ];
+    if (tabId !== null && (!tab || !isDeniedUrl(tab.url || ""))) {
+      try {
+        const intel = await sendTabMessageSafe(tabId, { type: "hagibis_extract_intelligence" });
+        if (intel && intel.a11y) {
+          lines.push(`- **A11y Score**: ${intel.a11y.score ?? "?"} (missing_alt=${intel.a11y.missing_alt ?? 0}, unlabeled=${intel.a11y.unlabeled_controls ?? 0})`);
+        }
+        if (intel && Array.isArray(intel.detected_stack) && intel.detected_stack.length) {
+          lines.push(`- **Detected Stack**: ${intel.detected_stack.join(", ")}`);
+        }
+      } catch (_) {}
+      try {
+        const vit = await sendTabMessageSafe(tabId, { type: "hagibis_get_web_vitals" });
+        if (vit && vit.ok) {
+          lines.push(`- **Web Vitals**: LCP=${vit.lcp_ms ?? "?"}ms, CLS=${vit.cls ?? 0}, INP=${vit.inp_ms ?? "?"}ms, LongTasks=${vit.long_task_count ?? 0}, DOM=${vit.dom_nodes ?? 0}`);
+        }
+      } catch (_) {}
+    }
+    const errs = bridgeState.recentEvents.filter((e) => e && /error|fail|console/i.test(String(e.type || ""))).slice(0, 10);
+    if (errs.length) {
+      lines.push("", "## Recent Errors/Warnings", ...errs.map((e) => `- [${e.type}] ${redactSecrets(String(e.detail || e.url || "").slice(0, 200))}`));
+    }
+    if (bridgeState.failedRequests.length) {
+      lines.push("", "## Failed Requests", ...bridgeState.failedRequests.slice(0, 10).map((f) => `- \`${f.method} ${f.status}\` ${f.url}${f.error ? ` (${f.error})` : ""}`));
+    }
+    const lastAsst = bridgeState.aiHistory.filter((m) => m && m.role === "assistant").slice(-1)[0];
+    if (lastAsst && lastAsst.content) {
+      lines.push("", "## Latest Ask Hagibis AI Diagnosis", String(lastAsst.content).slice(0, 4000));
+    }
+    return { ok: true, report_md: lines.join("\n") };
+  }
+  if (action === "heal_proposals_list" || action === "heal_patch_approve" || action === "heal_patch_rollback") {
+    if (!nativePort) {
+      return { ok: true, offline: true, proposals: [], snapshots: [] };
+    }
+    try {
+      return await sendHostRpc(action, p);
+    } catch (err) {
+      return { ok: false, offline: true, error: String((err && err.message) || err), proposals: [], snapshots: [] };
+    }
+  }
 
   if (action === "tab_list") {
     const tabs = await browser.tabs.query({});
     return { ok: true, tabs: tabs.map(serializeTab) };
   }
   if (action === "tab_activate") {
-    const updated = await browser.tabs.update(Number(p.tab_id), { active: true });
+    const targetId = parseNumericId(p.tab_id);
+    if (targetId === null) return { ok: false, error: "invalid_tab_id" };
+    const updated = await browser.tabs.update(targetId, { active: true });
     return { ok: true, tab: serializeTab(updated) };
   }
   if (action === "semantic_dom") {
     if (tabId === null) return { ok: false, error: "no_active_tab" };
-    const result = await browser.tabs.sendMessage(tabId, {
+    const result = await sendTabMessageSafe(tabId, {
       type: "hagibis_get_semantic_dom",
       max_nodes: Number(p.max_nodes || 120),
     });
@@ -1455,7 +2238,7 @@ async function runUiAction(action, params) {
   }
   if (action === "dom_query") {
     if (tabId === null) return { ok: false, error: "no_active_tab" };
-    const result = await browser.tabs.sendMessage(tabId, {
+    const result = await sendTabMessageSafe(tabId, {
       type: "hagibis_dom_query",
       selector: String(p.selector || "button, a, input"),
     });
@@ -1463,7 +2246,7 @@ async function runUiAction(action, params) {
   }
   if (action === "computed_style") {
     if (tabId === null) return { ok: false, error: "no_active_tab" };
-    const result = await browser.tabs.sendMessage(tabId, {
+    const result = await sendTabMessageSafe(tabId, {
       type: "hagibis_get_computed_style",
       selector: String(p.selector || "body"),
       properties: Array.isArray(p.properties) ? p.properties : undefined,
@@ -1472,7 +2255,7 @@ async function runUiAction(action, params) {
   }
   if (action === "dispatch_event") {
     if (tabId === null) return { ok: false, error: "no_active_tab" };
-    const result = await browser.tabs.sendMessage(tabId, {
+    const result = await sendTabMessageSafe(tabId, {
       ...p,
       type: "hagibis_dispatch_synthetic_event",
     });
@@ -1525,7 +2308,7 @@ async function runUiAction(action, params) {
   }
   if (action === "hmr_reload") {
     if (tabId === null) return { ok: false, error: "no_active_tab" };
-    const result = await browser.tabs.sendMessage(tabId, {
+    const result = await sendTabMessageSafe(tabId, {
       type: "hagibis_hmr_apply",
       hmr_id: "manual",
       event_type: "js_reload",
@@ -1534,7 +2317,7 @@ async function runUiAction(action, params) {
   }
   if (action === "set_network_mock") {
     if (tabId === null) return { ok: false, error: "no_active_tab" };
-    const result = await browser.tabs.sendMessage(tabId, {
+    const result = await sendTabMessageSafe(tabId, {
       type: "hagibis_set_network_mock",
       mock: p.mock || p,
     });
@@ -1542,7 +2325,7 @@ async function runUiAction(action, params) {
   }
   if (action === "clear_network_mocks") {
     if (tabId === null) return { ok: false, error: "no_active_tab" };
-    const result = await browser.tabs.sendMessage(tabId, {
+    const result = await sendTabMessageSafe(tabId, {
       type: "hagibis_clear_network_mocks",
     });
     return { ok: true, tab_id: tabId, result };
@@ -1551,14 +2334,17 @@ async function runUiAction(action, params) {
     if (!tab || tabId === null) return { ok: false, error: "no_active_tab" };
     let sem = null;
     try {
-      sem = await browser.tabs.sendMessage(tabId, { type: "hagibis_get_semantic_dom", max_nodes: 80 });
+      sem = await sendTabMessageSafe(tabId, { type: "hagibis_get_semantic_dom", max_nodes: 80 });
     } catch (_) {}
+    const safeSem = sem && typeof sem === "object"
+      ? { ...sem, nodes: sanitizeNodeListForRelay(sem.nodes) }
+      : sem;
     postNative({
       type: "page_context",
       tab_id: tabId,
       url: tab.url || "",
       title: tab.title || "",
-      semantic_dom: sem,
+      semantic_dom: safeSem,
       ts_ms: Date.now(),
     });
     return {
@@ -1571,7 +2357,18 @@ async function runUiAction(action, params) {
     if (!browser.tabs || typeof browser.tabs.captureVisibleTab !== "function") {
       return { ok: false, error: "capture_api_unavailable" };
     }
-    const dataUrl = await browser.tabs.captureVisibleTab(null, { format: "png" });
+    const targetWinId = tab && typeof tab.windowId === "number" ? tab.windowId : null;
+    if (targetWinId !== null && typeof browser.tabs.query === "function") {
+      try {
+        const [visTab] = await browser.tabs.query({ active: true, windowId: targetWinId });
+        if (visTab && visTab.url && isDeniedUrl(visTab.url)) {
+          let host = "";
+          try { host = new URL(visTab.url).hostname; } catch (_) {}
+          return { ok: false, error: "domain_denied_by_user_policy", host };
+        }
+      } catch (_) {}
+    }
+    const dataUrl = await browser.tabs.captureVisibleTab(targetWinId, { format: "png" });
     const byteLen = typeof dataUrl === "string" ? dataUrl.length : 0;
     if (p.send_native !== false) {
       postNative({
@@ -1592,7 +2389,7 @@ async function runUiAction(action, params) {
       : action === "stop_picker"
         ? "hagibis_stop_picker"
         : "hagibis_highlight_selector";
-    const result = await browser.tabs.sendMessage(tabId, {
+    const result = await sendTabMessageSafe(tabId, {
       type: msgType,
       selector: p.selector,
       duration_ms: p.duration_ms,
@@ -1602,7 +2399,7 @@ async function runUiAction(action, params) {
   if (action === "macro_start" || action === "macro_stop" || action === "macro_get" || action === "macro_replay") {
     if (tabId === null) return { ok: false, error: "no_active_tab" };
     const msgType = `hagibis_${action}`;
-    const result = await browser.tabs.sendMessage(tabId, {
+    const result = await sendTabMessageSafe(tabId, {
       type: msgType,
       steps: p.steps,
     });
@@ -1619,7 +2416,7 @@ async function runUiAction(action, params) {
   }
   if (action === "extract_intelligence") {
     if (tabId === null) return { ok: false, error: "no_active_tab" };
-    const intelligence = await browser.tabs.sendMessage(tabId, {
+    const intelligence = await sendTabMessageSafe(tabId, {
       type: "hagibis_extract_intelligence",
     });
     if (p.send_native !== false) {
@@ -1646,7 +2443,7 @@ async function runUiAction(action, params) {
     }));
     let domState = null;
     try {
-      domState = await browser.tabs.sendMessage(tab.id, { type: "hagibis_export_dom_state" });
+      domState = await sendTabMessageSafe(tab.id, { type: "hagibis_export_dom_state" });
     } catch (_) {}
     return {
       ok: true,
@@ -1701,7 +2498,7 @@ async function runUiAction(action, params) {
     }
     let domRes = null;
     try {
-      domRes = await browser.tabs.sendMessage(tab.id, { type: "hagibis_clear_site_storage" });
+      domRes = await sendTabMessageSafe(tab.id, { type: "hagibis_clear_site_storage" });
     } catch (_) {}
     return { ok: true, cookies_removed: removedCookies, dom: domRes };
   }
@@ -1774,13 +2571,31 @@ async function runUiAction(action, params) {
       const resp = await fetch(`${modelBase}/api/tags`, { method: "GET" });
       const raw = await resp.json().catch(() => ({}));
       const list = Array.isArray(raw.models)
-        ? raw.models.map((m) => ({
-            id: m.name || m.model || "",
-            provider: "ollama",
-            size: m.size || 0,
-          })).filter((m) => m.id)
+        ? raw.models.map((m) => {
+            const rawSize = Number(m && m.size);
+            const hasSize = Number.isFinite(rawSize) && rawSize > 0;
+            return {
+              id: m.name || m.model || "",
+              provider: "ollama",
+              size: hasSize ? rawSize : 0,
+              size_gb: hasSize ? Number((rawSize / 1e9).toFixed(2)) : null,
+              heavy: hasSize && rawSize > 1500000000,
+            };
+          }).filter((m) => m.id)
         : [];
-      const active = bridgeState.settings.selectedModel || (list[0] ? list[0].id : "");
+      list.sort((a, b) => {
+        const sa = a.size > 0 ? a.size : Number.MAX_SAFE_INTEGER;
+        const sb = b.size > 0 ? b.size : Number.MAX_SAFE_INTEGER;
+        if (sa !== sb) return sa - sb;
+        const pa = /qwen2\.5-coder:1\.5b|1\.5b|1b|qwen|coder/i.test(a.id) ? 0 : 1;
+        const pb = /qwen2\.5-coder:1\.5b|1\.5b|1b|qwen|coder/i.test(b.id) ? 0 : 1;
+        if (pa !== pb) return pa - pb;
+        return a.id.localeCompare(b.id);
+      });
+      const savedModel = bridgeState.settings.selectedModel || "";
+      const active = (savedModel && (list.length === 0 || list.some((m) => m.id === savedModel)))
+        ? savedModel
+        : (pickSmallestOllamaModel(raw.models) || (list[0] ? list[0].id : ""));
       return {
         ok: resp.ok,
         status: resp.status,
@@ -1850,55 +2665,743 @@ async function runUiAction(action, params) {
     const data = await resp.json().catch(() => ({}));
     return { ok: resp.ok, status: resp.status, stage, data };
   }
-  if (action === "ask_hagibis") {
-    const prompt = String(p.prompt || "").trim();
-    if (!prompt) return { ok: false, error: "empty_prompt" };
+  if (action === "ai_chat_history") {
+    await loadAiHistory();
+    return { ok: true, history: bridgeState.aiHistory.slice() };
+  }
+  if (action === "ai_chat_clear") {
+    await loadAiHistory();
+    bridgeState.aiHistory = [];
+    bridgeState.aiLastError = null;
+    bridgeState.aiHistoryVersion += 1;
+    await saveAiHistory();
+    return { ok: true, cleared: true, ai_history_version: bridgeState.aiHistoryVersion };
+  }
+  if (action === "ask_hagibis_cancel") {
+    const hadActive = cancelActiveAiRequest("cancelled_by_user");
+    return { ok: true, cancelled: hadActive, reason: hadActive ? "cancelled_by_user" : "none" };
+  }
+  if (action === "cockpit_status") {
+    const origin = extractLoopbackOrigin(bridgeState.settings.cockpitUrl || DEFAULT_SETTINGS.cockpitUrl);
+    if (typeof fetch !== "function") return { ok: false, error: "fetch_unavailable" };
+    const t0 = Date.now();
+    const resp = await fetch(`${origin}/health`, { method: "GET", redirect: "error" });
+    const text = await resp.text().catch(() => "");
+    let healthData = {};
+    try { healthData = text ? JSON.parse(text) : {}; } catch (_) { healthData = { raw: text.slice(0, 400) }; }
+    let cockpitData = null;
+    try {
+      const cResp = await fetch(`${origin}/api/cockpit/status`, { method: "GET", redirect: "error" });
+      if (cResp.ok) cockpitData = await cResp.json().catch(() => null);
+    } catch (_) {}
+    return {
+      ok: resp.ok,
+      status: resp.status,
+      endpoint: origin,
+      duration_ms: Date.now() - t0,
+      data: cockpitData ? { health: healthData, cockpit: cockpitData } : healthData,
+    };
+  }
+  if (action === "trigger_self_heal") {
     const url = tab ? tab.url || "" : "";
-    const title = tab ? tab.title || "" : "";
-    postNative({ type: "ai_prompt", prompt, url, title, ts_ms: Date.now() });
-    if (p.use_ide !== false && typeof fetch === "function") {
+    const latestErr = bridgeState.recentEvents.find((ev) => ev && /error|fail|console/i.test(String(ev.type || "")));
+    let semExcerpt = null;
+    if (tabId !== null) {
       try {
-        const modelBase = assertLoopbackIdeUrl(bridgeState.settings.modelUrl || DEFAULT_SETTINGS.modelUrl);
-        if (/:11434$/i.test(modelBase)) {
-          const model = String(p.model || bridgeState.settings.selectedModel || DEFAULT_SETTINGS.selectedModel).trim();
-          const content = url ? `[Page: ${url}]\n${prompt}` : prompt;
-          const resp = await fetch(`${modelBase}/api/chat`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              model,
-              messages: [{ role: "user", content }],
-              stream: false,
-              keep_alive: "2m",
-            }),
-          });
-          if (resp.ok) {
-            const data = await resp.json().catch(() => ({}));
-            return { ok: true, mode: "ollama", model, endpoint: modelBase, data };
-          }
-        }
-      } catch (_) {}
-      try {
-        const baseUrl = assertLoopbackIdeUrl(bridgeState.settings.ideUrl);
-        const headers = { "Content-Type": "application/json" };
-        if (bridgeState.settings.ideToken) {
-          headers.Authorization = `Bearer ${bridgeState.settings.ideToken}`;
-        }
-        const chatBody = { prompt, context_url: url };
-        if (p.context) chatBody.context = String(p.context).slice(0, 8192);
-        if (p.model) chatBody.model = String(p.model).trim();
-        const resp = await fetch(`${baseUrl}/api/chat`, {
-          method: "POST",
-          headers,
-          body: JSON.stringify(chatBody),
-        });
-        if (resp.ok) {
-          const data = await resp.json().catch(() => ({}));
-          return { ok: true, mode: "web_ide", data };
+        const sem = await sendTabMessageSafe(tabId, { type: "hagibis_get_semantic_dom", max_nodes: 30 });
+        if (sem && Array.isArray(sem.nodes)) {
+          semExcerpt = sanitizeNodeListForRelay(sem.nodes.slice(0, 20));
         }
       } catch (_) {}
     }
-    return { ok: true, mode: "native_relay", queued: true };
+    const errMsg = latestErr
+      ? `${latestErr.type}: ${latestErr.detail || latestErr.url || "error"}`
+      : "Operator-triggered self-heal check";
+    postNative({
+      type: "runtime_error",
+      error_type: "healing_trigger",
+      message: errMsg.slice(0, 500),
+      source_url: url,
+      url,
+      line: 1,
+      col: 1,
+      tab_id: tabId,
+      semantic_excerpt: semExcerpt,
+      ts_ms: Date.now(),
+    });
+    return {
+      ok: true,
+      dispatched: true,
+      tab_id: tabId,
+      url,
+      error_preview: errMsg.slice(0, 200),
+      node_count: semExcerpt ? semExcerpt.length : 0,
+    };
+  }
+  if (action === "run_agent_steps") {
+    if (tabId === null) return { ok: false, error: "no_active_tab" };
+    const rawSteps = Array.isArray(p.steps) ? p.steps : [];
+    if (rawSteps.length === 0) return { ok: false, error: "empty_steps" };
+    const steps = rawSteps.slice(0, MAX_AGENT_STEPS);
+    const dryRun = Boolean(p.dry_run);
+    const results = [];
+    let executed = 0;
+    let failed = 0;
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i];
+      const kind = step && typeof step === "object" ? String(step.action || step.kind || "").toLowerCase() : "";
+      if (!ALLOWED_AGENT_STEP_KINDS.has(kind)) {
+        failed += 1;
+        results.push({ index: i, action: kind, ok: false, error: `unsupported_agent_step:${kind}` });
+        continue;
+      }
+      try {
+        let r = null;
+        if (dryRun && (kind === "click" || kind === "input" || kind === "scroll")) {
+          r = await sendTabMessageSafe(tabId, {
+            type: "hagibis_highlight_selector",
+            selector: step.selector,
+            duration_ms: Number(step.duration_ms || 2000),
+          });
+          if (r && typeof r === "object") r.dry_run = true;
+        } else if (kind === "click" || kind === "input" || kind === "scroll") {
+          r = await sendTabMessageSafe(tabId, {
+            ...step,
+            type: "hagibis_dispatch_synthetic_event",
+            event_kind: kind,
+          });
+        } else if (kind === "highlight") {
+          r = await sendTabMessageSafe(tabId, {
+            type: "hagibis_highlight_selector",
+            selector: step.selector,
+            duration_ms: step.duration_ms,
+          });
+        } else if (kind === "extract_intelligence") {
+          r = await sendTabMessageSafe(tabId, { type: "hagibis_extract_intelligence" });
+        } else if (kind === "semantic_dom") {
+          r = await sendTabMessageSafe(tabId, {
+            type: "hagibis_get_semantic_dom",
+            max_nodes: Number(step.max_nodes || 60),
+          });
+        }
+        const ok = Boolean(r && r.ok !== false && !r.error);
+        if (ok) executed += 1;
+        else failed += 1;
+        results.push({ index: i, action: kind, ok, result: r });
+      } catch (err) {
+        failed += 1;
+        results.push({ index: i, action: kind, ok: false, error: String(err && err.message ? err.message : err) });
+      }
+    }
+    return { ok: failed === 0, executed, failed, total: steps.length, results };
+  }
+  if (action === "ask_hagibis") {
+    const prompt = String(p.prompt || "").trim();
+    if (!prompt) return { ok: false, error: "empty_prompt" };
+    const isTabDenied = Boolean(tab && tab.url && isDeniedUrl(tab.url));
+    const url = (!isTabDenied && tab) ? (tab.url || "") : "";
+    const title = (!isTabDenied && tab) ? (tab.title || "") : "";
+    postNative({ type: "ai_prompt", prompt, url, title, ts_ms: Date.now() });
+    if (p.use_ide === false) {
+      return { ok: true, mode: "native_relay", queued: true };
+    }
+    if (typeof fetch !== "function") {
+      return { ok: false, error: "fetch_unavailable", attempts: [] };
+    }
+    await loadAiHistory();
+    bridgeState.aiLastError = null;
+
+    if (activeAiAbortController) {
+      cancelActiveAiRequest("superseded");
+    }
+    const hasExplicitTimeout = p.timeout_ms !== undefined && p.timeout_ms !== null;
+    const requestedModelName = String(p.model || bridgeState.settings.selectedModel || DEFAULT_SETTINGS.selectedModel).trim();
+    const initialTimeoutMs = Math.max(200, Math.min(900000, Number(hasExplicitTimeout ? p.timeout_ms : 420000)));
+    const effectiveInitialTimeoutMs = (!hasExplicitTimeout && isUltraHeavyCpuModel(requestedModelName))
+      ? 60000
+      : initialTimeoutMs;
+    const streamIdleMs = hasExplicitTimeout ? initialTimeoutMs : 180000;
+    const ceilingTimeoutMs = 900000;
+    let usedModel = requestedModelName;
+    let activePartial = { text: "", thinkingChars: 0 };
+    let controller = typeof AbortController === "function" ? new AbortController() : null;
+    activeAiAbortController = controller;
+    activeAiCancelReason = "";
+    let timedOut = false;
+    let requestFinished = false;
+    let ollamaBaseForProbe = "";
+    let timeoutHandle = null;
+    let ceilingHandle = null;
+    const totalStart = Date.now();
+    const probeOllamaBusy = async () => {
+      if (!ollamaBaseForProbe || typeof fetch !== "function") return false;
+      const probeCtrl = typeof AbortController === "function" ? new AbortController() : null;
+      const probeTimer = probeCtrl ? setTimeout(() => { try { probeCtrl.abort(); } catch (_) {} }, 3000) : null;
+      try {
+        const opts = { method: "GET", redirect: "error" };
+        if (probeCtrl) opts.signal = probeCtrl.signal;
+        const psResp = await fetch(`${ollamaBaseForProbe}/api/ps`, opts);
+        if (!psResp.ok) return false;
+        const psJson = await psResp.json().catch(() => ({}));
+        return Boolean(Array.isArray(psJson.models) && psJson.models.length > 0);
+      } catch (_) {
+        return false;
+      } finally {
+        if (probeTimer !== null) clearTimeout(probeTimer);
+      }
+    };
+    const scheduleAbortTimeout = (ms) => {
+      if (!controller || requestFinished) return;
+      if (timeoutHandle !== null) clearTimeout(timeoutHandle);
+      const thisCtrl = controller;
+      timeoutHandle = setTimeout(() => {
+        if (requestFinished || thisCtrl !== controller || (thisCtrl.signal && thisCtrl.signal.aborted)) return;
+        const isUltraStalled = isUltraHeavyCpuModel(usedModel) && activePartial.text.length === 0 && activePartial.thinkingChars === 0;
+        if (!hasExplicitTimeout && !isUltraStalled && (Date.now() - totalStart < ceilingTimeoutMs - 10000)) {
+          probeOllamaBusy().then((busy) => {
+            if (requestFinished || thisCtrl !== controller || (thisCtrl.signal && thisCtrl.signal.aborted)) return;
+            if (busy && (Date.now() - totalStart < ceilingTimeoutMs - 10000)) {
+              scheduleAbortTimeout(streamIdleMs);
+              return;
+            }
+            timedOut = true;
+            try { thisCtrl.abort(); } catch (_) {}
+          }).catch(() => {
+            if (requestFinished || thisCtrl !== controller || (thisCtrl.signal && thisCtrl.signal.aborted)) return;
+            timedOut = true;
+            try { thisCtrl.abort(); } catch (_) {}
+          });
+          return;
+        }
+        timedOut = true;
+        try { thisCtrl.abort(); } catch (_) {}
+      }, ms);
+    };
+    const clearAllTimers = () => {
+      if (timeoutHandle !== null) { clearTimeout(timeoutHandle); timeoutHandle = null; }
+      if (ceilingHandle !== null) { clearTimeout(ceilingHandle); ceilingHandle = null; }
+    };
+    if (controller) {
+      scheduleAbortTimeout(effectiveInitialTimeoutMs);
+      ceilingHandle = setTimeout(() => {
+        if (requestFinished) return;
+        timedOut = true;
+        try { if (controller) controller.abort(); } catch (_) {}
+      }, ceilingTimeoutMs);
+    }
+
+    let pageContext = "";
+    let contextSkippedDenied = false;
+    const isHeavyModel = isSlowOrThinkingModel(requestedModelName);
+    const contextMode = String(p.context_mode || (p.include_context === false ? "off" : "balanced")).toLowerCase();
+    const ctxCharCap = contextMode === "full"
+      ? 3200
+      : (isHeavyModel ? 900 : (contextMode === "compact" ? 1400 : MAX_AI_CONTEXT_CHARS));
+    const wasAborted = (err) => Boolean(
+      (controller && controller.signal && controller.signal.aborted) ||
+      (err && err.name === "AbortError")
+    );
+    const attempts = [];
+    const buildAbortResult = (modelUsed) => {
+      const elapsedMs = Date.now() - totalStart;
+      const elapsedSec = (elapsedMs / 1000).toFixed(1);
+      const localCancelReason = timedOut
+        ? "timeout"
+        : String((controller && controller._hgbCancelReason) || activeAiCancelReason || "cancelled_by_user");
+      if (!timedOut && activeAiAbortController === controller) {
+        activeAiCancelReason = "";
+      }
+      let hint;
+      if (timedOut) {
+        const modelLabel = modelUsed || String(p.model || bridgeState.settings.selectedModel || DEFAULT_SETTINGS.selectedModel);
+        hint = `Request timed out after ${elapsedSec}s on ${modelLabel}. On CPU-limited Ollama (MemoryHigh=2.5G / CPUQuota=60%), try qwen2.5-coder:1.5b or uncheck page context.`;
+      } else if (localCancelReason === "superseded") {
+        hint = "Cancelled because a newer Ask Hagibis request started.";
+      } else {
+        hint = "Request cancelled by user.";
+      }
+      return {
+        ok: false,
+        error: "ai_request_cancelled_or_timed_out",
+        timed_out: timedOut,
+        cancelled: !timedOut,
+        reason: localCancelReason,
+        model: modelUsed || null,
+        attempts,
+        duration_ms: elapsedMs,
+        hint,
+      };
+    };
+    try {
+      if (contextMode !== "off" && p.include_context !== false) {
+        if (typeof p.context === "string" && p.context.trim()) {
+          pageContext = redactSecrets(p.context.trim()).slice(0, ctxCharCap);
+        } else if (tab && tab.url && isDeniedUrl(tab.url)) {
+          contextSkippedDenied = true;
+          pageContext = "";
+        } else {
+          pageContext = (await buildSafeAiPageContext(tab, tabId)).slice(0, ctxCharCap);
+        }
+        if (p.compare_tab_id !== undefined && p.compare_tab_id !== null && p.compare_tab_id !== "") {
+          const cmpId = parseNumericId(p.compare_tab_id);
+          if (cmpId !== null && browser.tabs && typeof browser.tabs.get === "function") {
+            try {
+              const cmpTab = await browser.tabs.get(cmpId);
+              if (cmpTab && cmpTab.url && !isDeniedUrl(cmpTab.url)) {
+                const cmpCtx = (await buildSafeAiPageContext(cmpTab, cmpId)).slice(0, Math.floor(ctxCharCap / 2));
+                pageContext = `[Primary Tab Context]\n${pageContext.slice(0, Math.floor(ctxCharCap / 2))}\n\n[Comparison Tab Context]\n${cmpCtx}`;
+              }
+            } catch (_) {}
+          }
+        }
+      }
+      if (wasAborted(null)) {
+        clearAllTimers();
+        if (activeAiAbortController === controller) activeAiAbortController = null;
+        return buildAbortResult(p.model || bridgeState.settings.selectedModel);
+      }
+    } catch (ctxErr) {
+      clearAllTimers();
+      if (activeAiAbortController === controller) activeAiAbortController = null;
+      if (wasAborted(ctxErr)) {
+        return buildAbortResult(p.model || bridgeState.settings.selectedModel);
+      }
+    }
+
+    const systemPrompt =
+      "You are Hagibis AI, an expert Firefox browser, web, and systems engineering assistant. " +
+      "Provide complete, well-structured, meaningful, and actionable answers grounded in the attached page context, DOM, and errors. " +
+      "Use clear headings, bullet points, or code blocks when helpful, and always complete every sentence and section cleanly without cutting off.";
+    const userContent = pageContext ? `[Active Page Context]\n${pageContext}\n\n[User Question]\n${prompt}` : prompt;
+    const histSliceCount = isHeavyModel ? -2 : -4;
+    const histAsstCap = isHeavyModel ? 250 : 500;
+    const histUserCap = isHeavyModel ? 200 : 300;
+    const baseMessages = [
+      { role: "system", content: systemPrompt },
+      ...bridgeState.aiHistory.slice(histSliceCount).map((m) => ({
+        role: m.role,
+        content: m.role === "assistant" ? m.content.slice(0, histAsstCap) : m.content.slice(0, histUserCap),
+      })),
+      { role: "user", content: userContent },
+    ];
+
+    const recordTurn = async (answer, modelUsed) => {
+      bridgeState.aiHistory.push({ role: "user", content: prompt.slice(0, 2000), ts_ms: Date.now() });
+      bridgeState.aiHistory.push({ role: "assistant", content: String(answer || "").slice(0, MAX_AI_ANSWER_CHARS), model: modelUsed || undefined, ts_ms: Date.now() });
+      bridgeState.aiHistoryVersion += 1;
+      await saveAiHistory();
+    };
+    const recordAiError = (resObj) => {
+      if (resObj && resObj.reason === "superseded" && activeAiAbortController && activeAiAbortController !== controller) {
+        return resObj;
+      }
+      bridgeState.aiLastError = {
+        error: String((resObj && resObj.error) || "request_failed"),
+        hint: String((resObj && resObj.hint) || ""),
+        timed_out: Boolean(resObj && resObj.timed_out),
+        cancelled: Boolean(resObj && resObj.cancelled),
+        model: (resObj && resObj.model) || null,
+        ts_ms: Date.now(),
+      };
+      return resObj;
+    };
+
+    try {
+      let modelBase = "";
+      try {
+        modelBase = assertLoopbackIdeUrl(bridgeState.settings.modelUrl || DEFAULT_SETTINGS.modelUrl);
+      } catch (err) {
+        attempts.push({ backend: "ollama", endpoint: String(bridgeState.settings.modelUrl || ""), status: 0, error: String(err && err.message || err), duration_ms: 0 });
+      }
+
+      if (modelBase && /:11434$/i.test(modelBase)) {
+        ollamaBaseForProbe = modelBase;
+        usedModel = requestedModelName;
+        let resolvedModel = null;
+        let fallbackReason = null;
+        let useThinkFlag = true;
+        activePartial = { text: "", thinkingChars: 0 };
+        bridgeState.aiStream = {
+          active: true,
+          model: usedModel,
+          prompt: prompt.slice(0, 500),
+          text: "",
+          chars: 0,
+          thinking_chars: 0,
+          started_ms: totalStart,
+        };
+        const finalizeOllamaSuccess = async (resObj) => {
+          let fullAnswer = extractSafeAiAnswer(resObj.body);
+          let doneReason = (resObj.body && resObj.body.done_reason) ? String(resObj.body.done_reason) : "stop";
+          let continuations = 0;
+          const maxContinuations = isSlowOrThinkingModel(usedModel) ? 1 : 2;
+          while (
+            doneReason === "length" &&
+            continuations < maxContinuations &&
+            fullAnswer.length > 0 &&
+            fullAnswer.length < MAX_AI_ANSWER_CHARS &&
+            !wasAborted(null)
+          ) {
+            const contMessages = [
+              ...baseMessages,
+              { role: "assistant", content: fullAnswer },
+              {
+                role: "user",
+                content: "Continue seamlessly from the exact point where you stopped to finish your complete answer. Do not repeat anything already written.",
+              },
+            ];
+            const contRes = await callOllama(usedModel, useThinkFlag, contMessages, fullAnswer);
+            attempts.push({
+              backend: "ollama_continue",
+              endpoint: `${modelBase}/api/chat`,
+              model: usedModel,
+              status: contRes.resp.status,
+              error: contRes.resp.ok ? null : String((contRes.body && contRes.body.error) || `HTTP ${contRes.resp.status}`),
+              duration_ms: contRes.duration_ms,
+            });
+            if (!contRes.resp.ok) break;
+            const nextChunk = extractSafeAiAnswer(contRes.body);
+            if (!nextChunk || fullAnswer.endsWith(nextChunk.trim())) break;
+            fullAnswer = joinAiContinuation(fullAnswer, nextChunk).slice(0, MAX_AI_ANSWER_CHARS);
+            continuations += 1;
+            doneReason = (contRes.body && contRes.body.done_reason) ? String(contRes.body.done_reason) : "stop";
+          }
+          await recordTurn(fullAnswer, usedModel);
+          const evalCount = Number(resObj.body && resObj.body.eval_count);
+          const evalDurNs = Number(resObj.body && resObj.body.eval_duration);
+          const tokPerSec = (Number.isFinite(evalCount) && Number.isFinite(evalDurNs) && evalDurNs > 0)
+            ? Number((evalCount / (evalDurNs / 1e9)).toFixed(2))
+            : null;
+          const out = {
+            ok: true,
+            mode: "ollama",
+            model: usedModel,
+            resolved_model: resolvedModel,
+            endpoint: modelBase,
+            answer: fullAnswer,
+            done_reason: doneReason,
+            complete: doneReason !== "length",
+            continuations,
+            tok_per_sec: tokPerSec,
+            duration_ms: Date.now() - totalStart,
+            context_attached: Boolean(pageContext),
+            context_skipped_denied_domain: contextSkippedDenied,
+            history_len: bridgeState.aiHistory.length,
+            attempts,
+            data: resObj.body,
+          };
+          if (fallbackReason) out.fallback_reason = fallbackReason;
+          return out;
+        };
+        const callOllama = async (modelName, includeThinkFlag = true, msgs = baseMessages, prefixText = "") => {
+          const t0 = Date.now();
+          activePartial = { text: prefixText, thinkingChars: 0 };
+          bridgeState.aiStream = {
+            active: true,
+            model: modelName,
+            prompt: prompt.slice(0, 500),
+            text: prefixText.slice(0, MAX_AI_ANSWER_CHARS),
+            chars: prefixText.length,
+            thinking_chars: 0,
+            started_ms: totalStart,
+          };
+          const modelOptions = buildOllamaModelOptions(modelName, p, false);
+          const payload = {
+            model: modelName,
+            messages: msgs,
+            stream: true,
+            keep_alive: "5m",
+            options: modelOptions,
+          };
+          if (includeThinkFlag) {
+            payload.think = p.think === true;
+          }
+          const fetchOpts = {
+            method: "POST",
+            redirect: "error",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          };
+          if (controller) fetchOpts.signal = controller.signal;
+          const resp = await fetch(`${modelBase}/api/chat`, fetchOpts);
+          const body = await readOllamaChatBody(
+            resp,
+            () => { if (!hasExplicitTimeout) scheduleAbortTimeout(streamIdleMs); },
+            activePartial,
+            prefixText
+          );
+          if (wasAborted(null)) {
+            const abortErr = new Error(timedOut ? "timeout" : "cancelled");
+            abortErr.name = "AbortError";
+            throw abortErr;
+          }
+          return { resp, body, duration_ms: Date.now() - t0 };
+        };
+
+        try {
+          let r = await callOllama(usedModel, useThinkFlag, baseMessages, "");
+          attempts.push({
+            backend: "ollama",
+            endpoint: `${modelBase}/api/chat`,
+            model: usedModel,
+            status: r.resp.status,
+            error: r.resp.ok ? null : String((r.body && r.body.error) || `HTTP ${r.resp.status}`),
+            duration_ms: r.duration_ms,
+          });
+          if (r.resp.status === 400 && /think/i.test(String((r.body && r.body.error) || ""))) {
+            useThinkFlag = false;
+            r = await callOllama(usedModel, useThinkFlag, baseMessages, "");
+            attempts.push({
+              backend: "ollama_no_think_retry",
+              endpoint: `${modelBase}/api/chat`,
+              model: usedModel,
+              status: r.resp.status,
+              error: r.resp.ok ? null : String((r.body && r.body.error) || `HTTP ${r.resp.status}`),
+              duration_ms: r.duration_ms,
+            });
+          }
+          if (r.resp.status === 404) {
+            const tagsOpts = { method: "GET" };
+            if (controller) tagsOpts.signal = controller.signal;
+            const tagsResp = await fetch(`${modelBase}/api/tags`, tagsOpts);
+            if (tagsResp.ok) {
+              const tagsJson = await tagsResp.json().catch(() => ({}));
+              const fallbackModel = pickSmallestOllamaModel(tagsJson.models || []);
+              if (fallbackModel && fallbackModel !== usedModel) {
+                usedModel = fallbackModel;
+                resolvedModel = fallbackModel;
+                r = await callOllama(usedModel, useThinkFlag, baseMessages, "");
+                attempts.push({
+                  backend: "ollama_autoresolve",
+                  endpoint: `${modelBase}/api/chat`,
+                  model: usedModel,
+                  status: r.resp.status,
+                  error: r.resp.ok ? null : String((r.body && r.body.error) || `HTTP ${r.resp.status}`),
+                  duration_ms: r.duration_ms,
+                });
+              }
+            }
+          }
+          if (r.resp.ok) {
+            return await finalizeOllamaSuccess(r);
+          }
+        } catch (err) {
+          if (wasAborted(err)) {
+            if (timedOut && activePartial && activePartial.text && activePartial.text.trim().length > 0) {
+              const partialAnswer = `${activePartial.text.trim()}\n\n[Truncated: generation time limit reached]`;
+              attempts.push({
+                backend: "ollama",
+                endpoint: `${modelBase}/api/chat`,
+                model: usedModel,
+                status: 200,
+                error: "truncated_by_timeout",
+                duration_ms: Date.now() - totalStart,
+              });
+              await recordTurn(partialAnswer, usedModel);
+              return {
+                ok: true,
+                mode: "ollama",
+                model: usedModel,
+                resolved_model: resolvedModel,
+                endpoint: modelBase,
+                partial: true,
+                truncated_by_timeout: true,
+                answer: partialAnswer,
+                duration_ms: Date.now() - totalStart,
+                context_attached: Boolean(pageContext),
+                context_skipped_denied_domain: contextSkippedDenied,
+                history_len: bridgeState.aiHistory.length,
+                attempts,
+              };
+            }
+            if (timedOut && (!hasExplicitTimeout || p.allow_timeout_fallback === true)) {
+              const tagsCtrl = typeof AbortController === "function" ? new AbortController() : null;
+              const tagsTimer = tagsCtrl ? setTimeout(() => { try { tagsCtrl.abort(); } catch (_) {} }, 5000) : null;
+              let fallbackModel = "";
+              try {
+                const tagsOpts = { method: "GET", redirect: "error" };
+                if (tagsCtrl) tagsOpts.signal = tagsCtrl.signal;
+                const tagsResp = await fetch(`${modelBase}/api/tags`, tagsOpts);
+                if (tagsResp.ok) {
+                  const tagsJson = await tagsResp.json().catch(() => ({}));
+                  fallbackModel = pickFastFallbackModel(tagsJson.models || []);
+                }
+              } catch (_) {} finally {
+                if (tagsTimer !== null) clearTimeout(tagsTimer);
+              }
+              if (fallbackModel && fallbackModel !== usedModel) {
+                attempts.push({
+                  backend: "ollama",
+                  endpoint: `${modelBase}/api/chat`,
+                  model: usedModel,
+                  status: 0,
+                  error: "timeout_fallback_triggered",
+                  duration_ms: Date.now() - totalStart,
+                });
+                const retryCtrl = typeof AbortController === "function" ? new AbortController() : null;
+                controller = retryCtrl;
+                activeAiAbortController = retryCtrl;
+                activeAiCancelReason = "";
+                timedOut = false;
+                usedModel = fallbackModel;
+                resolvedModel = fallbackModel;
+                fallbackReason = "timeout_switched_to_fast_model";
+                scheduleAbortTimeout(initialTimeoutMs);
+                try {
+                  const fbRes = await callOllama(usedModel, useThinkFlag, baseMessages, "");
+                  attempts.push({
+                    backend: "ollama_timeout_fallback",
+                    endpoint: `${modelBase}/api/chat`,
+                    model: usedModel,
+                    status: fbRes.resp.status,
+                    error: fbRes.resp.ok ? null : String((fbRes.body && fbRes.body.error) || `HTTP ${fbRes.resp.status}`),
+                    duration_ms: fbRes.duration_ms,
+                  });
+                  if (fbRes.resp.ok) {
+                    return await finalizeOllamaSuccess(fbRes);
+                  }
+                } catch (fbErr) {
+                  if (wasAborted(fbErr)) {
+                    const res = buildAbortResult(usedModel);
+                    attempts.push({
+                      backend: "ollama_timeout_fallback",
+                      endpoint: `${modelBase}/api/chat`,
+                      model: usedModel,
+                      status: 0,
+                      error: res.reason,
+                      duration_ms: Date.now() - totalStart,
+                    });
+                    return recordAiError(res);
+                  }
+                  attempts.push({
+                    backend: "ollama_timeout_fallback",
+                    endpoint: `${modelBase}/api/chat`,
+                    model: usedModel,
+                    status: 0,
+                    error: String((fbErr && fbErr.message) || fbErr),
+                    duration_ms: Date.now() - totalStart,
+                  });
+                }
+              }
+            }
+            const res = buildAbortResult(usedModel);
+            attempts.push({
+              backend: "ollama",
+              endpoint: `${modelBase}/api/chat`,
+              model: usedModel,
+              status: 0,
+              error: res.reason,
+              duration_ms: Date.now() - totalStart,
+            });
+            return recordAiError(res);
+          }
+          attempts.push({
+            backend: "ollama",
+            endpoint: `${modelBase}/api/chat`,
+            model: usedModel,
+            status: 0,
+            error: String((err && err.message) || err),
+            duration_ms: Date.now() - totalStart,
+          });
+        }
+      }
+
+      // Fallback to loopback Hagibis Web IDE /api/chat
+      let ideBase = "";
+      try {
+        ideBase = assertLoopbackIdeUrl(bridgeState.settings.ideUrl);
+      } catch (err) {
+        attempts.push({ backend: "web_ide", endpoint: String(bridgeState.settings.ideUrl || ""), status: 0, error: String(err && err.message || err), duration_ms: 0 });
+      }
+      if (ideBase) {
+        const t0 = Date.now();
+        try {
+          const headers = { "Content-Type": "application/json" };
+          if (bridgeState.settings.ideToken) {
+            headers.Authorization = `Bearer ${bridgeState.settings.ideToken}`;
+          }
+          const chatBody = {
+            prompt,
+            context_url: url,
+            history: bridgeState.aiHistory.slice(-MAX_AI_HISTORY),
+          };
+          if (pageContext) chatBody.context = pageContext;
+          if (p.model) chatBody.model = String(p.model).trim();
+          const fetchOpts = {
+            method: "POST",
+            redirect: "error",
+            headers,
+            body: JSON.stringify(chatBody),
+          };
+          if (controller) fetchOpts.signal = controller.signal;
+          const resp = await fetch(`${ideBase}/api/chat`, fetchOpts);
+          const data = await resp.json().catch(() => ({}));
+          if (wasAborted(null)) {
+            const abortErr = new Error(timedOut ? "timeout" : "cancelled");
+            abortErr.name = "AbortError";
+            throw abortErr;
+          }
+          attempts.push({
+            backend: "web_ide",
+            endpoint: `${ideBase}/api/chat`,
+            status: resp.status,
+            error: resp.ok ? null : String((data && data.error) || `HTTP ${resp.status}`),
+            duration_ms: Date.now() - t0,
+          });
+          if (resp.ok) {
+            const answer = extractSafeAiAnswer(data);
+            await recordTurn(answer, p.model || "web_ide");
+            return {
+              ok: true,
+              mode: "web_ide",
+              model: p.model || null,
+              answer,
+              duration_ms: Date.now() - totalStart,
+              context_attached: Boolean(pageContext),
+              context_skipped_denied_domain: contextSkippedDenied,
+              history_len: bridgeState.aiHistory.length,
+              attempts,
+              data,
+            };
+          }
+        } catch (err) {
+          if (wasAborted(err)) {
+            const res = buildAbortResult(p.model || "web_ide");
+            attempts.push({
+              backend: "web_ide",
+              endpoint: `${ideBase}/api/chat`,
+              status: 0,
+              error: res.reason,
+              duration_ms: Date.now() - t0,
+            });
+            return recordAiError(res);
+          }
+          attempts.push({
+            backend: "web_ide",
+            endpoint: `${ideBase}/api/chat`,
+            status: 0,
+            error: String((err && err.message) || err),
+            duration_ms: Date.now() - t0,
+          });
+        }
+      }
+
+      return recordAiError({
+        ok: false,
+        error: "all_ai_backends_failed",
+        attempts,
+        duration_ms: Date.now() - totalStart,
+        hint: "Check Ollama (127.0.0.1:11434) RAM/load or start Hagibis Web IDE (127.0.0.1:4173).",
+      });
+    } finally {
+      requestFinished = true;
+      clearAllTimers();
+      if (activeAiAbortController === controller) {
+        bridgeState.aiStream = { active: false, model: "", prompt: "", text: "", chars: 0, thinking_chars: 0, started_ms: 0 };
+        activeAiAbortController = null;
+        activeAiCancelReason = "";
+      }
+    }
   }
   if (action === "apply_domain_rules") {
     if (!tab || tabId === null) return { ok: false, error: "no_active_tab" };
@@ -1910,10 +3413,17 @@ async function runUiAction(action, params) {
   return { ok: false, error: `unknown_action:${action}` };
 }
 
-function getUiStatusSnapshot() {
+function getUiStatusSnapshot(includeToken = false) {
   const version = (browser.runtime && typeof browser.runtime.getManifest === "function")
     ? browser.runtime.getManifest().version
     : "0.2.0";
+  const settingsOut = {
+    ...bridgeState.settings,
+    ideTokenConfigured: Boolean(bridgeState.settings.ideToken),
+  };
+  if (!includeToken) {
+    delete settingsOut.ideToken;
+  }
   return {
     ok: true,
     connected: Boolean(nativePort) && bridgeState.connected,
@@ -1925,28 +3435,54 @@ function getUiStatusSnapshot() {
     queued_events: pendingEvents.length,
     last_pong_ms: bridgeState.lastPongMs,
     last_rtt_ms: bridgeState.lastRttMs,
+    ai_stream: bridgeState.aiStream,
+    ai_history_version: bridgeState.aiHistoryVersion,
+    ai_last_error: bridgeState.aiLastError,
+    failed_request_count: bridgeState.failedRequests.length,
     recent_events: bridgeState.recentEvents.slice(0, MAX_UI_EVENTS),
-    settings: bridgeState.settings,
+    settings: settingsOut,
   };
 }
 
 browser.runtime.onMessage.addListener((msg, sender) => {
   if (!msg || typeof msg !== "object") return;
   if (msg.hagibis_event) {
+    const srcUrl = sender.url || (sender.tab ? sender.tab.url : "");
+    if (srcUrl && isDeniedUrl(srcUrl)) return;
+    if (msg.hagibis_event === "ajax_activity" && msg.data && Number(msg.data.status || 0) >= 400) {
+      recordFailedRequest({
+        url: msg.data.url || srcUrl,
+        method: msg.data.method || "GET",
+        status: msg.data.status,
+        preview: msg.data.response_preview || msg.data.body_preview || "",
+        tab_id: sender.tab ? sender.tab.id : null,
+      });
+    }
     if (!isStreamAllowedBySettings(msg.hagibis_event)) {
       return;
     }
     postNative({
       type: msg.hagibis_event,
       tab_id: sender.tab ? sender.tab.id : null,
-      url: sender.url || (sender.tab ? sender.tab.url : ""),
+      url: srcUrl,
       ts_ms: Date.now(),
       data: msg.data || {},
     });
     return;
   }
+  if (typeof msg.type === "string" && msg.type.startsWith("hagibis_ui_")) {
+    if (!isExtensionUiSender(sender)) {
+      return Promise.resolve({ ok: false, error: "unauthorized_sender" });
+    }
+  }
   if (msg.type === "hagibis_ui_get_status") {
-    return Promise.resolve(getUiStatusSnapshot());
+    const isOptionsPage = Boolean(
+      sender && typeof sender.url === "string" &&
+      browser.runtime && typeof browser.runtime.getURL === "function" &&
+      sender.url.startsWith(browser.runtime.getURL("options.html"))
+    );
+    const includeToken = Boolean(msg.include_token === true || isOptionsPage);
+    return loadSettings().then(() => getUiStatusSnapshot(includeToken));
   }
   if (msg.type === "hagibis_ui_ping") {
     return sendUiPing();
@@ -1990,7 +3526,14 @@ browser.webRequest.onCompleted.addListener(
   (details) => {
     const start = pendingRequests.get(details.requestId);
     pendingRequests.delete(details.requestId);
+    if (details.url && isDeniedUrl(details.url)) return;
     if (details.statusCode >= 400) {
+      recordFailedRequest({
+        url: details.url,
+        method: details.method,
+        status: details.statusCode,
+        tab_id: details.tabId,
+      });
       postNative({
         type: "network_failure",
         url: details.url,
@@ -2008,6 +3551,14 @@ browser.webRequest.onErrorOccurred.addListener(
   (details) => {
     const start = pendingRequests.get(details.requestId);
     pendingRequests.delete(details.requestId);
+    if (details.url && isDeniedUrl(details.url)) return;
+    recordFailedRequest({
+      url: details.url,
+      method: details.method,
+      status: 0,
+      error: details.error,
+      tab_id: details.tabId,
+    });
     postNative({
       type: "network_failure",
       url: details.url,
@@ -2112,6 +3663,9 @@ if (browser.tabs && browser.tabs.onCreated) {
 
 if (browser.tabs && browser.tabs.onRemoved) {
   browser.tabs.onRemoved.addListener((tabId, removeInfo) => {
+    if (tabId === lastActiveWebTabId) {
+      lastActiveWebTabId = null;
+    }
     if (!isStreamAllowedBySettings("tab_removed")) return;
     postNative({
       type: "tab_removed",
@@ -2125,6 +3679,11 @@ if (browser.tabs && browser.tabs.onRemoved) {
 
 if (browser.tabs && browser.tabs.onActivated) {
   browser.tabs.onActivated.addListener((activeInfo) => {
+    if (activeInfo && typeof activeInfo.tabId === "number" && browser.tabs && typeof browser.tabs.get === "function") {
+      Promise.resolve(browser.tabs.get(activeInfo.tabId)).then((t) => {
+        if (t && t.active && isPreferredWebTab(t)) lastActiveWebTabId = t.id;
+      }).catch(() => {});
+    }
     if (!isStreamAllowedBySettings("tab_activated")) return;
     postNative({
       type: "tab_activated",
@@ -2138,6 +3697,12 @@ if (browser.tabs && browser.tabs.onActivated) {
 
 if (browser.tabs && browser.tabs.onUpdated) {
   browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (tab && tab.active && isPreferredWebTab(tab) && typeof tabId === "number") {
+      lastActiveWebTabId = tabId;
+    } else if (tab && tabId === lastActiveWebTabId && !isPreferredWebTab(tab)) {
+      lastActiveWebTabId = null;
+    }
+    if (!isStreamAllowedBySettings("tab_updated")) return;
     if (
       !changeInfo ||
       (!Object.prototype.hasOwnProperty.call(changeInfo, "status") &&
@@ -2191,6 +3756,7 @@ if (browser.webNavigation && browser.webNavigation.onCompleted) {
 
 if (browser.webNavigation && browser.webNavigation.onErrorOccurred) {
   browser.webNavigation.onErrorOccurred.addListener((details) => {
+    if (!isStreamAllowedBySettings("webnav_error")) return;
     postNative({
       type: "webnav_error",
       tab_id: details.tabId,
@@ -2258,6 +3824,12 @@ function createMenuItems() {
       title: "Capture Screenshot for Hagibis",
       contexts: ["page"],
     });
+    browser.contextMenus.create({
+      id: "hagibis-ask-ai",
+      parentId: "hagibis-root",
+      title: "Ask Hagibis AI about Element / Selection",
+      contexts: ["all"],
+    });
   } catch (_) {}
 }
 
@@ -2283,6 +3855,53 @@ if (browser.contextMenus && browser.contextMenus.onClicked) {
       runUiAction("start_picker", { tab_id: tab ? tab.id : null }).catch(() => {});
     } else if (info.menuItemId === "hagibis-capture-shot") {
       runUiAction("capture_screenshot", { tab_id: tab ? tab.id : null, send_native: true }).catch(() => {});
+    } else if (info.menuItemId === "hagibis-ask-ai") {
+      if (browser.sidebarAction && typeof browser.sidebarAction.open === "function") {
+        try { browser.sidebarAction.open().catch(() => {}); } catch (_) {}
+      }
+      const tid = tab ? tab.id : null;
+      (async () => {
+        let elInfo = null;
+        if (tid !== null && (!tab || !isDeniedUrl(tab.url || ""))) {
+          try {
+            const res = await sendTabMessageSafe(tid, { type: "hagibis_get_context_target" });
+            if (res && res.ok && res.target) elInfo = res.target;
+          } catch (_) {}
+        }
+        const selText = String(info.selectionText || "").trim().slice(0, 1200);
+        const parts = [];
+        if (selText) parts.push(`Selected text:\n${selText}`);
+        if (elInfo) {
+          parts.push(`Target element: <${elInfo.tag}> ${elInfo.selector}`);
+          if (elInfo.framework_hints && elInfo.framework_hints.length) parts.push(`Stack: ${elInfo.framework_hints.join(", ")}`);
+          if (elInfo.html_excerpt) parts.push(`HTML:\n${elInfo.html_excerpt}`);
+        }
+        const prompt = selText
+          ? `Explain and help improve this selection or element on the page.`
+          : `Inspect this element for bugs, accessibility issues, and improvements.`;
+        await runUiAction("ask_hagibis", {
+          tab_id: tid,
+          prompt,
+          context: parts.join("\n\n") || undefined,
+          context_mode: "compact",
+          use_ide: true,
+        });
+      })().catch(() => {});
+    }
+  });
+}
+
+if (browser.commands && browser.commands.onCommand && typeof browser.commands.onCommand.addListener === "function") {
+  browser.commands.onCommand.addListener((command) => {
+    if (command === "hagibis_pick_element") {
+      runUiAction("start_picker", {}).catch(() => {});
+    } else if (command === "hagibis_hmr_reload") {
+      runUiAction("hmr_reload", {}).catch(() => {});
+    } else if (command === "hagibis_ask_selection") {
+      if (browser.sidebarAction && typeof browser.sidebarAction.open === "function") {
+        try { browser.sidebarAction.open().catch(() => {}); } catch (_) {}
+      }
+      runUiAction("ask_hagibis", { prompt: "Summarize this page and highlight any errors or quick wins.", context_mode: "compact", use_ide: true }).catch(() => {});
     }
   });
 }
@@ -2301,11 +3920,15 @@ if (browser.downloads && browser.downloads.onChanged) {
 if (browser.omnibox && browser.omnibox.onInputChanged) {
   const OMNIBOX_SUGGESTIONS = [
     { content: "ping", description: "hgb ping — Ping Native Messaging host" },
+    { content: "status", description: "hgb status — Probe Cockpit :8998 & Native Host" },
     { content: "ide", description: "hgb ide — Open Hagibis Web IDE" },
     { content: "dom", description: "hgb dom — Extract semantic viewport DOM" },
     { content: "md", description: "hgb md — Extract Markdown / tables / A11y" },
     { content: "pick", description: "hgb pick — Activate visual element picker" },
     { content: "shot", description: "hgb shot — Capture visible tab screenshot" },
+    { content: "summary", description: "hgb summary — Summarize active page with AI" },
+    { content: "heal", description: "hgb heal — Dispatch active tab to Self-Healer" },
+    { content: "clear", description: "hgb clear — Clear Ask Hagibis AI chat history" },
     { content: "ask ", description: "hgb ask <prompt> — Ask Hagibis AI about active tab" },
   ];
   browser.omnibox.onInputChanged.addListener((text, suggest) => {
@@ -2321,8 +3944,14 @@ if (browser.omnibox && browser.omnibox.onInputEntered) {
     const lower = raw.toLowerCase();
     if (lower === "ping") {
       sendUiPing().catch(() => {});
+    } else if (lower === "status") {
+      sendUiPing().catch(() => {});
+      runUiAction("cockpit_status", {}).catch(() => {});
     } else if (lower === "ide") {
-      if (browser.tabs && browser.tabs.create) browser.tabs.create({ url: bridgeState.settings.ideUrl });
+      try {
+        const safeIdeUrl = assertLoopbackIdeUrl(bridgeState.settings.ideUrl || DEFAULT_SETTINGS.ideUrl);
+        if (browser.tabs && browser.tabs.create) browser.tabs.create({ url: safeIdeUrl });
+      } catch (_) {}
     } else if (lower === "dom") {
       runUiAction("send_page_context", {}).catch(() => {});
     } else if (lower === "md") {
@@ -2331,9 +3960,24 @@ if (browser.omnibox && browser.omnibox.onInputEntered) {
       runUiAction("start_picker", {}).catch(() => {});
     } else if (lower === "shot") {
       runUiAction("capture_screenshot", { send_native: true }).catch(() => {});
+    } else if (lower === "summary") {
+      if (browser.sidebarAction && typeof browser.sidebarAction.open === "function") {
+        try { browser.sidebarAction.open().catch(() => {}); } catch (_) {}
+      }
+      runUiAction("ask_hagibis", { prompt: "Summarize this page concisely in bullet points.", include_context: true, use_ide: true }).catch(() => {});
+    } else if (lower === "heal") {
+      runUiAction("trigger_self_heal", {}).catch(() => {});
+    } else if (lower === "clear") {
+      runUiAction("ai_chat_clear", {}).catch(() => {});
     } else if (lower.startsWith("ask ")) {
+      if (browser.sidebarAction && typeof browser.sidebarAction.open === "function") {
+        try { browser.sidebarAction.open().catch(() => {}); } catch (_) {}
+      }
       runUiAction("ask_hagibis", { prompt: raw.slice(4).trim(), use_ide: true }).catch(() => {});
     } else if (raw) {
+      if (browser.sidebarAction && typeof browser.sidebarAction.open === "function") {
+        try { browser.sidebarAction.open().catch(() => {}); } catch (_) {}
+      }
       runUiAction("ask_hagibis", { prompt: raw, use_ide: true }).catch(() => {});
     }
   });

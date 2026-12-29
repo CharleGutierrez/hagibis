@@ -113,6 +113,10 @@ class HagibisFirefoxDaemon:
         self._last_healing_state: str = "IDLE"
         self._recent_errors: deque[Tuple[float, BrowserErrorPayload]] = deque(maxlen=64)
         self._errors_lock = threading.Lock()
+        self._recent_ai_prompts: deque[Dict[str, Any]] = deque(maxlen=32)
+        self._ai_prompts_lock = threading.Lock()
+        self._heal_proposals: deque[Dict[str, Any]] = deque(maxlen=16)
+        self._heal_proposals_lock = threading.Lock()
         self._healing_in_progress = threading.Event()
         self._heal_threads: list[threading.Thread] = []
         self._heal_threads_lock = threading.Lock()
@@ -165,6 +169,17 @@ class HagibisFirefoxDaemon:
         try:
             outcome = self.healer.handle_browser_error(err)
             self._last_healing_state = outcome.final_state
+            proposal = {
+                "id": outcome.snapshot_id or f"heal-{int(time.time() * 1000)}",
+                "status": outcome.status,
+                "file": outcome.rel_path or err.source_url,
+                "reason": str(outcome.reason or "")[:300],
+                "diff_preview": f"state={outcome.final_state} status={outcome.status} file={outcome.rel_path or err.source_url}",
+                "snapshot_id": outcome.snapshot_id,
+                "ts_ms": int(time.time() * 1000),
+            }
+            with self._heal_proposals_lock:
+                self._heal_proposals.append(proposal)
             self.ipc_bus.publish_threadsafe(
                 "healing.outcome",
                 {
@@ -278,6 +293,22 @@ class HagibisFirefoxDaemon:
         self.supervisor.on_restart = self._reconnect_bidi_after_restart
         await self.supervisor.start()
         self.supervisor.start_watchdog()
+        if self.config.auto_install_extension:
+            ext_dir = Path(__file__).resolve().parent / "extension"
+            m3 = MarionetteClient("127.0.0.1", self.config.marionette_port, timeout=15.0)
+            session_open = False
+            try:
+                await m3.connect()
+                await m3.new_session()
+                session_open = True
+                await m3.install_temporary_addon(ext_dir)
+            finally:
+                if session_open:
+                    try:
+                        await m3.delete_session()
+                    except Exception:
+                        pass
+                await m3.close()
         if self.config.remote_debugging_port > 0:
             client = WebDriverBiDiClient(
                 f"ws://127.0.0.1:{self.config.remote_debugging_port}/session",
@@ -291,16 +322,6 @@ class HagibisFirefoxDaemon:
                 await client.install_page_telemetry_preload()
             except WebDriverBiDiError as exc:
                 LOGGER.warning("Preload telemetry script rejected by Firefox BiDi: %s", exc)
-        if self.config.auto_install_extension:
-            ext_dir = Path(__file__).resolve().parent / "extension"
-            m3 = MarionetteClient("127.0.0.1", self.config.marionette_port, timeout=15.0)
-            try:
-                await m3.connect()
-                await m3.new_session()
-                await m3.install_temporary_addon(ext_dir)
-                await m3.delete_session()
-            finally:
-                await m3.close()
 
     async def _stop_live_firefox(self) -> None:
         if self.bidi_client is not None:
@@ -485,6 +506,48 @@ class HagibisFirefoxDaemon:
                 )
             except (TypeError, ValueError) as exc:
                 result = {"ok": False, "error": f"invalid_args: {exc}"}
+        elif cmd == "heal_proposals_list":
+            with self._heal_proposals_lock:
+                proposals = list(self._heal_proposals)
+            snapshots: list[str] = []
+            try:
+                snaps = getattr(self.healer, "snapshot_store", None)
+                if snaps is not None and hasattr(snaps, "_snapshots"):
+                    snapshots = list(getattr(snaps, "_snapshots", {}).keys())[-16:]
+                elif snaps is not None and hasattr(snaps, "list_snapshots"):
+                    snapshots = list(snaps.list_snapshots())[-16:]
+            except Exception:
+                snapshots = []
+            result = {"ok": True, "proposals": proposals, "snapshots": snapshots}
+        elif cmd == "heal_patch_approve":
+            pid = str(payload.get("id", "")).strip()
+            found = False
+            with self._heal_proposals_lock:
+                for item in self._heal_proposals:
+                    if str(item.get("id", "")) == pid or not pid:
+                        item["status"] = "approved"
+                        pid = str(item.get("id", pid))
+                        found = True
+                        break
+            if found:
+                try:
+                    self.governance_gate.record_audit("heal_patch_approve", {"id": pid})
+                except Exception:
+                    pass
+                result = {"ok": True, "id": pid, "status": "approved"}
+            else:
+                result = {"ok": False, "error": "proposal_not_found", "id": pid}
+        elif cmd == "heal_patch_rollback":
+            snap_id = str(payload.get("snapshot_id", "")).strip()
+            snaps = getattr(self.healer, "snapshot_store", None)
+            if snap_id and snaps is not None and hasattr(snaps, "restore"):
+                try:
+                    snaps.restore(snap_id)
+                    result = {"ok": True, "rolled_back": True, "snapshot_id": snap_id}
+                except Exception as exc:
+                    result = {"ok": False, "error": f"rollback_failed: {exc}"}
+            else:
+                result = {"ok": False, "error": "snapshot_not_found", "snapshot_id": snap_id}
         elif cmd == "firefox_mem_pressure":
             result = inspect_memory_pressure()
         else:
@@ -508,16 +571,49 @@ class HagibisFirefoxDaemon:
                 return
         self.ipc_bus.publish_threadsafe("firefox.ext.proc_result", out, source="daemon")
 
+    def _on_ai_prompt_event(self, envelope: Dict[str, Any]) -> None:
+        raw_payload = envelope.get("payload", envelope)
+        if not isinstance(raw_payload, dict):
+            raw_payload = {}
+        raw_ts = raw_payload.get("ts_ms")
+        try:
+            ts_ms = int(raw_ts) if raw_ts not in (None, "") else int(time.time() * 1000)
+        except (TypeError, ValueError):
+            ts_ms = int(time.time() * 1000)
+        entry = {
+            "prompt": str(raw_payload.get("prompt", ""))[:512],
+            "url": str(raw_payload.get("url", ""))[:256],
+            "title": str(raw_payload.get("title", ""))[:160],
+            "ts_ms": ts_ms,
+        }
+        with self._ai_prompts_lock:
+            self._recent_ai_prompts.append(entry)
+            prompt_count = len(self._recent_ai_prompts)
+        self.ipc_bus.publish_threadsafe(
+            "firefox.ext.ai_prompt_ack",
+            {
+                "type": "ai_prompt_ack",
+                "received": True,
+                "prompt_count": prompt_count,
+                "ts_ms": int(time.time() * 1000),
+            },
+            source="daemon",
+        )
+
     def start(self) -> None:
         if self._started:
             return
         self._stop_event.clear()
         self.ipc_bus.subscribe("firefox.ext.runtime_error", self._on_browser_error_event)
         self.ipc_bus.subscribe("browser.error", self._on_browser_error_event)
+        self.ipc_bus.subscribe("firefox.ext.ai_prompt", self._on_ai_prompt_event)
         self.ipc_bus.subscribe("firefox.cmd.firefox_proc_list", self._on_host_proc_cmd)
         self.ipc_bus.subscribe("firefox.cmd.firefox_proc_nice", self._on_host_proc_cmd)
         self.ipc_bus.subscribe("firefox.cmd.firefox_proc_terminate", self._on_host_proc_cmd)
         self.ipc_bus.subscribe("firefox.cmd.firefox_mem_pressure", self._on_host_proc_cmd)
+        self.ipc_bus.subscribe("firefox.cmd.heal_proposals_list", self._on_host_proc_cmd)
+        self.ipc_bus.subscribe("firefox.cmd.heal_patch_approve", self._on_host_proc_cmd)
+        self.ipc_bus.subscribe("firefox.cmd.heal_patch_rollback", self._on_host_proc_cmd)
         self.ipc_bus.start_in_background()
         if self.supervisor is not None:
             loop = self.ipc_bus._loop
@@ -568,6 +664,8 @@ class HagibisFirefoxDaemon:
                 launch_flags = None
         with self._errors_lock:
             recent_error_count = len(self._recent_errors)
+        with self._ai_prompts_lock:
+            recent_ai_prompt_count = len(self._recent_ai_prompts)
         watchdog_active = bool(
             self.supervisor is not None
             and self.supervisor._watchdog_task is not None
@@ -583,6 +681,7 @@ class HagibisFirefoxDaemon:
             "bidi_relay_active": self._bidi_relay is not None,
             "bidi_session_id": self.bidi_client.session_id if self.bidi_client is not None else None,
             "recent_error_count": recent_error_count,
+            "recent_ai_prompts": recent_ai_prompt_count,
             "watchdog_active": watchdog_active,
             "last_healing_state": self._last_healing_state,
             "firefox_launch_flags": launch_flags,

@@ -24,6 +24,10 @@
       <input type="text" id="opt-model-url" value="http://127.0.0.1:11434">
     </div>
     <div class="row">
+      <label for="opt-cockpit-url" style="min-width:150px;">Cockpit Telemetry URL</label>
+      <input type="text" id="opt-cockpit-url" value="http://127.0.0.1:8998/cockpit">
+    </div>
+    <div class="row">
       <label for="opt-ide-url" style="min-width:150px;">Hagibis Web IDE URL</label>
       <input type="text" id="opt-ide-url" value="http://127.0.0.1:4173">
     </div>
@@ -64,6 +68,22 @@
   </div>
 
   <div class="card">
+    <div class="card-title">Custom AI Prompt Snippets</div>
+    <div class="row">
+      <input type="text" id="opt-snippet-name" placeholder="Chip label (e.g. Tailwind Fix)" style="max-width:180px;">
+      <input type="text" id="opt-snippet-prompt" placeholder="Prompt template sent to Ask Hagibis AI">
+      <button type="button" class="btn" id="opt-snippet-add">Add</button>
+    </div>
+    <div id="opt-snippets-list" class="muted" style="margin-top:6px;">No custom prompt snippets saved.</div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Sensitive-Domain Denylist (Zero-Touch Sites)</div>
+    <textarea id="opt-denied-domains" placeholder="One domain per line (e.g. bank.com, mail.google.com, .gov)"></textarea>
+    <div class="muted" style="margin-top:4px;">Telemetry, DOM extraction, mocks, macros, and AI page context are automatically disabled on matching hosts.</div>
+  </div>
+
+  <div class="card">
     <div class="inline-actions">
       <button type="button" class="btn primary" id="opt-save">Save Settings</button>
       <button type="button" class="btn" id="opt-test">Test Native Connection</button>
@@ -75,11 +95,15 @@
     <div class="card-title">Omnibox &amp; DevTools Quick Reference</div>
     <pre class="output" style="margin:0;">Address bar (keyword: hgb):
   hgb ping        Ping Native Messaging host
+  hgb status      Probe Cockpit :8998 &amp; Native Host
   hgb ide         Open Hagibis Web IDE
   hgb dom         Extract semantic viewport DOM
   hgb md          Extract Markdown / tables / A11y
   hgb pick        Activate visual element picker
   hgb shot        Capture visible tab screenshot
+  hgb summary     Summarize active page with AI
+  hgb heal        Dispatch active tab to Self-Healer
+  hgb clear       Clear Ask Hagibis AI chat history
   hgb ask &lt;text&gt;  Ask Hagibis AI about active tab
 
 DevTools: Press F12 -> open the "Hagibis AI" tab.</pre>

@@ -43,7 +43,34 @@
   let flushTimer = null;
   let lastMutationTs = 0;
 
+  const recentRuntimeErrors = new Map();
+  const recentConsoleEvents = new Map();
+  const RUNTIME_ERROR_DEDUP_MS = 250;
+  const CONSOLE_DEDUP_MS = 100;
+
+  function shouldDedup(cache, key, windowMs) {
+    const now = Date.now();
+    const prev = cache.get(key);
+    if (prev !== undefined && now - prev < windowMs) {
+      return true;
+    }
+    cache.set(key, now);
+    if (cache.size > 64) {
+      for (const [k, ts] of cache.entries()) {
+        if (now - ts >= windowMs) cache.delete(k);
+      }
+    }
+    return false;
+  }
+
   function emit(eventName, data) {
+    if (eventName === "runtime_error" && data && typeof data === "object") {
+      const key = `${data.message || ""}|${data.source_url || ""}|${data.line || ""}|${data.col || ""}`;
+      if (shouldDedup(recentRuntimeErrors, key, RUNTIME_ERROR_DEDUP_MS)) return;
+    } else if (eventName === "console" && data && typeof data === "object") {
+      const key = `${data.level || ""}|${data.text || ""}`;
+      if (shouldDedup(recentConsoleEvents, key, CONSOLE_DEDUP_MS)) return;
+    }
     try {
       browser.runtime.sendMessage({ hagibis_event: eventName, data });
     } catch (_) {}
@@ -70,22 +97,31 @@
     try {
       const clone = document.documentElement.cloneNode(true);
       if (clone && typeof clone.querySelectorAll === "function") {
-        clone.querySelectorAll('input[type="password"], input[type="hidden"]').forEach((el) => {
+        clone.querySelectorAll('input[type="password"], input[type="hidden"], input[type="file"]').forEach((el) => {
           el.setAttribute("value", "[REDACTED]");
           if ("value" in el) el.value = "[REDACTED]";
         });
       }
       return String(clone.outerHTML || "").slice(0, MAX_DOM_SNAPSHOT_BYTES);
     } catch (_) {
-      return String(document.documentElement.outerHTML || "").slice(0, MAX_DOM_SNAPSHOT_BYTES);
+      return "";
     }
   }
 
   function isSensitiveElement(el) {
     if (!el || el.nodeType !== 1) return false;
-    const tag = el.tagName.toLowerCase();
-    const type = (el.getAttribute("type") || "").toLowerCase();
+    const tag = (el.tagName || "").toLowerCase();
+    const type = ((el.getAttribute && el.getAttribute("type")) || el.type || "").toLowerCase();
     return tag === "input" && (type === "password" || type === "file" || type === "hidden");
+  }
+
+  function redactSecrets(raw) {
+    let s = String(raw ?? "");
+    if (!s) return s;
+    s = s.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]");
+    s = s.replace(/([?&](?:token|access_token|id_token|refresh_token|api[_-]?key|apikey|secret|password|passwd|code|session[_-]?id)=)[^&#\s"']+/gi, "$1[REDACTED]");
+    s = s.replace(/("(?:password|passwd|secret|token|access_token|refresh_token|id_token|api_key|apiKey|authorization)"\s*:\s*")[^"]*(")/gi, "$1[REDACTED]$2");
+    return s;
   }
 
   function safeCloneExecState() {
@@ -337,9 +373,9 @@
         const vis = inspectVisibility(el, geom, cs);
         if (!inViewport || !vis.visible) continue;
         const tag = el.tagName ? el.tagName.toLowerCase() : "";
-        const isPwd = isPasswordInput(el);
+        const isSensitive = isSensitiveElement(el) || isPasswordInput(el);
         let value = null;
-        if (isPwd) {
+        if (isSensitive) {
           value = "[REDACTED]";
         } else if (tag === "input" || tag === "textarea" || tag === "select") {
           value = typeof el.value === "string"
@@ -354,7 +390,7 @@
           name: (el.getAttribute && el.getAttribute("name")) ||
             (typeof el.name === "string" && el.name ? el.name : null),
           type: (el.getAttribute && el.getAttribute("type")) || null,
-          text: isPwd ? "" : (el.innerText || el.textContent || "").trim().slice(0, 120),
+          text: isSensitive ? "" : (el.innerText || el.textContent || "").trim().slice(0, 120),
           value,
           ariaLabel: (el.getAttribute && el.getAttribute("aria-label")) || null,
           placeholder: (el.getAttribute && el.getAttribute("placeholder")) || null,
@@ -389,6 +425,7 @@
     return {
       url: (window.location && window.location.href) || "",
       title: document.title || "",
+      detected_stack: detectFrameworkHints(document.body || document.documentElement),
       viewport: { width: vpW, height: vpH, scrollX, scrollY },
       nodes,
     };
@@ -512,10 +549,10 @@
       }
 
       if (eventKind === "input") {
-        if (isPasswordInput(el)) {
+        if (isSensitiveElement(el) || isPasswordInput(el)) {
           return {
             ok: false,
-            error: "password_input_excluded",
+            error: isPasswordInput(el) ? "password_input_excluded" : "sensitive_input_excluded",
             selector: resolvedSelector,
             event_kind: eventKind,
             ts_ms: Date.now(),
@@ -797,24 +834,28 @@
     }
 
     function summarizeWsData(data) {
-      if (typeof data === "string") {
-        return { byte_length: data.length, preview: data.slice(0, WS_PREVIEW_MAX_CHARS) };
+      try {
+        if (typeof data === "string") {
+          return { byte_length: data.length, preview: redactSecrets(data.slice(0, WS_PREVIEW_MAX_CHARS)) };
+        }
+        if (data && typeof data.byteLength === "number") {
+          let preview = "[binary]";
+          try {
+            const bytes = data instanceof ArrayBuffer
+              ? new Uint8Array(data, 0, Math.min(WS_PREVIEW_MAX_CHARS, data.byteLength))
+              : new Uint8Array(data.buffer, data.byteOffset || 0, Math.min(WS_PREVIEW_MAX_CHARS, data.byteLength));
+            preview = redactSecrets(new TextDecoder("utf-8", { fatal: false }).decode(bytes).slice(0, WS_PREVIEW_MAX_CHARS));
+          } catch (_) {}
+          return { byte_length: data.byteLength, preview };
+        }
+        if (data && typeof data.size === "number") {
+          return { byte_length: data.size, preview: "[Blob]" };
+        }
+        const s = String(data);
+        return { byte_length: s.length, preview: redactSecrets(s.slice(0, WS_PREVIEW_MAX_CHARS)) };
+      } catch (_) {
+        return { byte_length: 0, preview: "[unserializable]" };
       }
-      if (data && typeof data.byteLength === "number") {
-        let preview = "[binary]";
-        try {
-          const bytes = data instanceof ArrayBuffer
-            ? new Uint8Array(data, 0, Math.min(WS_PREVIEW_MAX_CHARS, data.byteLength))
-            : new Uint8Array(data.buffer, data.byteOffset || 0, Math.min(WS_PREVIEW_MAX_CHARS, data.byteLength));
-          preview = new TextDecoder("utf-8", { fatal: false }).decode(bytes).slice(0, WS_PREVIEW_MAX_CHARS);
-        } catch (_) {}
-        return { byte_length: data.byteLength, preview };
-      }
-      if (data && typeof data.size === "number") {
-        return { byte_length: data.size, preview: "[Blob]" };
-      }
-      const s = String(data);
-      return { byte_length: s.length, preview: s.slice(0, WS_PREVIEW_MAX_CHARS) };
     }
 
     function WrappedWebSocket(url, protocols) {
@@ -932,7 +973,7 @@
                     duration_ms: durationMs,
                     in_flight: inFlightAjax,
                     mocked: false,
-                    response_preview: String(text || "").slice(0, AJAX_PREVIEW_MAX_CHARS),
+                    response_preview: redactSecrets(String(text || "").slice(0, AJAX_PREVIEW_MAX_CHARS)),
                   });
                 },
                 () => {
@@ -1021,6 +1062,12 @@
           const bodyStr = typeof mock.body === "string" ? mock.body : String(mock.body || "");
           const status = typeof mock.status === "number" ? mock.status : 200;
           const headersObj = mock.headers || {};
+          let aborted = false;
+          const origAbort = typeof xhr.abort === "function" ? xhr.abort.bind(xhr) : null;
+          xhr.abort = function () {
+            aborted = true;
+            if (origAbort) return origAbort();
+          };
           try {
             Object.defineProperty(xhr, "readyState", { value: 4, configurable: true });
             Object.defineProperty(xhr, "status", { value: status, configurable: true });
@@ -1052,6 +1099,7 @@
             response_preview: bodyStr.slice(0, AJAX_PREVIEW_MAX_CHARS),
           });
           const fireMockEvents = () => {
+            if (aborted) return;
             if (typeof xhr.dispatchEvent === "function") {
               try { xhr.dispatchEvent(new Event("readystatechange")); } catch (_) {}
               try { xhr.dispatchEvent(new Event("load")); } catch (_) {}
@@ -1090,7 +1138,7 @@
             duration_ms: Math.max(0, Date.now() - reqStartTs),
             in_flight: inFlightAjax,
             mocked: false,
-            response_preview: preview,
+            response_preview: redactSecrets(preview),
           });
         };
         try {
@@ -1444,14 +1492,14 @@
           try {
             const c = target.cloneNode(true);
             if (c && typeof c.querySelectorAll === "function") {
-              c.querySelectorAll('input[type="password"], input[type="hidden"]').forEach((n) => {
+              c.querySelectorAll('input[type="password"], input[type="hidden"], input[type="file"]').forEach((n) => {
                 n.setAttribute("value", "[REDACTED]");
                 if ("value" in n) n.value = "[REDACTED]";
               });
             }
             excerpt = String(c.outerHTML || "").slice(0, 1024);
           } catch (_) {
-            excerpt = target.outerHTML.slice(0, 1024);
+            excerpt = "";
           }
         } else {
           excerpt = target.outerHTML.slice(0, 1024);
@@ -1465,6 +1513,7 @@
         outer_html_excerpt: excerpt,
         rect: computeElementGeometry(target),
         styles: getComputedStyleInfo(sel, null).styles || {},
+        framework_hints: detectFrameworkHints(target),
       };
       emit("element_picked", payload);
       stopElementPicker();
@@ -1483,6 +1532,207 @@
     return { ok: true, active: true };
   }
 
+  let activeHighlightRestore = null;
+
+  function detectFrameworkHints(el) {
+    const hints = [];
+    const seen = new Set();
+    const add = (name) => { if (!seen.has(name)) { seen.add(name); hints.push(name); } };
+    try {
+      let cur = el || null;
+      let depth = 0;
+      while (cur && depth < 6) {
+        try {
+          const keys = Object.keys(cur);
+          if (keys.some((k) => k.startsWith("__reactFiber") || k.startsWith("__reactProps") || k.startsWith("__reactInternalInstance"))) {
+            add("React");
+          }
+          if (keys.some((k) => k.startsWith("__vueParentComponent") || k === "__vue__")) {
+            add("Vue");
+          }
+        } catch (_) {}
+        if (cur.attributes) {
+          for (let i = 0; i < cur.attributes.length; i++) {
+            const an = String(cur.attributes[i].name || "");
+            if (an.startsWith("data-v-")) add("Vue");
+            if (an === "data-reactroot") add("React");
+            if (an.startsWith("data-astro-")) add("Astro");
+          }
+        }
+        const cls = typeof cur.className === "string" ? cur.className : "";
+        if (cls) {
+          if (/\bsvelte-[a-z0-9_-]+/i.test(cls)) add("Svelte");
+          const twMatches = cls.match(/(?:^|\s)(?:flex|grid|items-|justify-|gap-|px-|py-|pt-|pb-|pl-|pr-|mx-|my-|bg-|text-|rounded-|shadow-|border-|w-|h-|max-w-|min-h-|space-[xy]-|overflow-|font-)/g);
+          if (twMatches && twMatches.length >= 2) add("Tailwind");
+        }
+        cur = cur.parentElement;
+        depth += 1;
+      }
+      if (document && typeof document.getElementById === "function") {
+        if (document.getElementById("__next")) add("Next.js");
+        if (document.getElementById("__nuxt")) add("Nuxt");
+      }
+      if (document && typeof document.querySelector === "function") {
+        if (document.querySelector("[data-reactroot]")) add("React");
+        if (document.querySelector("[data-v-app]")) add("Vue");
+      }
+    } catch (_) {}
+    return hints;
+  }
+
+  let lastContextTarget = null;
+  if (document && typeof document.addEventListener === "function") {
+    try {
+      document.addEventListener("contextmenu", (ev) => {
+        const target = ev && ev.target && ev.target.nodeType === 1 ? ev.target : null;
+        if (!target) return;
+        const isSensitive = isSensitiveElement(target) || isPasswordInput(target);
+        const sel = cssPath(target);
+        let excerpt = "";
+        if (!isSensitive && typeof target.outerHTML === "string") {
+          excerpt = redactSecrets(target.outerHTML.slice(0, 800));
+        }
+        lastContextTarget = {
+          selector: sel,
+          tag: target.tagName ? target.tagName.toLowerCase() : "",
+          id: target.id || null,
+          classes: typeof target.className === "string" ? target.className.slice(0, 200) : "",
+          text: isSensitive ? "" : redactSecrets(String(target.innerText || target.textContent || "").trim().slice(0, 256)),
+          rect: computeElementGeometry(target),
+          styles: getComputedStyleInfo(sel, null).styles || {},
+          framework_hints: detectFrameworkHints(target),
+          html_excerpt: excerpt,
+          ts_ms: Date.now(),
+        };
+      }, { capture: true, passive: true });
+    } catch (_) {}
+  }
+
+  const webVitalsState = {
+    lcp_ms: null,
+    cls: 0,
+    inp_ms: null,
+    long_task_count: 0,
+    max_long_task_ms: 0,
+  };
+  if (typeof PerformanceObserver === "function") {
+    for (const entryType of ["largest-contentful-paint", "layout-shift", "event", "longtask"]) {
+      try {
+        const po = new PerformanceObserver((list) => {
+          const entries = list && typeof list.getEntries === "function" ? list.getEntries() : [];
+          for (const e of entries) {
+            if (entryType === "largest-contentful-paint" && Number.isFinite(e.startTime)) {
+              webVitalsState.lcp_ms = Math.round(e.startTime);
+            } else if (entryType === "layout-shift" && !e.hadRecentInput && Number.isFinite(e.value)) {
+              webVitalsState.cls = Number((webVitalsState.cls + e.value).toFixed(4));
+            } else if (entryType === "event" && Number.isFinite(e.duration)) {
+              if (webVitalsState.inp_ms === null || e.duration > webVitalsState.inp_ms) {
+                webVitalsState.inp_ms = Math.round(e.duration);
+              }
+            } else if (entryType === "longtask" && Number.isFinite(e.duration)) {
+              webVitalsState.long_task_count += 1;
+              if (e.duration > webVitalsState.max_long_task_ms) {
+                webVitalsState.max_long_task_ms = Math.round(e.duration);
+              }
+            }
+          }
+        });
+        po.observe({ type: entryType, buffered: true });
+      } catch (_) {}
+    }
+  }
+
+  function getWebVitalsReport() {
+    let domNodes = 0;
+    try {
+      if (document && typeof document.querySelectorAll === "function") {
+        domNodes = document.querySelectorAll("*").length;
+      }
+    } catch (_) {}
+    let ttfbMs = null;
+    try {
+      if (typeof performance !== "undefined" && performance && typeof performance.getEntriesByType === "function") {
+        const navs = performance.getEntriesByType("navigation");
+        if (navs && navs[0] && Number.isFinite(navs[0].responseStart)) {
+          ttfbMs = Math.round(navs[0].responseStart);
+        }
+      }
+    } catch (_) {}
+    return {
+      ok: true,
+      lcp_ms: webVitalsState.lcp_ms,
+      cls: webVitalsState.cls,
+      inp_ms: webVitalsState.inp_ms,
+      long_task_count: webVitalsState.long_task_count,
+      max_long_task_ms: webVitalsState.max_long_task_ms,
+      dom_nodes: domNodes,
+      ttfb_ms: ttfbMs,
+      url: (window.location && window.location.href) || "",
+    };
+  }
+
+  function checkLayoutOverflow() {
+    const vpW = Number(window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 0);
+    const vpH = Number(window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 0);
+    const scrollW = Number((document.documentElement && document.documentElement.scrollWidth) || vpW);
+    const hOverflow = Math.max(0, Math.round(scrollW - vpW));
+    const overflowing = [];
+    const interactiveRects = [];
+    let allEls = [];
+    try {
+      if (document && typeof document.querySelectorAll === "function") {
+        allEls = Array.from(document.querySelectorAll("*")).slice(0, 200);
+      }
+    } catch (_) {}
+    for (const el of allEls) {
+      if (!el || el.nodeType !== 1) continue;
+      const g = computeElementGeometry(el);
+      if (g.width <= 0 || g.height <= 0) continue;
+      if (vpW > 0 && (g.right > vpW + 1 || g.left < -1) && overflowing.length < 15) {
+        overflowing.push({
+          selector: cssPath(el),
+          tag: el.tagName ? el.tagName.toLowerCase() : "",
+          left: Math.round(g.left),
+          right: Math.round(g.right),
+          overflow_px: Math.round(Math.max(g.right - vpW, -g.left)),
+        });
+      }
+      const tag = el.tagName ? el.tagName.toLowerCase() : "";
+      if ((tag === "button" || tag === "a" || tag === "input" || tag === "select") && interactiveRects.length < 40) {
+        interactiveRects.push({ sel: cssPath(el), g });
+      }
+    }
+    const overlaps = [];
+    for (let i = 0; i < interactiveRects.length && overlaps.length < 10; i++) {
+      for (let j = i + 1; j < interactiveRects.length && overlaps.length < 10; j++) {
+        const a = interactiveRects[i].g;
+        const b = interactiveRects[j].g;
+        const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+        const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+        if (ox > 4 && oy > 4) {
+          overlaps.push({ a: interactiveRects[i].sel, b: interactiveRects[j].sel, overlap_px: `${Math.round(ox)}x${Math.round(oy)}` });
+        }
+      }
+    }
+    return {
+      ok: true,
+      viewport: { width: vpW, height: vpH },
+      scroll_width: Math.round(scrollW),
+      horizontal_overflow_px: hOverflow,
+      overflowing_elements: overflowing,
+      overlaps,
+    };
+  }
+
+  function clearActiveHighlights() {
+    if (typeof activeHighlightRestore === "function") {
+      try { activeHighlightRestore(); } catch (_) {}
+      activeHighlightRestore = null;
+      return { ok: true, cleared: true };
+    }
+    return { ok: true, cleared: false };
+  }
+
   function highlightSelector(selector, durationMs) {
     const sel = String(selector || "").trim();
     const el = findElementPiercingShadow(sel);
@@ -1492,14 +1742,21 @@
     }
     const prevOutline = el.style ? el.style.outline : "";
     const prevOffset = el.style ? el.style.outlineOffset : "";
+    const restore = () => {
+      try {
+        if (el.style) {
+          el.style.outline = prevOutline;
+          el.style.outlineOffset = prevOffset;
+        }
+      } catch (_) {}
+    };
+    activeHighlightRestore = restore;
     if (el.style) {
       el.style.outline = "3px solid #22d3ee";
       el.style.outlineOffset = "2px";
       setTimeout(() => {
-        try {
-          el.style.outline = prevOutline;
-          el.style.outlineOffset = prevOffset;
-        } catch (_) {}
+        restore();
+        if (activeHighlightRestore === restore) activeHighlightRestore = null;
       }, Math.max(200, Math.min(10000, Number(durationMs || 2000))));
     }
     return { ok: true, selector: sel, found: true };
@@ -1515,7 +1772,7 @@
 
   function recordMacroStep(kind, target, extra) {
     if (!macroRecording || !target || macroSteps.length >= MAX_MACRO_STEPS) return;
-    const isPw = isPasswordInput(target);
+    const isSensitive = isSensitiveElement(target) || isPasswordInput(target);
     const step = {
       kind,
       selector: cssPath(target),
@@ -1524,8 +1781,14 @@
       ...(extra || {}),
     };
     if (kind === "input" || kind === "change") {
-      step.value = isPw ? "[REDACTED]" : String(target.value !== undefined ? target.value : "").slice(0, 512);
-      if (isPw) step.redacted = true;
+      const inpType = target.getAttribute
+        ? String(target.getAttribute("type") || target.type || "").toLowerCase()
+        : String(target.type || "").toLowerCase();
+      if (!isSensitive && (inpType === "checkbox" || inpType === "radio")) {
+        step.checked = Boolean(target.checked);
+      }
+      step.value = isSensitive ? "[REDACTED]" : String(target.value !== undefined ? target.value : "").slice(0, 512);
+      if (isSensitive) step.redacted = true;
     }
     macroSteps.push(step);
   }
@@ -1580,7 +1843,8 @@
         results.push(dispatchSyntheticEvent({ selector: step.selector, event_kind: "click" }));
         replayed += 1;
       } else if (step.kind === "input" || step.kind === "change") {
-        const key = `${step.selector}\0${String(step.value ?? "")}`;
+        const checkedKey = step.checked === undefined ? "" : String(step.checked);
+        const key = `${step.selector}\0${String(step.value ?? "")}\0${checkedKey}`;
         if (step.kind === "change" && key === prevInputKey) {
           skipped += 1;
           results.push({ ok: true, skipped: true, reason: "dedup_change_after_input", selector: step.selector });
@@ -1590,7 +1854,9 @@
         const el = findElementPiercingShadow(step.selector);
         const inpType = el && el.getAttribute ? String(el.getAttribute("type") || "").toLowerCase() : "";
         if (el && (inpType === "checkbox" || inpType === "radio")) {
-          const wantChecked = step.checked === true || step.value === "true" || step.value === "on";
+          const wantChecked = typeof step.checked === "boolean"
+            ? step.checked
+            : (step.value === "true" || step.value === "on");
           if (Boolean(el.checked) !== wantChecked) {
             el.checked = wantChecked;
             if (typeof Event === "function") el.dispatchEvent(new Event("change", { bubbles: true }));
@@ -1722,6 +1988,7 @@
     return {
       url: (window.location && window.location.href) || "",
       title: document.title || "",
+      detected_stack: detectFrameworkHints(document.body || document.documentElement),
       meta,
       markdown,
       tables,
@@ -1824,6 +2091,22 @@
     }
     if (msg.type === "hagibis_highlight_selector") {
       sendResponse(highlightSelector(msg.selector, msg.duration_ms));
+      return true;
+    }
+    if (msg.type === "hagibis_clear_highlights") {
+      sendResponse(clearActiveHighlights());
+      return true;
+    }
+    if (msg.type === "hagibis_get_context_target") {
+      sendResponse({ ok: true, target: lastContextTarget });
+      return true;
+    }
+    if (msg.type === "hagibis_get_web_vitals") {
+      sendResponse(getWebVitalsReport());
+      return true;
+    }
+    if (msg.type === "hagibis_check_layout_overflow") {
+      sendResponse(checkLayoutOverflow());
       return true;
     }
     if (msg.type === "hagibis_macro_start") {

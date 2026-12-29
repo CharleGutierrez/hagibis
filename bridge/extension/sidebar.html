@@ -5,67 +5,188 @@
   <title>Hagibis Symbiosis Sidebar</title>
   <link rel="stylesheet" href="popup.css">
 </head>
-<body class="sidebar-body">
-  <div class="card">
-    <div class="card-title">
-      <span>Hagibis Symbiosis</span>
-      <span class="badge warn" id="sb-badge">CHECKING</span>
+<body class="sidebar-body" data-sb-arrange="balanced" data-sb-density="edge">
+  <div class="sb-topbar">
+    <div class="sb-topbar-row">
+      <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+        <span style="font-weight:700;font-size:12px;color:#f8fafc;white-space:nowrap;">Hagibis Symbiosis</span>
+        <span class="badge warn" id="sb-badge">CHECKING</span>
+        <span class="badge" id="sb-layout-badge">AUTO</span>
+        <span class="badge" id="sb-surface-badge">SIDEBAR</span>
+      </div>
+      <div class="muted" id="sb-stats" style="font-family:var(--mono);font-size:10px;white-space:nowrap;">PID -- • RTT -- • Queue 0</div>
     </div>
-    <div class="muted" id="sb-stats">PID -- • RTT -- • Queue 0</div>
-    <div class="inline-actions" style="margin-top:8px;">
-      <button type="button" class="btn primary" id="sb-send-ctx">Send Page</button>
-      <button type="button" class="btn" id="sb-semantic">Semantic DOM</button>
-      <button type="button" class="btn" id="sb-intel">MD/Tables</button>
-      <button type="button" class="btn" id="sb-pick">Pick</button>
-      <button type="button" class="btn" id="sb-shot">Shot</button>
-      <button type="button" class="btn" id="sb-macro">Rec Macro</button>
-      <button type="button" class="btn" id="sb-export">Export State</button>
-      <button type="button" class="btn" id="sb-procs">Procs</button>
-      <button type="button" class="btn danger" id="sb-discard">RAM Saver</button>
-      <button type="button" class="btn" id="sb-ping">Ping</button>
-      <button type="button" class="btn" id="sb-copy">Copy</button>
+    <div class="sb-layout-bar" role="toolbar" aria-label="Sidebar layout presets">
+      <button type="button" class="sb-layout-btn active" id="sb-preset-auto" data-sb-layout="auto">Auto</button>
+      <button type="button" class="sb-layout-btn" id="sb-preset-ai" data-sb-layout="ai_focus">AI Focus</button>
+      <button type="button" class="sb-layout-btn" id="sb-preset-debug" data-sb-layout="debug">Debug</button>
+      <button type="button" class="sb-layout-btn" id="sb-preset-split" data-sb-layout="split">Split</button>
+      <button type="button" class="sb-layout-btn" id="sb-layout-reset" title="Reset boundaries and pane layout">Reset</button>
+      <span class="sb-layout-sep" aria-hidden="true"></span>
+      <button type="button" class="sb-layout-btn" id="sb-density-btn" title="Cycle border/spacing density (Edge / Normal / Spacious)">Border: Edge</button>
+      <button type="button" class="sb-layout-btn accent" id="sb-popout-win" title="Open Hagibis Symbiosis in a wide 1040×780 window">Pop Out ↗</button>
+      <button type="button" class="sb-layout-btn accent" id="sb-open-tab" title="Open Hagibis Symbiosis in a full browser tab">Full Tab</button>
     </div>
-    <img id="sb-shot-preview" class="shot-preview" alt="Tab screenshot">
-  </div>
-
-  <div class="card">
-    <div class="card-title">
-      <span>AI Model Switcher</span>
-      <span class="badge" id="sb-model-badge">--</span>
-    </div>
-    <div class="row">
-      <select id="sb-model-select" aria-label="Select AI Model">
-        <option value="">Load models…</option>
+    <div class="sb-target-row">
+      <select id="sb-target-tab" aria-label="Target browser tab">
+        <option value="">Target: Auto (Active Web Tab)</option>
       </select>
-      <button type="button" class="btn" id="sb-model-load">Load</button>
-      <button type="button" class="btn primary" id="sb-model-use">Use</button>
+      <button type="button" class="sb-layout-btn" id="sb-target-refresh" title="Refresh open web tabs">↻ Tabs</button>
     </div>
   </div>
 
-  <div class="card">
-    <div class="card-title">Ask Hagibis AI</div>
-    <div class="row">
-      <input type="text" id="sb-prompt" placeholder="Ask about this tab...">
-      <button type="button" class="btn primary" id="sb-ask">Ask</button>
+  <div class="sb-workbench" id="sb-workbench">
+    <div class="sb-col sb-col-primary" id="sb-col-primary">
+      <div class="card sb-pane" data-pane="actions" id="sb-pane-actions">
+        <div class="card-title">
+          <span>Quick Actions</span>
+          <div class="sb-pane-tools">
+            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="actions" title="Move up">↑</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="actions" title="Move down">↓</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="actions" title="Collapse/expand">−</button>
+          </div>
+        </div>
+        <div class="sb-pane-body">
+          <div class="inline-actions">
+            <button type="button" class="btn primary" id="sb-send-ctx">Send Page</button>
+            <button type="button" class="btn" id="sb-semantic">Semantic DOM</button>
+            <button type="button" class="btn" id="sb-intel">MD/Tables</button>
+            <button type="button" class="btn" id="sb-pick">Pick</button>
+            <button type="button" class="btn" id="sb-shot">Shot</button>
+            <button type="button" class="btn" id="sb-macro">Rec Macro</button>
+            <button type="button" class="btn" id="sb-export">Export State</button>
+            <button type="button" class="btn" id="sb-procs">Procs</button>
+            <button type="button" class="btn danger" id="sb-discard">RAM Saver</button>
+            <button type="button" class="btn" id="sb-ping">Ping</button>
+            <button type="button" class="btn" id="sb-copy">Copy</button>
+          </div>
+          <img id="sb-shot-preview" class="shot-preview" alt="Tab screenshot">
+        </div>
+      </div>
+
+      <div class="card sb-pane" data-pane="model" id="sb-pane-model">
+        <div class="card-title">
+          <span>AI Model Switcher</span>
+          <div class="sb-pane-tools">
+            <span class="badge" id="sb-model-badge">--</span>
+            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="model" title="Move up">↑</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="model" title="Move down">↓</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="model" title="Collapse/expand">−</button>
+          </div>
+        </div>
+        <div class="sb-pane-body">
+          <div class="row">
+            <select id="sb-model-select" aria-label="Select AI Model">
+              <option value="">Load models…</option>
+            </select>
+            <button type="button" class="btn" id="sb-model-load">Load</button>
+            <button type="button" class="btn" id="sb-model-warm">Warm</button>
+            <button type="button" class="btn primary" id="sb-model-use">Use</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card sb-pane" data-pane="ai" id="sb-pane-ai">
+        <div class="card-title">
+          <span>Ask Hagibis AI</span>
+          <div class="sb-pane-tools">
+            <select id="sb-ai-ctx-mode" aria-label="Sidebar AI context mode" style="width:auto;padding:2px 4px;font-size:10px;">
+              <option value="compact">Compact</option>
+              <option value="balanced" selected>Balanced</option>
+              <option value="full">Full</option>
+              <option value="off">Off</option>
+            </select>
+            <input type="checkbox" id="sb-ai-context" checked title="Attach Context">
+            <button type="button" class="sb-tool-btn" id="sb-focus-ai" title="Maximize/restore AI pane">⤢</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="ai" title="Move up">↑</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="ai" title="Move down">↓</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="ai" title="Collapse/expand">−</button>
+          </div>
+        </div>
+        <div class="sb-pane-body">
+          <div id="sb-custom-snippets" class="snippet-bar"></div>
+          <div class="ai-chat-log" id="sb-ai-log" style="margin-bottom:0;"></div>
+          <div class="sb-splitter sb-splitter-h" id="sb-split-ai" role="separator" aria-orientation="horizontal" tabindex="0" title="Drag to resize AI chat height (double-click to reset)"></div>
+          <div class="row" style="margin-top:4px;">
+            <input type="text" id="sb-prompt" placeholder="Ask about this tab (Enter to send)...">
+            <button type="button" class="btn primary" id="sb-ask">Ask</button>
+            <button type="button" class="btn danger" id="sb-ai-cancel">Stop</button>
+          </div>
+          <div class="inline-actions" style="margin-top:5px;">
+            <button type="button" class="btn preset-btn" id="sb-preset-summary">Summarize</button>
+            <button type="button" class="btn preset-btn" id="sb-preset-fix">Fix Errors</button>
+            <button type="button" class="btn" id="sb-self-heal">Self-Heal</button>
+            <button type="button" class="btn" id="sb-undo-page">Undo Edits</button>
+            <button type="button" class="btn" id="sb-export-bug-report">Bug .md</button>
+            <button type="button" class="btn" id="sb-ai-expand">Expand</button>
+            <button type="button" class="btn danger" id="sb-ai-clear">Clear Chat</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="sb-splitter sb-splitter-v" id="sb-split-cols" role="separator" aria-orientation="vertical" tabindex="0" title="Drag to resize columns (double-click to reset)"></div>
+
+    <div class="sb-col sb-col-secondary" id="sb-col-secondary">
+      <div class="card sb-pane" data-pane="heal" id="sb-pane-heal">
+        <div class="card-title">
+          <span>Self-Heal Diff &amp; Snapshot Gate</span>
+          <div class="sb-pane-tools">
+            <button type="button" class="btn" id="sb-heal-refresh" style="padding:2px 6px;font-size:10px;">Refresh</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="heal" title="Move up">↑</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="heal" title="Move down">↓</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="heal" title="Collapse/expand">−</button>
+          </div>
+        </div>
+        <div class="sb-pane-body">
+          <div id="sb-heal-diff-box" class="muted" style="margin-bottom:6px;">No pending self-heal proposals.</div>
+          <div class="inline-actions">
+            <button type="button" class="btn primary" id="sb-heal-approve">Approve Patch</button>
+            <button type="button" class="btn danger" id="sb-heal-rollback">Rollback Snapshot</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card sb-pane" data-pane="telemetry" id="sb-pane-telemetry">
+        <div class="card-title">
+          <span>Telemetry Stream</span>
+          <div class="sb-pane-tools">
+            <button type="button" class="btn danger" id="sb-clear" style="padding:2px 6px;font-size:10px;">Clear</button>
+            <button type="button" class="sb-tool-btn" id="sb-focus-tel" title="Maximize/restore Telemetry pane">⤢</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="telemetry" title="Move up">↑</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="telemetry" title="Move down">↓</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="telemetry" title="Collapse/expand">−</button>
+          </div>
+        </div>
+        <div class="sb-pane-body">
+          <div class="inline-actions" style="margin-bottom:6px;">
+            <button type="button" class="btn active-filter" data-filter="all">All</button>
+            <button type="button" class="btn" data-filter="error">Errors</button>
+            <button type="button" class="btn" data-filter="network">Network</button>
+            <button type="button" class="btn" data-filter="dom">DOM</button>
+            <button type="button" class="btn" data-filter="tab">Tabs</button>
+          </div>
+          <div class="event-list" id="sb-events"></div>
+          <div class="sb-splitter sb-splitter-h" id="sb-split-tel" role="separator" aria-orientation="horizontal" tabindex="0" title="Drag to resize Telemetry height (double-click to reset)"></div>
+        </div>
+      </div>
+
+      <div class="card sb-pane" data-pane="output" id="sb-pane-output">
+        <div class="card-title">
+          <span>Console Output</span>
+          <div class="sb-pane-tools">
+            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="output" title="Move up">↑</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="output" title="Move down">↓</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="output" title="Collapse/expand">−</button>
+          </div>
+        </div>
+        <div class="sb-pane-body">
+          <pre class="output" id="sb-output">Sidebar live. Auto-polling every 2s.</pre>
+          <div class="sb-splitter sb-splitter-h" id="sb-split-out" role="separator" aria-orientation="horizontal" tabindex="0" title="Drag to resize Output height (double-click to reset)"></div>
+        </div>
+      </div>
     </div>
   </div>
-
-  <div class="card">
-    <div class="card-title">
-      <span>Telemetry Stream</span>
-      <button type="button" class="btn danger" id="sb-clear">Clear</button>
-    </div>
-    <div class="inline-actions" style="margin-bottom:8px;">
-      <button type="button" class="btn active-filter" data-filter="all">All</button>
-      <button type="button" class="btn" data-filter="error">Errors</button>
-      <button type="button" class="btn" data-filter="network">Network</button>
-      <button type="button" class="btn" data-filter="dom">DOM</button>
-      <button type="button" class="btn" data-filter="tab">Tabs</button>
-    </div>
-    <div class="event-list" id="sb-events" style="max-height:320px;"></div>
-  </div>
-
-  <pre class="output" id="sb-output">Sidebar live. Auto-polling every 2s.</pre>
   <script src="sidebar.js"></script>
 </body>
 </html>

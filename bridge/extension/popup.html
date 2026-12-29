@@ -14,7 +14,11 @@
         <div class="brand-sub" id="ext-meta">v0.4.1 • hgb-ff-mv3-v1</div>
       </div>
     </div>
-    <span class="badge warn" id="status-badge">CHECKING</span>
+    <div class="header-actions">
+      <button type="button" class="sb-layout-btn" id="btn-popup-width" title="Cycle popup width (580px / 680px / 760px / 460px)">580px</button>
+      <button type="button" class="sb-layout-btn accent" id="btn-popout-sidebar" title="Open Hagibis Symbiosis in a wide 1040×780 window">Pop Out ↗</button>
+      <span class="badge warn" id="status-badge">CHECKING</span>
+    </div>
   </header>
 
   <section class="stats-row">
@@ -53,7 +57,27 @@
         <button type="button" class="btn" id="btn-extract-intel">Markdown/Tables/A11y</button>
         <button type="button" class="btn" id="btn-hmr-reload">HMR Reload</button>
         <button type="button" class="btn" id="btn-copy-output">Copy Output</button>
+        <button type="button" class="btn danger" id="btn-undo-page">Undo Page Edits</button>
       </div>
+    </div>
+    <div class="card">
+      <div class="card-title">
+        <span>Vitals, Responsive &amp; Visual Diff</span>
+        <span class="badge" id="diff-pct-badge">--</span>
+      </div>
+      <div class="inline-actions" style="margin-bottom:6px;">
+        <button type="button" class="btn primary" id="btn-web-vitals">Web Vitals</button>
+        <button type="button" class="btn" id="btn-ask-why-slow">Ask AI: Why Slow?</button>
+        <button type="button" class="btn" id="btn-overflow-check">Overflow Check</button>
+      </div>
+      <div class="inline-actions" style="margin-bottom:6px;">
+        <button type="button" class="btn" id="btn-vp-mobile">Mobile 390</button>
+        <button type="button" class="btn" id="btn-vp-tablet">Tablet 768</button>
+        <button type="button" class="btn" id="btn-vp-desktop">Desktop 1440</button>
+        <button type="button" class="btn" id="btn-snap-baseline">Snap Baseline</button>
+        <button type="button" class="btn primary" id="btn-visual-diff">Visual Diff</button>
+      </div>
+      <div id="visual-diff-box" class="muted">Snap a baseline before edits, then run Visual Diff.</div>
     </div>
     <div class="card">
       <div class="card-title">Shadow DOM &amp; Iframe Query</div>
@@ -111,7 +135,16 @@
         <button type="button" class="btn primary" id="btn-macro-start">Record</button>
         <button type="button" class="btn danger" id="btn-macro-stop">Stop</button>
         <button type="button" class="btn" id="btn-macro-replay">Replay</button>
+        <select id="select-macro-export-fmt" aria-label="Macro export format" style="width:auto;">
+          <option value="json">JSON</option>
+          <option value="playwright">Playwright</option>
+          <option value="python_unittest">Python unittest</option>
+          <option value="hgb_cli">hgb CLI</option>
+        </select>
+        <button type="button" class="btn" id="btn-macro-export">Export</button>
+        <button type="button" class="btn" id="btn-macro-import">Import JSON</button>
       </div>
+      <textarea id="input-macro-json" placeholder="Macro steps JSON (export/import)" style="margin-top:6px;"></textarea>
     </div>
     <div class="card">
       <div class="card-title">
@@ -137,6 +170,18 @@
       <div class="inline-actions" style="margin-top:6px;">
         <button type="button" class="btn primary" id="btn-set-mock">Add Mock</button>
         <button type="button" class="btn danger" id="btn-clear-mocks">Clear Mocks</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title">
+        <span>Failed Requests (4xx / 5xx)</span>
+        <div class="inline-actions">
+          <button type="button" class="btn primary" id="btn-failed-reqs">Refresh</button>
+          <button type="button" class="btn danger" id="btn-failed-reqs-clear">Clear</button>
+        </div>
+      </div>
+      <div id="failed-reqs-list" class="event-list" style="max-height:130px;">
+        <div class="muted">No failed requests captured yet.</div>
       </div>
     </div>
     <div class="card">
@@ -178,6 +223,10 @@
       <div class="row">
         <input type="text" id="input-necko-hdr" placeholder="Resp header e.g. X-Hagibis: 1">
       </div>
+      <div class="row">
+        <input type="text" id="input-necko-find" placeholder="Body rewrite find">
+        <input type="text" id="input-necko-replace" placeholder="Replace with">
+      </div>
       <div class="inline-actions">
         <button type="button" class="btn primary" id="btn-necko-add">Add Rule</button>
         <button type="button" class="btn" id="btn-necko-list">List</button>
@@ -189,7 +238,17 @@
       <div class="row">
         <input type="text" id="input-container-name" placeholder="Container name (e.g. HagibisLab)">
         <button type="button" class="btn primary" id="btn-container-create">Create</button>
+        <button type="button" class="btn" id="btn-container-open">Open</button>
         <button type="button" class="btn" id="btn-container-list">List</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title">
+        <span>Localhost Dev-Server Quick Bar</span>
+        <button type="button" class="btn primary" id="btn-scan-ports">Scan Ports</button>
+      </div>
+      <div id="dev-ports-bar" class="snippet-bar">
+        <span class="muted">Click Scan Ports to probe 3000, 4173, 5173, 8000, 8080, 8765, 8998, 11434.</span>
       </div>
     </div>
     <div class="card">
@@ -223,6 +282,7 @@
           <option value="">Load models (:11434)…</option>
         </select>
         <button type="button" class="btn" id="btn-refresh-models">Load</button>
+        <button type="button" class="btn" id="btn-warm-model">Warm</button>
         <button type="button" class="btn primary" id="btn-apply-model">Use</button>
       </div>
     </div>
@@ -242,12 +302,45 @@
       <div class="proc-caption" id="proc-caption">Click Animate or any stage L1–L16 to probe live Hagibis.</div>
     </div>
     <div class="card">
-      <div class="card-title">Ask Hagibis AI &amp; Cognitive OS</div>
-      <div class="row">
-        <input type="text" id="input-ai-prompt" placeholder="Ask Hagibis about this page...">
+      <div class="card-title">
+        <span>Ask Hagibis AI &amp; Cognitive OS</span>
+        <div style="display:flex;align-items:center;gap:4px;font-weight:500;font-size:10px;color:var(--muted);">
+          <span id="ai-ctx-estimate">~400t</span>
+          <select id="select-ai-ctx-mode" aria-label="AI context mode" style="width:auto;padding:2px 4px;font-size:10px;">
+            <option value="compact">Compact</option>
+            <option value="balanced" selected>Balanced</option>
+            <option value="full">Full</option>
+            <option value="off">Off</option>
+          </select>
+          <input type="checkbox" id="chk-ai-context" checked title="Attach Page Context">
+        </div>
+      </div>
+      <div class="row" style="margin-bottom:5px;">
+        <select id="select-ai-compare-tab" aria-label="Compare with another tab" style="font-size:10px;padding:3px 5px;">
+          <option value="">Compare: None (single tab)</option>
+        </select>
+      </div>
+      <div class="inline-actions" style="margin-bottom:5px;">
+        <button type="button" class="btn preset-btn" id="btn-ai-preset-summary">Summarize</button>
+        <button type="button" class="btn preset-btn" id="btn-ai-preset-fix">Fix Errors</button>
+        <button type="button" class="btn preset-btn" id="btn-ai-preset-audit">A11y/Sec Audit</button>
+        <button type="button" class="btn preset-btn" id="btn-ai-preset-plan">Agent Plan</button>
+      </div>
+      <div id="ai-custom-snippets" class="snippet-bar"></div>
+      <div class="ai-chat-log" id="ai-chat-log"></div>
+      <div class="row" style="margin-top:6px;">
+        <input type="text" id="input-ai-prompt" placeholder="Ask Hagibis about this page (Enter to send)...">
         <button type="button" class="btn primary" id="btn-ask-hagibis">Ask</button>
+        <button type="button" class="btn danger" id="btn-ai-cancel">Stop</button>
       </div>
       <div class="inline-actions">
+        <button type="button" class="btn" id="btn-ai-copy">Copy Answer</button>
+        <button type="button" class="btn" id="btn-ai-expand">Expand</button>
+        <button type="button" class="btn" id="btn-ai-run-plan">Run Plan</button>
+        <button type="button" class="btn" id="btn-export-bug-report">Bug Report (.md)</button>
+        <button type="button" class="btn danger" id="btn-ai-clear">Clear Chat</button>
+        <button type="button" class="btn" id="btn-self-heal">Self-Heal Tab</button>
+        <button type="button" class="btn" id="btn-cockpit-status">Cockpit Health</button>
         <button type="button" class="btn" id="btn-ide-status">IDE Status</button>
       </div>
       <img id="shot-preview" class="shot-preview" alt="Captured tab screenshot">

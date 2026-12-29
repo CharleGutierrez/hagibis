@@ -11,7 +11,18 @@
 
   const MAX_PREVIEW_BYTES = 2048;
   const MAX_BODY_READ_BYTES = 262144; // 256 KiB cap prevents OOM on downloads/video
+  const WS_PREVIEW_MAX_CHARS = 256;
+  const WS_MAX_FRAMES_PER_SEC = 30;
   const TEXT_CT_RE = /^(text\/|application\/(json|javascript|xml|x-www-form-urlencoded|problem\+json))/i;
+
+  function redactSecrets(raw) {
+    let s = String(raw ?? "");
+    if (!s) return s;
+    s = s.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]");
+    s = s.replace(/([?&](?:token|access_token|id_token|refresh_token|api[_-]?key|apikey|secret|password|passwd|code|session[_-]?id)=)[^&#\s"']+/gi, "$1[REDACTED]");
+    s = s.replace(/("(?:password|passwd|secret|token|access_token|refresh_token|id_token|api_key|apiKey|authorization)"\s*:\s*")[^"]*(")/gi, "$1[REDACTED]$2");
+    return s;
+  }
 
   const pageMocks = [];
   window.__HGB_EXEC_STATE__ = window.__HGB_EXEC_STATE__ || {
@@ -109,6 +120,7 @@
           method: String(method).toUpperCase(),
           status,
           duration_ms: Date.now() - started,
+          mocked: true,
         });
         return new Response(bodyStr, { status, headers: mock.headers || {} });
       }
@@ -120,12 +132,13 @@
           method: String(method).toUpperCase(),
           status: resp.status,
           duration_ms: Date.now() - started,
+          mocked: false,
         };
         if (canSafelyPreviewResponse(resp)) {
           try {
             const clone = resp.clone();
             clone.text().then((txt) => {
-              entry.body_preview = String(txt || "").slice(0, MAX_PREVIEW_BYTES);
+              entry.body_preview = redactSecrets(String(txt || "").slice(0, MAX_PREVIEW_BYTES));
               postTelemetry("ajax_activity", entry);
             }).catch(() => postTelemetry("ajax_activity", entry));
           } catch (_) {
@@ -142,6 +155,7 @@
           method: String(method).toUpperCase(),
           error: String((err && err.message) || err || "fetch_failed").slice(0, 200),
           duration_ms: Date.now() - started,
+          mocked: false,
         });
         throw err;
       }
@@ -160,6 +174,65 @@
     OrigXHR.prototype.send = function () {
       const meta = this.__hgbMeta;
       if (meta) {
+        const mock = findMock(meta.url, meta.method);
+        if (mock) {
+          const self = this;
+          const bodyStr = typeof mock.body === "string" ? mock.body : String(mock.body || "");
+          const status = Number(mock.status || 200);
+          const statusText = status >= 200 && status < 300 ? "OK" : "Mocked";
+          const headersObj = mock.headers && typeof mock.headers === "object" ? mock.headers : {};
+          let parsedResponse = bodyStr;
+          if (self.responseType === "json") {
+            try { parsedResponse = JSON.parse(bodyStr); } catch (_) { parsedResponse = null; }
+          }
+          let aborted = false;
+          const origAbort = typeof self.abort === "function" ? self.abort.bind(self) : null;
+          self.abort = function () {
+            aborted = true;
+            if (origAbort) return origAbort();
+          };
+          try {
+            Object.defineProperty(self, "readyState", { value: 4, configurable: true });
+            Object.defineProperty(self, "status", { value: status, configurable: true });
+            Object.defineProperty(self, "statusText", { value: statusText, configurable: true });
+            Object.defineProperty(self, "responseText", { value: bodyStr, configurable: true });
+            Object.defineProperty(self, "response", { value: parsedResponse, configurable: true });
+          } catch (_) {}
+          self.getResponseHeader = function (name) {
+            const lower = String(name || "").toLowerCase();
+            for (const [k, v] of Object.entries(headersObj)) {
+              if (k.toLowerCase() === lower) return String(v);
+            }
+            return null;
+          };
+          self.getAllResponseHeaders = function () {
+            return Object.entries(headersObj).map(([k, v]) => `${k}: ${v}`).join("\r\n");
+          };
+          postTelemetry("ajax_activity", {
+            kind: "xhr",
+            method: meta.method,
+            url: meta.url,
+            status,
+            duration_ms: 0,
+            mocked: true,
+            body_preview: redactSecrets(bodyStr.slice(0, MAX_PREVIEW_BYTES)),
+          });
+          const fireMockEvents = () => {
+            if (aborted) return;
+            if (typeof self.dispatchEvent === "function") {
+              try { self.dispatchEvent(new Event("readystatechange")); } catch (_) {}
+              try { self.dispatchEvent(new Event("load")); } catch (_) {}
+              try { self.dispatchEvent(new Event("loadend")); } catch (_) {}
+            } else {
+              try { if (typeof self.onreadystatechange === "function") self.onreadystatechange(); } catch (_) {}
+              try { if (typeof self.onload === "function") self.onload(); } catch (_) {}
+              try { if (typeof self.onloadend === "function") self.onloadend(); } catch (_) {}
+            }
+          };
+          if (typeof Promise === "function") Promise.resolve().then(fireMockEvents);
+          else setTimeout(fireMockEvents, 0);
+          return;
+        }
         this.addEventListener("loadend", () => {
           postTelemetry("ajax_activity", {
             kind: "xhr",
@@ -167,6 +240,7 @@
             method: meta.method,
             status: this.status,
             duration_ms: Date.now() - meta.ts,
+            mocked: false,
           });
         }, { once: true });
       }
@@ -175,20 +249,59 @@
   }
 
   // Wrap WebSocket metadata (never logs secrets or full binary frames)
-  if (typeof window.WebSocket === "function") {
+  if (typeof window.WebSocket === "function" && !window.WebSocket.__hgb_wrapped__) {
     const OrigWS = window.WebSocket;
+    let wsWindowStart = Date.now();
+    let wsWindowCount = 0;
+
+    function allowWsEmit() {
+      const now = Date.now();
+      if (now - wsWindowStart >= 1000) {
+        wsWindowStart = now;
+        wsWindowCount = 0;
+      }
+      if (wsWindowCount >= WS_MAX_FRAMES_PER_SEC) return false;
+      wsWindowCount += 1;
+      return true;
+    }
+
+    function summarizeWsData(data) {
+      try {
+        if (typeof data === "string") {
+          return { byte_length: data.length, preview: redactSecrets(data.slice(0, WS_PREVIEW_MAX_CHARS)) };
+        }
+        if (data && typeof data.byteLength === "number") {
+          return { byte_length: data.byteLength, preview: "[binary]" };
+        }
+        if (data && typeof data.size === "number") {
+          return { byte_length: data.size, preview: "[Blob]" };
+        }
+        const s = String(data);
+        return { byte_length: s.length, preview: redactSecrets(s.slice(0, WS_PREVIEW_MAX_CHARS)) };
+      } catch (_) {
+        return { byte_length: 0, preview: "[unserializable]" };
+      }
+    }
+
     function WrappedWS(url, protocols) {
       const ws = protocols !== undefined ? new OrigWS(url, protocols) : new OrigWS(url);
       const safeUrl = String(url || "").slice(0, 240);
-      ws.addEventListener("open", () => postTelemetry("ws_frame", { direction: "open", url: safeUrl, byte_length: 0 }));
+      ws.addEventListener("open", () => {
+        if (allowWsEmit()) {
+          postTelemetry("ws_frame", { direction: "open", url: safeUrl, byte_length: 0, preview: "" });
+        }
+      });
       ws.addEventListener("message", (ev) => {
-        const len = typeof ev.data === "string" ? ev.data.length : (ev.data && (ev.data.byteLength || ev.data.size)) || 0;
-        postTelemetry("ws_frame", { direction: "in", url: safeUrl, byte_length: len });
+        if (!allowWsEmit()) return;
+        const info = summarizeWsData(ev ? ev.data : "");
+        postTelemetry("ws_frame", { direction: "in", url: safeUrl, byte_length: info.byte_length, preview: info.preview });
       });
       const origSend = ws.send.bind(ws);
       ws.send = function (data) {
-        const len = typeof data === "string" ? data.length : (data && (data.byteLength || data.size)) || 0;
-        postTelemetry("ws_frame", { direction: "out", url: safeUrl, byte_length: len });
+        if (allowWsEmit()) {
+          const info = summarizeWsData(data);
+          postTelemetry("ws_frame", { direction: "out", url: safeUrl, byte_length: info.byte_length, preview: info.preview });
+        }
         return origSend(data);
       };
       return ws;
@@ -198,6 +311,7 @@
     WrappedWS.OPEN = OrigWS.OPEN;
     WrappedWS.CLOSING = OrigWS.CLOSING;
     WrappedWS.CLOSED = OrigWS.CLOSED;
+    WrappedWS.__hgb_wrapped__ = true;
     window.WebSocket = WrappedWS;
   }
 
@@ -206,10 +320,8 @@
     const orig = console[level];
     if (typeof orig === "function") {
       console[level] = function (...args) {
-        if (level === "error") {
-          const msg = args.map((a) => (typeof a === "string" ? a : (a && a.message) || String(a))).join(" ").slice(0, 500);
-          postTelemetry("console_error", { level, message: msg });
-        }
+        const text = redactSecrets(args.map((a) => (typeof a === "string" ? a : (a && a.message) || String(a))).join(" ").slice(0, 1024));
+        postTelemetry("console", { level, text, url: String(location.href || "") });
         return orig.apply(console, args);
       };
     }

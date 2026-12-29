@@ -23,7 +23,11 @@ async function refreshDtStatus() {
 
 document.getElementById("dt-refresh").addEventListener("click", refreshDtStatus);
 document.getElementById("dt-ping").addEventListener("click", async () => {
-  setDtOut(await browser.runtime.sendMessage({ type: "hagibis_ui_ping" }));
+  try {
+    setDtOut(await browser.runtime.sendMessage({ type: "hagibis_ui_ping" }));
+  } catch (err) {
+    setDtOut({ ok: false, error: String((err && err.message) || err) });
+  }
   await refreshDtStatus();
 });
 function getInspectedTabId() {
@@ -33,17 +37,33 @@ function getInspectedTabId() {
 }
 
 document.getElementById("dt-semantic-dom").addEventListener("click", async () => {
-  setDtOut(await browser.runtime.sendMessage({ type: "hagibis_ui_run_action", action: "semantic_dom", params: { max_nodes: 120, tab_id: getInspectedTabId() } }));
+  try {
+    setDtOut(await browser.runtime.sendMessage({ type: "hagibis_ui_run_action", action: "semantic_dom", params: { max_nodes: 120, tab_id: getInspectedTabId() } }));
+  } catch (err) {
+    setDtOut({ ok: false, error: String((err && err.message) || err) });
+  }
 });
 document.getElementById("dt-extract-intel").addEventListener("click", async () => {
-  setDtOut(await browser.runtime.sendMessage({ type: "hagibis_ui_run_action", action: "extract_intelligence", params: { send_native: true, tab_id: getInspectedTabId() } }));
+  try {
+    setDtOut(await browser.runtime.sendMessage({ type: "hagibis_ui_run_action", action: "extract_intelligence", params: { send_native: true, tab_id: getInspectedTabId() } }));
+  } catch (err) {
+    setDtOut({ ok: false, error: String((err && err.message) || err) });
+  }
 });
 document.getElementById("dt-screenshot").addEventListener("click", async () => {
-  const res = await browser.runtime.sendMessage({ type: "hagibis_ui_run_action", action: "capture_screenshot", params: { send_native: true, tab_id: getInspectedTabId() } });
-  setDtOut({ ok: res && res.ok, byte_len: res && res.byte_len });
+  try {
+    const res = await browser.runtime.sendMessage({ type: "hagibis_ui_run_action", action: "capture_screenshot", params: { send_native: true, tab_id: getInspectedTabId() } });
+    setDtOut({ ok: res && res.ok, byte_len: res && res.byte_len });
+  } catch (err) {
+    setDtOut({ ok: false, error: String((err && err.message) || err) });
+  }
 });
 document.getElementById("dt-pick-element").addEventListener("click", async () => {
-  setDtOut(await browser.runtime.sendMessage({ type: "hagibis_ui_run_action", action: "start_picker", params: { tab_id: getInspectedTabId() } }));
+  try {
+    setDtOut(await browser.runtime.sendMessage({ type: "hagibis_ui_run_action", action: "start_picker", params: { tab_id: getInspectedTabId() } }));
+  } catch (err) {
+    setDtOut({ ok: false, error: String((err && err.message) || err) });
+  }
 });
 document.getElementById("dt-eval-run").addEventListener("click", async () => {
   const code = document.getElementById("dt-eval-code").value;
@@ -69,11 +89,15 @@ document.getElementById("dt-eval-run").addEventListener("click", async () => {
 });
 document.getElementById("dt-send-healer").addEventListener("click", async () => {
   const tabId = getInspectedTabId();
-  const ctxRes = await browser.runtime.sendMessage({ type: "hagibis_ui_run_action", action: "send_page_context", params: { tab_id: tabId } });
-  const healRes = lastEvalError
-    ? await browser.runtime.sendMessage({ type: "hagibis_ui_run_action", action: "ask_hagibis", params: { prompt: `Self-heal error: ${lastEvalError}`, tab_id: tabId, use_ide: false } })
-    : null;
-  setDtOut({ ok: true, page_context: ctxRes, healer_dispatch: healRes });
+  try {
+    const ctxRes = await browser.runtime.sendMessage({ type: "hagibis_ui_run_action", action: "send_page_context", params: { tab_id: tabId } });
+    const healRes = lastEvalError
+      ? await browser.runtime.sendMessage({ type: "hagibis_ui_run_action", action: "ask_hagibis", params: { prompt: `Self-heal error: ${lastEvalError}`, tab_id: tabId, use_ide: false } })
+      : null;
+    setDtOut({ ok: true, page_context: ctxRes, healer_dispatch: healRes });
+  } catch (err) {
+    setDtOut({ ok: false, error: String((err && err.message) || err) });
+  }
 });
 
 refreshDtStatus();

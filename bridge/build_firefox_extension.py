@@ -149,6 +149,7 @@ def build_xpi(
 
     digest = hashlib.sha256(out.read_bytes()).hexdigest()
     installed_path: Optional[str] = None
+    synced_profile_xpis: List[str] = []
     if install_copy:
         inst_dir = Path.home() / ".hgb" / "extensions"
         assert_posix_storage(inst_dir, "Firefox extension XPI directory")
@@ -159,12 +160,25 @@ def build_xpi(
         os.chmod(dest, 0o644)
         installed_path = str(dest)
 
+        # Keep any already-installed Firefox profile copies in sync so restarts never load stale XPIs.
+        for base in (Path.home() / ".config" / "mozilla" / "firefox", Path.home() / ".mozilla" / "firefox"):
+            if not base.is_dir():
+                continue
+            for existing in sorted(base.glob(f"*/extensions/{EXTENSION_ID}.xpi")):
+                if existing.is_file():
+                    tmp_dest = existing.with_suffix(".xpi.tmp")
+                    shutil.copy2(out, tmp_dest)
+                    os.chmod(tmp_dest, 0o644)
+                    os.replace(tmp_dest, existing)
+                    synced_profile_xpis.append(str(existing))
+
     return {
         "ok": True,
         "version": version,
         "extension_id": info["extension_id"],
         "xpi_path": str(out),
         "installed_xpi_path": installed_path,
+        "synced_profile_xpis": synced_profile_xpis,
         "file_count": len(files),
         "size_bytes": out.stat().st_size,
         "sha256": digest,

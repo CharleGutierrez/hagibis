@@ -66,3 +66,4 @@ user_pref("toolkit.telemetry.enabled", false);
 user_pref("datareporting.healthreport.uploadEnabled", false);
 user_pref("app.update.auto", false);
 user_pref("extensions.autoDisableScopes", 0);
+user_pref("privacy.userContext.enabled", true);

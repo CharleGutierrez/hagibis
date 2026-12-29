@@ -20,6 +20,7 @@
     "webNavigation",
     "webRequest",
     "webRequestBlocking",
+    "webRequestFilterResponse",
     "tabs",
     "cookies",
     "storage",
@@ -84,6 +85,24 @@
         "default": "Alt+Shift+B"
       },
       "description": "Toggle Hagibis Symbiosis Sidebar"
+    },
+    "hagibis_pick_element": {
+      "suggested_key": {
+        "default": "Alt+Shift+P"
+      },
+      "description": "Activate Visual Element Picker"
+    },
+    "hagibis_ask_selection": {
+      "suggested_key": {
+        "default": "Alt+Shift+A"
+      },
+      "description": "Ask Hagibis AI about active selection or page"
+    },
+    "hagibis_hmr_reload": {
+      "suggested_key": {
+        "default": "Alt+Shift+R"
+      },
+      "description": "HMR Reload active tab"
     }
   },
   "content_scripts": [

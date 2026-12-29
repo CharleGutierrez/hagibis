@@ -2777,6 +2777,927 @@ vm.runInNewContext(bgCode, sandbox);
         self.assertEqual(res.returncode, 0, msg=f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
         self.assertIn("EXT_V040_INTERNAL_OK", res.stdout)
 
+    def test_20_live_firefox_extension_end_to_end_zero_gap(self) -> None:
+        from unittest import mock
+
+        ff_bin = shutil.which("firefox-esr") or shutil.which("firefox")
+        if not ff_bin:
+            self.skipTest("Mozilla Firefox not installed on PATH")
+
+        ext_src = _REPO_ROOT / "bridge" / "extension"
+        ff_base = Path.home() / ".hgb" / "firefox_profile"
+        ff_base.mkdir(parents=True, exist_ok=True)
+
+        req_headers_seen: List[Dict[str, str]] = []
+        http_500_hits = {"n": 0}
+        blocked_hits = {"n": 0}
+
+        test_html = (
+            "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+            "<title>HGB_QA_LIVE</title>"
+            "<meta name='description' content='QA test page'>"
+            "<style>html,body{margin:0;padding:0;height:2000px;background:#ffffff;color:#111111;}</style>"
+            "</head><body>"
+            "<h1 id='qa-heading'>QA Live Extension</h1>"
+            "<button id='qa-btn' type='button'>Click Me</button>"
+            "<input id='qa-text' name='qa_text' type='text' value='initial'>"
+            "<input id='qa-pw' name='qa_pw' type='password' value='ULTRA_SECRET_PW_999'>"
+            "<div id='qa-shadow-host'></div>"
+            "<iframe id='qa-frame' srcdoc=\"<button id='iframe-btn'>IFRAME_OK</button>\"></iframe>"
+            "<div id='qa-click-count'>0</div>"
+            "<div id='qa-mut-target'></div>"
+            "<script>"
+            "localStorage.setItem('hgb_ls_k', 'hgb_ls_v');"
+            "sessionStorage.setItem('hgb_ss_k', 'hgb_ss_v');"
+            "document.cookie = 'hgb_ck=ck_val; path=/';"
+            "const btn = document.getElementById('qa-btn');"
+            "const cnt = document.getElementById('qa-click-count');"
+            "btn.addEventListener('click', () => { cnt.textContent = String(Number(cnt.textContent) + 1); });"
+            "const sh = document.getElementById('qa-shadow-host').attachShadow({ mode: 'open' });"
+            "const sb = document.createElement('button'); sb.id = 'qa-shadow-btn'; sb.textContent = 'SHADOW_OK'; sh.appendChild(sb);"
+            "window.__HGB_IDB_READY__ = new Promise((resolve) => {"
+            "  const req = indexedDB.open('hgb_qa_db', 1);"
+            "  req.onupgradeneeded = () => { req.result.createObjectStore('kv', { keyPath: 'id' }); };"
+            "  req.onsuccess = () => {"
+            "    const db = req.result;"
+            "    const tx = db.transaction('kv', 'readwrite');"
+            "    tx.objectStore('kv').put({ id: 'k1', v: 'idb_ok' });"
+            "    tx.oncomplete = () => { db.close(); resolve(true); };"
+            "  };"
+            "  req.onerror = () => resolve(false);"
+            "});"
+            "</script></body></html>"
+        ).encode("utf-8")
+
+        class _QaHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                path = self.path.split("?", 1)[0]
+                hdr_map = {k.lower(): v for k, v in self.headers.items()}
+                req_headers_seen.append({"path": path, **hdr_map})
+                if path == "/qa":
+                    body, ctype, status = test_html, "text/html; charset=utf-8", 200
+                elif path == "/api/mock-test":
+                    body, ctype, status = b'{"source":"origin_fetch"}', "application/json", 200
+                elif path == "/api/xhr-mock-test":
+                    body, ctype, status = b'{"source":"origin_xhr"}', "application/json", 200
+                elif path == "/api/rewrite-test":
+                    body, ctype, status = b'HELLO_ORIGIN_WORLD', "text/plain; charset=utf-8", 200
+                elif path == "/api/blocked-test":
+                    blocked_hits["n"] += 1
+                    body, ctype, status = b'SHOULD_BE_BLOCKED', "text/plain", 200
+                elif path == "/api/fail-500":
+                    http_500_hits["n"] += 1
+                    body, ctype, status = b'{"err":"boom"}', "application/json", 500
+                elif path == "/favicon.ico":
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                else:
+                    body, ctype, status = b'not found', "text/plain", 404
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _QaHandler)
+        http_port = int(httpd.server_address[1])
+        http_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        http_thread.start()
+        base_url = f"http://127.0.0.1:{http_port}"
+
+        with tempfile.TemporaryDirectory(prefix="hgb-qa-ext-", dir=str(ff_base)) as td:
+            td_path = Path(td)
+            ws_root = td_path / "ws"
+            ws_root.mkdir()
+            xdg_dir = td_path / "xdg"
+            sock_dir = xdg_dir / "hagibis"
+            sock_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(xdg_dir, 0o700)
+            os.chmod(sock_dir, 0o700)
+            sock_path = sock_dir / "firefox_bridge.sock"
+
+            # Copy extension to POSIX dir so temporary install never hits vfat permission quirks
+            ext_copy = td_path / "ext"
+            shutil.copytree(ext_src, ext_copy)
+
+            m_port = _free_tcp_port()
+            sup = FirefoxSessionSupervisor(
+                FirefoxSupervisorConfig(
+                    profile_dir=td_path / "profile",
+                    headless=True,
+                    marionette_port=m_port,
+                    remote_debugging_port=0,
+                    firefox_binary=ff_bin,
+                    extra_prefs={"privacy.userContext.enabled": True},
+                )
+            )
+            daemon = HagibisFirefoxDaemon(
+                BridgeDaemonConfig(
+                    mode="headless",
+                    workspace_root=ws_root,
+                    profile_dir=td_path / "profile",
+                    ws_port=0,
+                    unix_socket_path=sock_path,
+                    marionette_port=m_port,
+                    remote_debugging_port=0,
+                    session_store_dir=td_path / "sessions",
+                    auto_heal=False,
+                ),
+                supervisor=sup,
+            )
+
+            events_lock = threading.Lock()
+            events_by_topic: Dict[str, List[Dict[str, Any]]] = {}
+            by_req_id: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+            req_events: Dict[str, threading.Event] = {}
+            hello_ev = threading.Event()
+            seen_topics_ev: Dict[str, threading.Event] = {
+                t: threading.Event()
+                for t in (
+                    "firefox.ext.runtime_error",
+                    "firefox.ext.network_failure",
+                    "firefox.ext.dom_mutation",
+                    "firefox.ext.webnav_completed",
+                    "firefox.ext.tab_created",
+                    "firefox.ext.ajax_activity",
+                )
+            }
+
+            def _on_ext_event(env: Dict[str, Any]) -> None:
+                topic = str(env.get("topic", ""))
+                payload = env.get("payload", env)
+                if not isinstance(payload, dict):
+                    payload = {}
+                with events_lock:
+                    events_by_topic.setdefault(topic, []).append(payload)
+                    rid = payload.get("request_id")
+                    if rid:
+                        by_req_id[str(rid)] = (topic, payload)
+                        ev = req_events.get(str(rid))
+                        if ev:
+                            ev.set()
+                    if topic == "firefox.ext.extension_hello":
+                        hello_ev.set()
+                    tev = seen_topics_ev.get(topic)
+                    if tev:
+                        tev.set()
+
+            daemon.ipc_bus.subscribe("firefox.ext.*", _on_ext_event)
+            ff_pgid: int | None = None
+
+            def send_cmd(cmd: str, extra: Dict[str, Any] | None = None, timeout: float = 8.0) -> Tuple[str, Dict[str, Any]]:
+                rid = f"qa-{cmd}-{secrets.token_hex(4)}"
+                ev = threading.Event()
+                with events_lock:
+                    req_events[rid] = ev
+                payload = {"command": cmd, "request_id": rid}
+                if extra:
+                    payload.update(extra)
+                delivered = daemon.ipc_bus.publish_threadsafe(f"firefox.cmd.{cmd}", payload, source="qa_test")
+                if not ev.wait(timeout=timeout):
+                    with events_lock:
+                        seen_keys = sorted(events_by_topic.keys())
+                        req_events.pop(rid, None)
+                    raise AssertionError(
+                        f"Timed out waiting for IPC reply to {cmd} (req_id={rid}, delivered={delivered}, seen_topics={seen_keys})"
+                    )
+                with events_lock:
+                    req_events.pop(rid, None)
+                    return by_req_id[rid]
+
+            try:
+                with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(xdg_dir)}):
+                    daemon.start()
+                    ff_pgid = sup._pgid
+
+                # Install extension temporarily via Marionette while keeping isolated XDG_RUNTIME_DIR active
+                assert daemon.ipc_bus._loop is not None
+
+                async def _install_ext() -> Dict[str, Any]:
+                    m3 = MarionetteClient("127.0.0.1", m_port, timeout=15.0)
+                    try:
+                        await m3.connect()
+                        await m3.new_session()
+                        res = await m3.install_temporary_addon(ext_copy)
+                        await m3.delete_session()
+                        return res
+                    finally:
+                        await m3.close()
+
+                install_res = asyncio.run_coroutine_threadsafe(_install_ext(), daemon.ipc_bus._loop).result(timeout=20.0)
+                self.assertEqual(install_res.get("value"), EXTENSION_ID)
+
+                self.assertTrue(
+                    hello_ev.wait(timeout=15.0),
+                    "Timed out waiting for firefox.ext.extension_hello on isolated LocalIpcBus",
+                )
+                # Firefox ESR briefly reloads MV3 background native host once right after Addon:Install.
+                # Wait for a live pong roundtrip before running the full command matrix.
+                t, p = ("", {})
+                ping_deadline = time.monotonic() + 10.0
+                while time.monotonic() < ping_deadline:
+                    try:
+                        t, p = send_cmd("ping", {"client_ts_ms": 1700000000000}, timeout=2.0)
+                        break
+                    except AssertionError:
+                        time.sleep(0.3)
+                self.assertEqual(t, "firefox.ext.pong")
+                self.assertEqual(p["client_ts_ms"], 1700000000000)
+
+                t, p = send_cmd("window_list")
+                self.assertEqual(t, "firefox.ext.window_list_result")
+                self.assertGreaterEqual(len(p["windows"]), 1)
+
+                t, p = send_cmd("tab_create", {"url": f"{base_url}/qa", "active": True})
+                self.assertEqual(t, "firefox.ext.tab_create_result")
+                tab_id = p["tab"]["id"]
+
+                # Wait for page load + content_bridge.js + IndexedDB init
+                self.assertTrue(seen_topics_ev["firefox.ext.webnav_completed"].wait(timeout=10.0))
+                self.assertTrue(seen_topics_ev["firefox.ext.tab_created"].wait(timeout=5.0))
+                deadline = time.monotonic() + 8.0
+                while time.monotonic() < deadline:
+                    _, er = send_cmd("exec_script", {"tab_id": tab_id, "world": "MAIN", "code": "return document.readyState;"})
+                    val = er["results"][0]["result"]["value"] if er.get("results") else None
+                    if val == "complete":
+                        break
+                    time.sleep(0.1)
+                time.sleep(0.3)
+
+                _, p = send_cmd("tab_list")
+                self.assertTrue(any(tb["id"] == tab_id for tb in p["tabs"]))
+                _, p = send_cmd("tab_activate", {"tab_id": tab_id})
+                self.assertTrue(p["tab"]["active"])
+                _, p = send_cmd("tab_pin", {"tab_id": tab_id, "pinned": True})
+                self.assertTrue(p["result"]["ok"])
+                _, p = send_cmd("tab_pin", {"tab_id": tab_id, "pinned": False})
+                self.assertTrue(p["result"]["ok"])
+                _, p = send_cmd("tab_mute", {"tab_id": tab_id, "muted": True})
+                self.assertTrue(p["result"]["ok"])
+                _, p = send_cmd("tab_zoom", {"tab_id": tab_id, "zoom_factor": 1.1})
+                self.assertTrue(p["result"]["ok"])
+                _, p = send_cmd("tab_duplicate", {"tab_id": tab_id})
+                self.assertTrue(p["result"]["ok"])
+                dup_id = p["result"]["tab"]["id"]
+                _, p = send_cmd("tab_close", {"tab_id": dup_id})
+                self.assertTrue(p["closed"])
+
+                # 2. Semantic DOM, Shadow DOM, iframe query, computed style, synthetic events
+                _, p = send_cmd("get_semantic_dom", {"tab_id": tab_id, "max_nodes": 50})
+                sem = p["result"]
+                self.assertNotIn("ULTRA_SECRET_PW_999", json.dumps(sem))
+                self.assertTrue(any(n.get("id") == "qa-shadow-btn" for n in sem["nodes"]))
+
+                _, p = send_cmd("dom_query", {"tab_id": tab_id, "selector": "button"})
+                paths = {m["framePath"] for m in p["result"]["matches"]}
+                ids = {m.get("id") for m in p["result"]["matches"]}
+                self.assertIn("qa-shadow-btn", ids)
+                self.assertIn("iframe-btn", ids)
+                self.assertTrue(any("shadow" in fp for fp in paths))
+                self.assertTrue(any("iframe" in fp for fp in paths))
+
+                _, p = send_cmd("get_computed_style", {"tab_id": tab_id, "selector": "#qa-heading", "properties": ["color", "display"]})
+                self.assertTrue(p["result"]["found"])
+
+                _, p = send_cmd("dispatch_synthetic_event", {"tab_id": tab_id, "selector": "#qa-btn", "event_kind": "click"})
+                self.assertTrue(p["result"]["ok"])
+                _, p = send_cmd("exec_script", {"tab_id": tab_id, "world": "MAIN", "code": "return document.getElementById('qa-click-count').textContent;"})
+                self.assertEqual(p["results"][0]["result"]["value"], "1")
+
+                _, p = send_cmd("dispatch_synthetic_event", {"tab_id": tab_id, "selector": "#qa-pw", "event_kind": "input", "text": "hacked"})
+                self.assertFalse(p["result"]["ok"])
+                self.assertEqual(p["result"]["error"], "password_input_excluded")
+
+                _, p = send_cmd("dispatch_synthetic_event", {"tab_id": tab_id, "event_kind": "scroll", "scroll_y": 200})
+                self.assertTrue(p["result"]["ok"])
+
+                # 3. exec_script in MAIN & ISOLATED with args forwarding
+                _, p = send_cmd("exec_script", {"tab_id": tab_id, "world": "MAIN", "code": "return args[0] + args[1];", "args": [19, 23]})
+                self.assertEqual(p["results"][0]["result"]["value"], 42)
+                _, p = send_cmd("exec_script", {"tab_id": tab_id, "world": "ISOLATED", "code": "return args[0] * 3;", "args": [7]})
+                self.assertEqual(p["results"][0]["result"]["value"], 21)
+
+                # 4. MAIN-world fetch AND XHR mocking + clear_network_mocks
+                _, p = send_cmd("set_network_mock", {"tab_id": tab_id, "mock": {"url_pattern": "/api/mock-test", "status": 201, "headers": {"Content-Type": "application/json"}, "body": '{"source":"MOCK_FETCH"}'}})
+                self.assertTrue(p["result"]["ok"])
+                _, p = send_cmd("set_network_mock", {"tab_id": tab_id, "mock": {"url_pattern": "/api/xhr-mock-test", "status": 202, "headers": {"Content-Type": "application/json"}, "body": '{"source":"MOCK_XHR"}'}})
+                self.assertTrue(p["result"]["ok"])
+                time.sleep(0.1)
+
+                _, p = send_cmd("exec_script", {
+                    "tab_id": tab_id,
+                    "world": "MAIN",
+                    "code": "window.__HGB_MOCK_CHECK__ = null; Promise.all([fetch('/api/mock-test').then(async r => ({s: r.status, b: await r.text()})), new Promise(res => { const x = new XMLHttpRequest(); x.open('GET', '/api/xhr-mock-test'); x.onload = () => res({s: x.status, b: x.responseText}); x.send(); })]).then(v => { window.__HGB_MOCK_CHECK__ = v; }); return 'started';",
+                })
+                mock_check = None
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    _, er = send_cmd("exec_script", {"tab_id": tab_id, "world": "MAIN", "code": "return window.__HGB_MOCK_CHECK__;"})
+                    mock_check = er["results"][0]["result"]["value"]
+                    if mock_check is not None:
+                        break
+                    time.sleep(0.1)
+                self.assertIsNotNone(mock_check)
+                self.assertEqual(mock_check[0]["s"], 201)
+                self.assertIn("MOCK_FETCH", mock_check[0]["b"])
+                self.assertEqual(mock_check[1]["s"], 202)
+                self.assertIn("MOCK_XHR", mock_check[1]["b"])
+
+                _, p = send_cmd("clear_network_mocks", {"tab_id": tab_id})
+                self.assertTrue(p["result"]["ok"])
+                time.sleep(0.1)
+                _, _ = send_cmd("exec_script", {
+                    "tab_id": tab_id,
+                    "world": "MAIN",
+                    "code": "window.__HGB_ORIG_CHECK__ = null; Promise.all([fetch('/api/mock-test').then(r => r.text()), new Promise(res => { const x = new XMLHttpRequest(); x.open('GET', '/api/xhr-mock-test'); x.onload = () => res(x.responseText); x.send(); })]).then(v => { window.__HGB_ORIG_CHECK__ = v; }); return 'ok';",
+                })
+                orig_check = None
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    _, er = send_cmd("exec_script", {"tab_id": tab_id, "world": "MAIN", "code": "return window.__HGB_ORIG_CHECK__;"})
+                    orig_check = er["results"][0]["result"]["value"]
+                    if orig_check is not None:
+                        break
+                    time.sleep(0.1)
+                self.assertIsNotNone(orig_check)
+                self.assertIn("origin_fetch", orig_check[0])
+                self.assertIn("origin_xhr", orig_check[1])
+
+                # 5. HMR CSS hot swap verified via get_computed_style
+                _, p = send_cmd("hmr_apply", {"hmr_id": "qa-css", "event_type": "css_hot_swap", "inline_content": "#qa-heading { color: rgb(255, 0, 128) !important; }"})
+                self.assertGreaterEqual(p["applied_tabs"], 1)
+                _, p = send_cmd("get_computed_style", {"tab_id": tab_id, "selector": "#qa-heading", "properties": ["color"]})
+                self.assertEqual(p["result"]["styles"]["color"], "rgb(255, 0, 128)")
+
+                # 6. export_state & import_state (cookies + localStorage + sessionStorage + IndexedDB + form, password excluded)
+                _, _ = send_cmd("exec_script", {"tab_id": tab_id, "world": "MAIN", "code": "return window.__HGB_IDB_READY__.then ? 'pending' : 'done';"})
+                time.sleep(0.25)
+                _, exp = send_cmd("export_state")
+                self.assertNotIn("ULTRA_SECRET_PW_999", json.dumps(exp))
+                self.assertEqual(exp["dom_state"]["localStorage"].get("hgb_ls_k"), "hgb_ls_v")
+                self.assertEqual(exp["dom_state"]["sessionStorage"].get("hgb_ss_k"), "hgb_ss_v")
+                self.assertTrue(any(c["name"] == "hgb_ck" for c in exp["cookies"]))
+
+                _, imp = send_cmd("import_state", {
+                    "cookies": [{"name": "hgb_imp", "value": "imp_val", "domain": "127.0.0.1", "path": "/", "url": base_url}],
+                    "dom_state": {"localStorage": {"hgb_imp_ls": "yes"}, "sessionStorage": {"hgb_imp_ss": "yes"}},
+                })
+                self.assertEqual(imp["cookie_count"], 1)
+                _, er = send_cmd("exec_script", {"tab_id": tab_id, "world": "MAIN", "code": "return localStorage.getItem('hgb_imp_ls') + '|' + document.cookie;"})
+                self.assertIn("yes|", er["results"][0]["result"]["value"])
+                self.assertIn("hgb_imp=imp_val", er["results"][0]["result"]["value"])
+
+                # 7. Internal kernel commands: Necko block + rewrite + headers, addons, privacy, proxy, dns, css, scripts, history, sessions, procs, unknown_cmd
+                _, p = send_cmd("net_rule_add", {"url_pattern": "/api/blocked-test", "block": True})
+                self.assertTrue(p["result"]["ok"])
+                _, p = send_cmd("net_rule_add", {"url_pattern": "/api/rewrite-test", "resp_headers": {"X-Hgb-Qa": "rewritten"}, "rewrite_find": "ORIGIN", "rewrite_replace": "HAGIBIS"})
+                self.assertTrue(p["result"]["ok"])
+                _, p = send_cmd("net_rule_list")
+                self.assertEqual(p["result"]["count"], 2)
+
+                _, _ = send_cmd("exec_script", {
+                    "tab_id": tab_id,
+                    "world": "MAIN",
+                    "code": "window.__HGB_NECKO__ = null; Promise.all([fetch('/api/blocked-test').then(() => 'NOT_BLOCKED', () => 'BLOCKED'), fetch('/api/rewrite-test').then(async r => ({h: r.headers.get('X-Hgb-Qa'), b: await r.text()}))]).then(v => { window.__HGB_NECKO__ = v; }); return 'ok';",
+                })
+                necko_res = None
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    _, er = send_cmd("exec_script", {"tab_id": tab_id, "world": "MAIN", "code": "return window.__HGB_NECKO__;"})
+                    necko_res = er["results"][0]["result"]["value"]
+                    if necko_res is not None:
+                        break
+                    time.sleep(0.1)
+                self.assertIsNotNone(necko_res)
+                self.assertEqual(necko_res[0], "BLOCKED")
+                self.assertEqual(blocked_hits["n"], 0)
+                self.assertEqual(necko_res[1]["h"], "rewritten")
+                self.assertEqual(necko_res[1]["b"], "HELLO_HAGIBIS_WORLD")
+                _, p = send_cmd("net_rule_clear")
+                self.assertEqual(p["result"]["cleared"], 2)
+
+                _, p = send_cmd("addon_list")
+                self.assertTrue(p["result"]["ok"])
+                self.assertTrue(any(a["id"] == EXTENSION_ID for a in p["result"]["addons"]))
+                _, p = send_cmd("addon_set_enabled", {"id": EXTENSION_ID, "enabled": False})
+                self.assertEqual(p["result"]["error"], "refused_self_disable")
+
+                _, p = send_cmd("privacy_get")
+                self.assertTrue(p["result"]["ok"])
+
+                _, p = send_cmd("proxy_rule_add", {"host_pattern": "qa.invalid", "type": "http", "host": "127.0.0.1", "port": 8888})
+                self.assertTrue(p["result"]["ok"])
+                _, p = send_cmd("proxy_rule_list")
+                self.assertEqual(p["result"]["count"], 1)
+                _, p = send_cmd("proxy_rule_clear")
+                self.assertEqual(p["result"]["cleared"], 1)
+
+                _, p = send_cmd("dns_resolve", {"hostname": "localhost"})
+                self.assertTrue(p["result"]["ok"])
+
+                _, p = send_cmd("css_insert", {"tab_id": tab_id, "css": "#qa-heading { font-size: 37px !important; }"})
+                self.assertTrue(p["result"]["ok"])
+                _, cs = send_cmd("get_computed_style", {"tab_id": tab_id, "selector": "#qa-heading", "properties": ["fontSize"]})
+                self.assertEqual(cs["result"]["styles"]["fontSize"], "37px")
+                _, p = send_cmd("css_remove", {"tab_id": tab_id, "css": "#qa-heading { font-size: 37px !important; }"})
+                self.assertTrue(p["result"]["ok"])
+
+                _, p = send_cmd("script_register", {"id": "qa-dyn-script", "matches": [f"{base_url}/*"], "js": ["page_hook.js"]})
+                self.assertTrue(p["result"]["ok"])
+                _, p = send_cmd("script_list")
+                self.assertTrue(any(s["id"] == "qa-dyn-script" for s in p["result"]["scripts"]))
+                _, p = send_cmd("script_unregister", {"id": "qa-dyn-script"})
+                self.assertTrue(p["result"]["ok"])
+
+                _, p = send_cmd("history_search", {"query": "HGB_QA"})
+                self.assertTrue(p["result"]["ok"])
+                _, p = send_cmd("sessions_recent", {"max_results": 5})
+                self.assertTrue(p["result"]["ok"])
+
+                _, p = send_cmd("firefox_proc_list")
+                self.assertTrue(p["result"]["ok"])
+                self.assertGreaterEqual(p["result"]["count"], 1)
+                _, p = send_cmd("firefox_mem_pressure")
+                self.assertTrue(p["result"]["ok"])
+
+                t, p = send_cmd("unknown_cmd_xyz")
+                self.assertEqual(t, "firefox.ext.command_error")
+                self.assertIn("unknown_command:unknown_cmd_xyz", p["error"])
+
+                # 8. Live telemetry: runtime_error (deduped!), network_failure (500), dom_mutation, ajax_activity
+                _, _ = send_cmd("exec_script", {
+                    "tab_id": tab_id,
+                    "world": "MAIN",
+                    "code": "setTimeout(() => { throw new Error('QA_UNIQUE_ERR_771'); }, 0); fetch('/api/fail-500').catch(() => {}); const d = document.createElement('span'); d.textContent = 'mut'; document.getElementById('qa-mut-target').appendChild(d); return 'triggered';",
+                })
+                self.assertTrue(seen_topics_ev["firefox.ext.runtime_error"].wait(timeout=5.0))
+                self.assertTrue(seen_topics_ev["firefox.ext.network_failure"].wait(timeout=5.0))
+                self.assertTrue(seen_topics_ev["firefox.ext.dom_mutation"].wait(timeout=5.0))
+                self.assertTrue(seen_topics_ev["firefox.ext.ajax_activity"].wait(timeout=5.0))
+                # Wait past dedup window to verify no duplicate runtime_error arrived
+                time.sleep(0.4)
+                with events_lock:
+                    qa_errs = [
+                        e for e in events_by_topic.get("firefox.ext.runtime_error", [])
+                        if "QA_UNIQUE_ERR_771" in json.dumps(e)
+                    ]
+                self.assertEqual(len(qa_errs), 1, f"Expected exactly 1 deduped runtime_error, got {len(qa_errs)}: {qa_errs}")
+
+                # Navigate + reload + close tab cleanly
+                _, p = send_cmd("tab_reload", {"tab_id": tab_id, "bypass_cache": True})
+                self.assertTrue(p["result"]["ok"])
+                _, p = send_cmd("tab_navigate", {"tab_id": tab_id, "url": "about:blank"})
+                self.assertEqual(p["tab"]["id"], tab_id)
+                nav_deadline = time.monotonic() + 5.0
+                final_url = p["tab"]["url"]
+                while final_url != "about:blank" and time.monotonic() < nav_deadline:
+                    time.sleep(0.1)
+                    _, tl = send_cmd("tab_list")
+                    for tb in tl["tabs"]:
+                        if tb["id"] == tab_id:
+                            final_url = tb["url"]
+                            break
+                self.assertEqual(final_url, "about:blank")
+                _, p = send_cmd("tab_close", {"tab_id": tab_id})
+                self.assertTrue(p["closed"])
+            finally:
+                if ff_pgid is None:
+                    ff_pgid = sup._pgid
+                try:
+                    daemon.stop()
+                except Exception:
+                    pass
+                try:
+                    httpd.shutdown()
+                except Exception:
+                    pass
+                try:
+                    httpd.server_close()
+                except Exception:
+                    pass
+                http_thread.join(timeout=2.0)
+
+            # Verify zero orphan PIDs remain in the isolated Firefox PGID
+            if ff_pgid is not None:
+                deadline = time.monotonic() + 5.0
+                leftovers = []
+                while time.monotonic() < deadline:
+                    leftovers = []
+                    for entry in os.listdir("/proc"):
+                        if not entry.isdigit():
+                            continue
+                        try:
+                            stat_txt = Path(f"/proc/{entry}/stat").read_text(encoding="ascii", errors="ignore")
+                            rparen = stat_txt.rfind(")")
+                            fields = stat_txt[rparen + 2 :].split()
+                            if len(fields) >= 3 and int(fields[2]) == ff_pgid:
+                                leftovers.append(int(entry))
+                        except OSError:
+                            continue
+                    if not leftovers:
+                        break
+                    time.sleep(0.1)
+                self.assertEqual(leftovers, [], f"Orphan PIDs left in isolated Firefox PGID {ff_pgid}: {leftovers}")
+
+    def test_21_extension_ui_and_page_hook_vm_full_coverage(self) -> None:
+        import re
+
+        ext_dir = _REPO_ROOT / "bridge" / "extension"
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node binary not available on PATH")
+
+        # 1. HTML <-> JS ID audit & strict MV3 CSP (zero inline handlers or inline <script>)
+        pairs = [
+            ("popup.html", "popup.js"),
+            ("sidebar.html", "sidebar.js"),
+            ("options.html", "options.js"),
+            ("devtools.html", "devtools.js"),
+            ("devtools_panel.html", "devtools_panel.js"),
+        ]
+        for html_name, js_name in pairs:
+            html = (ext_dir / html_name).read_text(encoding="utf-8")
+            js = (ext_dir / js_name).read_text(encoding="utf-8")
+            # Zero inline event handlers
+            self.assertIsNone(
+                re.search(r"\bon[a-z]+\s*=", html, re.IGNORECASE),
+                f"Inline event handler forbidden in {html_name}",
+            )
+            # Zero inline <script> blocks (every <script> tag must have src=)
+            for m in re.finditer(r"<script\b([^>]*)>(.*?)</script>", html, re.IGNORECASE | re.DOTALL):
+                attrs, body = m.group(1), m.group(2)
+                self.assertIn("src=", attrs.lower(), f"Inline <script> without src= in {html_name}")
+                self.assertEqual(body.strip(), "", f"Non-empty inline <script> body in {html_name}")
+            html_ids = set(re.findall(r'\bid\s*=\s*"([^"]+)"', html))
+            # Check static string literals passed to document.getElementById("...")
+            js_ids = set(re.findall(r'getElementById\(\s*"([^"]+)"\s*\)', js))
+            missing = sorted(js_ids - html_ids)
+            self.assertEqual(missing, [], f"{js_name} references missing IDs in {html_name}: {missing}")
+
+        # 2. Node VM tests for page_hook.js, content_bridge.js, background.js fixes, and all UI scripts
+        vm_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const [extDir] = process.argv.slice(1);
+const readExt = (name) => fs.readFileSync(`${extDir}/${name}`, 'utf8');
+
+// ---------- A. page_hook.js ----------
+const phPosted = [];
+const phSandbox = {
+  console: { error: () => {}, warn: () => {}, log: () => {} },
+  Date: { now: () => 1700000100000 },
+  Math, JSON, Array, Object, String, Number, Boolean, Promise, Map, Set, RegExp, Error,
+  setTimeout: (fn) => { fn(); return 1; }, clearTimeout: () => {},
+  TextDecoder, Uint8Array,
+  Event: class { constructor(t) { this.type = t; } },
+  Response: class {
+    constructor(body, init) {
+      this._body = body;
+      this.status = (init && init.status) || 200;
+      const hdrs = (init && init.headers) || {};
+      this.headers = { get: (k) => hdrs[k] || hdrs[String(k).toLowerCase()] || null };
+      this.ok = this.status < 400;
+    }
+    clone() { return this; }
+    async text() { return String(this._body); }
+  },
+  location: { href: 'http://127.0.0.1:8080/app', origin: 'http://127.0.0.1:8080' },
+  postMessage: (m) => phPosted.push(m),
+  addEventListener: (ev, fn) => { (phSandbox._listeners[ev] = phSandbox._listeners[ev] || []).push(fn); },
+  _listeners: {},
+  fetch: async () => new phSandbox.Response('{"real":true}', { status: 200, headers: { 'content-type': 'application/json' } }),
+  XMLHttpRequest: class {
+    constructor() { this._l = {}; }
+    open() {}
+    send() { this._origSent = true; }
+    addEventListener(ev, fn) { (this._l[ev] = this._l[ev] || []).push(fn); }
+    dispatchEvent(ev) { (this._l[ev.type] || []).forEach((fn) => fn(ev)); }
+  },
+  WebSocket: class {
+    constructor(url) { this.url = url; this._l = {}; }
+    addEventListener(ev, fn) { (this._l[ev] = this._l[ev] || []).push(fn); }
+    send(d) { this._sent = d; }
+    _recv(d) { (this._l.message || []).forEach((fn) => fn({ data: d })); }
+  },
+};
+phSandbox.window = phSandbox;
+phSandbox.globalThis = phSandbox;
+vm.runInNewContext(readExt('page_hook.js'), phSandbox);
+const phWin = vm.runInNewContext('window', phSandbox);
+
+// ---------- B. content_bridge.js dedup + macro checkbox ----------
+const cbEmitted = [];
+let cbOnMsg = null;
+const docListeners = {};
+const chkEl = {
+  nodeType: 1, tagName: 'INPUT', id: 'agree-chk', name: 'agree', value: 'on', checked: true,
+  classList: { length: 0 }, parentElement: null,
+  getAttribute: (a) => (a === 'type' ? 'checkbox' : null),
+  dispatchEvent: () => true,
+};
+const cbSandbox = {
+  console: { error: () => {}, warn: () => {}, log: () => {} },
+  CSS: { escape: (s) => s },
+  Date: { now: () => 1700000100000 },
+  Math, JSON, Array, Object, String, Number, Boolean, Promise, Map, Set, RegExp, Error,
+  setTimeout: () => 1, clearTimeout: () => {},
+  Event: class { constructor(t) { this.type = t; } },
+  MutationObserver: class { observe() {} },
+  document: {
+    title: 'Dedup', documentElement: { outerHTML: '<html></html>' }, head: { appendChild: () => {} },
+    addEventListener: (ev, fn) => { docListeners[ev] = fn; },
+    removeEventListener: (ev) => { delete docListeners[ev]; },
+    getElementById: (id) => (id === 'agree-chk' ? chkEl : null),
+    querySelector: (sel) => (sel === '#agree-chk' ? chkEl : null),
+    querySelectorAll: () => [],
+  },
+  location: { href: 'http://127.0.0.1:8080/app', origin: 'http://127.0.0.1:8080' },
+  addEventListener: (ev, fn) => { (cbSandbox._listeners[ev] = cbSandbox._listeners[ev] || []).push(fn); },
+  _listeners: {},
+  localStorage: { length: 0, key: () => null, getItem: () => null, setItem: () => {} },
+  sessionStorage: { length: 0, key: () => null, getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  browser: {
+    runtime: {
+      sendMessage: (m) => { if (m && m.hagibis_event) cbEmitted.push(m); },
+      onMessage: { addListener: (fn) => { cbOnMsg = fn; } },
+    },
+  },
+};
+cbSandbox.window = cbSandbox;
+cbSandbox.globalThis = cbSandbox;
+cbSandbox.self = cbSandbox;
+vm.runInNewContext(readExt('content_bridge.js'), cbSandbox);
+const cbWin = vm.runInNewContext('window', cbSandbox);
+
+// ---------- C. background.js targeted regression checks ----------
+const bgPosted = [];
+let bgOnMsg = null;
+let bgPortMsg = null;
+let bgTabUpdated = null;
+let bgWebNavErr = null;
+let storedSettings = { hagibis_bridge_settings_v1: { ideUrl: 'http://127.0.0.1:4188', ideToken: '', hmrEnabled: true, streams: { tabs: false, web_navigation: false } } };
+let capturedFilter = null;
+let registeredSpecs = [];
+const bgSandbox = {
+  console: { error: () => {}, warn: () => {}, log: () => {} },
+  Date: { now: () => 1700000100000 },
+  Math, JSON, Array, Object, String, Number, Boolean, Promise, Map, Set, RegExp, URL, Function,
+  TextDecoder, TextEncoder, Uint8Array,
+  setTimeout: () => 1, clearTimeout: () => {},
+  browser: {
+    runtime: {
+      id: 'hagibis-bridge@local.hagibis',
+      getManifest: () => ({ version: '0.4.1' }),
+      connectNative: () => ({
+        postMessage: (m) => bgPosted.push(m),
+        disconnect: () => {},
+        onDisconnect: { addListener: () => {} },
+        onMessage: { addListener: (fn) => { bgPortMsg = fn; } },
+      }),
+      onMessage: { addListener: (fn) => { bgOnMsg = fn; } },
+    },
+    storage: {
+      local: {
+        get: (k) => new Promise((r) => setTimeout(() => r({ [k]: storedSettings[k] }), 0)),
+        set: async (o) => Object.assign(storedSettings, o),
+      },
+    },
+    tabs: {
+      query: async () => [{ id: 1, windowId: 5, active: true, url: 'http://127.0.0.1:4188/', title: 'T' }],
+      sendMessage: async () => ({ ok: true }),
+      onUpdated: { addListener: (fn) => { bgTabUpdated = fn; } },
+    },
+    webNavigation: {
+      onErrorOccurred: { addListener: (fn) => { bgWebNavErr = fn; } },
+    },
+    webRequest: {
+      onBeforeRequest: { addListener: (fn, _f, extra) => { if (extra && extra.includes('blocking')) bgSandbox._onBlock = fn; } },
+      onCompleted: { addListener: () => {} },
+      onErrorOccurred: { addListener: () => {} },
+      filterResponseData: () => {
+        capturedFilter = { written: [], closed: false, write(d) { this.written.push(d); }, close() { this.closed = true; }, disconnect() {} };
+        return capturedFilter;
+      },
+    },
+    scripting: {
+      registerContentScripts: async (specs) => { registeredSpecs.push(...specs); },
+    },
+    alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  },
+};
+vm.runInNewContext(readExt('background.js'), bgSandbox);
+
+// ---------- D. UI DOM harness factory ----------
+function makeUiHarness(htmlName, jsName, runtimeHandler) {
+  const html = readExt(htmlName);
+  const ids = [...new Set([...html.matchAll(/\bid\s*=\s*"([^"]+)"/g)].map((m) => m[1]))];
+  const els = new Map();
+  function mkEl(id, tag = 'div') {
+    const el = {
+      id, tagName: tag.toUpperCase(), value: '', textContent: '', checked: false,
+      disabled: false, src: '', title: '', dataset: {}, style: { setAttribute: () => {} },
+      options: [], selectedIndex: 0, children: [],
+      _classes: new Set(), _listeners: {},
+      classList: {
+        add: (...c) => c.forEach((x) => el._classes.add(x)),
+        remove: (...c) => c.forEach((x) => el._classes.delete(x)),
+        toggle: (c, f) => { if (f === undefined) { el._classes.has(c) ? el._classes.delete(c) : el._classes.add(c); } else if (f) { el._classes.add(c); } else { el._classes.delete(c); } },
+        contains: (c) => el._classes.has(c),
+      },
+      set className(v) { el._classes = new Set(String(v).split(/\s+/).filter(Boolean)); },
+      get className() { return [...el._classes].join(' '); },
+      addEventListener: (ev, fn) => { (el._listeners[ev] = el._listeners[ev] || []).push(fn); },
+      click: async () => { for (const fn of (el._listeners.click || [])) await fn({ target: el }); },
+      appendChild: (child) => { el.children.push(child); if (el.tagName === 'SELECT') el.options.push(child); if (child.id) els.set(child.id, child); },
+      get childElementCount() { return el.children.length; },
+      setAttribute: () => {},
+    };
+    return el;
+  }
+  for (const id of ids) els.set(id, mkEl(id));
+  const tabBtns = ['perception', 'control', 'network', 'internals', 'telemetry'].map((t) => { const b = mkEl(`tab-${t}`, 'button'); b.dataset.tab = t; return b; });
+  const filterBtns = ['all', 'error', 'network', 'dom', 'tab'].map((f) => { const b = mkEl(`flt-${f}`, 'button'); b.dataset.filter = f; return b; });
+  let closed = false;
+  const sb = {
+    console: { error: () => {}, warn: () => {}, log: () => {} },
+    Date, Math, JSON, Array, Object, String, Number, Boolean, Promise, Map, Set, RegExp, URL, Error,
+    setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1,
+    navigator: { clipboard: { writeText: async () => {} } },
+    window: null,
+    close: () => { closed = true; },
+    document: {
+      getElementById: (id) => { if (!els.has(id)) throw new Error(`Missing DOM ID in ${htmlName}: ${id}`); return els.get(id); },
+      querySelectorAll: (sel) => {
+        if (sel === '.tab-btn') return tabBtns;
+        if (sel === '[data-filter]') return filterBtns;
+        if (sel === '.panel') return ids.filter((i) => i.startsWith('panel-')).map((i) => els.get(i));
+        return [];
+      },
+      createElement: (tag) => mkEl('', tag),
+    },
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    browser: {
+      runtime: {
+        sendMessage: runtimeHandler,
+        openOptionsPage: () => {},
+      },
+      tabs: { create: async () => ({}) },
+      sidebarAction: { open: async () => {} },
+      devtools: {
+        panels: { create: () => {} },
+        inspectedWindow: { tabId: 42, eval: async (code) => code.includes('throw') ? [undefined, { isException: true, value: 'BOOM' }] : [{ ok: 1 }, null] },
+      },
+    },
+  };
+  sb.window = sb;
+  vm.runInNewContext(readExt(jsName), sb);
+  return { els, tabBtns, filterBtns, sb, isClosed: () => closed };
+}
+
+(async () => {
+  // --- Test page_hook.js ---
+  phSandbox._listeners.message[0]({ source: phWin, data: { __hgb_bridge__: 'to_page', type: 'add_mock', rule: { url_pattern: '/api/f', status: 201, headers: { 'content-type': 'application/json' }, body: '{"m":1}' } } });
+  phSandbox._listeners.message[0]({ source: phWin, data: { __hgb_bridge__: 'to_page', type: 'add_mock', rule: { url_pattern: '/api/x', status: 203, headers: { 'content-type': 'application/json' }, body: '{"x":2}' } } });
+
+  const fResp = await phSandbox.fetch('/api/f');
+  assert.strictEqual(fResp.status, 201);
+  assert.ok(phPosted.some((p) => p.event === 'ajax_activity' && p.data.kind === 'fetch_mock' && p.data.mocked === true));
+
+  const realResp = await phSandbox.fetch('/api/real');
+  assert.strictEqual(realResp.status, 200);
+  await new Promise((r) => setImmediate(r));
+  assert.ok(phPosted.some((p) => p.event === 'ajax_activity' && p.data.kind === 'fetch' && p.data.mocked === false));
+
+  const xhr = new phSandbox.XMLHttpRequest();
+  let xhrLoaded = false;
+  xhr.addEventListener('loadend', () => { xhrLoaded = true; });
+  xhr.open('GET', '/api/x');
+  xhr.send();
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(xhrLoaded, true);
+  assert.strictEqual(xhr.status, 203);
+  assert.strictEqual(xhr.responseText, '{"x":2}');
+  assert.strictEqual(xhr.getResponseHeader('content-type'), 'application/json');
+  assert.ok(phPosted.some((p) => p.event === 'ajax_activity' && p.data.kind === 'xhr' && p.data.mocked === true));
+
+  const ws = new phSandbox.WebSocket('ws://127.0.0.1:9999/ws');
+  for (let i = 0; i < 45; i++) ws.send('Z'.repeat(400));
+  const wsOut = phPosted.filter((p) => p.event === 'ws_frame' && p.data.direction === 'out');
+  assert.ok(wsOut.length <= 30, `WS rate cap violated: ${wsOut.length}`);
+  assert.ok(wsOut[0].data.preview.length <= 256);
+
+  phSandbox.console.warn('warn-msg');
+  phSandbox.console.error('err-msg');
+  assert.ok(phPosted.some((p) => p.event === 'console' && p.data.level === 'warn'));
+  assert.ok(phPosted.some((p) => p.event === 'console' && p.data.level === 'error'));
+
+  phSandbox._listeners.error[0]({ message: 'e1', filename: 'a.js', lineno: 2, colno: 3 });
+  phSandbox._listeners.unhandledrejection[0]({ reason: new Error('r1') });
+  assert.ok(phPosted.some((p) => p.event === 'runtime_error' && p.data.message === 'e1'));
+  assert.ok(phPosted.some((p) => p.event === 'runtime_error' && p.data.message === 'r1'));
+
+  // --- Test content_bridge.js dedup + macro checkbox ---
+  cbSandbox._listeners.message[0]({ source: cbWin, data: { __hgb_bridge__: 'from_page', event: 'runtime_error', data: { message: 'DUP', source_url: 'a.js', line: 1, col: 1 } } });
+  cbSandbox._listeners.message[0]({ source: cbWin, data: { __hgb_bridge__: 'from_page', event: 'runtime_error', data: { message: 'DUP', source_url: 'a.js', line: 1, col: 1 } } });
+  assert.strictEqual(cbEmitted.filter((e) => e.hagibis_event === 'runtime_error').length, 1);
+
+  cbSandbox._listeners.message[0]({ source: cbWin, data: { __hgb_bridge__: 'from_page', event: 'console', data: { level: 'warn', text: 'DUP_W' } } });
+  cbSandbox._listeners.message[0]({ source: cbWin, data: { __hgb_bridge__: 'from_page', event: 'console', data: { level: 'warn', text: 'DUP_W' } } });
+  assert.strictEqual(cbEmitted.filter((e) => e.hagibis_event === 'console').length, 1);
+
+  cbOnMsg({ type: 'hagibis_macro_start' }, {}, () => {});
+  docListeners.change({ target: chkEl });
+  let mStop = null;
+  cbOnMsg({ type: 'hagibis_macro_stop' }, {}, (r) => { mStop = r; });
+  assert.strictEqual(mStop.steps[0].checked, true);
+
+  // --- Test background.js fixes ---
+  bgPortMsg({ type: 'host_ready', pid: 123, ide_token: 'TOKEN_FROM_HOST' });
+  const stRes = await bgOnMsg({ type: 'hagibis_ui_get_status', include_token: true }, {});
+  assert.strictEqual(stRes.settings.ideToken, 'TOKEN_FROM_HOST');
+  assert.strictEqual(stRes.settings.ideUrl, 'http://127.0.0.1:4188');
+
+  bgPosted.length = 0;
+  bgTabUpdated(1, { title: 'x' }, { url: 'http://127.0.0.1', title: 'x', status: 'complete' });
+  bgWebNavErr({ tabId: 1, frameId: 0, url: 'http://127.0.0.1', error: 'ABORT' });
+  assert.strictEqual(bgPosted.length, 0);
+
+  bgPortMsg({ type: 'ipc_command', topic: 'firefox.cmd.nope', payload: { command: 'nope', request_id: 'rid-nope' } });
+  bgPortMsg({ type: 'ipc_command', topic: 'firefox.cmd.tab_activate', payload: { command: 'tab_activate', request_id: 'rid-bad', tab_id: 'abc' } });
+  bgPortMsg({ type: 'ipc_command', topic: 'firefox.cmd.script_register', payload: { command: 'script_register', request_id: 'rid-reg', id: 's1', matches: ['http://127.0.0.1/*'], js: ['page_hook.js'] } });
+  await new Promise((r) => setImmediate(r));
+  assert.ok(bgPosted.some((m) => m.type === 'command_error' && m.request_id === 'rid-nope'));
+  assert.ok(bgPosted.some((m) => m.type === 'tab_activate_result' && m.request_id === 'rid-bad' && m.error === 'invalid_tab_id'));
+  assert.strictEqual(registeredSpecs.length, 1);
+  assert.strictEqual('command' in registeredSpecs[0], false);
+  assert.strictEqual('request_id' in registeredSpecs[0], false);
+
+  // Overflow chunk preservation in attachResponseBodyRewrite (>256 KiB)
+  await bgOnMsg({ type: 'hagibis_ui_run_action', action: 'net_rule_add', params: { url_pattern: '/big', rewrite_find: 'AAA', rewrite_replace: 'BBB' } }, {});
+  bgSandbox._onBlock({ url: 'http://127.0.0.1/big', requestId: 'req-big' });
+  const c1 = new Uint8Array(150000); c1.fill(65);
+  const c2 = new Uint8Array(150000); c2.fill(66);
+  capturedFilter.ondata({ data: c1.buffer });
+  capturedFilter.ondata({ data: c2.buffer });
+  capturedFilter.onstop();
+  const totalOut = capturedFilter.written.reduce((a, b) => a + b.byteLength, 0);
+  assert.strictEqual(totalOut, 300000, `Overflow dropped buffered chunks: got ${totalOut}`);
+  assert.strictEqual(capturedFilter.closed, true);
+
+  // --- Test UI scripts ---
+  let failPicker = true;
+  const popup = makeUiHarness('popup.html', 'popup.js', async (msg) => {
+    if (msg.type === 'hagibis_ui_get_status') return { ok: true, connected: true, version: '0.4.1', host_pid: 99, last_rtt_ms: 2, queued_events: 0, recent_events: [], settings: {} };
+    if (msg.type === 'hagibis_ui_ping') throw new Error('ping_boom');
+    if (msg.type === 'hagibis_ui_run_action' && msg.action === 'start_picker' && failPicker) return { ok: false, error: 'no_tab' };
+    return { ok: true, data: { passed: true } };
+  });
+  await popup.els.get('btn-pick-element').click();
+  assert.strictEqual(popup.isClosed(), false, 'popup must NOT close when start_picker fails');
+  failPicker = false;
+  await popup.els.get('btn-pick-element').click();
+  assert.strictEqual(popup.isClosed(), true, 'popup closes when start_picker succeeds');
+  await popup.els.get('btn-ping').click();
+  assert.ok(popup.els.get('output-box').textContent.includes('ping_boom'));
+
+  const options = makeUiHarness('options.html', 'options.js', async (msg) => {
+    if (msg.type === 'hagibis_ui_save_settings') throw new Error('save_boom');
+    return { ok: true, connected: false, settings: {} };
+  });
+  options.els.get('opt-model-url').value = 'https://evil.example';
+  options.els.get('opt-ide-url').value = 'http://127.0.0.1:4173';
+  await options.els.get('opt-save').click();
+  assert.ok(options.els.get('opt-feedback').textContent.includes('loopback'));
+  options.els.get('opt-model-url').value = 'http://127.0.0.1:11434';
+  await options.els.get('opt-save').click();
+  assert.ok(options.els.get('opt-feedback').textContent.includes('save_boom'));
+
+  const sidebar = makeUiHarness('sidebar.html', 'sidebar.js', async () => ({ ok: true, connected: true, recent_events: [{ type: 'network_failure', detail: 'HTTP 500', ts_ms: Date.now() }] }));
+  await sidebar.els.get('sb-ping').click();
+  sidebar.filterBtns[2].click();
+
+  const dt = makeUiHarness('devtools_panel.html', 'devtools_panel.js', async () => { throw new Error('dt_boom'); });
+  await dt.els.get('dt-ping').click();
+  assert.ok(dt.els.get('dt-output').textContent.includes('dt_boom'));
+  dt.els.get('dt-eval-code').value = 'throw 1';
+  await dt.els.get('dt-eval-run').click();
+  assert.ok(dt.els.get('dt-output').textContent.includes('BOOM'));
+
+  makeUiHarness('devtools.html', 'devtools.js', async () => ({}));
+
+  console.log('UI_AND_PAGE_HOOK_VM_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        res = subprocess.run([node_bin, "-e", vm_script, str(ext_dir)], capture_output=True, text=True, timeout=20)
+        self.assertEqual(res.returncode, 0, msg=f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+        self.assertIn("UI_AND_PAGE_HOOK_VM_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

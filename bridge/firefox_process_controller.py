@@ -52,28 +52,30 @@ def classify_firefox_role(comm: str, cmdline: str) -> Optional[str]:
     if not c and not cmd:
         return None
 
-    # Identify Gecko child process labels from Linux prctl(PR_SET_NAME) comm
-    if c.startswith("isolated web co"):
-        return "isolated_web_content"
-    if c.startswith("privileged cont"):
-        return "privileged_content"
-    if c.startswith("webextensions"):
-        return "webextensions"
-    if c.startswith("web content"):
-        return "web_content"
-    if c.startswith("socket process"):
-        return "socket"
-    if c.startswith("rdd process"):
-        return "rdd"
-    if c.startswith("utility process"):
-        return "utility"
-    if c.startswith("gpu process"):
-        return "gpu"
-    if c.startswith("fork server"):
-        return "fork_server"
+    is_ff_cmd = any(tok in cmd for tok in ("/firefox", "firefox-bin", "firefox-esr", "firefox.real", "librewolf"))
+
+    # Identify Gecko child process labels from Linux prctl(PR_SET_NAME) comm (only when cmdline confirms Firefox)
+    if is_ff_cmd:
+        if c.startswith("isolated web co"):
+            return "isolated_web_content"
+        if c.startswith("privileged cont"):
+            return "privileged_content"
+        if c.startswith("webextensions"):
+            return "webextensions"
+        if c.startswith("web content"):
+            return "web_content"
+        if c.startswith("socket process"):
+            return "socket"
+        if c.startswith("rdd process"):
+            return "rdd"
+        if c.startswith("utility process"):
+            return "utility"
+        if c.startswith("gpu process"):
+            return "gpu"
+        if c.startswith("fork server"):
+            return "fork_server"
 
     # Identify Gecko child process by -contentproc cmdline tail arg
-    is_ff_cmd = any(tok in cmd for tok in ("/firefox", "firefox-bin", "firefox-esr", "firefox.real", "librewolf"))
     if "-contentproc" in cmd and is_ff_cmd:
         tokens = cmd.split()
         tail = tokens[-1] if tokens else ""
