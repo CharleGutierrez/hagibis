@@ -1900,7 +1900,12 @@ impl HagibisRepl {
                             println!("  ✔ Model switched: {} ➔ {} (in {} ms)", previous.dimmed(), current.green().bold(), duration_ms);
                             if is_local {
                                 if hgb_core::OllamaProvider::is_available() || pkey != "ollama" {
-                                    println!("  [•] Provider: {} (0ms latency, zero cloud cost)", pdisplay.magenta());
+                                    if pkey == "ollama" {
+                                        hgb_core::OllamaProvider::prewarm_model_async(None, &current);
+                                        println!("  [•] Provider: {} (warming weights in background, zero cloud cost)", pdisplay.magenta());
+                                    } else {
+                                        println!("  [•] Provider: {} (0ms latency, zero cloud cost)", pdisplay.magenta());
+                                    }
                                 } else {
                                     println!("  [•] Provider: {} (⚠️ OFFLINE at 127.0.0.1:11434 - start with 'ollama serve')", pdisplay.yellow());
                                 }
@@ -3775,22 +3780,12 @@ impl HagibisRepl {
             eprintln!("{} Cognitive OS alignment gate blocked prompt: {}", "⛔ BLOCKED:".red().bold(), reason);
             return Err(format!("alignment gate blocked: {}", reason).into());
         }
-        let cog_ctx = self
-            .cognitive_runtime
-            .pre_turn_context(prompt, "cli_repl", 55.0, 4096)
-            .ok();
-        let enriched_prompt = match cog_ctx {
-            Some(ref ctx) if !ctx.injected_guidance.is_empty() => {
-                format!("{}\n\n{}", ctx.injected_guidance, prompt)
-            }
-            _ => prompt.to_string(),
-        };
 
         let model_str = self.model.as_deref().unwrap_or("gemini-2.5-flash");
         let is_local = hgb_core::OllamaProvider::is_ollama_model(model_str);
         let started = std::time::Instant::now();
         let req = HgbRequest::Prompt {
-            prompt: enriched_prompt,
+            prompt: prompt.to_string(),
             model: self.model.clone(),
             provider: None,
             stream: false,

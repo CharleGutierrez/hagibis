@@ -17,11 +17,36 @@ use std::time::Duration;
 pub const DEFAULT_OLLAMA_HOST: &str = "http://127.0.0.1:11434";
 
 /// Provider for local models running via Ollama
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
+
+/// Shared keep-alive HTTP client for Ollama requests (avoids repeated TCP handshakes).
+static SHARED_OLLAMA_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn shared_ollama_client() -> reqwest::Client {
+    SHARED_OLLAMA_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(4))
+                .read_timeout(Duration::from_secs(300))
+                .pool_max_idle_per_host(4)
+                .pool_idle_timeout(Duration::from_secs(120))
+                .tcp_nodelay(true)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
+}
 
 /// Cache for discovered Ollama models to avoid redundant network round-trips
 static OLLAMA_MODELS_CACHE: RwLock<Option<(std::time::Instant, Vec<OllamaModelTag>)>> = RwLock::new(None);
-const CACHE_TTL_SECS: u64 = 4;
+const CACHE_TTL_SECS: u64 = 30;
+
+/// Cache for Ollama daemon availability probe keyed by OLLAMA_HOST
+static OLLAMA_AVAIL_CACHE: RwLock<Option<(std::time::Instant, String, bool)>> = RwLock::new(None);
+const AVAIL_CACHE_TTL_SECS: u64 = 15;
+
+/// Cached check for low-spec host RAM (<= 9 GiB)
+static IS_LOW_SPEC_MEM: OnceLock<bool> = OnceLock::new();
 
 fn update_models_cache(models: Vec<OllamaModelTag>) {
     if let Ok(mut lock) = OLLAMA_MODELS_CACHE.write() {
@@ -149,6 +174,10 @@ struct OllamaChatRequest<'a> {
     messages: Vec<OllamaChatMessage>,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    keep_alive: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    think: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     options: Option<Value>,
 }
 
@@ -164,11 +193,18 @@ struct OllamaChatResponse {
     message: Option<OllamaChatResponseMessage>,
     #[serde(default)]
     response: Option<String>,
+    #[serde(default)]
+    thinking: Option<String>,
+    #[serde(default)]
+    done: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
 struct OllamaChatResponseMessage {
+    #[serde(default)]
     content: String,
+    #[serde(default)]
+    thinking: Option<String>,
 }
 
 impl Default for OllamaProvider {
@@ -277,13 +313,7 @@ impl OllamaProvider {
 
         let clean_base = base.trim_end_matches('/').to_string();
 
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(180))
-            .connect_timeout(Duration::from_secs(4))
-            .pool_idle_timeout(Duration::from_secs(60))
-            .tcp_nodelay(true)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let client = shared_ollama_client();
 
         let model = if let Some(ref explicit) = default_model {
             explicit
@@ -321,20 +351,156 @@ impl OllamaProvider {
         &self.default_model
     }
 
-    /// Check if local Ollama daemon is reachable
+    /// Check if local Ollama daemon is reachable (cached per host for 15s)
     pub fn is_available() -> bool {
         let host = std::env::var("OLLAMA_HOST").unwrap_or_else(|_| DEFAULT_OLLAMA_HOST.to_string());
-        let (host_str, port, _) = parse_host_port_path(&host);
-        let addr = format!("{}:{}", host_str, port);
-
-        if let Ok(socket_addrs) = addr.to_socket_addrs() {
-            for sa in socket_addrs {
-                if std::net::TcpStream::connect_timeout(&sa, Duration::from_millis(300)).is_ok() {
-                    return true;
+        if let Ok(lock) = OLLAMA_AVAIL_CACHE.read() {
+            if let Some((instant, ref cached_host, avail)) = *lock {
+                if cached_host == &host && instant.elapsed() < Duration::from_secs(AVAIL_CACHE_TTL_SECS) {
+                    return avail;
                 }
             }
         }
-        false
+        let (host_str, port, _) = parse_host_port_path(&host);
+        let addr = format!("{}:{}", host_str, port);
+
+        let mut avail = false;
+        if let Ok(socket_addrs) = addr.to_socket_addrs() {
+            for sa in socket_addrs {
+                if std::net::TcpStream::connect_timeout(&sa, Duration::from_millis(300)).is_ok() {
+                    avail = true;
+                    break;
+                }
+            }
+        }
+        if let Ok(mut lock) = OLLAMA_AVAIL_CACHE.write() {
+            *lock = Some((std::time::Instant::now(), host, avail));
+        }
+        avail
+    }
+
+    /// Fire-and-forget background prewarm so switching to a local Ollama model loads weights into RAM immediately.
+    pub fn prewarm_model_async(base_url: Option<&str>, model: &str) {
+        if cfg!(test) || std::env::var("RUST_TEST").is_ok() || std::env::var("HGB_OLLAMA_MOCK").is_ok() {
+            return;
+        }
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let clean = trimmed
+            .strip_prefix("ollama/")
+            .or_else(|| trimmed.strip_prefix("local/"))
+            .or_else(|| trimmed.strip_prefix("gguf/"))
+            .unwrap_or(trimmed)
+            .to_string();
+        if clean.is_empty() {
+            return;
+        }
+        let base = base_url
+            .map(ToString::to_string)
+            .or_else(|| std::env::var("OLLAMA_HOST").ok())
+            .unwrap_or_else(|| DEFAULT_OLLAMA_HOST.to_string())
+            .trim_end_matches('/')
+            .to_string();
+        let keep_alive = std::env::var("OLLAMA_KEEP_ALIVE").unwrap_or_else(|_| "10m".to_string());
+        tokio::spawn(async move {
+            let prov = OllamaProvider::new(Some(base.clone()), Some(clean.clone()));
+            let resolved = prov.resolve_target_model(Some(&clean));
+            let endpoint = format!("{}/api/chat", base);
+            let payload = serde_json::json!({
+                "model": resolved,
+                "messages": [],
+                "keep_alive": keep_alive,
+                "stream": false,
+            });
+            let _ = shared_ollama_client().post(&endpoint).json(&payload).send().await;
+        });
+    }
+
+    /// Decide whether to enable hidden reasoning/thinking tokens for models that support `think`.
+    fn should_enable_thinking(prompt: &str) -> bool {
+        if std::env::var("HGB_OLLAMA_THINK").ok().as_deref() == Some("1") {
+            return true;
+        }
+        let lower = prompt.to_ascii_lowercase();
+        lower.contains("step by step")
+            || lower.contains("chain of thought")
+            || lower.contains("think deeply")
+            || lower.contains("show your reasoning")
+            || lower.contains("prove mathematically")
+    }
+
+    /// Read an Ollama NDJSON streaming response into a single completion string.
+    async fn read_ndjson_completion(mut resp: reqwest::Response) -> Result<String> {
+        let mut line_buf = Vec::<u8>::new();
+        let mut content_buf = String::new();
+        let mut thinking_buf = String::new();
+
+        let process_line = |line: &[u8], content_buf: &mut String, thinking_buf: &mut String| {
+            let Ok(text) = std::str::from_utf8(line) else {
+                return false;
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            if let Ok(chunk) = serde_json::from_str::<OllamaChatResponse>(trimmed) {
+                if let Some(msg) = chunk.message {
+                    if !msg.content.is_empty() {
+                        content_buf.push_str(&msg.content);
+                    }
+                    if let Some(th) = msg.thinking {
+                        if !th.is_empty() {
+                            thinking_buf.push_str(&th);
+                        }
+                    }
+                }
+                if let Some(resp_txt) = chunk.response {
+                    if !resp_txt.is_empty() {
+                        content_buf.push_str(&resp_txt);
+                    }
+                }
+                if let Some(th) = chunk.thinking {
+                    if !th.is_empty() {
+                        thinking_buf.push_str(&th);
+                    }
+                }
+                return chunk.done == Some(true);
+            }
+            false
+        };
+
+        while let Some(bytes) = resp
+            .chunk()
+            .await
+            .map_err(|e| HgbError::Network(format!("Ollama stream read error: {}", e)))?
+        {
+            line_buf.extend_from_slice(&bytes);
+            let mut done = false;
+            while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = line_buf.drain(..=pos).collect();
+                if process_line(&line, &mut content_buf, &mut thinking_buf) {
+                    done = true;
+                    break;
+                }
+            }
+            if done {
+                break;
+            }
+        }
+
+        if !line_buf.is_empty() {
+            let _ = process_line(&line_buf, &mut content_buf, &mut thinking_buf);
+        }
+
+        if !content_buf.is_empty() {
+            Ok(content_buf)
+        } else if !thinking_buf.is_empty() {
+            Ok(thinking_buf)
+        } else {
+            Err(HgbError::Provider("Empty response returned by Ollama".into()))
+        }
     }
 
     /// Auto-discover local Ollama server and installed models dynamically
@@ -640,17 +806,19 @@ impl OllamaProvider {
             .and_then(|v| v.parse::<u64>().ok());
 
         let low_spec_max_ctx: u64 = 8192;
-        let max_safe_ctx: u64 = if std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|raw| {
-                raw.lines()
-                    .find(|l| l.starts_with("MemTotal:"))
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .and_then(|v| v.parse::<u64>().ok())
-            })
-            .map(|kb| kb <= 9_437_184)
-            .unwrap_or(true)
-        {
+        let is_low_spec = *IS_LOW_SPEC_MEM.get_or_init(|| {
+            std::fs::read_to_string("/proc/meminfo")
+                .ok()
+                .and_then(|raw| {
+                    raw.lines()
+                        .find(|l| l.starts_with("MemTotal:"))
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .and_then(|v| v.parse::<u64>().ok())
+                })
+                .map(|kb| kb <= 9_437_184)
+                .unwrap_or(true)
+        });
+        let max_safe_ctx: u64 = if is_low_spec {
             low_spec_max_ctx
         } else {
             65536
@@ -672,6 +840,13 @@ impl OllamaProvider {
             }
         };
         opts.insert("num_ctx".to_string(), serde_json::json!(ctx));
+
+        // 2b. Batch size: tune prompt evaluation batching for faster CPU prefill
+        let num_batch = std::env::var("OLLAMA_NUM_BATCH")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(256);
+        opts.insert("num_batch".to_string(), serde_json::json!(num_batch));
 
         // 3. Temperature: override via OLLAMA_TEMPERATURE
         if let Ok(temp) = std::env::var("OLLAMA_TEMPERATURE") {
@@ -840,11 +1015,15 @@ impl OllamaProvider {
         headers.insert(USER_AGENT, HeaderValue::from_static("Hagibis-Microkernel/0.1.0"));
 
         let messages = Self::parse_chat_messages(prompt);
+        let keep_alive_env = std::env::var("OLLAMA_KEEP_ALIVE").unwrap_or_else(|_| "10m".to_string());
+        let enable_think = Self::should_enable_thinking(prompt);
 
         let payload = OllamaChatRequest {
             model: effective_model,
             messages,
-            stream: false,
+            stream: true,
+            keep_alive: Some(keep_alive_env.as_str()),
+            think: Some(enable_think),
             options: Self::build_inference_options_with_prompt(Some(prompt)),
         };
 
@@ -859,18 +1038,7 @@ impl OllamaProvider {
         match resp_result {
             Ok(resp) => {
                 if resp.status().is_success() {
-                    let chat_resp: OllamaChatResponse = resp
-                        .json()
-                        .await
-                        .map_err(|e| HgbError::Serialization(format!("Ollama response parse error: {}", e)))?;
-
-                    if let Some(msg) = chat_resp.message {
-                        return Ok(msg.content);
-                    } else if let Some(txt) = chat_resp.response {
-                        return Ok(txt);
-                    } else {
-                        return Err(HgbError::Provider("Empty response returned by Ollama".into()));
-                    }
+                    return Self::read_ndjson_completion(resp).await;
                 }
 
                 let status_code = resp.status();
@@ -905,12 +1073,8 @@ impl OllamaProvider {
                         .await
                     {
                         if retry_resp.status().is_success() {
-                            if let Ok(chat_resp) = retry_resp.json::<OllamaChatResponse>().await {
-                                if let Some(msg) = chat_resp.message {
-                                    return Ok(msg.content);
-                                } else if let Some(txt) = chat_resp.response {
-                                    return Ok(txt);
-                                }
+                            if let Ok(txt) = Self::read_ndjson_completion(retry_resp).await {
+                                return Ok(txt);
                             }
                         }
                     }
@@ -925,11 +1089,9 @@ impl OllamaProvider {
                             retry_payload.model = fallback_model.as_str();
                             if let Ok(retry_resp) = self.client.post(&endpoint).headers(headers.clone()).json(&retry_payload).send().await {
                                 if retry_resp.status().is_success() {
-                                    if let Ok(chat_resp) = retry_resp.json::<OllamaChatResponse>().await {
-                                        if let Some(msg) = chat_resp.message {
-                                            let _ = crate::persist_active_model(fallback_model);
-                                            return Ok(msg.content);
-                                        }
+                                    if let Ok(txt) = Self::read_ndjson_completion(retry_resp).await {
+                                        let _ = crate::persist_active_model(fallback_model);
+                                        return Ok(txt);
                                     }
                                 }
                             }
@@ -950,6 +1112,13 @@ impl OllamaProvider {
                 )))
             }
             Err(e) => {
+                // Never double-wait on timeout by retrying /api/generate
+                if e.is_timeout() {
+                    return Err(HgbError::Network(format!(
+                        "Ollama request timed out on '{}' at {}: {}",
+                        effective_model, self.base_url, e
+                    )));
+                }
                 // Try fallback to /api/generate
                 self.generate_fallback(prompt, effective_model).await.map_err(|_| {
                     HgbError::Network(format!(
@@ -963,11 +1132,14 @@ impl OllamaProvider {
 
     async fn generate_fallback(&self, prompt: &str, model: &str) -> Result<String> {
         let endpoint = format!("{}/api/generate", self.base_url);
+        let keep_alive_env = std::env::var("OLLAMA_KEEP_ALIVE").unwrap_or_else(|_| "10m".to_string());
         let mut payload = serde_json::json!({
             "model": model,
             "system": Self::default_system_prompt(),
             "prompt": prompt,
-            "stream": false,
+            "stream": true,
+            "keep_alive": keep_alive_env,
+            "think": Self::should_enable_thinking(prompt),
         });
         if let Some(opts) = Self::build_inference_options_with_prompt(Some(prompt)) {
             payload["options"] = opts;
@@ -1005,10 +1177,8 @@ impl OllamaProvider {
 
                 if let Ok(retry_resp) = self.client.post(&endpoint).json(&retry_payload).send().await {
                     if retry_resp.status().is_success() {
-                        if let Ok(val) = retry_resp.json::<Value>().await {
-                            if let Some(resp_txt) = val.get("response").and_then(|v| v.as_str()) {
-                                return Ok(resp_txt.to_string());
-                            }
+                        if let Ok(txt) = Self::read_ndjson_completion(retry_resp).await {
+                            return Ok(txt);
                         }
                     }
                 }
@@ -1024,16 +1194,7 @@ impl OllamaProvider {
             return Err(HgbError::Provider(format!("Ollama generate error {}: {}", status, err)));
         }
 
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| HgbError::Serialization(e.to_string()))?;
-
-        if let Some(resp_txt) = val.get("response").and_then(|v| v.as_str()) {
-            Ok(resp_txt.to_string())
-        } else {
-            Err(HgbError::Provider("Invalid response schema from Ollama generate endpoint".into()))
-        }
+        Self::read_ndjson_completion(resp).await
     }
 
     /// Generate real embeddings by calling the Ollama embeddings API with default model

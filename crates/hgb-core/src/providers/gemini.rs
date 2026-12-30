@@ -9,7 +9,25 @@ use crate::traits::HgbProvider;
 use async_trait::async_trait;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 use std::time::Duration;
+
+static SHARED_GEMINI_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn shared_gemini_client() -> reqwest::Client {
+    SHARED_GEMINI_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(4))
+                .read_timeout(Duration::from_secs(60))
+                .pool_max_idle_per_host(4)
+                .pool_idle_timeout(Duration::from_secs(90))
+                .tcp_nodelay(true)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
+}
 
 #[derive(Clone)]
 pub enum GeminiAuth {
@@ -25,30 +43,16 @@ pub struct GeminiProvider {
 
 impl GeminiProvider {
     pub fn new_with_api_key(api_key: impl Into<String>) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(45))
-            .connect_timeout(Duration::from_secs(4))
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_nodelay(true)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             auth: GeminiAuth::ApiKey(api_key.into()),
-            client,
+            client: shared_gemini_client(),
         }
     }
 
     pub fn new_with_oauth(oauth_mgr: GeminiOAuthManager) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(45))
-            .connect_timeout(Duration::from_secs(4))
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_nodelay(true)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             auth: GeminiAuth::OAuth(oauth_mgr),
-            client,
+            client: shared_gemini_client(),
         }
     }
 

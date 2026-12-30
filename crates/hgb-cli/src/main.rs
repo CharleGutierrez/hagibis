@@ -1540,14 +1540,24 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 hgb_core::CockpitSessionData::new(&ws_str, &active_model_str)
             };
 
+            let is_local = hgb_core::OllamaProvider::is_ollama_model(active_model);
             let dispatch_prompt = if continue_session || session.is_some() {
                 if !session_data.messages.is_empty() {
+                    let max_msgs = if is_local { 4 } else { 6 };
+                    let max_chars = if is_local { 400 } else { 1200 };
                     println!("{}", format!("  🧠 Memory Active: Continuing session '{}' ({} previous turn(s) in context)...", session_data.id, session_data.messages.len()).cyan().dimmed());
                     let mut history_str = String::new();
                     history_str.push_str("--- CONVERSATION HISTORY (PREVIOUS TURNS) ---\n");
-                    let start_idx = session_data.messages.len().saturating_sub(6);
+                    let start_idx = session_data.messages.len().saturating_sub(max_msgs);
                     for m in &session_data.messages[start_idx..] {
-                        history_str.push_str(&format!("{}: {}\n\n", m.role.to_uppercase(), m.content));
+                        let content = if m.content.chars().count() <= max_chars {
+                            m.content.clone()
+                        } else {
+                            let mut truncated: String = m.content.chars().take(max_chars).collect();
+                            truncated.push_str("...");
+                            truncated
+                        };
+                        history_str.push_str(&format!("{}: {}\n\n", m.role.to_uppercase(), content));
                     }
                     history_str.push_str("--- CURRENT USER QUERY ---\n");
                     history_str.push_str(&text);
@@ -1559,7 +1569,6 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 text.clone()
             };
 
-            let is_local = hgb_core::OllamaProvider::is_ollama_model(active_model);
             if is_local {
                 println!("{}", format!("  🪽 Local Ollama Reasoning (model: {})...", active_model).magenta().bold());
             } else {

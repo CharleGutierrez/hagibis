@@ -4150,37 +4150,69 @@ pub async fn execute_prompt_with_history(
         model_pill
     };
 
-    // Universal Prompt Auto-Grounding: concurrently inspect web links, computer folders, storage, hardware specs, and local files
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let prompt = if let Ok((augmented, report)) = hgb_core::UniversalPromptGrounder::ground_prompt(&prompt, &cwd, 3500).await {
-        if report.estimated_total_tokens > 0 {
-            augmented
+    let is_local_model = hgb_core::OllamaProvider::is_ollama_model(&model_pill);
+
+    // Build compact conversation history for IPC so hgbd receives trimmed turns without blowing CPU prefill
+    let truncate_utf8 = |s: &str, max_chars: usize| -> String {
+        if s.chars().count() <= max_chars {
+            s.to_string()
         } else {
-            prompt
+            let mut out: String = s.chars().take(max_chars).collect();
+            out.push_str("...");
+            out
         }
+    };
+    let max_turns = if is_local_model { 4 } else { 6 };
+    let max_chars = if is_local_model { 400 } else { 1200 };
+    let ipc_prompt = if history.is_empty() {
+        prompt.clone()
     } else {
-        prompt
+        let mut buf = String::new();
+        for (role, cnt) in history.iter().rev().take(max_turns).rev() {
+            buf.push_str(&format!("{}: {}\n\n", role.to_uppercase(), truncate_utf8(cnt, max_chars)));
+        }
+        buf.push_str(&format!("USER: {}", prompt));
+        buf
     };
 
-    // 1. Try Unix Domain Socket IPC to resident hgbd daemon
+    // 1. Try Unix Domain Socket IPC to resident hgbd daemon (same resolution order as HgbClient::new())
     let socket_path = std::env::var("HGB_SOCKET")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| {
-            let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
-            std::path::PathBuf::from(runtime_dir).join("hgb.sock")
+            if let Ok(home) = std::env::var("HOME") {
+                let hgb_sock = std::path::PathBuf::from(&home).join(".hgb").join("hgb.sock");
+                if hgb_sock.exists() {
+                    return hgb_sock;
+                }
+                if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+                    let xdg_sock = std::path::PathBuf::from(runtime_dir).join("hgb.sock");
+                    if xdg_sock.exists() {
+                        return xdg_sock;
+                    }
+                }
+                if std::path::Path::new("/tmp/hgb.sock").exists() {
+                    return std::path::PathBuf::from("/tmp/hgb.sock");
+                }
+                hgb_sock
+            } else {
+                let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+                std::path::PathBuf::from(runtime_dir).join("hgb.sock")
+            }
         });
 
     if let Ok(mut stream) = tokio::net::UnixStream::connect(&socket_path).await {
         let req = hgb_core::HgbRequest::Prompt {
-            prompt: prompt.clone(),
+            prompt: ipc_prompt,
             model: Some(model_pill.clone()),
             provider: None,
             stream: false,
-        };
+        }
+        .enveloped();
         if let Ok(encoded) = bincode::serialize(&req) {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let len = (encoded.len() as u32).to_be_bytes();
             if stream.write_all(&len).await.is_ok() && stream.write_all(&encoded).await.is_ok() {
+                let _ = stream.flush().await;
                 let mut len_buf = [0u8; 4];
                 if stream.read_exact(&mut len_buf).await.is_ok() {
                     let resp_len = u32::from_be_bytes(len_buf) as usize;
@@ -4228,6 +4260,19 @@ pub async fn execute_prompt_with_history(
         }
     }
 }
+
+    // In-process fallback only (hgbd unavailable): run Universal Prompt Auto-Grounding once
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let ground_budget = if is_local_model { 900 } else { 3500 };
+    let prompt = if let Ok((augmented, report)) = hgb_core::UniversalPromptGrounder::ground_prompt(&prompt, &cwd, ground_budget).await {
+        if report.estimated_total_tokens > 0 {
+            augmented
+        } else {
+            prompt
+        }
+    } else {
+        prompt
+    };
 
     // Common system instructions enabling autonomous ReAct tools across all models
     let system_instructions = "\
@@ -4516,8 +4561,8 @@ Otherwise, answer directly with high precision.";
                 prompt.clone()
             } else {
                 let mut buf = String::new();
-                for (role, cnt) in history.iter().rev().take(6).rev() {
-                    buf.push_str(&format!("{}: {}\n\n", role.to_uppercase(), cnt));
+                for (role, cnt) in history.iter().rev().take(4).rev() {
+                    buf.push_str(&format!("{}: {}\n\n", role.to_uppercase(), truncate_utf8(cnt, 400)));
                 }
                 buf.push_str(&format!("USER: {}\n\nASSISTANT: ", prompt));
                 buf
@@ -7451,6 +7496,9 @@ impl CockpitState {
                                                 let _ = hgb_core::persist_active_model(new_model);
                                                 if new_model == "auto" {
                                                     self.add_system_notice("Active model set to: ✨ Smart Auto-Route (Autonomous Task Router enabled)".to_string());
+                                                } else if hgb_core::OllamaProvider::is_ollama_model(new_model) && hgb_core::OllamaProvider::is_available() {
+                                                    hgb_core::OllamaProvider::prewarm_model_async(None, new_model);
+                                                    self.add_system_notice(format!("Active model switched to: {} (warming weights in background)", new_model));
                                                 } else {
                                                     self.add_system_notice(format!("Active model switched to: {}", new_model));
                                                 }
@@ -8030,7 +8078,12 @@ impl CockpitState {
                                                 if !final_name.is_empty() {
                                                     self.model_pill = final_name.to_string();
                                                     let _ = hgb_core::persist_active_model(final_name);
-                                                    self.add_system_notice(format!("Active model set to: {}", final_name));
+                                                    if hgb_core::OllamaProvider::is_ollama_model(final_name) && hgb_core::OllamaProvider::is_available() {
+                                                        hgb_core::OllamaProvider::prewarm_model_async(None, final_name);
+                                                        self.add_system_notice(format!("Active model set to: {} (warming weights in background)", final_name));
+                                                    } else {
+                                                        self.add_system_notice(format!("Active model set to: {}", final_name));
+                                                    }
                                                 }
                                             }
                                         }

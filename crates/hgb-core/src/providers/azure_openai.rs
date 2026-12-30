@@ -138,11 +138,19 @@ impl AzureOpenAiProvider {
         auth: AzureAuth,
         api_version: impl Into<String>,
     ) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        static SHARED_AZURE_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        let client = SHARED_AZURE_CLIENT
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(6))
+                    .read_timeout(Duration::from_secs(120))
+                    .pool_max_idle_per_host(4)
+                    .pool_idle_timeout(Duration::from_secs(90))
+                    .tcp_nodelay(true)
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new())
+            })
+            .clone();
 
         Self {
             resource_name: resource_name.into(),

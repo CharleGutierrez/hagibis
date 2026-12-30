@@ -1549,15 +1549,21 @@ impl HagibisDaemon {
                 };
                 let req_model = hgb_core::validate_and_resolve_active_model(Some(raw_req_model))
                     .unwrap_or_else(|| raw_req_model.to_string());
+                let is_local_ollama = hgb_core::OllamaProvider::is_ollama_model(&req_model);
+                let force_local_apex = std::env::var("HGB_APEX_LOCAL_ENVELOPE").ok().as_deref() == Some("1");
+                let use_apex_envelope = hgb_core::apex_governance::is_apex_governance_enabled()
+                    && (!is_local_ollama || force_local_apex);
 
                 let mut final_prompt = prompt.clone();
                 let mut cog_guidance = String::new();
-                if let Ok(cog_ctx) = state.cognitive_runtime.pre_turn_context(&prompt, "daemon", 55.0, 4096) {
-                    if !cog_ctx.injected_guidance.is_empty() {
-                        cog_guidance = cog_ctx.injected_guidance;
+                if !is_local_ollama || force_local_apex {
+                    if let Ok(cog_ctx) = state.cognitive_runtime.pre_turn_context(&prompt, "daemon", 55.0, 4096) {
+                        if !cog_ctx.injected_guidance.is_empty() {
+                            cog_guidance = cog_ctx.injected_guidance;
+                        }
                     }
                 }
-                let apex_env = if hgb_core::apex_governance::is_apex_governance_enabled() {
+                let apex_env = if use_apex_envelope {
                     let hdr = hgb_core::apex_governance::EnterpriseContextHeader::local_default(
                         format!("daemon-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
                         format!("prompt-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
@@ -1585,6 +1591,17 @@ impl HagibisDaemon {
                     }
                     env
                 } else {
+                    if is_local_ollama {
+                        let (sanitized, san_report) = hgb_core::apex_governance::sanitize_untrusted_payload(&prompt);
+                        if san_report.neutralized_count > 0 {
+                            state.cognitive_runtime.alignment_gate.record_governance_event(
+                                "daemon_prompt",
+                                "NEUTRALIZED",
+                                &san_report.summary(),
+                            );
+                        }
+                        final_prompt = sanitized;
+                    }
                     if !cog_guidance.is_empty() {
                         final_prompt = format!("{cog_guidance}\n\n{final_prompt}");
                     }
@@ -1593,7 +1610,8 @@ impl HagibisDaemon {
 
                 // Universal Prompt Auto-Grounding:
                 // Concurrently inspects web URLs, folders, storage partitions, LAN hosts, local files, and host system specs
-                if let Ok((augmented, report)) = hgb_core::UniversalPromptGrounder::ground_prompt(&final_prompt, ws_ctx, 3500).await {
+                let ground_budget = if is_local_ollama { 900 } else { 3500 };
+                if let Ok((augmented, report)) = hgb_core::UniversalPromptGrounder::ground_prompt(&final_prompt, ws_ctx, ground_budget).await {
                     if report.estimated_total_tokens > 0 {
                         eprintln!(
                             "⚡ [Universal Grounding] Injected {} web source(s), {} inspected target(s), {} file preview(s), specs: {} (est. {} tokens)",
@@ -1607,13 +1625,15 @@ impl HagibisDaemon {
                     }
                 }
 
-                if prompt.split_whitespace().count() > 3 {
+                let skip_extra_disk_scans = is_local_ollama && prompt.len() < 160;
+                if !skip_extra_disk_scans && prompt.split_whitespace().count() > 3 {
                     if let Ok(matched) = state.skill_store.match_skills(&prompt).await {
                         let top_skills: Vec<_> = matched.into_iter().take(2).collect();
                         if !top_skills.is_empty() {
+                            let max_skill_chars = if is_local_ollama { 400 } else { 1000 };
                             final_prompt.push_str("\n\n--- AUTO-INJECTED SKILLS ---\n");
                             for skill in top_skills {
-                                let content: String = skill.content.chars().take(1000).collect();
+                                let content: String = skill.content.chars().take(max_skill_chars).collect();
                                 final_prompt.push_str(&format!("Skill [{}]: {}\n{}\n\n", skill.name, skill.description, content));
                             }
                         }
@@ -1622,30 +1642,35 @@ impl HagibisDaemon {
 
                 // Living Project Memory Auto-Injection:
                 // Inject architectural decisions and notes from .hgb/memory.json if present
-                if let Ok(ledger) = hgb_core::ProjectMemoryLedger::load_or_init(ws_ctx) {
-                    let anchor = ledger.render_llm_anchor(400);
-                    if !anchor.is_empty() {
-                        final_prompt.push_str("\n\n--- LIVING PROJECT MEMORY ---\n");
-                        final_prompt.push_str(&anchor);
-                        final_prompt.push_str("\n");
+                if !skip_extra_disk_scans {
+                    if let Ok(ledger) = hgb_core::ProjectMemoryLedger::load_or_init(ws_ctx) {
+                        let anchor_budget = if is_local_ollama { 180 } else { 400 };
+                        let anchor = ledger.render_llm_anchor(anchor_budget);
+                        if !anchor.is_empty() {
+                            final_prompt.push_str("\n\n--- LIVING PROJECT MEMORY ---\n");
+                            final_prompt.push_str(&anchor);
+                            final_prompt.push_str("\n");
+                        }
                     }
                 }
 
                 // Sibling Local Ollama Pipeline Acceleration & Mutation Vector Mesh:
                 // Queries zero-copy local SQLite vector cache for relevant file mutations
-                let sibling_acc = hgb_core::SiblingOllamaAccelerator::new(ws_ctx);
-                if let Ok(matches) = sibling_acc.query_mutation_vectors(&final_prompt, 3) {
-                    let relevant: Vec<_> = matches.into_iter().filter(|m| m.similarity_score >= 0.70).collect();
-                    if !relevant.is_empty() {
-                        final_prompt.push_str("\n\n--- SIBLING OLLAMA MUTATION VECTORS (ZERO-NETWORK-ROUNDTRIP GROUND TRUTH) ---\n");
-                        for m in relevant {
-                            final_prompt.push_str(&format!(
-                                "• File: {} (similarity: {:.1}% | BLAKE3: {})\n```\n{}\n```\n",
-                                m.chunk.file_path,
-                                m.similarity_score * 100.0,
-                                if m.chunk.blake3_hash.len() >= 12 { &m.chunk.blake3_hash[..12] } else { &m.chunk.blake3_hash },
-                                m.chunk.content_text
-                            ));
+                if !skip_extra_disk_scans {
+                    let sibling_acc = hgb_core::SiblingOllamaAccelerator::new(ws_ctx);
+                    if let Ok(matches) = sibling_acc.query_mutation_vectors(&final_prompt, 3) {
+                        let relevant: Vec<_> = matches.into_iter().filter(|m| m.similarity_score >= 0.70).collect();
+                        if !relevant.is_empty() {
+                            final_prompt.push_str("\n\n--- SIBLING OLLAMA MUTATION VECTORS (ZERO-NETWORK-ROUNDTRIP GROUND TRUTH) ---\n");
+                            for m in relevant {
+                                final_prompt.push_str(&format!(
+                                    "• File: {} (similarity: {:.1}% | BLAKE3: {})\n```\n{}\n```\n",
+                                    m.chunk.file_path,
+                                    m.similarity_score * 100.0,
+                                    if m.chunk.blake3_hash.len() >= 12 { &m.chunk.blake3_hash[..12] } else { &m.chunk.blake3_hash },
+                                    m.chunk.content_text
+                                ));
+                            }
                         }
                     }
                 }
@@ -1654,11 +1679,14 @@ impl HagibisDaemon {
                 // Acquire GovernorGuard to dynamically escalate CPU frequency & EPP to performance mode during LLM inference
                 let _governor_guard = hgb_nextgen::GovernorGuard::acquire();
 
-                // If resolved model differs from active, heal state and persisted model
+                // If resolved model differs from active, heal state and persisted model asynchronously
                 if req_model != active {
                     let mut w = state.active_model.write().await;
                     *w = req_model.clone();
-                    let _ = hgb_core::persist_active_model(&req_model);
+                    let persist_model = req_model.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = hgb_core::persist_active_model(&persist_model);
+                    });
                 }
 
                 // 3. Pillar 3: Revision-Aware Semantic Cache Fast-Path (< 1.5ms)
@@ -2271,6 +2299,9 @@ impl HagibisDaemon {
                 tokio::task::spawn_blocking(move || {
                     let _ = hgb_core::persist_active_model(&clean_bg);
                 });
+                if hgb_core::OllamaProvider::is_ollama_model(&clean) && hgb_core::OllamaProvider::is_available() {
+                    hgb_core::OllamaProvider::prewarm_model_async(None, &clean);
+                }
                 HgbResponse::ModelSwitched {
                     previous,
                     current: clean,

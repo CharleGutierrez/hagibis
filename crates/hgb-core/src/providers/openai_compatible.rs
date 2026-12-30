@@ -144,6 +144,23 @@ struct ApiErrorPayload {
     code: Option<serde_json::Value>,
 }
 
+static SHARED_COMPAT_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
+fn shared_compat_client() -> reqwest::Client {
+    SHARED_COMPAT_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(6))
+                .read_timeout(Duration::from_secs(120))
+                .pool_max_idle_per_host(4)
+                .pool_idle_timeout(Duration::from_secs(90))
+                .tcp_nodelay(true)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
+}
+
 /// Real HTTP client for OpenAI-compatible LLM endpoints
 #[derive(Clone)]
 pub struct OpenAiCompatibleProvider {
@@ -169,18 +186,12 @@ impl OpenAiCompatibleProvider {
         endpoint_url: impl Into<String>,
         provider_name: impl Into<String>,
     ) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-
         Self {
             flavor,
             api_key: api_key.into(),
             endpoint_url: endpoint_url.into(),
             provider_name: provider_name.into(),
-            client,
+            client: shared_compat_client(),
         }
     }
 
@@ -683,16 +694,10 @@ impl AnthropicProvider {
 
     /// Create provider with given API key and custom endpoint URL
     pub fn new_with_url(api_key: impl Into<String>, endpoint_url: impl Into<String>) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-
         Self {
             api_key: api_key.into(),
             endpoint_url: endpoint_url.into(),
-            client,
+            client: shared_compat_client(),
         }
     }
 

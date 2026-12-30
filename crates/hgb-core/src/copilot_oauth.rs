@@ -163,10 +163,19 @@ impl CopilotAuthEngine {
 
     /// Creates a new `CopilotAuthEngine` with a custom credentials cache path.
     pub fn with_cache_path(cache_path: PathBuf) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        static SHARED_COPILOT_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        let client = SHARED_COPILOT_CLIENT
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .connect_timeout(std::time::Duration::from_secs(6))
+                    .read_timeout(std::time::Duration::from_secs(90))
+                    .pool_max_idle_per_host(4)
+                    .pool_idle_timeout(std::time::Duration::from_secs(90))
+                    .tcp_nodelay(true)
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new())
+            })
+            .clone();
         Self { client, cache_path }
     }
 
