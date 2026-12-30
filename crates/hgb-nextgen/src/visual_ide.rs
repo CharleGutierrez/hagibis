@@ -482,6 +482,22 @@ pub struct WorkspaceQuery {
 }
 
 #[derive(Deserialize)]
+struct WorkspaceChdirPayload {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    reset: Option<bool>,
+}
+
+static ACTIVE_WORKSPACE_ROOTS: std::sync::OnceLock<
+    std::sync::RwLock<std::collections::HashMap<usize, PathBuf>>,
+> = std::sync::OnceLock::new();
+
+fn active_workspace_roots() -> &'static std::sync::RwLock<std::collections::HashMap<usize, PathBuf>> {
+    ACTIVE_WORKSPACE_ROOTS.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+#[derive(Deserialize)]
 pub struct FileQuery {
     pub path: String,
 }
@@ -950,6 +966,11 @@ impl VisualIdeServer {
             let _ = mgr.load_from_workspace(&workspace_root);
         }
 
+        // Clear any recycled allocation pointer entry before returning this server instance
+        if let Ok(mut map) = active_workspace_roots().write() {
+            map.remove(&(Arc::as_ptr(&pty) as usize));
+        }
+
         Self {
             port,
             bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -1026,6 +1047,8 @@ impl VisualIdeServer {
             .route("/api/cockpit/drills", get(Self::handle_cockpit_drills))
             .route("/api/auth/ws_ticket", post(Self::handle_ws_ticket))
             .route("/api/workspace", get(Self::handle_workspace))
+            .route("/api/workspace/up", post(Self::handle_workspace_up))
+            .route("/api/workspace/chdir", post(Self::handle_workspace_chdir))
             .route("/api/file", get(Self::handle_get_file))
             .route(
                 "/api/save_file",
@@ -1880,20 +1903,149 @@ impl VisualIdeServer {
         ).into_response()
     }
 
+    fn root_registry_key(&self) -> usize {
+        Arc::as_ptr(&self.pty) as usize
+    }
+
+    fn canonical_initial_workspace_root(&self) -> PathBuf {
+        self.workspace_root.canonicalize().unwrap_or_else(|_| {
+            if self.workspace_root.is_relative() {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(&self.workspace_root))
+                    .unwrap_or_else(|_| self.workspace_root.clone())
+            } else {
+                self.workspace_root.clone()
+            }
+        })
+    }
+
+    fn active_workspace_root(&self) -> PathBuf {
+        if let Ok(map) = active_workspace_roots().read() {
+            if let Some(p) = map.get(&self.root_registry_key()) {
+                return p.clone();
+            }
+        }
+        self.canonical_initial_workspace_root()
+    }
+
+    fn set_active_workspace_root(&self, new_root: PathBuf) {
+        if let Ok(mut map) = active_workspace_roots().write() {
+            map.insert(self.root_registry_key(), new_root);
+        }
+    }
+
+    fn workspace_meta_json(&self, root: &Path) -> serde_json::Value {
+        let initial_root = self.canonical_initial_workspace_root();
+        let workspace_name = root
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| root.to_string_lossy().to_string());
+        serde_json::json!({
+            "workspace_root": root.to_string_lossy(),
+            "workspace_name": workspace_name,
+            "initial_workspace_root": initial_root.to_string_lossy(),
+            "can_go_up": root.parent().is_some(),
+        })
+    }
+
+    async fn handle_workspace_up(State(state): State<Arc<Self>>) -> impl IntoResponse {
+        let cur = state.active_workspace_root();
+        let Some(parent_raw) = cur.parent() else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Already at filesystem root" })),
+            )
+                .into_response();
+        };
+        let parent = parent_raw
+            .canonicalize()
+            .unwrap_or_else(|_| parent_raw.to_path_buf());
+        if !parent.is_dir() || std::fs::read_dir(&parent).is_err() {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "Parent directory is not readable" })),
+            )
+                .into_response();
+        }
+        let previous_child = cur
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty());
+        state.set_active_workspace_root(parent.clone());
+        let mut meta = state.workspace_meta_json(&parent);
+        if let Some(obj) = meta.as_object_mut() {
+            obj.insert(
+                "previous_child".to_string(),
+                previous_child
+                    .map(serde_json::Value::String)
+                    .unwrap_or(serde_json::Value::Null),
+            );
+        }
+        (StatusCode::OK, Json(meta)).into_response()
+    }
+
+    async fn handle_workspace_chdir(
+        State(state): State<Arc<Self>>,
+        Json(payload): Json<WorkspaceChdirPayload>,
+    ) -> impl IntoResponse {
+        if payload.reset == Some(true) {
+            let initial = state.canonical_initial_workspace_root();
+            state.set_active_workspace_root(initial.clone());
+            return (StatusCode::OK, Json(state.workspace_meta_json(&initial))).into_response();
+        }
+        let Some(raw_path) = payload
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Missing directory path" })),
+            )
+                .into_response();
+        };
+        if raw_path.as_bytes().contains(&0) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Path contains forbidden NUL byte" })),
+            )
+                .into_response();
+        }
+        let req_path = Path::new(raw_path);
+        let candidate = if req_path.is_relative() {
+            state.active_workspace_root().join(req_path)
+        } else {
+            req_path.to_path_buf()
+        };
+        let target = match candidate.canonicalize() {
+            Ok(p) => p,
+            Err(e) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({ "error": format!("Directory not found: {}", e) })),
+                )
+                    .into_response();
+            }
+        };
+        if !target.is_dir() || std::fs::read_dir(&target).is_err() {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "Directory is not readable" })),
+            )
+                .into_response();
+        }
+        state.set_active_workspace_root(target.clone());
+        (StatusCode::OK, Json(state.workspace_meta_json(&target))).into_response()
+    }
+
     async fn handle_workspace(
         State(state): State<Arc<Self>>,
         Query(query): Query<WorkspaceQuery>,
     ) -> impl IntoResponse {
         const MAX_TOTAL_NODES: usize = 2_000;
-        let canonical_root = state.workspace_root.canonicalize().unwrap_or_else(|_| {
-            if state.workspace_root.is_relative() {
-                std::env::current_dir()
-                    .map(|cwd| cwd.join(&state.workspace_root))
-                    .unwrap_or_else(|_| state.workspace_root.clone())
-            } else {
-                state.workspace_root.clone()
-            }
-        });
+        let canonical_root = state.active_workspace_root();
 
         let (target_dir, max_depth) = match query.dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(dir_str) => match state.verify_contained_path(Path::new(dir_str)) {
@@ -1992,15 +2144,7 @@ impl VisualIdeServer {
         if requested_path.as_os_str().as_encoded_bytes().contains(&0) {
             return Err("Path contains forbidden NUL byte".to_string());
         }
-        let canonical_root = self.workspace_root.canonicalize().unwrap_or_else(|_| {
-            if self.workspace_root.is_relative() {
-                std::env::current_dir()
-                    .map(|cwd| cwd.join(&self.workspace_root))
-                    .unwrap_or_else(|_| self.workspace_root.clone())
-            } else {
-                self.workspace_root.clone()
-            }
-        });
+        let canonical_root = self.active_workspace_root();
 
         let resolved_target = if requested_path.is_relative() {
             canonical_root.join(requested_path)
@@ -2715,12 +2859,13 @@ impl VisualIdeServer {
         let llm_label = query_local_llm_status(&ollama_base).await;
         let kernel_digest = blake3::hash(HGB_KERNEL_WASM).to_hex()[..12].to_string();
 
-        let workspace_name = state
-            .workspace_root
+        let active_root = state.active_workspace_root();
+        let initial_root = state.canonical_initial_workspace_root();
+        let workspace_name = active_root
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "workspace".to_string());
+            .unwrap_or_else(|| active_root.to_string_lossy().to_string());
         let status = serde_json::json!({
             "status": "online",
             "engine": "Rust 2021 + Native Zig 0.13.0 SIMD",
@@ -2730,8 +2875,10 @@ impl VisualIdeServer {
             "landlock_confinement": landlock_label,
             "local_llm": llm_label,
             "wasm_kernel_url": format!("/hgb_kernel/{}/hgb_kernel.wasm", kernel_digest),
-            "workspace_root": state.workspace_root.to_string_lossy(),
+            "workspace_root": active_root.to_string_lossy(),
             "workspace_name": workspace_name,
+            "initial_workspace_root": initial_root.to_string_lossy(),
+            "can_go_up": active_root.parent().is_some(),
         });
         (StatusCode::OK, Json(status)).into_response()
     }
@@ -2778,7 +2925,8 @@ impl VisualIdeServer {
             Ok(())
         }
 
-        let _ = search_dir(&state.workspace_root, &q_lower, &mut matches).await;
+        let active_root = state.active_workspace_root();
+        let _ = search_dir(&active_root, &q_lower, &mut matches).await;
         (StatusCode::OK, Json(serde_json::json!({
             "query": payload.query,
             "total_matches": matches.len(),
@@ -2963,7 +3111,7 @@ impl VisualIdeServer {
         let t0 = Instant::now();
         let dir = if let Some(ref wd) = payload.working_dir {
             if wd.trim().is_empty() {
-                state.workspace_root.clone()
+                state.active_workspace_root()
             } else {
                 match state.verify_contained_path(Path::new(wd)) {
                     Ok(p) => p,
@@ -2971,7 +3119,7 @@ impl VisualIdeServer {
                 }
             }
         } else {
-            state.workspace_root.clone()
+            state.active_workspace_root()
         };
 
         let mut cmd = tokio::process::Command::new("bash");
@@ -4302,7 +4450,8 @@ impl VisualIdeServer {
             Ok(())
         }
 
-        let _ = search_files(&state.workspace_root, &compiled_re, &mut matches, &mut files_matched).await;
+        let active_root = state.active_workspace_root();
+        let _ = search_files(&active_root, &compiled_re, &mut matches, &mut files_matched).await;
         let total = matches.len();
         let files_count = files_matched.len();
 
@@ -4418,8 +4567,9 @@ impl VisualIdeServer {
             Ok(())
         }
 
+        let active_root = state.active_workspace_root();
         let mut total_replace_bytes = 0usize;
-        let _ = collect_candidates(&state.workspace_root, &compiled_re, &replacement, is_regex, payload.file_filter.as_deref(), 0, &mut total_replace_bytes, &mut files_to_modify).await;
+        let _ = collect_candidates(&active_root, &compiled_re, &replacement, is_regex, payload.file_filter.as_deref(), 0, &mut total_replace_bytes, &mut files_to_modify).await;
 
         if files_to_modify.is_empty() {
             return (StatusCode::OK, Json(GlobalReplaceResult {
@@ -4461,7 +4611,8 @@ impl VisualIdeServer {
     // --- Visual Git Source Control Panel ---
 
     async fn handle_git_status(State(state): State<Arc<Self>>) -> impl IntoResponse {
-        let base = &state.workspace_root;
+        let base_buf = state.active_workspace_root();
+        let base = &base_buf;
 
         let status_out = tokio::process::Command::new("git")
             .args(["status", "--porcelain=v1"])

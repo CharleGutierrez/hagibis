@@ -825,12 +825,17 @@
         }
         
         .dirty-dot { color: #f59e0b; font-weight: bold; margin-right: 4px; display: none; }
+        .tree-open-dir-btn { margin-left: auto; color: #71717a; padding: 2px 5px; display: none; font-size: 11px; border-radius: 3px; }
+        .tree-item:hover .tree-open-dir-btn { display: inline-block; }
+        .tree-open-dir-btn:hover { color: #38bdf8; background: rgba(56, 189, 248, 0.15); }
         .tree-del-btn { margin-left: auto; color: #71717a; padding: 2px 5px; display: none; font-size: 11px; border-radius: 3px; }
+        .tree-open-dir-btn + .tree-del-btn { margin-left: 2px; }
         .tree-item:hover .tree-del-btn { display: inline-block; }
         .tree-del-btn:hover { color: #ef4444; background: rgba(239, 68, 68, 0.15); }
-        .sidebar-actions { display: flex; align-items: center; gap: 8px; }
+        .sidebar-actions { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
         .sidebar-actions i { cursor: pointer; color: #a1a1aa; font-size: 12px; }
         .sidebar-actions i:hover { color: #38bdf8; }
+        .sidebar-actions i.disabled { opacity: 0.35; pointer-events: none; }
 
         /* Phase 1: Monaco Git Gutter Decorations */
         .git-gutter-add { border-left: 3px solid #10b981 !important; margin-left: 3px; }
@@ -1170,12 +1175,17 @@
                 <div class="sidebar-header">
                     <span>Workspace Explorer</span>
                     <div class="sidebar-actions">
+                        <i class="fa fa-arrow-up" id="btn-ws-parent-dir" title="Move to Higher Directory (Parent Folder)" onclick="navigateWorkspaceUp()"></i>
                         <i class="fa fa-file-circle-plus" title="New File" onclick="promptCreateFile()"></i>
                         <i class="fa fa-folder-plus" title="New Folder" onclick="promptCreateFolder()"></i>
                         <i class="fa fa-code-branch" title="AST Symbols" onclick="openSymbolsModal()"></i>
                         <i class="fa fa-compress" title="Collapse All Folders" onclick="collapseAllWorkspaceFolders()"></i>
                         <i class="fa fa-rotate-right" onclick="loadWorkspace()" title="Refresh Explorer"></i>
                     </div>
+                </div>
+                <div id="workspace-path-bar" style="display:flex; align-items:center; justify-content:space-between; gap:6px; padding:4px 10px; font-size:10px; font-family:'JetBrains Mono', monospace; color:#94a3b8; background:#101014; border-bottom:1px solid #27272a; flex-shrink:0;">
+                    <span id="workspace-path-text" style="flex:1; min-width:0; direction:rtl; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="Current workspace root">/</span>
+                    <i class="fa fa-house" id="btn-ws-reset-root" style="display:none; cursor:pointer; color:#94a3b8; font-size:10px; flex-shrink:0;" title="Return to Initial Workspace Root" onclick="resetWorkspaceRoot()"></i>
                 </div>
                 <div class="file-tree" id="tree-root">
                     <div style="padding: 14px; color: #71717a;">Loading workspace...</div>
@@ -3046,6 +3056,7 @@
             { id: 'new_file', label: 'File: New File in Workspace', shortcut: '', icon: 'fa-file-circle-plus', action: () => promptCreateFile() },
             { id: 'new_folder', label: 'File: New Folder in Workspace', shortcut: '', icon: 'fa-folder-plus', action: () => promptCreateFolder() },
             { id: 'refresh_ws', label: 'File: Refresh Workspace Explorer', shortcut: '', icon: 'fa-rotate-right', action: () => loadWorkspace() },
+            { id: 'ws_parent_dir', label: 'File: Move Workspace Explorer Up One Directory', shortcut: '', icon: 'fa-arrow-up', action: () => navigateWorkspaceUp() },
             { id: 'symbols', label: 'Code: Workspace AST Symbols Outline', shortcut: '@', icon: 'fa-code-branch', action: () => openSymbolsModal() },
             { id: 'inline_edit', label: 'AI: Surgical Inline Edit (Ctrl+K)', shortcut: 'Ctrl+K', icon: 'fa-wand-magic-sparkles', action: () => triggerInlineCtrlK() },
             { id: 'composer', label: 'AI: Open Multi-File Composer Orchestrator', shortcut: 'Ctrl+I', icon: 'fa-layer-group', action: () => switchView('composer') },
@@ -3642,6 +3653,8 @@
             const routeMap = {
                 'get_workspace_tree': ['/api/workspace', 'GET'],
                 'get_workspace_subdir': [`/api/workspace?dir=${encodeURIComponent(args.dir || '')}`, 'GET'],
+                'workspace_up': ['/api/workspace/up', 'POST', {}],
+                'workspace_chdir': ['/api/workspace/chdir', 'POST', args],
                 'read_file': [`/api/file?path=${encodeURIComponent(args.path)}`, 'GET'],
                 'save_file': ['/api/save_file', 'POST', args],
                 'create_file': ['/api/create_file', 'POST', args],
@@ -7600,6 +7613,81 @@
 
         // Workspace Tree Explorer (lazy loading + persisted expanded dirs + non-blocking status fetch)
         const expandedWorkspaceDirs = new Set(['src', 'crates']);
+        let currentWorkspaceRootPath = '';
+        let initialWorkspaceRootPath = '';
+
+        function updateWorkspacePathBar(rootPath, canGoUp, initialPath) {
+            if (rootPath) currentWorkspaceRootPath = String(rootPath);
+            if (initialPath) initialWorkspaceRootPath = String(initialPath);
+            else if (!initialWorkspaceRootPath && currentWorkspaceRootPath) initialWorkspaceRootPath = currentWorkspaceRootPath;
+            const pathEl = document.getElementById('workspace-path-text');
+            if (pathEl && currentWorkspaceRootPath) {
+                pathEl.textContent = currentWorkspaceRootPath;
+                pathEl.title = currentWorkspaceRootPath;
+            }
+            const upBtn = document.getElementById('btn-ws-parent-dir');
+            if (upBtn) {
+                if (canGoUp === false) upBtn.classList.add('disabled');
+                else upBtn.classList.remove('disabled');
+            }
+            const resetBtn = document.getElementById('btn-ws-reset-root');
+            if (resetBtn) {
+                const moved = Boolean(currentWorkspaceRootPath && initialWorkspaceRootPath && currentWorkspaceRootPath !== initialWorkspaceRootPath);
+                resetBtn.style.display = moved ? 'inline-block' : 'none';
+            }
+        }
+
+        async function applyWorkspaceRootChange(meta, label, preserveDefaults = false) {
+            if (!meta) return;
+            const rootPath = meta.workspace_root || '';
+            const nameFromApi = meta.workspace_name ? String(meta.workspace_name).trim() : '';
+            let base = nameFromApi;
+            if (!base && rootPath) {
+                const parts = String(rootPath).replace(/\/+$/, '').split('/');
+                base = parts[parts.length - 1] || rootPath;
+            }
+            if (base) {
+                workspaceRootLabel = base;
+                updateBreadcrumbs(activeTabIdx >= 0 && openTabs[activeTabIdx] ? openTabs[activeTabIdx].path : null);
+            }
+            updateWorkspacePathBar(rootPath, meta.can_go_up !== false, meta.initial_workspace_root || initialWorkspaceRootPath);
+            expandedWorkspaceDirs.clear();
+            if (preserveDefaults) {
+                expandedWorkspaceDirs.add('src');
+                expandedWorkspaceDirs.add('crates');
+            }
+            await loadWorkspace();
+            if (typeof refreshGitStatus === 'function') refreshGitStatus();
+            if (label) toast.info(label);
+        }
+
+        async function navigateWorkspaceUp() {
+            try {
+                const meta = await apiInvoke('workspace_up');
+                await applyWorkspaceRootChange(meta, `Workspace moved up to ${meta.workspace_root || meta.workspace_name || 'parent directory'}`, false);
+            } catch (err) {
+                toast.warn('Cannot move to higher directory: ' + (err && err.message ? err.message : String(err)));
+            }
+        }
+
+        async function openWorkspaceDirectory(dirPath) {
+            if (!dirPath) return;
+            try {
+                const meta = await apiInvoke('workspace_chdir', { path: dirPath });
+                await applyWorkspaceRootChange(meta, `Workspace root set to ${meta.workspace_root || dirPath}`, false);
+            } catch (err) {
+                toast.warn('Cannot open directory: ' + (err && err.message ? err.message : String(err)));
+            }
+        }
+
+        async function resetWorkspaceRoot() {
+            try {
+                const meta = await apiInvoke('workspace_chdir', { reset: true });
+                await applyWorkspaceRootChange(meta, `Returned to initial workspace ${meta.workspace_name || meta.workspace_root || ''}`, true);
+            } catch (err) {
+                toast.warn('Cannot reset workspace root: ' + (err && err.message ? err.message : String(err)));
+            }
+        }
 
         function collapseAllWorkspaceFolders() {
             expandedWorkspaceDirs.clear();
@@ -7620,6 +7708,7 @@
                         workspaceRootLabel = base;
                         updateBreadcrumbs(activeTabIdx >= 0 && openTabs[activeTabIdx] ? openTabs[activeTabIdx].path : null);
                     }
+                    updateWorkspacePathBar(statusData.workspace_root, statusData.can_go_up, statusData.initial_workspace_root);
                 }
             }).catch(() => {});
 
@@ -7668,6 +7757,13 @@
                     fIcon.className = `fa ${isExpanded ? 'fa-folder-open' : 'fa-folder'} tree-folder`;
                     const nameSpan = document.createElement('span');
                     nameSpan.textContent = node.name;
+                    const openRootBtn = document.createElement('i');
+                    openRootBtn.className = 'fa fa-arrow-right-to-bracket tree-open-dir-btn';
+                    openRootBtn.title = 'Open folder as Workspace Root';
+                    openRootBtn.addEventListener('click', (event) => {
+                        event.stopPropagation();
+                        openWorkspaceDirectory(node.path);
+                    });
                     const delBtn = document.createElement('i');
                     delBtn.className = 'fa fa-trash tree-del-btn';
                     delBtn.title = 'Delete folder';
@@ -7675,6 +7771,7 @@
                     item.appendChild(fIcon);
                     item.appendChild(document.createTextNode(' '));
                     item.appendChild(nameSpan);
+                    item.appendChild(openRootBtn);
                     item.appendChild(delBtn);
                     const childBox = document.createElement('div');
                     childBox.style.paddingLeft = '14px';

@@ -281,7 +281,7 @@ def apply_thermal_downclock(
 
     # Best-effort companion throttling for Ollama and Firefox Bridge during thermal/RAM pressure
     aux_policies = (
-        (OLLAMA_UNIT, "60%" if pct < 100 else "140%", "2560M" if pct < 100 else "3584M"),
+        (OLLAMA_UNIT, "85%" if pct < 100 else "140%", "2816M" if pct < 100 else "3072M"),
         (FIREFOX_BRIDGE_UNIT, "15%" if pct < 100 else "30%", "128M" if pct < 100 else "256M"),
     )
     aux_throttled: Dict[str, bool] = {}
@@ -366,6 +366,7 @@ class HagibisHostController:
         self.circuit = CircuitBreaker(failure_threshold=3, recovery_timeout_secs=10.0)
         self._stop_event = threading.Event()
         self._last_profile = "balanced"
+        self._thermal_shed_active = True
 
     def lexar_mounted(self) -> bool:
         return os.path.ismount(self.lexar_mount) and (_REPO_ROOT / "Cargo.toml").is_file()
@@ -413,7 +414,12 @@ class HagibisHostController:
                 thermal_prot["max_freq_pct"],
                 thermal_prot["target_workers"],
             )
+            self._thermal_shed_active = True
             modulation = {**(modulation or {}), "thermal_shed": thermal_shed}
+        elif self._thermal_shed_active and sample.cpu_pkg_temp_c < 70.0 and sample.mem_used_pct < 78.0:
+            thermal_restore = apply_thermal_downclock(100, 4)
+            self._thermal_shed_active = False
+            modulation = {**(modulation or {}), "thermal_restore": thermal_restore}
 
         arrow_frame = self.arrow_bridge.publish_sample(sample, profile, pid_output)
 

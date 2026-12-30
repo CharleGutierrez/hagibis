@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 
 static SHARED_CLOUD_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static LONG_CLOUD_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static OLLAMA_STREAM_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static LOCAL_LLM_SEM: OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = OnceLock::new();
 static DAILY_COST_LOCK: OnceLock<std::sync::Mutex<(String, f64)>> = OnceLock::new();
 
@@ -22,6 +23,16 @@ fn get_long_cloud_client() -> &'static reqwest::Client {
         reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(180))
+            .build()
+            .unwrap_or_default()
+    })
+}
+
+fn get_ollama_stream_client() -> &'static reqwest::Client {
+    OLLAMA_STREAM_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .read_timeout(std::time::Duration::from_secs(300))
             .build()
             .unwrap_or_default()
     })
@@ -1328,7 +1339,7 @@ impl CloudSettings {
 
     async fn dispatch_ollama(
         &self,
-        client: &reqwest::Client,
+        _client: &reqwest::Client,
         messages: &[ChatMessageItem],
         system_instruction: Option<&str>,
     ) -> Result<String, String> {
@@ -1367,8 +1378,8 @@ impl CloudSettings {
         let req = serde_json::json!({
             "model": model,
             "messages": msgs_json,
-            "stream": false,
-            "keep_alive": "2m",
+            "stream": true,
+            "keep_alive": "5m",
             "options": {
                 "temperature": self.temperature,
                 "num_thread": 2,
@@ -1376,11 +1387,26 @@ impl CloudSettings {
             }
         });
 
-        let resp = client.post(format!("{}/api/chat", ollama_url))
+        let mut resp = get_ollama_stream_client()
+            .post(format!("{}/api/chat", ollama_url))
             .json(&req)
             .send()
             .await
-            .map_err(|e| format!("Ollama error: {}", e))?;
+            .map_err(|e| {
+                if e.is_timeout() {
+                    format!(
+                        "Ollama timed out while loading/responding on '{}' ({}). Try a smaller model like qwen2.5-coder:1.5b or check ollama.service CPU/RAM limits.",
+                        model, ollama_url
+                    )
+                } else if e.is_connect() {
+                    format!(
+                        "Cannot connect to Ollama at {} (is `ollama.service` running?).",
+                        ollama_url
+                    )
+                } else {
+                    format!("Ollama error ({}): {}", ollama_url, e)
+                }
+            })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -1388,11 +1414,61 @@ impl CloudSettings {
             return Err(format!("Ollama API error ({}): {}", status, err_text));
         }
 
-        let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-        if let Some(text) = json.get("message").and_then(|m| m.get("content")).and_then(|v| v.as_str()) {
-            Ok(text.to_string())
-        } else if let Some(text) = json.get("response").and_then(|v| v.as_str()) {
-            Ok(text.to_string())
+        let mut buf: Vec<u8> = Vec::new();
+        let mut content_acc = String::new();
+        let mut thinking_acc = String::new();
+        let mut saw_done = false;
+
+        let parse_line = |line: &[u8], content: &mut String, thinking: &mut String| -> Result<bool, String> {
+            let trimmed = line.iter().position(|b| !b.is_ascii_whitespace())
+                .map(|start| &line[start..])
+                .unwrap_or(&[]);
+            if trimmed.is_empty() {
+                return Ok(false);
+            }
+            let val: serde_json::Value = serde_json::from_slice(trimmed)
+                .map_err(|e| format!("Invalid Ollama stream JSON: {}", e))?;
+            if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
+                return Err(format!("Ollama API error: {}", err));
+            }
+            if let Some(c) = val.get("message").and_then(|m| m.get("content")).and_then(|v| v.as_str()) {
+                content.push_str(c);
+            } else if let Some(c) = val.get("response").and_then(|v| v.as_str()) {
+                content.push_str(c);
+            }
+            if let Some(t) = val.get("message").and_then(|m| m.get("thinking")).and_then(|v| v.as_str()) {
+                thinking.push_str(t);
+            }
+            Ok(val.get("done").and_then(|v| v.as_bool()) == Some(true))
+        };
+
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
+            if e.is_timeout() {
+                format!("Ollama stream stalled/timed out on '{}'.", model)
+            } else {
+                format!("Ollama stream read error: {}", e)
+            }
+        })? {
+            buf.extend_from_slice(&chunk);
+            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=pos).collect();
+                if parse_line(&line, &mut content_acc, &mut thinking_acc)? {
+                    saw_done = true;
+                    break;
+                }
+            }
+            if saw_done {
+                break;
+            }
+        }
+        if !saw_done && !buf.is_empty() {
+            let _ = parse_line(&buf, &mut content_acc, &mut thinking_acc)?;
+        }
+
+        if !content_acc.is_empty() {
+            Ok(content_acc)
+        } else if !thinking_acc.is_empty() {
+            Ok(thinking_acc)
         } else {
             Err("No response generated from Ollama".to_string())
         }
