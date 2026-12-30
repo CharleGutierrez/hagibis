@@ -103,12 +103,20 @@ impl CognitiveRuntime {
 
     /// Checks whether an action is permitted by the kill switch & capability budget.
     pub fn check_action_allowed(&self, action_name: &str, est_cost_usd: f64) -> Result<(), String> {
+        let is_interactive_or_readonly = matches!(
+            action_name,
+            "daemon_prompt" | "cli_repl_prompt" | "cognitive_pre_turn"
+        );
         let proposed = ProposedAction {
             action_id: format!("{action_name}-{}", Uuid::new_v4().simple()),
             description: action_name.to_string(),
-            risk_class: ActionRiskClass::ReversibleWorkspace,
+            risk_class: if is_interactive_or_readonly {
+                ActionRiskClass::ReadOnly
+            } else {
+                ActionRiskClass::ReversibleWorkspace
+            },
             estimated_spend_usd: est_cost_usd.max(0.0),
-            estimated_compute_ms: 5_000,
+            estimated_compute_ms: if is_interactive_or_readonly { 0 } else { 5_000 },
             relative_path: None,
             egress_host: None,
             syscalls: Vec::new(),
@@ -486,5 +494,20 @@ mod tests {
         assert_eq!(tel["alignment"]["chain_valid"], true);
         let ctx = rt.pre_turn_context("sync erp", "erp", 50.0, 4096).unwrap();
         assert!(ctx.injected_guidance.contains("ERP_SCHEMA_DRIFT"));
+    }
+
+    #[test]
+    fn test_interactive_prompts_do_not_exhaust_compute_budget() {
+        let rt = CognitiveRuntime::in_memory(std::env::temp_dir());
+        for _ in 0..25 {
+            assert!(rt.check_action_allowed("daemon_prompt", 0.0).is_ok());
+            assert!(rt.check_action_allowed("cli_repl_prompt", 0.0).is_ok());
+            assert!(rt
+                .pre_turn_context("inspect codebase", "daemon", 50.0, 4096)
+                .is_ok());
+        }
+        rt.alignment_gate
+            .set_kill_switch(true, "emergency halt test");
+        assert!(rt.check_action_allowed("daemon_prompt", 0.0).is_err());
     }
 }
