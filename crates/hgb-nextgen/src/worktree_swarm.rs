@@ -195,9 +195,14 @@ impl WorktreeSwarmManager {
                     Err(_) => {
                         #[cfg(unix)]
                         if let Some(pid) = pid_opt {
-                            let _ = std::process::Command::new("kill")
-                                .args(["-KILL", &format!("-{}", pid)])
-                                .status();
+                            if pid > 1 && pid != std::process::id() {
+                                if let Ok(p) = libc::pid_t::try_from(pid) {
+                                    // SAFETY: p > 1 guarantees -p < -1 (never -1 broadcast or 0 own pgid).
+                                    unsafe {
+                                        let _ = libc::kill(-p, libc::SIGKILL);
+                                    }
+                                }
+                            }
                         }
                         Err(format!("timed out after {}s", timeout_secs))
                     }

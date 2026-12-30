@@ -195,9 +195,14 @@ impl IdeAgentEngine {
             Err(_) => {
                 #[cfg(unix)]
                 if let Some(pid) = pid_opt {
-                    let _ = std::process::Command::new("kill")
-                        .args(["-KILL", &format!("-{}", pid)])
-                        .status();
+                    if pid > 1 && pid != std::process::id() {
+                        if let Ok(p) = libc::pid_t::try_from(pid) {
+                            // SAFETY: p > 1 guarantees -p < -1 (never -1 broadcast or 0 own pgid).
+                            unsafe {
+                                let _ = libc::kill(-p, libc::SIGKILL);
+                            }
+                        }
+                    }
                 }
                 let _ = child.start_kill();
                 return Err("git diff timed out after 15s".to_string());
@@ -492,9 +497,14 @@ impl IdeAgentEngine {
             Err(_) => {
                 #[cfg(unix)]
                 if let Some(pid) = pid_opt {
-                    let _ = std::process::Command::new("kill")
-                        .args(["-KILL", &format!("-{}", pid)])
-                        .output();
+                    if pid > 1 && pid != std::process::id() {
+                        if let Ok(p) = libc::pid_t::try_from(pid) {
+                            // SAFETY: p > 1 guarantees -p < -1 (never -1 broadcast or 0 own pgid).
+                            unsafe {
+                                let _ = libc::kill(-p, libc::SIGKILL);
+                            }
+                        }
+                    }
                 }
                 let _ = child.start_kill();
                 return Err("cargo check timed out after 20s (single-threaded 8GB guard)".to_string());
@@ -677,12 +687,32 @@ impl IdeAgentEngine {
         impl Drop for FileRestoreGuard {
             fn drop(&mut self) {
                 for (path, existed, orig) in &self.entries {
+                    if let Ok(meta) = std::fs::symlink_metadata(path) {
+                        if meta.file_type().is_symlink() {
+                            continue;
+                        }
+                    }
                     if *existed {
-                        let tmp = path.with_extension("hgb_restore_tmp");
-                        if std::fs::write(&tmp, orig).is_ok() {
+                        let parent = match path.parent() {
+                            Some(p) => p,
+                            None => continue,
+                        };
+                        let tmp = parent.join(format!(".hgb_restore_{}.tmp", uuid::Uuid::new_v4().simple()));
+                        let write_res = {
+                            use std::io::Write;
+                            let mut opts = std::fs::OpenOptions::new();
+                            opts.write(true).create_new(true);
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::OpenOptionsExt;
+                                opts.custom_flags(libc::O_NOFOLLOW);
+                            }
+                            opts.open(&tmp).and_then(|mut f| f.write_all(orig.as_bytes()))
+                        };
+                        if write_res.is_ok() {
                             let _ = std::fs::rename(&tmp, path);
                         } else {
-                            let _ = std::fs::write(path, orig);
+                            let _ = std::fs::remove_file(&tmp);
                         }
                     } else {
                         let _ = std::fs::remove_file(path);
@@ -1083,6 +1113,15 @@ impl IdeAgentEngine {
         tool_name: &str,
         arguments: &serde_json::Value,
     ) -> Result<McpToolCallResponse, String> {
+        Self::execute_mcp_tool_call_in_dir(server_cmd, tool_name, arguments, None).await
+    }
+
+    pub async fn execute_mcp_tool_call_in_dir(
+        server_cmd: &str,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+        working_dir: Option<&std::path::Path>,
+    ) -> Result<McpToolCallResponse, String> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         if let Err(e) = hgb_core::security::AgentShieldLight::audit_command(server_cmd) {
@@ -1096,6 +1135,9 @@ impl IdeAgentEngine {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        if let Some(dir) = working_dir {
+            cmd.current_dir(dir);
+        }
         apply_unconditional_low_ram_env(&mut cmd);
         #[cfg(unix)]
         {

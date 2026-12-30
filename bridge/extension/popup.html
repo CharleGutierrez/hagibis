@@ -238,8 +238,33 @@
       <div class="row">
         <input type="text" id="input-container-name" placeholder="Container name (e.g. HagibisLab)">
         <button type="button" class="btn primary" id="btn-container-create">Create</button>
-        <button type="button" class="btn" id="btn-container-open">Open</button>
+        <button type="button" class="btn" id="btn-container-open" title="Reopen active tab URL in this container">Open Tab</button>
         <button type="button" class="btn" id="btn-container-list">List</button>
+        <button type="button" class="btn danger" id="btn-container-delete">Delete</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title">Tab Power Strip, Proxy Router &amp; User-Scripts</div>
+      <div class="inline-actions" style="margin-bottom:6px;">
+        <button type="button" class="btn" id="btn-tab-hard-reload">Hard Reload</button>
+        <button type="button" class="btn" id="btn-tab-pin">Pin</button>
+        <button type="button" class="btn" id="btn-tab-mute">Mute</button>
+        <button type="button" class="btn" id="btn-tab-dup">Duplicate</button>
+        <button type="button" class="btn" id="btn-tab-pdf">Save PDF</button>
+        <button type="button" class="btn" id="btn-tab-zoom-in">Zoom+</button>
+        <button type="button" class="btn" id="btn-tab-zoom-out">Zoom−</button>
+      </div>
+      <div class="row">
+        <input type="text" id="input-proxy-host" placeholder="Proxy host match (e.g. api.staging)">
+        <input type="text" id="input-proxy-url" placeholder="socks5://127.0.0.1:1080 or http://...">
+        <button type="button" class="btn" id="btn-proxy-add">Add Proxy</button>
+        <button type="button" class="btn danger" id="btn-proxy-clear">Clear</button>
+      </div>
+      <div class="row">
+        <input type="text" id="input-userscript-match" placeholder="Script match (e.g. http://127.0.0.1/*)">
+        <input type="text" id="input-userscript-code" placeholder="console.log('hgb');">
+        <button type="button" class="btn" id="btn-userscript-add">Register</button>
+        <button type="button" class="btn" id="btn-userscript-list">List</button>
       </div>
     </div>
     <div class="card">
@@ -305,6 +330,10 @@
       <div class="card-title">
         <span>Ask Hagibis AI &amp; Cognitive OS</span>
         <div style="display:flex;align-items:center;gap:4px;font-weight:500;font-size:10px;color:var(--muted);">
+          <select id="select-ai-backend" aria-label="AI Backend" style="width:auto;padding:2px 4px;font-size:10px;">
+            <option value="ollama">Ollama</option>
+            <option value="workspace_agent">Agent</option>
+          </select>
           <span id="ai-ctx-estimate">~400t</span>
           <select id="select-ai-ctx-mode" aria-label="AI context mode" style="width:auto;padding:2px 4px;font-size:10px;">
             <option value="compact">Compact</option>
@@ -314,6 +343,11 @@
           </select>
           <input type="checkbox" id="chk-ai-context" checked title="Attach Page Context">
         </div>
+      </div>
+      <div id="picked-chip" class="picked-chip">
+        <span id="picked-chip-label" class="picked-chip-label">Picked element</span>
+        <button type="button" class="ai-code-btn" id="btn-picked-ask">Ask AI</button>
+        <button type="button" class="ai-code-btn" id="btn-picked-clear">✕</button>
       </div>
       <div class="row" style="margin-bottom:5px;">
         <select id="select-ai-compare-tab" aria-label="Compare with another tab" style="font-size:10px;padding:3px 5px;">

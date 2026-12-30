@@ -371,6 +371,8 @@ async function submitAiPrompt(promptText) {
   const ctxChk = document.getElementById("chk-ai-context");
   const ctxModeSel = document.getElementById("select-ai-ctx-mode");
   const cmpSel = document.getElementById("select-ai-compare-tab");
+  const backendEl = document.getElementById("select-ai-backend");
+  const backend = backendEl ? backendEl.value : undefined;
   const contextMode = ctxChk && !ctxChk.checked ? "off" : (ctxModeSel ? ctxModeSel.value : "balanced");
   const includeContext = contextMode !== "off";
   const compareTabId = cmpSel && cmpSel.value ? Number(cmpSel.value) : undefined;
@@ -413,6 +415,7 @@ async function submitAiPrompt(promptText) {
       params: {
         prompt,
         model: model || undefined,
+        backend,
         include_context: includeContext,
         context_mode: contextMode,
         compare_tab_id: compareTabId,
@@ -836,15 +839,22 @@ function formatMacroAsTest(steps, fmt) {
     return `import { test, expect } from '@playwright/test';\n\ntest('hagibis macro', async ({ page }) => {\n${body}\n});\n`;
   }
   if (fmt === "python_unittest") {
-    const body = list.map((s) => {
-      if (s.kind === "click") return `        # click ${s.selector}`;
-      if (s.kind === "input" || s.kind === "change") return s.redacted ? `        # redacted ${s.selector}` : `        # input ${s.selector} = ${JSON.stringify(String(s.value || ""))}`;
-      return `        # ${s.kind} ${s.selector}`;
-    }).join("\n");
-    return `import unittest\n\nclass TestHagibisMacro(unittest.TestCase):\n    def test_recorded_flow(self):\n        # Replay ${list.length} steps via hgb browser bridge\n${body}\n        self.assertTrue(True)\n`;
+    const stepItems = JSON.stringify(list.map((s) => ({
+      kind: String(s.kind || "click"),
+      selector: String(s.selector || ""),
+      text: s.redacted ? "" : String(s.value || ""),
+    })), null, 8);
+    return `import json, time, unittest\nfrom bridge.ipc_bus import LocalIpcBus\n\nclass TestHagibisMacro(unittest.TestCase):\n    def test_recorded_flow(self):\n        steps = json.loads(${JSON.stringify(stepItems)})\n        bus = LocalIpcBus(ws_port=0)\n        bus.start_in_background()\n        try:\n            for i, step in enumerate(steps):\n                bus.publish_threadsafe("firefox.cmd.dispatch_synthetic_event", {"request_id": f"macro-{i}", "kind": step["kind"], "selector": step["selector"], "text": step["text"]}, source="unittest")\n                time.sleep(0.15)\n            self.assertEqual(len(steps), ${list.length})\n        finally:\n            bus.stop_background()\n`;
   }
   if (fmt === "hgb_cli") {
-    return list.map((s) => `hgb browser action ${s.kind} --selector ${JSON.stringify(String(s.selector || ""))}${s.value && !s.redacted ? ` --text ${JSON.stringify(String(s.value))}` : ""}`).join("\n");
+    return list.map((s) => {
+      const payload = JSON.stringify({
+        kind: String(s.kind || "click"),
+        selector: String(s.selector || ""),
+        text: s.redacted ? "" : String(s.value || ""),
+      });
+      return `hgb browser send --topic firefox.cmd.dispatch_synthetic_event --payload ${JSON.stringify(payload)}`;
+    }).join("\n");
   }
   return JSON.stringify(list, null, 2);
 }
@@ -1095,7 +1105,13 @@ document.getElementById("btn-container-open").addEventListener("click", async ()
     setOutput("Create or list a container first.");
     return;
   }
-  await runAction("container_open_tab", { cookie_store_id: csid, url: currentCockpitUrl });
+  let targetUrl = currentCockpitUrl;
+  try {
+    const tl = await runAction("tab_list");
+    const active = tl && tl.ok && Array.isArray(tl.tabs) ? tl.tabs.find((t) => t && t.active && /^https?:/i.test(String(t.url || ""))) : null;
+    if (active && active.url) targetUrl = active.url;
+  } catch (_) {}
+  await runAction("container_open_tab", { cookie_store_id: csid, url: targetUrl });
 });
 document.getElementById("btn-container-list").addEventListener("click", () => runAction("container_list"));
 
@@ -1165,7 +1181,7 @@ browser.runtime.sendMessage({ type: "hagibis_ui_run_action", action: "ide_status
       setKillSwitchVisual(res.data.kill_switch_engaged);
     }
   }).catch(() => {});
-setInterval(refreshStatus, 2500);
+setInterval(refreshStatus, 4000);
 
 // === Vibe-Coder Superpower Handlers (guarded for Node VM compatibility) ===
 function onEl(id, ev, fn) {
@@ -1372,7 +1388,9 @@ async function refreshFailedRequests() {
     curlBtn.className = "ai-code-btn";
     curlBtn.textContent = "Copy curl";
     curlBtn.addEventListener("click", async () => {
-      const cmd = `curl -i -X ${f.method} ${JSON.stringify(f.url)}`;
+      const safeMethod = /^[A-Z]+$/.test(String(f.method || "").toUpperCase()) ? String(f.method).toUpperCase() : "GET";
+      const safeUrl = "'" + String(f.url || "").replace(/'/g, "'\\''") + "'";
+      const cmd = `curl -i -X ${safeMethod} ${safeUrl}`;
       try { if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(cmd); } catch (_) {}
       setOutput(cmd);
     });
@@ -1473,3 +1491,69 @@ onEl("btn-popout-sidebar", "click", () => {
     Promise.resolve(browser.tabs.create({ url })).catch(() => {});
   }
 });
+
+// === P0/P1/P2 Popup Additions: Stream Push, Picked Chip, Tab Power Strip, Proxy & User-Scripts ===
+function renderPopupPickedChip(el) {
+  const chip = document.getElementById("picked-chip");
+  const lbl = document.getElementById("picked-chip-label");
+  if (!chip || !lbl) return;
+  if (el && el.selector) {
+    lbl.textContent = `Picked: <${el.tag || "el"}> ${el.selector}`;
+    chip.classList.add("visible");
+    const domSel = document.getElementById("input-dom-selector");
+    if (domSel && !domSel.value) domSel.value = el.selector;
+  } else {
+    chip.classList.remove("visible");
+  }
+}
+
+onEl("btn-picked-ask", "click", () => {
+  const lbl = document.getElementById("picked-chip-label");
+  submitAiPrompt(`Inspect this picked element for bugs, styling, and accessibility improvements: ${lbl ? lbl.textContent : ""}`);
+});
+onEl("btn-picked-clear", "click", async () => {
+  await runAction("clear_picked_element");
+  renderPopupPickedChip(null);
+});
+onEl("btn-container-delete", "click", async () => {
+  if (!lastContainerId) { setOutput("Select/create a container first."); return; }
+  await runAction("container_remove", { cookie_store_id: lastContainerId });
+  lastContainerId = "";
+});
+onEl("btn-tab-hard-reload", "click", () => runAction("tab_reload", { bypass_cache: true }));
+onEl("btn-tab-pin", "click", () => runAction("tab_pin", { pinned: true }));
+onEl("btn-tab-mute", "click", () => runAction("tab_mute", { muted: true }));
+onEl("btn-tab-dup", "click", () => runAction("tab_duplicate", {}));
+onEl("btn-tab-pdf", "click", () => runAction("tab_save_pdf", {}));
+onEl("btn-tab-zoom-in", "click", () => runAction("tab_zoom", { zoom_factor: 1.25 }));
+onEl("btn-tab-zoom-out", "click", () => runAction("tab_zoom", { zoom_factor: 0.9 }));
+onEl("btn-proxy-add", "click", () => {
+  const h = (document.getElementById("input-proxy-host") || {}).value || "";
+  const u = (document.getElementById("input-proxy-url") || {}).value || "";
+  if (!h || !u) return;
+  runAction("proxy_rule_add", { host_pattern: h.trim(), proxy_url: u.trim() });
+});
+onEl("btn-proxy-clear", "click", () => runAction("proxy_rule_clear", {}));
+onEl("btn-userscript-add", "click", () => {
+  const m = (document.getElementById("input-userscript-match") || {}).value || "";
+  const c = (document.getElementById("input-userscript-code") || {}).value || "";
+  if (!m || !c) return;
+  runAction("script_register", { matches: [m.trim()], js: [{ code: c }] });
+});
+onEl("btn-userscript-list", "click", () => runAction("script_list", {}));
+
+if (typeof browser !== "undefined" && browser.runtime && typeof browser.runtime.connect === "function") {
+  try {
+    const port = browser.runtime.connect({ name: "hagibis_ui_stream" });
+    if (port && port.onMessage && typeof port.onMessage.addListener === "function") {
+      port.onMessage.addListener((ev) => {
+        if (!ev || typeof ev !== "object") return;
+        if (ev.type === "picked_element") renderPopupPickedChip(ev.element);
+        if (ev.type === "snapshot" && ev.last_picked_element) renderPopupPickedChip(ev.last_picked_element);
+        if (ev.type === "ai_stream" && ev.stream) {
+          syncRemoteAiState({ ai_stream: ev.stream });
+        }
+      });
+    }
+  } catch (_) {}
+}

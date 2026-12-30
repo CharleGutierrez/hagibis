@@ -138,7 +138,7 @@ class NativeMessagingBridge:
                 LOGGER.info("Connected to LocalIpcBus at %s", self.unix_sock_path)
                 await unix_send_json(
                     writer,
-                    {"op": "subscribe", "topics": ["firefox.cmd.*", "firefox.hmr.*", "hmr.*"]},
+                    {"op": "subscribe", "topics": ["firefox.cmd.*", "firefox.hmr.*", "hmr.*", "firefox.ext.proc_result"]},
                 )
                 while self._pending_to_ipc and not self._stop_event.is_set():
                     queued = self._pending_to_ipc.popleft()
@@ -150,14 +150,27 @@ class NativeMessagingBridge:
                 while not self._stop_event.is_set():
                     evt = await unix_recv_json(reader)
                     if evt.get("type") == "event":
-                        await self._send_to_firefox(
-                            {
-                                "type": "ipc_command",
-                                "topic": evt.get("topic"),
-                                "payload": evt.get("payload", {}),
-                                "ts_ms": evt.get("ts_ms"),
-                            }
-                        )
+                        topic = evt.get("topic")
+                        payload = evt.get("payload", {})
+                        if topic == "firefox.ext.proc_result" and isinstance(payload, dict):
+                            await self._send_to_firefox(
+                                {
+                                    "type": "host_rpc_result",
+                                    "request_id": payload.get("request_id"),
+                                    "rpc": payload.get("command"),
+                                    "result": payload.get("result"),
+                                    "ts_ms": payload.get("ts_ms") or evt.get("ts_ms") or int(time.time() * 1000),
+                                }
+                            )
+                        else:
+                            await self._send_to_firefox(
+                                {
+                                    "type": "ipc_command",
+                                    "topic": topic,
+                                    "payload": payload,
+                                    "ts_ms": evt.get("ts_ms"),
+                                }
+                            )
             except (asyncio.IncompleteReadError, ConnectionError, OSError, ValueError) as exc:
                 LOGGER.warning("IPC bus connection dropped (%s); reconnecting in %.1fs", exc, backoff)
             finally:
@@ -230,11 +243,21 @@ class NativeMessagingBridge:
                 )
                 continue
 
-            envelope = {
-                "op": "publish",
-                "topic": f"firefox.ext.{mtype}",
-                "payload": msg,
-            }
+            if mtype in ("heal_proposals_list", "heal_patch_approve", "heal_patch_rollback", "browser_inbox_list"):
+                if msg.get("tab_id") is not None and not msg.get("request_id"):
+                    LOGGER.warning("Rejected page-originated privileged command topic: %r", mtype)
+                    continue
+                envelope = {
+                    "op": "publish",
+                    "topic": f"firefox.cmd.{mtype}",
+                    "payload": {**msg, "command": mtype},
+                }
+            else:
+                envelope = {
+                    "op": "publish",
+                    "topic": f"firefox.ext.{mtype}",
+                    "payload": msg,
+                }
             if self._ipc_writer is not None:
                 try:
                     await unix_send_json(self._ipc_writer, envelope)

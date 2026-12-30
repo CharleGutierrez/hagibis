@@ -272,13 +272,7 @@ impl VisualIdeServer {
         let promote_as_baseline = payload
             .get("promote_as_baseline")
             .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        let responses: BTreeMap<String, String> = payload
-            .get("responses")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_else(LockedBenchmarkSuite::default_reference_responses);
-
-        let summary = suite.evaluate_candidate(&candidate_id, &responses);
+            .unwrap_or(false);
         let db_path = eval_ledger_path(&state.workspace_root);
         let ledger = match TrajectoryLedger::open(&db_path) {
             Ok(l) => l,
@@ -290,6 +284,40 @@ impl VisualIdeServer {
                     .into_response();
             }
         };
+        let responses: BTreeMap<String, String> = match payload.get("responses") {
+            Some(raw) => match serde_json::from_value(raw.clone()) {
+                Ok(map) => map,
+                Err(_) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "approved": false,
+                            "error": "Invalid responses map; expected object of case_id -> response string."
+                        })),
+                    )
+                        .into_response();
+                }
+            },
+            None => {
+                let has_baseline = ledger
+                    .list_recent_eval_runs(1)
+                    .map(|v| !v.is_empty())
+                    .unwrap_or(false);
+                if !has_baseline {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "approved": false,
+                            "error": "Cannot promote candidate without responses or an established baseline eval run."
+                        })),
+                    )
+                        .into_response();
+                }
+                LockedBenchmarkSuite::default_reference_responses()
+            }
+        };
+
+        let summary = suite.evaluate_candidate(&candidate_id, &responses);
         let gate = CognitivePromotionGate::new(0.85);
         match gate.evaluate_promotion(&suite, &summary, &ledger, promote_as_baseline) {
             Ok(decision) => {
@@ -485,10 +513,21 @@ impl VisualIdeServer {
             used: false,
         };
         if let Ok(mut map) = state.hitl_challenges.lock() {
-            // Bound in-memory store to prevent unbounded growth
-            if map.len() > 256 {
-                let now = now_epoch_s();
+            // Hard-cap in-memory store to prevent unbounded growth within the TTL window
+            let now = now_epoch_s();
+            if map.len() >= 256 {
                 map.retain(|_, c| !c.used && c.expires_at_epoch_s > now);
+            }
+            while map.len() >= 256 {
+                if let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, c)| c.expires_at_epoch_s)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest_key);
+                } else {
+                    break;
+                }
             }
             map.insert(challenge_id.clone(), challenge);
         }
@@ -991,6 +1030,23 @@ impl VisualIdeServer {
                 }
             },
         };
+
+        let valid_topic = topic == "ping"
+            || (topic.starts_with("firefox.cmd.")
+                && topic.len() <= 96
+                && topic
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-'));
+        if !valid_topic {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "Forbidden browser bridge topic; only 'ping' or 'firefox.cmd.*' are allowed."
+                })),
+            )
+                .into_response();
+        }
 
         let req_id = format!(
             "ide-{}",
@@ -1687,7 +1743,7 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+        assert_eq!(blocked.status(), StatusCode::LOCKED);
         server.alignment_gate.set_kill_switch(false, "test done");
 
         // 4. Empty topic & command returns 400

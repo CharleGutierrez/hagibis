@@ -1535,7 +1535,7 @@ vm.runInNewContext(bgCode, bgSb);
   const py = vm.runInNewContext("formatMacroAsTest([{kind:'click',selector:'#go'}],'python_unittest')", popSb);
   assert.ok(py.includes("unittest.TestCase"));
   const cli = vm.runInNewContext("formatMacroAsTest([{kind:'click',selector:'#go'}],'hgb_cli')", popSb);
-  assert.ok(cli.includes("hgb browser action click"));
+  assert.ok(cli.includes("hgb browser send --topic firefox.cmd.dispatch_synthetic_event --payload"));
 
   vm.runInNewContext('appendAiBubble("assistant","```css\\nbody { color: red; }\\n```\\n```json\\n[{\\"action\\":\\"click\\",\\"selector\\":\\"#go\\"}]\\n```","AI")', popSb);
   const logChildren = els.get('ai-chat-log').children[0].children[1].children;
@@ -1690,6 +1690,8 @@ const popStored = {};
 const popBody = mkEl('body');
 const popSb = {
   console, Date, Math, JSON, Array, Object, String, Number, Boolean, Promise, Map, Set, RegExp, URL, Error,
+  MutationObserver: function() { this.observe = () => {}; this.disconnect = () => {}; },
+  PerformanceObserver: function() { this.observe = () => {}; this.disconnect = () => {}; },
   setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
   localStorage: { getItem: (k) => (k in popStored ? popStored[k] : null), setItem: (k, v) => { popStored[k] = String(v); } },
   document: {
@@ -2982,6 +2984,334 @@ function loadSidebarInstance(surfaceSearch, sendMessageFn, opts = {}) {
                         break
                     time.sleep(0.1)
                 self.assertEqual(leftovers, [], f"Orphan PIDs remained: {leftovers}")
+
+    def test_t4_07_p0_p1_p2_productivity_suite(self) -> None:
+        # 1. Verify native_messaging_host.py routes heal_*/browser_inbox_list to firefox.cmd.* & subscribes to proc_result
+        nm_src = (Path(__file__).resolve().parent.parent / "bridge" / "native_messaging_host.py").read_text(encoding="utf-8")
+        self.assertIn("firefox.ext.proc_result", nm_src)
+        self.assertIn("host_rpc_result", nm_src)
+        for rpc_name in ("heal_proposals_list", "heal_patch_approve", "heal_patch_rollback", "browser_inbox_list"):
+            self.assertIn(rpc_name, nm_src)
+
+        # 2. Verify daemon.py Context Inbox + browser_inbox_list RPC
+        with tempfile.TemporaryDirectory(prefix="hgb-t4-inbox-") as td:
+            sock = Path(td) / "d.sock"
+            daemon = HagibisFirefoxDaemon(
+                BridgeDaemonConfig(
+                    mode="bridge",
+                    workspace_root=Path(td),
+                    ws_port=0,
+                    unix_socket_path=sock,
+                    auto_heal=False,
+                    session_store_dir=Path(td) / "sess",
+                ),
+                ipc_bus=LocalIpcBus(ws_port=0, unix_socket_path=sock),
+            )
+            results: List[Dict[str, Any]] = []
+            daemon.ipc_bus.subscribe("firefox.ext.proc_result", lambda e: results.append(e.get("payload", e)))
+            daemon.start()
+            try:
+                daemon.ipc_bus.publish_threadsafe(
+                    "firefox.ext.element_picked",
+                    {"type": "element_picked", "url": "http://127.0.0.1:3000", "data": {"selector": "#buy-btn", "tag": "button", "text": "Buy", "framework_hints": ["React"]}},
+                    source="test",
+                )
+                daemon.ipc_bus.publish_threadsafe(
+                    "firefox.ext.tab_screenshot",
+                    {"type": "tab_screenshot", "url": "http://127.0.0.1:3000", "byte_len": 12345, "data_url": "data:image/png;base64,AAA"},
+                    source="test",
+                )
+                time.sleep(0.15)
+                daemon.ipc_bus.publish_threadsafe("firefox.cmd.browser_inbox_list", {"request_id": "ibx1"}, source="test")
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and not results:
+                    time.sleep(0.05)
+                self.assertEqual(len(results), 1)
+                inbox_res = results[0]["result"]
+                self.assertTrue(inbox_res["ok"])
+                self.assertEqual(inbox_res["count"], 2)
+                self.assertNotIn("data_url", json.dumps(inbox_res["items"]))
+                self.assertTrue(any(it.get("selector") == "#buy-btn" for it in inbox_res["items"]))
+            finally:
+                daemon.stop()
+
+        # 3. Verify background.js, content_bridge.js, popup.js, devtools_panel.js P0/P1/P2 behaviors
+        script = r"""
+const fs = require('fs'); const vm = require('vm'); const assert = require('assert');
+const bgCode = fs.readFileSync(process.argv[1], 'utf8');
+const cbCode = fs.readFileSync(process.argv[2], 'utf8');
+const popCode = fs.readFileSync(process.argv[3], 'utf8');
+
+// 3a. content_bridge.js: hagibis_get_selection + stream gating
+let cbOnMsg = null;
+let cbStorageListener = null;
+let mutObsDisconnected = 0;
+const cbSb = {
+  console: { log: () => {}, warn: () => {}, error: () => {} },
+  CSS: { escape: (s) => s }, Date, Math, JSON, Array, Object, String, Number, Boolean, Promise, Map, Set, RegExp, Error,
+  setTimeout: () => 1, clearTimeout: () => {},
+  MutationObserver: class { observe() {} disconnect() { mutObsDisconnected += 1; } },
+  document: { title: 'Sel Page', documentElement: {}, head: { appendChild: () => {} }, querySelectorAll: () => [], addEventListener: () => {}, removeEventListener: () => {} },
+  location: { href: 'http://127.0.0.1:3000/app', hostname: '127.0.0.1', origin: 'http://127.0.0.1:3000' },
+  getSelection: () => ({ toString: () => 'const x = Bearer SECRETTOKEN12345;' }),
+  postMessage: () => {}, addEventListener: () => {},
+  localStorage: { length: 0, key: () => null, getItem: () => null, setItem: () => {} },
+  sessionStorage: { length: 0, key: () => null, getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  browser: {
+    runtime: { sendMessage: () => {}, onMessage: { addListener: (fn) => { cbOnMsg = fn; } } },
+    storage: { local: { get: async () => ({}) }, onChanged: { addListener: (fn) => { cbStorageListener = fn; } } },
+  },
+};
+cbSb.window = cbSb; cbSb.top = cbSb; cbSb.globalThis = cbSb; cbSb.self = cbSb;
+vm.runInNewContext(cbCode, cbSb);
+let selResp = null;
+cbOnMsg({ type: 'hagibis_get_selection' }, {}, (r) => { selResp = r; });
+assert.ok(selResp && selResp.ok && !selResp.text.includes('SECRETTOKEN12345') && selResp.text.includes('[REDACTED]'));
+cbStorageListener({ hagibis_bridge_settings_v1: { newValue: { deniedDomains: ['127.0.0.1'], streams: { dom_mutation: true, layout_thrash: true } } } }, 'local');
+assert.ok(mutObsDisconnected >= 1, 'MutationObserver must disconnect on denied domain');
+
+// 3b. background.js: push port, lastPickedElement, enriched context, cockpit /api/cockpit/state,
+//     Alt+Shift+A selection, workspace_agent, IDE actions, dev snapshots, omnibox, RAM watchdog
+const storage = {};
+const fetchCalls = [];
+const portMsgs = [];
+let bgOnMsg = null, bgOnConnect = null, bgOnCmd = null, bgOnAlarm = null, bgOnOmni = null, portMsgCb = null;
+const activeTab = { id: 10, windowId: 1, index: 0, active: true, url: 'http://127.0.0.1:3000/app', title: 'App' };
+const bgSb = {
+  console: { log: () => {}, warn: () => {}, error: () => {} },
+  Date, Math, JSON, Array, Object, String, Number, Boolean, Promise, Map, Set, RegExp, URL, Error,
+  AbortController, TextDecoder, TextEncoder, Uint8Array, setTimeout, clearTimeout,
+  fetch: async (url, opts) => {
+    const u = String(url);
+    fetchCalls.push({ url: u, body: opts && opts.body ? JSON.parse(opts.body) : null });
+    if (u.endsWith('/health')) return { ok: true, status: 200, text: async () => '{"status":"ok"}', json: async () => ({ status: 'ok' }) };
+    if (u.endsWith('/api/cockpit/state')) return { ok: true, status: 200, json: async () => ({ cpu_temp_c: 54, pending_hitl: 1 }) };
+    if (u.endsWith('/api/chat_stream')) {
+      const enc = new TextEncoder();
+      const chunks = [enc.encode('data: {"delta":"Agent "}\n\n'), enc.encode('data: {"delta":"ready."}\n\n'), enc.encode('data: [DONE]\n\n')];
+      let idx = 0;
+      return { ok: true, status: 200, body: { getReader: () => ({ read: async () => (idx < chunks.length ? { done: false, value: chunks[idx++] } : { done: true }), releaseLock: () => {} }) } };
+    }
+    if (u.endsWith('/api/global_search')) return { ok: true, status: 200, json: async () => ({ matches: ['src/App.tsx:12'] }) };
+    if (u.endsWith('/api/ide/rca')) return { ok: true, status: 200, json: async () => ({ root_cause: 'null_ref' }) };
+    if (u.endsWith('/api/tests/run')) return { ok: true, status: 200, json: async () => ({ passed: 12 }) };
+    if (u.includes('/api/checkpoints')) return { ok: true, status: 200, json: async () => ({ checkpoints: ['cp-1'] }) };
+    if (u.endsWith('/api/cognitive/hitl')) return { ok: true, status: 200, json: async () => ({ pending: [{ id: 'hitl-1' }] }) };
+    if (u.endsWith('/api/cognitive/hitl/approve')) return { ok: true, status: 200, json: async () => ({ approved: true }) };
+    return { ok: true, status: 200, json: async () => ({ message: { content: 'OK' } }) };
+  },
+  browser: {
+    runtime: {
+      id: 'hagibis-bridge@local.hagibis',
+      getManifest: () => ({ version: '0.4.1' }),
+      getURL: (p) => 'moz-extension://own/' + (p || ''),
+      connectNative: () => ({ postMessage: (m) => { if (m.type === 'host_mem_pressure' && portMsgCb) { portMsgCb({ type: 'host_rpc_result', request_id: m.request_id, rpc: m.type, result: { ok: true, advice: 'discard_idle_tabs', mem_available_mb: 900 } }); } }, disconnect: () => {}, onDisconnect: { addListener: () => {} }, onMessage: { addListener: (fn) => { portMsgCb = fn; } } }),
+      onMessage: { addListener: (fn) => { bgOnMsg = fn; } },
+      onConnect: { addListener: (fn) => { bgOnConnect = fn; } },
+    },
+    tabs: {
+      query: async () => [activeTab],
+      get: async (id) => (id === 10 ? activeTab : null),
+      sendMessage: async (_id, msg) => {
+        if (msg.type === 'hagibis_get_selection') return { ok: true, text: 'selected code snippet' };
+        if (msg.type === 'hagibis_get_web_vitals') return { ok: true, lcp_ms: 420, cls: 0.01, inp_ms: 30, long_task_count: 0 };
+        if (msg.type === 'hagibis_export_dom_state') return { localStorage: { k: 'v' } };
+        return { ok: true };
+      },
+      discard: async () => {},
+    },
+    cookies: { getAll: async () => [{ name: 'sid', value: 'abc', domain: '127.0.0.1', path: '/' }], set: async () => {} },
+    storage: { local: { get: async (k) => (typeof k === 'string' ? { [k]: storage[k] } : { ...storage }), set: async (o) => { Object.assign(storage, o); } } },
+    action: { setBadgeText: (o) => { bgSb._badge = o.text; }, setBadgeBackgroundColor: () => {} },
+    webRequest: { onBeforeRequest: { addListener: () => {} }, onCompleted: { addListener: () => {} }, onErrorOccurred: { addListener: () => {} } },
+    commands: { onCommand: { addListener: (fn) => { bgOnCmd = fn; } } },
+    omnibox: { onInputChanged: { addListener: () => {} }, onInputEntered: { addListener: (fn) => { bgOnOmni = fn; } } },
+    alarms: { create: () => {}, onAlarm: { addListener: (fn) => { bgOnAlarm = fn; } } },
+  },
+};
+vm.runInNewContext(bgCode, bgSb);
+
+(async () => {
+  const run = (action, params) => bgOnMsg({ type: 'hagibis_ui_run_action', action, params: params || {} }, {});
+  bgOnConnect({ name: 'hagibis_ui_stream', sender: { url: 'moz-extension://own/sidebar.html' }, postMessage: (m) => portMsgs.push(m), onDisconnect: { addListener: () => {} } });
+  assert.ok(portMsgs.some((m) => m.type === 'snapshot'));
+
+  await bgOnMsg({ hagibis_event: 'element_picked', data: { selector: '#pay', tag: 'button', framework_hints: ['React'] } }, { tab: activeTab, url: activeTab.url });
+  assert.ok(portMsgs.some((m) => m.type === 'picked_element' && m.element.selector === '#pay'));
+  const st = await bgOnMsg({ type: 'hagibis_ui_get_status' }, {});
+  assert.strictEqual(st.last_picked_element.selector, '#pay');
+
+  const ck = await run('cockpit_status');
+  assert.strictEqual(ck.ok, true);
+  assert.strictEqual(ck.data.cockpit.cpu_temp_c, 54);
+
+  const wsAi = await run('ask_hagibis', { prompt: 'Where is #pay?', backend: 'workspace_agent', include_context: true });
+  assert.strictEqual(wsAi.ok, true);
+  assert.strictEqual(wsAi.mode, 'workspace_agent');
+  assert.strictEqual(wsAi.answer, 'Agent ready.');
+
+  assert.strictEqual((await run('ide_search', { query: 'App' })).data.matches[0], 'src/App.tsx:12');
+  assert.strictEqual((await run('ide_rca', {})).data.root_cause, 'null_ref');
+  assert.strictEqual((await run('ide_run_tests', {})).data.passed, 12);
+  assert.strictEqual((await run('ide_checkpoints', { op: 'list' })).data.checkpoints[0], 'cp-1');
+  assert.strictEqual((await run('ide_hitl_pending', {})).ide_hitl.pending[0].id, 'hitl-1');
+  assert.strictEqual((await run('ide_hitl_decide', { id: 'hitl-1', decision: 'approve' })).ok, true);
+
+  // Named Dev-Session Snapshots
+  const sv = await run('dev_snapshot_save', { name: 'admin-login' });
+  assert.strictEqual(sv.ok, true);
+  assert.strictEqual((await run('dev_snapshot_list', {})).snapshots[0].name, 'admin-login');
+  assert.strictEqual((await run('dev_snapshot_load', { name: 'admin-login' })).ok, true);
+  assert.strictEqual((await run('dev_snapshot_delete', { name: 'admin-login' })).deleted, true);
+
+  // Alt+Shift+A uses real selection
+  bgOnCmd('hagibis_ask_selection');
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(fetchCalls.some((c) => c.url.endsWith('/api/chat') || (c.body && JSON.stringify(c.body).includes('selected code snippet'))));
+
+  // Expanded omnibox runs cleanly without throwing
+  bgOnOmni('hmr');
+  bgOnOmni('ports');
+  bgOnOmni('vitals');
+  bgOnOmni('mock /api/foo');
+  bgOnOmni('snap save quick-snap');
+
+  // 8 GB RAM Watchdog triggers RAM! badge
+  bgOnAlarm({ name: 'hagibis_native_keepalive' });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.strictEqual(bgSb._badge, 'RAM!');
+
+  // 3c. Popup fixed macro exports (valid hgb browser send + runnable unittest)
+  const popEls = new Map();
+  const mkEl = (tag) => ({ tagName: tag.toUpperCase(), className: '', textContent: '', value: '', children: [], style: {}, dataset: {}, classList: { toggle: () => false, add: () => {}, remove: () => {} }, addEventListener: () => {}, appendChild(c) { this.children.push(c); return c; }, setAttribute: () => {}, options: [], childElementCount: 0, scrollTop: 0, scrollHeight: 100 });
+  const popSb = {
+    console, Date, Math, JSON, Array, Object, String, Number, Boolean, Promise, Map, Set, RegExp, URL, Error,
+    setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+    document: { body: mkEl('body'), createElement: mkEl, createTextNode: (t) => ({ nodeType: 3, textContent: t }), getElementById: (id) => { if (!popEls.has(id)) popEls.set(id, mkEl('div')); return popEls.get(id); }, querySelectorAll: () => [] },
+    browser: { runtime: { sendMessage: async () => ({ ok: false }), openOptionsPage: () => {} }, tabs: { create: () => {} }, sidebarAction: null },
+    navigator: { clipboard: { writeText: async () => {} } },
+    window: { close: () => {} },
+  };
+  vm.runInNewContext(popCode, popSb);
+  const cli = vm.runInNewContext("formatMacroAsTest([{kind:'click',selector:'#go'}],'hgb_cli')", popSb);
+  assert.ok(cli.includes('hgb browser send --topic firefox.cmd.dispatch_synthetic_event --payload'));
+  const py = vm.runInNewContext("formatMacroAsTest([{kind:'click',selector:'#go'}],'python_unittest')", popSb);
+  assert.ok(py.includes('LocalIpcBus') && py.includes('firefox.cmd.dispatch_synthetic_event') && !py.includes('assertTrue(True)'));
+  console.log('T4_07_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        res = _run_node_vm(script, str(EXT_DIR / "background.js"), str(EXT_DIR / "content_bridge.js"), str(EXT_DIR / "popup.js"), timeout=30)
+        self.assertIn("T4_07_OK", res.stdout)
+
+    def test_p0_p1_p2_security_hardening_regressions(self) -> None:
+        # Static invariants across daemon.py, native_messaging_host.py, and Copy curl surfaces
+        daemon_src = (_REPO_ROOT / "bridge" / "daemon.py").read_text(encoding="utf-8")
+        self.assertNotIn('if str(item.get("id", "")) == pid or not pid:', daemon_src)
+        self.assertIn('if pid and str(item.get("id", "")) == pid:', daemon_src)
+
+        nmh_src = (_REPO_ROOT / "bridge" / "native_messaging_host.py").read_text(encoding="utf-8")
+        self.assertIn('msg.get("tab_id") is not None and not msg.get("request_id")', nmh_src)
+
+        for ui_file in ("devtools_panel.js", "popup.js", "sidebar.js"):
+            src = (EXT_DIR / ui_file).read_text(encoding="utf-8")
+            self.assertNotIn("JSON.stringify(f.url)", src, f"unsafe curl quote in {ui_file}")
+            self.assertIn("replace(/'/g", src, f"missing POSIX single-quote escaping in {ui_file}")
+
+        # Runtime VM test: from_page allowlist, fail-closed background event gate, ideToken isolation
+        script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const [bgPath, cbPath] = process.argv.slice(1);
+const bgCode = fs.readFileSync(bgPath, 'utf8');
+const cbCode = fs.readFileSync(cbPath, 'utf8');
+
+const sentFromCb = [];
+let msgListener = null;
+const cbWin = {
+  location: { href: 'http://127.0.0.1:8080/app', origin: 'http://127.0.0.1:8080' },
+  addEventListener: (t, fn) => { if (t === 'message') msgListener = fn; },
+  postMessage: () => {},
+  getSelection: () => ({ toString: () => '' }),
+};
+const cbSb = {
+  console, Date, Math, JSON, Array, Object, String, Number, Boolean, Promise, Map, Set, RegExp, URL, Error,
+  MutationObserver: function() { this.observe = () => {}; this.disconnect = () => {}; },
+  PerformanceObserver: function() { this.observe = () => {}; this.disconnect = () => {}; },
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  window: cbWin, self: cbWin,
+  location: cbWin.location,
+  document: { documentElement: {}, body: {}, title: 't', querySelectorAll: () => [], addEventListener: () => {}, removeEventListener: () => {}, createElement: () => ({ style: {}, setAttribute: () => {}, appendChild: () => {} }) },
+  sessionStorage: { getItem: () => null, removeItem: () => {}, setItem: () => {} },
+  browser: {
+    runtime: { sendMessage: (m) => { sentFromCb.push(m); return Promise.resolve({ ok: true }); }, onMessage: { addListener: () => {} } },
+    storage: { local: { get: async () => ({}) }, onChanged: { addListener: () => {} } },
+  },
+};
+vm.runInNewContext(cbCode, cbSb);
+assert.ok(msgListener, 'message listener registered');
+msgListener({ source: cbWin, origin: 'http://127.0.0.1:8080', data: { __hgb_bridge__: 'from_page', event: 'heal_patch_approve', data: {} } });
+msgListener({ source: cbWin, origin: 'http://evil.example', data: { __hgb_bridge__: 'from_page', event: 'ajax_activity', data: {} } });
+msgListener({ source: cbWin, origin: 'http://127.0.0.1:8080', data: { __hgb_bridge__: 'from_page', event: 'ajax_activity', data: { url: '/ok', status: 200 } } });
+assert.ok(!sentFromCb.some((m) => m.hagibis_event === 'heal_patch_approve'), 'heal_patch_approve must be blocked');
+assert.strictEqual(sentFromCb.filter((m) => m.hagibis_event === 'ajax_activity').length, 1);
+
+const postedNative = [];
+const stored = {};
+let bgOnMsg = null;
+const bgSb = {
+  console, Date, Math, JSON, Array, Object, String, Number, Boolean, Promise, Map, Set, RegExp, URL, Error,
+  MutationObserver: function() { this.observe = () => {}; this.disconnect = () => {}; },
+  PerformanceObserver: function() { this.observe = () => {}; this.disconnect = () => {}; },
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+  browser: {
+    runtime: {
+      id: 'hagibis-bridge@local.hagibis',
+      getManifest: () => ({ version: '0.4.1' }),
+      getURL: (p) => 'moz-extension://own/' + (p || ''),
+      connectNative: () => ({ postMessage: (m) => postedNative.push(m), disconnect: () => {}, onDisconnect: { addListener: () => {} }, onMessage: { addListener: () => {} } }),
+      onMessage: { addListener: (fn) => { bgOnMsg = fn; } },
+      onConnect: { addListener: () => {} },
+    },
+    tabs: { query: async () => [] },
+    storage: {
+      local: {
+        get: async (k) => {
+          if (Array.isArray(k)) {
+            const out = {};
+            for (const key of k) if (key in stored) out[key] = stored[key];
+            return out;
+          }
+          return typeof k === 'string' ? { [k]: stored[k] } : { ...stored };
+        },
+        set: async (o) => { Object.assign(stored, o); },
+      },
+    },
+    action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
+    webRequest: { onBeforeRequest: { addListener: () => {} }, onCompleted: { addListener: () => {} }, onErrorOccurred: { addListener: () => {} } },
+    commands: { onCommand: { addListener: () => {} } },
+    omnibox: { onInputChanged: { addListener: () => {} }, onInputEntered: { addListener: () => {} } },
+    alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  },
+};
+vm.runInNewContext(bgCode, bgSb);
+(async () => {
+  await bgOnMsg({ hagibis_event: 'heal_patch_approve', data: {} }, { tab: { id: 1, url: 'http://127.0.0.1:8080/' }, url: 'http://127.0.0.1:8080/' });
+  assert.strictEqual(postedNative.filter((m) => m.type === 'heal_patch_approve').length, 0);
+  await vm.runInNewContext("saveSettings({ ideUrl: 'http://127.0.0.1:4173', ideToken: 'SUPER_SECRET_TOK' })", bgSb);
+  assert.ok(!('ideToken' in stored.hagibis_bridge_settings_v1), 'ideToken must not live in shared settings key');
+  assert.strictEqual(stored.hagibis_bridge_ide_token_v1, 'SUPER_SECRET_TOK');
+  const fromPopup = await bgOnMsg({ type: 'hagibis_ui_get_status', include_token: true }, { url: 'moz-extension://own/popup.html' });
+  assert.ok(!fromPopup.settings.ideToken, 'popup must not receive ideToken');
+  const fromOptions = await bgOnMsg({ type: 'hagibis_ui_get_status' }, { url: 'moz-extension://own/options.html' });
+  assert.strictEqual(fromOptions.settings.ideToken, 'SUPER_SECRET_TOK');
+  assert.strictEqual(vm.runInNewContext("isStreamAllowedBySettings('evil_cmd')", bgSb), false);
+  console.log('SEC_REGRESSION_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        res = _run_node_vm(script, str(EXT_DIR / "background.js"), str(EXT_DIR / "content_bridge.js"), timeout=30)
+        self.assertIn("SEC_REGRESSION_OK", res.stdout)
 
 
 if __name__ == "__main__":

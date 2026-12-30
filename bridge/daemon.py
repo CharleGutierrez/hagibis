@@ -115,6 +115,10 @@ class HagibisFirefoxDaemon:
         self._errors_lock = threading.Lock()
         self._recent_ai_prompts: deque[Dict[str, Any]] = deque(maxlen=32)
         self._ai_prompts_lock = threading.Lock()
+        self._context_inbox: deque[Dict[str, Any]] = deque(maxlen=64)
+        self._context_inbox_lock = threading.Lock()
+        self._last_ide_telemetry_push = 0.0
+        self._ide_telemetry_lock = threading.Lock()
         self._heal_proposals: deque[Dict[str, Any]] = deque(maxlen=16)
         self._heal_proposals_lock = threading.Lock()
         self._healing_in_progress = threading.Event()
@@ -169,12 +173,13 @@ class HagibisFirefoxDaemon:
         try:
             outcome = self.healer.handle_browser_error(err)
             self._last_healing_state = outcome.final_state
+            diff_detail = str(getattr(outcome, "diff", "") or getattr(outcome, "patch", "") or "").strip()
             proposal = {
                 "id": outcome.snapshot_id or f"heal-{int(time.time() * 1000)}",
                 "status": outcome.status,
                 "file": outcome.rel_path or err.source_url,
                 "reason": str(outcome.reason or "")[:300],
-                "diff_preview": f"state={outcome.final_state} status={outcome.status} file={outcome.rel_path or err.source_url}",
+                "diff_preview": diff_detail[:4000] if diff_detail else f"state={outcome.final_state} status={outcome.status} file={outcome.rel_path or err.source_url}",
                 "snapshot_id": outcome.snapshot_id,
                 "ts_ms": int(time.time() * 1000),
             }
@@ -246,6 +251,13 @@ class HagibisFirefoxDaemon:
         )
         with self._errors_lock:
             self._recent_errors.append((time.monotonic(), err))
+        self._push_telemetry_to_ide("runtime_error", {
+            "message": err.message[:300],
+            "source_url": err.source_url[:300],
+            "line": err.line,
+            "col": err.col,
+            "error_type": err.error_type,
+        })
 
         if not self.config.auto_heal:
             return
@@ -524,7 +536,7 @@ class HagibisFirefoxDaemon:
             found = False
             with self._heal_proposals_lock:
                 for item in self._heal_proposals:
-                    if str(item.get("id", "")) == pid or not pid:
+                    if pid and str(item.get("id", "")) == pid:
                         item["status"] = "approved"
                         pid = str(item.get("id", pid))
                         found = True
@@ -550,6 +562,10 @@ class HagibisFirefoxDaemon:
                 result = {"ok": False, "error": "snapshot_not_found", "snapshot_id": snap_id}
         elif cmd == "firefox_mem_pressure":
             result = inspect_memory_pressure()
+        elif cmd == "browser_inbox_list":
+            with self._context_inbox_lock:
+                items = list(reversed(self._context_inbox))
+            result = {"ok": True, "count": len(items), "items": items}
         else:
             result = {"ok": False, "error": f"unknown_proc_cmd:{cmd}"}
         out: Dict[str, Any] = {
@@ -600,13 +616,94 @@ class HagibisFirefoxDaemon:
             source="daemon",
         )
 
+    def _push_telemetry_to_ide(self, kind: str, payload: Dict[str, Any]) -> None:
+        now = time.monotonic()
+        with self._ide_telemetry_lock:
+            if (now - self._last_ide_telemetry_push) < 5.0:
+                return
+            self._last_ide_telemetry_push = now
+
+        def _send() -> None:
+            import urllib.request
+            try:
+                body = json.dumps({
+                    "source": "firefox_bridge",
+                    "kind": str(kind)[:64],
+                    "payload": payload,
+                    "ts_ms": int(time.time() * 1000),
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    "http://127.0.0.1:4173/api/ide/telemetry_ingest",
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=1.5):
+                    pass
+            except Exception:
+                return
+
+        t = threading.Thread(target=_send, name="hgb-ide-telemetry", daemon=True)
+        t.start()
+
+    def _on_context_inbox_event(self, envelope: Dict[str, Any]) -> None:
+        topic = str(envelope.get("topic", ""))
+        raw = envelope.get("payload", envelope)
+        if not isinstance(raw, dict):
+            raw = {}
+        ev_type = str(raw.get("type") or topic.split(".")[-1] or "context")[:64]
+        data = raw.get("data") if isinstance(raw.get("data"), dict) else raw
+        entry: Dict[str, Any] = {
+            "type": ev_type,
+            "url": str(raw.get("url") or data.get("url") or "")[:300],
+            "tab_id": raw.get("tab_id"),
+            "ts_ms": int(time.time() * 1000),
+        }
+        if ev_type == "element_picked":
+            entry["selector"] = str(data.get("selector", ""))[:240]
+            entry["tag"] = str(data.get("tag", ""))[:40]
+            entry["text"] = str(data.get("text", ""))[:240]
+            entry["framework_hints"] = list(data.get("framework_hints") or [])[:8]
+            entry["outer_html_excerpt"] = str(data.get("outer_html_excerpt", ""))[:600]
+        elif ev_type == "tab_screenshot":
+            entry["byte_len"] = int(raw.get("byte_len") or data.get("byte_len") or 0)
+        elif ev_type == "macro_recorded":
+            steps = data.get("steps") or raw.get("steps") or []
+            entry["step_count"] = len(steps) if isinstance(steps, list) else 0
+            entry["steps_preview"] = list(steps)[:8] if isinstance(steps, list) else []
+        else:
+            summary = {k: v for k, v in data.items() if k not in ("data_url", "dom_snapshot")}
+            entry["summary"] = json.dumps(summary, default=str)[:800]
+        with self._context_inbox_lock:
+            self._context_inbox.append(entry)
+
+    def _on_ide_signal_event(self, envelope: Dict[str, Any]) -> None:
+        topic = str(envelope.get("topic", ""))
+        raw = envelope.get("payload", envelope)
+        if not isinstance(raw, dict):
+            return
+        kind = topic.split(".")[-1] or "browser_event"
+        compact = {k: str(v)[:200] for k, v in raw.items() if k not in ("data_url", "dom_snapshot")}
+        self._push_telemetry_to_ide(kind, compact)
+
     def start(self) -> None:
         if self._started:
             return
         self._stop_event.clear()
         self.ipc_bus.subscribe("firefox.ext.runtime_error", self._on_browser_error_event)
         self.ipc_bus.subscribe("browser.error", self._on_browser_error_event)
+        self.ipc_bus.subscribe("firefox.ext.network_failure", self._on_ide_signal_event)
+        self.ipc_bus.subscribe("firefox.ext.layout_thrash", self._on_ide_signal_event)
         self.ipc_bus.subscribe("firefox.ext.ai_prompt", self._on_ai_prompt_event)
+        for inbox_topic in (
+            "firefox.ext.element_picked",
+            "firefox.ext.selection_context",
+            "firefox.ext.page_context",
+            "firefox.ext.page_intelligence",
+            "firefox.ext.tab_screenshot",
+            "firefox.ext.macro_recorded",
+        ):
+            self.ipc_bus.subscribe(inbox_topic, self._on_context_inbox_event)
         self.ipc_bus.subscribe("firefox.cmd.firefox_proc_list", self._on_host_proc_cmd)
         self.ipc_bus.subscribe("firefox.cmd.firefox_proc_nice", self._on_host_proc_cmd)
         self.ipc_bus.subscribe("firefox.cmd.firefox_proc_terminate", self._on_host_proc_cmd)
@@ -614,6 +711,7 @@ class HagibisFirefoxDaemon:
         self.ipc_bus.subscribe("firefox.cmd.heal_proposals_list", self._on_host_proc_cmd)
         self.ipc_bus.subscribe("firefox.cmd.heal_patch_approve", self._on_host_proc_cmd)
         self.ipc_bus.subscribe("firefox.cmd.heal_patch_rollback", self._on_host_proc_cmd)
+        self.ipc_bus.subscribe("firefox.cmd.browser_inbox_list", self._on_host_proc_cmd)
         self.ipc_bus.start_in_background()
         if self.supervisor is not None:
             loop = self.ipc_bus._loop
@@ -666,6 +764,8 @@ class HagibisFirefoxDaemon:
             recent_error_count = len(self._recent_errors)
         with self._ai_prompts_lock:
             recent_ai_prompt_count = len(self._recent_ai_prompts)
+        with self._context_inbox_lock:
+            context_inbox_count = len(self._context_inbox)
         watchdog_active = bool(
             self.supervisor is not None
             and self.supervisor._watchdog_task is not None
@@ -682,6 +782,7 @@ class HagibisFirefoxDaemon:
             "bidi_session_id": self.bidi_client.session_id if self.bidi_client is not None else None,
             "recent_error_count": recent_error_count,
             "recent_ai_prompts": recent_ai_prompt_count,
+            "context_inbox_count": context_inbox_count,
             "watchdog_active": watchdog_active,
             "last_healing_state": self._last_healing_state,
             "firefox_launch_flags": launch_flags,

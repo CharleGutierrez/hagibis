@@ -55,13 +55,14 @@ fn parse_proc_stat_session(stat: &str) -> Option<u32> {
 #[cfg(unix)]
 fn kill_pty_session_processes(leader_pid: u32) {
     let self_pid = std::process::id();
-    if leader_pid == 0 || leader_pid == self_pid {
+    if leader_pid <= 1 || leader_pid == self_pid {
         return;
     }
 
     // Only reap the leader process group / session members if leader_pid is truly its own
-    // session leader (and not sharing our own session), so `kill -KILL -leader_pid` never
-    // kills an outer shell or sandbox session.
+    // session leader (and not sharing our own session), and use direct libc::kill so
+    // PIDs starting with '1' (>= 1_000_000) can never be misparsed by procps-ng `kill`
+    // as `kill(-1, SIGKILL)`.
     let self_sid = std::fs::read_to_string(format!("/proc/{}/stat", self_pid))
         .ok()
         .and_then(|s| parse_proc_stat_session(&s));
@@ -69,7 +70,7 @@ fn kill_pty_session_processes(leader_pid: u32) {
         .ok()
         .and_then(|s| parse_proc_stat_session(&s));
     if leader_sid == Some(leader_pid) && self_sid != Some(leader_pid) {
-        let mut pids: Vec<String> = Vec::new();
+        let mut pids: Vec<u32> = Vec::new();
         if let Ok(entries) = std::fs::read_dir("/proc") {
             for entry in entries.flatten() {
                 let Ok(name) = entry.file_name().into_string() else {
@@ -78,36 +79,49 @@ fn kill_pty_session_processes(leader_pid: u32) {
                 let Ok(pid) = name.parse::<u32>() else {
                     continue;
                 };
-                if pid == 0 || pid == self_pid {
+                if pid <= 1 || pid == self_pid {
                     continue;
                 }
                 if let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", pid)) {
                     if parse_proc_stat_session(&stat) == Some(leader_pid) {
-                        pids.push(pid.to_string());
+                        pids.push(pid);
                     }
                 }
             }
         }
 
-        // Terminate the shell's own process group
-        let _ = std::process::Command::new("kill")
-            .args(["-KILL", &format!("-{}", leader_pid)])
-            .status();
+        // Terminate the shell's own process group (p > 1 guarantees -p < -1, never -1).
+        if let Ok(p) = libc::pid_t::try_from(leader_pid) {
+            if p > 1 {
+                // SAFETY: p > 1 ensures we only signal the dedicated session's process group.
+                unsafe {
+                    let _ = libc::kill(-p, libc::SIGKILL);
+                }
+            }
+        }
 
         // Also reap job-controlled background grandchildren that switched PGID while keeping SID == leader_pid
-        if !pids.is_empty() {
-            let mut cmd = std::process::Command::new("kill");
-            cmd.arg("-KILL");
-            for p in &pids {
-                cmd.arg(p);
+        for pid in pids {
+            if pid <= 1 || pid == self_pid {
+                continue;
             }
-            let _ = cmd.status();
+            if let Ok(p) = libc::pid_t::try_from(pid) {
+                if p > 1 {
+                    // SAFETY: p > 1 and pid != self_pid ensures we only signal a specific child PID.
+                    unsafe {
+                        let _ = libc::kill(p, libc::SIGKILL);
+                    }
+                }
+            }
         }
-    } else {
+    } else if let Ok(p) = libc::pid_t::try_from(leader_pid) {
         // Fallback: terminate only the exact leader PID (never a negative PGID)
-        let _ = std::process::Command::new("kill")
-            .args(["-KILL", &leader_pid.to_string()])
-            .status();
+        if p > 1 && leader_pid != self_pid {
+            // SAFETY: p > 1 and leader_pid != self_pid ensures we signal only that process.
+            unsafe {
+                let _ = libc::kill(p, libc::SIGKILL);
+            }
+        }
     }
 }
 

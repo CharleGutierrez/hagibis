@@ -909,10 +909,23 @@ impl VisualIdeServer {
             hgb_core::cognitive_eval_harness::LockedBenchmarkSuite::default_v1_suite()
                 .manifest_blake3;
         let hitl_challenges = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-        let hitl_signing_key = hgb_core::secret_vault::load_or_create_key_bytes(
-            &workspace_root.join(".hgb").join("hitl_signing.key"),
-        )
-        .unwrap_or_else(|_| *blake3::hash(uuid::Uuid::new_v4().as_bytes()).as_bytes());
+        let hitl_key_path = {
+            let base = std::env::var("XDG_STATE_HOME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| PathBuf::from(s).join("hagibis"))
+                .or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".hgb")))
+                .unwrap_or_else(|| std::env::temp_dir().join("hagibis-state"));
+            let _ = std::fs::create_dir_all(&base);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700));
+            }
+            base.join("hitl_signing.key")
+        };
+        let hitl_signing_key = hgb_core::secret_vault::load_or_create_key_bytes(&hitl_key_path)
+            .unwrap_or_else(|_| *blake3::hash(uuid::Uuid::new_v4().as_bytes()).as_bytes());
         let control_handler = Arc::new(VisualIdeCockpitControlHandler {
             workspace_root: workspace_root.clone(),
             ebpf_policy: ebpf_policy.clone(),
@@ -987,11 +1000,14 @@ impl VisualIdeServer {
     pub fn router(self: Arc<Self>) -> Router {
         Router::new()
             .route("/", get(Self::serve_index))
-            .route("/cockpit", get(Self::serve_cockpit_page))
+            .route("/cockpit", get(Self::serve_index))
+            .route("/cockpit/legacy", get(Self::serve_cockpit_page))
             .route("/manifest.json", get(Self::serve_manifest))
             .route("/manifest.webmanifest", get(Self::serve_manifest))
             .route("/sw.js", get(Self::serve_sw))
             .route("/icon.svg", get(Self::serve_icon))
+            .route("/icon-192.png", get(Self::serve_icon_192))
+            .route("/icon-512.png", get(Self::serve_icon_512))
             .route("/hgb_kernel.wasm", get(Self::serve_wasm_kernel))
             .route("/hgb_kernel/:digest/hgb_kernel.wasm", get(Self::serve_wasm_kernel_hashed))
             .route("/api/health", get(Self::handle_health))
@@ -1003,13 +1019,25 @@ impl VisualIdeServer {
             .route("/api/auth/ws_ticket", post(Self::handle_ws_ticket))
             .route("/api/workspace", get(Self::handle_workspace))
             .route("/api/file", get(Self::handle_get_file))
-            .route("/api/save_file", post(Self::handle_save_file))
-            .route("/api/create_file", post(Self::handle_create_file))
+            .route(
+                "/api/save_file",
+                post(Self::handle_save_file).layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)),
+            )
+            .route(
+                "/api/create_file",
+                post(Self::handle_create_file).layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)),
+            )
             .route("/api/create_folder", post(Self::handle_create_folder))
             .route("/api/delete_entry", post(Self::handle_delete_entry))
             .route("/api/rename_entry", post(Self::handle_rename_entry))
-            .route("/api/diff", post(Self::handle_diff))
-            .route("/api/tab_commit", post(Self::handle_tab_commit))
+            .route(
+                "/api/diff",
+                post(Self::handle_diff).layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)),
+            )
+            .route(
+                "/api/tab_commit",
+                post(Self::handle_tab_commit).layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)),
+            )
             .route("/api/chat", post(Self::handle_chat))
             .route("/api/status", get(Self::handle_status))
             .route("/api/search", post(Self::handle_search))
@@ -1017,7 +1045,10 @@ impl VisualIdeServer {
             .route("/api/rules", get(Self::handle_rules))
             .route("/api/inline_edit", post(Self::handle_inline_edit))
             .route("/api/composer", post(Self::handle_composer))
-            .route("/api/composer_commit", post(Self::handle_composer_commit))
+            .route(
+                "/api/composer_commit",
+                post(Self::handle_composer_commit).layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)),
+            )
             .route("/api/tab_completion", post(Self::handle_tab_completion))
             .route("/api/resolve_context", post(Self::handle_resolve_context))
             .route("/api/git_diff", post(Self::handle_git_diff))
@@ -1148,6 +1179,10 @@ impl VisualIdeServer {
             .route("/api/cognitive/apex_governance/validate", post(Self::handle_cognitive_apex_validate))
             .route("/api/browser/status", get(Self::handle_browser_bridge_status))
             .route("/api/browser/command", post(Self::handle_browser_bridge_command))
+            .layer(axum::middleware::from_fn_with_state(
+                self.clone(),
+                Self::kill_switch_middleware,
+            ))
             .layer(axum::middleware::from_fn_with_state(
                 self.clone(),
                 Self::auth_middleware,
@@ -1351,6 +1386,24 @@ impl VisualIdeServer {
         use axum::http::Method;
         let origin_header = req.headers().get("origin").and_then(|h| h.to_str().ok()).map(|s| s.to_string());
 
+        // Validate Host header to defeat DNS rebinding against loopback servers
+        if let Some(host_raw) = req.headers().get("host").and_then(|h| h.to_str().ok()) {
+            let host_only = if host_raw.starts_with('[') {
+                host_raw.split(']').next().map(|s| s.trim_start_matches('[')).unwrap_or(host_raw)
+            } else {
+                host_raw.split(':').next().unwrap_or(host_raw)
+            };
+            let bind_str = state.bind_addr.to_string();
+            let host_ok = matches!(host_only.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "::1")
+                || host_only.eq_ignore_ascii_case(&bind_str);
+            if !host_ok {
+                let mut resp = axum::response::Response::new(axum::body::Body::from("Forbidden: Invalid Host header"));
+                *resp.status_mut() = StatusCode::FORBIDDEN;
+                Self::inject_security_headers(resp.headers_mut());
+                return resp;
+            }
+        }
+
         if req.method() == Method::OPTIONS {
             if let Some(ref origin) = origin_header {
                 if !Self::is_allowed_origin(origin, state.port) {
@@ -1404,6 +1457,96 @@ impl VisualIdeServer {
         response
     }
 
+    async fn kill_switch_middleware(
+        State(state): State<Arc<Self>>,
+        req: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        if !state.alignment_gate.is_kill_switch_engaged() {
+            return next.run(req).await;
+        }
+        let method = req.method().clone();
+        let path = req.uri().path().to_string();
+        if method == axum::http::Method::OPTIONS {
+            return next.run(req).await;
+        }
+        let is_read_only_get = (method == axum::http::Method::GET)
+            && (path == "/"
+                || path == "/cockpit"
+                || path == "/cockpit/legacy"
+                || path.starts_with("/manifest")
+                || path == "/sw.js"
+                || path.starts_with("/icon")
+                || path.starts_with("/hgb_kernel")
+                || path == "/api/health"
+                || path == "/api/wasm_kernel/health"
+                || path == "/api/status"
+                || path == "/api/cognitive/status"
+                || path == "/api/cognitive/runtime"
+                || path == "/api/cognitive/capabilities"
+                || path == "/api/cognitive/telemetry_v2"
+                || path == "/api/cognitive/flight_recorder"
+                || path == "/api/cognitive/eval/history"
+                || path == "/api/cognitive/mesh/peers"
+                || path == "/api/cognitive/apex_governance"
+                || path == "/api/checkpoints"
+                || (path.starts_with("/api/checkpoints/") && path.ends_with("/diff"))
+                || path == "/api/chrono/timeline"
+                || path == "/api/cockpit/state"
+                || path == "/api/cockpit/drills"
+                || path == "/api/homeostasis/status"
+                || path == "/api/ebpf/status"
+                || path == "/api/ebpf/flamewall"
+                || path == "/v1/metrics"
+                || path == "/v1/traces"
+                || path == "/api/otel/correlated"
+                || path == "/api/browser/status"
+                || path == "/api/workspace"
+                || path == "/api/file"
+                || path == "/api/git_status"
+                || path == "/api/git/branches"
+                || path == "/api/git/history"
+                || path == "/api/git/stashes"
+                || path == "/api/git/conflicts"
+                || path == "/api/models"
+                || path == "/api/rules"
+                || path == "/api/symbols"
+                || path == "/api/chat_sessions"
+                || path == "/api/chat_session"
+                || path == "/api/session/load"
+                || path == "/api/settings/models"
+                || path == "/api/router/policy"
+                || path == "/api/agent/tools"
+                || path == "/api/dap/breakpoints"
+                || path == "/api/dap/status"
+                || path == "/api/preview/ports"
+                || path == "/api/plugins/wasm"
+                || path.starts_with("/api/memory/")
+                || path == "/ws/telemetry"
+                || path == "/api/fs/events/ws");
+        let is_recovery_post = (method == axum::http::Method::POST)
+            && matches!(
+                path.as_str(),
+                "/api/cognitive/kill_switch"
+                    | "/api/auth/verify"
+                    | "/api/auth/ws_ticket"
+                    | "/api/rollback"
+                    | "/api/checkpoints/restore_file"
+            );
+        if is_read_only_get || is_recovery_post {
+            return next.run(req).await;
+        }
+        (
+            StatusCode::LOCKED,
+            Json(serde_json::json!({
+                "ok": false,
+                "kill_switch_engaged": true,
+                "error": format!("Action '{}' blocked: Cognitive OS kill switch is engaged.", path)
+            })),
+        )
+            .into_response()
+    }
+
     async fn auth_middleware(
         State(state): State<Arc<Self>>,
         req: axum::extract::Request,
@@ -1414,6 +1557,7 @@ impl VisualIdeServer {
         // Landing page, Cockpit shell, PWA static assets, wasm kernel, and OPTIONS preflight do not require authentication
         if path == "/"
             || path == "/cockpit"
+            || path == "/cockpit/legacy"
             || path == "/hgb_kernel.wasm"
             || path.starts_with("/hgb_kernel/")
             || path == "/api/health"
@@ -1422,6 +1566,8 @@ impl VisualIdeServer {
             || path == "/manifest.webmanifest"
             || path == "/sw.js"
             || path == "/icon.svg"
+            || path == "/icon-192.png"
+            || path == "/icon-512.png"
             || path == "/api/auth/verify"
             || req.method() == axum::http::Method::OPTIONS
         {
@@ -1431,15 +1577,15 @@ impl VisualIdeServer {
         let require_auth = state.auth_token.is_some() || !state.bind_addr.is_loopback();
 
         if require_auth {
-            let auth_hdr = req.headers().get("authorization").and_then(|h| h.to_str().ok());
-            let custom_hdr = req.headers().get("x-hgb-token").and_then(|h| h.to_str().ok());
-            let ws_proto_ticket = if req
+            let is_ws_upgrade = req
                 .headers()
                 .get("upgrade")
                 .and_then(|h| h.to_str().ok())
                 .map(|u| u.eq_ignore_ascii_case("websocket"))
-                .unwrap_or(false)
-            {
+                .unwrap_or(false);
+            let auth_hdr = req.headers().get("authorization").and_then(|h| h.to_str().ok());
+            let custom_hdr = req.headers().get("x-hgb-token").and_then(|h| h.to_str().ok());
+            let ws_proto_ticket = if is_ws_upgrade {
                 req.headers()
                     .get("sec-websocket-protocol")
                     .and_then(|h| h.to_str().ok())
@@ -1451,16 +1597,21 @@ impl VisualIdeServer {
             } else {
                 None
             };
-            let query_token = req.uri().query().and_then(|q| {
-                q.split('&').find_map(|pair| {
-                    let mut parts = pair.splitn(2, '=');
-                    if parts.next() == Some("token") {
-                        parts.next()
-                    } else {
-                        None
-                    }
+            // Restrict ?token= query parameter to WebSocket upgrades only (never regular HTTP APIs)
+            let query_token = if is_ws_upgrade {
+                req.uri().query().and_then(|q| {
+                    q.split('&').find_map(|pair| {
+                        let mut parts = pair.splitn(2, '=');
+                        if parts.next() == Some("token") {
+                            parts.next()
+                        } else {
+                            None
+                        }
+                    })
                 })
-            });
+            } else {
+                None
+            };
 
             let query_token_owned = query_token.and_then(percent_decode_once);
             let provided = auth_hdr
@@ -1468,21 +1619,12 @@ impl VisualIdeServer {
                 .or(custom_hdr)
                 .or(query_token_owned.as_deref());
 
-            let ct_eq = |a: &str, b: &str| -> bool {
-                let ab = a.as_bytes();
-                let bb = b.as_bytes();
-                if ab.len() != bb.len() {
-                    return false;
-                }
-                let mut diff = 0u8;
-                for i in 0..ab.len() {
-                    diff |= ab[i] ^ bb[i];
-                }
-                diff == 0
+            let ct_hash_eq = |a: &str, b: &str| -> bool {
+                blake3::hash(a.as_bytes()) == blake3::hash(b.as_bytes())
             };
             let authorized = match state.auth_token {
                 Some(ref token) => {
-                    provided.map(|p| ct_eq(p, token.as_str())).unwrap_or(false)
+                    provided.map(|p| ct_hash_eq(p, token.as_str())).unwrap_or(false)
                         || ws_proto_ticket.map(consume_ws_ticket).unwrap_or(false)
                 }
                 None => false,
@@ -1492,7 +1634,7 @@ impl VisualIdeServer {
                 let mut resp = axum::response::Response::new(
                     axum::body::Body::from(
                         serde_json::to_string(&serde_json::json!({
-                            "error": "Authentication required. Provide valid Bearer token, X-Hgb-Token, or ?token= parameter.",
+                            "error": "Authentication required. Provide valid Bearer token or X-Hgb-Token header.",
                             "auth_required": true
                         })).unwrap()
                     )
@@ -1578,7 +1720,13 @@ impl VisualIdeServer {
                 gzip_data.clone(),
             ).into_response()
         } else {
-            Html(INDEX_HTML).into_response()
+            (
+                [
+                    (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                    (axum::http::header::CACHE_CONTROL, "no-cache"),
+                ],
+                INDEX_HTML,
+            ).into_response()
         }
     }
 
@@ -1603,6 +1751,26 @@ impl VisualIdeServer {
         (
             [(axum::http::header::CONTENT_TYPE, "image/svg+xml")],
             ICON_SVG,
+        )
+    }
+
+    async fn serve_icon_192() -> impl IntoResponse {
+        (
+            [
+                (axum::http::header::CONTENT_TYPE, "image/png"),
+                (axum::http::header::CACHE_CONTROL, "public, max-age=86400"),
+            ],
+            ICON_192_PNG,
+        )
+    }
+
+    async fn serve_icon_512() -> impl IntoResponse {
+        (
+            [
+                (axum::http::header::CONTENT_TYPE, "image/png"),
+                (axum::http::header::CACHE_CONTROL, "public, max-age=86400"),
+            ],
+            ICON_512_PNG,
         )
     }
 
@@ -1671,14 +1839,16 @@ impl VisualIdeServer {
             .into_response()
     }
 
-    pub async fn handle_health() -> impl IntoResponse {
+    pub async fn handle_health(State(state): State<Arc<Self>>) -> impl IntoResponse {
+        let auth_required = state.auth_token.is_some() || !state.bind_addr.is_loopback();
         (
             StatusCode::OK,
             Json(serde_json::json!({
                 "status": "ok",
                 "service": "hagibis-visual-ide",
                 "version": env!("CARGO_PKG_VERSION"),
-                "uptime_s": server_uptime_secs()
+                "uptime_s": server_uptime_secs(),
+                "auth_required": auth_required,
             })),
         )
             .into_response()
@@ -1751,6 +1921,9 @@ impl VisualIdeServer {
     }
 
     pub fn verify_contained_path(&self, requested_path: &Path) -> Result<PathBuf, String> {
+        if requested_path.as_os_str().as_encoded_bytes().contains(&0) {
+            return Err("Path contains forbidden NUL byte".to_string());
+        }
         let canonical_root = self.workspace_root.canonicalize().unwrap_or_else(|_| {
             if self.workspace_root.is_relative() {
                 std::env::current_dir()
@@ -1781,10 +1954,42 @@ impl VisualIdeServer {
             }
         }
 
+        let is_forbidden_internal = |candidate: &Path| -> bool {
+            let Ok(rel) = candidate.strip_prefix(&canonical_root) else {
+                return false;
+            };
+            let mut comps = rel.components().filter_map(|c| match c {
+                std::path::Component::Normal(n) => n.to_str(),
+                _ => None,
+            });
+            let Some(first) = comps.next() else {
+                return false;
+            };
+            if first == ".git" {
+                return true;
+            }
+            if first == ".hgb" {
+                let Some(second) = comps.next() else {
+                    return true;
+                };
+                if second == "rules" || second == "rules.md" {
+                    return false;
+                }
+                return true;
+            }
+            false
+        };
+
         if normalized.exists() {
             let canonical = normalized.canonicalize()
                 .map_err(|e| format!("Path canonicalization failed: {}", e))?;
             if canonical.starts_with(&canonical_root) {
+                if is_forbidden_internal(&canonical) {
+                    return Err(format!(
+                        "Access to internal path {:?} is forbidden for security reasons",
+                        requested_path
+                    ));
+                }
                 Ok(canonical)
             } else {
                 Err(format!(
@@ -1794,7 +1999,7 @@ impl VisualIdeServer {
             }
         } else {
             // Iteratively follow multi-hop dangling symlinks (up to 40 hops, detecting cycles)
-            // so chains like hop1 -> hop2 -> /outside/pwn.txt are ALWAYS rejected with 403.
+            // and canonicalize the deepest existing ancestor on every hop.
             const MAX_SYMLOOP_HOPS: usize = 40;
             let mut ancestor = normalized.clone();
             let mut sub_parts = Vec::new();
@@ -1833,6 +2038,23 @@ impl VisualIdeServer {
                                     std::path::Component::CurDir => {}
                                     std::path::Component::ParentDir => { norm_link.pop(); }
                                     std::path::Component::Normal(c) => norm_link.push(c),
+                                }
+                            }
+                            let mut probe = norm_link.clone();
+                            while !probe.exists() {
+                                if let Some(parent) = probe.parent() {
+                                    if parent == probe { break; }
+                                    probe = parent.to_path_buf();
+                                } else {
+                                    break;
+                                }
+                            }
+                            if let Ok(canon_probe) = probe.canonicalize() {
+                                if !canon_probe.starts_with(&canonical_root) {
+                                    return Err(format!(
+                                        "Path traversal forbidden: symlink {:?} escapes workspace root {:?}",
+                                        ancestor, canonical_root
+                                    ));
                                 }
                             }
                             if !norm_link.starts_with(&canonical_root) {
@@ -1874,6 +2096,12 @@ impl VisualIdeServer {
             }
 
             if final_path.starts_with(&canonical_root) {
+                if is_forbidden_internal(&final_path) {
+                    return Err(format!(
+                        "Access to internal path {:?} is forbidden for security reasons",
+                        requested_path
+                    ));
+                }
                 Ok(final_path)
             } else {
                 Err(format!(
@@ -2357,9 +2585,13 @@ impl VisualIdeServer {
                 let fallback_model = Self::normalize_ollama_model_name(
                     payload.model.as_deref().unwrap_or(&cloud.active_model),
                 );
+                let fallback_prompt = apex_env
+                    .as_ref()
+                    .map(|env| env.wrapped_payload.as_str())
+                    .unwrap_or(&payload.prompt);
                 let fallback_req = serde_json::json!({
                     "model": fallback_model,
-                    "prompt": format!("Task: {}\nProvide direct, surgical code corrections.", payload.prompt),
+                    "prompt": format!("Task: {}\nProvide direct, surgical code corrections.", fallback_prompt),
                     "stream": false
                 });
                 match client.post(format!("{}/api/generate", ollama_base))
@@ -2369,13 +2601,17 @@ impl VisualIdeServer {
                     .await {
                     Ok(r) => {
                         if let Ok(json) = r.json::<serde_json::Value>().await {
-                            let text = json.get("response").and_then(|v| v.as_str()).unwrap_or("No response content");
-                            (StatusCode::OK, Json(serde_json::json!({
-                                "response": text,
-                                "model": fallback_model,
-                                "provider": "ollama",
-                                "status": "success"
-                            }))).into_response()
+                            let text = json.get("response").and_then(|v| v.as_str()).unwrap_or("No response content").to_string();
+                            let elapsed_ms = cog_t0.elapsed().as_millis() as u64;
+                            crate::visual_ide_cognitive::finalize_chat_response(
+                                &state,
+                                &payload.prompt,
+                                &fallback_model,
+                                "ollama",
+                                &text,
+                                apex_env.as_ref(),
+                                elapsed_ms,
+                            )
                         } else {
                             (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response()
                         }
@@ -2411,6 +2647,12 @@ impl VisualIdeServer {
         let llm_label = query_local_llm_status(&ollama_base).await;
         let kernel_digest = blake3::hash(HGB_KERNEL_WASM).to_hex()[..12].to_string();
 
+        let workspace_name = state
+            .workspace_root
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "workspace".to_string());
         let status = serde_json::json!({
             "status": "online",
             "engine": "Rust 2021 + Native Zig 0.13.0 SIMD",
@@ -2420,6 +2662,8 @@ impl VisualIdeServer {
             "landlock_confinement": landlock_label,
             "local_llm": llm_label,
             "wasm_kernel_url": format!("/hgb_kernel/{}/hgb_kernel.wasm", kernel_digest),
+            "workspace_root": state.workspace_root.to_string_lossy(),
+            "workspace_name": workspace_name,
         });
         (StatusCode::OK, Json(status)).into_response()
     }
@@ -2566,6 +2810,84 @@ impl VisualIdeServer {
         out
     }
 
+    #[cfg(unix)]
+    fn kill_pgid_sigkill(pid: u32) {
+        if pid <= 1 || pid == std::process::id() {
+            return;
+        }
+        if let Ok(p) = libc::pid_t::try_from(pid) {
+            if p > 1 {
+                // SAFETY: p > 1 guarantees -p < -1 (never -1 broadcast or 0 own pgid).
+                unsafe {
+                    let _ = libc::kill(-p, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    async fn wait_with_bounded_output(
+        mut child: tokio::process::Child,
+        max_stdout: usize,
+        max_stderr: usize,
+    ) -> std::io::Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>, bool)> {
+        use tokio::io::AsyncReadExt;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let out_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let mut truncated = false;
+            if let Some(mut s) = stdout {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match s.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if buf.len() < max_stdout {
+                                let take = (max_stdout - buf.len()).min(n);
+                                buf.extend_from_slice(&chunk[..take]);
+                                if take < n {
+                                    truncated = true;
+                                }
+                            } else {
+                                truncated = true;
+                            }
+                        }
+                    }
+                }
+            }
+            (buf, truncated)
+        });
+        let err_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let mut truncated = false;
+            if let Some(mut s) = stderr {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match s.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if buf.len() < max_stderr {
+                                let take = (max_stderr - buf.len()).min(n);
+                                buf.extend_from_slice(&chunk[..take]);
+                                if take < n {
+                                    truncated = true;
+                                }
+                            } else {
+                                truncated = true;
+                            }
+                        }
+                    }
+                }
+            }
+            (buf, truncated)
+        });
+        let (out_res, err_res, status_res) = tokio::join!(out_task, err_task, child.wait());
+        let status = status_res?;
+        let (out_buf, out_trunc) = out_res.unwrap_or_default();
+        let (err_buf, err_trunc) = err_res.unwrap_or_default();
+        Ok((status, out_buf, err_buf, out_trunc || err_trunc))
+    }
+
     async fn handle_terminal(State(state): State<Arc<Self>>, Json(payload): Json<TerminalPayload>) -> impl IntoResponse {
         if let Some(resp) = Self::reject_if_kill_switch(&state, "terminal") {
             return resp;
@@ -2604,16 +2926,24 @@ impl VisualIdeServer {
         let child_pid = child.id();
 
         const TERMINAL_TIMEOUT_SECS: u64 = 60;
-        match tokio::time::timeout(std::time::Duration::from_secs(TERMINAL_TIMEOUT_SECS), child.wait_with_output()).await {
-            Ok(Ok(output)) => {
+        const MAX_STDOUT: usize = 512 * 1024;
+        const MAX_STDERR: usize = 128 * 1024;
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(TERMINAL_TIMEOUT_SECS),
+            Self::wait_with_bounded_output(child, MAX_STDOUT, MAX_STDERR),
+        )
+        .await
+        {
+            Ok(Ok((status, out_bytes, err_bytes, truncated))) => {
                 let elapsed = t0.elapsed().as_millis() as u64;
-                let raw_stdout = String::from_utf8_lossy(&output.stdout);
-                let raw_stderr = String::from_utf8_lossy(&output.stderr);
+                let raw_stdout = String::from_utf8_lossy(&out_bytes);
+                let raw_stderr = String::from_utf8_lossy(&err_bytes);
                 (StatusCode::OK, Json(serde_json::json!({
                     "command": payload.command,
-                    "exit_code": output.status.code().unwrap_or(-1),
+                    "exit_code": status.code().unwrap_or(-1),
                     "stdout": Self::sanitize_terminal_output(&raw_stdout),
                     "stderr": Self::sanitize_terminal_output(&raw_stderr),
+                    "truncated": truncated,
                     "duration_ms": elapsed
                 }))).into_response()
             }
@@ -2621,9 +2951,7 @@ impl VisualIdeServer {
             Err(_) => {
                 #[cfg(unix)]
                 if let Some(pid) = child_pid {
-                    let _ = std::process::Command::new("kill")
-                        .args(["-KILL", &format!("-{}", pid)])
-                        .status();
+                    Self::kill_pgid_sigkill(pid);
                 }
                 (
                     StatusCode::REQUEST_TIMEOUT,
@@ -2998,9 +3326,7 @@ impl VisualIdeServer {
                         Err(_) => {
                             #[cfg(unix)]
                             if let Some(pid) = pid_opt {
-                                let _ = std::process::Command::new("kill")
-                                    .args(["-KILL", &format!("-{}", pid)])
-                                    .output();
+                                Self::kill_pgid_sigkill(pid);
                             }
                             Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "cargo check timed out after 20s"))
                         }
@@ -3694,11 +4020,12 @@ impl VisualIdeServer {
         }
     }
 
-    async fn handle_mcp_tool(Json(payload): Json<McpToolPayload>) -> impl IntoResponse {
-        match crate::ide_agent_engine::IdeAgentEngine::execute_mcp_tool_call(
+    async fn handle_mcp_tool(State(state): State<Arc<Self>>, Json(payload): Json<McpToolPayload>) -> impl IntoResponse {
+        match crate::ide_agent_engine::IdeAgentEngine::execute_mcp_tool_call_in_dir(
             &payload.server_cmd,
             &payload.tool_name,
             &payload.arguments,
+            Some(&state.workspace_root),
         ).await {
             Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
             Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
@@ -4685,19 +5012,43 @@ impl VisualIdeServer {
         }
     }
 
-    // --- Phase 2: Remote Auth Token Verification ---
+    // --- Phase 2: Remote Auth Token Verification (constant-time hash + failure throttle) ---
     async fn handle_auth_verify(
         State(state): State<Arc<Self>>,
         Json(payload): Json<AuthVerifyPayload>,
     ) -> impl IntoResponse {
+        static AUTH_FAIL_TRACKER: std::sync::OnceLock<std::sync::Mutex<(Instant, u32)>> = std::sync::OnceLock::new();
+        let tracker = AUTH_FAIL_TRACKER.get_or_init(|| std::sync::Mutex::new((Instant::now(), 0)));
+        if let Ok(mut g) = tracker.lock() {
+            if g.0.elapsed() > std::time::Duration::from_secs(60) {
+                *g = (Instant::now(), 0);
+            } else if g.1 >= 20 {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({
+                        "valid": false,
+                        "authenticated": false,
+                        "error": "Too many failed authentication attempts; retry shortly."
+                    })),
+                )
+                    .into_response();
+            }
+        }
+
         let is_valid = match &state.auth_token {
-            Some(t) => t == &payload.token,
+            Some(t) => blake3::hash(t.as_bytes()) == blake3::hash(payload.token.as_bytes()),
             None => state.bind_addr.is_loopback(),
         };
 
         if is_valid {
+            if let Ok(mut g) = tracker.lock() {
+                *g = (Instant::now(), 0);
+            }
             (StatusCode::OK, Json(serde_json::json!({ "valid": true, "authenticated": true, "message": "Authentication verified" }))).into_response()
         } else {
+            if let Ok(mut g) = tracker.lock() {
+                g.1 = g.1.saturating_add(1);
+            }
             (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "valid": false, "authenticated": false, "error": "Invalid auth token" }))).into_response()
         }
     }
@@ -4872,19 +5223,34 @@ impl VisualIdeServer {
             w.subscribe()
         };
         ws.on_upgrade(move |mut socket| async move {
+            let is_internal_tmp = |p: &str| -> bool {
+                p.contains(".hgb-tmp.")
+                    || p.contains(".hgb_restore_")
+                    || p.starts_with(".hgb/")
+                    || p == ".hgb"
+                    || p.starts_with(".git/")
+                    || p == ".git"
+            };
             let mut last_sent = Instant::now() - std::time::Duration::from_secs(1);
             loop {
                 match rx.recv().await {
                     Ok(event) => {
+                        let mut latest = if is_internal_tmp(&event.path) { None } else { Some(event) };
                         let elapsed = last_sent.elapsed();
                         if elapsed < std::time::Duration::from_millis(250) {
                             tokio::time::sleep(std::time::Duration::from_millis(250) - elapsed).await;
-                            while rx.try_recv().is_ok() {}
                         }
-                        last_sent = Instant::now();
-                        if let Ok(json) = serde_json::to_string(&event) {
-                            if socket.send(Message::Text(json)).await.is_err() {
-                                break;
+                        while let Ok(next_ev) = rx.try_recv() {
+                            if !is_internal_tmp(&next_ev.path) {
+                                latest = Some(next_ev);
+                            }
+                        }
+                        if let Some(ev) = latest {
+                            last_sent = Instant::now();
+                            if let Ok(json) = serde_json::to_string(&ev) {
+                                if socket.send(Message::Text(json)).await.is_err() {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -4926,6 +5292,29 @@ impl VisualIdeServer {
             }
             Ok(())
         };
+        if let Some(ref res_raw) = updated.azure_resource {
+            let r = res_raw.trim();
+            let valid_res = r.is_empty()
+                || (r.len() <= 63
+                    && !r.starts_with('-')
+                    && !r.ends_with('-')
+                    && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+            if !valid_res {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "Invalid azure_resource name; only alphanumeric characters and hyphens are allowed." })),
+                ).into_response();
+            }
+            if is_masked(&updated.azure_api_key)
+                && settings.azure_api_key.is_some()
+                && r != settings.azure_resource.as_deref().unwrap_or("").trim()
+            {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "Refusing to send stored Azure API key to a modified azure_resource. Please re-enter the API key." })),
+                ).into_response();
+            }
+        }
         for check in [
             check_base_change("Anthropic", &updated.anthropic_api_key, &settings.anthropic_api_key, &updated.anthropic_base_url, &settings.anthropic_base_url),
             check_base_change("OpenAI", &updated.openai_api_key, &settings.openai_api_key, &updated.openai_base_url, &settings.openai_base_url),
@@ -5097,12 +5486,22 @@ impl VisualIdeServer {
                         }
                     } else {
                         let port = parsed.port_or_known_default().unwrap_or(443);
-                        if let Ok(addrs) = tokio::net::lookup_host(format!("{}:{}", unbracketed, port)).await {
-                            for addr in addrs {
-                                if Self::is_restricted_ssrf_ip(addr.ip()) {
-                                    ssrf_blocked = true;
-                                    break;
+                        match tokio::net::lookup_host(format!("{}:{}", unbracketed, port)).await {
+                            Ok(addrs) => {
+                                let mut found_any = false;
+                                for addr in addrs {
+                                    found_any = true;
+                                    if Self::is_restricted_ssrf_ip(addr.ip()) {
+                                        ssrf_blocked = true;
+                                        break;
+                                    }
                                 }
+                                if !found_any {
+                                    ssrf_blocked = true;
+                                }
+                            }
+                            Err(_) => {
+                                ssrf_blocked = true;
                             }
                         }
                     }
@@ -5151,7 +5550,13 @@ impl VisualIdeServer {
                     .azure_resource
                     .as_deref()
                     .map(str::trim)
-                    .filter(|r| !r.is_empty())
+                    .filter(|r| {
+                        !r.is_empty()
+                            && r.len() <= 63
+                            && !r.starts_with('-')
+                            && !r.ends_with('-')
+                            && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    })
                     .map(|r| {
                         let expected_prefix = format!("https://{}.openai.azure.com/", r);
                         new_norm.starts_with(&expected_prefix)
@@ -6103,14 +6508,17 @@ impl VisualIdeServer {
             let output = match cmd.spawn() {
                 Ok(child) => {
                     let pid_opt = child.id();
-                    match tokio::time::timeout(std::time::Duration::from_secs(15), child.wait_with_output()).await {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(15),
+                        Self::wait_with_bounded_output(child, 256 * 1024, 64 * 1024),
+                    )
+                    .await
+                    {
                         Ok(r) => r.ok(),
                         Err(_) => {
                             #[cfg(unix)]
                             if let Some(pid) = pid_opt {
-                                let _ = std::process::Command::new("kill")
-                                    .args(["-KILL", &format!("-{}", pid)])
-                                    .output();
+                                Self::kill_pgid_sigkill(pid);
                             }
                             None
                         }
@@ -6119,8 +6527,8 @@ impl VisualIdeServer {
                 Err(_) => None,
             };
 
-            if let Some(out) = output {
-                let stdout = String::from_utf8_lossy(&out.stdout);
+            if let Some((_status, out_bytes, _err_bytes, _truncated)) = output {
+                let stdout = String::from_utf8_lossy(&out_bytes);
                 for line in stdout.lines() {
                     let trimmed = line.trim();
                     if trimmed.ends_with(": test") {
@@ -6289,7 +6697,7 @@ impl VisualIdeServer {
         let child_pid = child.id();
         let output = match tokio::time::timeout(
             std::time::Duration::from_secs(TEST_TIMEOUT_SECS),
-            child.wait_with_output(),
+            Self::wait_with_bounded_output(child, 512 * 1024, 128 * 1024),
         )
         .await
         {
@@ -6297,10 +6705,7 @@ impl VisualIdeServer {
             Err(_) => {
                 #[cfg(unix)]
                 if let Some(pid) = child_pid {
-                    let _ = tokio::process::Command::new("kill")
-                        .args(["-9", &format!("-{}", pid)])
-                        .output()
-                        .await;
+                    Self::kill_pgid_sigkill(pid);
                 }
                 return (
                     StatusCode::REQUEST_TIMEOUT,
@@ -6325,11 +6730,11 @@ impl VisualIdeServer {
         let duration_ms = start.elapsed().as_millis() as u64;
 
         match output {
-            Ok(out) => {
-                let raw_stdout = String::from_utf8_lossy(&out.stdout);
-                let raw_stderr = String::from_utf8_lossy(&out.stderr);
+            Ok((status, out_bytes, err_bytes, _truncated)) => {
+                let raw_stdout = String::from_utf8_lossy(&out_bytes);
+                let raw_stderr = String::from_utf8_lossy(&err_bytes);
                 let combined = Self::sanitize_terminal_output(&format!("{}\n{}", raw_stdout, raw_stderr));
-                let success = out.status.success();
+                let success = status.success();
 
                 let mut passed = 0u32;
                 let mut failed = 0u32;
@@ -6673,7 +7078,7 @@ impl VisualIdeServer {
         cmd.current_dir(&state.workspace_root);
 
         match payload.action.as_str() {
-            "create" => {
+            "create" | "push" => {
                 let msg = payload.message.unwrap_or_else(|| "WIP stash".to_string());
                 cmd.args(["stash", "push", "-m", &msg]);
             }
@@ -6702,10 +7107,26 @@ impl VisualIdeServer {
         }
 
         match cmd.output().await {
-            Ok(out) if out.status.success() => (StatusCode::OK, Json(serde_json::json!({ "success": true, "action": payload.action }))).into_response(),
+            Ok(out) if out.status.success() => {
+                if payload.action == "create" || payload.action == "push" {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let combined = format!("{}\n{}", stdout, stderr);
+                    if combined.to_ascii_lowercase().contains("no local changes") {
+                        return (StatusCode::BAD_REQUEST, combined.trim().to_string()).into_response();
+                    }
+                }
+                (StatusCode::OK, Json(serde_json::json!({ "success": true, "action": payload.action }))).into_response()
+            }
             Ok(out) => {
                 let err = String::from_utf8_lossy(&out.stderr).to_string();
-                let code = if err.to_ascii_lowercase().contains("not a git repository") {
+                let lower = err.to_ascii_lowercase();
+                let code = if lower.contains("not a git repository")
+                    || lower.contains("no stash entries")
+                    || lower.contains("is not a valid reference")
+                    || lower.contains("does not exist")
+                    || lower.contains("no local changes")
+                {
                     StatusCode::BAD_REQUEST
                 } else {
                     StatusCode::INTERNAL_SERVER_ERROR
@@ -7146,11 +7567,7 @@ impl VisualIdeServer {
             }
         }
 
-        if let Some(ebpf) = payload.get("ebpf_status").and_then(|v| v.as_object()) {
-            if let Some(valid) = ebpf.get("bpf_elf_valid").and_then(|v| v.as_bool()) {
-                pkt.ebpf_safety.elf_verified = valid;
-            }
-        }
+        // Do not allow external telemetry ingest payloads to spoof kernel-verified elf_verified state.
 
         if let Some(rca) = payload.get("rca_summary").and_then(|v| v.as_object()) {
             let sev = rca.get("overall_severity").and_then(|v| v.as_str()).unwrap_or("ok");
@@ -7448,6 +7865,8 @@ impl VisualIdeServer {
 
         let py_script = r#"
 import json, sys
+if len(sys.argv) > 1 and sys.argv[1]:
+    sys.path.insert(0, sys.argv[1])
 from integrations.antigravity_mcp_bridge import AntigravityHagibisMcpBridge
 req = json.loads(sys.stdin.read() or "{}")
 bridge = AntigravityHagibisMcpBridge()
@@ -7463,9 +7882,22 @@ finally:
         cmd.kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
-        cmd.arg("-c")
+        let hgb_home = std::env::var("HGB_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| std::env::temp_dir())
+            });
+        cmd.arg("-I")
+            .arg("-c")
             .arg(py_script)
-            .current_dir(&state.workspace_root)
+            .arg(&hgb_home)
+            .current_dir(&hgb_home)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -7489,28 +7921,31 @@ finally:
             let _ = stdin.shutdown().await;
         }
 
-        let out_res = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait_with_output()).await;
+        let out_res = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            Self::wait_with_bounded_output(child, 512 * 1024, 128 * 1024),
+        )
+        .await;
         if out_res.is_err() {
             #[cfg(unix)]
             if let Some(pid) = mcp_pid_opt {
-                let _ = std::process::Command::new("kill")
-                    .args(["-KILL", &format!("-{}", pid)])
-                    .output();
+                Self::kill_pgid_sigkill(pid);
             }
         }
         let dur_ms = t0.elapsed().as_secs_f64() * 1000.0;
         match out_res {
-            Ok(Ok(out)) if out.status.success() => {
+            Ok(Ok((status, out_bytes, _err_bytes, _truncated))) if status.success() => {
                 let _ = state
                     .otel_trace_store
                     .record_mcp_tool_span(&tool, "success", dur_ms, 0, None, None)
                     .await;
-                let txt = String::from_utf8_lossy(&out.stdout);
+                let txt = String::from_utf8_lossy(&out_bytes);
                 let parsed: serde_json::Value = serde_json::from_str(txt.trim())
                     .unwrap_or_else(|_| serde_json::json!({ "ok": true, "raw": txt.trim() }));
                 (StatusCode::OK, Json(parsed)).into_response()
             }
-            Ok(Ok(out)) => {
+            Ok(Ok((status, _out_bytes, err_bytes, _truncated))) => {
+                let err_txt = String::from_utf8_lossy(&err_bytes).to_string();
                 let _ = state
                     .otel_trace_store
                     .record_mcp_tool_span(&tool, "error", dur_ms, 0, None, None)
@@ -7519,8 +7954,8 @@ finally:
                     StatusCode::BAD_GATEWAY,
                     Json(serde_json::json!({
                         "ok": false,
-                        "exit_code": out.status.code(),
-                        "stderr": String::from_utf8_lossy(&out.stderr).trim(),
+                        "exit_code": status.code(),
+                        "stderr": err_txt.trim(),
                     })),
                 )
                     .into_response()
@@ -7915,9 +8350,9 @@ finally:
         let (tx, rx) = tokio::sync::mpsc::channel::<axum::body::Bytes>(16);
 
         tokio::spawn(async move {
-            let emit = |tx: &tokio::sync::mpsc::Sender<axum::body::Bytes>, val: serde_json::Value| {
+            let emit = |tx: tokio::sync::mpsc::Sender<axum::body::Bytes>, val: serde_json::Value| async move {
                 let frame = axum::body::Bytes::from(format!("data: {}\n\n", val));
-                let _ = tx.try_send(frame);
+                let _ = tx.send(frame).await;
             };
 
             let mut cfg = state.cloud_settings.read().await.clone();
@@ -7937,7 +8372,7 @@ finally:
                     } else { None }
                 } else { None }
             } else { None };
-            emit(&tx, serde_json::json!({ "type": "checkpoint_created", "checkpoint_id": ckpt_id }));
+            emit(tx.clone(), serde_json::json!({ "type": "checkpoint_created", "checkpoint_id": ckpt_id })).await;
 
             // Attempt live model plan generation with graceful offline fallback
             let plan_msgs = vec![crate::cloud_settings::ChatMessageItem {
@@ -7956,7 +8391,7 @@ finally:
                     "offline_plan_fallback",
                 ),
             };
-            emit(&tx, serde_json::json!({
+            emit(tx.clone(), serde_json::json!({
                 "type": "plan",
                 "goal": goal,
                 "model": resolved_model,
@@ -7964,15 +8399,15 @@ finally:
                 "plan_source": plan_source,
                 "summary": plan_text,
                 "confinement": "CARGO_BUILD_JOBS=1 + Landlock/eBPF"
-            }));
+            })).await;
 
             let verify_ok = active_file.as_deref().map(|f| state.verify_contained_path(Path::new(f)).is_ok()).unwrap_or(true);
-            emit(&tx, serde_json::json!({
+            emit(tx.clone(), serde_json::json!({
                 "type": "verify_output",
                 "passed": verify_ok,
                 "summary": if verify_ok { "Workspace containment & homeostasis verified" } else { "Active file failed containment check" }
-            }));
-            emit(&tx, serde_json::json!({ "type": "done", "ok": verify_ok }));
+            })).await;
+            emit(tx.clone(), serde_json::json!({ "type": "done", "ok": verify_ok })).await;
         });
 
         let stream = futures_util::stream::unfold(rx, |mut rx| async move {
@@ -8343,6 +8778,8 @@ const INDEX_HTML: &str = include_str!("../dist/index.html");
 const MANIFEST_JSON: &str = include_str!("../dist/manifest.json");
 const SW_JS: &str = include_str!("../dist/sw.js");
 const ICON_SVG: &str = include_str!("../dist/icon.svg");
+const ICON_192_PNG: &[u8] = include_bytes!("../dist/icon-192.png");
+const ICON_512_PNG: &[u8] = include_bytes!("../dist/icon-512.png");
 const HGB_KERNEL_WASM: &[u8] = include_bytes!("../dist/hgb_kernel.wasm");
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]

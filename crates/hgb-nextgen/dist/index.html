@@ -2,14 +2,15 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>🪽 Hagibis Sovereign PWA Studio & Cursor IDE</title>
     <!-- Sovereign PWA Meta & Web App Manifest -->
     <link rel="manifest" href="/manifest.json">
     <link rel="icon" type="image/svg+xml" href="/icon.svg">
-    <link rel="apple-touch-icon" href="/icon.svg">
+    <link rel="apple-touch-icon" sizes="192x192" href="/icon-192.png">
     <meta name="theme-color" content="#121214">
     <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="apple-mobile-web-app-title" content="Hagibis PWA">
     <meta name="application-name" content="Hagibis PWA">
@@ -94,14 +95,16 @@
             height: 100%;
             height: 100dvh;
             width: 100%;
+            max-width: 100vw;
             overflow: hidden;
+            overflow: clip;
             overscroll-behavior: none;
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "JetBrains Mono", monospace;
             background-color: var(--bg-dark);
             color: var(--text-main);
             display: flex;
             flex-direction: column;
-            user-select: none;
+            -webkit-user-select: none; user-select: none;
         }
 
         /* Sleek Ergonomic Scrollbars */
@@ -111,15 +114,15 @@
         ::-webkit-scrollbar-thumb:hover { background: #52525b; }
         
         header {
-            height: var(--header-height);
+            min-height: calc(var(--header-height) + env(safe-area-inset-top, 0px));
             background: var(--bg-sidebar);
             border-bottom: 1px solid var(--border-color);
             display: flex;
             align-items: center;
             justify-content: space-between;
-            padding: 0 10px;
+            padding: env(safe-area-inset-top, 0px) 10px 0 10px;
             gap: 8px;
-            user-select: none;
+            -webkit-user-select: none; user-select: none;
             flex-shrink: 0;
             z-index: 25;
             min-width: 0;
@@ -186,10 +189,10 @@
             white-space: nowrap;
         }
         .btn:hover { background: #3f3f46; }
-        .btn-primary { background: #0891b2; border-color: #06b6d4; color: #fff; }
-        .btn-primary:hover { background: #06b6d4; }
-        .btn-green { background: #059669; border-color: #10b981; color: #fff; }
-        .btn-green:hover { background: #10b981; }
+        .btn-primary { background: #0e7490; border-color: #06b6d4; color: #fff; }
+        .btn-primary:hover { background: #0891b2; }
+        .btn-green { background: #047857; border-color: #10b981; color: #fff; }
+        .btn-green:hover { background: #059669; }
         .btn-indigo { background: #4f46e5; border-color: #6366f1; color: #fff; }
         .btn-indigo:hover { background: #6366f1; }
         .dap-breakpoint-glyph { background: #ef4444; border-radius: 50%; margin-left: 3px; width: 10px !important; height: 10px !important; box-shadow: 0 0 6px rgba(239, 68, 68, 0.8); cursor: pointer; }
@@ -215,9 +218,18 @@
             justify-content: space-between;
             align-items: center;
             padding: 6px 0;
-            user-select: none;
+            -webkit-user-select: none; user-select: none;
             z-index: 20;
             flex-shrink: 0;
+            overflow-y: auto;
+            overflow-x: hidden;
+            scrollbar-width: none;
+        }
+        .activity-bar::-webkit-scrollbar { display: none; }
+        @media (max-height: 700px) {
+            .activity-bar { padding: 3px 0; }
+            .activity-bar-group { gap: 2px; }
+            .activity-btn { width: 32px; height: 28px; font-size: 13px; }
         }
         .activity-bar-group { display: flex; flex-direction: column; gap: 5px; align-items: center; width: 100%; }
         .activity-btn {
@@ -269,7 +281,7 @@
         .sidebar-view { display: flex; flex-direction: column; flex: 1; height: calc(100% - var(--tab-height)); overflow: hidden; }
         .sidebar-header { padding: 8px 10px; font-size: 11px; font-weight: 700; text-transform: uppercase; color: var(--text-muted); border-bottom: 1px solid var(--border-color); display: flex; justify-content: space-between; align-items: center; flex-shrink: 0; }
         .file-tree { flex: 1; overflow-y: auto; padding: 6px 0; font-size: 13px; }
-        .tree-item { padding: 4px 10px; cursor: pointer; display: flex; align-items: center; gap: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: none; border-left: 2px solid transparent; }
+        .tree-item { padding: 4px 10px; cursor: pointer; display: flex; align-items: center; gap: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; -webkit-user-select: none; user-select: none; border-left: 2px solid transparent; }
         .tree-item:hover { background: #1e1e24; }
         .tree-item.active { background: #164e63; color: #67e8f9; font-weight: 600; border-left-color: var(--accent-cyan); }
         .tree-folder { color: #facc15; }
@@ -288,7 +300,7 @@
         .search-highlight { background: #854d0e; color: #fef08a; padding: 0 2px; border-radius: 2px; font-weight: bold; }
 
         /* Git Source Control Sidebar UI */
-        .git-section-hdr { padding: 6px 10px; font-size: 10px; font-weight: 700; color: #a1a1aa; text-transform: uppercase; display: flex; justify-content: space-between; align-items: center; background: #141416; border-top: 1px solid #1f1f23; border-bottom: 1px solid #1f1f23; cursor: pointer; user-select: none; }
+        .git-section-hdr { padding: 6px 10px; font-size: 10px; font-weight: 700; color: #a1a1aa; text-transform: uppercase; display: flex; justify-content: space-between; align-items: center; background: #141416; border-top: 1px solid #1f1f23; border-bottom: 1px solid #1f1f23; cursor: pointer; -webkit-user-select: none; user-select: none; }
         .git-section-hdr:hover { background: #1a1a1e; }
         .git-item-row { padding: 4px 10px; font-size: 12px; display: flex; align-items: center; gap: 6px; cursor: pointer; border-bottom: 1px solid #18181b; }
         .git-item-row:hover { background: #1e1e24; }
@@ -316,6 +328,7 @@
             position: relative;
             overflow: hidden;
             min-width: 0;
+            max-width: 100%;
             min-height: 0;
         }
         .editor-tabs-bar {
@@ -330,7 +343,7 @@
             min-width: 0;
             flex-shrink: 0;
         }
-        .file-tab { background: #18181b; border: 1px solid #27272a; border-bottom: none; color: var(--text-muted); padding: 4px 10px; font-size: 12px; cursor: pointer; border-radius: 4px 4px 0 0; display: flex; align-items: center; gap: 6px; user-select: none; white-space: nowrap; }
+        .file-tab { background: #18181b; border: 1px solid #27272a; border-bottom: none; color: var(--text-muted); padding: 4px 10px; font-size: 12px; cursor: pointer; border-radius: 4px 4px 0 0; display: flex; align-items: center; gap: 6px; -webkit-user-select: none; user-select: none; white-space: nowrap; }
         .file-tab.active { background: var(--bg-editor); color: var(--text-main); font-weight: 600; border-top: 2px solid var(--accent-cyan); }
         .file-tab:hover { color: #fff; }
         .tab-close { font-size: 11px; margin-left: 4px; border-radius: 2px; padding: 1px 3px; color: #71717a; }
@@ -345,8 +358,12 @@
             padding: 0 6px;
             gap: 3px;
             overflow-x: auto;
+            overflow-y: hidden;
+            flex-wrap: nowrap;
+            scrollbar-width: none;
             white-space: nowrap;
             min-width: 0;
+            max-width: 100%;
             flex-shrink: 0;
         }
         .mode-btn { background: transparent; border: none; color: var(--text-muted); padding: 3px 8px; font-size: 11px; cursor: pointer; border-radius: 4px; display: flex; align-items: center; gap: 4px; white-space: nowrap; }
@@ -364,7 +381,7 @@
             gap: 6px;
             overflow-x: auto;
             white-space: nowrap;
-            user-select: none;
+            -webkit-user-select: none; user-select: none;
             min-width: 0;
             flex-shrink: 0;
         }
@@ -394,7 +411,7 @@
         /* Myers SES Diff Styling */
         .diff-banner { padding: 8px 10px; background: #18181b; border: 1px solid #27272a; border-radius: 6px; margin-bottom: 10px; font-size: 12px; color: #a1a1aa; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; }
         .diff-line { display: flex; white-space: pre-wrap; word-break: break-all; padding: 2px 4px; font-family: "JetBrains Mono", monospace; }
-        .diff-gutter-old, .diff-gutter-new { width: 36px; text-align: right; color: #52525b; user-select: none; padding-right: 8px; flex-shrink: 0; }
+        .diff-gutter-old, .diff-gutter-new { width: 36px; text-align: right; color: #52525b; -webkit-user-select: none; user-select: none; padding-right: 8px; flex-shrink: 0; }
         .diff-marker { width: 16px; text-align: center; font-weight: 700; flex-shrink: 0; }
         .diff-content { flex: 1; padding-left: 4px; }
         .diff-del { background: rgba(239, 68, 68, 0.12); color: #fca5a5; }
@@ -452,8 +469,21 @@
             overflow: hidden;
             transition: width 0.05s ease;
         }
-        .chat-header { height: var(--tab-height); padding: 0 10px; font-size: 12px; font-weight: 700; border-bottom: 1px solid var(--border-color); display: flex; align-items: center; justify-content: space-between; color: var(--accent-cyan); flex-shrink: 0; }
-        .chat-messages { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+        .chat-header { height: var(--tab-height); padding: 0 8px; font-size: 12px; font-weight: 700; border-bottom: 1px solid var(--border-color); display: flex; align-items: center; justify-content: space-between; gap: 6px; color: var(--accent-cyan); flex-shrink: 0; overflow: hidden; min-width: 0; }
+        .chat-header > div { min-width: 0; }
+        #model-badge { max-width: 112px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex-shrink: 1; display: inline-block; }
+        .chat-messages { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; -webkit-user-select: text; user-select: text; }
+        .problems-list, .terminal-output, .modal-list, .cockpit-log { -webkit-user-select: text; user-select: text; }
+        .editor-canvas-box { position: relative; overflow: hidden; contain: layout style; }
+        .editor-tabs-bar { scrollbar-width: thin; scrollbar-color: #3f3f46 transparent; }
+        .editor-tab { max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        @media (pointer: coarse) {
+            input, select, textarea { font-size: 16px !important; }
+        }
+        @media (max-width: 640px) {
+            .logo-title { font-size: 11px; }
+            #model-select { min-width: 82px; max-width: 118px; flex-shrink: 0; }
+        }
         .chat-bubble { padding: 8px 11px; border-radius: 8px; font-size: 12px; line-height: 1.4; word-break: break-word; }
         .chat-user { background: #1e293b; color: #e2e8f0; align-self: flex-end; max-width: 90%; }
         .chat-ai { background: #18181b; border: 1px solid #27272a; color: #f4f4f5; align-self: flex-start; max-width: 98%; }
@@ -558,7 +588,7 @@
             :root { --activity-width: 36px; }
             .mobile-hide { display: none !important; }
             header {
-                padding: 0 6px;
+                padding: env(safe-area-inset-top, 0px) 6px 0 6px;
                 gap: 4px;
             }
             .logo-box {
@@ -596,7 +626,9 @@
                 display: none !important;
             }
             .header-actions #model-select {
+                min-width: 84px !important;
                 max-width: 118px !important;
+                flex-shrink: 0;
                 font-size: 10px !important;
                 padding: 2px 4px !important;
             }
@@ -609,6 +641,11 @@
             .cockpit-kpi-grid { grid-template-columns: 1fr !important; }
             .cockpit-workbench-grid { grid-template-columns: 1fr !important; }
             .shortcuts-grid { grid-template-columns: 1fr !important; }
+        }
+        @media (max-width: 480px) {
+            .logo-title { display: none !important; }
+            .header-actions { justify-content: flex-start; padding-left: 2px; }
+            .header-actions #model-select { min-width: 78px !important; max-width: 108px !important; }
         }
         @media (max-height: 800px) {
             :root {
@@ -801,8 +838,8 @@
         .git-gutter-del { border-left: 3px solid #ef4444 !important; margin-left: 3px; }
 
         /* Phase 1: Split Editor Container */
-        .monaco-split-wrapper { display: flex; width: 100%; height: 100%; position: relative; }
-        .editor-pane-half { flex: 1; height: 100%; position: relative; }
+        .monaco-split-wrapper { display: flex; width: 100%; max-width: 100%; min-width: 0; height: 100%; position: relative; overflow: hidden; }
+        .editor-pane-half { flex: 1; min-width: 0; max-width: 100%; height: 100%; position: relative; overflow: hidden; }
 
         /* Phase 1: Mention Floating Dropdown */
         .mention-dropdown {
@@ -897,7 +934,7 @@
         .resizer-h:hover, .resizer-h.dragging { background: var(--accent-cyan); }
 
         /* Editor Breadcrumbs Bar */
-        .breadcrumbs-bar { height: 26px; background: #141416; border-bottom: 1px solid var(--border-color); display: flex; align-items: center; padding: 0 12px; font-size: 11px; color: var(--text-muted); gap: 6px; overflow-x: auto; white-space: nowrap; user-select: none; }
+        .breadcrumbs-bar { height: var(--crumb-height); background: #141416; border-bottom: 1px solid var(--border-color); display: flex; align-items: center; padding: 0 12px; font-size: 11px; color: var(--text-muted); gap: 6px; overflow-x: auto; white-space: nowrap; -webkit-user-select: none; user-select: none; }
         .crumb-item { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; transition: color 0.1s; }
         .crumb-item:hover { color: var(--text-main); }
         .crumb-sep { font-size: 9px; color: #52525b; }
@@ -907,7 +944,7 @@
         .crumb-action-btn:hover { color: #fff; background: #27272a; }
 
         /* Modern 24px Status Bar */
-        .status-bar { height: 24px; background: #09090b; border-top: 1px solid var(--border-color); display: flex; align-items: center; justify-content: space-between; padding: 0 10px; font-size: 11px; user-select: none; z-index: 30; color: #a1a1aa; flex-shrink: 0; white-space: nowrap; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+        .status-bar { min-height: var(--status-height); height: calc(var(--status-height) + env(safe-area-inset-bottom, 0px)); padding: 0 10px env(safe-area-inset-bottom, 0px) 10px; background: #09090b; border-top: 1px solid var(--border-color); display: flex; align-items: center; justify-content: space-between; font-size: 11px; -webkit-user-select: none; user-select: none; z-index: 30; color: #a1a1aa; flex-shrink: 0; white-space: nowrap; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
         .status-bar::-webkit-scrollbar { display: none; }
         .status-bar-left, .status-bar-right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
         .status-bar-item { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; padding: 2px 6px; border-radius: 3px; transition: all 0.1s; flex-shrink: 0; }
@@ -916,7 +953,7 @@
         .status-pill-zig:hover { background: #3b0764; color: #f3e8ff; }
 
         /* Toast Notification Stack */
-        #toast-container { position: fixed; bottom: 32px; right: 16px; z-index: 9999; display: flex; flex-direction: column; gap: 8px; pointer-events: none; max-width: 380px; }
+        #toast-container { position: fixed; top: calc(var(--header-height) + 40px); right: 14px; z-index: 100001; display: flex; flex-direction: column; gap: 6px; pointer-events: none; max-width: min(360px, calc(100vw - 24px)); }
         .toast-msg { pointer-events: auto; padding: 10px 14px; border-radius: 8px; background: #18181b; border: 1px solid #3f3f46; box-shadow: 0 10px 25px rgba(0,0,0,0.6); color: #f4f4f5; font-size: 12px; display: flex; align-items: center; gap: 10px; animation: toast-slide-in 0.2s cubic-bezier(0.16, 1, 0.3, 1); transition: opacity 0.2s, transform 0.2s; }
         @keyframes toast-slide-in { from { transform: translateX(100%); opacity: 0; } to { transform: translateX(0); opacity: 1; } }
         .toast-success { border-color: #059669; }
@@ -932,7 +969,7 @@
 
         /* Command Palette (Ctrl+Shift+P / F1) */
         .cmd-palette-overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.72); z-index: 1000; display: none; justify-content: center; align-items: flex-start; padding-top: 60px; }
-        .cmd-palette-box { width: 620px; max-height: 480px; background: #18181b; border: 1px solid #3f3f46; border-radius: 8px; box-shadow: 0 10px 30px rgba(0,0,0,0.75); display: flex; flex-direction: column; overflow: hidden; }
+        .cmd-palette-box { width: 620px; max-width: 94vw; max-height: 480px; background: #18181b; border: 1px solid #3f3f46; border-radius: 8px; box-shadow: 0 10px 30px rgba(0,0,0,0.75); display: flex; flex-direction: column; overflow: hidden; }
         .cmd-palette-input-wrap { display: flex; align-items: center; padding: 10px 14px; border-bottom: 1px solid #27272a; background: #141416; gap: 10px; }
         .cmd-palette-input { flex: 1; background: transparent; border: none; outline: none; color: #fff; font-size: 14px; font-family: inherit; }
         .cmd-palette-list { flex: 1; overflow-y: auto; padding: 6px 0; max-height: 380px; }
@@ -964,7 +1001,7 @@
         .agent-approval-header { display: flex; align-items: center; justify-content: space-between; font-size: 11px; font-weight: 700; color: #f59e0b; }
         .agent-approval-details { background: #0c0a09; border: 1px solid #292524; border-radius: 4px; padding: 6px 8px; font-family: "JetBrains Mono", monospace; font-size: 11px; color: #e7e5e4; max-height: 140px; overflow-y: auto; white-space: pre-wrap; }
         .agent-tool-card { background: #141416; border: 1px solid #27272a; border-radius: 6px; padding: 7px 10px; margin-top: 6px; font-size: 11px; }
-        .agent-tool-header { display: flex; align-items: center; justify-content: space-between; cursor: pointer; font-weight: 600; color: #38bdf8; user-select: none; }
+        .agent-tool-header { display: flex; align-items: center; justify-content: space-between; cursor: pointer; font-weight: 600; color: #38bdf8; -webkit-user-select: none; user-select: none; }
         .agent-tool-output { margin-top: 6px; padding: 6px 8px; background: #09090b; border: 1px solid #1f1f23; border-radius: 4px; font-family: "JetBrains Mono", monospace; font-size: 10px; color: #d4d4d8; white-space: pre-wrap; max-height: 200px; overflow-y: auto; }
 
         /* Phase 7B: Cursor-Style Live Streaming Ghost Diff */
@@ -975,7 +1012,7 @@
         .monaco-diff-gutter-deleted { background-color: #ef4444 !important; width: 4px !important; margin-left: 2px; }
 
         /* Phase 7C: Multi-Tab Persistent Terminals */
-        .term-session-tab { display: flex; align-items: center; gap: 5px; padding: 2px 8px; background: #18181b; border: 1px solid #27272a; border-radius: 4px; font-size: 11px; color: #a1a1aa; cursor: pointer; user-select: none; transition: all 0.15s ease; }
+        .term-session-tab { display: flex; align-items: center; gap: 5px; padding: 2px 8px; background: #18181b; border: 1px solid #27272a; border-radius: 4px; font-size: 11px; color: #a1a1aa; cursor: pointer; -webkit-user-select: none; user-select: none; transition: all 0.15s ease; }
         .term-session-tab:hover { background: #27272a; color: #fff; }
         .term-session-tab.active { background: #083344; border-color: #06b6d4; color: #22d3ee; font-weight: 600; }
         .term-session-close { font-size: 10px; color: #71717a; border-radius: 2px; padding: 0 3px; margin-left: 3px; cursor: pointer; }
@@ -1050,7 +1087,7 @@
     <div class="workspace-grid">
         <div id="mobile-drawer-backdrop" onclick="closeMobileDrawers()" aria-hidden="true"></div>
         <!-- Modern 48px Activity Bar -->
-        <div class="activity-bar" id="activity-bar" role="toolbar" aria-label="Workspace Activity Bar">
+        <div class="activity-bar" id="activity-bar" role="navigation" aria-label="Workspace Activity Bar">
             <div class="activity-bar-group">
                 <button type="button" class="activity-btn active" id="act-btn-files" aria-label="Explorer" onclick="handleActivityClick('files')" title="Explorer (Ctrl+Shift+E)">
                     <i class="fa fa-folder-tree"></i>
@@ -1358,7 +1395,7 @@
                 </div>
                 <div style="padding:6px 10px 0 10px; display:flex; align-items:center; gap:6px; font-size:10px; color:#94a3b8;">
                     <span>Target Node:</span>
-                    <select id="swarm-target-node-select" style="flex:1; background:#09090b; border:1px solid #3f3f46; color:#f4f4f5; padding:2px 6px; border-radius:4px; font-size:10px;">
+                    <select id="swarm-target-node-select" aria-label="Target Compute Node" style="flex:1; background:#09090b; border:1px solid #3f3f46; color:#f4f4f5; padding:2px 6px; border-radius:4px; font-size:10px;">
                         <option value="local">local (8GB host -j 1)</option>
                     </select>
                 </div>
@@ -1435,7 +1472,7 @@
                         <label style="font-size:10px; font-weight:700; color:#a1a1aa; text-transform:uppercase; display:block; margin-bottom:4px;">
                             Masterclass Scenario
                         </label>
-                        <select id="pwa-sim-scenario" style="width:100%; background:#18181b; color:#f4f4f5; border:1px solid #3f3f46; border-radius:4px; padding:6px 8px; font-size:11px;">
+                        <select id="pwa-sim-scenario" aria-label="PWA Simulation Scenario" style="width:100%; background:#18181b; color:#f4f4f5; border:1px solid #3f3f46; border-radius:4px; padding:6px 8px; font-size:11px;">
                             <option value="ch8_self_healing">CH 8: Closed-Loop Self-Healing & Dynatune Escalation</option>
                             <option value="ch8_chaos_injection">CH 8: Chaos Fault Injection & Auto-Repair</option>
                             <option value="ch8_dynatune_scaling">CH 8: Dynamic Dynatune Scaling & Thermal Governor</option>
@@ -1518,7 +1555,7 @@
                             <span id="ebpf-daemon-sync-badge" style="color:#94a3b8; font-size:10px;">local</span>
                         </div>
                         <label style="display:block; color:#a1a1aa; font-size:10px; margin-bottom:3px;">Enforcement Mode</label>
-                        <select id="ebpf-enforce-mode" style="width:100%; background:#09090b; border:1px solid #3f3f46; color:#f4f4f5; padding:4px 6px; border-radius:4px; font-size:11px; margin-bottom:6px;">
+                        <select id="ebpf-enforce-mode" aria-label="eBPF Enforcement Mode" style="width:100%; background:#09090b; border:1px solid #3f3f46; color:#f4f4f5; padding:4px 6px; border-radius:4px; font-size:11px; margin-bottom:6px;">
                             <option value="EnforceEperm">Enforce EPERM (Recommended)</option>
                             <option value="EnforceKill">Enforce SIGKILL</option>
                             <option value="Audit">Audit Log Only</option>
@@ -1648,7 +1685,7 @@
         <div class="resizer-v" id="resizer-sidebar" title="Drag to resize sidebar"></div>
 
         <!-- Central Editor Area -->
-        <div class="editor-container" id="editor-container">
+        <div class="editor-container" id="editor-container" role="main">
             <!-- Multi-Tab Bar -->
             <div class="editor-tabs-bar" id="editor-tabs-bar"></div>
             
@@ -2135,20 +2172,6 @@
                         <div id="ff-bridge-result" style="margin-top:6px; font-size:11px; font-family:monospace; color:#cbd5e1;">Click Refresh or Ping Bridge to check live Firefox bridge status.</div>
                     </div>
 
-                    <div id="hitl-approval-modal" style="display:none; position:fixed; inset:0; background:rgba(2,6,23,0.78); z-index:9999; align-items:center; justify-content:center;">
-                        <div style="background:#0f172a; border:1px solid #334155; border-radius:8px; padding:16px; width:min(520px, 92vw); font-family:monospace; font-size:12px; color:#e2e8f0;">
-                            <div style="font-weight:700; margin-bottom:8px; color:#fbbf24;">Cryptographic HITL Approval Required</div>
-                            <div id="hitl-modal-action" style="margin-bottom:6px;">Action: --</div>
-                            <div id="hitl-modal-challenge" style="margin-bottom:6px; word-break:break-all; color:#94a3b8; font-size:11px;">Payload: --</div>
-                            <input id="hitl-modal-signature" type="text" class="settings-input" style="width:100%; margin-bottom:10px;" placeholder="Enter 64-hex BLAKE3 operator signature">
-                            <div style="display:flex; gap:8px; justify-content:flex-end;">
-                                <button type="button" class="btn btn-sm" onclick="closeHitlApprovalModal()">Cancel</button>
-                                <button type="button" class="btn btn-sm btn-primary" onclick="submitHitlApproval()">Verify &amp; Approve</button>
-                            </div>
-                            <div id="hitl-modal-status" style="margin-top:6px; font-size:11px; color:#94a3b8;"></div>
-                        </div>
-                    </div>
-
                     <div class="cockpit-card">
                         <div class="cockpit-card-title"><span>Control Acknowledgments &amp; Autonomous Thought Chain</span></div>
                         <div id="cockpit-ack-log" class="cockpit-log">Awaiting telemetry stream on /ws/telemetry...</div>
@@ -2246,7 +2269,7 @@
             <div class="chat-header">
                 <div style="display:flex; align-items:center; gap:6px;">
                     <i class="fa fa-wand-magic-sparkles"></i>
-                    <select id="chat-session-select" onchange="handleSelectChatSession(this.value)" style="background:#18181b; border:1px solid #3f3f46; color:#38bdf8; font-size:11px; padding:2px 6px; border-radius:4px; max-width:130px; text-overflow:ellipsis;" title="Select Conversation Thread">
+                    <select id="chat-session-select" aria-label="Select Conversation Thread" onchange="handleSelectChatSession(this.value)" style="background:#18181b; border:1px solid #3f3f46; color:#38bdf8; font-size:11px; padding:2px 6px; border-radius:4px; max-width:130px; text-overflow:ellipsis;" title="Select Conversation Thread">
                         <option value="">(Loading...)</option>
                     </select>
                 </div>
@@ -2273,7 +2296,7 @@
                         <span>Auto-Approve</span>
                     </label>
                 </div>
-                <textarea class="chat-textarea" id="chat-input" placeholder="Ask Copilot or instruct Agent (e.g. 'Audit and fix cargo warnings in agent_loop')..."></textarea>
+                <textarea class="chat-textarea" id="chat-input" aria-label="Ask Copilot or instruct Agent" placeholder="Ask Copilot or instruct Agent (e.g. 'Audit and fix cargo warnings in agent_loop')..."></textarea>
                 <div style="display:flex; justify-content:space-between; align-items:center;">
                     <button class="btn" style="font-size:11px;" onclick="openSearchModal()"><i class="fa fa-at"></i> Codebase</button>
                     <button class="btn btn-primary" onclick="sendPrompt()"><i class="fa fa-paper-plane"></i> Send Query</button>
@@ -2328,7 +2351,7 @@
     </footer>
 
     <!-- Codebase Search Modal -->
-    <div class="modal-overlay" id="search-modal" onclick="closeSearchModal(event)">
+    <div class="modal-overlay" id="search-modal" role="dialog" aria-modal="true" aria-label="Search Codebase" onclick="closeSearchModal(event)">
         <div class="modal-content" onclick="event.stopPropagation()">
             <div class="modal-header">
                 <span><i class="fa fa-magnifying-glass"></i> Search @Codebase (Symbols & Content)</span>
@@ -2345,7 +2368,7 @@
     <div id="mention-dropdown" class="mention-dropdown"></div>
 
     <!-- AST Symbols Outline Modal -->
-    <div class="modal-overlay" id="symbols-modal" onclick="closeSymbolsModal(event)">
+    <div class="modal-overlay" id="symbols-modal" role="dialog" aria-modal="true" aria-label="Jump to Symbol" onclick="closeSymbolsModal(event)">
         <div class="modal-content" onclick="event.stopPropagation()">
             <div class="modal-header">
                 <span><i class="fa fa-code-branch"></i> Workspace AST Symbol Outline (@Symbols)</span>
@@ -2359,7 +2382,7 @@
     </div>
 
     <!-- MCP Tool Caller Modal -->
-    <div class="modal-overlay" id="mcp-modal" onclick="closeMcpModal(event)">
+    <div class="modal-overlay" id="mcp-modal" role="dialog" aria-modal="true" aria-label="MCP Tools" onclick="closeMcpModal(event)">
         <div class="modal-content" onclick="event.stopPropagation()">
             <div class="modal-header">
                 <span><i class="fa fa-plug"></i> Native MCP (Model Context Protocol) Runner</span>
@@ -2385,7 +2408,7 @@
     </div>
 
     <!-- Command Palette Spotlight Modal (Ctrl+Shift+P / F1) -->
-    <div class="cmd-palette-overlay" id="cmd-palette-modal" onclick="closeCommandPalette(event)">
+    <div class="cmd-palette-overlay" id="cmd-palette-modal" role="dialog" aria-modal="true" aria-label="Command Palette" onclick="closeCommandPalette(event)">
         <div class="cmd-palette-box" onclick="event.stopPropagation()">
             <div class="cmd-palette-input-wrap">
                 <i class="fa fa-greater-than" style="color:#06b6d4; font-size:12px; font-weight:700;"></i>
@@ -2397,7 +2420,7 @@
     </div>
 
     <!-- Keyboard Shortcuts Cheatsheet Modal (?) -->
-    <div class="modal-overlay" id="shortcuts-modal" onclick="closeShortcutsModal(event)">
+    <div class="modal-overlay" id="shortcuts-modal" role="dialog" aria-modal="true" aria-label="Keyboard Shortcuts" onclick="closeShortcutsModal(event)">
         <div class="modal-content" style="width: min(680px, 94vw);" onclick="event.stopPropagation()">
             <div class="modal-header">
                 <span><i class="fa fa-keyboard"></i> Hagibis Keyboard Shortcuts Cheatsheet</span>
@@ -2436,8 +2459,23 @@
         </div>
     </div>
 
+    <!-- Cryptographic HITL Approval Modal (top-level so it renders from any view) -->
+    <div id="hitl-approval-modal" role="dialog" aria-modal="true" aria-label="Cryptographic HITL Approval" onclick="if (event.target === this) closeHitlApprovalModal();" style="display:none; position:fixed; inset:0; background:rgba(2,6,23,0.78); z-index:10000; align-items:center; justify-content:center;">
+        <div style="background:#0f172a; border:1px solid #334155; border-radius:8px; padding:16px; width:min(520px, 92vw); font-family:monospace; font-size:12px; color:#e2e8f0;">
+            <div style="font-weight:700; margin-bottom:8px; color:#fbbf24;">Cryptographic HITL Approval Required</div>
+            <div id="hitl-modal-action" style="margin-bottom:6px;">Action: --</div>
+            <div id="hitl-modal-challenge" style="margin-bottom:6px; word-break:break-all; color:#94a3b8; font-size:11px;">Payload: --</div>
+            <input id="hitl-modal-signature" type="text" class="settings-input" style="width:100%; margin-bottom:10px;" placeholder="Enter 64-hex BLAKE3 operator signature">
+            <div style="display:flex; gap:8px; justify-content:flex-end;">
+                <button type="button" class="btn btn-sm" onclick="closeHitlApprovalModal()">Cancel</button>
+                <button type="button" class="btn btn-sm btn-primary" onclick="submitHitlApproval()">Verify &amp; Approve</button>
+            </div>
+            <div id="hitl-modal-status" style="margin-top:6px; font-size:11px; color:#94a3b8;"></div>
+        </div>
+    </div>
+
     <!-- Remote Auth Security Gatekeeper Modal -->
-    <div class="modal-overlay" id="auth-modal" style="display:none; z-index:99999;">
+    <div class="modal-overlay" id="auth-modal" role="dialog" aria-modal="true" aria-label="Authentication Required" style="display:none; z-index:99999;">
         <div class="modal-content" style="max-width:440px; border-color:#0284c7; background:#0f172a; box-shadow:0 0 40px rgba(2,132,199,0.3);" onclick="event.stopPropagation()">
             <div class="modal-header">
                 <div style="display:flex; align-items:center; gap:8px;">
@@ -2458,7 +2496,7 @@
     </div>
 
     <!-- Phase 6C: Visual Cloud LLM & API Key Settings Manager Modal -->
-    <div class="modal-overlay" id="settings-modal" onclick="closeSettingsModal(event)">
+    <div class="modal-overlay" id="settings-modal" role="dialog" aria-modal="true" aria-label="Settings" onclick="closeSettingsModal(event)">
         <div class="modal-content" style="width: min(720px, 94vw); max-height: 86vh;" onclick="event.stopPropagation()">
             <div class="modal-header">
                 <span><i class="fa fa-gear" style="color:#06b6d4;"></i> LLM & Cloud API Settings</span>
@@ -2877,7 +2915,7 @@
     </div>
 
     <!-- Phase 7D: Git Branch Manager Modal -->
-    <div class="modal-overlay" id="git-branch-modal" onclick="closeBranchManagerModal(event)">
+    <div class="modal-overlay" id="git-branch-modal" role="dialog" aria-modal="true" aria-label="Git Branch Manager" onclick="closeBranchManagerModal(event)">
         <div class="modal-content" onclick="event.stopPropagation()" style="width: min(520px, 94vw);">
             <div class="modal-header">
                 <span><i class="fa fa-code-branch" style="color:#06b6d4;"></i> Git Branch Switcher & Creator</span>
@@ -2894,7 +2932,7 @@
     </div>
 
     <!-- Phase 8C: Git History DAG Graph Modal -->
-    <div class="modal-overlay" id="git-history-modal" onclick="closeGitHistoryModal(event)">
+    <div class="modal-overlay" id="git-history-modal" role="dialog" aria-modal="true" aria-label="Git Commit History" onclick="closeGitHistoryModal(event)">
         <div class="modal-content" onclick="event.stopPropagation()" style="width: min(850px, 95vw); max-height: 85vh;">
             <div class="modal-header">
                 <div style="display:flex; align-items:center; gap:8px;">
@@ -2913,7 +2951,7 @@
     </div>
 
     <!-- Phase 8C: Git Stash Manager Modal -->
-    <div class="modal-overlay" id="git-stash-modal" onclick="closeGitStashModal(event)">
+    <div class="modal-overlay" id="git-stash-modal" role="dialog" aria-modal="true" aria-label="Git Stash Manager" onclick="closeGitStashModal(event)">
         <div class="modal-content" onclick="event.stopPropagation()" style="width: min(560px, 94vw);">
             <div class="modal-header">
                 <div style="display:flex; align-items:center; gap:8px;">
@@ -2979,6 +3017,9 @@
                     <span style="flex:1;">${escapeHtml(String(msg))}</span>
                     <i class="fa-solid fa-xmark toast-close" onclick="if (this.parentElement.remove) this.parentElement.remove(); else if (this.parentElement.parentElement) this.parentElement.parentElement.removeChild(this.parentElement);"></i>
                 `;
+                while (container.children.length >= 3) {
+                    container.removeChild(container.firstElementChild);
+                }
                 container.appendChild(t);
                 setTimeout(() => {
                     t.style.opacity = '0';
@@ -3254,12 +3295,15 @@
             }
         }
 
+        let workspaceRootLabel = 'workspace';
+
         function updateBreadcrumbs(filePath) {
             const bar = document.getElementById('breadcrumbs-bar');
             if (!bar) return;
+            const rootText = escapeHtml(workspaceRootLabel || 'workspace');
             if (!filePath) {
                 bar.innerHTML = `
-                    <span class="crumb-item" onclick="loadWorkspace()"><i class="fa-solid fa-cube"></i> hagibis</span>
+                    <span class="crumb-item" onclick="loadWorkspace()"><i class="fa-solid fa-cube"></i> ${rootText}</span>
                     <i class="fa-solid fa-chevron-right crumb-sep"></i>
                     <span class="crumb-item crumb-file"><i class="fa-brands fa-rust"></i> Select a file...</span>
                 `;
@@ -3276,7 +3320,7 @@
             else if (ext === 'md') icon = 'fa-markdown fa-brands';
             else if (ext === 'toml') icon = 'fa-gear';
 
-            let crumbsHtml = `<span class="crumb-item" onclick="loadWorkspace()"><i class="fa-solid fa-cube"></i> hagibis</span>`;
+            let crumbsHtml = `<span class="crumb-item" onclick="loadWorkspace()"><i class="fa-solid fa-cube"></i> ${rootText}</span>`;
             parts.forEach(p => {
                 if (!p || p === '.') return;
                 crumbsHtml += ` <i class="fa-solid fa-chevron-right crumb-sep"></i> <span class="crumb-item">${escapeHtml(p)}</span>`;
@@ -3297,8 +3341,16 @@
 
         function copyCurrentPath() {
             if (activeTabIdx >= 0 && openTabs[activeTabIdx]) {
-                navigator.clipboard.writeText(openTabs[activeTabIdx].path);
-                toast.success(`Copied path: ${openTabs[activeTabIdx].path}`);
+                const p = openTabs[activeTabIdx].path;
+                if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                    navigator.clipboard.writeText(p).then(() => {
+                        toast.success(`Copied path: ${p}`);
+                    }).catch(() => {
+                        toast.info(`Path: ${p}`);
+                    });
+                } else {
+                    toast.info(`Path: ${p}`);
+                }
             } else {
                 toast.info('No active file open to copy path.');
             }
@@ -3352,8 +3404,13 @@
         let activeSidebarTab = 'files';
 
         function handleAppResize() {
-            if (editorInstance) editorInstance.layout();
-            if (editorInstanceSplit) editorInstanceSplit.layout();
+            const relayout = () => {
+                if (editorInstance && typeof editorInstance.layout === 'function') editorInstance.layout();
+                if (editorInstanceSplit && typeof editorInstanceSplit.layout === 'function') editorInstanceSplit.layout();
+            };
+            relayout();
+            if (typeof requestAnimationFrame === 'function') requestAnimationFrame(relayout);
+            setTimeout(relayout, 120);
             fitAllTerminals();
         }
 
@@ -3549,6 +3606,17 @@
                     syncMobileDrawerBackdrop();
                 } else {
                     if (activeSidebarTab === tab && sidebar.style.display !== 'none') {
+                        const cockpitEl = document.getElementById('cockpit-container');
+                        const inCockpit = cockpitEl && getComputedStyle(cockpitEl).display !== 'none';
+                        if (inCockpit && tab === 'files') {
+                            sidebar.style.display = 'flex';
+                            if (resizer) resizer.style.display = 'block';
+                            activeSidebarTab = tab;
+                            switchSidebarTab(tab);
+                            const filesBtn = document.getElementById('act-btn-files');
+                            if (filesBtn) filesBtn.classList.add('active');
+                            return;
+                        }
                         sidebar.style.display = 'none';
                         if (resizer) resizer.style.display = 'none';
                         document.querySelectorAll('.activity-btn').forEach(b => b.classList.remove('active'));
@@ -3581,6 +3649,7 @@
                 'compute_diff': ['/api/diff', 'POST', args],
                 'commit_tab_overlay': ['/api/tab_commit', 'POST', args],
                 'ask_copilot': ['/api/chat', 'POST', args],
+                'get_workspace_status': ['/api/status', 'GET'],
                 'get_diagnostics': ['/api/status', 'GET'],
                 'search_codebase': ['/api/search', 'POST', args],
                 'execute_terminal_command': ['/api/terminal', 'POST', args],
@@ -4107,7 +4176,9 @@
                     if (openTabs.length > 0) {
                         renderTabs();
                         const idx = (session.active_tab_idx >= 0 && session.active_tab_idx < openTabs.length) ? session.active_tab_idx : 0;
-                        switchTab(idx);
+                        const keepCockpit = (window.location.pathname || '').replace(/\/+$/, '') === '/cockpit'
+                            || (new URLSearchParams(window.location.search).get('action') || '').trim().toLowerCase() === 'cockpit';
+                        switchTab(idx, { preserveView: keepCockpit });
                     }
                 }
                 const restoredSel = document.getElementById('model-select');
@@ -4334,13 +4405,15 @@
             });
         }
 
-        function switchTab(idx) {
+        function switchTab(idx, opts = {}) {
             if (idx < 0 || idx >= openTabs.length) return;
             activeTabIdx = idx;
             const tab = openTabs[idx];
             setEditorContent(tab.content, tab.lang);
             renderTabs();
-            switchView('editor');
+            if (!opts || !opts.preserveView) {
+                switchView('editor');
+            }
             updateBreadcrumbs(tab.path);
             updateGitGutter(tab.path);
             refreshDiagnosticsForFile(tab.path);
@@ -4624,7 +4697,7 @@
                 } else if (e.key === 'Escape' && speculativeContent) {
                     discardOverlay();
                 } else if (e.key === 'Escape') {
-                    ['shortcuts-modal', 'settings-modal', 'git-branch-modal', 'git-history-modal', 'git-stash-modal', 'search-modal', 'symbols-modal', 'mcp-modal'].forEach(mid => {
+                    ['cmd-palette-modal', 'hitl-approval-modal', 'shortcuts-modal', 'settings-modal', 'git-branch-modal', 'git-history-modal', 'git-stash-modal', 'search-modal', 'symbols-modal', 'mcp-modal'].forEach(mid => {
                         const el = document.getElementById(mid);
                         if (el && getComputedStyle(el).display !== 'none') {
                             el.style.display = 'none';
@@ -7026,8 +7099,8 @@
                     const res = await apiInvoke('semantic_search', { query, limit: 20 });
                     summary.style.display = 'block';
                     const hits = Array.isArray(res) ? res : (res && Array.isArray(res.results) ? res.results : []);
-                    const indexedCount = Array.isArray(res) ? hits.length : (res?.indexed_files || 0);
-                    summary.innerHTML = `<span><strong>${hits.length}</strong> semantic matches (Indexed: <strong>${indexedCount}</strong> chunks)</span>`;
+                    const indexedCount = Number(Array.isArray(res) ? hits.length : (res?.indexed_files || 0));
+                    summary.innerHTML = `<span><strong>${Number(hits.length)}</strong> semantic matches (Indexed: <strong>${indexedCount}</strong> chunks)</span>`;
                     if (hits.length === 0) {
                         container.innerHTML = '<div style="padding:14px; color:#71717a; text-align:center; font-size:12px;">No semantic matches found</div>';
                         return;
@@ -7432,6 +7505,19 @@
         // Workspace Tree Explorer
         async function loadWorkspace() {
             try {
+                const statusData = await apiInvoke('get_workspace_status').catch(() => null);
+                if (statusData) {
+                    const nameFromApi = statusData.workspace_name ? String(statusData.workspace_name).trim() : '';
+                    let base = nameFromApi;
+                    if (!base && statusData.workspace_root) {
+                        const parts = String(statusData.workspace_root).replace(/\/+$/, '').split('/');
+                        base = parts[parts.length - 1];
+                    }
+                    if (base) {
+                        workspaceRootLabel = base;
+                        updateBreadcrumbs(activeTabIdx >= 0 && openTabs[activeTabIdx] ? openTabs[activeTabIdx].path : null);
+                    }
+                }
                 const nodes = await apiInvoke('get_workspace_tree');
                 const container = document.getElementById('tree-root');
                 container.innerHTML = '';
@@ -7762,7 +7848,7 @@
                         const lStart = d.line_start ?? d.primary_line_start ?? 1;
                         const cStart = d.column_start ?? d.primary_col_start ?? 1;
                         html += `
-                        <div class="problem-item" onclick="jumpToDiagnostic(${lStart}, ${cStart})">
+                        <div class="problem-item" onclick="jumpToDiagnostic(${Number(lStart) || 1}, ${Number(cStart) || 1})">
                             <div style="display:flex; align-items:flex-start; gap:8px;">
                                 <i class="fa ${icon} ${colorClass}" style="margin-top:2px;"></i>
                                 <div>
@@ -8657,13 +8743,8 @@
                     sessionStorage.setItem('hgb_token', token);
                     toast.success('Authentication verified! Session authorized.');
                     closeAuthModal();
-                    loadWorkspace();
-                    loadDiagnostics();
-                    loadCloudSettingsIntoUi().then(() => loadAvailableModels().then(restoreWorkspaceSession));
-                    initChatSessions();
-                    refreshGitStatus();
-                    refreshZigTelemetry();
-                    initFsWatcher();
+                    bootAuthenticatedWorkspace();
+                    applyInitialUrlAction();
                 } else {
                     toast.error('Invalid security token: ' + (data.error || 'Access denied'));
                 }
@@ -9533,7 +9614,7 @@
                     const iframe = document.getElementById('live-preview-iframe');
                     if (iframe && (!iframe.src || iframe.src === 'about:blank' || iframe.src.startsWith(window.location.origin))) {
                         iframe.src = 'about:blank';
-                        iframe.srcdoc = '<!doctype html><body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0e0e11;color:#a1a1aa;font-family:system-ui,sans-serif;text-align:center;padding:24px;"><div><h3 style="color:#f4f4f5;margin:0 0 8px;">No external dev server detected</h3><p style="margin:0;font-size:13px;">Start your app on e.g. <code>:3000</code>, <code>:5173</code>, or <code>:8080</code> and click <strong>Auto-Detect</strong>.<br><span style="opacity:.7;">(The IDE port itself is excluded to preserve clickjacking protection.)</span></p></div></body>';
+                        iframe.srcdoc = '<!doctype html><body style="margin:0;min-height:100dvh;display:flex;align-items:center;justify-content:center;background:#0e0e11;color:#a1a1aa;font-family:system-ui,sans-serif;text-align:center;padding:24px;"><div><h3 style="color:#f4f4f5;margin:0 0 8px;">No external dev server detected</h3><p style="margin:0;font-size:13px;">Start your app on e.g. <code>:3000</code>, <code>:5173</code>, or <code>:8080</code> and click <strong>Auto-Detect</strong>.<br><span style="opacity:.7;">(The IDE port itself is excluded to preserve clickjacking protection.)</span></p></div></body>';
                     }
                     if (badge) {
                         badge.innerHTML = `<span class="badge" style="background:#27272a; color:#a1a1aa; font-size:10px; cursor:pointer;" onclick="detectAndInitLivePreview()" title="Click to rescan dev ports"><i class="fa fa-rotate-right"></i> No dev server</span>`;
@@ -9822,8 +9903,19 @@
                     try {
                         const wasmUrl = '/hgb_kernel.wasm';
                         const importObject = {
+                            wasi_ephemeral_nn: {
+                                load: () => 1,
+                                init_execution_context: () => 1,
+                                set_input: () => 1,
+                                compute: () => 1,
+                                get_output: () => 1
+                            },
                             env: {
-                                memory: new WebAssembly.Memory({ initial: 16, maximum: 256 })
+                                memory: new WebAssembly.Memory({ initial: 16, maximum: 256 }),
+                                hgb_cap_fs_read: () => -1,
+                                hgb_cap_fs_write: () => -1,
+                                hgb_cap_net_connect: () => -1,
+                                hgb_cap_env_get: () => -1
                             }
                         };
 
@@ -10595,11 +10687,14 @@ sim_out = execute_scenario(scenario_name)
             if (delBadge) delBadge.textContent = `${hp.deleted_mojo_libs_count || 0} Deleted`;
 
             const ebpfMode = document.getElementById('cockpit-ebpf-mode-badge');
-            if (ebpfMode) ebpfMode.textContent = es.enforce_mode || 'EnforceEperm';
+            if (ebpfMode) {
+                const rawMode = String(es.enforce_mode || 'EnforceEperm');
+                ebpfMode.textContent = rawMode.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^ENFORCEEPERM$/i, 'ENFORCE EPERM');
+            }
             const ebpfVal = document.getElementById('cockpit-ebpf-val');
-            if (ebpfVal) ebpfVal.textContent = `${es.total_checks || 0} Checks / ${es.kill_hits || 0} Kills`;
+            if (ebpfVal) ebpfVal.textContent = `${Number(es.total_checks || 0)} Checks / ${Number(es.kill_hits || 0)} Kills`;
             const ebpfSub = document.getElementById('cockpit-ebpf-sub');
-            if (ebpfSub) ebpfSub.innerHTML = `IMDS Blocks: ${es.connect4_imds_blocks || 0} | 100ms Preempt: ${es.homeostatic_100ms_preemptions || 0} | <a href="#" onclick="triggerRollback(); return false;" style="color:#fca5a5;">Rollback Latest</a>`;
+            if (ebpfSub) ebpfSub.innerHTML = `IMDS Blocks: ${Number(es.connect4_imds_blocks || 0)} | 100ms Preempt: ${Number(es.homeostatic_100ms_preemptions || 0)} | <a href="#" onclick="triggerRollback(); return false;" style="color:#fca5a5;">Rollback Latest</a>`;
             const hystProb = document.getElementById('cockpit-hyst-prob-val');
             if (hystProb) hystProb.textContent = `${((ph.online_fail_prob || 0) * 100).toFixed(1)}% / ${((ph.online_spike_prob || 0) * 100).toFixed(1)}%`;
             const hystSub = document.getElementById('cockpit-hyst-sub');
@@ -11599,7 +11694,8 @@ sim_out = execute_scenario(scenario_name)
                 headers['x-hgb-token'] = token;
             }
             try {
-                const res = await fetch('/api/agent/stream', {
+                const streamApiBase = (window.location.protocol === 'file:' || !window.location.host) ? 'http://127.0.0.1:4173' : '';
+                const res = await fetch(`${streamApiBase}/api/agent/stream`, {
                     method: 'POST',
                     headers,
                     body: JSON.stringify({ goal, active_file: activeFile }),
@@ -11987,7 +12083,12 @@ sim_out = execute_scenario(scenario_name)
 
         function applyInitialUrlAction() {
             const action = (new URLSearchParams(window.location.search).get('action') || '').trim().toLowerCase();
-            if (!action) return;
+            if (!action) {
+                if ((window.location.pathname || '').replace(/\/+$/, '') === '/cockpit') {
+                    switchView('cockpit');
+                }
+                return;
+            }
             if (action === 'terminal') {
                 const drawer = document.getElementById('terminal-drawer');
                 if (!drawer || drawer.style.display !== 'flex') toggleTerminal();
@@ -12020,22 +12121,54 @@ sim_out = execute_scenario(scenario_name)
             }
         }
 
-        // Initialize Everything
+        // Initialize Everything (gate protected fetches & WebSockets behind auth check to eliminate pre-auth 401/WS storm)
+        let _hgbBooted = false;
+        let _hgbHomeostasisTimer = null;
+        function bootAuthenticatedWorkspace() {
+            if (_hgbBooted) return;
+            _hgbBooted = true;
+            loadWorkspace();
+            loadDiagnostics();
+            loadCloudSettingsIntoUi().then(() => loadAvailableModels().then(restoreWorkspaceSession));
+            initChatSessions();
+            refreshGitStatus();
+            refreshZigTelemetry();
+            initPtyTerminal();
+            initFsWatcher();
+            if (typeof refreshBrowserBridgeStatus === 'function') {
+                refreshBrowserBridgeStatus();
+            }
+            if (typeof refreshHomeostasisAndDump === 'function') {
+                refreshHomeostasisAndDump(false);
+                if (!_hgbHomeostasisTimer) {
+                    _hgbHomeostasisTimer = setInterval(() => {
+                        if (!document.hidden) refreshHomeostasisAndDump(false);
+                    }, 15000);
+                }
+            }
+        }
         consumeAndCleanUrlToken();
         initEditor();
         initResizers();
         initLaptopResponsiveness();
         initAccessibilityAndDrawers();
-        loadWorkspace();
-        loadDiagnostics();
-        loadCloudSettingsIntoUi().then(() => loadAvailableModels().then(restoreWorkspaceSession));
         initMentionSystem();
-        initChatSessions();
-        refreshGitStatus();
-        refreshZigTelemetry();
         updateBreadcrumbs(null);
-        initPtyTerminal();
-        initFsWatcher();
+        (async () => {
+            const apiBase = (window.location.protocol === 'file:' || !window.location.host) ? 'http://127.0.0.1:4173' : '';
+            try {
+                const r = await fetch(`${apiBase}/api/health`, { cache: 'no-store' });
+                if (r.ok) {
+                    const h = await r.json();
+                    if (h.auth_required && !getAuthToken()) {
+                        openAuthModal();
+                        return;
+                    }
+                }
+            } catch (_) {}
+            bootAuthenticatedWorkspace();
+            applyInitialUrlAction();
+        })();
         // Defer discoverTests() to avoid heavy `cargo test -- --list` on 2-core startup; auto-triggers on Tests tab open.
         const chatInputEl = document.getElementById('chat-input');
         if (chatInputEl) {
@@ -12215,13 +12348,19 @@ sim_out = execute_scenario(scenario_name)
             try {
                 const capData = await apiInvoke('cognitive_capabilities', {});
                 const caps = Array.isArray(capData.capabilities) ? capData.capabilities : [];
-                container.innerHTML = caps.map((c) => {
+                container.textContent = '';
+                caps.forEach((c) => {
                     const mode = String(c.mode || 'SIMULATED_FALLBACK');
                     const color = mode === 'REAL_KERNEL' ? '#4ade80' : mode === 'REAL_LOCAL' ? '#38bdf8' : mode === 'REMOTE_MESH' ? '#c084fc' : '#fbbf24';
-                    const safeName = String(c.subsystem || '').replace(/[<>&"']/g, '');
-                    const safeEv = String(c.evidence || '').replace(/[<>&"']/g, '');
-                    return `<span title="${safeEv}" style="border:1px solid ${color}; color:${color}; border-radius:4px; padding:1px 6px;">${safeName}: ${mode}</span>`;
-                }).join('');
+                    const span = document.createElement('span');
+                    span.setAttribute('title', String(c.evidence || ''));
+                    span.style.border = `1px solid ${color}`;
+                    span.style.color = color;
+                    span.style.borderRadius = '4px';
+                    span.style.padding = '1px 6px';
+                    span.textContent = `${String(c.subsystem || '')}: ${mode}`;
+                    container.appendChild(span);
+                });
             } catch (_e) {
                 // offline
             }
@@ -12433,20 +12572,10 @@ sim_out = execute_scenario(scenario_name)
         }
 
         pollServerHealth();
-        if (typeof refreshBrowserBridgeStatus === 'function') {
-            refreshBrowserBridgeStatus();
-        }
         setInterval(() => {
             if (!document.hidden) pollServerHealth();
         }, 20000);
-        if (typeof refreshHomeostasisAndDump === 'function') {
-            refreshHomeostasisAndDump(false);
-            setInterval(() => {
-                if (!document.hidden) refreshHomeostasisAndDump(false);
-            }, 15000);
-        }
         initServiceWorker();
-        applyInitialUrlAction();
         window.HgbWasmKernel.init();
     </script>
 </body>

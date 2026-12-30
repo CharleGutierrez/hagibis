@@ -6,7 +6,22 @@ const PROTOCOL_VERSION = "hgb-ff-mv3-v1";
 const MAX_PENDING_EVENTS = 128;
 const MAX_UI_EVENTS = 60;
 const SETTINGS_STORAGE_KEY = "hagibis_bridge_settings_v1";
+const IDE_TOKEN_STORAGE_KEY = "hagibis_bridge_ide_token_v1";
+const ALLOWED_CONTENT_EVENTS = new Set([
+  "dom_mutation",
+  "ws_frame",
+  "layout_thrash",
+  "ajax_activity",
+  "console",
+  "runtime_error",
+  "element_picked",
+  "hmr_reloaded",
+  "web_vitals",
+  "macro_step",
+]);
 const AI_CHAT_STORAGE_KEY = "hagibis_ai_chat_v1";
+const DEV_SNAPSHOTS_STORAGE_KEY = "hagibis_dev_snapshots_v1";
+const MAX_DEV_SNAPSHOTS = 12;
 const MAX_AI_HISTORY = 12;
 const MAX_AI_CONTEXT_CHARS = 2200;
 const MAX_AI_ANSWER_CHARS = 32768;
@@ -23,6 +38,8 @@ const ALLOWED_AGENT_STEP_KINDS = new Set([
 const DEFAULT_SETTINGS = {
   modelUrl: "http://127.0.0.1:11434",
   selectedModel: "qwen2.5-coder:1.5b",
+  aiBackend: "ollama",
+  autoRamGuard: false,
   cockpitUrl: "http://127.0.0.1:8998/cockpit",
   ideUrl: "http://127.0.0.1:4173",
   ideToken: "",
@@ -125,6 +142,7 @@ async function readOllamaChatBody(resp, onProgress, partialOut, prefixText = "")
         bridgeState.aiStream.text = combined.slice(0, MAX_AI_ANSWER_CHARS);
         bridgeState.aiStream.chars = combined.length;
         bridgeState.aiStream.thinking_chars = thinkingChars;
+        broadcastAiStreamThrottled();
       }
       if (typeof onProgress === "function") onProgress();
     };
@@ -239,6 +257,7 @@ function recordFailedRequest(entry) {
   if (bridgeState.failedRequests.length > MAX_FAILED_REQUESTS) {
     bridgeState.failedRequests.length = MAX_FAILED_REQUESTS;
   }
+  broadcastUiEvent({ type: "failed_request", item, count: bridgeState.failedRequests.length });
 }
 
 const INTERNAL_KERNEL_COMMANDS = new Set([
@@ -258,6 +277,51 @@ const INTERNAL_KERNEL_COMMANDS = new Set([
   "download_start", "download_control",
 ]);
 
+const uiStreamPorts = new Set();
+let lastAiStreamBroadcastMs = 0;
+
+function broadcastUiEvent(payload) {
+  if (!uiStreamPorts.size) return;
+  for (const port of Array.from(uiStreamPorts)) {
+    try {
+      port.postMessage(payload);
+    } catch (_) {
+      uiStreamPorts.delete(port);
+    }
+  }
+}
+
+function broadcastAiStreamThrottled(force = false) {
+  const now = Date.now();
+  if (!force && now - lastAiStreamBroadcastMs < 120) return;
+  lastAiStreamBroadcastMs = now;
+  broadcastUiEvent({ type: "ai_stream", stream: { ...bridgeState.aiStream } });
+}
+
+if (browser.runtime && browser.runtime.onConnect && typeof browser.runtime.onConnect.addListener === "function") {
+  browser.runtime.onConnect.addListener((port) => {
+    if (!port || port.name !== "hagibis_ui_stream") return;
+    if (!isExtensionUiSender(port.sender)) {
+      try { if (typeof port.disconnect === "function") port.disconnect(); } catch (_) {}
+      return;
+    }
+    uiStreamPorts.add(port);
+    if (port.onDisconnect && typeof port.onDisconnect.addListener === "function") {
+      port.onDisconnect.addListener(() => { uiStreamPorts.delete(port); });
+    }
+    try {
+      port.postMessage({
+        type: "snapshot",
+        connected: Boolean(nativePort) && bridgeState.connected,
+        ai_stream: { ...bridgeState.aiStream },
+        ai_history_version: bridgeState.aiHistoryVersion,
+        last_picked_element: bridgeState.lastPickedElement,
+        ram_pressure: bridgeState.ramPressure,
+      });
+    } catch (_) {}
+  });
+}
+
 const bridgeState = {
   connected: false,
   hostPid: null,
@@ -267,11 +331,15 @@ const bridgeState = {
   aiHistory: [],
   aiHistoryVersion: 0,
   aiLastError: null,
+  lastPickedElement: null,
+  ramPressure: null,
   failedRequests: [],
   aiStream: { active: false, model: "", prompt: "", text: "", chars: 0, thinking_chars: 0, started_ms: 0 },
   settings: {
     modelUrl: DEFAULT_SETTINGS.modelUrl,
     selectedModel: DEFAULT_SETTINGS.selectedModel,
+    aiBackend: DEFAULT_SETTINGS.aiBackend,
+    autoRamGuard: DEFAULT_SETTINGS.autoRamGuard,
     cockpitUrl: DEFAULT_SETTINGS.cockpitUrl,
     ideUrl: DEFAULT_SETTINGS.ideUrl,
     ideToken: DEFAULT_SETTINGS.ideToken,
@@ -308,6 +376,7 @@ function recordUiEvent(envelope) {
     else if (envelope && envelope.status_code) summary.detail = `HTTP ${envelope.status_code}`;
     else if (envelope && envelope.data && typeof envelope.data === "object") {
       if (envelope.data.message) summary.detail = String(envelope.data.message).slice(0, 160);
+      else if (envelope.data.selector) summary.detail = String(envelope.data.selector).slice(0, 160);
       else if (envelope.data.text) summary.detail = String(envelope.data.text).slice(0, 160);
       else if (envelope.data.count !== undefined) summary.detail = `count=${envelope.data.count}`;
       else if (envelope.data.direction) summary.detail = `${envelope.data.direction} ${envelope.data.byte_length || 0}B`;
@@ -568,6 +637,26 @@ async function buildSafeAiPageContext(tab, tabId) {
     const evLines = relevantEvents.map((ev) => `- [${ev.type}] ${redactSecrets(String(ev.detail || ev.url || "").slice(0, 140))}`);
     sections.push(`Recent Errors/Warnings:\n${evLines.join("\n")}`);
   }
+  const picked = bridgeState.lastPickedElement;
+  if (picked && picked.selector && (Date.now() - Number(picked.ts_ms || 0) < 300000)) {
+    const pParts = [`Picked Element: <${picked.tag || "el"}> ${picked.selector}`];
+    if (picked.framework_hints && picked.framework_hints.length) pParts.push(`Stack: ${picked.framework_hints.join(", ")}`);
+    if (picked.outer_html_excerpt) pParts.push(`HTML: ${picked.outer_html_excerpt.slice(0, 320)}`);
+    sections.push(pParts.join("\n"));
+  }
+  const recentFailed = bridgeState.failedRequests.slice(0, 4);
+  if (recentFailed.length > 0) {
+    const fLines = recentFailed.map((f) => `- ${f.method} ${f.status || "ERR"} ${f.url}${f.preview ? ` :: ${f.preview.slice(0, 100)}` : ""}`);
+    sections.push(`Failed Requests (4xx/5xx):\n${fLines.join("\n")}`);
+  }
+  if (tabId !== null) {
+    try {
+      const vit = await sendTabMessageSafe(tabId, { type: "hagibis_get_web_vitals" });
+      if (vit && vit.ok) {
+        sections.push(`Web Vitals: LCP=${vit.lcp_ms ?? "?"}ms, CLS=${vit.cls ?? 0}, INP=${vit.inp_ms ?? "?"}ms, LongTasks=${vit.long_task_count ?? 0}`);
+      }
+    } catch (_) {}
+  }
   return sections.join("\n\n").slice(0, MAX_AI_CONTEXT_CHARS);
 }
 
@@ -577,10 +666,19 @@ function loadSettings() {
     settingsReadyPromise = Promise.resolve(bridgeState.settings);
     return settingsReadyPromise;
   }
-  settingsReadyPromise = Promise.resolve(browser.storage.local.get(SETTINGS_STORAGE_KEY))
-    .then((res) => {
+  settingsReadyPromise = Promise.all([
+    Promise.resolve(browser.storage.local.get(SETTINGS_STORAGE_KEY)).catch(() => ({})),
+    Promise.resolve(browser.storage.local.get(IDE_TOKEN_STORAGE_KEY)).catch(() => ({})),
+  ])
+    .then(([res, tokRes]) => {
       const saved = res && res[SETTINGS_STORAGE_KEY];
-      if (!saved || typeof saved !== "object") return bridgeState.settings;
+      const savedTok = tokRes && typeof tokRes[IDE_TOKEN_STORAGE_KEY] === "string"
+        ? tokRes[IDE_TOKEN_STORAGE_KEY].trim()
+        : "";
+      if (!saved || typeof saved !== "object") {
+        if (savedTok) bridgeState.settings.ideToken = savedTok;
+        return bridgeState.settings;
+      }
       let modelUrl = DEFAULT_SETTINGS.modelUrl;
       if (typeof saved.modelUrl === "string" && saved.modelUrl.trim()) {
         try { modelUrl = assertLoopbackIdeUrl(saved.modelUrl); } catch (_) { modelUrl = DEFAULT_SETTINGS.modelUrl; }
@@ -593,14 +691,15 @@ function loadSettings() {
       if (typeof saved.ideUrl === "string" && saved.ideUrl.trim()) {
         try { ideUrl = assertLoopbackIdeUrl(saved.ideUrl); } catch (_) { ideUrl = DEFAULT_SETTINGS.ideUrl; }
       }
+      const legacyTok = (typeof saved.ideToken === "string" && saved.ideToken.trim()) ? saved.ideToken.trim() : "";
       bridgeState.settings = {
         modelUrl,
         selectedModel: typeof saved.selectedModel === "string" && saved.selectedModel.trim() ? saved.selectedModel.trim() : DEFAULT_SETTINGS.selectedModel,
+        aiBackend: saved.aiBackend === "workspace_agent" ? "workspace_agent" : "ollama",
+        autoRamGuard: Boolean(saved.autoRamGuard),
         cockpitUrl,
         ideUrl,
-        ideToken: (typeof saved.ideToken === "string" && saved.ideToken.trim())
-          ? saved.ideToken.trim()
-          : bridgeState.settings.ideToken,
+        ideToken: savedTok || legacyTok || bridgeState.settings.ideToken,
         hmrEnabled: saved.hmrEnabled !== false,
         domainRules: sanitizeDomainRules(saved.domainRules),
         deniedDomains: sanitizeDeniedDomains(saved.deniedDomains),
@@ -644,7 +743,8 @@ async function executeUserScriptSafe(tabId, _world, code, args) {
     return { ok: false, error: "scripting_api_unavailable", results: [] };
   }
   // MV3 forbids eval / new Function in ISOLATED world; execute dynamic user code in MAIN world
-  // and explicitly report world: "MAIN" so callers know the actual execution realm.
+  // and explicitly report requested_world / world_downgraded so callers know the actual realm.
+  const requestedWorld = String(_world || "MAIN").toUpperCase();
   try {
     const results = await browser.scripting.executeScript({
       target: { tabId },
@@ -658,7 +758,14 @@ async function executeUserScriptSafe(tabId, _world, code, args) {
       },
       args: [String(code || "return document.title;"), Array.isArray(args) ? args : []],
     });
-    return { ok: true, tab_id: tabId, world: "MAIN", results };
+    return {
+      ok: true,
+      tab_id: tabId,
+      world: "MAIN",
+      requested_world: requestedWorld,
+      world_downgraded: requestedWorld !== "MAIN",
+      results,
+    };
   } catch (e) {
     return { ok: false, error: "scripting_exec_failed", detail: String(e && e.message || e), results: [] };
   }
@@ -670,13 +777,16 @@ function isStreamAllowedBySettings(type) {
   if (type === "ws_frame") return s.ws_frame !== false;
   if (type === "layout_thrash") return s.layout_thrash !== false;
   if (type === "ajax_activity") return s.ajax_activity !== false;
+  if (type === "console" || type === "runtime_error" || type === "element_picked" || type === "hmr_reloaded" || type === "web_vitals" || type === "macro_step") {
+    return true;
+  }
   if (type === "webnav_committed" || type === "webnav_completed" || type === "webnav_error") {
     return s.web_navigation !== false;
   }
   if (type === "tab_created" || type === "tab_removed" || type === "tab_activated" || type === "tab_updated") {
     return s.tabs !== false;
   }
-  return true;
+  return false;
 }
 
 function saveSettings(next) {
@@ -688,6 +798,12 @@ function saveSettings(next) {
       selectedModel: (next && typeof next.selectedModel === "string" && next.selectedModel.trim())
         ? next.selectedModel.trim()
         : (bridgeState.settings.selectedModel || DEFAULT_SETTINGS.selectedModel),
+      aiBackend: (next && (next.aiBackend === "workspace_agent" || next.aiBackend === "ollama"))
+        ? next.aiBackend
+        : (bridgeState.settings.aiBackend || "ollama"),
+      autoRamGuard: (next && typeof next.autoRamGuard === "boolean")
+        ? next.autoRamGuard
+        : Boolean(bridgeState.settings.autoRamGuard),
       cockpitUrl: (next && typeof next.cockpitUrl === "string" && next.cockpitUrl.trim())
         ? next.cockpitUrl.trim()
         : (bridgeState.settings.cockpitUrl || DEFAULT_SETTINGS.cockpitUrl),
@@ -711,7 +827,13 @@ function saveSettings(next) {
     };
     bridgeState.settings = merged;
     if (browser.storage && browser.storage.local && typeof browser.storage.local.set === "function") {
-      return browser.storage.local.set({ [SETTINGS_STORAGE_KEY]: merged }).then(() => merged);
+      const { ideToken: _secret, ...publicSettings } = merged;
+      return browser.storage.local
+        .set({
+          [SETTINGS_STORAGE_KEY]: publicSettings,
+          [IDE_TOKEN_STORAGE_KEY]: merged.ideToken || "",
+        })
+        .then(() => merged);
     }
     return merged;
   });
@@ -2681,6 +2803,223 @@ async function runUiAction(action, params) {
     const hadActive = cancelActiveAiRequest("cancelled_by_user");
     return { ok: true, cancelled: hadActive, reason: hadActive ? "cancelled_by_user" : "none" };
   }
+  if (action === "clear_picked_element") {
+    bridgeState.lastPickedElement = null;
+    broadcastUiEvent({ type: "picked_element", element: null });
+    return { ok: true, cleared: true };
+  }
+  if (action === "browser_inbox_list") {
+    const rpc = await sendHostRpc("browser_inbox_list", {});
+    if (rpc && rpc.ok) {
+      return { ok: true, count: Number(rpc.count || 0), items: Array.isArray(rpc.items) ? rpc.items : [] };
+    }
+    return { ok: false, error: (rpc && rpc.error) || "bridge_offline", items: [] };
+  }
+  if (action === "ide_search") {
+    const ideBase = assertLoopbackIdeUrl(bridgeState.settings.ideUrl);
+    const query = String(p.query || "").trim();
+    if (!query) return { ok: false, error: "empty_query" };
+    const headers = { "Content-Type": "application/json" };
+    if (bridgeState.settings.ideToken) headers.Authorization = `Bearer ${bridgeState.settings.ideToken}`;
+    const resp = await fetch(`${ideBase}/api/global_search`, {
+      method: "POST",
+      redirect: "error",
+      headers,
+      body: JSON.stringify({ query }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    return { ok: resp.ok, status: resp.status, data };
+  }
+  if (action === "ide_rca") {
+    const ideBase = assertLoopbackIdeUrl(bridgeState.settings.ideUrl);
+    const headers = { "Content-Type": "application/json" };
+    if (bridgeState.settings.ideToken) headers.Authorization = `Bearer ${bridgeState.settings.ideToken}`;
+    const latestErr = bridgeState.recentEvents.find((ev) => ev && /error|fail|console/i.test(String(ev.type || "")));
+    const denied = Boolean(tab && tab.url && isDeniedUrl(tab.url));
+    const body = {
+      url: denied ? "" : (tab ? tab.url || "" : ""),
+      error: String(p.error || (latestErr ? `${latestErr.type}: ${latestErr.detail || ""}` : "")).slice(0, 600),
+      failed_requests: denied ? [] : bridgeState.failedRequests.slice(0, 6),
+      picked_element: denied ? null : bridgeState.lastPickedElement,
+    };
+    const resp = await fetch(`${ideBase}/api/ide/rca`, {
+      method: "POST",
+      redirect: "error",
+      headers,
+      body: JSON.stringify(body),
+    });
+    const data = await resp.json().catch(() => ({}));
+    return { ok: resp.ok, status: resp.status, data };
+  }
+  if (action === "ide_run_tests") {
+    const ideBase = assertLoopbackIdeUrl(bridgeState.settings.ideUrl);
+    const headers = { "Content-Type": "application/json" };
+    if (bridgeState.settings.ideToken) headers.Authorization = `Bearer ${bridgeState.settings.ideToken}`;
+    const resp = await fetch(`${ideBase}/api/tests/run`, {
+      method: "POST",
+      redirect: "error",
+      headers,
+      body: JSON.stringify({ filter: p.filter ? String(p.filter).trim() : undefined }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    return { ok: resp.ok, status: resp.status, data };
+  }
+  if (action === "ide_checkpoints") {
+    const ideBase = assertLoopbackIdeUrl(bridgeState.settings.ideUrl);
+    const headers = { "Content-Type": "application/json" };
+    if (bridgeState.settings.ideToken) headers.Authorization = `Bearer ${bridgeState.settings.ideToken}`;
+    const op = String(p.op || "list").toLowerCase();
+    let resp;
+    if (op === "create") {
+      resp = await fetch(`${ideBase}/api/checkpoints`, {
+        method: "POST",
+        redirect: "error",
+        headers,
+        body: JSON.stringify({ label: String(p.label || "browser-checkpoint").slice(0, 80) }),
+      });
+    } else if (op === "restore") {
+      resp = await fetch(`${ideBase}/api/checkpoints/restore`, {
+        method: "POST",
+        redirect: "error",
+        headers,
+        body: JSON.stringify({ id: String(p.id || "").trim() }),
+      });
+    } else {
+      resp = await fetch(`${ideBase}/api/checkpoints`, { method: "GET", redirect: "error", headers });
+    }
+    const data = await resp.json().catch(() => ({}));
+    return { ok: resp.ok, status: resp.status, op, data };
+  }
+  if (action === "ide_hitl_pending") {
+    const ideBase = assertLoopbackIdeUrl(bridgeState.settings.ideUrl);
+    const cockpitOrigin = extractLoopbackOrigin(bridgeState.settings.cockpitUrl || DEFAULT_SETTINGS.cockpitUrl);
+    const headers = {};
+    if (bridgeState.settings.ideToken) headers.Authorization = `Bearer ${bridgeState.settings.ideToken}`;
+    let ideHitl = null;
+    let cockpitState = null;
+    try {
+      const r1 = await fetch(`${ideBase}/api/cognitive/hitl`, { method: "GET", redirect: "error", headers });
+      if (r1.ok) ideHitl = await r1.json().catch(() => null);
+    } catch (_) {}
+    try {
+      const r2 = await fetch(`${cockpitOrigin}/api/cockpit/state`, { method: "GET", redirect: "error" });
+      if (r2.ok) cockpitState = await r2.json().catch(() => null);
+    } catch (_) {}
+    return { ok: Boolean(ideHitl || cockpitState), ide_hitl: ideHitl, cockpit_state: cockpitState };
+  }
+  if (action === "ide_hitl_decide") {
+    const decision = String(p.decision || "").toLowerCase() === "approve" ? "approve" : "deny";
+    const id = String(p.id || "").trim();
+    const ideBase = assertLoopbackIdeUrl(bridgeState.settings.ideUrl);
+    const headers = { "Content-Type": "application/json" };
+    if (bridgeState.settings.ideToken) headers.Authorization = `Bearer ${bridgeState.settings.ideToken}`;
+    let ideRes = null;
+    try {
+      const r1 = await fetch(`${ideBase}/api/cognitive/hitl/${decision}`, {
+        method: "POST",
+        redirect: "error",
+        headers,
+        body: JSON.stringify({ id, approved: decision === "approve" }),
+      });
+      ideRes = { ok: r1.ok, status: r1.status, data: await r1.json().catch(() => ({})) };
+    } catch (err) {
+      ideRes = { ok: false, error: String((err && err.message) || err) };
+    }
+    if (!ideRes.ok) {
+      try {
+        const cockpitOrigin = extractLoopbackOrigin(bridgeState.settings.cockpitUrl || DEFAULT_SETTINGS.cockpitUrl);
+        const r2 = await fetch(`${cockpitOrigin}/api/agent/approve_tool`, {
+          method: "POST",
+          redirect: "error",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id, approved: decision === "approve" }),
+        });
+        return { ok: r2.ok, status: r2.status, decision, source: "cockpit", data: await r2.json().catch(() => ({})) };
+      } catch (_) {}
+    }
+    return { ok: Boolean(ideRes && ideRes.ok), decision, source: "web_ide", data: ideRes };
+  }
+  if (action === "dev_snapshot_list") {
+    if (!browser.storage || !browser.storage.local) return { ok: true, snapshots: [] };
+    const res = await browser.storage.local.get(DEV_SNAPSHOTS_STORAGE_KEY).catch(() => ({}));
+    const list = Array.isArray(res[DEV_SNAPSHOTS_STORAGE_KEY]) ? res[DEV_SNAPSHOTS_STORAGE_KEY] : [];
+    return {
+      ok: true,
+      snapshots: list.map((s) => ({ name: s.name, url: s.url, tab_count: Array.isArray(s.tabs) ? s.tabs.length : 0, ts_ms: s.ts_ms })),
+    };
+  }
+  if (action === "dev_snapshot_save") {
+    const name = String(p.name || "").trim().slice(0, 64);
+    if (!name) return { ok: false, error: "empty_snapshot_name" };
+    if (!tab || !tab.url) return { ok: false, error: "no_active_tab" };
+    if (isDeniedUrl(tab.url)) return { ok: false, error: "domain_denied_by_user_policy" };
+    let cookies = [];
+    try { cookies = await browser.cookies.getAll({ url: tab.url }); } catch (_) {}
+    let domState = null;
+    if (tabId !== null) {
+      try { domState = await sendTabMessageSafe(tabId, { type: "hagibis_export_dom_state" }); } catch (_) {}
+    }
+    let openUrls = [];
+    try {
+      const all = await browser.tabs.query({});
+      openUrls = all.filter((t) => t && isPreferredWebTab(t) && !isDeniedUrl(t.url || "")).slice(0, 12).map((t) => ({ url: t.url, title: t.title || "" }));
+    } catch (_) {}
+    const entry = { name, url: tab.url, cookies, dom_state: domState, tabs: openUrls, ts_ms: Date.now() };
+    const res = (browser.storage && browser.storage.local)
+      ? await browser.storage.local.get(DEV_SNAPSHOTS_STORAGE_KEY).catch(() => ({}))
+      : {};
+    const list = (Array.isArray(res[DEV_SNAPSHOTS_STORAGE_KEY]) ? res[DEV_SNAPSHOTS_STORAGE_KEY] : []).filter((s) => s && s.name !== name);
+    list.unshift(entry);
+    if (list.length > MAX_DEV_SNAPSHOTS) list.length = MAX_DEV_SNAPSHOTS;
+    if (browser.storage && browser.storage.local) {
+      await browser.storage.local.set({ [DEV_SNAPSHOTS_STORAGE_KEY]: list }).catch(() => {});
+    }
+    return { ok: true, saved: true, name, url: tab.url, cookie_count: cookies.length, tab_count: openUrls.length };
+  }
+  if (action === "dev_snapshot_load") {
+    const name = String(p.name || "").trim();
+    if (!name) return { ok: false, error: "empty_snapshot_name" };
+    const res = (browser.storage && browser.storage.local)
+      ? await browser.storage.local.get(DEV_SNAPSHOTS_STORAGE_KEY).catch(() => ({}))
+      : {};
+    const list = Array.isArray(res[DEV_SNAPSHOTS_STORAGE_KEY]) ? res[DEV_SNAPSHOTS_STORAGE_KEY] : [];
+    const snap = list.find((s) => s && s.name === name);
+    if (!snap) return { ok: false, error: "snapshot_not_found", name };
+    if (snap.url && isDeniedUrl(snap.url)) return { ok: false, error: "domain_denied_by_user_policy" };
+    let imported = 0;
+    for (const c of (Array.isArray(snap.cookies) ? snap.cookies : [])) {
+      const cookieUrl = synthesizeCookieUrl(c);
+      if (!cookieUrl || !c.name) continue;
+      try {
+        await browser.cookies.set({
+          url: cookieUrl,
+          name: c.name,
+          value: c.value || "",
+          path: c.path || "/",
+          secure: Boolean(c.secure),
+          httpOnly: Boolean(c.httpOnly),
+        });
+        imported += 1;
+      } catch (_) {}
+    }
+    if (tabId !== null && snap.dom_state) {
+      try { await sendTabMessageSafe(tabId, { type: "hagibis_import_dom_state", dom_state: snap.dom_state }); } catch (_) {}
+    }
+    return { ok: true, loaded: true, name, url: snap.url, cookie_count: imported };
+  }
+  if (action === "dev_snapshot_delete") {
+    const name = String(p.name || "").trim();
+    if (!name) return { ok: false, error: "empty_snapshot_name" };
+    const res = (browser.storage && browser.storage.local)
+      ? await browser.storage.local.get(DEV_SNAPSHOTS_STORAGE_KEY).catch(() => ({}))
+      : {};
+    const list = Array.isArray(res[DEV_SNAPSHOTS_STORAGE_KEY]) ? res[DEV_SNAPSHOTS_STORAGE_KEY] : [];
+    const next = list.filter((s) => s && s.name !== name);
+    if (browser.storage && browser.storage.local) {
+      await browser.storage.local.set({ [DEV_SNAPSHOTS_STORAGE_KEY]: next }).catch(() => {});
+    }
+    return { ok: true, deleted: list.length !== next.length, name, remaining: next.length };
+  }
   if (action === "cockpit_status") {
     const origin = extractLoopbackOrigin(bridgeState.settings.cockpitUrl || DEFAULT_SETTINGS.cockpitUrl);
     if (typeof fetch !== "function") return { ok: false, error: "fetch_unavailable" };
@@ -2690,10 +3029,15 @@ async function runUiAction(action, params) {
     let healthData = {};
     try { healthData = text ? JSON.parse(text) : {}; } catch (_) { healthData = { raw: text.slice(0, 400) }; }
     let cockpitData = null;
-    try {
-      const cResp = await fetch(`${origin}/api/cockpit/status`, { method: "GET", redirect: "error" });
-      if (cResp.ok) cockpitData = await cResp.json().catch(() => null);
-    } catch (_) {}
+    for (const cPath of ["/api/cockpit/state", "/api/cockpit/status"]) {
+      try {
+        const cResp = await fetch(`${origin}${cPath}`, { method: "GET", redirect: "error" });
+        if (cResp.ok) {
+          cockpitData = await cResp.json().catch(() => null);
+          if (cockpitData) break;
+        }
+      } catch (_) {}
+    }
     return {
       ok: resp.ok,
       status: resp.status,
@@ -3014,6 +3358,137 @@ async function runUiAction(action, params) {
         attempts.push({ backend: "ollama", endpoint: String(bridgeState.settings.modelUrl || ""), status: 0, error: String(err && err.message || err), duration_ms: 0 });
       }
 
+      const requestedBackend = String(p.backend || bridgeState.settings.aiBackend || "ollama").toLowerCase();
+      const tryWebIde = async () => {
+        let ideBase = "";
+        try {
+          ideBase = assertLoopbackIdeUrl(bridgeState.settings.ideUrl);
+        } catch (err) {
+          attempts.push({ backend: "web_ide", endpoint: String(bridgeState.settings.ideUrl || ""), status: 0, error: String(err && err.message || err), duration_ms: 0 });
+          return null;
+        }
+        if (!ideBase) return null;
+        const headers = { "Content-Type": "application/json" };
+        if (bridgeState.settings.ideToken) {
+          headers.Authorization = `Bearer ${bridgeState.settings.ideToken}`;
+        }
+        const chatBody = {
+          prompt,
+          context_url: url,
+          history: bridgeState.aiHistory.slice(-MAX_AI_HISTORY),
+        };
+        if (pageContext) chatBody.context = pageContext;
+        if (p.model) chatBody.model = String(p.model).trim();
+        if (requestedBackend === "workspace_agent") {
+          const tStream = Date.now();
+          try {
+            const sOpts = { method: "POST", redirect: "error", headers, body: JSON.stringify({ ...chatBody, stream: true }) };
+            if (controller) sOpts.signal = controller.signal;
+            const sResp = await fetch(`${ideBase}/api/chat_stream`, sOpts);
+            if (sResp.ok && sResp.body && typeof sResp.body.getReader === "function" && typeof TextDecoder === "function") {
+              bridgeState.aiStream = { active: true, model: "workspace_agent", prompt: prompt.slice(0, 500), text: "", chars: 0, thinking_chars: 0, started_ms: totalStart };
+              broadcastAiStreamThrottled(true);
+              const reader = sResp.body.getReader();
+              const dec = new TextDecoder("utf-8");
+              let buf = "";
+              let full = "";
+              while (true) {
+                const ch = await reader.read();
+                if (!ch || ch.done) break;
+                buf += dec.decode(ch.value, { stream: true });
+                const lines = buf.split("\n");
+                buf = lines.pop() || "";
+                for (const rawLine of lines) {
+                  let line = rawLine.trim();
+                  if (!line || line === "[DONE]" || line === "data: [DONE]") continue;
+                  if (line.startsWith("data:")) line = line.slice(5).trim();
+                  try {
+                    const obj = JSON.parse(line);
+                    const tok = obj.delta || obj.token || (obj.message && obj.message.content) || obj.content || obj.reply || obj.response || "";
+                    if (typeof tok === "string") full += tok;
+                  } catch (_) {
+                    full += line;
+                  }
+                  bridgeState.aiStream.text = full.slice(0, MAX_AI_ANSWER_CHARS);
+                  bridgeState.aiStream.chars = full.length;
+                  broadcastAiStreamThrottled();
+                }
+              }
+              if (full.trim()) {
+                attempts.push({ backend: "web_ide_stream", endpoint: `${ideBase}/api/chat_stream`, status: sResp.status, error: null, duration_ms: Date.now() - tStream });
+                await recordTurn(full.trim(), "workspace_agent");
+                return {
+                  ok: true,
+                  mode: "workspace_agent",
+                  model: p.model || "workspace_agent",
+                  answer: full.trim(),
+                  duration_ms: Date.now() - totalStart,
+                  context_attached: Boolean(pageContext),
+                  context_skipped_denied_domain: contextSkippedDenied,
+                  history_len: bridgeState.aiHistory.length,
+                  attempts,
+                };
+              }
+            }
+          } catch (err) {
+            if (wasAborted(err)) {
+              const res = buildAbortResult("workspace_agent");
+              attempts.push({ backend: "web_ide_stream", endpoint: `${ideBase}/api/chat_stream`, status: 0, error: res.reason, duration_ms: Date.now() - tStream });
+              return recordAiError(res);
+            }
+            attempts.push({ backend: "web_ide_stream", endpoint: `${ideBase}/api/chat_stream`, status: 0, error: String((err && err.message) || err), duration_ms: Date.now() - tStream });
+          }
+        }
+        const t0 = Date.now();
+        try {
+          const fetchOpts = { method: "POST", redirect: "error", headers, body: JSON.stringify(chatBody) };
+          if (controller) fetchOpts.signal = controller.signal;
+          const resp = await fetch(`${ideBase}/api/chat`, fetchOpts);
+          const data = await resp.json().catch(() => ({}));
+          if (wasAborted(null)) {
+            const abortErr = new Error(timedOut ? "timeout" : "cancelled");
+            abortErr.name = "AbortError";
+            throw abortErr;
+          }
+          attempts.push({
+            backend: "web_ide",
+            endpoint: `${ideBase}/api/chat`,
+            status: resp.status,
+            error: resp.ok ? null : String((data && data.error) || `HTTP ${resp.status}`),
+            duration_ms: Date.now() - t0,
+          });
+          if (resp.ok) {
+            const answer = extractSafeAiAnswer(data);
+            await recordTurn(answer, requestedBackend === "workspace_agent" ? "workspace_agent" : (p.model || "web_ide"));
+            return {
+              ok: true,
+              mode: requestedBackend === "workspace_agent" ? "workspace_agent" : "web_ide",
+              model: p.model || null,
+              answer,
+              duration_ms: Date.now() - totalStart,
+              context_attached: Boolean(pageContext),
+              context_skipped_denied_domain: contextSkippedDenied,
+              history_len: bridgeState.aiHistory.length,
+              attempts,
+              data,
+            };
+          }
+        } catch (err) {
+          if (wasAborted(err)) {
+            const res = buildAbortResult(p.model || "web_ide");
+            attempts.push({ backend: "web_ide", endpoint: `${ideBase}/api/chat`, status: 0, error: res.reason, duration_ms: Date.now() - t0 });
+            return recordAiError(res);
+          }
+          attempts.push({ backend: "web_ide", endpoint: `${ideBase}/api/chat`, status: 0, error: String((err && err.message) || err), duration_ms: Date.now() - t0 });
+        }
+        return null;
+      };
+
+      if (requestedBackend === "workspace_agent") {
+        const ideOutcome = await tryWebIde();
+        if (ideOutcome) return ideOutcome;
+      }
+
       if (modelBase && /:11434$/i.test(modelBase)) {
         ollamaBaseForProbe = modelBase;
         usedModel = requestedModelName;
@@ -3306,84 +3781,10 @@ async function runUiAction(action, params) {
         }
       }
 
-      // Fallback to loopback Hagibis Web IDE /api/chat
-      let ideBase = "";
-      try {
-        ideBase = assertLoopbackIdeUrl(bridgeState.settings.ideUrl);
-      } catch (err) {
-        attempts.push({ backend: "web_ide", endpoint: String(bridgeState.settings.ideUrl || ""), status: 0, error: String(err && err.message || err), duration_ms: 0 });
-      }
-      if (ideBase) {
-        const t0 = Date.now();
-        try {
-          const headers = { "Content-Type": "application/json" };
-          if (bridgeState.settings.ideToken) {
-            headers.Authorization = `Bearer ${bridgeState.settings.ideToken}`;
-          }
-          const chatBody = {
-            prompt,
-            context_url: url,
-            history: bridgeState.aiHistory.slice(-MAX_AI_HISTORY),
-          };
-          if (pageContext) chatBody.context = pageContext;
-          if (p.model) chatBody.model = String(p.model).trim();
-          const fetchOpts = {
-            method: "POST",
-            redirect: "error",
-            headers,
-            body: JSON.stringify(chatBody),
-          };
-          if (controller) fetchOpts.signal = controller.signal;
-          const resp = await fetch(`${ideBase}/api/chat`, fetchOpts);
-          const data = await resp.json().catch(() => ({}));
-          if (wasAborted(null)) {
-            const abortErr = new Error(timedOut ? "timeout" : "cancelled");
-            abortErr.name = "AbortError";
-            throw abortErr;
-          }
-          attempts.push({
-            backend: "web_ide",
-            endpoint: `${ideBase}/api/chat`,
-            status: resp.status,
-            error: resp.ok ? null : String((data && data.error) || `HTTP ${resp.status}`),
-            duration_ms: Date.now() - t0,
-          });
-          if (resp.ok) {
-            const answer = extractSafeAiAnswer(data);
-            await recordTurn(answer, p.model || "web_ide");
-            return {
-              ok: true,
-              mode: "web_ide",
-              model: p.model || null,
-              answer,
-              duration_ms: Date.now() - totalStart,
-              context_attached: Boolean(pageContext),
-              context_skipped_denied_domain: contextSkippedDenied,
-              history_len: bridgeState.aiHistory.length,
-              attempts,
-              data,
-            };
-          }
-        } catch (err) {
-          if (wasAborted(err)) {
-            const res = buildAbortResult(p.model || "web_ide");
-            attempts.push({
-              backend: "web_ide",
-              endpoint: `${ideBase}/api/chat`,
-              status: 0,
-              error: res.reason,
-              duration_ms: Date.now() - t0,
-            });
-            return recordAiError(res);
-          }
-          attempts.push({
-            backend: "web_ide",
-            endpoint: `${ideBase}/api/chat`,
-            status: 0,
-            error: String((err && err.message) || err),
-            duration_ms: Date.now() - t0,
-          });
-        }
+      // Fallback to loopback Hagibis Web IDE /api/chat (when not already tried as primary workspace_agent)
+      if (requestedBackend !== "workspace_agent") {
+        const ideFallback = await tryWebIde();
+        if (ideFallback) return ideFallback;
       }
 
       return recordAiError({
@@ -3438,6 +3839,8 @@ function getUiStatusSnapshot(includeToken = false) {
     ai_stream: bridgeState.aiStream,
     ai_history_version: bridgeState.aiHistoryVersion,
     ai_last_error: bridgeState.aiLastError,
+    last_picked_element: bridgeState.lastPickedElement,
+    ram_pressure: bridgeState.ramPressure,
     failed_request_count: bridgeState.failedRequests.length,
     recent_events: bridgeState.recentEvents.slice(0, MAX_UI_EVENTS),
     settings: settingsOut,
@@ -3447,8 +3850,26 @@ function getUiStatusSnapshot(includeToken = false) {
 browser.runtime.onMessage.addListener((msg, sender) => {
   if (!msg || typeof msg !== "object") return;
   if (msg.hagibis_event) {
+    const evtType = String(msg.hagibis_event || "");
+    if (!ALLOWED_CONTENT_EVENTS.has(evtType)) {
+      return;
+    }
     const srcUrl = sender.url || (sender.tab ? sender.tab.url : "");
     if (srcUrl && isDeniedUrl(srcUrl)) return;
+    if (msg.hagibis_event === "element_picked" && msg.data && typeof msg.data === "object") {
+      bridgeState.lastPickedElement = {
+        selector: String(msg.data.selector || "").slice(0, 240),
+        tag: String(msg.data.tag || "").slice(0, 40),
+        id: String(msg.data.id || "").slice(0, 80),
+        text: redactSecrets(String(msg.data.text || "").slice(0, 200)),
+        outer_html_excerpt: redactSecrets(String(msg.data.outer_html_excerpt || "").slice(0, 600)),
+        framework_hints: Array.isArray(msg.data.framework_hints) ? msg.data.framework_hints.slice(0, 8) : [],
+        url: redactSecrets(String(srcUrl || "").slice(0, 300)),
+        tab_id: sender.tab ? sender.tab.id : null,
+        ts_ms: Date.now(),
+      };
+      broadcastUiEvent({ type: "picked_element", element: bridgeState.lastPickedElement });
+    }
     if (msg.hagibis_event === "ajax_activity" && msg.data && Number(msg.data.status || 0) >= 400) {
       recordFailedRequest({
         url: msg.data.url || srcUrl,
@@ -3481,7 +3902,8 @@ browser.runtime.onMessage.addListener((msg, sender) => {
       browser.runtime && typeof browser.runtime.getURL === "function" &&
       sender.url.startsWith(browser.runtime.getURL("options.html"))
     );
-    const includeToken = Boolean(msg.include_token === true || isOptionsPage);
+    const hasSenderUrl = Boolean(sender && typeof sender.url === "string" && sender.url);
+    const includeToken = Boolean(isOptionsPage || (!hasSenderUrl && msg.include_token === true));
     return loadSettings().then(() => getUiStatusSnapshot(includeToken));
   }
   if (msg.type === "hagibis_ui_ping") {
@@ -3517,6 +3939,31 @@ browser.webRequest.onBeforeRequest.addListener(
     if (pendingRequests.size > 512) {
       const oldestKey = pendingRequests.keys().next().value;
       pendingRequests.delete(oldestKey);
+    }
+    // Boot-time per-domain auto-mocks (intercepts initial SPA load requests before onCompleted)
+    const rules = bridgeState.settings && Array.isArray(bridgeState.settings.domainRules) ? bridgeState.settings.domainRules : [];
+    if (rules.length > 0 && details.url && !isDeniedUrl(details.url)) {
+      const hostMatch = String(details.url).match(/^https?:\/\/([^/:?#]+)/i);
+      const reqHost = hostMatch ? hostMatch[1].toLowerCase() : "";
+      for (const rule of rules) {
+        if (!rule || !rule.mock_url || !rule.mock_body) continue;
+        const hostOk = rule.host === "*" || reqHost === rule.host || reqHost.endsWith(`.${rule.host}`);
+        if (hostOk && String(details.url).includes(rule.mock_url) && typeof browser.webRequest.filterResponseData === "function") {
+          try {
+            const filter = browser.webRequest.filterResponseData(details.requestId);
+            const enc = typeof TextEncoder === "function" ? new TextEncoder() : null;
+            if (enc) {
+              filter.onstart = () => {
+                filter.write(enc.encode(String(rule.mock_body).slice(0, MAX_RESPONSE_FILTER_BYTES)));
+                filter.close();
+              };
+            } else {
+              filter.disconnect();
+            }
+          } catch (_) {}
+          break;
+        }
+      }
     }
   },
   { urls: ["http://*/*", "https://*/*"] }
@@ -3725,6 +4172,9 @@ if (browser.tabs && browser.tabs.onUpdated) {
 
 if (browser.webNavigation && browser.webNavigation.onCommitted) {
   browser.webNavigation.onCommitted.addListener((details) => {
+    if (details.frameId === 0 && details.url && !isDeniedUrl(details.url)) {
+      applyDomainRulesForTab(details.tabId, details.url).catch(() => {});
+    }
     if (!isStreamAllowedBySettings("webnav_committed")) return;
     postNative({
       type: "webnav_committed",
@@ -3901,7 +4351,25 @@ if (browser.commands && browser.commands.onCommand && typeof browser.commands.on
       if (browser.sidebarAction && typeof browser.sidebarAction.open === "function") {
         try { browser.sidebarAction.open().catch(() => {}); } catch (_) {}
       }
-      runUiAction("ask_hagibis", { prompt: "Summarize this page and highlight any errors or quick wins.", context_mode: "compact", use_ide: true }).catch(() => {});
+      (async () => {
+        const tab = await getActiveTabSafe();
+        let selText = "";
+        if (tab && typeof tab.id === "number" && !isDeniedUrl(tab.url || "")) {
+          try {
+            const selRes = await sendTabMessageSafe(tab.id, { type: "hagibis_get_selection" });
+            if (selRes && selRes.ok && selRes.text) selText = String(selRes.text).trim();
+          } catch (_) {}
+        }
+        const prompt = selText
+          ? "Explain and help improve this selected text or code snippet."
+          : "Summarize this page and highlight any errors or quick wins.";
+        await runUiAction("ask_hagibis", {
+          prompt,
+          context: selText ? `Selected text:\n${selText}` : undefined,
+          context_mode: "compact",
+          use_ide: true,
+        });
+      })().catch(() => {});
     }
   });
 }
@@ -3928,6 +4396,15 @@ if (browser.omnibox && browser.omnibox.onInputChanged) {
     { content: "shot", description: "hgb shot — Capture visible tab screenshot" },
     { content: "summary", description: "hgb summary — Summarize active page with AI" },
     { content: "heal", description: "hgb heal — Dispatch active tab to Self-Healer" },
+    { content: "hmr", description: "hgb hmr — HMR reload active tab" },
+    { content: "ram", description: "hgb ram — Check 8 GB RAM pressure & discard idle tabs" },
+    { content: "ports", description: "hgb ports — Scan localhost dev-server ports" },
+    { content: "vitals", description: "hgb vitals — Measure Core Web Vitals on active tab" },
+    { content: "mock ", description: "hgb mock <pattern> — Add quick 200 OK mock on active tab" },
+    { content: "snap save ", description: "hgb snap save <name> — Save named dev-session snapshot" },
+    { content: "snap load ", description: "hgb snap load <name> — Restore named dev-session snapshot" },
+    { content: "snap list", description: "hgb snap list — List saved dev-session snapshots" },
+    { content: "inbox", description: "hgb inbox — Open Sidebar & view Context Inbox" },
     { content: "clear", description: "hgb clear — Clear Ask Hagibis AI chat history" },
     { content: "ask ", description: "hgb ask <prompt> — Ask Hagibis AI about active tab" },
   ];
@@ -3967,6 +4444,34 @@ if (browser.omnibox && browser.omnibox.onInputEntered) {
       runUiAction("ask_hagibis", { prompt: "Summarize this page concisely in bullet points.", include_context: true, use_ide: true }).catch(() => {});
     } else if (lower === "heal") {
       runUiAction("trigger_self_heal", {}).catch(() => {});
+    } else if (lower === "hmr") {
+      runUiAction("hmr_reload", {}).catch(() => {});
+    } else if (lower === "ram") {
+      runUiAction("firefox_mem_pressure", {}).then((res) => {
+        const inner = (res && res.result) || res;
+        if (inner && inner.advice && inner.advice !== "ok") {
+          return executeInternalKernelCommand("tab_discard", { all_background: true }, null, null);
+        }
+        return inner;
+      }).catch(() => {});
+    } else if (lower === "ports") {
+      runUiAction("scan_dev_servers", {}).catch(() => {});
+    } else if (lower === "vitals") {
+      runUiAction("web_vitals", {}).catch(() => {});
+    } else if (lower.startsWith("mock ")) {
+      const pat = raw.slice(5).trim();
+      if (pat) runUiAction("set_network_mock", { mock: { url_pattern: pat, status: 200, headers: { "Content-Type": "application/json" }, body: '{"ok":true,"mocked":true}' } }).catch(() => {});
+    } else if (lower.startsWith("snap save ")) {
+      runUiAction("dev_snapshot_save", { name: raw.slice(10).trim() }).catch(() => {});
+    } else if (lower.startsWith("snap load ")) {
+      runUiAction("dev_snapshot_load", { name: raw.slice(10).trim() }).catch(() => {});
+    } else if (lower === "snap list") {
+      runUiAction("dev_snapshot_list", {}).catch(() => {});
+    } else if (lower === "inbox") {
+      if (browser.sidebarAction && typeof browser.sidebarAction.open === "function") {
+        try { browser.sidebarAction.open().catch(() => {}); } catch (_) {}
+      }
+      runUiAction("browser_inbox_list", {}).catch(() => {});
     } else if (lower === "clear") {
       runUiAction("ai_chat_clear", {}).catch(() => {});
     } else if (lower.startsWith("ask ")) {
@@ -3987,7 +4492,29 @@ browser.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
 browser.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === KEEPALIVE_ALARM) {
     if (!nativePort) connectNativeHost();
-    else postNative({ type: "ping" });
+    else {
+      postNative({ type: "ping" });
+      sendHostRpc("host_mem_pressure", {}).then((res) => {
+        const pressure = (res && res.result) || res;
+        if (!pressure || typeof pressure !== "object" || pressure.ok === false) return;
+        bridgeState.ramPressure = pressure;
+        broadcastUiEvent({ type: "ram_pressure", pressure });
+        const advice = String(pressure.advice || "ok");
+        if (advice === "discard_idle_tabs" || advice === "throttle_and_discard") {
+          if (browser.action && typeof browser.action.setBadgeText === "function") {
+            try {
+              browser.action.setBadgeText({ text: "RAM!" });
+              if (typeof browser.action.setBadgeBackgroundColor === "function") {
+                browser.action.setBadgeBackgroundColor({ color: "#d97706" });
+              }
+            } catch (_) {}
+          }
+          if (bridgeState.settings && bridgeState.settings.autoRamGuard === true) {
+            executeInternalKernelCommand("tab_discard", { all_background: true }, null, null).catch(() => {});
+          }
+        }
+      }).catch(() => {});
+    }
   }
 });
 

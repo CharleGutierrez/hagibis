@@ -35,10 +35,21 @@
       <label for="opt-ide-token" style="min-width:150px;">Web IDE Bearer Token</label>
       <input type="password" id="opt-ide-token" placeholder="Optional loopback-only token">
     </div>
+    <div class="row">
+      <label for="opt-ai-backend" style="min-width:150px;">Default AI Backend</label>
+      <select id="opt-ai-backend">
+        <option value="ollama">Local Fast (Ollama :11434)</option>
+        <option value="workspace_agent">Workspace Agent (Web IDE :4173 RAG/Stream)</option>
+      </select>
+    </div>
     <div class="muted" style="margin-bottom:6px;">Security invariant: Bearer tokens are only sent to http://127.0.0.1, localhost, or [::1].</div>
     <div class="toggle-line">
       <span>Enable HMR Hot-Reload &amp; State Preservation</span>
       <input type="checkbox" id="opt-hmr" checked>
+    </div>
+    <div class="toggle-line">
+      <span>Auto-Discard Idle Tabs on 8 GB RAM Pressure (RAM Watchdog)</span>
+      <input type="checkbox" id="opt-auto-ram-guard">
     </div>
   </div>
 
@@ -103,6 +114,13 @@
   hgb shot        Capture visible tab screenshot
   hgb summary     Summarize active page with AI
   hgb heal        Dispatch active tab to Self-Healer
+  hgb hmr         HMR reload active tab
+  hgb ram         Check 8 GB RAM pressure &amp; discard idle tabs
+  hgb ports       Scan localhost dev-server ports
+  hgb vitals      Measure Core Web Vitals
+  hgb mock &lt;pat&gt;  Quick 200 OK mock on active tab
+  hgb snap save &lt;name&gt; / snap load &lt;name&gt; / snap list
+  hgb inbox       Open Sidebar &amp; view Context Inbox
   hgb clear       Clear Ask Hagibis AI chat history
   hgb ask &lt;text&gt;  Ask Hagibis AI about active tab
 

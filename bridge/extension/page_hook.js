@@ -37,14 +37,15 @@
         __hgb_bridge__: "from_page",
         event: String(eventType || "event"),
         data: data && typeof data === "object" ? data : {},
-        url: String(location.href || ""),
+        url: redactSecrets(String(location.href || "")),
         ts_ms: Date.now(),
       };
       window.__HGB_EXEC_STATE__.last_events.push({ event: payload.event, ts_ms: payload.ts_ms });
       if (window.__HGB_EXEC_STATE__.last_events.length > 40) {
         window.__HGB_EXEC_STATE__.last_events.shift();
       }
-      window.postMessage(payload, "*");
+      const targetOrigin = (location && location.origin && location.origin !== "null") ? location.origin : "*";
+      window.postMessage(payload, targetOrigin);
     } catch (_) {}
   }
 
@@ -114,21 +115,23 @@
       if (mock) {
         const bodyStr = typeof mock.body === "string" ? mock.body : String(mock.body || "");
         const status = Number(mock.status || 200);
+        const safeReqUrl = redactSecrets(reqUrl);
         postTelemetry("ajax_activity", {
           kind: "fetch_mock",
-          url: reqUrl,
+          url: safeReqUrl,
           method: String(method).toUpperCase(),
           status,
           duration_ms: Date.now() - started,
           mocked: true,
         });
-        return new Response(bodyStr, { status, headers: mock.headers || {} });
+        const nullBody = status === 101 || status === 204 || status === 205 || status === 304;
+        return new Response(nullBody ? null : bodyStr, { status, headers: mock.headers || {} });
       }
       try {
         const resp = await origFetch(input, init);
         const entry = {
           kind: "fetch",
-          url: reqUrl,
+          url: redactSecrets(reqUrl),
           method: String(method).toUpperCase(),
           status: resp.status,
           duration_ms: Date.now() - started,
@@ -151,9 +154,9 @@
       } catch (err) {
         postTelemetry("ajax_activity", {
           kind: "fetch_error",
-          url: reqUrl,
+          url: redactSecrets(reqUrl),
           method: String(method).toUpperCase(),
-          error: String((err && err.message) || err || "fetch_failed").slice(0, 200),
+          error: redactSecrets(String((err && err.message) || err || "fetch_failed").slice(0, 200)),
           duration_ms: Date.now() - started,
           mocked: false,
         });
@@ -211,7 +214,7 @@
           postTelemetry("ajax_activity", {
             kind: "xhr",
             method: meta.method,
-            url: meta.url,
+            url: redactSecrets(meta.url),
             status,
             duration_ms: 0,
             mocked: true,
@@ -236,7 +239,7 @@
         this.addEventListener("loadend", () => {
           postTelemetry("ajax_activity", {
             kind: "xhr",
-            url: meta.url,
+            url: redactSecrets(meta.url),
             method: meta.method,
             status: this.status,
             duration_ms: Date.now() - meta.ts,
@@ -285,7 +288,7 @@
 
     function WrappedWS(url, protocols) {
       const ws = protocols !== undefined ? new OrigWS(url, protocols) : new OrigWS(url);
-      const safeUrl = String(url || "").slice(0, 240);
+      const safeUrl = redactSecrets(String(url || "").slice(0, 240));
       ws.addEventListener("open", () => {
         if (allowWsEmit()) {
           postTelemetry("ws_frame", { direction: "open", url: safeUrl, byte_length: 0, preview: "" });
@@ -321,7 +324,7 @@
     if (typeof orig === "function") {
       console[level] = function (...args) {
         const text = redactSecrets(args.map((a) => (typeof a === "string" ? a : (a && a.message) || String(a))).join(" ").slice(0, 1024));
-        postTelemetry("console", { level, text, url: String(location.href || "") });
+        postTelemetry("console", { level, text, url: redactSecrets(String(location.href || "")) });
         return orig.apply(console, args);
       };
     }
@@ -331,11 +334,11 @@
     if (!ev || !ev.message) return;
     postTelemetry("runtime_error", {
       error_type: "runtime_error",
-      message: String(ev.message).slice(0, 500),
-      source_url: String(ev.filename || location.href || ""),
+      message: redactSecrets(String(ev.message).slice(0, 500)),
+      source_url: redactSecrets(String(ev.filename || location.href || "")),
       line: Number(ev.lineno || 1),
       col: Number(ev.colno || 1),
-      stack: ev.error && ev.error.stack ? String(ev.error.stack).slice(0, 1200) : "",
+      stack: ev.error && ev.error.stack ? redactSecrets(String(ev.error.stack).slice(0, 1200)) : "",
     });
   });
 
@@ -343,11 +346,11 @@
     const reason = ev && ev.reason;
     postTelemetry("runtime_error", {
       error_type: "unhandledrejection",
-      message: String((reason && reason.message) || reason || "Unhandled promise rejection").slice(0, 500),
-      source_url: String(location.href || ""),
+      message: redactSecrets(String((reason && reason.message) || reason || "Unhandled promise rejection").slice(0, 500)),
+      source_url: redactSecrets(String(location.href || "")),
       line: 1,
       col: 1,
-      stack: reason && reason.stack ? String(reason.stack).slice(0, 1200) : "",
+      stack: reason && reason.stack ? redactSecrets(String(reason.stack).slice(0, 1200)) : "",
     });
   });
 })();

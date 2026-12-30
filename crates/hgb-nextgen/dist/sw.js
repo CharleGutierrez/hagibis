@@ -1,15 +1,21 @@
-// 🪽 Hagibis Sovereign PWA Studio Service Worker (Resilient Per-Asset Precache & Offline Fallbacks)
-const CACHE_NAME = 'hgb-pwa-v21';
-const CDN_CACHE_NAME = 'hgb-pwa-cdn-v21';
-const MAX_CACHE_ENTRIES = 160;
-const MAX_SHELL_CACHE_ENTRIES = 120;
+// 🪽 Hagibis Sovereign PWA Studio Service Worker (Hardened v22)
+const CACHE_NAME = 'hgb-pwa-v22';
+const CDN_CACHE_NAME = 'hgb-pwa-cdn-v22';
+const MAX_CACHE_ENTRIES = 120;
+const MAX_SHELL_CACHE_ENTRIES = 60;
+
+const ALLOWED_CDN_HOSTS = new Set([
+    'cdnjs.cloudflare.com',
+    'cdn.jsdelivr.net'
+]);
 
 const LOCAL_SHELL_ASSETS = [
     '/',
     '/cockpit',
     '/manifest.json',
-    '/manifest.webmanifest',
     '/icon.svg',
+    '/icon-192.png',
+    '/icon-512.png',
     '/hgb_kernel.wasm'
 ];
 
@@ -35,16 +41,23 @@ async function trimCache(cacheName, maxEntries) {
     } catch (_) {}
 }
 
+function isCacheableResponse(resp) {
+    if (!resp || !resp.ok) return false;
+    const cc = (resp.headers.get('cache-control') || '').toLowerCase();
+    if (cc.includes('no-store') || cc.includes('private')) return false;
+    return true;
+}
+
 function buildOfflineCdnFallback(pathname) {
     if (pathname.endsWith('.css')) {
         return new Response('/* Hagibis offline CSS fallback */', {
-            status: 200,
+            status: 503,
             headers: { 'Content-Type': 'text/css; charset=utf-8' }
         });
     }
     if (pathname.endsWith('.js')) {
-        return new Response('/* Hagibis offline JS fallback */', {
-            status: 200,
+        return new Response('/* Hagibis offline JS unavailable */', {
+            status: 503,
             headers: { 'Content-Type': 'application/javascript; charset=utf-8' }
         });
     }
@@ -61,7 +74,7 @@ self.addEventListener('install', (event) => {
             LOCAL_SHELL_ASSETS.map(async (url) => {
                 try {
                     const resp = await fetch(url, { cache: 'reload' });
-                    if (resp && resp.ok) {
+                    if (isCacheableResponse(resp)) {
                         await shellCache.put(url, resp);
                     }
                 } catch (err) {
@@ -75,7 +88,7 @@ self.addEventListener('install', (event) => {
             OPTIONAL_CDN_ASSETS.map(async (url) => {
                 try {
                     const resp = await fetch(url, { mode: 'cors' });
-                    if (resp && (resp.ok || resp.type === 'opaque')) {
+                    if (resp && resp.ok && resp.type === 'cors') {
                         await cdnCache.put(url, resp);
                     }
                 } catch (err) {
@@ -103,12 +116,21 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
-    const url = new URL(event.request.url);
+    let url;
+    try {
+        url = new URL(event.request.url);
+    } catch (_) {
+        return;
+    }
 
-    // Bypass caching for dynamic Axum API routes, WebSockets, token-bearing URLs, or mutations
+    const reqHeaders = event.request.headers;
+    // Bypass caching for dynamic Axum API routes, WebSockets, auth/token requests, or mutations
     if (
         !url.protocol.startsWith('http') ||
         url.searchParams.has('token') ||
+        reqHeaders.has('authorization') ||
+        reqHeaders.has('x-hgb-token') ||
+        (reqHeaders.get('upgrade') || '').toLowerCase() === 'websocket' ||
         url.pathname.startsWith('/api/') ||
         url.pathname.startsWith('/v1/') ||
         url.pathname.startsWith('/ws/') ||
@@ -120,30 +142,31 @@ self.addEventListener('fetch', (event) => {
         return;
     }
 
-    const isCdnAsset =
-        url.hostname.includes('cdnjs.cloudflare.com') ||
-        url.hostname.includes('cdn.jsdelivr.net') ||
-        url.hostname.includes('cdn.jsdelivr');
+    const isCdnAsset = ALLOWED_CDN_HOSTS.has(url.hostname.toLowerCase());
     const isWasmKernel = url.pathname === '/hgb_kernel.wasm' || url.pathname.startsWith('/hgb_kernel/');
 
-    // Strategy A: Resilient Cache-First for optional CDN assets (offline fallback if unreachable)
+    // Strategy A: Resilient Stale-While-Revalidate for allowlisted CORS CDN assets (skip Pyodide cache bloat)
     if (isCdnAsset) {
+        const skipStore = url.pathname.includes('/pyodide/');
         event.respondWith((async () => {
             const cdnCache = await caches.open(CDN_CACHE_NAME);
             const cached = await cdnCache.match(event.request);
             if (cached) {
-                fetch(event.request).then((networkResp) => {
-                    if (networkResp && (networkResp.ok || networkResp.type === 'opaque')) {
-                        cdnCache.put(event.request, networkResp.clone());
-                    }
-                }).catch(() => {});
+                event.waitUntil(
+                    fetch(event.request).then(async (networkResp) => {
+                        if (!skipStore && networkResp && networkResp.ok && networkResp.type === 'cors') {
+                            await cdnCache.put(event.request, networkResp.clone());
+                            await trimCache(CDN_CACHE_NAME, MAX_CACHE_ENTRIES);
+                        }
+                    }).catch(() => {})
+                );
                 return cached;
             }
             try {
                 const networkResp = await fetch(event.request);
-                if (networkResp && (networkResp.ok || networkResp.type === 'opaque')) {
+                if (!skipStore && networkResp && networkResp.ok && networkResp.type === 'cors') {
                     await cdnCache.put(event.request, networkResp.clone());
-                    trimCache(CDN_CACHE_NAME, MAX_CACHE_ENTRIES);
+                    event.waitUntil(trimCache(CDN_CACHE_NAME, MAX_CACHE_ENTRIES));
                 }
                 return networkResp;
             } catch (_) {
@@ -153,12 +176,24 @@ self.addEventListener('fetch', (event) => {
         return;
     }
 
-    // Strategy B: Cache-First for local Wasm microkernel
+    // Strategy B: Stale-while-revalidate for unhashed /hgb_kernel.wasm, Cache-First for hashed URLs
     if (isWasmKernel) {
+        const isHashed = url.pathname.startsWith('/hgb_kernel/');
         event.respondWith((async () => {
             const shellCache = await caches.open(CACHE_NAME);
             const cached = await shellCache.match(event.request);
-            if (cached) return cached;
+            if (cached) {
+                if (!isHashed) {
+                    event.waitUntil(
+                        fetch(event.request).then(async (resp) => {
+                            if (resp && resp.ok) {
+                                await shellCache.put(event.request, resp.clone());
+                            }
+                        }).catch(() => {})
+                    );
+                }
+                return cached;
+            }
             try {
                 const networkResp = await fetch(event.request);
                 if (networkResp && networkResp.ok) {
@@ -183,9 +218,9 @@ self.addEventListener('fetch', (event) => {
         const shellCache = await caches.open(CACHE_NAME);
         try {
             const networkResp = await fetch(event.request);
-            if (networkResp && networkResp.ok) {
+            if (isCacheableResponse(networkResp)) {
                 await shellCache.put(event.request, networkResp.clone());
-                trimCache(CACHE_NAME, MAX_SHELL_CACHE_ENTRIES);
+                event.waitUntil(trimCache(CACHE_NAME, MAX_SHELL_CACHE_ENTRIES));
             }
             return networkResp;
         } catch (_) {

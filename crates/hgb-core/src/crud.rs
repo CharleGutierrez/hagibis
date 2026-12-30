@@ -43,12 +43,18 @@ async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
 
 #[cfg(unix)]
 fn kill_process_group_sigkill(pid: u32) {
-    let _ = std::process::Command::new("kill")
-        .args(["-KILL", &format!("-{}", pid)])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    let self_pid = std::process::id();
+    if pid <= 1 || pid == self_pid {
+        return;
+    }
+    if let Ok(p) = libc::pid_t::try_from(pid) {
+        if p > 1 {
+            // SAFETY: p > 1 guarantees -p < -1 (never -1 broadcast or 0 own pgid).
+            unsafe {
+                let _ = libc::kill(-p, libc::SIGKILL);
+            }
+        }
+    }
 }
 
 /// Configuration options for sandboxed command execution

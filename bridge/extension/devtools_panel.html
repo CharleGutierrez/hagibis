@@ -8,7 +8,7 @@
 <body class="devtools-body">
   <div class="card">
     <div class="card-title">
-      <span>Hagibis AI — DevTools Symbiosis Panel</span>
+      <span>Hagibis AI — DevTools Live Debugger</span>
       <span class="badge warn" id="dt-badge">CHECKING</span>
     </div>
     <div class="inline-actions">
@@ -16,9 +16,43 @@
       <button type="button" class="btn" id="dt-ping">Ping Host</button>
       <button type="button" class="btn" id="dt-semantic-dom">Semantic DOM</button>
       <button type="button" class="btn" id="dt-extract-intel">MD/Tables/A11y</button>
+      <button type="button" class="btn" id="dt-vitals">Web Vitals</button>
+      <button type="button" class="btn" id="dt-overflow">Overflow</button>
+      <button type="button" class="btn" id="dt-hmr">HMR Reload</button>
+      <button type="button" class="btn" id="dt-bug-md">Bug .md</button>
       <button type="button" class="btn" id="dt-screenshot">Screenshot</button>
       <button type="button" class="btn" id="dt-pick-element">Pick Element</button>
+      <button type="button" class="btn primary" id="dt-ask-dollar0">Ask AI: $0</button>
       <button type="button" class="btn danger" id="dt-send-healer">Send Error + DOM to Self-Healer</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">
+      <span>Live Errors &amp; Failed Requests (4xx / 5xx)</span>
+      <div class="inline-actions">
+        <button type="button" class="btn primary" id="dt-errors-refresh">Refresh Feed</button>
+        <button type="button" class="btn" id="dt-ide-rca">Run IDE RCA</button>
+      </div>
+    </div>
+    <div id="dt-failed-list" class="event-list" style="max-height:150px;">
+      <div class="muted">Click Refresh Feed to load errors and failed requests.</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">
+      <span>Ask Hagibis AI (Inline)</span>
+      <select id="dt-ai-backend" aria-label="DevTools AI backend" style="width:auto;padding:2px 4px;font-size:10px;">
+        <option value="ollama">Ollama :11434</option>
+        <option value="workspace_agent">Workspace Agent :4173</option>
+      </select>
+    </div>
+    <div class="ai-chat-log" id="dt-ai-log" style="min-height:120px;max-height:220px;"></div>
+    <div class="row" style="margin-top:6px;">
+      <input type="text" id="dt-ai-prompt" placeholder="Ask about this inspected tab, $0, or errors...">
+      <button type="button" class="btn primary" id="dt-ai-ask">Ask</button>
+      <button type="button" class="btn danger" id="dt-ai-stop">Stop</button>
     </div>
   </div>
 
@@ -30,7 +64,7 @@
     </div>
   </div>
 
-  <pre class="output" id="dt-output" style="margin:0; max-height:280px;">DevTools panel ready.</pre>
+  <pre class="output" id="dt-output" style="margin:0; max-height:220px;">DevTools panel ready.</pre>
   <script src="devtools_panel.js"></script>
 </body>
 </html>

@@ -76,7 +76,11 @@ async function loadOptions() {
     if (cockpitUrlEl) cockpitUrlEl.value = s.cockpitUrl || "http://127.0.0.1:8998/cockpit";
     document.getElementById("opt-ide-url").value = s.ideUrl || "http://127.0.0.1:4173";
     document.getElementById("opt-ide-token").value = s.ideToken || "";
+    const aiBackendEl = document.getElementById("opt-ai-backend");
+    if (aiBackendEl) aiBackendEl.value = s.aiBackend === "workspace_agent" ? "workspace_agent" : "ollama";
     document.getElementById("opt-hmr").checked = s.hmrEnabled !== false;
+    const autoRamEl = document.getElementById("opt-auto-ram-guard");
+    if (autoRamEl) autoRamEl.checked = Boolean(s.autoRamGuard);
     document.getElementById("opt-dom").checked = streams.dom_mutation !== false;
     document.getElementById("opt-ws").checked = streams.ws_frame !== false;
     document.getElementById("opt-layout").checked = streams.layout_thrash !== false;
@@ -179,6 +183,14 @@ document.getElementById("opt-save").addEventListener("click", async () => {
     cockpitUrl,
     ideUrl: ideUrl.replace(/\/+$/, ""),
     ideToken: document.getElementById("opt-ide-token").value.trim(),
+    aiBackend: (() => {
+      const el = document.getElementById("opt-ai-backend");
+      return el && el.value === "workspace_agent" ? "workspace_agent" : "ollama";
+    })(),
+    autoRamGuard: (() => {
+      const el = document.getElementById("opt-auto-ram-guard");
+      return Boolean(el && el.checked);
+    })(),
     hmrEnabled: document.getElementById("opt-hmr").checked,
     streams: {
       dom_mutation: document.getElementById("opt-dom").checked,

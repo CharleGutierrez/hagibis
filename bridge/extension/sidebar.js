@@ -616,8 +616,12 @@ async function submitSbPrompt(promptText) {
   const sel = document.getElementById("sb-model-select");
   const ctxChk = document.getElementById("sb-ai-context");
   const ctxModeSel = document.getElementById("sb-ai-ctx-mode");
+  const backendEl = document.getElementById("sb-ai-backend");
+  const cmpSel = document.getElementById("sb-ai-compare-tab");
   const contextMode = ctxChk && !ctxChk.checked ? "off" : (ctxModeSel ? ctxModeSel.value : "balanced");
   const model = sel && sel.value ? sel.value : "";
+  const backend = backendEl ? backendEl.value : undefined;
+  const compareTabId = cmpSel && cmpSel.value ? Number(cmpSel.value) : undefined;
   appendSbAiBubble("user", prompt, "YOU");
 
   const box = document.getElementById("sb-ai-log");
@@ -654,6 +658,8 @@ async function submitSbPrompt(promptText) {
     res = await sbRun("ask_hagibis", {
       prompt,
       model: model || undefined,
+      backend,
+      compare_tab_id: compareTabId,
       include_context: contextMode !== "off",
       context_mode: contextMode,
       use_ide: true,
@@ -679,6 +685,7 @@ async function submitSbPrompt(promptText) {
   if (res && res.ok) {
     lastSbAiHistoryVersion = lastSbAiHistoryVersion >= 0 ? lastSbAiHistoryVersion + 1 : 0;
     const answer = ansText || JSON.stringify(res.data || res);
+    lastSbAnswer = answer;
     const contLabel = res.continuations > 0 ? " • full" : "";
     const fbLabel = res.fallback_reason === "timeout_switched_to_fast_model" ? " (fast fallback)" : "";
     const tpsLabel = res.tok_per_sec ? ` • ${res.tok_per_sec} t/s` : "";
@@ -755,7 +762,7 @@ sbRun("ide_models").then((res) => {
     sel.appendChild(opt);
   });
 }).catch(() => {});
-setInterval(poll, 2000);
+setInterval(poll, 4000);
 
 function sbOn(id, ev, fn) {
   const el = document.getElementById(id);
@@ -834,10 +841,10 @@ const SB_LAYOUT_DEFAULTS = {
   aiH: 280,
   telH: 220,
   outH: 130,
-  collapsed: {},
+  collapsed: { net: true, vitals: true, kernel: true, ide: true },
   order: {
     primary: ["actions", "model", "ai"],
-    secondary: ["heal", "telemetry", "output"],
+    secondary: ["heal", "telemetry", "output", "net", "vitals", "kernel", "ide"],
   },
   focusedPane: "",
 };
@@ -973,7 +980,7 @@ function setSidebarPreset(mode) {
     sbLayoutState.collapsed = { ...sbLayoutState.collapsed, ai: false, heal: true, output: true };
     sbLayoutState.aiH = 420;
   } else if (mode === "debug") {
-    sbLayoutState.collapsed = { ...sbLayoutState.collapsed, heal: false, telemetry: false, output: false };
+    sbLayoutState.collapsed = { ...sbLayoutState.collapsed, heal: false, telemetry: false, output: false, net: false, vitals: false };
     sbLayoutState.aiH = 180;
     sbLayoutState.telH = 260;
     sbLayoutState.outH = 160;
@@ -1090,6 +1097,9 @@ function attachVerticalSplitter(id) {
     const startPct = clampBoundary(sbLayoutState.leftColPct, 28, 72, 54);
     const totalW = Math.max(300, Number((bench && bench.clientWidth) || (typeof window !== "undefined" && window.innerWidth) || 600));
     if (el.classList && el.classList.add) el.classList.add("dragging");
+    if (typeof el.setPointerCapture === "function" && ev.pointerId !== undefined) {
+      try { el.setPointerCapture(ev.pointerId); } catch (_) {}
+    }
     const onMove = (mEv) => {
       const deltaPct = ((Number(mEv.clientX || 0) - startX) / totalW) * 100;
       sbLayoutState.leftColPct = clampBoundary(startPct + deltaPct, 28, 72, 54);
@@ -1097,15 +1107,20 @@ function attachVerticalSplitter(id) {
     };
     const onUp = () => {
       if (el.classList && el.classList.remove) el.classList.remove("dragging");
+      if (typeof el.releasePointerCapture === "function" && ev.pointerId !== undefined) {
+        try { el.releasePointerCapture(ev.pointerId); } catch (_) {}
+      }
       if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onUp);
       }
       saveSidebarLayout(sbLayoutState);
     };
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onUp);
     }
   });
   el.addEventListener("dblclick", () => {
@@ -1202,3 +1217,284 @@ function initSidebarLayout() {
 }
 
 initSidebarLayout();
+
+// === P0/P1/P2 Sidebar Parity Workbench & Push Streaming ===
+let lastSbMacroSteps = [];
+let lastSbAnswer = "";
+let lastSbHitlId = "";
+let sbPickedElement = null;
+
+function formatSbMacroExport(steps, fmt) {
+  const list = Array.isArray(steps) ? steps : [];
+  if (fmt === "playwright") {
+    const body = list.map((s) => {
+      const sel = JSON.stringify(String(s.selector || ""));
+      if (s.kind === "click") return `  await page.locator(${sel}).click();`;
+      if (s.kind === "input" || s.kind === "change") return s.redacted ? `  // redacted ${sel}` : `  await page.locator(${sel}).fill(${JSON.stringify(String(s.value || ""))});`;
+      return `  // step: ${s.kind} ${sel}`;
+    }).join("\n");
+    return `import { test } from '@playwright/test';\n\ntest('hagibis macro', async ({ page }) => {\n${body}\n});\n`;
+  }
+  if (fmt === "python_unittest") {
+    return `import json, time, unittest\nfrom bridge.ipc_bus import LocalIpcBus\n\nclass TestHagibisMacro(unittest.TestCase):\n    def test_flow(self):\n        steps = json.loads(${JSON.stringify(JSON.stringify(list))})\n        self.assertEqual(len(steps), ${list.length})\n`;
+  }
+  if (fmt === "hgb_cli") {
+    return list.map((s) => {
+      const payload = JSON.stringify({ kind: String(s.kind || "click"), selector: String(s.selector || ""), text: s.redacted ? "" : String(s.value || "") });
+      return `hgb browser send --topic firefox.cmd.dispatch_synthetic_event --payload ${JSON.stringify(payload)}`;
+    }).join("\n");
+  }
+  return JSON.stringify(list, null, 2);
+}
+
+function renderSbPickedChip(el) {
+  sbPickedElement = el && el.selector ? el : null;
+  const chip = document.getElementById("sb-picked-chip");
+  const lbl = document.getElementById("sb-picked-label");
+  if (!chip || !lbl) return;
+  if (sbPickedElement) {
+    lbl.textContent = `Picked: <${sbPickedElement.tag || "el"}> ${sbPickedElement.selector}`;
+    chip.classList.add("visible");
+  } else {
+    chip.classList.remove("visible");
+  }
+}
+
+function updateSbCtxEstimate() {
+  const badge = document.getElementById("sb-ai-ctx-est");
+  const modeEl = document.getElementById("sb-ai-ctx-mode");
+  const chk = document.getElementById("sb-ai-context");
+  if (!badge) return;
+  const mode = (chk && !chk.checked) ? "off" : (modeEl ? modeEl.value : "balanced");
+  const map = { off: "~0t", compact: "~350t", balanced: "~550t", full: "~800t" };
+  badge.textContent = map[mode] || "~550t";
+}
+sbOn("sb-ai-ctx-mode", "change", updateSbCtxEstimate);
+sbOn("sb-ai-context", "change", updateSbCtxEstimate);
+updateSbCtxEstimate();
+
+sbOn("sb-picked-ask", "click", () => {
+  if (!sbPickedElement) return;
+  submitSbPrompt(`Inspect picked element <${sbPickedElement.tag || "el"}> ${sbPickedElement.selector} for bugs, styling, and accessibility fixes.`);
+});
+sbOn("sb-picked-search", "click", async () => {
+  if (!sbPickedElement) return;
+  const q = sbPickedElement.id || sbPickedElement.selector || sbPickedElement.text || "";
+  if (q) document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("ide_search", { query: q.slice(0, 80) }), null, 2).slice(0, 4000);
+});
+sbOn("sb-picked-clear", "click", async () => {
+  await sbRun("clear_picked_element");
+  renderSbPickedChip(null);
+});
+
+sbOn("sb-hmr", "click", async () => {
+  document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("hmr_reload"), null, 2);
+});
+sbOn("sb-macro-replay", "click", async () => {
+  if (!lastSbMacroSteps.length) {
+    const fetched = await sbRun("macro_get");
+    lastSbMacroSteps = (fetched && fetched.result && fetched.result.steps) || [];
+  }
+  document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("macro_replay", { steps: lastSbMacroSteps }), null, 2);
+});
+sbOn("sb-macro-export", "click", async () => {
+  if (!lastSbMacroSteps.length) {
+    const fetched = await sbRun("macro_get");
+    lastSbMacroSteps = (fetched && fetched.result && fetched.result.steps) || [];
+  }
+  const fmtEl = document.getElementById("sb-macro-fmt");
+  const fmt = fmtEl ? fmtEl.value : "json";
+  document.getElementById("sb-output").textContent = formatSbMacroExport(lastSbMacroSteps, fmt);
+});
+sbOn("sb-kill-switch", "click", async () => {
+  document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("ide_kill_switch", { engaged: true }), null, 2);
+});
+sbOn("sb-open-cockpit", "click", () => {
+  if (typeof browser !== "undefined" && browser.tabs && browser.tabs.create) {
+    browser.tabs.create({ url: "http://127.0.0.1:8998/cockpit" });
+  }
+});
+sbOn("sb-open-ide", "click", () => {
+  if (typeof browser !== "undefined" && browser.tabs && browser.tabs.create) {
+    browser.tabs.create({ url: "http://127.0.0.1:4173" });
+  }
+});
+sbOn("sb-preset-audit", "click", () => submitSbPrompt("Audit this page for accessibility, security, and performance issues."));
+sbOn("sb-preset-plan", "click", () => submitSbPrompt("Provide a minimal JSON array agent plan (click/input/scroll/highlight) to test this page."));
+sbOn("sb-ai-copy", "click", async () => {
+  const txt = lastSbAnswer || (document.getElementById("sb-ai-log") ? document.getElementById("sb-ai-log").textContent : "");
+  try { if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(String(txt || "")); } catch (_) {}
+  document.getElementById("sb-output").textContent = "Copied AI output.";
+});
+
+async function refreshSbFailedRequests() {
+  const list = document.getElementById("sb-failed-list");
+  if (!list) return;
+  const res = await sbRun("failed_requests_list");
+  list.textContent = "";
+  const items = res && Array.isArray(res.items) ? res.items : [];
+  if (!items.length) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.textContent = "No failed requests captured.";
+    list.appendChild(empty);
+    return;
+  }
+  items.slice(0, 12).forEach((f) => {
+    const row = document.createElement("div");
+    row.className = "failed-req-item";
+    const meta = document.createElement("div");
+    meta.textContent = `${f.method} ${f.status || "ERR"} • ${f.url}`;
+    const acts = document.createElement("div");
+    acts.className = "inline-actions";
+    const curlBtn = document.createElement("button");
+    curlBtn.type = "button"; curlBtn.className = "ai-code-btn"; curlBtn.textContent = "Copy curl";
+    curlBtn.addEventListener("click", async () => {
+      const safeMethod = /^[A-Z]+$/.test(String(f.method || "").toUpperCase()) ? String(f.method).toUpperCase() : "GET";
+      const safeUrl = "'" + String(f.url || "").replace(/'/g, "'\\''") + "'";
+      const cmd = `curl -i -X ${safeMethod} ${safeUrl}`;
+      try { if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(cmd); } catch (_) {}
+      document.getElementById("sb-output").textContent = cmd;
+    });
+    const mockBtn = document.createElement("button");
+    mockBtn.type = "button"; mockBtn.className = "ai-code-btn"; mockBtn.textContent = "Mock 200";
+    mockBtn.addEventListener("click", async () => {
+      let pat = f.url;
+      try { pat = new URL(f.url).pathname; } catch (_) {}
+      document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("set_network_mock", { mock: { url_pattern: pat, status: 200, headers: { "Content-Type": "application/json" }, body: '{"ok":true,"mocked":true}' } }), null, 2);
+    });
+    acts.appendChild(curlBtn); acts.appendChild(mockBtn);
+    row.appendChild(meta); row.appendChild(acts);
+    list.appendChild(row);
+  });
+}
+sbOn("sb-failed-refresh", "click", refreshSbFailedRequests);
+sbOn("sb-failed-clear", "click", async () => { await sbRun("clear_failed_requests"); await refreshSbFailedRequests(); });
+sbOn("sb-mock-add", "click", async () => {
+  const pat = (document.getElementById("sb-mock-pat") || {}).value || "";
+  if (!pat.trim()) return;
+  document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("set_network_mock", { mock: { url_pattern: pat.trim(), status: 200, headers: { "Content-Type": "application/json" }, body: '{"ok":true,"mocked":true}' } }), null, 2);
+});
+sbOn("sb-mock-clear", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("clear_network_mocks"), null, 2); });
+sbOn("sb-necko-add", "click", async () => {
+  const pat = (document.getElementById("sb-necko-pat") || {}).value || "";
+  if (!pat.trim()) return;
+  document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("net_rule_add", { url_pattern: pat.trim(), block: true }), null, 2);
+});
+sbOn("sb-necko-clear", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("net_rule_clear"), null, 2); });
+
+sbOn("sb-vitals-run", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("web_vitals"), null, 2); });
+sbOn("sb-overflow-run", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("layout_overflow_check"), null, 2); });
+sbOn("sb-vp-mobile", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("viewport_preset", { preset: "mobile" }), null, 2); });
+sbOn("sb-vp-tablet", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("viewport_preset", { preset: "tablet" }), null, 2); });
+sbOn("sb-vp-desktop", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("viewport_preset", { preset: "desktop" }), null, 2); });
+sbOn("sb-ports-scan", "click", async () => {
+  const bar = document.getElementById("sb-ports-bar");
+  const res = await sbRun("scan_dev_servers");
+  if (!bar) return;
+  bar.textContent = "";
+  (res && Array.isArray(res.servers) ? res.servers : []).forEach((s) => {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = s.up ? "port-chip up" : "port-chip";
+    chip.textContent = `:${s.port}${s.up ? " UP" : ""}`;
+    chip.addEventListener("click", () => { if (browser && browser.tabs && browser.tabs.create && /^http:\/\/127\.0\.0\.1:\d+$/.test(String(s.url || ""))) browser.tabs.create({ url: s.url }); });
+    bar.appendChild(chip);
+  });
+});
+
+sbOn("sb-snap-save", "click", async () => {
+  const name = ((document.getElementById("sb-snap-name") || {}).value || "").trim();
+  document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("dev_snapshot_save", { name }), null, 2);
+});
+sbOn("sb-snap-load", "click", async () => {
+  const name = ((document.getElementById("sb-snap-name") || {}).value || "").trim();
+  document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("dev_snapshot_load", { name }), null, 2);
+});
+sbOn("sb-snap-del", "click", async () => {
+  const name = ((document.getElementById("sb-snap-name") || {}).value || "").trim();
+  document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("dev_snapshot_delete", { name }), null, 2);
+});
+sbOn("sb-snap-list", "click", async () => {
+  document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("dev_snapshot_list"), null, 2);
+});
+
+sbOn("sb-proc-tree-btn", "click", async () => {
+  const list = document.getElementById("sb-proc-list");
+  const res = await sbRun("firefox_proc_list");
+  const data = (res && res.result) || res;
+  const procs = data && Array.isArray(data.processes) ? data.processes : [];
+  if (!list) return;
+  list.textContent = "";
+  procs.slice(0, 12).forEach((pr) => {
+    const row = document.createElement("div");
+    row.className = "tab-item";
+    const lbl = document.createElement("span");
+    lbl.className = "tab-item-title";
+    lbl.textContent = `PID ${pr.pid} ${pr.role || pr.type || ""} ${pr.rss_mb || pr.pss_mb || "?"}MB`;
+    const acts = document.createElement("div");
+    acts.className = "inline-actions";
+    const niceBtn = document.createElement("button");
+    niceBtn.type = "button"; niceBtn.className = "ai-code-btn"; niceBtn.textContent = "Nice";
+    niceBtn.addEventListener("click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("firefox_proc_nice", { pid: pr.pid, nice: 15 }), null, 2); });
+    const killBtn = document.createElement("button");
+    killBtn.type = "button"; killBtn.className = "ai-code-btn"; killBtn.textContent = "Kill";
+    killBtn.addEventListener("click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("firefox_proc_terminate", { pid: pr.pid }), null, 2); });
+    acts.appendChild(niceBtn); acts.appendChild(killBtn);
+    row.appendChild(lbl); row.appendChild(acts);
+    list.appendChild(row);
+  });
+});
+sbOn("sb-mem-pressure-btn", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("firefox_mem_pressure"), null, 2); });
+sbOn("sb-addon-list-btn", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("addon_list"), null, 2).slice(0, 4000); });
+sbOn("sb-privacy-btn", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("privacy_get"), null, 2); });
+sbOn("sb-tab-reload", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("tab_reload", { bypass_cache: true }), null, 2); });
+sbOn("sb-tab-pin", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("tab_pin", { pinned: true }), null, 2); });
+sbOn("sb-tab-mute", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("tab_mute", { muted: true }), null, 2); });
+sbOn("sb-tab-dup", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("tab_duplicate"), null, 2); });
+sbOn("sb-tab-pdf", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("tab_save_pdf"), null, 2); });
+sbOn("sb-proxy-add", "click", async () => {
+  const h = ((document.getElementById("sb-proxy-host") || {}).value || "").trim();
+  const u = ((document.getElementById("sb-proxy-url") || {}).value || "").trim();
+  if (!h || !u) return;
+  document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("proxy_rule_add", { host_pattern: h, proxy_url: u }), null, 2);
+});
+sbOn("sb-proxy-clear", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("proxy_rule_clear"), null, 2); });
+
+sbOn("sb-ide-search-btn", "click", async () => {
+  const q = ((document.getElementById("sb-ide-search-q") || {}).value || "").trim();
+  document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("ide_search", { query: q }), null, 2).slice(0, 4000);
+});
+sbOn("sb-ide-rca-btn", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("ide_rca"), null, 2).slice(0, 4000); });
+sbOn("sb-ide-tests-btn", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("ide_run_tests"), null, 2).slice(0, 4000); });
+sbOn("sb-ide-cp-btn", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("ide_checkpoints", { op: "list" }), null, 2).slice(0, 4000); });
+sbOn("sb-inbox-btn", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("browser_inbox_list"), null, 2).slice(0, 4000); });
+sbOn("sb-hitl-refresh", "click", async () => {
+  const res = await sbRun("ide_hitl_pending");
+  const pending = res && res.ide_hitl && Array.isArray(res.ide_hitl.pending) ? res.ide_hitl.pending : [];
+  if (pending[0] && pending[0].id) lastSbHitlId = String(pending[0].id);
+  document.getElementById("sb-output").textContent = JSON.stringify(res, null, 2).slice(0, 4000);
+});
+sbOn("sb-hitl-approve", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("ide_hitl_decide", { id: lastSbHitlId, decision: "approve" }), null, 2); });
+sbOn("sb-hitl-deny", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("ide_hitl_decide", { id: lastSbHitlId, decision: "deny" }), null, 2); });
+
+if (typeof browser !== "undefined" && browser.runtime && typeof browser.runtime.connect === "function") {
+  try {
+    const sbPort = browser.runtime.connect({ name: "hagibis_ui_stream" });
+    if (sbPort && sbPort.onMessage && typeof sbPort.onMessage.addListener === "function") {
+      sbPort.onMessage.addListener((ev) => {
+        if (!ev || typeof ev !== "object") return;
+        if (ev.type === "picked_element") renderSbPickedChip(ev.element);
+        if (ev.type === "snapshot" && ev.last_picked_element) renderSbPickedChip(ev.last_picked_element);
+        if (ev.type === "ram_pressure" && ev.pressure && ev.pressure.advice && ev.pressure.advice !== "ok") {
+          const out = document.getElementById("sb-output");
+          if (out) out.textContent = `RAM Watchdog: ${JSON.stringify(ev.pressure)}`;
+        }
+        if (ev.type === "ai_stream" && ev.stream && ev.stream.active && sbAiInFlight && activeSbThinkingBody && ev.stream.text) {
+          activeSbHasStreamedText = true;
+          activeSbThinkingBody.textContent = `${ev.stream.text}\n\n... (streaming)`;
+        }
+      });
+    }
+  } catch (_) {}
+}

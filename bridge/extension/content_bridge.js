@@ -43,6 +43,46 @@
   let flushTimer = null;
   let lastMutationTs = 0;
 
+  // Settings gating for zero-idle-overhead on 8 GB / 2-core hosts
+  let cbSettings = { dom_mutation: true, layout_thrash: true, deniedDomains: [] };
+  let isTopFrame = true;
+  try { isTopFrame = window.top ? (window.top === window) : true; } catch (_) { isTopFrame = false; }
+  function isCurrentHostDenied(list) {
+    if (!Array.isArray(list) || !list.length) return false;
+    const host = String((window.location && window.location.hostname) || "").toLowerCase();
+    if (!host) return false;
+    return list.some((d) => {
+      const rule = String(d || "").trim().toLowerCase();
+      if (!rule) return false;
+      if (rule.startsWith(".")) return host.endsWith(rule) || host === rule.slice(1);
+      return host === rule || host.endsWith(`.${rule}`);
+    });
+  }
+  let observerRunning = false;
+  let layoutStartFn = null;
+  let layoutStopFn = null;
+  function applyCbStreamPolicy(rawSettings) {
+    if (rawSettings && typeof rawSettings === "object") {
+      const streams = rawSettings.streams && typeof rawSettings.streams === "object" ? rawSettings.streams : {};
+      cbSettings = {
+        dom_mutation: streams.dom_mutation !== false,
+        layout_thrash: streams.layout_thrash !== false,
+        deniedDomains: Array.isArray(rawSettings.deniedDomains) ? rawSettings.deniedDomains : [],
+      };
+    }
+    const denied = isCurrentHostDenied(cbSettings.deniedDomains);
+    if (denied || !cbSettings.dom_mutation) {
+      stopObserver();
+    } else {
+      startObserver();
+    }
+    if (isTopFrame && !denied && cbSettings.layout_thrash) {
+      if (layoutStartFn) layoutStartFn();
+    } else if (layoutStopFn) {
+      layoutStopFn();
+    }
+  }
+
   const recentRuntimeErrors = new Map();
   const recentConsoleEvents = new Map();
   const RUNTIME_ERROR_DEDUP_MS = 250;
@@ -768,8 +808,19 @@
   });
 
   function startObserver() {
+    if (observerRunning) return;
     const root = document.documentElement || document;
-    observer.observe(root, { childList: true, subtree: true, attributes: true });
+    try {
+      observer.observe(root, { childList: true, subtree: true, attributes: true });
+      observerRunning = true;
+    } catch (_) {}
+  }
+  function stopObserver() {
+    if (!observerRunning) return;
+    try {
+      if (typeof observer.disconnect === "function") observer.disconnect();
+    } catch (_) {}
+    observerRunning = false;
   }
   startObserver();
 
@@ -1222,17 +1273,18 @@
       } catch (_) {}
     }
 
-    if (typeof requestAnimationFrame === "function") {
+    if (typeof requestAnimationFrame === "function" && isTopFrame) {
       let lastRaf = nowPerf();
       let rafActive = false;
+      let layoutEnabled = true;
       const scheduleFrame = () => {
-        if (rafActive || (typeof document !== "undefined" && document.hidden)) return;
+        if (!layoutEnabled || rafActive || (typeof document !== "undefined" && document.hidden)) return;
         rafActive = true;
         try { requestAnimationFrame(onFrame); } catch (_) { rafActive = false; }
       };
       const onFrame = (ts) => {
         rafActive = false;
-        if (typeof document !== "undefined" && document.hidden) return;
+        if (!layoutEnabled || (typeof document !== "undefined" && document.hidden)) return;
         const cur = typeof ts === "number" ? ts : nowPerf();
         const gap = cur - lastRaf;
         lastRaf = cur;
@@ -1247,9 +1299,17 @@
         }
         scheduleFrame();
       };
+      layoutStartFn = () => {
+        layoutEnabled = true;
+        lastRaf = nowPerf();
+        scheduleFrame();
+      };
+      layoutStopFn = () => {
+        layoutEnabled = false;
+      };
       if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
         document.addEventListener("visibilitychange", () => {
-          if (!document.hidden) {
+          if (!document.hidden && layoutEnabled) {
             lastRaf = nowPerf();
             scheduleFrame();
           }
@@ -2068,15 +2128,17 @@
     }
     if (msg.type === "hagibis_set_network_mock") {
       const rule = msg.mock || msg;
+      const targetOrigin = (window.location && window.location.origin && window.location.origin !== "null") ? window.location.origin : "*";
       try {
-        window.postMessage({ __hgb_bridge__: "to_page", type: "add_mock", rule }, "*");
+        window.postMessage({ __hgb_bridge__: "to_page", type: "add_mock", rule }, targetOrigin);
       } catch (_) {}
       sendResponse(addNetworkMock(rule));
       return true;
     }
     if (msg.type === "hagibis_clear_network_mocks") {
+      const targetOrigin = (window.location && window.location.origin && window.location.origin !== "null") ? window.location.origin : "*";
       try {
-        window.postMessage({ __hgb_bridge__: "to_page", type: "clear_mocks" }, "*");
+        window.postMessage({ __hgb_bridge__: "to_page", type: "clear_mocks" }, targetOrigin);
       } catch (_) {}
       sendResponse(clearNetworkMocks());
       return true;
@@ -2099,6 +2161,22 @@
     }
     if (msg.type === "hagibis_get_context_target") {
       sendResponse({ ok: true, target: lastContextTarget });
+      return true;
+    }
+    if (msg.type === "hagibis_get_selection") {
+      let selText = "";
+      try {
+        if (typeof window.getSelection === "function") {
+          const s = window.getSelection();
+          selText = s ? String(s.toString() || "") : "";
+        }
+      } catch (_) {}
+      sendResponse({
+        ok: true,
+        text: redactSecrets(selText.trim().slice(0, 1600)),
+        url: String((window.location && window.location.href) || ""),
+        title: String((document && document.title) || ""),
+      });
       return true;
     }
     if (msg.type === "hagibis_get_web_vitals") {
@@ -2136,13 +2214,34 @@
     return false;
   });
 
-  // Relay telemetry emitted by MAIN-world page_hook.js to background.js
+  // Relay bounded telemetry emitted by MAIN-world page_hook.js to background.js (strict allowlist)
+  const ALLOWED_PAGE_TELEMETRY_EVENTS = new Set(["ajax_activity", "ws_frame", "console", "runtime_error"]);
   if (typeof window.addEventListener === "function") {
     window.addEventListener("message", (ev) => {
       if (ev.source !== window || !ev.data || ev.data.__hgb_bridge__ !== "from_page") return;
-      emit(String(ev.data.event || "event"), ev.data.data || {});
+      const locOrigin = window.location && window.location.origin ? String(window.location.origin) : "";
+      if (locOrigin && locOrigin !== "null" && ev.origin && ev.origin !== locOrigin) return;
+      const evtName = String(ev.data.event || "");
+      if (!ALLOWED_PAGE_TELEMETRY_EVENTS.has(evtName)) return;
+      emit(evtName, ev.data.data && typeof ev.data.data === "object" ? ev.data.data : {});
     });
   }
+
+  // Sync stream & denylist policy from browser.storage.local (when available)
+  try {
+    if (browser && browser.storage && browser.storage.local && typeof browser.storage.local.get === "function") {
+      Promise.resolve(browser.storage.local.get("hagibis_bridge_settings_v1"))
+        .then((res) => { if (res && res.hagibis_bridge_settings_v1) applyCbStreamPolicy(res.hagibis_bridge_settings_v1); })
+        .catch(() => {});
+    }
+    if (browser && browser.storage && browser.storage.onChanged && typeof browser.storage.onChanged.addListener === "function") {
+      browser.storage.onChanged.addListener((changes, area) => {
+        if (area === "local" && changes && changes.hagibis_bridge_settings_v1) {
+          applyCbStreamPolicy(changes.hagibis_bridge_settings_v1.newValue || {});
+        }
+      });
+    }
+  } catch (_) {}
 
   // Restore saved form state if we just reloaded via HMR
   try {
