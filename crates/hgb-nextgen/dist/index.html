@@ -1715,7 +1715,7 @@
             <div class="breadcrumbs-bar" id="breadcrumbs-bar">
                 <span class="crumb-item" role="button" tabindex="0" aria-label="Reload workspace root" onclick="loadWorkspace()"><i class="fa-solid fa-cube"></i> hagibis</span>
                 <i class="fa-solid fa-chevron-right crumb-sep"></i>
-                <span class="crumb-item crumb-file" id="breadcrumb-file"><i class="fa-brands fa-rust"></i> Select a file...</span>
+                <span class="crumb-item crumb-file" id="breadcrumb-file" role="button" tabindex="0" title="Click to select or open a file (Ctrl+P)" onclick="openFilePickerModal()"><i class="fa-brands fa-rust"></i> Select a file...</span>
                 <div class="breadcrumbs-actions">
                     <span class="crumb-action-btn" role="button" tabindex="0" aria-label="Copy Relative Path" onclick="copyCurrentPath()" title="Copy Relative Path"><i class="fa-regular fa-copy"></i></span>
                     <span class="crumb-action-btn" role="button" tabindex="0" aria-label="Jump to Symbol" onclick="openSymbolsModal()" title="Jump to Symbol (@)"><i class="fa-solid fa-code-branch"></i></span>
@@ -2361,16 +2361,16 @@
         </div>
     </footer>
 
-    <!-- Codebase Search Modal -->
-    <div class="modal-overlay" id="search-modal" role="dialog" aria-modal="true" aria-label="Search Codebase" onclick="closeSearchModal(event)">
+    <!-- Codebase Search & Quick File Picker Modal -->
+    <div class="modal-overlay" id="search-modal" role="dialog" aria-modal="true" aria-label="Select File or Search Codebase" onclick="closeSearchModal(event)">
         <div class="modal-content" onclick="event.stopPropagation()">
             <div class="modal-header">
-                <span><i class="fa fa-magnifying-glass"></i> Search @Codebase (Symbols & Content)</span>
+                <span id="search-modal-title"><i class="fa fa-magnifying-glass"></i> Select File or Search @Codebase</span>
                 <i class="fa fa-xmark" style="cursor:pointer;" onclick="closeSearchModal()"></i>
             </div>
-            <input type="text" class="modal-input" id="modal-search-input" placeholder="Type token, function name, or symbol..." oninput="debounceCodeSearch()">
+            <input type="text" class="modal-input" id="modal-search-input" placeholder="Filter files by name, or type text/symbol to search content..." oninput="debounceCodeSearch()" onkeydown="handleSearchModalKeyDown(event)">
             <div class="modal-list" id="modal-search-results">
-                <div style="padding:14px; color:#71717a; text-align:center;">Type query to scan workspace...</div>
+                <div style="padding:14px; color:#71717a; text-align:center;">Loading workspace files...</div>
             </div>
         </div>
     </div>
@@ -3315,9 +3315,9 @@
             const rootText = escapeHtml(workspaceRootLabel || 'workspace');
             if (!filePath) {
                 bar.innerHTML = `
-                    <span class="crumb-item" onclick="loadWorkspace()"><i class="fa-solid fa-cube"></i> ${rootText}</span>
+                    <span class="crumb-item" role="button" tabindex="0" title="Refresh workspace explorer" onclick="loadWorkspace()"><i class="fa-solid fa-cube"></i> ${rootText}</span>
                     <i class="fa-solid fa-chevron-right crumb-sep"></i>
-                    <span class="crumb-item crumb-file"><i class="fa-brands fa-rust"></i> Select a file...</span>
+                    <span class="crumb-item crumb-file" id="breadcrumb-file" role="button" tabindex="0" title="Click to select or open a file (Ctrl+P)" onclick="openFilePickerModal()"><i class="fa-brands fa-rust"></i> Select a file...</span>
                 `;
                 return;
             }
@@ -3332,12 +3332,15 @@
             else if (ext === 'md') icon = 'fa-markdown fa-brands';
             else if (ext === 'toml') icon = 'fa-gear';
 
-            let crumbsHtml = `<span class="crumb-item" onclick="loadWorkspace()"><i class="fa-solid fa-cube"></i> ${rootText}</span>`;
+            let crumbsHtml = `<span class="crumb-item" role="button" tabindex="0" title="Browse workspace root" onclick="openFilePickerModal('')"><i class="fa-solid fa-cube"></i> ${rootText}</span>`;
+            let accDir = '';
             parts.forEach(p => {
                 if (!p || p === '.') return;
-                crumbsHtml += ` <i class="fa-solid fa-chevron-right crumb-sep"></i> <span class="crumb-item">${escapeHtml(p)}</span>`;
+                accDir = accDir ? `${accDir}/${p}` : p;
+                const encDir = encodeURIComponent(accDir);
+                crumbsHtml += ` <i class="fa-solid fa-chevron-right crumb-sep"></i> <span class="crumb-item" role="button" tabindex="0" title="Browse ${escapeHtml(accDir)}" onclick="openFilePickerModal(decodeURIComponent('${encDir}'))">${escapeHtml(p)}</span>`;
             });
-            crumbsHtml += ` <i class="fa-solid fa-chevron-right crumb-sep"></i> <span class="crumb-item crumb-file"><i class="${icon}"></i> ${escapeHtml(fname)}</span>`;
+            crumbsHtml += ` <i class="fa-solid fa-chevron-right crumb-sep"></i> <span class="crumb-item crumb-file" id="breadcrumb-file" role="button" tabindex="0" title="Switch or open another file (Ctrl+P)" onclick="openFilePickerModal('')"><i class="${icon}"></i> ${escapeHtml(fname)}</span>`;
             crumbsHtml += `
                 <div class="breadcrumbs-actions">
                     <span class="crumb-action-btn" onclick="copyCurrentPath()" title="Copy Relative Path"><i class="fa-regular fa-copy"></i></span>
@@ -4745,40 +4748,182 @@
         }
 
         // Codebase Semantic Search Modal
-        function openSearchModal() {
-            document.getElementById('search-modal').style.display = 'flex';
+        let quickPickerDir = '';
+        let quickPickerNodes = [];
+        let quickPickerReqId = 0;
+
+        function flattenQuickPickerNodes(nodes) {
+            const out = [];
+            if (!Array.isArray(nodes)) return out;
+            // Breadth-first: keep ALL direct current-directory entries at the top
+            nodes.forEach(n => {
+                if (!n || !n.path) return;
+                out.push({ name: n.name || n.path, path: n.path, is_dir: Boolean(n.is_dir) });
+            });
+            // Then append 1-level children so filename filtering still finds nested items
+            nodes.forEach(n => {
+                if (n && n.is_dir && Array.isArray(n.children)) {
+                    n.children.forEach(c => {
+                        if (!c || !c.path) return;
+                        out.push({ name: c.name || c.path, path: c.path, is_dir: Boolean(c.is_dir) });
+                    });
+                }
+            });
+            return out;
+        }
+
+        function renderQuickPickerList(container, items, showBackRow) {
+            container.innerHTML = '';
+            const frag = document.createDocumentFragment();
+            if (showBackRow) {
+                const parts = quickPickerDir.split('/').filter(Boolean);
+                parts.pop();
+                const parentDir = parts.join('/');
+                const backRow = document.createElement('div');
+                backRow.className = 'modal-item';
+                backRow.addEventListener('click', () => openFilePickerModal(parentDir));
+                const left = document.createElement('span');
+                const icon = document.createElement('i');
+                icon.className = 'fa fa-arrow-left';
+                icon.style.cssText = 'color:#94a3b8; margin-right:8px;';
+                left.appendChild(icon);
+                left.appendChild(document.createTextNode('.. (Back to parent)'));
+                const right = document.createElement('span');
+                right.style.cssText = 'color:#94a3b8; font-size:11px;';
+                right.textContent = parentDir || '/';
+                backRow.appendChild(left);
+                backRow.appendChild(right);
+                frag.appendChild(backRow);
+            }
+            if (!items || items.length === 0) {
+                const empty = document.createElement('div');
+                empty.style.cssText = 'padding:14px; color:#71717a; text-align:center;';
+                empty.textContent = 'No matching files or folders.';
+                frag.appendChild(empty);
+                container.appendChild(frag);
+                return;
+            }
+            items.slice(0, 120).forEach(n => {
+                const row = document.createElement('div');
+                row.className = 'modal-item';
+                row.addEventListener('click', () => {
+                    if (n.is_dir) {
+                        openFilePickerModal(n.path);
+                    } else {
+                        openFile(n.path);
+                        closeSearchModal();
+                    }
+                });
+                const left = document.createElement('span');
+                const icon = document.createElement('i');
+                icon.className = n.is_dir ? 'fa fa-folder tree-folder' : `${getFileIcon(n.name)} tree-file`;
+                icon.style.marginRight = '8px';
+                left.appendChild(icon);
+                const label = document.createElement('strong');
+                label.textContent = n.path || n.name;
+                left.appendChild(label);
+                const right = document.createElement('span');
+                right.style.cssText = `color:${n.is_dir ? '#facc15' : '#06b6d4'}; font-size:11px;`;
+                right.textContent = n.is_dir ? 'Browse' : 'Open';
+                row.appendChild(left);
+                row.appendChild(right);
+                frag.appendChild(row);
+            });
+            container.appendChild(frag);
+        }
+
+        function handleSearchModalKeyDown(e) {
+            if (!e) return;
+            if (e.key === 'Escape') {
+                closeSearchModal();
+            } else if (e.key === 'Enter') {
+                const first = document.querySelector('#modal-search-results .modal-item');
+                if (first) {
+                    e.preventDefault();
+                    first.click();
+                }
+            }
+        }
+
+        async function openFilePickerModal(dirPath = '') {
+            const modal = document.getElementById('search-modal');
             const input = document.getElementById('modal-search-input');
+            const container = document.getElementById('modal-search-results');
+            const titleEl = document.getElementById('search-modal-title');
+            if (!modal || !input || !container) return;
+            quickPickerDir = String(dirPath || '').replace(/^\/+|\/+$/g, '');
+            if (titleEl) {
+                titleEl.innerHTML = '';
+                const ic = document.createElement('i');
+                ic.className = 'fa fa-folder-open';
+                titleEl.appendChild(ic);
+                titleEl.appendChild(document.createTextNode(quickPickerDir ? ` Select File — ${quickPickerDir}` : ' Select File or Search @Codebase'));
+            }
+            modal.style.display = 'flex';
             input.value = '';
             input.focus();
+            container.innerHTML = '<div style="padding:14px; color:#a1a1aa; text-align:center;">Loading workspace files...</div>';
+            const reqId = ++quickPickerReqId;
+            try {
+                const rawNodes = quickPickerDir
+                    ? await apiInvoke('get_workspace_subdir', { dir: quickPickerDir })
+                    : await apiInvoke('get_workspace_tree');
+                if (reqId !== quickPickerReqId) return;
+                quickPickerNodes = flattenQuickPickerNodes(rawNodes);
+                if (input.value.trim().length > 0) {
+                    runCodeSearch();
+                } else {
+                    renderQuickPickerList(container, quickPickerNodes, Boolean(quickPickerDir));
+                }
+            } catch (err) {
+                if (reqId !== quickPickerReqId) return;
+                container.innerHTML = `<div style="padding:14px; color:#ef4444; text-align:center;">Failed to load files: ${escapeHtml(err)}</div>`;
+            }
+        }
+
+        function openSearchModal() {
+            openFilePickerModal('');
         }
 
         function closeSearchModal() {
-            document.getElementById('search-modal').style.display = 'none';
+            const modal = document.getElementById('search-modal');
+            if (modal) modal.style.display = 'none';
         }
 
         let searchDebounceTimer = null;
         function debounceCodeSearch() {
             clearTimeout(searchDebounceTimer);
-            searchDebounceTimer = setTimeout(runCodeSearch, 300);
+            searchDebounceTimer = setTimeout(runCodeSearch, 200);
         }
 
         async function runCodeSearch() {
-            const query = document.getElementById('modal-search-input').value.trim();
+            const input = document.getElementById('modal-search-input');
             const container = document.getElementById('modal-search-results');
+            if (!input || !container) return;
+            const query = input.value.trim();
             if (!query) {
-                container.innerHTML = '<div style="padding:14px; color:#71717a; text-align:center;">Type query to scan workspace...</div>';
+                renderQuickPickerList(container, quickPickerNodes, Boolean(quickPickerDir));
                 return;
             }
-            container.innerHTML = '<div style="padding:14px; color:#a1a1aa; text-align:center;">Scanning codebase...</div>';
+            const qLower = query.toLowerCase();
+            const fileMatches = quickPickerNodes.filter(n =>
+                (n.name && n.name.toLowerCase().includes(qLower)) ||
+                (n.path && n.path.toLowerCase().includes(qLower))
+            );
+            renderQuickPickerList(container, fileMatches, false);
+            if (query.length < 2) return;
+
             try {
                 const res = await apiInvoke('search_codebase', { query });
-                if (res.matches.length === 0) {
-                    container.innerHTML = '<div style="padding:14px; color:#71717a; text-align:center;">No matches found.</div>';
-                    return;
-                }
-                container.innerHTML = '';
+                if (input.value.trim() !== query) return;
+                const matches = (res && Array.isArray(res.matches)) ? res.matches : [];
+                if (matches.length === 0) return;
                 const frag = document.createDocumentFragment();
-                res.matches.forEach(m => {
+                const divider = document.createElement('div');
+                divider.style.cssText = 'padding:6px 12px; font-size:10px; font-weight:700; text-transform:uppercase; color:#71717a; border-top:1px solid #27272a; margin-top:4px;';
+                divider.textContent = 'Content Matches';
+                frag.appendChild(divider);
+                matches.forEach(m => {
                     const fname = m.path.split('/').pop();
                     const row = document.createElement('div');
                     row.className = 'modal-item';
@@ -4801,7 +4946,9 @@
                 });
                 container.appendChild(frag);
             } catch (err) {
-                container.innerHTML = `<div style="padding:14px; color:#ef4444; text-align:center;">Search error: ${escapeHtml(err)}</div>`;
+                if (fileMatches.length === 0) {
+                    container.innerHTML = `<div style="padding:14px; color:#ef4444; text-align:center;">Search error: ${escapeHtml(err)}</div>`;
+                }
             }
         }
 
