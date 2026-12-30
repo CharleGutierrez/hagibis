@@ -913,7 +913,7 @@ impl OllamaProvider {
         - `record_memory(title: string, decision: string, ...)`: Persist architectural decisions and technical debt to disk.\n\
         - `search_memory(query: string)`: Query project memory across sessions.\n\
         When you need live documentation, current library versions, or fresh web information, invoke your tools via a ```tool_call block or state the query.\n\
-        Always reason step-by-step."
+        Respond in clear natural language or Markdown by default; do not output raw JSON unless explicitly requested or invoking a tool."
     }
 
     /// Parse an incoming prompt string into structured Ollama chat messages.

@@ -1550,13 +1550,14 @@ impl HagibisDaemon {
                 let req_model = hgb_core::validate_and_resolve_active_model(Some(raw_req_model))
                     .unwrap_or_else(|| raw_req_model.to_string());
                 let is_local_ollama = hgb_core::OllamaProvider::is_ollama_model(&req_model);
-                let force_local_apex = std::env::var("HGB_APEX_LOCAL_ENVELOPE").ok().as_deref() == Some("1");
+                let force_interactive_apex = std::env::var("HGB_APEX_INTERACTIVE_ENVELOPE").ok().as_deref() == Some("1")
+                    || std::env::var("HGB_APEX_LOCAL_ENVELOPE").ok().as_deref() == Some("1");
                 let use_apex_envelope = hgb_core::apex_governance::is_apex_governance_enabled()
-                    && (!is_local_ollama || force_local_apex);
+                    && force_interactive_apex;
 
                 let mut final_prompt = prompt.clone();
                 let mut cog_guidance = String::new();
-                if !is_local_ollama || force_local_apex {
+                if !is_local_ollama || force_interactive_apex {
                     if let Ok(cog_ctx) = state.cognitive_runtime.pre_turn_context(&prompt, "daemon", 55.0, 4096) {
                         if !cog_ctx.injected_guidance.is_empty() {
                             cog_guidance = cog_ctx.injected_guidance;
@@ -1591,17 +1592,15 @@ impl HagibisDaemon {
                     }
                     env
                 } else {
-                    if is_local_ollama {
-                        let (sanitized, san_report) = hgb_core::apex_governance::sanitize_untrusted_payload(&prompt);
-                        if san_report.neutralized_count > 0 {
-                            state.cognitive_runtime.alignment_gate.record_governance_event(
-                                "daemon_prompt",
-                                "NEUTRALIZED",
-                                &san_report.summary(),
-                            );
-                        }
-                        final_prompt = sanitized;
+                    let (sanitized, san_report) = hgb_core::apex_governance::sanitize_untrusted_payload(&prompt);
+                    if san_report.neutralized_count > 0 {
+                        state.cognitive_runtime.alignment_gate.record_governance_event(
+                            "daemon_prompt",
+                            "NEUTRALIZED",
+                            &san_report.summary(),
+                        );
                     }
+                    final_prompt = sanitized;
                     if !cog_guidance.is_empty() {
                         final_prompt = format!("{cog_guidance}\n\n{final_prompt}");
                     }
@@ -1693,7 +1692,7 @@ impl HagibisDaemon {
                 let context_salt = apex_env
                     .as_ref()
                     .map(|e| e.directive_blake3.as_str())
-                    .unwrap_or("apex_off");
+                    .unwrap_or("interactive_plain_v1");
                 let context_key = hgb_core::providers::SharedProviderRouter::compute_context_key(
                     &format!("{}|{context_salt}", ws_ctx.to_string_lossy()),
                     &req_model,

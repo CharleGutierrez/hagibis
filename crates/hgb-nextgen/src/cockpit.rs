@@ -4287,7 +4287,7 @@ When you need to execute an action or gather info, emit:
   \"arguments\": { ... }
 }
 ```
-Otherwise, answer directly with high precision.";
+Otherwise, answer directly in clear natural language or Markdown — never wrap normal replies in JSON unless explicitly asked.";
 
     // Track real API/network failures from authenticated providers so we never
     // mislead an authenticated user with "No active model provider credentials discovered."
