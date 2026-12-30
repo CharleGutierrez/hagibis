@@ -434,12 +434,12 @@
         
         /* Bottom Terminal Panel */
         .terminal-panel {
-            height: clamp(130px, 25vh, 260px);
+            height: clamp(200px, 32vh, 320px);
             background: #09090b;
             border-top: 1px solid var(--border-color);
             display: none;
             flex-direction: column;
-            min-height: 80px;
+            min-height: 120px;
             position: relative;
         }
         .terminal-panel.maximized {
@@ -656,7 +656,7 @@
                 --status-height: 22px;
             }
             .terminal-panel {
-                height: 140px;
+                height: clamp(190px, 30vh, 250px);
             }
         }
 
@@ -1173,6 +1173,7 @@
                         <i class="fa fa-file-circle-plus" title="New File" onclick="promptCreateFile()"></i>
                         <i class="fa fa-folder-plus" title="New Folder" onclick="promptCreateFolder()"></i>
                         <i class="fa fa-code-branch" title="AST Symbols" onclick="openSymbolsModal()"></i>
+                        <i class="fa fa-compress" title="Collapse All Folders" onclick="collapseAllWorkspaceFolders()"></i>
                         <i class="fa fa-rotate-right" onclick="loadWorkspace()" title="Refresh Explorer"></i>
                     </div>
                 </div>
@@ -2210,7 +2211,7 @@
             </div>
 
             <!-- Draggable Resizer for Bottom Drawer -->
-            <div class="resizer-h" id="resizer-drawer" title="Drag to resize bottom drawer"></div>
+            <div class="resizer-h" id="resizer-drawer" style="display:none;" title="Drag to resize bottom drawer"></div>
 
             <!-- Bottom Multi-Tab Drawer (Terminal & Diagnostics) -->
             <div class="terminal-panel" id="terminal-drawer">
@@ -2231,9 +2232,9 @@
                         <i class="fa fa-xmark" style="cursor:pointer; color:#a1a1aa; margin-left:6px;" onclick="toggleTerminal()"></i>
                     </div>
                 </div>
-                <div id="drawer-term-content" style="display:flex; flex-direction:column; flex:1; height:calc(100% - 28px); min-height:0; position:relative; overflow:hidden;">
-                    <div id="xterm-sessions-wrapper" style="flex:1; width:100%; height:100%; min-height:0; background:#09090b; position:relative; overflow:hidden;"></div>
-                    <div class="terminal-output" id="terminal-output" style="display:none;">// Terminal Ready. Enter bash command below.</div>
+                <div id="drawer-term-content" style="display:flex; flex-direction:column; flex:1; min-height:0; position:relative; overflow:hidden;">
+                    <div id="xterm-sessions-wrapper" onclick="focusActiveTerminal()" style="flex:1; width:100%; height:100%; min-height:0; background:#09090b; position:relative; overflow:hidden;"></div>
+                    <div class="terminal-output" id="terminal-output" style="display:none; flex:1; min-height:0;">// Terminal Ready. Enter bash command below.</div>
                     <div class="terminal-input-row" style="background:#141416; border-top:1px solid #27272a;">
                         <span class="term-prompt" style="color:#06b6d4; font-weight:700;">PTY $</span>
                         <input type="text" class="terminal-input" id="term-input" placeholder="Type command into interactive PTY shell or interact with terminal above..." onkeydown="handleTermInput(event)">
@@ -2241,12 +2242,12 @@
                         <button class="btn btn-green" id="autofix-btn" style="display:none;" onclick="autoFixTerminalError()"><i class="fa fa-wrench"></i> Auto-Fix with Copilot</button>
                     </div>
                 </div>
-                <div id="drawer-problems-content" style="display:none; flex-direction:column; flex:1; height:calc(100% - 28px); overflow-y:auto;">
+                <div id="drawer-problems-content" style="display:none; flex-direction:column; flex:1; min-height:0; overflow-y:auto;">
                     <div class="problems-list" id="problems-list">
                         <div style="padding:14px; color:#71717a; text-align:center;">No compiler diagnostics. Click 'Check Cargo' to inspect.</div>
                     </div>
                 </div>
-                <div id="drawer-traces-content" style="display:none; flex-direction:column; flex:1; height:calc(100% - 28px); overflow-y:auto; padding:8px 12px; gap:6px;">
+                <div id="drawer-traces-content" style="display:none; flex-direction:column; flex:1; min-height:0; overflow-y:auto; padding:8px 12px; gap:6px;">
                     <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:11px;">
                         <button type="button" class="btn btn-primary" style="padding:2px 8px; font-size:10px;" onclick="refreshOtelCorrelatedTraces()"><i class="fa fa-rotate-right"></i> Sync OTel + HW</button>
                         <button type="button" class="btn" style="padding:2px 8px; font-size:10px; background:#2e1065; border-color:#7c3aed; color:#ddd6fe;" onclick="runIdeAutonomousRca(false)"><i class="fa fa-microscope"></i> Run Autonomous RCA</button>
@@ -3640,6 +3641,7 @@
             }
             const routeMap = {
                 'get_workspace_tree': ['/api/workspace', 'GET'],
+                'get_workspace_subdir': [`/api/workspace?dir=${encodeURIComponent(args.dir || '')}`, 'GET'],
                 'read_file': [`/api/file?path=${encodeURIComponent(args.path)}`, 'GET'],
                 'save_file': ['/api/save_file', 'POST', args],
                 'create_file': ['/api/create_file', 'POST', args],
@@ -3882,14 +3884,17 @@
             return `${rawUrl}${sep}token=${encodeURIComponent(token)}`;
         }
 
+        let pendingEditorBuffer = null;
+
         function initEditor() {
             try {
                 if (typeof require !== 'undefined') {
                     require.config({ waitSeconds: 4, paths: { vs: 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs' } });
                     require(['vs/editor/editor.main'], function () {
+                        const initialTab = (activeTabIdx >= 0 && openTabs[activeTabIdx]) ? openTabs[activeTabIdx] : pendingEditorBuffer;
                         editorInstance = monaco.editor.create(document.getElementById('monaco-root'), {
-                            value: '// 🪽 Welcome to Hagibis Visual IDE & Cursor Studio\n// Select a file from the explorer or press Ctrl+P to search @Codebase.\n',
-                            language: 'rust',
+                            value: initialTab ? initialTab.content : '// 🪽 Welcome to Hagibis Visual IDE & Cursor Studio\n// Select a file from the explorer or press Ctrl+P to search @Codebase.\n',
+                            language: (initialTab && initialTab.lang) || 'rust',
                             theme: 'vs-dark',
                             automaticLayout: false,
                             fontSize: 13,
@@ -4073,7 +4078,17 @@
                                 debounceUpdateGitGutter();
                             }
                         });
+                        pendingEditorBuffer = null;
                         bindGlobalShortcuts();
+                        if (activeTabIdx >= 0 && openTabs[activeTabIdx]) {
+                            editorInstance.layout();
+                            if (typeof checkBufferForMergeConflicts === 'function') {
+                                checkBufferForMergeConflicts(openTabs[activeTabIdx].content, openTabs[activeTabIdx].path);
+                            }
+                            if (typeof renderGutterBreakpoints === 'function') {
+                                renderGutterBreakpoints();
+                            }
+                        }
                     }, function () {
                         activateFallbackEditor();
                     });
@@ -4090,7 +4105,9 @@
             document.getElementById('monaco-root').style.display = 'none';
             const fb = document.getElementById('fallback-editor');
             fb.style.display = 'block';
-            fb.value = '// 🪽 Hagibis Visual IDE (Offline Editor Mode)\n';
+            const initialTab = (activeTabIdx >= 0 && openTabs[activeTabIdx]) ? openTabs[activeTabIdx] : pendingEditorBuffer;
+            fb.value = initialTab ? initialTab.content : '// 🪽 Hagibis Visual IDE (Offline Editor Mode)\n';
+            pendingEditorBuffer = null;
             fb.addEventListener('input', () => {
                 if (activeTabIdx >= 0) {
                     const current = fb.value;
@@ -4110,9 +4127,13 @@
         function setEditorContent(content, lang = 'plaintext') {
             if (isUsingFallback) {
                 document.getElementById('fallback-editor').value = content;
+                pendingEditorBuffer = null;
             } else if (editorInstance) {
                 editorInstance.setValue(content);
                 monaco.editor.setModelLanguage(editorInstance.getModel(), lang);
+                pendingEditorBuffer = null;
+            } else {
+                pendingEditorBuffer = { content, lang };
             }
             if (activeTabIdx >= 0 && openTabs[activeTabIdx] && typeof checkBufferForMergeConflicts === 'function') {
                 checkBufferForMergeConflicts(content, openTabs[activeTabIdx].path);
@@ -4774,39 +4795,80 @@
         // Phase 7C: Multi-Tab Persistent Terminals (portable-pty Multi-Session Manager)
         const ptySessions = new Map(); // id -> { id, name, term, fitAddon, ws, containerEl }
         let activePtySessionId = null;
+        let ptyResizeObserver = null;
+        let ptyInitInFlight = null;
+
+        function focusActiveTerminal() {
+            if (activePtySessionId && ptySessions.has(activePtySessionId)) {
+                const sess = ptySessions.get(activePtySessionId);
+                if (sess && sess.term && typeof sess.term.focus === 'function') sess.term.focus();
+            }
+        }
+
+        function ensurePtyResizeObserver() {
+            if (ptyResizeObserver || typeof ResizeObserver === 'undefined') return;
+            const wrapper = document.getElementById('xterm-sessions-wrapper');
+            if (!wrapper) return;
+            ptyResizeObserver = new ResizeObserver(() => {
+                if (wrapper.offsetParent !== null) {
+                    fitAllTerminals();
+                }
+            });
+            ptyResizeObserver.observe(wrapper);
+        }
 
         async function initPtyTerminal(forceRestart = false) {
             const wrapper = document.getElementById('xterm-sessions-wrapper');
             if (!wrapper) return;
+            ensurePtyResizeObserver();
 
-            try {
-                const sessionList = await apiInvoke('terminal_sessions');
-                if (sessionList && sessionList.length > 0) {
-                    for (const s of sessionList) {
-                        const sid = s.id || s.session_id;
-                        const sname = s.title || s.name || sid;
-                        if (sid && !ptySessions.has(sid)) {
-                            setupPtySessionTab(sid, sname);
-                        }
-                    }
-                    if (!activePtySessionId || !ptySessions.has(activePtySessionId)) {
-                        const firstId = sessionList[0].id || sessionList[0].session_id;
-                        if (firstId) switchTerminalSession(firstId);
-                    }
-                } else {
-                    const newSess = await apiInvoke('terminal_session_new', { title: 'bash-1' });
-                    const sid = newSess.id || newSess.session_id;
-                    const sname = newSess.title || newSess.name || 'bash-1';
-                    setupPtySessionTab(sid, sname);
-                    switchTerminalSession(sid);
-                }
-            } catch (err) {
-                console.warn('Multi-session PTY init notice:', err);
-                if (!activePtySessionId) {
-                    setupPtySessionTab('default', 'bash-1');
-                    switchTerminalSession('default');
+            if (!forceRestart && ptySessions.size > 0 && activePtySessionId && ptySessions.has(activePtySessionId)) {
+                const cur = ptySessions.get(activePtySessionId);
+                if (cur && cur.ws && (cur.ws.readyState === WebSocket.OPEN || cur.ws.readyState === WebSocket.CONNECTING)) {
+                    fitAllTerminals();
+                    return;
                 }
             }
+            if (ptyInitInFlight && !forceRestart) {
+                return ptyInitInFlight;
+            }
+
+            ptyInitInFlight = (async () => {
+                try {
+                    // Create a dedicated session per browser tab so two open IDE tabs never collide
+                    const count = ptySessions.size + 1;
+                    let sid = null;
+                    let sname = `bash-${count}`;
+                    try {
+                        const newSess = await apiInvoke('terminal_session_new', { title: sname });
+                        sid = newSess && (newSess.id || newSess.session_id);
+                        sname = (newSess && (newSess.title || newSess.name)) || sname;
+                    } catch (_) {
+                        // Fallback if MAX_PTY_SESSIONS reached: reuse an existing list entry if present
+                        const sessionList = await apiInvoke('terminal_sessions').catch(() => []);
+                        if (Array.isArray(sessionList) && sessionList.length > 0) {
+                            const last = sessionList[sessionList.length - 1];
+                            sid = last.id || last.session_id;
+                            sname = last.title || last.name || sid;
+                        }
+                    }
+                    if (!sid) {
+                        sid = `tab-${Date.now().toString(36).slice(-6)}`;
+                    }
+                    setupPtySessionTab(sid, sname);
+                    switchTerminalSession(sid);
+                } catch (err) {
+                    console.warn('Multi-session PTY init notice:', err);
+                    if (!activePtySessionId) {
+                        const fallbackId = `tab-${Date.now().toString(36).slice(-6)}`;
+                        setupPtySessionTab(fallbackId, 'bash-1');
+                        switchTerminalSession(fallbackId);
+                    }
+                } finally {
+                    ptyInitInFlight = null;
+                }
+            })();
+            return ptyInitInFlight;
         }
 
         async function createNewTerminalTab() {
@@ -4873,10 +4935,16 @@
                 }
 
                 term.open(sessionContainer);
+                const fallbackTermOut = document.getElementById('terminal-output');
+                if (fallbackTermOut) fallbackTermOut.style.display = 'none';
+                wrapper.style.display = 'block';
             } else {
+                wrapper.style.display = 'none';
                 const fallbackTermOut = document.getElementById('terminal-output');
                 if (fallbackTermOut) {
                     fallbackTermOut.style.display = 'block';
+                    fallbackTermOut.style.flex = '1';
+                    fallbackTermOut.style.minHeight = '0';
                     fallbackTermOut.innerText = '// Offline Terminal Mode (xterm CDN unreachable). Use input bar below.\n';
                 }
             }
@@ -4885,6 +4953,7 @@
             const host = window.location.host || '127.0.0.1:4173';
             const wsUrl = appendAuthTokenQuery(`${wsProto}//${host}/api/terminal/pty/ws?session_id=${encodeURIComponent(id)}`);
             let ws = null;
+            let collidedWithActive = false;
             try {
                 ws = new WebSocket(wsUrl);
                 ws.binaryType = 'arraybuffer';
@@ -4909,18 +4978,36 @@
                 const fallbackDecoder = new TextDecoder('utf-8');
                 ws.onmessage = (e) => {
                     const payload = (e.data instanceof ArrayBuffer) ? new Uint8Array(e.data) : e.data;
+                    const textProbe = (payload instanceof Uint8Array) ? fallbackDecoder.decode(payload, { stream: true }) : String(payload);
+                    if (textProbe && textProbe.includes('already has an active PTY connection')) {
+                        collidedWithActive = true;
+                    }
                     if (term) {
                         term.write(payload);
                     } else {
                         const fallbackTermOut = document.getElementById('terminal-output');
                         if (fallbackTermOut) {
-                            const text = (payload instanceof Uint8Array) ? fallbackDecoder.decode(payload, { stream: true }) : String(payload);
-                            fallbackTermOut.innerText += text;
+                            const clean = typeof stripAnsiCodes === 'function' ? stripAnsiCodes(textProbe) : textProbe;
+                            fallbackTermOut.innerText += clean;
                             fallbackTermOut.scrollTop = fallbackTermOut.scrollHeight;
                         }
                     }
                 };
                 ws.onclose = () => {
+                    if (collidedWithActive && !setupPtySessionTab._retriedCollision) {
+                        setupPtySessionTab._retriedCollision = true;
+                        const oldSess = ptySessions.get(id);
+                        if (oldSess) {
+                            try { if (oldSess.term) oldSess.term.dispose(); } catch (_) {}
+                            if (oldSess.containerEl && oldSess.containerEl.parentNode) {
+                                oldSess.containerEl.parentNode.removeChild(oldSess.containerEl);
+                            }
+                            ptySessions.delete(id);
+                        }
+                        if (activePtySessionId === id) activePtySessionId = null;
+                        initPtyTerminal(true).finally(() => { setupPtySessionTab._retriedCollision = false; });
+                        return;
+                    }
                     const badge = document.getElementById('pty-status-badge');
                     if (badge && activePtySessionId === id) {
                         badge.innerText = 'PTY Closed';
@@ -5069,7 +5156,7 @@
         }
 
         // Bottom Terminal Execution
-        function toggleTerminal() {
+        async function toggleTerminal() {
             const drawer = document.getElementById('terminal-drawer');
             const resizer = document.getElementById('resizer-drawer');
             if (!drawer) return;
@@ -5079,22 +5166,27 @@
                 drawer.style.display = 'none';
                 if (resizer) resizer.style.display = 'none';
             } else {
+                const savedH = localStorage.getItem('hgb-drawer-h');
+                if (savedH && !drawer.classList.contains('maximized')) {
+                    drawer.style.height = savedH;
+                }
                 drawer.style.display = 'flex';
                 if (resizer) resizer.style.display = 'block';
                 switchDrawerTab('term');
-                initPtyTerminal();
-                setTimeout(() => {
-                    if (activePtySessionId) {
-                        const sess = ptySessions.get(activePtySessionId);
-                        if (sess && sess.fitAddon) {
-                            try { sess.fitAddon.fit(); } catch (_) {}
-                            if (sess.ws && sess.ws.readyState === WebSocket.OPEN && sess.term) {
-                                sess.ws.send(JSON.stringify({ type: 'resize', cols: sess.term.cols, rows: sess.term.rows }));
-                            }
-                            if (sess.term) sess.term.focus();
-                        }
-                    }
-                }, 50);
+                const curSess = activePtySessionId ? ptySessions.get(activePtySessionId) : null;
+                if (curSess && curSess.ws && (curSess.ws.readyState === WebSocket.CLOSED || curSess.ws.readyState === WebSocket.CLOSING)) {
+                    await restartPtyTerminal();
+                } else {
+                    await initPtyTerminal();
+                }
+                const focusAndFit = () => {
+                    fitAllTerminals();
+                    const s = activePtySessionId ? ptySessions.get(activePtySessionId) : null;
+                    if (s && s.term) s.term.focus();
+                };
+                focusAndFit();
+                if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focusAndFit);
+                setTimeout(focusAndFit, 100);
             }
             if (editorInstance) editorInstance.layout();
             if (editorInstanceSplit) editorInstanceSplit.layout();
@@ -5107,7 +5199,7 @@
         function runTermQuick(cmd) {
             const activeSess = activePtySessionId ? ptySessions.get(activePtySessionId) : null;
             if (activeSess && activeSess.ws && activeSess.ws.readyState === WebSocket.OPEN) {
-                activeSess.ws.send(JSON.stringify({ type: 'input', data: cmd + '\n' }));
+                activeSess.ws.send(JSON.stringify({ type: 'input', data: cmd + '\r' }));
                 if (activeSess.term) activeSess.term.focus();
             } else {
                 const inp = document.getElementById('term-input');
@@ -5124,14 +5216,18 @@
 
             const activeSess = activePtySessionId ? ptySessions.get(activePtySessionId) : null;
             if (activeSess && activeSess.ws && activeSess.ws.readyState === WebSocket.OPEN) {
-                activeSess.ws.send(JSON.stringify({ type: 'input', data: cmd + '\n' }));
+                activeSess.ws.send(JSON.stringify({ type: 'input', data: cmd + '\r' }));
                 if (activeSess.term) activeSess.term.focus();
                 return;
             }
 
+            const wrapper = document.getElementById('xterm-sessions-wrapper');
+            if (wrapper && (!activeSess || !activeSess.term)) wrapper.style.display = 'none';
             const outputBox = document.getElementById('terminal-output');
             if (outputBox) {
                 outputBox.style.display = 'block';
+                outputBox.style.flex = '1';
+                outputBox.style.minHeight = '0';
                 outputBox.innerText += `\n$ ${cmd}\nRunning...`;
                 outputBox.scrollTop = outputBox.scrollHeight;
             }
@@ -7502,10 +7598,17 @@
             await triggerDiff();
         }
 
-        // Workspace Tree Explorer
+        // Workspace Tree Explorer (lazy loading + persisted expanded dirs + non-blocking status fetch)
+        const expandedWorkspaceDirs = new Set(['src', 'crates']);
+
+        function collapseAllWorkspaceFolders() {
+            expandedWorkspaceDirs.clear();
+            loadWorkspace();
+        }
+
         async function loadWorkspace() {
-            try {
-                const statusData = await apiInvoke('get_workspace_status').catch(() => null);
+            // Update root breadcrumb label non-blockingly so /api/status (Ollama probe) never stalls the file tree
+            apiInvoke('get_workspace_status').then((statusData) => {
                 if (statusData) {
                     const nameFromApi = statusData.workspace_name ? String(statusData.workspace_name).trim() : '';
                     let base = nameFromApi;
@@ -7518,12 +7621,37 @@
                         updateBreadcrumbs(activeTabIdx >= 0 && openTabs[activeTabIdx] ? openTabs[activeTabIdx].path : null);
                     }
                 }
+            }).catch(() => {});
+
+            const container = document.getElementById('tree-root');
+            if (!container) return;
+            try {
                 const nodes = await apiInvoke('get_workspace_tree');
-                const container = document.getElementById('tree-root');
                 container.innerHTML = '';
-                renderTree(nodes, container);
+                if (!Array.isArray(nodes) || nodes.length === 0) {
+                    const empty = document.createElement('div');
+                    empty.style.cssText = 'padding:14px; color:#71717a;';
+                    empty.textContent = 'Workspace is empty.';
+                    container.appendChild(empty);
+                    return;
+                }
+                renderTree(nodes, container, 0);
             } catch (err) {
                 console.error('Failed to load workspace tree:', err);
+                container.innerHTML = '';
+                const errBox = document.createElement('div');
+                errBox.style.cssText = 'padding:14px; color:#fca5a5; display:flex; flex-direction:column; gap:8px; font-size:12px;';
+                const msg = document.createElement('div');
+                msg.textContent = 'Failed to load workspace: ' + (err && err.message ? err.message : String(err));
+                const retryBtn = document.createElement('button');
+                retryBtn.type = 'button';
+                retryBtn.className = 'btn btn-primary';
+                retryBtn.style.cssText = 'align-self:flex-start; padding:4px 10px; font-size:11px;';
+                retryBtn.textContent = 'Retry';
+                retryBtn.onclick = () => loadWorkspace();
+                errBox.appendChild(msg);
+                errBox.appendChild(retryBtn);
+                container.appendChild(errBox);
             }
         }
 
@@ -7535,7 +7663,7 @@
                 const item = document.createElement('div');
                 item.className = 'tree-item';
                 if (node.is_dir) {
-                    const isExpanded = depth === 0 && (node.name === 'crates' || node.name === 'src');
+                    const isExpanded = expandedWorkspaceDirs.has(node.path) || (depth === 0 && expandedWorkspaceDirs.has(node.name));
                     const fIcon = document.createElement('i');
                     fIcon.className = `fa ${isExpanded ? 'fa-folder-open' : 'fa-folder'} tree-folder`;
                     const nameSpan = document.createElement('span');
@@ -7553,10 +7681,48 @@
                     childBox.style.display = isExpanded ? 'block' : 'none';
 
                     let hasRenderedChildren = false;
-                    const renderChildren = () => {
-                        if (!hasRenderedChildren && node.children && node.children.length > 0) {
+                    let loadingChildren = false;
+                    const renderChildren = async () => {
+                        if (hasRenderedChildren || loadingChildren) return;
+                        if (Array.isArray(node.children) && node.children.length > 0) {
                             renderTree(node.children, childBox, depth + 1);
                             hasRenderedChildren = true;
+                            return;
+                        }
+                        if (node.has_children === false && Array.isArray(node.children)) {
+                            const emptyDiv = document.createElement('div');
+                            emptyDiv.style.cssText = 'padding:2px 10px; color:#52525b; font-size:11px;';
+                            emptyDiv.textContent = '(empty)';
+                            childBox.appendChild(emptyDiv);
+                            hasRenderedChildren = true;
+                            return;
+                        }
+                        loadingChildren = true;
+                        const loadingDiv = document.createElement('div');
+                        loadingDiv.style.cssText = 'padding:2px 10px; color:#71717a; font-size:11px;';
+                        loadingDiv.textContent = 'Loading...';
+                        childBox.appendChild(loadingDiv);
+                        try {
+                            const subNodes = await apiInvoke('get_workspace_subdir', { dir: node.path });
+                            childBox.innerHTML = '';
+                            if (Array.isArray(subNodes) && subNodes.length > 0) {
+                                node.children = subNodes;
+                                renderTree(subNodes, childBox, depth + 1);
+                            } else {
+                                const emptyDiv = document.createElement('div');
+                                emptyDiv.style.cssText = 'padding:2px 10px; color:#52525b; font-size:11px;';
+                                emptyDiv.textContent = '(empty)';
+                                childBox.appendChild(emptyDiv);
+                            }
+                            hasRenderedChildren = true;
+                        } catch (err) {
+                            childBox.innerHTML = '';
+                            const errDiv = document.createElement('div');
+                            errDiv.style.cssText = 'padding:2px 10px; color:#fca5a5; font-size:11px;';
+                            errDiv.textContent = 'Error: ' + (err && err.message ? err.message : String(err));
+                            childBox.appendChild(errDiv);
+                        } finally {
+                            loadingChildren = false;
                         }
                     };
 
@@ -7566,9 +7732,16 @@
 
                     item.onclick = (e) => {
                         e.stopPropagation();
-                        renderChildren();
                         const isNowHidden = childBox.style.display === 'none';
-                        childBox.style.display = isNowHidden ? 'block' : 'none';
+                        if (isNowHidden) {
+                            expandedWorkspaceDirs.add(node.path);
+                            childBox.style.display = 'block';
+                            renderChildren();
+                        } else {
+                            expandedWorkspaceDirs.delete(node.path);
+                            expandedWorkspaceDirs.delete(node.name);
+                            childBox.style.display = 'none';
+                        }
                         const folderIcon = item.querySelector('.tree-folder');
                         if (folderIcon) {
                             folderIcon.className = `fa ${isNowHidden ? 'fa-folder-open' : 'fa-folder'} tree-folder`;
@@ -7595,6 +7768,9 @@
                         document.querySelectorAll('.tree-item').forEach(el => el.classList.remove('active'));
                         item.classList.add('active');
                         openFile(node.path);
+                        if (typeof isCompactViewport === 'function' && isCompactViewport()) {
+                            closeMobileDrawers();
+                        }
                     };
                     fragment.appendChild(item);
                 }
@@ -7913,6 +8089,8 @@
             if (tab === 'term') {
                 if (termBtn) termBtn.classList.add('active');
                 if (termContent) termContent.style.display = 'flex';
+                fitAllTerminals();
+                setTimeout(fitAllTerminals, 50);
             } else if (tab === 'traces') {
                 if (traceBtn) traceBtn.classList.add('active');
                 if (traceContent) traceContent.style.display = 'flex';
@@ -12133,7 +12311,7 @@ sim_out = execute_scenario(scenario_name)
             initChatSessions();
             refreshGitStatus();
             refreshZigTelemetry();
-            initPtyTerminal();
+            // Lazy-init PTY terminal when drawer opens so xterm never mounts in a hidden 0x0 box
             initFsWatcher();
             if (typeof refreshBrowserBridgeStatus === 'function') {
                 refreshBrowserBridgeStatus();

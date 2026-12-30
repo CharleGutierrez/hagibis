@@ -471,6 +471,14 @@ pub struct FileNode {
     pub path: String,
     pub is_dir: bool,
     pub children: Option<Vec<FileNode>>,
+    #[serde(default)]
+    pub has_children: bool,
+}
+
+#[derive(Deserialize)]
+pub struct WorkspaceQuery {
+    #[serde(default)]
+    pub dir: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1872,52 +1880,112 @@ impl VisualIdeServer {
         ).into_response()
     }
 
-    async fn handle_workspace(State(state): State<Arc<Self>>) -> impl IntoResponse {
+    async fn handle_workspace(
+        State(state): State<Arc<Self>>,
+        Query(query): Query<WorkspaceQuery>,
+    ) -> impl IntoResponse {
         const MAX_TOTAL_NODES: usize = 2_000;
-        async fn walk_dir(dir: &Path, depth: usize, total: &mut usize) -> Result<Vec<FileNode>, std::io::Error> {
-            if depth > 5 || *total >= MAX_TOTAL_NODES {
-                return Ok(Vec::new());
+        let canonical_root = state.workspace_root.canonicalize().unwrap_or_else(|_| {
+            if state.workspace_root.is_relative() {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(&state.workspace_root))
+                    .unwrap_or_else(|_| state.workspace_root.clone())
+            } else {
+                state.workspace_root.clone()
             }
-            let mut entries = fs::read_dir(dir).await?;
+        });
+
+        let (target_dir, max_depth) = match query.dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(dir_str) => match state.verify_contained_path(Path::new(dir_str)) {
+                Ok(p) => (p, 0usize),
+                Err(e) => return (StatusCode::FORBIDDEN, e).into_response(),
+            },
+            None => (canonical_root.clone(), 1usize),
+        };
+
+        async fn walk_dir(
+            canonical_root: &Path,
+            dir: &Path,
+            depth: usize,
+            max_depth: usize,
+            total: &mut usize,
+        ) -> Vec<FileNode> {
+            if depth > max_depth || *total >= MAX_TOTAL_NODES {
+                return Vec::new();
+            }
+            let mut entries = match fs::read_dir(dir).await {
+                Ok(e) => e,
+                Err(_) => return Vec::new(),
+            };
             let mut nodes = Vec::new();
-            while let Some(entry) = entries.next_entry().await? {
+            loop {
                 if *total >= MAX_TOTAL_NODES {
                     break;
                 }
+                let entry = match entries.next_entry().await {
+                    Ok(Some(e)) => e,
+                    Ok(None) => break,
+                    Err(_) => continue,
+                };
                 let path = entry.path();
                 let name = entry.file_name().to_string_lossy().to_string();
                 if is_ignored_workspace_dir(&name) {
                     continue;
                 }
-                let ftype = entry.file_type().await?;
+                let ftype = match entry.file_type().await {
+                    Ok(t) => t,
+                    Err(_) => continue,
+                };
                 if ftype.is_symlink() {
                     continue;
                 }
                 *total += 1;
                 let is_dir = ftype.is_dir();
-                let children = if is_dir {
-                    Some(Box::pin(walk_dir(&path, depth + 1, total)).await?)
+                let rel_path = path
+                    .strip_prefix(canonical_root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let (children, has_children) = if is_dir {
+                    if depth < max_depth {
+                        let sub = Box::pin(walk_dir(canonical_root, &path, depth + 1, max_depth, total)).await;
+                        let hc = !sub.is_empty();
+                        (Some(sub), hc)
+                    } else {
+                        // Quick 1-entry peek so UI only shows expandable arrows for non-empty dirs
+                        let mut hc = false;
+                        if let Ok(mut peek) = fs::read_dir(&path).await {
+                            while let Ok(Some(pe)) = peek.next_entry().await {
+                                let pn = pe.file_name().to_string_lossy().to_string();
+                                if !is_ignored_workspace_dir(&pn) {
+                                    hc = true;
+                                    break;
+                                }
+                            }
+                        }
+                        (None, hc)
+                    }
                 } else {
-                    None
+                    (None, false)
                 };
                 nodes.push(FileNode {
                     name,
-                    path: path.to_string_lossy().to_string(),
+                    path: rel_path,
                     is_dir,
                     children,
+                    has_children,
                 });
                 if nodes.len() >= 500 || *total >= MAX_TOTAL_NODES {
                     break;
                 }
             }
-            nodes.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.cmp(&b.name)));
-            Ok(nodes)
+            nodes.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+            nodes
         }
+
         let mut total_nodes = 0usize;
-        match walk_dir(&state.workspace_root, 0, &mut total_nodes).await {
-            Ok(nodes) => (StatusCode::OK, Json(nodes)).into_response(),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-        }
+        let nodes = walk_dir(&canonical_root, &target_dir, 0, max_depth, &mut total_nodes).await;
+        (StatusCode::OK, Json(nodes)).into_response()
     }
 
     pub fn verify_contained_path(&self, requested_path: &Path) -> Result<PathBuf, String> {

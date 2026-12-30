@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
-pub const MAX_PTY_SESSIONS: usize = 4;
+pub const MAX_PTY_SESSIONS: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
