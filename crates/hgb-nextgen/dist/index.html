@@ -1068,9 +1068,8 @@
         </div>
 
         <div class="header-actions">
-            <select id="model-select" aria-label="Select Active LLM Provider and Model" class="btn" style="background:#18181b; color:#38bdf8; border-color:#0284c7; padding: 3px 6px; font-weight:600; max-width:140px; text-overflow:ellipsis;" onchange="handleModelChange()" title="Select Active LLM Provider & Model">
-                <option value="dynabook-coder:latest">dynabook-coder</option>
-                <option value="qwen2.5-coder:1.5b">qwen2.5-coder</option>
+            <select id="model-select" aria-label="Select Active LLM Provider and Model" class="btn" style="background:#18181b; color:#38bdf8; border-color:#0284c7; padding: 3px 6px; font-weight:600; max-width:185px; text-overflow:ellipsis;" onfocus="ensureModelsLoaded()" onchange="handleModelChange()" title="Checking available LLM providers and models...">
+                <option value="">Checking available models...</option>
             </select>
             <button type="button" class="btn btn-primary" aria-label="Surgical In-Place Edit" onclick="triggerInlineCtrlK()" title="Surgical In-Place Edit (Ctrl+K)"><i class="fa fa-wand-magic-sparkles"></i> <span class="btn-text">Edit</span></button>
             <button type="button" class="btn btn-indigo" aria-label="Composer Multi-File Agent" onclick="switchView('composer')" title="Composer Multi-File Agent (Ctrl+I)"><i class="fa fa-layer-group"></i> <span class="btn-text">Composer</span></button>
@@ -3807,6 +3806,8 @@
                     body: body ? JSON.stringify(body) : undefined,
                 });
                 if (res.status === 401) {
+                    try { sessionStorage.removeItem('hgb_token'); } catch (_) {}
+                    if (typeof _hgbBooted !== 'undefined') _hgbBooted = false;
                     openAuthModal();
                     throw new Error('Authentication required');
                 }
@@ -4256,41 +4257,113 @@
             if (cb) cb.innerText = shortLabel;
         }
 
-        async function loadAvailableModels() {
-            try {
-                const models = await apiInvoke('get_available_models');
-                const sel = document.getElementById('model-select');
-                if (!sel || !Array.isArray(models) || models.length === 0) return;
-                const prev = sel.value;
-                sel.innerHTML = '';
-                const autoOpt = document.createElement('option');
-                autoOpt.value = 'auto';
-                autoOpt.dataset.providerId = 'auto';
-                autoOpt.text = 'Auto (Role Router)';
-                sel.appendChild(autoOpt);
-                models.forEach(m => {
-                    const opt = document.createElement('option');
-                    opt.value = m.id;
-                    if (m.provider_id) opt.dataset.providerId = m.provider_id;
-                    opt.text = (m.is_available === false) ? `${m.name} (not configured)` : m.name;
-                    sel.appendChild(opt);
-                });
-                const savedModel = (typeof currentCloudSettings === 'object' && currentCloudSettings && currentCloudSettings.active_model) ? currentCloudSettings.active_model : null;
-                if (savedModel && !Array.from(sel.options).some(o => o.value === savedModel)) {
-                    const cust = document.createElement('option');
-                    cust.value = savedModel;
-                    cust.text = `${savedModel} (custom)`;
-                    sel.appendChild(cust);
-                }
-                if (savedModel && Array.from(sel.options).some(o => o.value === savedModel)) {
-                    sel.value = savedModel;
-                } else if (prev && Array.from(sel.options).some(o => o.value === prev)) {
-                    sel.value = prev;
-                }
-                syncModelBadges(sel.value);
-            } catch (e) {
-                console.warn('Failed to probe models:', e);
+        let modelsLoadedCount = 0;
+        let modelsLoadInFlight = null;
+
+        function ensureModelsLoaded() {
+            if (modelsLoadedCount === 0 && !modelsLoadInFlight) {
+                loadAvailableModels();
             }
+        }
+
+        function applySavedModelSelection(sel) {
+            if (!sel) return;
+            const savedModel = (typeof currentCloudSettings === 'object' && currentCloudSettings && currentCloudSettings.active_model)
+                ? String(currentCloudSettings.active_model).trim()
+                : '';
+            if (!savedModel) {
+                syncModelBadges(sel.value);
+                return;
+            }
+            const opts = Array.from(sel.options);
+            const exact = opts.find(o => o.value === savedModel);
+            const prefixed = !exact ? opts.find(o => o.value === `ollama/${savedModel}`) : null;
+            if (exact) {
+                sel.value = exact.value;
+            } else if (prefixed) {
+                sel.value = prefixed.value;
+            } else if (modelsLoadedCount > 0) {
+                const cust = document.createElement('option');
+                cust.value = savedModel;
+                cust.text = `${savedModel} (custom)`;
+                sel.appendChild(cust);
+                sel.value = savedModel;
+            }
+            syncModelBadges(sel.value);
+        }
+
+        async function loadAvailableModels(retryCount = 0) {
+            if (modelsLoadInFlight && retryCount === 0) return modelsLoadInFlight;
+            const task = (async () => {
+                try {
+                    const models = await apiInvoke('get_available_models');
+                    const sel = document.getElementById('model-select');
+                    if (!sel) return;
+                    if (!Array.isArray(models) || models.length === 0) {
+                        if (retryCount < 1) {
+                            await new Promise(r => setTimeout(r, 500));
+                            modelsLoadInFlight = null;
+                            return await loadAvailableModels(retryCount + 1);
+                        }
+                        return;
+                    }
+                    const prev = sel.value;
+                    const availableOnly = models.filter(m => m && m.is_available !== false);
+                    const displayModels = availableOnly.length > 0 ? availableOnly : models;
+
+                    sel.innerHTML = '';
+                    const autoOpt = document.createElement('option');
+                    autoOpt.value = 'auto';
+                    autoOpt.dataset.providerId = 'auto';
+                    autoOpt.text = 'Auto (Role Router)';
+                    sel.appendChild(autoOpt);
+
+                    // Group by provider, keeping local Ollama / embedded models first
+                    const groupMap = new Map();
+                    displayModels.forEach(m => {
+                        const groupName = m.provider || m.provider_id || 'Models';
+                        if (!groupMap.has(groupName)) {
+                            groupMap.set(groupName, { isLocal: Boolean(m.is_local), items: [] });
+                        }
+                        groupMap.get(groupName).items.push(m);
+                    });
+                    const sortedGroups = Array.from(groupMap.entries()).sort((a, b) => {
+                        if (a[1].isLocal !== b[1].isLocal) return a[1].isLocal ? -1 : 1;
+                        return a[0].localeCompare(b[0]);
+                    });
+                    sortedGroups.forEach(([groupName, info]) => {
+                        const og = document.createElement('optgroup');
+                        og.label = `${groupName} (${info.items.length})`;
+                        info.items.forEach(m => {
+                            const opt = document.createElement('option');
+                            opt.value = m.id;
+                            if (m.provider_id) opt.dataset.providerId = m.provider_id;
+                            opt.text = (m.is_available === false) ? `${m.name} (not configured)` : m.name;
+                            og.appendChild(opt);
+                        });
+                        sel.appendChild(og);
+                    });
+
+                    modelsLoadedCount = displayModels.length;
+                    sel.title = `Select Active LLM Provider & Model (${displayModels.length} available)`;
+                    applySavedModelSelection(sel);
+                    if ((!sel.value || sel.value === 'auto') && prev && Array.from(sel.options).some(o => o.value === prev)) {
+                        sel.value = prev;
+                        syncModelBadges(sel.value);
+                    }
+                } catch (e) {
+                    console.warn('Failed to probe models:', e);
+                    if (retryCount < 1 && !String(e).includes('Authentication required')) {
+                        await new Promise(r => setTimeout(r, 500));
+                        modelsLoadInFlight = null;
+                        return await loadAvailableModels(retryCount + 1);
+                    }
+                } finally {
+                    modelsLoadInFlight = null;
+                }
+            })();
+            modelsLoadInFlight = task;
+            return task;
         }
 
         function getSelectedModel() {
@@ -12543,15 +12616,19 @@ sim_out = execute_scenario(scenario_name)
             }
         }
 
-        // Initialize Everything (gate protected fetches & WebSockets behind auth check to eliminate pre-auth 401/WS storm)
+        // Initialize Everything (verify auth token & preload available models before booting the workspace)
         let _hgbBooted = false;
         let _hgbHomeostasisTimer = null;
-        function bootAuthenticatedWorkspace() {
+        async function bootAuthenticatedWorkspace() {
             if (_hgbBooted) return;
             _hgbBooted = true;
+            // Pre-check all available AI models and cloud settings before initializing the workspace UI
+            await Promise.allSettled([loadCloudSettingsIntoUi(), loadAvailableModels()]);
+            if (!_hgbBooted) return; // Aborted if a 401 cleared the session during pre-flight
+            applySavedModelSelection(document.getElementById('model-select'));
             loadWorkspace();
             loadDiagnostics();
-            loadCloudSettingsIntoUi().then(() => loadAvailableModels().then(restoreWorkspaceSession));
+            restoreWorkspaceSession();
             initChatSessions();
             refreshGitStatus();
             refreshZigTelemetry();
@@ -12582,13 +12659,34 @@ sim_out = execute_scenario(scenario_name)
                 const r = await fetch(`${apiBase}/api/health`, { cache: 'no-store' });
                 if (r.ok) {
                     const h = await r.json();
-                    if (h.auth_required && !getAuthToken()) {
-                        openAuthModal();
-                        return;
+                    if (h.auth_required) {
+                        const tok = getAuthToken();
+                        if (!tok) {
+                            openAuthModal();
+                            return;
+                        }
+                        // Verify stored sessionStorage token before booting so a stale token never locks _hgbBooted
+                        try {
+                            const vRes = await fetch(`${apiBase}/api/auth/verify`, {
+                                method: 'POST',
+                                headers: {
+                                    'Content-Type': 'application/json',
+                                    'Authorization': 'Bearer ' + tok,
+                                    'x-hgb-token': tok,
+                                },
+                                body: JSON.stringify({ token: tok }),
+                            });
+                            const vData = await vRes.json().catch(() => ({}));
+                            if (!vRes.ok || !vData.authenticated) {
+                                try { sessionStorage.removeItem('hgb_token'); } catch (_) {}
+                                openAuthModal();
+                                return;
+                            }
+                        } catch (_) {}
                     }
                 }
             } catch (_) {}
-            bootAuthenticatedWorkspace();
+            await bootAuthenticatedWorkspace();
             applyInitialUrlAction();
         })();
         // Defer discoverTests() to avoid heavy `cargo test -- --list` on 2-core startup; auto-triggers on Tests tab open.
