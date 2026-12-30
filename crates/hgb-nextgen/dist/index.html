@@ -2307,8 +2307,14 @@
                     </label>
                 </div>
                 <textarea class="chat-textarea" id="chat-input" aria-label="Ask Copilot or instruct Agent" placeholder="Ask Copilot or instruct Agent (e.g. 'Audit and fix cargo warnings in agent_loop')..."></textarea>
-                <div style="display:flex; justify-content:space-between; align-items:center;">
-                    <button class="btn" style="font-size:11px;" onclick="openSearchModal()"><i class="fa fa-at"></i> Codebase</button>
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                    <div style="display:flex; align-items:center; gap:6px;">
+                        <button class="btn" style="font-size:11px;" onclick="openSearchModal()"><i class="fa fa-at"></i> Codebase</button>
+                        <label style="display:flex; align-items:center; gap:4px; font-size:10px; color:#94a3b8; cursor:pointer; user-select:none;" title="Attach active file around cursor (max 4 KB). Unchecked keeps prompts fast.">
+                            <input type="checkbox" id="chat-include-file" style="cursor:pointer;">
+                            <span>File Context</span>
+                        </label>
+                    </div>
                     <button class="btn btn-primary" onclick="sendPrompt()"><i class="fa fa-paper-plane"></i> Send Query</button>
                 </div>
             </div>
@@ -6943,7 +6949,27 @@
             }
         }
 
-        // Copilot Chat with Streaming & Multi-Turn History
+        function getSmartChatContext() {
+            const selText = (typeof getSelectedText === 'function' ? getSelectedText() : '').trim();
+            if (selText) {
+                return selText.length > 4000 ? selText.slice(0, 4000) : selText;
+            }
+            const includeFile = Boolean(document.getElementById('chat-include-file')?.checked);
+            if (!includeFile || activeTabIdx < 0 || !openTabs[activeTabIdx]) {
+                return null;
+            }
+            const raw = (typeof getEditorContent === 'function' ? getEditorContent() : '').trim();
+            if (!raw
+                || raw.startsWith('// 🪽 Welcome to Hagibis Visual IDE')
+                || raw.startsWith('// 🪽 Hagibis Visual IDE (Offline Editor Mode)')
+                || raw === '// No file open.') {
+                return null;
+            }
+            if (raw.length <= 4000) return raw;
+            return raw.slice(0, 4000);
+        }
+
+        // Copilot Chat with True Token Streaming, Smart Context & Timing Telemetry
         async function sendPrompt() {
             const input = document.getElementById('chat-input');
             const text = input.value.trim();
@@ -7013,15 +7039,35 @@
                     } catch (e) { console.warn('Context resolution notice:', e); }
                 }
 
+                const smartContext = getSmartChatContext();
                 const historyForBackend = (activeChatSession && Array.isArray(activeChatSession.messages) && activeChatSession.messages.length > 1)
-                    ? activeChatSession.messages.slice(0, -1)
+                    ? activeChatSession.messages.slice(0, -1).slice(-6).map(m => ({
+                        role: m.role,
+                        content: String(m.content || '').slice(0, 1500),
+                    }))
                     : null;
+                const reqModel = getSelectedModel();
+                const tStart = performance.now();
+                let ttftMs = null;
+
+                const appendTimingFooter = (targetEl, usedModel) => {
+                    if (!targetEl) return;
+                    const totalS = ((performance.now() - tStart) / 1000).toFixed(2);
+                    const ttftStr = ttftMs !== null ? `${(ttftMs / 1000).toFixed(2)}s` : `${totalS}s`;
+                    const oldMeta = targetEl.querySelector('.copilot-timing-meta');
+                    if (oldMeta) oldMeta.remove();
+                    const meta = document.createElement('div');
+                    meta.className = 'copilot-timing-meta';
+                    meta.style.cssText = 'margin-top:6px; font-size:10px; color:#64748b; font-family:"JetBrains Mono", monospace;';
+                    meta.textContent = `TTFT ${ttftStr} · Total ${totalS}s · ${usedModel || reqModel}`;
+                    targetEl.appendChild(meta);
+                };
 
                 if (isTauri) {
                     await window.__TAURI__.core.invoke('ask_copilot_stream', {
                         prompt: resolvedPrompt,
-                        context: getEditorContent(),
-                        model: getSelectedModel(),
+                        context: smartContext,
+                        model: reqModel,
                         history: historyForBackend
                     });
                 } else {
@@ -7038,8 +7084,8 @@
                             headers: streamHeaders,
                             body: JSON.stringify({
                                 prompt: resolvedPrompt,
-                                context: getEditorContent(),
-                                model: getSelectedModel(),
+                                context: smartContext,
+                                model: reqModel,
                                 history: historyForBackend
                             })
                         });
@@ -7063,50 +7109,57 @@
                                 const { value, done } = await reader.read();
                                 if (done) break;
                                 const chunk = decoder.decode(value, { stream: true });
+                                if (chunk && ttftMs === null) ttftMs = performance.now() - tStart;
                                 activeStreamAccumulator += chunk;
                                 if (activeStreamElement) {
                                     const bodyEl = activeStreamElement.querySelector('.stream-body');
                                     if (bodyEl) {
                                         const trimmed = activeStreamAccumulator.trim();
-                                        if (trimmed.startsWith('{')) {
+                                        if (trimmed.startsWith('{"status":"error"')) {
                                             try {
                                                 const p = JSON.parse(trimmed);
-                                                bodyEl.innerText = p.response || "Thinking...";
+                                                bodyEl.innerText = p.error ? `⚠️ Error: ${p.error}` : 'Error';
                                             } catch (_) {
-                                                bodyEl.innerText = "Thinking...";
+                                                bodyEl.innerText = 'Thinking...';
                                             }
                                         } else {
-                                            bodyEl.innerText = activeStreamAccumulator;
+                                            bodyEl.innerText = activeStreamAccumulator || 'Thinking...';
                                         }
                                     }
                                     chatStream.scrollTop = chatStream.scrollHeight;
                                 }
                             }
-                            finalizeStreamResponse(activeStreamAccumulator, getSelectedModel());
+                            const elRef = activeStreamElement;
+                            finalizeStreamResponse(activeStreamAccumulator, reqModel);
+                            appendTimingFooter(elRef, reqModel);
                         } else if (res.status === 404 || res.status === 405) {
                             const data = await apiInvoke('ask_copilot', {
                                 prompt: resolvedPrompt,
-                                context: getEditorContent(),
-                                model: getSelectedModel(),
+                                context: smartContext,
+                                model: reqModel,
                                 history: historyForBackend
                             });
+                            const elRef = activeStreamElement;
                             finalizeStreamResponse(data.response, data.model);
+                            appendTimingFooter(elRef, data.model);
                         } else {
                             let errMsg = `Stream error (${res.status})`;
                             try {
                                 const errJson = await res.json();
                                 if (errJson && errJson.error) errMsg = errJson.error;
                             } catch (_) {}
-                            finalizeStreamResponse(JSON.stringify({ status: 'error', error: errMsg }), getSelectedModel());
+                            finalizeStreamResponse(JSON.stringify({ status: 'error', error: errMsg }), reqModel);
                         }
                     } catch (fetchErr) {
                         const data = await apiInvoke('ask_copilot', {
                             prompt: resolvedPrompt,
-                            context: getEditorContent(),
-                            model: getSelectedModel(),
+                            context: smartContext,
+                            model: reqModel,
                             history: historyForBackend
                         });
+                        const elRef = activeStreamElement;
                         finalizeStreamResponse(data.response, data.model);
+                        appendTimingFooter(elRef, data.model);
                     }
                 }
             } catch (err) {

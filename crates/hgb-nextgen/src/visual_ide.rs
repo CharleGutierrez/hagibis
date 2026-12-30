@@ -2679,10 +2679,58 @@ impl VisualIdeServer {
         }
     }
 
+    fn sanitize_editor_context(raw: Option<String>, max_chars: usize) -> Option<String> {
+        let s = raw?;
+        let trimmed = s.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("// 🪽 Welcome to Hagibis Visual IDE")
+            || trimmed.starts_with("// 🪽 Hagibis Visual IDE (Offline Editor Mode)")
+            || trimmed == "// No file open."
+        {
+            return None;
+        }
+        if trimmed.len() <= max_chars {
+            return Some(trimmed.to_string());
+        }
+        let mut end = max_chars;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        Some(trimmed[..end].to_string())
+    }
+
+    fn trim_history_for_latency(
+        msgs: &mut Vec<crate::cloud_settings::ChatMessageItem>,
+        max_turns: usize,
+        max_chars_each: usize,
+    ) {
+        if msgs.len() > max_turns {
+            let drop_count = msgs.len() - max_turns;
+            msgs.drain(..drop_count);
+        }
+        for m in msgs.iter_mut() {
+            if m.content.len() > max_chars_each {
+                let mut end = max_chars_each;
+                while end > 0 && !m.content.is_char_boundary(end) {
+                    end -= 1;
+                }
+                m.content.truncate(end);
+            }
+        }
+    }
+
     async fn handle_chat(State(state): State<Arc<Self>>, Json(payload): Json<ChatPayload>) -> impl IntoResponse {
         if let Some(resp) = Self::reject_if_kill_switch(&state, "chat") {
             return resp;
         }
+        let mut cloud = state.cloud_settings.read().await.clone();
+        Self::apply_role_or_requested_model(&state, &mut cloud, "chat", payload.model.as_deref()).await;
+        let ollama_base = resolved_ollama_base(&cloud);
+        let is_local_provider = matches!(
+            cloud.resolve_effective_provider().as_str(),
+            "ollama" | "in-process" | "local_openai" | "llamacpp" | "lmstudio" | "vllm" | "sglang"
+        );
+
         let prompt_clone = payload.prompt.clone();
         let url_prefix = payload
             .context_url
@@ -2691,17 +2739,18 @@ impl VisualIdeServer {
             .filter(|u| !u.is_empty())
             .map(|u| format!("[Browser URL: {}]\n", u))
             .unwrap_or_default();
-        let prompt_full = if let Some(ctx) = payload.context {
-            format!("{}Code Context:\n```\n{}\n```\n\nTask: {}\nProvide direct, surgical code corrections.", url_prefix, ctx, prompt_clone)
+        let clean_ctx = Self::sanitize_editor_context(
+            payload.context,
+            if is_local_provider { 4000 } else { 12000 },
+        );
+        let has_code_ctx = clean_ctx.is_some();
+        let prompt_full = if let Some(ctx) = clean_ctx {
+            format!("{}Code Context:\n```\n{}\n```\n\nTask: {}\nProvide concise, surgical code corrections.", url_prefix, ctx, prompt_clone)
         } else if !url_prefix.is_empty() {
             format!("{}{}", url_prefix, prompt_clone)
         } else {
             prompt_clone
         };
-
-        let mut cloud = state.cloud_settings.read().await.clone();
-        Self::apply_role_or_requested_model(&state, &mut cloud, "chat", payload.model.as_deref()).await;
-        let ollama_base = resolved_ollama_base(&cloud);
 
         let apex_enabled = hgb_core::apex_governance::is_apex_governance_enabled();
         let apex_env = if apex_enabled {
@@ -2717,7 +2766,7 @@ impl VisualIdeServer {
         } else {
             None
         };
-        let (msgs, _hist_escalations) = crate::visual_ide_cognitive::sanitize_chat_history_messages(
+        let (mut msgs, _hist_escalations) = crate::visual_ide_cognitive::sanitize_chat_history_messages(
             payload.history.map(|v| {
                 v.into_iter()
                     .map(|m| crate::cloud_settings::ChatMessageItem {
@@ -2729,17 +2778,34 @@ impl VisualIdeServer {
             apex_env.as_ref().map(|e| e.boundary_tag.as_str()).unwrap_or("local-chat"),
             &state.alignment_gate,
         );
-        let mut msgs = msgs;
-        let user_content = if let Some(ref env) = apex_env {
-            if env.sanitization.neutralized_count > 0 {
-                state.alignment_gate.record_governance_event(
-                    "ide_chat",
-                    "NEUTRALIZED",
-                    &env.sanitization.summary(),
-                );
+        Self::trim_history_for_latency(
+            &mut msgs,
+            if is_local_provider { 6 } else { 12 },
+            if is_local_provider { 1500 } else { 4000 },
+        );
+        let user_content = if !is_local_provider {
+            if let Some(ref env) = apex_env {
+                if env.sanitization.neutralized_count > 0 {
+                    state.alignment_gate.record_governance_event(
+                        "ide_chat",
+                        "NEUTRALIZED",
+                        &env.sanitization.summary(),
+                    );
+                }
+                env.wrapped_payload.clone()
+            } else {
+                prompt_full.clone()
             }
-            env.wrapped_payload.clone()
         } else {
+            if let Some(ref env) = apex_env {
+                if env.sanitization.neutralized_count > 0 {
+                    state.alignment_gate.record_governance_event(
+                        "ide_chat",
+                        "NEUTRALIZED",
+                        &env.sanitization.summary(),
+                    );
+                }
+            }
             prompt_full.clone()
         };
         msgs.push(crate::cloud_settings::ChatMessageItem {
@@ -2759,13 +2825,21 @@ impl VisualIdeServer {
                     .into_response();
             }
         };
-        let base_sys = match pre_ctx.as_ref().map(|c| c.injected_guidance.as_str()).filter(|s| !s.is_empty()) {
-            Some(guidance) => format!("You are Hagibis Visual Copilot, an expert AI pair-programmer.\n\n{guidance}"),
-            None => "You are Hagibis Visual Copilot, an expert AI pair-programmer.".to_string(),
-        };
-        let sys_prompt = match apex_env.as_ref() {
-            Some(env) => format!("{}\n\n{base_sys}", env.system_prompt),
-            None => base_sys,
+        let sys_prompt = if is_local_provider {
+            if has_code_ctx {
+                "You are Hagibis Visual Copilot, an expert AI pair-programmer. Provide concise, direct code answers.".to_string()
+            } else {
+                "You are Hagibis Visual Copilot. Answer directly and concisely.".to_string()
+            }
+        } else {
+            let base_sys = match pre_ctx.as_ref().map(|c| c.injected_guidance.as_str()).filter(|s| !s.is_empty()) {
+                Some(guidance) => format!("You are Hagibis Visual Copilot, an expert AI pair-programmer.\n\n{guidance}"),
+                None => "You are Hagibis Visual Copilot, an expert AI pair-programmer.".to_string(),
+            };
+            match apex_env.as_ref() {
+                Some(env) => format!("{}\n\n{base_sys}", env.system_prompt),
+                None => base_sys,
+            }
         };
         match cloud.dispatch_chat(&msgs, Some(&sys_prompt)).await {
             Ok(text) => {
@@ -4115,8 +4189,12 @@ impl VisualIdeServer {
         let saved = settings.save_to_disk(None).is_ok();
         let active_provider = settings.resolve_effective_provider();
         let active_model = settings.active_model.clone();
+        let ollama_base = resolved_ollama_base(&settings);
         let _ = hgb_core::persist_active_model(&active_model);
         drop(settings);
+        if matches!(active_provider.as_str(), "ollama" | "in-process") {
+            crate::cloud_settings::spawn_ollama_prewarm(ollama_base, active_model.clone());
+        }
         (
             StatusCode::OK,
             Json(serde_json::json!({
@@ -4903,6 +4981,15 @@ impl VisualIdeServer {
         if let Some(resp) = Self::reject_if_kill_switch(&state, "chat_stream") {
             return resp;
         }
+        let mut cloud = state.cloud_settings.read().await.clone();
+        Self::apply_role_or_requested_model(&state, &mut cloud, "chat", payload.model.as_deref()).await;
+        let requested = cloud.active_model.clone();
+        let effective_provider = cloud.resolve_effective_provider();
+        let is_local_provider = matches!(
+            effective_provider.as_str(),
+            "ollama" | "in-process" | "local_openai" | "llamacpp" | "lmstudio" | "vllm" | "sglang"
+        );
+
         let prompt_clone = payload.prompt.clone();
         let url_prefix = payload
             .context_url
@@ -4911,18 +4998,18 @@ impl VisualIdeServer {
             .filter(|u| !u.is_empty())
             .map(|u| format!("[Browser URL: {}]\n", u))
             .unwrap_or_default();
-        let prompt_full = if let Some(ctx) = payload.context {
-            format!("{}Code Context:\n```\n{}\n```\n\nTask: {}\nProvide direct, surgical code corrections.", url_prefix, ctx, prompt_clone)
+        let clean_ctx = Self::sanitize_editor_context(
+            payload.context,
+            if is_local_provider { 4000 } else { 12000 },
+        );
+        let has_code_ctx = clean_ctx.is_some();
+        let prompt_full = if let Some(ctx) = clean_ctx {
+            format!("{}Code Context:\n```\n{}\n```\n\nTask: {}\nProvide concise, surgical code corrections.", url_prefix, ctx, prompt_clone)
         } else if !url_prefix.is_empty() {
             format!("{}{}", url_prefix, prompt_clone)
         } else {
             prompt_clone
         };
-
-        let mut cloud = state.cloud_settings.read().await.clone();
-        Self::apply_role_or_requested_model(&state, &mut cloud, "chat", payload.model.as_deref()).await;
-        let requested = cloud.active_model.clone();
-        let effective_provider = cloud.resolve_effective_provider();
 
         let (mut messages, _hist_escalations) = crate::visual_ide_cognitive::sanitize_chat_history_messages(
             payload.history.map(|v| {
@@ -4936,45 +5023,58 @@ impl VisualIdeServer {
             "local-chat-stream",
             &state.alignment_gate,
         );
+        Self::trim_history_for_latency(
+            &mut messages,
+            if is_local_provider { 6 } else { 12 },
+            if is_local_provider { 1500 } else { 4000 },
+        );
         messages.push(crate::cloud_settings::ChatMessageItem {
             role: "user".to_string(),
-            content: prompt_full.clone(),
+            content: prompt_full,
         });
 
-        match cloud.dispatch_chat(&messages, Some("You are Hagibis Visual Copilot, an expert AI pair-programmer.")).await {
-            Ok(text) => {
-                // Chunk strictly on UTF-8 character boundaries to avoid splitting multi-byte glyphs
-                let mut chunks: Vec<Result<axum::body::Bytes, std::convert::Infallible>> = Vec::new();
-                let mut start = 0;
-                while start < text.len() {
-                    let mut end = (start + 128).min(text.len());
-                    while end < text.len() && !text.is_char_boundary(end) {
-                        end += 1;
-                    }
-                    chunks.push(Ok(axum::body::Bytes::copy_from_slice(&text.as_bytes()[start..end])));
-                    start = end;
-                }
-                let stream = futures_util::stream::iter(chunks);
-                axum::response::Response::builder()
-                    .status(StatusCode::OK)
-                    .header(axum::http::header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
-                    .header(axum::http::header::CACHE_CONTROL, "no-cache")
-                    .header("X-Hgb-Provider", effective_provider)
-                    .header("X-Hgb-Model", requested)
-                    .body(axum::body::Body::from_stream(stream))
-                    .unwrap_or_else(|_| (StatusCode::OK, text).into_response())
-            }
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({
-                    "error": e,
-                    "provider": effective_provider,
-                    "model": requested,
-                    "status": "error"
-                })),
-            )
-                .into_response(),
+        let sys_prompt = if has_code_ctx {
+            "You are Hagibis Visual Copilot, an expert AI pair-programmer. Provide concise, direct code answers."
+        } else {
+            "You are Hagibis Visual Copilot. Answer directly and concisely."
         }
+        .to_string();
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
+        let tx_err = tx.clone();
+        let err_model = requested.clone();
+        let err_provider = effective_provider.clone();
+        tokio::spawn(async move {
+            let res = crate::cloud_settings::stream_chat_tokens(&cloud, &messages, Some(&sys_prompt), tx).await;
+            if let Err(e) = res {
+                let err_json = serde_json::json!({
+                    "status": "error",
+                    "error": e,
+                    "provider": err_provider,
+                    "model": err_model
+                })
+                .to_string();
+                let _ = tx_err.send(err_json).await;
+            }
+        });
+
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|s| {
+                (
+                    Ok::<axum::body::Bytes, std::convert::Infallible>(axum::body::Bytes::from(s)),
+                    rx,
+                )
+            })
+        });
+        axum::response::Response::builder()
+            .status(StatusCode::OK)
+            .header(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .header(axum::http::header::CACHE_CONTROL, "no-cache")
+            .header("X-Accel-Buffering", "no")
+            .header("X-Hgb-Provider", effective_provider)
+            .header("X-Hgb-Model", requested)
+            .body(axum::body::Body::from_stream(stream))
+            .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Stream build error").into_response())
     }
 
     async fn handle_zig_telemetry() -> impl IntoResponse {

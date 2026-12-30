@@ -5,12 +5,17 @@ use std::sync::OnceLock;
 static SHARED_CLOUD_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static LONG_CLOUD_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static OLLAMA_STREAM_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static LOCAL_OPENAI_PROBE_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static LOCAL_OPENAI_DEAD_UNTIL: OnceLock<std::sync::Mutex<Option<std::time::Instant>>> = OnceLock::new();
 static LOCAL_LLM_SEM: OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = OnceLock::new();
 static DAILY_COST_LOCK: OnceLock<std::sync::Mutex<(String, f64)>> = OnceLock::new();
 
 fn get_shared_cloud_client() -> &'static reqwest::Client {
     SHARED_CLOUD_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(std::time::Duration::from_secs(90))
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(60))
             .build()
@@ -21,6 +26,9 @@ fn get_shared_cloud_client() -> &'static reqwest::Client {
 fn get_long_cloud_client() -> &'static reqwest::Client {
     LONG_CLOUD_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(std::time::Duration::from_secs(90))
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(180))
             .build()
@@ -31,11 +39,128 @@ fn get_long_cloud_client() -> &'static reqwest::Client {
 fn get_ollama_stream_client() -> &'static reqwest::Client {
     OLLAMA_STREAM_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(std::time::Duration::from_secs(90))
             .connect_timeout(std::time::Duration::from_secs(10))
             .read_timeout(std::time::Duration::from_secs(300))
             .build()
             .unwrap_or_default()
     })
+}
+
+fn get_local_openai_probe_client() -> &'static reqwest::Client {
+    LOCAL_OPENAI_PROBE_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .tcp_nodelay(true)
+            .connect_timeout(std::time::Duration::from_millis(300))
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .unwrap_or_default()
+    })
+}
+
+fn is_local_openai_marked_dead() -> bool {
+    let lock = LOCAL_OPENAI_DEAD_UNTIL.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some(until) = *guard {
+            if std::time::Instant::now() < until {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn mark_local_openai_dead() {
+    let lock = LOCAL_OPENAI_DEAD_UNTIL.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+    }
+}
+
+fn clear_local_openai_dead() {
+    let lock = LOCAL_OPENAI_DEAD_UNTIL.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = None;
+    }
+}
+
+pub(crate) fn compute_ollama_options(
+    messages: &[ChatMessageItem],
+    system_instruction: Option<&str>,
+    temperature: f32,
+) -> (serde_json::Value, bool) {
+    let mut total_chars = system_instruction.map(|s| s.len()).unwrap_or(0);
+    for m in messages {
+        total_chars += m.content.len();
+    }
+    let num_ctx = if total_chars <= 1600 {
+        1024
+    } else if total_chars <= 6000 {
+        2048
+    } else {
+        4096
+    };
+    let last_user = messages
+        .iter()
+        .rev()
+        .find(|m| m.role != "assistant")
+        .map(|m| m.content.to_ascii_lowercase())
+        .unwrap_or_default();
+    let enable_think = last_user.contains("think step by step")
+        || last_user.contains("deep analysis")
+        || last_user.contains("reason carefully")
+        || last_user.contains("show your reasoning");
+    let opts = serde_json::json!({
+        "temperature": temperature,
+        "num_thread": 2,
+        "num_batch": 256,
+        "num_ctx": num_ctx
+    });
+    (opts, enable_think)
+}
+
+pub(crate) fn spawn_ollama_prewarm(ollama_url: String, model: String) {
+    let clean_model = model
+        .trim()
+        .strip_prefix("ollama/")
+        .unwrap_or(model.trim())
+        .to_string();
+    if clean_model.is_empty()
+        || clean_model.eq_ignore_ascii_case("auto")
+        || clean_model == "in-process-gguf"
+        || clean_model == "in-process"
+    {
+        return;
+    }
+    let base = ollama_url.trim().trim_end_matches('/').to_string();
+    if !base.starts_with("http://") && !base.starts_with("https://") {
+        return;
+    }
+    if is_restricted_local_endpoint_url(&base).is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        let Ok(_permit) = get_local_llm_sem().try_acquire_owned() else {
+            return; // Never compete with an active inference request
+        };
+        let client = reqwest::Client::builder()
+            .tcp_nodelay(true)
+            .connect_timeout(std::time::Duration::from_secs(2))
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .unwrap_or_default();
+        let _ = client
+            .post(format!("{}/api/generate", base))
+            .json(&serde_json::json!({
+                "model": clean_model,
+                "prompt": "",
+                "keep_alive": "10m"
+            }))
+            .send()
+            .await;
+    });
 }
 
 fn get_local_llm_sem() -> std::sync::Arc<tokio::sync::Semaphore> {
@@ -1312,18 +1437,26 @@ impl CloudSettings {
                 ).await
             }
             "in-process" | "in-process-gguf" => {
-                // Attempt local OpenAI-compatible runtime first, then Ollama
+                // Attempt local OpenAI-compatible runtime first (fast 300ms probe with 60s failure cache), then Ollama
                 let local_base = self.local_openai_base_url.as_deref().unwrap_or("http://127.0.0.1:8080/v1");
                 is_restricted_local_endpoint_url(local_base)?;
-                if let Ok(text) = effective.dispatch_openai_compatible(
-                    &client,
-                    "Local GGUF/OpenAI",
-                    local_base,
-                    self.local_openai_api_key.as_deref(),
-                    messages,
-                    system_instruction,
-                ).await {
-                    return Ok(text);
+                if !is_local_openai_marked_dead() {
+                    match effective.dispatch_openai_compatible(
+                        get_local_openai_probe_client(),
+                        "Local GGUF/OpenAI",
+                        local_base,
+                        self.local_openai_api_key.as_deref(),
+                        messages,
+                        system_instruction,
+                    ).await {
+                        Ok(text) => {
+                            clear_local_openai_dead();
+                            return Ok(text);
+                        }
+                        Err(_) => {
+                            mark_local_openai_dead();
+                        }
+                    }
                 }
                 effective.dispatch_ollama(&client, messages, system_instruction).await
             }
@@ -1375,16 +1508,14 @@ impl CloudSettings {
             raw_model
         };
 
+        let (opts, enable_think) = compute_ollama_options(messages, system_instruction, self.temperature);
         let req = serde_json::json!({
             "model": model,
             "messages": msgs_json,
             "stream": true,
-            "keep_alive": "5m",
-            "options": {
-                "temperature": self.temperature,
-                "num_thread": 2,
-                "num_ctx": 2048
-            }
+            "think": enable_think,
+            "keep_alive": "10m",
+            "options": opts
         });
 
         let mut resp = get_ollama_stream_client()
@@ -1473,6 +1604,545 @@ impl CloudSettings {
             Err("No response generated from Ollama".to_string())
         }
     }
+}
+
+/// Real-time token streaming across local Ollama (NDJSON) and cloud providers (SSE).
+pub(crate) async fn stream_chat_tokens(
+    settings: &CloudSettings,
+    messages: &[ChatMessageItem],
+    system_instruction: Option<&str>,
+    tx: tokio::sync::mpsc::Sender<String>,
+) -> Result<String, String> {
+    let provider = settings.resolve_effective_provider();
+    let resolved_model = if settings.active_model.trim().is_empty()
+        || settings.active_model.eq_ignore_ascii_case("auto")
+    {
+        match provider.as_str() {
+            "anthropic" => "claude-3-5-sonnet-20241022",
+            "openai" | "codex" | "copilot" => "gpt-4o",
+            "gemini" => "gemini-2.5-flash",
+            "deepseek" => "deepseek-chat",
+            "xai" => "grok-2-latest",
+            "mistral" => "mistral-large-latest",
+            "groq" => "llama-3.3-70b-versatile",
+            "openrouter" => "openai/gpt-4o-mini",
+            "nvidia" => "meta/llama-3.3-70b-instruct",
+            "azure" => settings.azure_deployment.as_deref().unwrap_or("gpt-4o"),
+            _ => "qwen2.5-coder:1.5b",
+        }
+        .to_string()
+    } else {
+        settings.active_model.clone()
+    };
+    let mut effective = settings.clone();
+    effective.active_model = resolved_model;
+    let is_local_provider = matches!(
+        provider.as_str(),
+        "ollama" | "local_openai" | "in-process" | "llamacpp" | "lmstudio" | "vllm" | "sglang"
+    );
+    if !is_local_provider {
+        if settings.local_only {
+            return Err(format!(
+                "Blocked cloud dispatch to '{}': local_only privacy mode is enabled.",
+                provider
+            ));
+        }
+        if let Some(kind) = detect_cloud_privacy_violation(messages) {
+            return Err(format!(
+                "Blocked cloud dispatch: sensitive credential ({}) detected in prompt.",
+                kind
+            ));
+        }
+        check_daily_cost_budget(settings.max_daily_cost_usd)?;
+    }
+
+    // Helper closure to stream OpenAI-compatible SSE endpoints
+    let stream_openai_sse = |provider_label: &'static str,
+                             base_url: String,
+                             api_key: Option<String>,
+                             model_name: String,
+                             use_local_probe: bool| {
+        let msgs = messages.to_vec();
+        let sys = system_instruction.map(String::from);
+        let temp = effective.temperature;
+        let tx = tx.clone();
+        async move {
+            let trimmed_base = base_url.trim().trim_end_matches('/');
+            let url = if trimmed_base.ends_with("/chat/completions") {
+                trimmed_base.to_string()
+            } else if trimmed_base.ends_with("/v1") || trimmed_base.ends_with("/openai/v1") {
+                format!("{}/chat/completions", trimmed_base)
+            } else {
+                format!("{}/v1/chat/completions", trimmed_base)
+            };
+            let mut msgs_json = Vec::new();
+            if let Some(ref s) = sys {
+                msgs_json.push(serde_json::json!({ "role": "system", "content": s }));
+            }
+            for m in &msgs {
+                let safe_role = if m.role == "assistant" { "assistant" } else { "user" };
+                msgs_json.push(serde_json::json!({ "role": safe_role, "content": m.content }));
+            }
+            let raw_model = model_name.trim();
+            let stripped = if let Some(rest) = raw_model.strip_prefix("local/openai/") {
+                rest
+            } else if let Some(rest) = raw_model.strip_prefix("local/") {
+                rest.split_once('/').map(|(_, id)| id).unwrap_or(rest)
+            } else {
+                raw_model
+            };
+            let stripped = if stripped.is_empty()
+                || stripped.eq_ignore_ascii_case("default")
+                || stripped.eq_ignore_ascii_case("auto")
+            {
+                "local-model"
+            } else {
+                stripped
+            };
+            let sm_lower = stripped.to_ascii_lowercase();
+            let omit_temp = sm_lower.starts_with("o1")
+                || sm_lower.starts_with("o3")
+                || sm_lower.starts_with("o4")
+                || sm_lower.starts_with("gpt-5")
+                || sm_lower.contains("deepseek-reasoner");
+            let body = if omit_temp {
+                serde_json::json!({ "model": stripped, "messages": msgs_json, "stream": true })
+            } else {
+                serde_json::json!({ "model": stripped, "temperature": temp, "messages": msgs_json, "stream": true })
+            };
+            let client = if use_local_probe {
+                get_local_openai_probe_client()
+            } else {
+                get_ollama_stream_client()
+            };
+            let mut req = client.post(&url).json(&body);
+            if let Some(ref key) = api_key {
+                let k = key.trim();
+                if !k.is_empty() {
+                    req = req.header("Authorization", format!("Bearer {}", k));
+                }
+            }
+            if provider_label == "OpenRouter" {
+                req = req
+                    .header("HTTP-Referer", "https://hagibis.local")
+                    .header("X-Title", "Hagibis Visual IDE");
+            }
+            let mut resp = req
+                .send()
+                .await
+                .map_err(|e| format!("{} stream request failed: {}", provider_label, sanitize_http_error(&e.to_string())))?;
+            if !resp.status().is_success() {
+                let err_text = resp.text().await.unwrap_or_default();
+                return Err(format!("{} API error: {}", provider_label, err_text));
+            }
+            let mut buf: Vec<u8> = Vec::new();
+            let mut acc = String::new();
+            let mut done = false;
+            while let Some(chunk) = resp.chunk().await.map_err(|e| format!("{} stream read error: {}", provider_label, e))? {
+                buf.extend_from_slice(&chunk);
+                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+                    let line = String::from_utf8_lossy(&line_bytes);
+                    let trimmed = line.trim();
+                    if let Some(data) = trimmed.strip_prefix("data:") {
+                        let d = data.trim();
+                        if d == "[DONE]" {
+                            done = true;
+                            break;
+                        }
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(d) {
+                            if let Some(delta) = val
+                                .get("choices")
+                                .and_then(|c| c.get(0))
+                                .and_then(|c| c.get("delta"))
+                                .and_then(|d| d.get("content"))
+                                .and_then(|s| s.as_str())
+                            {
+                                if !delta.is_empty() {
+                                    acc.push_str(delta);
+                                    if tx.send(delta.to_string()).await.is_err() {
+                                        return Ok(acc);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+            Ok(acc)
+        }
+    };
+
+    let result = match provider.as_str() {
+        "ollama" | "in-process" | "in-process-gguf" => {
+            if matches!(provider.as_str(), "in-process" | "in-process-gguf") && !is_local_openai_marked_dead() {
+                let local_base = settings.local_openai_base_url.as_deref().unwrap_or("http://127.0.0.1:8080/v1");
+                if is_restricted_local_endpoint_url(local_base).is_ok() {
+                    match stream_openai_sse(
+                        "Local GGUF/OpenAI",
+                        local_base.to_string(),
+                        settings.local_openai_api_key.clone(),
+                        effective.active_model.clone(),
+                        true,
+                    )
+                    .await
+                    {
+                        Ok(text) if !text.is_empty() => {
+                            clear_local_openai_dead();
+                            return Ok(text);
+                        }
+                        _ => mark_local_openai_dead(),
+                    }
+                }
+            }
+
+            let sem = get_local_llm_sem();
+            let _permit = sem
+                .acquire_owned()
+                .await
+                .map_err(|_| "Local LLM semaphore closed".to_string())?;
+            let ollama_url = settings
+                .ollama_base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                .unwrap_or("http://127.0.0.1:11434")
+                .trim_end_matches('/');
+            is_restricted_local_endpoint_url(ollama_url)?;
+
+            let mut msgs_json = Vec::new();
+            if let Some(sys) = system_instruction {
+                msgs_json.push(serde_json::json!({ "role": "system", "content": sys }));
+            }
+            for m in messages {
+                let safe_role = if m.role == "assistant" { "assistant" } else { "user" };
+                msgs_json.push(serde_json::json!({ "role": safe_role, "content": m.content }));
+            }
+            let raw_model = effective.active_model.trim();
+            let model = if raw_model.is_empty() || raw_model == "in-process-gguf" || raw_model == "in-process" {
+                "qwen2.5-coder:1.5b"
+            } else if let Some(rest) = raw_model.strip_prefix("ollama/") {
+                rest
+            } else if let Some(rest) = raw_model.strip_prefix("gguf/") {
+                rest.strip_suffix(".gguf").unwrap_or(rest)
+            } else {
+                raw_model
+            };
+            let (opts, enable_think) = compute_ollama_options(messages, system_instruction, settings.temperature);
+            let req = serde_json::json!({
+                "model": model,
+                "messages": msgs_json,
+                "stream": true,
+                "think": enable_think,
+                "keep_alive": "10m",
+                "options": opts
+            });
+            let mut resp = get_ollama_stream_client()
+                .post(format!("{}/api/chat", ollama_url))
+                .json(&req)
+                .send()
+                .await
+                .map_err(|e| {
+                    if e.is_timeout() {
+                        format!(
+                            "Ollama timed out while loading/responding on '{}' ({}). Try a smaller model like qwen2.5-coder:1.5b.",
+                            model, ollama_url
+                        )
+                    } else if e.is_connect() {
+                        format!("Cannot connect to Ollama at {} (is `ollama.service` running?).", ollama_url)
+                    } else {
+                        format!("Ollama error ({}): {}", ollama_url, e)
+                    }
+                })?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let err_text = resp.text().await.unwrap_or_default();
+                return Err(format!("Ollama API error ({}): {}", status, err_text));
+            }
+            let mut buf: Vec<u8> = Vec::new();
+            let mut content_acc = String::new();
+            let mut thinking_acc = String::new();
+            let mut saw_done = false;
+            let mut client_gone = false;
+            while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                if e.is_timeout() {
+                    format!("Ollama stream stalled/timed out on '{}'.", model)
+                } else {
+                    format!("Ollama stream read error: {}", e)
+                }
+            })? {
+                buf.extend_from_slice(&chunk);
+                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=pos).collect();
+                    let trimmed = line
+                        .iter()
+                        .position(|b| !b.is_ascii_whitespace())
+                        .map(|s| &line[s..])
+                        .unwrap_or(&[]);
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let val: serde_json::Value = serde_json::from_slice(trimmed)
+                        .map_err(|e| format!("Invalid Ollama stream JSON: {}", e))?;
+                    if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
+                        return Err(format!("Ollama API error: {}", err));
+                    }
+                    if let Some(c) = val
+                        .get("message")
+                        .and_then(|m| m.get("content"))
+                        .and_then(|v| v.as_str())
+                        .or_else(|| val.get("response").and_then(|v| v.as_str()))
+                    {
+                        if !c.is_empty() {
+                            content_acc.push_str(c);
+                            if tx.send(c.to_string()).await.is_err() {
+                                client_gone = true;
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(t) = val
+                        .get("message")
+                        .and_then(|m| m.get("thinking"))
+                        .and_then(|v| v.as_str())
+                    {
+                        thinking_acc.push_str(t);
+                    }
+                    if val.get("done").and_then(|v| v.as_bool()) == Some(true) {
+                        saw_done = true;
+                        break;
+                    }
+                }
+                if saw_done || client_gone {
+                    break;
+                }
+            }
+            if content_acc.is_empty() && !thinking_acc.is_empty() {
+                let _ = tx.send(thinking_acc.clone()).await;
+                Ok(thinking_acc)
+            } else if !content_acc.is_empty() {
+                Ok(content_acc)
+            } else {
+                Err("No response generated from Ollama".to_string())
+            }
+        }
+        "anthropic" => {
+            let key = settings
+                .anthropic_api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .ok_or_else(|| "Anthropic API key not configured.".to_string())?;
+            let base = validate_http_base_url(
+                settings.anthropic_base_url.as_deref().unwrap_or("https://api.anthropic.com"),
+                "Anthropic",
+            )?;
+            is_restricted_ssrf_url(&base)?;
+            let url = format!("{}/v1/messages", base);
+            let mut coalesced: Vec<serde_json::Value> = Vec::new();
+            for m in messages {
+                let role = if m.role == "assistant" { "assistant" } else { "user" };
+                if let Some(last) = coalesced.last_mut() {
+                    if last.get("role").and_then(|v| v.as_str()) == Some(role) {
+                        let prev = last.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        last["content"] = serde_json::json!(format!("{}\n\n{}", prev, m.content));
+                        continue;
+                    }
+                }
+                coalesced.push(serde_json::json!({ "role": role, "content": m.content }));
+            }
+            let body = serde_json::json!({
+                "model": effective.active_model,
+                "max_tokens": 4096,
+                "temperature": settings.temperature,
+                "stream": true,
+                "system": system_instruction.unwrap_or("You are an expert pair-programming AI assistant."),
+                "messages": coalesced
+            });
+            let mut resp = get_ollama_stream_client()
+                .post(&url)
+                .header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01")
+                .header("content-type", "application/json")
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| format!("Anthropic stream failed: {}", sanitize_http_error(&e.to_string())))?;
+            if !resp.status().is_success() {
+                let err_text = resp.text().await.unwrap_or_default();
+                return Err(format!("Anthropic API error: {}", err_text));
+            }
+            let mut buf: Vec<u8> = Vec::new();
+            let mut acc = String::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| format!("Anthropic stream read error: {}", e))? {
+                buf.extend_from_slice(&chunk);
+                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+                    let line = String::from_utf8_lossy(&line_bytes);
+                    if let Some(data) = line.trim().strip_prefix("data:") {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(data.trim()) {
+                            if val.get("type").and_then(|t| t.as_str()) == Some("content_block_delta") {
+                                if let Some(t) = val
+                                    .get("delta")
+                                    .and_then(|d| d.get("text"))
+                                    .and_then(|s| s.as_str())
+                                {
+                                    if !t.is_empty() {
+                                        acc.push_str(t);
+                                        if tx.send(t.to_string()).await.is_err() {
+                                            return Ok(acc);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(acc)
+        }
+        "gemini" => {
+            let maybe_key = settings.gemini_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
+            if let Some(key) = maybe_key {
+                let base = validate_http_base_url(
+                    settings.gemini_base_url.as_deref().unwrap_or("https://generativelanguage.googleapis.com/v1beta"),
+                    "Gemini",
+                )?;
+                is_restricted_ssrf_url(&base)?;
+                let trimmed_model = effective.active_model.trim();
+                let bare_model = trimmed_model.strip_prefix("models/").unwrap_or(trimmed_model);
+                let url = format!("{}/models/{}:streamGenerateContent?alt=sse", base, percent_encode_component(bare_model));
+                let mut contents = Vec::new();
+                for m in messages {
+                    let role = if m.role == "assistant" { "model" } else { "user" };
+                    contents.push(serde_json::json!({ "role": role, "parts": [{ "text": m.content }] }));
+                }
+                let mut body = serde_json::json!({
+                    "contents": contents,
+                    "generationConfig": { "temperature": settings.temperature }
+                });
+                if let Some(sys) = system_instruction.map(str::trim).filter(|s| !s.is_empty()) {
+                    body["systemInstruction"] = serde_json::json!({ "parts": [{ "text": sys }] });
+                }
+                let mut resp = get_ollama_stream_client()
+                    .post(&url)
+                    .header("x-goog-api-key", key)
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(|e| format!("Gemini stream failed: {}", sanitize_http_error(&e.to_string())))?;
+                if !resp.status().is_success() {
+                    let err_text = resp.text().await.unwrap_or_default();
+                    return Err(format!("Gemini API error: {}", err_text));
+                }
+                let mut buf: Vec<u8> = Vec::new();
+                let mut acc = String::new();
+                while let Some(chunk) = resp.chunk().await.map_err(|e| format!("Gemini stream read error: {}", e))? {
+                    buf.extend_from_slice(&chunk);
+                    while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                        let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+                        let line = String::from_utf8_lossy(&line_bytes);
+                        if let Some(data) = line.trim().strip_prefix("data:") {
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(data.trim()) {
+                                if let Some(parts) = val
+                                    .get("candidates")
+                                    .and_then(|c| c.get(0))
+                                    .and_then(|c| c.get("content"))
+                                    .and_then(|c| c.get("parts"))
+                                    .and_then(|p| p.as_array())
+                                {
+                                    for part in parts {
+                                        if part.get("thought") == Some(&serde_json::Value::Bool(true)) {
+                                            continue;
+                                        }
+                                        if let Some(t) = part.get("text").and_then(|s| s.as_str()) {
+                                            if !t.is_empty() {
+                                                acc.push_str(t);
+                                                if tx.send(t.to_string()).await.is_err() {
+                                                    return Ok(acc);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(acc)
+            } else {
+                let text = settings.dispatch_chat(messages, system_instruction).await?;
+                let _ = tx.send(text.clone()).await;
+                Ok(text)
+            }
+        }
+        "openai" => {
+            let key = settings.openai_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
+                .ok_or_else(|| "OpenAI API key not configured.".to_string())?;
+            let base = settings.openai_base_url.as_deref().unwrap_or("https://api.openai.com/v1");
+            is_restricted_ssrf_url(base)?;
+            stream_openai_sse("OpenAI", base.to_string(), Some(key.to_string()), effective.active_model.clone(), false).await
+        }
+        "deepseek" => {
+            let key = settings.deepseek_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
+                .ok_or_else(|| "DeepSeek API key not configured.".to_string())?;
+            let base = settings.deepseek_base_url.as_deref().unwrap_or("https://api.deepseek.com");
+            is_restricted_ssrf_url(base)?;
+            stream_openai_sse("DeepSeek", base.to_string(), Some(key.to_string()), effective.active_model.clone(), false).await
+        }
+        "xai" => {
+            let key = settings.xai_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
+                .ok_or_else(|| "xAI Grok API key not configured.".to_string())?;
+            let base = settings.xai_base_url.as_deref().unwrap_or("https://api.x.ai/v1");
+            is_restricted_ssrf_url(base)?;
+            stream_openai_sse("xAI Grok", base.to_string(), Some(key.to_string()), effective.active_model.clone(), false).await
+        }
+        "mistral" => {
+            let key = settings.mistral_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
+                .ok_or_else(|| "Mistral API key not configured.".to_string())?;
+            let base = settings.mistral_base_url.as_deref().unwrap_or("https://api.mistral.ai/v1");
+            is_restricted_ssrf_url(base)?;
+            stream_openai_sse("Mistral", base.to_string(), Some(key.to_string()), effective.active_model.clone(), false).await
+        }
+        "groq" => {
+            let key = settings.groq_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
+                .ok_or_else(|| "Groq API key not configured.".to_string())?;
+            let base = settings.groq_base_url.as_deref().unwrap_or("https://api.groq.com/openai/v1");
+            is_restricted_ssrf_url(base)?;
+            stream_openai_sse("Groq", base.to_string(), Some(key.to_string()), effective.active_model.clone(), false).await
+        }
+        "openrouter" => {
+            let key = settings.openrouter_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
+                .ok_or_else(|| "OpenRouter API key not configured.".to_string())?;
+            let base = settings.openrouter_base_url.as_deref().unwrap_or("https://openrouter.ai/api/v1");
+            is_restricted_ssrf_url(base)?;
+            stream_openai_sse("OpenRouter", base.to_string(), Some(key.to_string()), effective.active_model.clone(), false).await
+        }
+        "nvidia" => {
+            let key = settings.nvidia_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
+                .ok_or_else(|| "NVIDIA NIM API key not configured.".to_string())?;
+            let base = settings.nvidia_base_url.as_deref().unwrap_or("https://integrate.api.nvidia.com/v1");
+            is_restricted_ssrf_url(base)?;
+            stream_openai_sse("NVIDIA NIM", base.to_string(), Some(key.to_string()), effective.active_model.clone(), false).await
+        }
+        "local_openai" | "llamacpp" | "lmstudio" | "vllm" | "sglang" => {
+            let base = settings.local_openai_base_url.as_deref().unwrap_or("http://127.0.0.1:8080/v1");
+            is_restricted_local_endpoint_url(base)?;
+            stream_openai_sse("Local OpenAI", base.to_string(), settings.local_openai_api_key.clone(), effective.active_model.clone(), true).await
+        }
+        _ => {
+            let text = settings.dispatch_chat(messages, system_instruction).await?;
+            let _ = tx.send(text.clone()).await;
+            Ok(text)
+        }
+    };
+    if result.is_ok() && !is_local_provider {
+        record_daily_cost(estimate_call_cost_usd(&provider, &effective.active_model));
+    }
+    result
 }
 
 #[cfg(test)]
