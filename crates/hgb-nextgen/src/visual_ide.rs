@@ -427,7 +427,7 @@ fn strip_code_fences(raw: &str) -> String {
                 let f = first.trim().to_ascii_lowercase();
                 if matches!(
                     f.as_str(),
-                    "rust" | "rs" | "zig" | "js" | "javascript" | "ts" | "typescript" | "python" | "py" | "html" | "css" | "json" | "mojo" | "c" | "cpp"
+                    "rust" | "rs" | "zig" | "blood" | "js" | "javascript" | "ts" | "typescript" | "python" | "py" | "html" | "css" | "json" | "mojo" | "c" | "cpp"
                 ) {
                     return lines[1..].join("\n");
                 }
@@ -436,6 +436,166 @@ fn strip_code_fences(raw: &str) -> String {
         }
     }
     raw.to_string()
+}
+
+/// Maps a workspace file path to its Monaco editor language identifier (`.blood` -> `"blood"`).
+pub fn detect_monaco_language(path: &str) -> &'static str {
+    crate::lsp_engine::detect_language_from_path(Path::new(path))
+}
+
+/// Lightweight Blood Monaco Monarch syntax highlighting, Check/Test/Build WASM action hooks,
+/// and honest Contract Verification badge panel injected into the served Web IDE shell.
+pub const BLOOD_IDE_OVERLAY_HTML: &str = r#"<style id="hgb-blood-style">
+#hgb-blood-bar{position:fixed;right:14px;bottom:14px;z-index:9990;display:flex;align-items:center;gap:6px;background:rgba(16,18,24,.94);border:1px solid rgba(148,163,184,.25);border-radius:8px;padding:6px 10px;font:12px/1.3 system-ui,-apple-system,sans-serif;color:#e2e8f0;box-shadow:0 8px 24px rgba(0,0,0,.45)}
+#hgb-blood-bar button{background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:5px;padding:3px 8px;cursor:pointer;font-size:11px}
+#hgb-blood-bar button:hover{background:#334155}
+.hgb-badge{display:inline-block;padding:2px 6px;border-radius:4px;font-weight:700;font-size:10px;letter-spacing:.04em}
+.hgb-badge-PROVEN{background:#065f46;color:#6ee7b7}
+.hgb-badge-BOUNDED{background:#1e3a8a;color:#93c5fd}
+.hgb-badge-TESTED{background:#155e75;color:#67e8f9}
+.hgb-badge-FAILED{background:#7f1d1d;color:#fca5a5}
+.hgb-badge-UNVERIFIED{background:#44403c;color:#d6d3d1}
+#hgb-blood-drawer{position:fixed;right:14px;bottom:54px;z-index:9990;width:360px;max-height:280px;overflow:auto;display:none;background:rgba(15,17,23,.97);border:1px solid rgba(148,163,184,.28);border-radius:8px;padding:10px;font:11px/1.4 ui-monospace,SFMono-Regular,monospace;color:#cbd5e1;box-shadow:0 12px 32px rgba(0,0,0,.55)}
+#hgb-blood-drawer pre{white-space:pre-wrap;word-break:break-word;margin:4px 0 0;color:#fca5a5}
+</style>
+<div id="hgb-blood-bar" data-lang-support="blood">
+  <span style="font-weight:600;color:#f87171">Blood</span>
+  <button id="hgb-blood-check-btn" type="button" title="Run /api/blood/check">Check</button>
+  <button id="hgb-blood-test-btn" type="button" title="Run /api/blood/test">Test</button>
+  <button id="hgb-blood-wasm-btn" type="button" title="Run /api/blood/build_wasm">Build WASM</button>
+  <button id="hgb-contracts-btn" type="button" title="Refresh /api/contracts/status">Contracts</button>
+  <span id="hgb-contract-badge" class="hgb-badge hgb-badge-UNVERIFIED">UNVERIFIED</span>
+</div>
+<div id="hgb-blood-drawer" role="region" aria-label="Blood and Contract Verification Output"></div>
+<script id="hgb-blood-script">
+(function(){
+  'use strict';
+  const LANG_MAP = { blood: 'blood', rs: 'rust', zig: 'zig', py: 'python', ts: 'typescript', js: 'javascript' };
+  function escapeHtml(s){ return String(s==null?'':s).replace(/[&<>"']/g, function(c){ return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]; }); }
+  window.hgbDetectLanguage = function(path){
+    const p = String(path||'');
+    const dot = p.lastIndexOf('.');
+    const ext = dot >= 0 ? p.slice(dot+1).toLowerCase() : '';
+    return LANG_MAP[ext] || 'plaintext';
+  };
+  function registerBloodMonarch(){
+    if (typeof monaco === 'undefined' || !monaco.languages) return false;
+    if (monaco.languages.getLanguages().some(function(l){ return l.id === 'blood'; })) return true;
+    monaco.languages.register({ id: 'blood', extensions: ['.blood'], aliases: ['Blood', 'blood'] });
+    monaco.languages.setMonarchTokensProvider('blood', {
+      keywords: ['fn','effect','with','effects','perform','handle','module','uses','let','mut','if','else','match','return','requires','ensures','invariant'],
+      typeKeywords: ['i32','i64','u32','u64','f32','f64','bool','str','String','Unit','Pure','State','Clock','Random','FS','Net','Env','Process','IO'],
+      tokenizer: {
+        root: [
+          [/\/\/.*$/, 'comment'],
+          [/\/\*/, 'comment', '@comment'],
+          [/"([^"\\]|\\.)*"/, 'string'],
+          [/\b\d+(\.\d+)?\b/, 'number'],
+          [/[a-zA-Z_][\w.]*/, { cases: { '@keywords': 'keyword', '@typeKeywords': 'type', '@default': 'identifier' } }],
+          [/[{}()\[\]]/, '@brackets'],
+          [/[+\-*/=<>!&|,:;]/, 'operator']
+        ],
+        comment: [
+          [/[^\/*]+/, 'comment'],
+          [/\/\*/, 'comment', '@push'],
+          [/\*\//, 'comment', '@pop'],
+          [/[\/*]/, 'comment']
+        ]
+      }
+    });
+    return true;
+  }
+  if (!registerBloodMonarch()) {
+    let tries = 0;
+    const timer = setInterval(function(){ tries += 1; if (registerBloodMonarch() || tries >= 25) clearInterval(timer); }, 300);
+  }
+  function authHeaders(){
+    const h = { 'Content-Type': 'application/json' };
+    try {
+      const tok = sessionStorage.getItem('hgb_token') || '';
+      if (tok) h['Authorization'] = 'Bearer ' + tok;
+    } catch (_) {}
+    return h;
+  }
+  function activeFilePath(){
+    if (window.activeTabPath) return String(window.activeTabPath);
+    if (typeof activeTab !== 'undefined' && activeTab && activeTab.path) return String(activeTab.path);
+    const el = document.querySelector('[data-active-path]');
+    return el ? String(el.getAttribute('data-active-path') || '') : '';
+  }
+  function setBadge(level){
+    const allowed = ['PROVEN','BOUNDED','TESTED','FAILED','UNVERIFIED'];
+    const norm = allowed.indexOf(level) >= 0 ? level : 'UNVERIFIED';
+    const el = document.getElementById('hgb-contract-badge');
+    if (el) { el.className = 'hgb-badge hgb-badge-' + norm; el.textContent = norm; }
+  }
+  function showDrawer(html){
+    const d = document.getElementById('hgb-blood-drawer');
+    if (d) { d.innerHTML = html; d.style.display = 'block'; }
+  }
+  async function runBloodAction(endpoint, label){
+    const path = activeFilePath() || window.prompt('Workspace-relative .blood file path:', 'main.blood') || '';
+    if (!path) return;
+    try {
+      const res = await fetch(endpoint, { method: 'POST', headers: authHeaders(), body: JSON.stringify({ path: path }) });
+      const data = await res.json();
+      if (data.badge) setBadge(data.badge);
+      let extra = '';
+      if (Array.isArray(data.counterexamples) && data.counterexamples.length) {
+        extra = '<pre>' + escapeHtml(JSON.stringify(data.counterexamples, null, 2)) + '</pre>';
+      } else if (Array.isArray(data.diagnostics) && data.diagnostics.length) {
+        extra = '<pre>' + escapeHtml(JSON.stringify(data.diagnostics, null, 2)) + '</pre>';
+      } else if (data.error) {
+        extra = '<pre>' + escapeHtml(data.error) + '</pre>';
+      }
+      showDrawer('<div><strong>' + escapeHtml(label) + '</strong> (' + escapeHtml(res.status) + ')</div>' + extra);
+    } catch (err) {
+      setBadge('UNVERIFIED');
+      showDrawer('<div><strong>' + escapeHtml(label) + '</strong><pre>' + escapeHtml(err) + '</pre></div>');
+    }
+  }
+  async function refreshContracts(){
+    try {
+      const res = await fetch('/api/contracts/status', { method: 'GET', headers: authHeaders() });
+      const data = await res.json();
+      const badge = data.badge || 'UNVERIFIED';
+      setBadge(badge);
+      let rows = '';
+      (data.kernels || []).forEach(function(k){
+        const kb = k.badge || 'UNVERIFIED';
+        const ce = k.counterexample ? '<pre>' + escapeHtml(k.counterexample) + '</pre>' : '';
+        rows += '<div style="margin-top:6px;border-top:1px solid #334155;padding-top:4px"><span class="hgb-badge hgb-badge-' + escapeHtml(kb) + '">' + escapeHtml(kb) + '</span> ' + escapeHtml(k.target || '') + ce + '</div>';
+      });
+      showDrawer('<div><strong>Security Kernel Contracts</strong> — ' + escapeHtml(badge) + '</div>' + rows);
+    } catch (err) {
+      setBadge('UNVERIFIED');
+      showDrawer('<div><strong>Contracts Error</strong><pre>' + escapeHtml(err) + '</pre></div>');
+    }
+  }
+  window.hgbBloodActions = { check: function(){ return runBloodAction('/api/blood/check', 'Blood Check'); }, test: function(){ return runBloodAction('/api/blood/test', 'Blood Test'); }, buildWasm: function(){ return runBloodAction('/api/blood/build_wasm', 'Blood Build WASM'); }, contractsStatus: refreshContracts };
+  const bind = function(id, fn){ const b = document.getElementById(id); if (b) b.addEventListener('click', fn); };
+  bind('hgb-blood-check-btn', window.hgbBloodActions.check);
+  bind('hgb-blood-test-btn', window.hgbBloodActions.test);
+  bind('hgb-blood-wasm-btn', window.hgbBloodActions.buildWasm);
+  bind('hgb-contracts-btn', window.hgbBloodActions.contractsStatus);
+})();
+</script>"#;
+
+/// Injects Blood Monarch syntax highlighting and contract badge UI into the served HTML shell.
+pub fn inject_blood_ide_assets(html: &str) -> String {
+    if html.contains("id=\"hgb-blood-script\"") {
+        return html.to_string();
+    }
+    if let Some(pos) = html.rfind("</body>") {
+        let mut out = String::with_capacity(html.len() + BLOOD_IDE_OVERLAY_HTML.len() + 2);
+        out.push_str(&html[..pos]);
+        out.push_str(BLOOD_IDE_OVERLAY_HTML);
+        out.push('\n');
+        out.push_str(&html[pos..]);
+        out
+    } else {
+        format!("{html}\n{BLOOD_IDE_OVERLAY_HTML}")
+    }
 }
 
 #[derive(Clone)]
@@ -1210,6 +1370,12 @@ impl VisualIdeServer {
             .route("/api/cognitive/apex_governance/validate", post(Self::handle_cognitive_apex_validate))
             .route("/api/browser/status", get(Self::handle_browser_bridge_status))
             .route("/api/browser/command", post(Self::handle_browser_bridge_command))
+            // Blood Language & Rattle-Inspired Contract Verification endpoints (auth + Path-Jail protected)
+            .route("/api/blood/check", post(Self::handle_blood_check))
+            .route("/api/blood/test", post(Self::handle_blood_test))
+            .route("/api/blood/effects", post(Self::handle_blood_effects))
+            .route("/api/blood/build_wasm", post(Self::handle_blood_build_wasm))
+            .route("/api/contracts/status", get(Self::handle_contracts_status))
             .layer(axum::middleware::from_fn_with_state(
                 self.clone(),
                 Self::kill_switch_middleware,
@@ -1520,6 +1686,7 @@ impl VisualIdeServer {
                 || path == "/api/cognitive/eval/history"
                 || path == "/api/cognitive/mesh/peers"
                 || path == "/api/cognitive/apex_governance"
+                || path == "/api/contracts/status"
                 || path == "/api/checkpoints"
                 || (path.starts_with("/api/checkpoints/") && path.ends_with("/diff"))
                 || path == "/api/chrono/timeline"
@@ -1727,12 +1894,14 @@ impl VisualIdeServer {
     }
 
     async fn serve_index(headers: axum::http::HeaderMap) -> impl IntoResponse {
+        static RENDERED_HTML: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         static GZIP_HTML: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let rendered = RENDERED_HTML.get_or_init(|| inject_blood_ide_assets(INDEX_HTML));
         let gzip_data = GZIP_HTML.get_or_init(|| {
             use std::io::Write;
             let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-            let _ = encoder.write_all(INDEX_HTML.as_bytes());
-            encoder.finish().unwrap_or_else(|_| INDEX_HTML.as_bytes().to_vec())
+            let _ = encoder.write_all(rendered.as_bytes());
+            encoder.finish().unwrap_or_else(|_| rendered.as_bytes().to_vec())
         });
 
         let accepts_gzip = headers
@@ -1756,7 +1925,7 @@ impl VisualIdeServer {
                     (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
                     (axum::http::header::CACHE_CONTROL, "no-cache"),
                 ],
-                INDEX_HTML,
+                rendered.as_str(),
             ).into_response()
         }
     }
@@ -1919,7 +2088,7 @@ impl VisualIdeServer {
         })
     }
 
-    fn active_workspace_root(&self) -> PathBuf {
+    pub(crate) fn active_workspace_root(&self) -> PathBuf {
         if let Ok(map) = active_workspace_roots().read() {
             if let Some(p) = map.get(&self.root_registry_key()) {
                 return p.clone();
@@ -9709,7 +9878,7 @@ mod tests {
         let server = Arc::new(VisualIdeServer::new(4180, tmp.path().to_path_buf()));
 
         // Health endpoint
-        let h_resp = VisualIdeServer::handle_health().await.into_response();
+        let h_resp = VisualIdeServer::handle_health(State(server.clone())).await.into_response();
         assert_eq!(h_resp.status(), StatusCode::OK);
 
         // Atomic save creates missing nested parent dirs

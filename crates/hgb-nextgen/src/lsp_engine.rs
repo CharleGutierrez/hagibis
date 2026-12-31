@@ -1,9 +1,55 @@
+use hgb_compiler::{BloodCheckResult, BloodToolchain, BloodToolchainStatus, CliBloodToolchain};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::BufReader;
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
+
+/// Returns `true` when `ext` (without leading dot) is a supported LSP source extension.
+pub fn is_supported_language_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rs" | "zig" | "js" | "ts" | "py" | "mojo" | "blood"
+    )
+}
+
+/// Detects the canonical editor/LSP language identifier for a file path.
+pub fn detect_language_from_path(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "blood" => "blood",
+        "rs" => "rust",
+        "zig" => "zig",
+        "mojo" => "mojo",
+        "py" => "python",
+        "ts" | "tsx" | "mts" | "cts" => "typescript",
+        "js" | "jsx" | "mjs" | "cjs" => "javascript",
+        "json" => "json",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "md" | "markdown" => "markdown",
+        "html" | "htm" => "html",
+        "css" => "css",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "cxx" | "hpp" => "cpp",
+        _ => "plaintext",
+    }
+}
+
+/// Reports the optional `blood` CLI toolchain status (bounded subprocess probe).
+pub fn blood_toolchain_status() -> BloodToolchainStatus {
+    CliBloodToolchain::default().detect()
+}
+
+/// Returns `true` if the optional `blood` CLI binary is installed and responds to `--version`.
+pub fn is_blood_available() -> bool {
+    blood_toolchain_status().available
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LspHoverRequest {
@@ -79,6 +125,27 @@ impl LspEngine {
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
+    }
+
+    /// Runs Blood compiler/effect diagnostics on a workspace file strictly confined by Path-Jail.
+    pub fn check_blood_file(
+        &self,
+        raw_path: &str,
+        toolchain: Option<&dyn BloodToolchain>,
+    ) -> Result<BloodCheckResult, String> {
+        let canonical = self
+            .resolve_contained_path(raw_path)
+            .ok_or_else(|| format!("Path rejected by LSP Path-Jail containment: '{}'", raw_path))?;
+        let is_blood = detect_language_from_path(&canonical) == "blood";
+        if !is_blood {
+            return Err(format!(
+                "Expected a .blood source file for Blood diagnostics, got '{}'",
+                raw_path
+            ));
+        }
+        let default_tc = CliBloodToolchain::default();
+        let tc: &dyn BloodToolchain = toolchain.unwrap_or(&default_tc);
+        Ok(tc.check(&canonical))
     }
 
     /// Defense-in-depth canonical containment check for LSP paths (handles `file://`, `%2e%2e`, symlinks, null bytes).
@@ -273,7 +340,7 @@ impl LspEngine {
                     }
                 } else if ft.is_file() {
                     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                    if matches!(ext, "rs" | "zig" | "js" | "ts" | "py" | "mojo") {
+                    if is_supported_language_ext(ext) {
                         if let Ok(meta) = entry.metadata() {
                             if meta.len() > 2 * 1024 * 1024 {
                                 continue;
@@ -327,7 +394,7 @@ impl LspEngine {
                         }
                     } else if ft.is_file() {
                         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                        if ext == "rs" || ext == "zig" || ext == "js" || ext == "ts" || ext == "py" || ext == "mojo" {
+                        if is_supported_language_ext(ext) {
                             if let Ok(meta) = entry.metadata() {
                                 if meta.len() > 2 * 1024 * 1024 {
                                     continue;
@@ -392,6 +459,32 @@ impl LspEngine {
                     documentation: Some(format!("Standard {} item", kind)),
                     insert_text: insert_text.to_string(),
                 });
+            }
+        }
+
+        if detect_language_from_path(Path::new(path)) == "blood" {
+            let blood_keywords = [
+                ("effect", "keyword", "Declare a Blood algebraic effect", "effect ${1:Name} {\n    ${0}\n}"),
+                ("effects", "keyword", "Declare effect row annotation", "effects { ${1:Pure} }"),
+                ("with", "keyword", "Attach effect clause to signature or handler", "with ${1:Pure}"),
+                ("perform", "keyword", "Perform an algebraic effect operation", "perform ${1:Effect.op}(${0})"),
+                ("handle", "keyword", "Handle algebraic effects", "handle ${1:expr} with {\n    ${0}\n}"),
+                ("module", "keyword", "Declare a Blood module", "module ${1:name}"),
+                ("uses", "keyword", "Declare module-level effect capabilities", "uses { ${1:Pure} }"),
+                ("requires", "keyword", "Precondition contract clause", "requires ${1:cond}"),
+                ("ensures", "keyword", "Postcondition contract clause", "ensures ${1:cond}"),
+                ("invariant", "keyword", "Loop or state invariant clause", "invariant ${1:cond}"),
+            ];
+            for (label, kind, detail, insert_text) in &blood_keywords {
+                if prefix.is_empty() || label.starts_with(&prefix) {
+                    items.push(LspCompletionItem {
+                        label: label.to_string(),
+                        kind: kind.to_string(),
+                        detail: Some(detail.to_string()),
+                        documentation: Some(format!("Blood {} item", kind)),
+                        insert_text: insert_text.to_string(),
+                    });
+                }
             }
         }
 
@@ -543,6 +636,65 @@ impl UserSession {
     fn test_extract_word_at_pos_cursor_after_identifier() {
         assert_eq!(extract_word_at_pos("hello()", 6).as_deref(), Some("hello"));
         assert_eq!(extract_word_at_pos("hello", 6).as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn test_blood_language_detection_path_jail_and_mock_diagnostics() {
+        use hgb_compiler::{BloodDiagnostic, BloodDiagnosticSeverity, MockBloodToolchain};
+
+        assert_eq!(detect_language_from_path(Path::new("mod.blood")), "blood");
+        assert_eq!(detect_language_from_path(Path::new("MOD.BLOOD")), "blood");
+        assert_eq!(detect_language_from_path(Path::new("main.rs")), "rust");
+        assert!(is_supported_language_ext("blood"));
+        assert!(is_supported_language_ext("BLOOD"));
+
+        // Toolchain status probe must degrade cleanly without requiring external binary
+        let status = blood_toolchain_status();
+        assert_eq!(status.available, is_blood_available());
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let blood_file = temp_dir.path().join("pure.blood");
+        std::fs::write(&blood_file, "fn add(a: i32, b: i32) -> i32 / pure { a + b }\n").expect("write");
+        let engine = LspEngine::new(temp_dir.path().to_path_buf());
+
+        // Path-Jail rejections
+        let mock_ok = MockBloodToolchain::passing();
+        assert!(engine.check_blood_file("../escape.blood", Some(&mock_ok)).is_err());
+        assert!(engine.check_blood_file("%2e%2e/escape.blood", Some(&mock_ok)).is_err());
+        assert!(engine.check_blood_file("file:///etc/passwd.blood", Some(&mock_ok)).is_err());
+        assert!(engine.check_blood_file("pure.blood\0.rs", Some(&mock_ok)).is_err());
+        assert!(engine.resolve_contained_path("pure.blood\0").is_none());
+
+        // Mock diagnostics on contained .blood file (passing)
+        let ok_res = engine
+            .check_blood_file("pure.blood", Some(&mock_ok))
+            .expect("contained blood check should succeed");
+        assert!(ok_res.ok);
+        assert!(ok_res.available);
+        assert!(ok_res.diagnostics.is_empty());
+
+        // Mock diagnostics carrying an effect error
+        let mock_err = MockBloodToolchain::with_check_effect_error(
+            vec![BloodDiagnostic {
+                file: Some("pure.blood".to_string()),
+                line: Some(1),
+                column: Some(1),
+                severity: BloodDiagnosticSeverity::Error,
+                message: "unhandled effect FS.write".to_string(),
+                effect_error: Some("FS.write".to_string()),
+            }],
+            None,
+        );
+        let err_res = engine
+            .check_blood_file("pure.blood", Some(&mock_err))
+            .expect("contained blood check should return diagnostics");
+        assert!(!err_res.ok);
+        assert_eq!(err_res.diagnostics.len(), 1);
+        assert_eq!(err_res.diagnostics[0].effect_error.as_deref(), Some("FS.write"));
+
+        // Blood keyword completions appear for .blood files
+        let comps = engine.get_completions("pure.blood", "per", 3);
+        assert!(comps.iter().any(|c| c.label == "perform"));
     }
 }
 

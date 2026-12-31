@@ -20,6 +20,8 @@ hgb-nextgen = { workspace = true }
 hgb-storage = { workspace = true }
 hgb-mesh = { workspace = true }
 hgb-autopoietic = { workspace = true }
+hgb-compiler = { workspace = true }
+hgb-wasm-kernel = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

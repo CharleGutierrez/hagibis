@@ -10,10 +10,18 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
+use hgb_compiler::{
+    BloodToolchain, CliBloodToolchain, ContractVerifier, VerificationLevel,
+};
 use hgb_core::cognitive_eval_harness::{
     CognitivePromotionGate, EvalDomain, LockedBenchmarkSuite, TrajectoryLedger,
 };
 use hgb_core::execution_mode::probe_host_capabilities;
+use hgb_core::path_jail::PathJail;
+use hgb_wasm_kernel::blood_effects::{
+    authorize_blood_wasm_module, evaluate_blood_effect_policy, extract_blood_effects,
+    BloodEffectManifest,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -1115,6 +1123,579 @@ impl VisualIdeServer {
                 .into_response(),
         }
     }
+
+    pub(crate) async fn handle_blood_check(
+        State(state): State<Arc<Self>>,
+        Json(payload): Json<serde_json::Value>,
+    ) -> impl IntoResponse {
+        let Some(raw_path) = payload.get("path").and_then(|v| v.as_str()) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": "missing 'path' field" })),
+            )
+                .into_response();
+        };
+        let target = match resolve_blood_request_path(&state, raw_path) {
+            Ok(p) => p,
+            Err(resp) => return resp.into_response(),
+        };
+        let res = tokio::task::spawn_blocking(move || CliBloodToolchain::default().check(&target))
+            .await
+            .unwrap_or_else(|e| hgb_compiler::BloodCheckResult {
+                ok: false,
+                available: false,
+                diagnostics: vec![hgb_compiler::BloodDiagnostic {
+                    file: None,
+                    line: None,
+                    column: None,
+                    severity: hgb_compiler::BloodDiagnosticSeverity::Error,
+                    message: format!("blood check worker failed: {e}"),
+                    effect_error: None,
+                }],
+                effect_report: None,
+                duration_ms: 0,
+                raw_output_truncated: false,
+            });
+        let badge = if !res.available {
+            "UNVERIFIED"
+        } else if res.ok {
+            "TESTED"
+        } else {
+            "FAILED"
+        };
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": res.ok,
+                "available": res.available,
+                "badge": badge,
+                "diagnostics": res.diagnostics,
+                "effect_report": res.effect_report,
+                "duration_ms": res.duration_ms,
+                "raw_output_truncated": res.raw_output_truncated,
+            })),
+        )
+            .into_response()
+    }
+
+    pub(crate) async fn handle_blood_test(
+        State(state): State<Arc<Self>>,
+        Json(payload): Json<serde_json::Value>,
+    ) -> impl IntoResponse {
+        let Some(raw_path) = payload.get("path").and_then(|v| v.as_str()) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": "missing 'path' field" })),
+            )
+                .into_response();
+        };
+        let target = match resolve_blood_request_path(&state, raw_path) {
+            Ok(p) => p,
+            Err(resp) => return resp.into_response(),
+        };
+        let res = tokio::task::spawn_blocking(move || CliBloodToolchain::default().test(&target))
+            .await
+            .unwrap_or_else(|e| hgb_compiler::BloodTestResult {
+                ok: false,
+                available: false,
+                passed: 0,
+                failed: 1,
+                counterexamples: vec![hgb_compiler::ShrunkCounterexample {
+                    test_name: "blood_test_worker".to_string(),
+                    property: "worker_execution".to_string(),
+                    minimal_input: raw_path.to_string(),
+                    failure_message: format!("blood test worker failed: {e}"),
+                    shrink_steps: 0,
+                }],
+                duration_ms: 0,
+                raw_output_truncated: false,
+            });
+        let badge = if !res.available {
+            "UNVERIFIED"
+        } else if res.ok && res.failed == 0 && res.counterexamples.is_empty() {
+            "TESTED"
+        } else {
+            "FAILED"
+        };
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": res.ok,
+                "available": res.available,
+                "badge": badge,
+                "passed": res.passed,
+                "failed": res.failed,
+                "counterexamples": res.counterexamples,
+                "duration_ms": res.duration_ms,
+                "raw_output_truncated": res.raw_output_truncated,
+            })),
+        )
+            .into_response()
+    }
+
+    pub(crate) async fn handle_blood_effects(
+        State(state): State<Arc<Self>>,
+        Json(payload): Json<serde_json::Value>,
+    ) -> impl IntoResponse {
+        const MAX_BLOOD_SOURCE_BYTES: usize = 1024 * 1024;
+        let (module_name, source) = if let Some(raw_path) = payload.get("path").and_then(|v| v.as_str()) {
+            let target = match resolve_blood_request_path(&state, raw_path) {
+                Ok(p) => p,
+                Err(resp) => return resp.into_response(),
+            };
+            let bytes = match std::fs::read(&target) {
+                Ok(b) if b.len() <= MAX_BLOOD_SOURCE_BYTES => b,
+                Ok(_) => {
+                    return (
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        Json(serde_json::json!({ "ok": false, "error": "Blood source exceeds 1 MiB cap" })),
+                    )
+                        .into_response();
+                }
+                Err(e) => {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({ "ok": false, "error": format!("failed reading Blood file: {e}") })),
+                    )
+                        .into_response();
+                }
+            };
+            let name = target
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("blood_module")
+                .to_string();
+            (name, String::from_utf8_lossy(&bytes).into_owned())
+        } else if let Some(src) = payload.get("source").and_then(|v| v.as_str()) {
+            if src.len() > MAX_BLOOD_SOURCE_BYTES {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(serde_json::json!({ "ok": false, "error": "Blood source exceeds 1 MiB cap" })),
+                )
+                    .into_response();
+            }
+            let name = payload
+                .get("module_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("inline_blood")
+                .to_string();
+            (name, src.to_string())
+        } else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": "either 'path' or 'source' is required" })),
+            )
+                .into_response();
+        };
+
+        let manifest: BloodEffectManifest = match payload.get("manifest") {
+            Some(raw) => match serde_json::from_value(raw.clone()) {
+                Ok(m) => m,
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "ok": false, "error": format!("invalid manifest: {e}") })),
+                    )
+                        .into_response();
+                }
+            },
+            None => BloodEffectManifest::pure_default(module_name),
+        };
+
+        let report = extract_blood_effects(&source);
+        let decision = evaluate_blood_effect_policy(&report, &manifest);
+        let badge = if decision.allowed { "TESTED" } else { "FAILED" };
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "allowed": decision.allowed,
+                "badge": badge,
+                "effect_report": report,
+                "policy_decision": decision,
+            })),
+        )
+            .into_response()
+    }
+
+    pub(crate) async fn handle_blood_build_wasm(
+        State(state): State<Arc<Self>>,
+        Json(payload): Json<serde_json::Value>,
+    ) -> impl IntoResponse {
+        let Some(raw_src) = payload
+            .get("path")
+            .or_else(|| payload.get("src"))
+            .and_then(|v| v.as_str())
+        else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": "missing 'path' field" })),
+            )
+                .into_response();
+        };
+        let src_path = match resolve_blood_request_path(&state, raw_src) {
+            Ok(p) => p,
+            Err(resp) => return resp.into_response(),
+        };
+        if !src_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("blood"))
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": "build_wasm source path must have .blood extension" })),
+            )
+                .into_response();
+        }
+        let out_path = if let Some(raw_out) = payload
+            .get("out_path")
+            .or_else(|| payload.get("out_wasm"))
+            .and_then(|v| v.as_str())
+        {
+            match resolve_blood_request_path(&state, raw_out) {
+                Ok(p) => p,
+                Err(resp) => return resp.into_response(),
+            }
+        } else {
+            let derived = std::path::Path::new(raw_src).with_extension("wasm");
+            let derived_str = derived.to_string_lossy().into_owned();
+            match resolve_blood_request_path(&state, &derived_str) {
+                Ok(p) => p,
+                Err(resp) => return resp.into_response(),
+            }
+        };
+        if !out_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("wasm"))
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": "build_wasm output path must have .wasm extension" })),
+            )
+                .into_response();
+        }
+
+        let src_file = match std::fs::File::open(&src_path) {
+            Ok(f) => f,
+            Err(e) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({ "ok": false, "error": format!("failed reading Blood source: {e}") })),
+                )
+                    .into_response();
+            }
+        };
+        let (src_bytes, src_truncated) = hgb_compiler::read_bounded_bytes(src_file, 1024 * 1024);
+        if src_truncated {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(serde_json::json!({ "ok": false, "error": "Blood source exceeds 1 MiB cap" })),
+            )
+                .into_response();
+        }
+        let src_text = String::from_utf8_lossy(&src_bytes).into_owned();
+        let mod_name = src_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("blood_wasm")
+            .to_string();
+        let manifest: BloodEffectManifest = match payload.get("manifest") {
+            Some(raw) => match serde_json::from_value(raw.clone()) {
+                Ok(m) => m,
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "ok": false, "error": format!("invalid manifest: {e}") })),
+                    )
+                        .into_response();
+                }
+            },
+            None => BloodEffectManifest::pure_default(mod_name),
+        };
+        if manifest.allow_hitl_privileged || manifest.allow_external_network {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "badge": "FAILED",
+                    "error": "HTTP build_wasm cannot self-grant external network or HITL privileged effects"
+                })),
+            )
+                .into_response();
+        }
+        if let Some(ref ws_root) = manifest.workspace_root {
+            let active_root = state.active_workspace_root();
+            let ws_path = std::path::Path::new(ws_root);
+            let canon_ws = ws_path.canonicalize().unwrap_or_else(|_| ws_path.to_path_buf());
+            if !canon_ws.starts_with(&active_root) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "badge": "FAILED",
+                        "error": "manifest workspace_root escapes active IDE workspace"
+                    })),
+                )
+                    .into_response();
+            }
+        }
+
+        // Pre-build deny-by-default algebraic-effect gate
+        let grant = match authorize_blood_wasm_module(&src_text, &manifest) {
+            Ok(g) => g,
+            Err(decision) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "badge": "FAILED",
+                        "error": "Blood WASM build denied by algebraic-effect policy",
+                        "policy_decision": decision,
+                    })),
+                )
+                    .into_response();
+            }
+        };
+
+        let res = tokio::task::spawn_blocking(move || {
+            CliBloodToolchain::default().build_wasm(&src_path, &out_path)
+        })
+        .await
+        .unwrap_or_else(|e| hgb_compiler::BloodWasmBuildResult {
+            ok: false,
+            available: false,
+            output_path: None,
+            wasm_bytes_len: 0,
+            diagnostics: vec![hgb_compiler::BloodDiagnostic {
+                file: None,
+                line: None,
+                column: None,
+                severity: hgb_compiler::BloodDiagnosticSeverity::Error,
+                message: format!("blood build_wasm worker failed: {e}"),
+                effect_error: None,
+            }],
+            effect_report: None,
+            duration_ms: 0,
+        });
+        let badge = if !res.available {
+            "UNVERIFIED"
+        } else if res.ok {
+            "TESTED"
+        } else {
+            "FAILED"
+        };
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": res.ok,
+                "available": res.available,
+                "badge": badge,
+                "output_path": res.output_path,
+                "wasm_bytes_len": res.wasm_bytes_len,
+                "diagnostics": res.diagnostics,
+                "effect_report": res.effect_report,
+                "duration_ms": res.duration_ms,
+                "capability_grant": grant,
+            })),
+        )
+            .into_response()
+    }
+
+    pub(crate) async fn handle_contracts_status(
+        State(state): State<Arc<Self>>,
+    ) -> impl IntoResponse {
+        let root = state.active_workspace_root();
+        let suite = match tokio::task::spawn_blocking(move || {
+            ContractVerifier::new().verify_hagibis_security_contracts(&root)
+        })
+        .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "badge": "UNVERIFIED",
+                        "overall_passed": false,
+                        "error": format!("contract verification task failed: {e}"),
+                        "kernels": [],
+                        "counterexamples": [],
+                    })),
+                )
+                    .into_response();
+            }
+        };
+
+        let mut counterexamples = Vec::new();
+        let mut kernels_json = Vec::with_capacity(suite.kernels.len());
+        let mut any_failed = false;
+        let mut all_tested = !suite.kernels.is_empty();
+        for k in &suite.kernels {
+            let kb = k.level.badge();
+            // Never claim PROVEN unless an actual formal prover ran on this kernel.
+            let honest_badge = if matches!(k.level, VerificationLevel::FormallyProven { .. })
+                && suite.prover_detected.is_none()
+            {
+                "TESTED"
+            } else {
+                kb
+            };
+            let ce_opt = match &k.level {
+                VerificationLevel::Failed { counterexample } => {
+                    any_failed = true;
+                    counterexamples.push(serde_json::json!({
+                        "target": k.spec.target,
+                        "counterexample": counterexample,
+                    }));
+                    Some(counterexample.clone())
+                }
+                VerificationLevel::Unverified { .. } => {
+                    all_tested = false;
+                    None
+                }
+                _ => None,
+            };
+            kernels_json.push(serde_json::json!({
+                "target": k.spec.target,
+                "badge": honest_badge,
+                "level": k.level,
+                "checks_passed": k.checks_passed,
+                "checks_failed": k.checks_failed,
+                "adversarial_rejections": k.adversarial_rejections,
+                "counterexample": ce_opt,
+                "details": k.details,
+                "duration_ms": k.duration_ms,
+            }));
+        }
+
+        let top_badge = if any_failed || !suite.overall_passed {
+            "FAILED"
+        } else if all_tested {
+            "TESTED"
+        } else {
+            "UNVERIFIED"
+        };
+
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "overall_passed": suite.overall_passed,
+                "badge": top_badge,
+                "prover_detected": suite.prover_detected,
+                "kernels": kernels_json,
+                "counterexamples": counterexamples,
+                "generated_at_ms": suite.generated_at_ms,
+            })),
+        )
+            .into_response()
+    }
+}
+
+fn percent_decode_blood_path(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Strictly validates a Blood API request path through Path-Jail containment.
+/// Rejects empty paths, NUL bytes (400), absolute paths, `..` traversal, percent-encoded
+/// traversal, backslashes, internal `.git`/`.hgb` paths, and escaping symlinks (403).
+fn resolve_blood_request_path(
+    state: &VisualIdeServer,
+    raw_path: &str,
+) -> Result<std::path::PathBuf, (StatusCode, Json<serde_json::Value>)> {
+    if raw_path.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "empty path rejected" })),
+        ));
+    }
+    if raw_path.contains('\0') {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "path rejected: embedded NUL byte" })),
+        ));
+    }
+    let decoded = match percent_decode_blood_path(raw_path) {
+        Some(s) => s,
+        None => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": "invalid percent-encoding in path" })),
+            ));
+        }
+    };
+    if decoded.contains('\0') {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "path rejected: decoded NUL byte" })),
+        ));
+    }
+    if decoded.contains("://")
+        || decoded.starts_with('/')
+        || decoded.starts_with('\\')
+        || decoded.contains('\\')
+        || std::path::Path::new(&decoded).is_absolute()
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "ok": false, "error": "absolute or malformed path forbidden by Path-Jail" })),
+        ));
+    }
+    if decoded
+        .split('/')
+        .any(|seg| seg == "..")
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "ok": false, "error": "path traversal ('..') forbidden by Path-Jail" })),
+        ));
+    }
+
+    let root = state.active_workspace_root();
+    let jail = PathJail::new(&root).map_err(|e| {
+        (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "ok": false, "error": format!("Path-Jail error: {e}") })),
+        )
+    })?;
+    let jailed = jail.resolve(&decoded).map_err(|e| {
+        (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "ok": false, "error": format!("Path-Jail violation: {e}") })),
+        )
+    })?;
+    let contained = state
+        .verify_contained_path(std::path::Path::new(&decoded))
+        .map_err(|e| {
+            (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "ok": false, "error": format!("Workspace containment violation: {e}") })),
+            )
+        })?;
+    if !jailed.starts_with(jail.root()) || !contained.starts_with(jail.root()) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "ok": false, "error": "resolved path escaped workspace root" })),
+        ));
+    }
+    Ok(contained)
 }
 
 fn effective_uid_string() -> Option<String> {
@@ -1755,6 +2336,176 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_blood_endpoints_auth_path_jail_and_honest_contract_badges() {
+        let (server, base, tmp, task) = spawn_test_server("blood-tok").await;
+        let client = reqwest::Client::new();
+        let auth = "Bearer blood-tok";
+
+        let pure_path = tmp.path().join("ok.blood");
+        std::fs::write(&pure_path, "fn id(x: i32) -> i32 / pure { x }\n").unwrap();
+        let evil_path = tmp.path().join("evil.blood");
+        std::fs::write(
+            &evil_path,
+            "fn write_it() -> i32 with FS.write { perform FS.write(1); 0 }\n",
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        let symlink_escape_created = {
+            let outside_dir = tempfile::tempdir().expect("outside tempdir");
+            let outside_file = outside_dir.path().join("secret.blood");
+            std::fs::write(&outside_file, "fn secret() -> i32 / pure { 42 }\n").unwrap();
+            let link = tmp.path().join("escape.blood");
+            let ok = std::os::unix::fs::symlink(&outside_file, &link).is_ok();
+            (ok, outside_dir)
+        };
+
+        // 1. Auth middleware preserved on every new endpoint (401 without token)
+        for endpoint in [
+            "/api/blood/check",
+            "/api/blood/test",
+            "/api/blood/effects",
+            "/api/blood/build_wasm",
+        ] {
+            let r = client
+                .post(format!("{base}{endpoint}"))
+                .json(&serde_json::json!({ "path": "ok.blood" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "missing auth on {endpoint}");
+        }
+        let unauth_contracts = client
+            .get(format!("{base}/api/contracts/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_contracts.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Path-Jail rejects traversal, absolute, encoded traversal, NUL, and symlinks
+        for endpoint in [
+            "/api/blood/check",
+            "/api/blood/test",
+            "/api/blood/effects",
+            "/api/blood/build_wasm",
+        ] {
+            for (bad_path, expected) in [
+                ("../escape.blood", StatusCode::FORBIDDEN),
+                ("%2e%2e/escape.blood", StatusCode::FORBIDDEN),
+                ("/etc/passwd.blood", StatusCode::FORBIDDEN),
+                ("ok.blood\0.rs", StatusCode::BAD_REQUEST),
+                ("   ", StatusCode::BAD_REQUEST),
+            ] {
+                let r = client
+                    .post(format!("{base}{endpoint}"))
+                    .header("Authorization", auth)
+                    .json(&serde_json::json!({ "path": bad_path }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    r.status(),
+                    expected,
+                    "unexpected status for {endpoint} path={bad_path:?}"
+                );
+            }
+        }
+        #[cfg(unix)]
+        if symlink_escape_created.0 {
+            let r = client
+                .post(format!("{base}/api/blood/check"))
+                .header("Authorization", auth)
+                .json(&serde_json::json!({ "path": "escape.blood" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        }
+
+        // 3. /api/blood/effects allows pure Blood and rejects FS.write
+        let eff_ok = client
+            .post(format!("{base}/api/blood/effects"))
+            .header("Authorization", auth)
+            .json(&serde_json::json!({ "path": "ok.blood" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(eff_ok.status(), StatusCode::OK);
+        assert_eq!(eff_ok.json::<serde_json::Value>().await.unwrap()["allowed"], true);
+
+        let eff_bad = client
+            .post(format!("{base}/api/blood/effects"))
+            .header("Authorization", auth)
+            .json(&serde_json::json!({ "path": "evil.blood" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(eff_bad.status(), StatusCode::OK);
+        assert_eq!(eff_bad.json::<serde_json::Value>().await.unwrap()["allowed"], false);
+
+        // 4. /api/blood/build_wasm enforces deny-by-default effect policy (403)
+        let build_denied = client
+            .post(format!("{base}/api/blood/build_wasm"))
+            .header("Authorization", auth)
+            .json(&serde_json::json!({ "path": "evil.blood" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(build_denied.status(), StatusCode::FORBIDDEN);
+
+        // 5. /api/contracts/status returns honest badges (never PROVEN without a real prover)
+        let contracts = client
+            .get(format!("{base}/api/contracts/status"))
+            .header("Authorization", auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(contracts.status(), StatusCode::OK);
+        let c_json: serde_json::Value = contracts.json().await.unwrap();
+        assert_eq!(c_json["ok"], true);
+        assert_eq!(c_json["overall_passed"], true);
+        assert_eq!(c_json["badge"], "TESTED");
+        assert_ne!(c_json["badge"], "PROVEN");
+        let kernels = c_json["kernels"].as_array().unwrap();
+        assert_eq!(kernels.len(), 4);
+        for k in kernels {
+            let b = k["badge"].as_str().unwrap();
+            assert!(matches!(b, "TESTED" | "BOUNDED" | "FAILED" | "UNVERIFIED"));
+            assert_ne!(b, "PROVEN");
+        }
+
+        // 6. Kill-Switch keeps read-only /api/contracts/status open while locking POST /api/blood/build_wasm
+        server.alignment_gate.set_kill_switch(true, "blood ks check");
+        let ro_ks = client
+            .get(format!("{base}/api/contracts/status"))
+            .header("Authorization", auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ro_ks.status(), StatusCode::OK);
+        let mut_ks = client
+            .post(format!("{base}/api/blood/build_wasm"))
+            .header("Authorization", auth)
+            .json(&serde_json::json!({ "path": "ok.blood" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mut_ks.status(), StatusCode::LOCKED);
+
+        // 7. Monaco language detection & injected Blood overlay sanity check
+        assert_eq!(crate::visual_ide::detect_monaco_language("hello.blood"), "blood");
+        let injected = crate::visual_ide::inject_blood_ide_assets("<html><body></body></html>");
+        assert!(injected.contains("setMonarchTokensProvider('blood'"));
+        assert!(injected.contains("/api/blood/check"));
+        assert!(injected.contains("/api/blood/test"));
+        assert!(injected.contains("/api/blood/build_wasm"));
+        assert!(injected.contains("/api/contracts/status"));
+        assert!(injected.contains("UNVERIFIED"));
 
         task.abort();
     }

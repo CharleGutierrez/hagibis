@@ -13,6 +13,7 @@ pub mod jit_pipeline;
 pub mod binary_decompilation_transpiler;
 pub mod pgo_bolt_feedback;
 pub mod formal_verification;
+pub mod blood_toolchain;
 pub mod neural_symbolic_verifier;
 pub mod ast_neural_rewriter;
 pub mod intent_to_wit_compiler;
@@ -30,6 +31,20 @@ pub use unsloth_gguf_ingestor::{
     UNSLOTH_EXPORT_MANIFEST_NAME, WASM_PAGE_BYTES,
 };
 pub use formal_verification::*;
+pub use blood_toolchain::{
+    parse_blood_diagnostics, parse_blood_test_output, read_bounded_bytes, BloodCheckResult,
+    BloodDiagnostic, BloodDiagnosticSeverity, BloodTestResult, BloodToolchain,
+    BloodToolchainStatus, BloodWasmBuildResult, CliBloodToolchain, MockBloodToolchain,
+    ShrunkCounterexample, BLOOD_BUILD_TIMEOUT, BLOOD_CHECK_TIMEOUT, BLOOD_DETECT_TIMEOUT,
+    BLOOD_MAX_OUTPUT_BYTES, BLOOD_TEST_TIMEOUT,
+};
+pub use hgb_wasm_kernel::blood_effects::{
+    authorize_blood_report_wasm_module, authorize_blood_wasm_module, build_wasi_cap_strings,
+    evaluate_blood_effect_policy, extract_blood_effects,
+    extract_blood_effects_from_compiler_output, BloodEffect, BloodEffectManifest,
+    BloodEffectPolicyDecision, BloodEffectReport, BloodEffectRiskTier,
+    BloodFunctionEffectSignature, BloodWasmCapabilityGrant,
+};
 pub use unslop_sanitizer::{UnslopMode, UnslopReport, UnslopSanitizer};
 pub use zeroslop_mutation_cache::{
     compute_zeroslop_ast_vector, PythonUnslopBridge, PythonUnslopResult,

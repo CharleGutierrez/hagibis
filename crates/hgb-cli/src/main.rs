@@ -2490,7 +2490,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         }
-        Commands::Verify { target, invariant, heal } => {
+        Commands::Verify { target, invariant, heal, contracts, json } => {
+            if contracts {
+                return blood_verify::execute_verify_contracts(json);
+            }
             let repl_helper = HagibisRepl::new(client);
             if let Some(tgt) = target {
                 let resp = repl_helper.dispatch(HgbRequest::Verify { target: tgt, invariant }).await;
@@ -8081,6 +8084,9 @@ async fn test_calc() { assert!(calculate(5)); }".to_string()
                 }
             }
             Ok(())
+        }
+        Commands::Blood { action } => {
+            blood_verify::execute_blood_subcommand(action)
         }
         Commands::Ide { .. } => unreachable!(),
     };

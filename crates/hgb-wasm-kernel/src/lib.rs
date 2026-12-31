@@ -144,6 +144,16 @@ pub use erp_connector_sandbox::{
 // General Autonomous Cognitive OS (Step 6a)
 pub mod cognitive_capability_host;
 
+// Blood Algebraic-Effect Policy & Capability Gate
+pub mod blood_effects;
+pub use blood_effects::{
+    authorize_blood_report_wasm_module, authorize_blood_wasm_module, build_wasi_cap_strings,
+    evaluate_blood_effect_policy, extract_blood_effects,
+    extract_blood_effects_from_compiler_output, BloodEffect, BloodEffectManifest,
+    BloodEffectPolicyDecision, BloodEffectReport, BloodEffectRiskTier,
+    BloodFunctionEffectSignature, BloodWasmCapabilityGrant,
+};
+
 /// Tool input/output manifest exported by the WASM guest
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PluginManifest {

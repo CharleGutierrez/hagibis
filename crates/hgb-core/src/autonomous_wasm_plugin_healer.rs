@@ -28,6 +28,9 @@ use std::time::Instant;
 
 use chrono::Utc;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use hgb_wasm_kernel::blood_effects::{
+    authorize_blood_wasm_module, BloodEffectManifest, BloodWasmCapabilityGrant,
+};
 use serde::{Deserialize, Serialize};
 use wasmtime::Module;
 
@@ -458,6 +461,173 @@ impl AutonomousWasmPluginHealer {
         &self.profiler
     }
 
+    /// Pre-execution deny-by-default algebraic-effect gate for Blood-targeted WASM plugins.
+    /// Rejects unauthorized effects, unparseable clauses, and `BloodEffect::Unknown(_)`.
+    pub fn authorize_blood_plugin(
+        &self,
+        blood_source: &str,
+        manifest: &BloodEffectManifest,
+    ) -> Result<BloodWasmCapabilityGrant> {
+        authorize_blood_wasm_module(blood_source, manifest).map_err(|decision| {
+            let denied: Vec<String> = decision
+                .denied_effects
+                .iter()
+                .map(|e| e.canonical_name())
+                .collect();
+            let mut detail_parts = Vec::new();
+            if !denied.is_empty() {
+                detail_parts.push(format!("denied_effects=[{}]", denied.join(", ")));
+            }
+            if !decision.unparseable_clauses.is_empty() {
+                detail_parts.push(format!(
+                    "unparseable_clauses=[{}]",
+                    decision.unparseable_clauses.join("; ")
+                ));
+            }
+            if !decision.reasons.is_empty() {
+                detail_parts.push(format!("reasons=[{}]", decision.reasons.join("; ")));
+            }
+            HgbError::Security(format!(
+                "Blood WASM plugin '{}' blocked by effect policy gate: {}",
+                manifest.module_name,
+                detail_parts.join(" | ")
+            ))
+        })
+    }
+
+    /// Authorizes Blood source against `manifest` before validating memory bounds,
+    /// Ed25519 signing, persisting, or injecting `wasm_bytes` into `WasmHotPool`.
+    pub fn compile_and_inject_blood_plugin(
+        &self,
+        tool_name: &str,
+        blood_source: &str,
+        wasm_bytes: &[u8],
+        manifest: &BloodEffectManifest,
+        description: &str,
+    ) -> Result<(WasmModuleCertificate, PathBuf, BloodWasmCapabilityGrant)> {
+        // Pre-execution gate MUST succeed before accepting or injecting the plugin.
+        if tool_name.is_empty()
+            || tool_name.starts_with('.')
+            || tool_name.contains('/')
+            || tool_name.contains('\\')
+            || tool_name.contains('\0')
+            || tool_name.contains("..")
+            || !tool_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(HgbError::Security(format!(
+                "Invalid Blood plugin tool name '{}': must match [a-zA-Z0-9_-]+ without path separators",
+                tool_name
+            )));
+        }
+        let grant = self.authorize_blood_plugin(blood_source, manifest)?;
+
+        let memory_limits = self.validate_memory_bounds(wasm_bytes)?;
+        let certificate = self.sign_and_certify(tool_name, wasm_bytes, memory_limits.clone())?;
+
+        let wasm_file = self.plugin_dir.join(format!("{}.wasm", tool_name));
+        let manifest_file = self.plugin_dir.join(format!("{}.manifest.json", tool_name));
+        fs::write(&wasm_file, wasm_bytes).map_err(HgbError::Io)?;
+
+        let plugin_manifest = WasmPluginManifest {
+            name: tool_name.to_string(),
+            version: "0.1.0-blood-gated".to_string(),
+            description: description.to_string(),
+            author: Some("AutonomousWasmPluginHealer".to_string()),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string" }
+                }
+            }),
+        };
+        let manifest_json = serde_json::to_string_pretty(&plugin_manifest)
+            .map_err(|e| HgbError::Execution(format!("Failed to serialize manifest: {}", e)))?;
+        fs::write(&manifest_file, manifest_json).map_err(HgbError::Io)?;
+
+        let module = Module::new(self.hot_pool.engine(), wasm_bytes).map_err(|e| {
+            HgbError::Execution(format!("Failed to compile module for WasmHotPool: {}", e))
+        })?;
+        self.hot_pool.hot_swap_module_with_manifest(
+            &wasm_file,
+            module.clone(),
+            plugin_manifest.clone(),
+            &certificate.blake3_hash,
+            0,
+            wasm_bytes.len(),
+            true,
+        );
+        let dynamic_path = PathBuf::from(format!("dynamic://{}", tool_name));
+        self.hot_pool.hot_swap_module_with_manifest(
+            &dynamic_path,
+            module,
+            plugin_manifest.clone(),
+            &certificate.blake3_hash,
+            0,
+            wasm_bytes.len(),
+            true,
+        );
+        self.hot_pool.register_dynamic_plugin(DynamicPluginMetadata {
+            name: tool_name.to_string(),
+            blake3_hash: certificate.blake3_hash.clone(),
+            signature_hex: certificate.signature_hex.clone(),
+            public_key_hex: certificate.public_key_hex.clone(),
+            size_bytes: wasm_bytes.len(),
+            initial_memory_pages: memory_limits.initial_pages,
+            maximum_memory_pages: memory_limits.maximum_pages,
+            injected_at_epoch_ms: certificate.signed_at_epoch_ms,
+            is_active: true,
+            manifest: plugin_manifest,
+        });
+        self.total_healed.fetch_add(1, Ordering::Relaxed);
+        Ok((certificate, wasm_file, grant))
+    }
+
+    fn is_blood_targeted(tool_name: &str, source_code: &str) -> bool {
+        if tool_name.to_ascii_lowercase().ends_with(".blood") {
+            return true;
+        }
+        // Strip comments so a spoofed `// pub export fn` cannot bypass Blood effect gating.
+        let mut stripped = String::with_capacity(source_code.len());
+        let bytes = source_code.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                i += 2;
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                stripped.push(' ');
+            } else {
+                stripped.push(bytes[i] as char);
+                i += 1;
+            }
+        }
+        let trimmed = stripped.trim_start();
+        if trimmed.starts_with("(module") || stripped.contains("pub export fn") {
+            return false;
+        }
+        stripped.contains("perform ")
+            || stripped.contains("uses ")
+            || stripped.contains("effects {")
+            || stripped.contains("effects [")
+            || (stripped.contains("fn ") && stripped.contains(" with "))
+    }
+
     /// Inspect WebAssembly binary Section 5 (Memory) and Section 2 (Import) limits
     pub fn validate_memory_bounds(&self, wasm_bytes: &[u8]) -> Result<WasmMemoryLimits> {
         let limits = inspect_wasm_memory_limits(wasm_bytes)?;
@@ -598,6 +768,12 @@ impl AutonomousWasmPluginHealer {
     ) -> Result<(WasmModuleCertificate, PathBuf, u64)> {
         let start = Instant::now();
 
+        // 0. Pre-execution algebraic-effect gate for any Blood-targeted plugin source.
+        if Self::is_blood_targeted(tool_name, zig_code) {
+            let default_manifest = BloodEffectManifest::pure_default(tool_name);
+            let _grant = self.authorize_blood_plugin(zig_code, &default_manifest)?;
+        }
+
         // 1. Compile on the fly via ZigWasmAgentCompiler (or WAT fallback if zig binary unavailable)
         let (wasm_bytes, compile_duration_us) = match self.compiler.compile(zig_code) {
             Ok(comp_res) => (comp_res.wasm_bytes, comp_res.compile_duration_us),
@@ -737,6 +913,12 @@ impl AutonomousWasmPluginHealer {
         let base_code = error.failed_source.unwrap_or_else(|| {
             self.synthesize_micro_tool_code(&error.tool_name, &error.message).source_code
         });
+
+        // 1b. Pre-execution Blood effect policy gate BEFORE healing/compiling/injecting.
+        if Self::is_blood_targeted(&error.tool_name, &base_code) {
+            let default_manifest = BloodEffectManifest::pure_default(&error.tool_name);
+            let _grant = self.authorize_blood_plugin(&base_code, &default_manifest)?;
+        }
 
         // 2. Apply surgical healing
         let healed_code = if error.error_kind.contains("syntax") || error.message.contains("error:") {
@@ -1786,6 +1968,82 @@ mod tests {
         // 4. Hotspot profiler tracked the execution
         let metric = profiler.get_metric("custom_hasher_tool").expect("metric tracked");
         assert_eq!(metric.call_count, 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_blood_wasm_plugin_effect_gate_denies_unauthorized_and_allows_pure() {
+        let tmp = std::env::temp_dir().join(format!("hgb_test_blood_gate_{}", uuid::Uuid::new_v4()));
+        let pool = Arc::new(WasmHotPool::new(2).expect("pool"));
+        let healer = AutonomousWasmPluginHealer::new(pool.clone(), &tmp).expect("healer");
+        let wasm_bytes = generate_valid_test_wasm();
+        let pure_manifest = BloodEffectManifest::pure_default("blood_math");
+
+        // 1. Authorized pure Blood module succeeds and injects into WasmHotPool.
+        let pure_src = "fn double(x: i32) -> i32 / pure { x + x }";
+        let (cert, path, grant) = healer
+            .compile_and_inject_blood_plugin(
+                "blood_math",
+                pure_src,
+                &wasm_bytes,
+                &pure_manifest,
+                "Pure Blood math plugin",
+            )
+            .expect("pure blood plugin should be authorized");
+        assert!(path.exists());
+        assert_eq!(cert.tool_name, "blood_math");
+        assert!(!grant.allow_fs_write);
+        assert!(!grant.allow_process);
+        assert!(grant.wit_caps.is_empty());
+        assert!(pool.has_plugin("blood_math"));
+
+        // 2. Unauthorized FS.write module is rejected before injection.
+        let fs_write_src = "fn writer() -> i32 with FS.write { perform FS.write(1); 0 }";
+        let err_fs = healer.compile_and_inject_blood_plugin(
+            "evil_fs_plugin",
+            fs_write_src,
+            &wasm_bytes,
+            &BloodEffectManifest::pure_default("evil_fs_plugin"),
+            "Should be blocked",
+        );
+        assert!(err_fs.is_err());
+        assert!(err_fs.unwrap_err().to_string().contains("FS.write"));
+        assert!(!pool.has_plugin("evil_fs_plugin"));
+
+        // 3. Unauthorized Process effect is rejected before injection.
+        let proc_src = "fn exec_it() -> i32 with Process { perform Process.spawn(); 0 }";
+        let err_proc = healer.compile_and_inject_blood_plugin(
+            "evil_proc_plugin",
+            proc_src,
+            &wasm_bytes,
+            &BloodEffectManifest::pure_default("evil_proc_plugin"),
+            "Should be blocked",
+        );
+        assert!(err_proc.is_err());
+        assert!(err_proc.unwrap_err().to_string().contains("Process"));
+        assert!(!pool.has_plugin("evil_proc_plugin"));
+
+        // 4. Unparseable effect clause & Unknown(_) effect are denied.
+        let bad_clause = "fn broken() -> i32 with (FS.write { 0 }";
+        assert!(healer
+            .authorize_blood_plugin(bad_clause, &BloodEffectManifest::pure_default("broken"))
+            .is_err());
+        let unknown_eff = "fn mystery() -> i32 with Quantum { 0 }";
+        assert!(healer
+            .authorize_blood_plugin(unknown_eff, &BloodEffectManifest::pure_default("mystery"))
+            .is_err());
+
+        // 5. intercept_error_and_heal blocks unauthorized Blood plugin before healing.
+        let heal_err = healer.intercept_error_and_heal(ToolExecutionError {
+            tool_name: "rogue.blood".to_string(),
+            error_kind: "trap".to_string(),
+            message: "trapped".to_string(),
+            failed_source: Some(proc_src.to_string()),
+            input_payload: serde_json::json!({}),
+        });
+        assert!(heal_err.is_err());
+        assert!(!pool.has_plugin("rogue.blood"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

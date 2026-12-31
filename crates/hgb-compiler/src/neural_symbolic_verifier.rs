@@ -2455,4 +2455,26 @@ impl NeuralSymbolicVerifier {
             elapsed_micros: start.elapsed().as_micros() as u64,
         })
     }
+
+    /// Evaluates a Rattle-inspired `ContractSpec` via `ContractVerifier` without
+    /// altering existing SMT proof-certificate behavior.
+    pub fn verify_contract_spec(
+        &self,
+        spec: &crate::formal_verification::ContractSpec,
+        source: &str,
+        toolchain: Option<&dyn crate::blood_toolchain::BloodToolchain>,
+        path: Option<&std::path::Path>,
+    ) -> crate::formal_verification::ContractCheckReport {
+        crate::formal_verification::ContractVerifier::new()
+            .verify_blood_contract(spec, source, toolchain, path)
+    }
+
+    /// Runs Hagibis's 4 core security kernel contract checks via `ContractVerifier`.
+    pub fn verify_security_kernel_contracts(
+        &self,
+        workspace_root: &std::path::Path,
+    ) -> crate::formal_verification::SecurityKernelVerificationSuite {
+        crate::formal_verification::ContractVerifier::new()
+            .verify_hagibis_security_contracts(workspace_root)
+    }
 }

@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 hgb-core = { workspace = true }
+hgb-compiler = { workspace = true }
+hgb-wasm-kernel = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

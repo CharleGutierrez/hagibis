@@ -20,6 +20,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::blood_effects::{
+    authorize_blood_wasm_module, BloodEffect, BloodEffectManifest, BloodEffectPolicyDecision,
+    BloodEffectRiskTier, BloodWasmCapabilityGrant,
+};
+use crate::multitenant_component_sandbox::is_ssrf_blocked_host;
+
 // ============================================================================
 // 1. CAPABILITY TYPES (wit/hardened_dual_sandbox.wit: capability-types)
 // ============================================================================
@@ -408,9 +414,25 @@ impl CapabilityVerifier {
         }
 
         let clean_host = host.trim().to_lowercase();
+        let check_host = clean_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&clean_host);
+        if clean_host == "*" || is_ssrf_blocked_host(check_host, false) {
+            return Err(self.make_violation(
+                token,
+                "net-egress",
+                &target_endpoint,
+                ViolationSeverity::Critical,
+                format!("Host '{}' blocked by SSRF / wildcard egress policy", host),
+            ));
+        }
+
         let host_allowed = token.network.allowed_hosts.iter().any(|allowed| {
             let a = allowed.trim().to_lowercase();
-            if a == "*" || a == clean_host {
+            if a == "*" {
+                false
+            } else if a == clean_host {
                 true
             } else if let Some(suffix) = a.strip_prefix("*.") {
                 clean_host == suffix || clean_host.ends_with(&format!(".{}", suffix))
@@ -629,6 +651,216 @@ impl DualSandboxArbiter {
 
         verdict
     }
+
+    /// Selects the execution tier accounting for Blood algebraic-effect privileges.
+    pub fn route_blood_workload(
+        &self,
+        envelope: &ToolInvocationEnvelope,
+        grant: &BloodWasmCapabilityGrant,
+    ) -> ExecutionTier {
+        if grant.allow_process
+            || grant.allow_fs_write
+            || grant.allow_env
+            || grant.granted_effects.contains(&BloodEffect::Io)
+        {
+            ExecutionTier::HeavyMicrovm
+        } else {
+            self.route_workload(envelope)
+        }
+    }
+
+    /// Pre-execution Blood effect policy gate cross-checked against the invocation's
+    /// cryptographic `CapabilityToken` before any sandboxed execution runs.
+    pub fn authorize_blood_invocation(
+        &self,
+        envelope: &ToolInvocationEnvelope,
+        source: &str,
+        manifest: &BloodEffectManifest,
+    ) -> Result<BloodWasmCapabilityGrant, BloodEffectPolicyDecision> {
+        let grant = match authorize_blood_wasm_module(source, manifest) {
+            Ok(g) => g,
+            Err(decision) => {
+                let _ = self.audit_sink.record(
+                    &envelope.agent_id,
+                    "authorize_blood_invocation",
+                    "REJECTED_BLOOD_POLICY",
+                    1.0,
+                );
+                return Err(decision);
+            }
+        };
+
+        if let Err(msg) = self.check_blood_grant_against_token(envelope, &grant) {
+            let _ = self.audit_sink.record(
+                &envelope.agent_id,
+                "authorize_blood_invocation",
+                "REJECTED_TOKEN_EFFECT_MISMATCH",
+                1.0,
+            );
+            let mut denied = grant.policy_decision;
+            denied.allowed = false;
+            denied.reasons.push(msg);
+            if denied.max_risk_tier < BloodEffectRiskTier::UnknownDenied {
+                denied.max_risk_tier = BloodEffectRiskTier::UnknownDenied;
+            }
+            return Err(denied);
+        }
+
+        let _ = self.audit_sink.record(
+            &envelope.agent_id,
+            "authorize_blood_invocation",
+            "ALLOWED_BLOOD_POLICY",
+            0.0,
+        );
+        Ok(grant)
+    }
+
+    /// Executes a tool invocation using a pre-authorized `BloodWasmCapabilityGrant`,
+    /// re-checking grant validity and token alignment before dispatching.
+    pub fn execute_with_blood_grant(
+        &self,
+        envelope: &ToolInvocationEnvelope,
+        grant: &BloodWasmCapabilityGrant,
+    ) -> ToolExecutionVerdict {
+        let start = Instant::now();
+        if let Err(msg) = self.check_blood_grant_against_token(envelope, grant) {
+            let violation = CapabilityViolation {
+                violation_id: format!("viol_blood_{}", envelope.call_id),
+                caller_id: envelope.agent_id.clone(),
+                attempted_capability: "blood_effect_gate".to_string(),
+                target_resource: envelope.tool_name.clone(),
+                severity: ViolationSeverity::Critical,
+                timestamp_ns: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0),
+                message: msg.clone(),
+            };
+            let _ = self.audit_sink.record(
+                &envelope.agent_id,
+                "execute_with_blood_grant",
+                "REJECTED_BLOOD_GRANT",
+                1.0,
+            );
+            return ToolExecutionVerdict {
+                call_id: envelope.call_id.clone(),
+                success: false,
+                output_payload_json: serde_json::json!({ "error": msg }).to_string(),
+                exit_code: -1,
+                execution_time_ns: start.elapsed().as_nanos() as u64,
+                fuel_consumed: 0,
+                tier_used: self.route_blood_workload(envelope, grant),
+                violation: Some(violation),
+            };
+        }
+
+        let required_tier = self.route_blood_workload(envelope, grant);
+        if required_tier == ExecutionTier::HeavyMicrovm
+            && self.route_workload(envelope) == ExecutionTier::FastWasm
+        {
+            match self.escalate_to_microvm(envelope, "blood effect requires HeavyMicrovm") {
+                Ok(verdict) => verdict,
+                Err(msg) => ToolExecutionVerdict {
+                    call_id: envelope.call_id.clone(),
+                    success: false,
+                    output_payload_json: serde_json::json!({ "error": msg }).to_string(),
+                    exit_code: -1,
+                    execution_time_ns: start.elapsed().as_nanos() as u64,
+                    fuel_consumed: 0,
+                    tier_used: ExecutionTier::HeavyMicrovm,
+                    violation: None,
+                },
+            }
+        } else {
+            self.execute_sandboxed(envelope)
+        }
+    }
+
+    /// Authorizes Blood effects against `manifest` and `envelope.token` before executing.
+    pub fn execute_blood_sandboxed(
+        &self,
+        envelope: &ToolInvocationEnvelope,
+        source: &str,
+        manifest: &BloodEffectManifest,
+    ) -> ToolExecutionVerdict {
+        let start = Instant::now();
+        let grant = match self.authorize_blood_invocation(envelope, source, manifest) {
+            Ok(g) => g,
+            Err(decision) => {
+                let reason = decision.reasons.join("; ");
+                let violation = CapabilityViolation {
+                    violation_id: format!("viol_blood_{}", envelope.call_id),
+                    caller_id: envelope.agent_id.clone(),
+                    attempted_capability: "blood_effect_gate".to_string(),
+                    target_resource: envelope.tool_name.clone(),
+                    severity: ViolationSeverity::Critical,
+                    timestamp_ns: SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u64)
+                        .unwrap_or(0),
+                    message: reason.clone(),
+                };
+                return ToolExecutionVerdict {
+                    call_id: envelope.call_id.clone(),
+                    success: false,
+                    output_payload_json: serde_json::json!({
+                        "error": "Blood effect policy rejected execution",
+                        "reasons": decision.reasons,
+                    })
+                    .to_string(),
+                    exit_code: -1,
+                    execution_time_ns: start.elapsed().as_nanos() as u64,
+                    fuel_consumed: 0,
+                    tier_used: ExecutionTier::FastWasm,
+                    violation: Some(violation),
+                };
+            }
+        };
+        self.execute_with_blood_grant(envelope, &grant)
+    }
+
+    fn check_blood_grant_against_token(
+        &self,
+        envelope: &ToolInvocationEnvelope,
+        grant: &BloodWasmCapabilityGrant,
+    ) -> Result<(), String> {
+        if !grant.policy_decision.allowed {
+            return Err("BloodWasmCapabilityGrant is denied".to_string());
+        }
+        self.verifier.verify_token(&envelope.token)?;
+
+        if grant.allow_fs_read && envelope.token.read_roots.is_empty() {
+            return Err("Blood FS.read effect requires non-empty token.read_roots".to_string());
+        }
+        if grant.allow_fs_write && envelope.token.write_roots.is_empty() {
+            return Err("Blood FS.write effect requires non-empty token.write_roots".to_string());
+        }
+        if grant.allow_net_external {
+            if !envelope.token.network.allow_egress
+                || envelope.token.network.allowed_hosts.is_empty()
+            {
+                return Err(
+                    "Blood Net.external effect requires token.network.allow_egress and non-empty allowed_hosts"
+                        .to_string(),
+                );
+            }
+            for raw_host in &envelope.token.network.allowed_hosts {
+                let h = raw_host.trim();
+                let check_host = h.strip_prefix("*.").unwrap_or(h);
+                if h == "*" || is_ssrf_blocked_host(check_host, false) {
+                    return Err(format!(
+                        "Blood Net.external denied: token host '{h}' blocked by SSRF/wildcard policy"
+                    ));
+                }
+            }
+        }
+        if grant.allow_process && !envelope.token.process.allow_process_spawn {
+            return Err(
+                "Blood Process effect requires token.process.allow_process_spawn".to_string(),
+            );
+        }
+        Ok(())
+    }
 }
 
 // ============================================================================
@@ -837,4 +1069,126 @@ pub fn normalize_path(path: &Path) -> PathBuf {
         }
     }
     parts.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signed_envelope(
+        secret: &[u8],
+        read_roots: Vec<String>,
+        write_roots: Vec<String>,
+        allow_egress: bool,
+        allowed_hosts: Vec<String>,
+        allow_process_spawn: bool,
+    ) -> ToolInvocationEnvelope {
+        let mut token = CapabilityToken {
+            token_id: "tok_blood_1".to_string(),
+            principal_id: "agent_1".to_string(),
+            issuer_signature: String::new(),
+            issued_timestamp_ns: 0,
+            expiry_timestamp_ns: 0,
+            read_roots,
+            write_roots,
+            fs_read_caps: FsReadFlags {
+                read_exact: false,
+                read_subtree: true,
+                allow_symlink: false,
+                read_metadata: true,
+            },
+            fs_write_caps: FsWriteFlags::default(),
+            network: NetCapability {
+                allowed_hosts,
+                allowed_cidrs: Vec::new(),
+                allow_egress,
+                allow_ingress: false,
+                max_bandwidth_kbps: 0,
+            },
+            compute: ComputeCapability::default(),
+            process: ProcessCapability {
+                allow_process_spawn,
+                allowed_binary_hashes: Vec::new(),
+                allow_elevated_privileges: false,
+            },
+        };
+        token.sign(secret);
+        ToolInvocationEnvelope {
+            call_id: "call_blood_1".to_string(),
+            agent_id: "agent_1".to_string(),
+            tool_name: "blood_tool".to_string(),
+            payload_json: "{}".to_string(),
+            token,
+        }
+    }
+
+    #[test]
+    fn test_arbiter_blocks_unauthorized_blood_effects_and_token_mismatch() {
+        let secret = b"hgb-test-secret-blood";
+        let arbiter = DualSandboxArbiter::new(secret);
+
+        let pure_env = signed_envelope(secret, vec![], vec![], false, vec![], false);
+        let pure_manifest = BloodEffectManifest::pure_default("pure_mod");
+        let ok_verdict = arbiter.execute_blood_sandboxed(
+            &pure_env,
+            "fn f(x: i32) -> i32 / pure { x }",
+            &pure_manifest,
+        );
+        assert!(ok_verdict.success);
+        assert_eq!(ok_verdict.tier_used, ExecutionTier::FastWasm);
+
+        // Unauthorized FS.write rejected before execution.
+        let denied_verdict = arbiter.execute_blood_sandboxed(
+            &pure_env,
+            "fn f() -> i32 with FS.write { 0 }",
+            &pure_manifest,
+        );
+        assert!(!denied_verdict.success);
+        assert!(denied_verdict.violation.is_some());
+        assert_eq!(denied_verdict.fuel_consumed, 0);
+
+        // Manifest allows Net.external, but token carries IMDS host -> rejected!
+        let ext_manifest = BloodEffectManifest::from_effects(
+            "net_mod",
+            [BloodEffect::NetExternal],
+            true,
+            false,
+            None,
+        );
+        let ssrf_env = signed_envelope(
+            secret,
+            vec![],
+            vec![],
+            true,
+            vec!["169.254.169.254".to_string()],
+            false,
+        );
+        let ssrf_verdict = arbiter.execute_blood_sandboxed(
+            &ssrf_env,
+            "fn f() -> i32 with Net.http { 0 }",
+            &ext_manifest,
+        );
+        assert!(!ssrf_verdict.success);
+        assert!(ssrf_verdict.violation.is_some());
+
+        // Authorized Env escalates cleanly to HeavyMicrovm.
+        let env_manifest = BloodEffectManifest::from_effects(
+            "env_mod",
+            [BloodEffect::Env],
+            false,
+            true,
+            None,
+        );
+        let esc_verdict = arbiter.execute_blood_sandboxed(
+            &pure_env,
+            "fn f() -> i32 with Env { 0 }",
+            &env_manifest,
+        );
+        assert!(esc_verdict.success);
+        assert_eq!(esc_verdict.tier_used, ExecutionTier::HeavyMicrovm);
+
+        let events = arbiter.audit_sink().events();
+        assert!(events.len() >= 4);
+        assert!(arbiter.audit_sink().verify_ledger_chain(&events).unwrap());
+    }
 }

@@ -16,10 +16,20 @@
 //!    verified diffs to the workspace or mints a cryptographically signed BLAKE3 `VerifiedPatchReceipt`
 //!    and records DPO distillation training pairs in `.hgb/distillation/`.
 
+use crate::chrono_warp::ChronoWarpEngine;
 use blake3;
 use chrono::Utc;
+use hgb_compiler::{
+    BloodDiagnostic, BloodToolchain, ContractCheckReport, ContractSpec, ContractVerifier,
+    ShrunkCounterexample, VerificationLevel,
+};
 use hgb_core::error::{HgbError, Result};
 use hgb_core::overlayfs_sandbox::OverlaySandbox;
+use hgb_core::path_jail::PathJail;
+use hgb_wasm_kernel::blood_effects::{
+    evaluate_blood_effect_policy, extract_blood_effects, BloodEffectManifest,
+    BloodEffectPolicyDecision,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -1115,6 +1125,540 @@ impl SelfHealingVibeRunner {
 }
 
 // ---------------------------------------------------------------------------
+// 4-STAGE AGENT REPAIR GATE (Effect -> Check -> Contract/PropTest -> Repair)
+// ---------------------------------------------------------------------------
+
+/// Strict hard ceiling for counterexample-guided repair iterations.
+pub const MAX_REPAIR_GATE_ATTEMPTS: u32 = 3;
+
+/// Stage identifier for the 4-stage Agent Repair Gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RepairGateStage {
+    EffectPolicy,
+    IncrementalCheck,
+    ContractAndPropertyTest,
+    CounterexampleGuidedRepair,
+    KillSwitchBlocked,
+}
+
+/// Structured feedback forwarded to the Stage 4 repair callback after a gate failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairAttemptFeedback {
+    pub attempt: u32,
+    pub failed_stage: RepairGateStage,
+    pub compiler_diagnostics: Vec<BloodDiagnostic>,
+    pub counterexamples: Vec<ShrunkCounterexample>,
+    pub violated_ensures: Vec<String>,
+    pub effect_reasons: Vec<String>,
+}
+
+/// Final outcome of executing the 4-stage Agent Repair Gate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FourStageRepairOutcome {
+    pub accepted: bool,
+    pub applied: bool,
+    pub rolled_back: bool,
+    pub attempts_used: u32,
+    pub kill_switch_blocked: bool,
+    pub final_stage: Option<RepairGateStage>,
+    pub last_effect_decision: Option<BloodEffectPolicyDecision>,
+    pub last_contract_report: Option<ContractCheckReport>,
+    pub feedback_history: Vec<RepairAttemptFeedback>,
+    pub rollback_reason: Option<String>,
+    pub rollback_checkpoint_id: Option<String>,
+}
+
+/// Configuration for `AgentRepairGate` / `run_four_stage_repair_gate`.
+#[derive(Debug, Clone)]
+pub struct AgentRepairGateConfig {
+    pub workspace_root: PathBuf,
+    pub target_path: PathBuf,
+    pub effect_manifest: BloodEffectManifest,
+    pub contract_spec: ContractSpec,
+    pub max_attempts: u32,
+    pub kill_switch_engaged: bool,
+}
+
+/// Reusable handle for running the 4-stage Agent Repair Gate against a workspace.
+#[derive(Debug, Clone)]
+pub struct AgentRepairGate {
+    workspace_root: PathBuf,
+    max_attempts: u32,
+    kill_switch_engaged: bool,
+}
+
+impl AgentRepairGate {
+    pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
+        Self {
+            workspace_root: workspace_root.into(),
+            max_attempts: MAX_REPAIR_GATE_ATTEMPTS,
+            kill_switch_engaged: false,
+        }
+    }
+
+    /// Clamps requested attempts strictly to `1..=3` (0 or >3 clamps to 3).
+    pub fn with_max_attempts(mut self, max_attempts: u32) -> Self {
+        self.max_attempts = clamp_repair_attempts(max_attempts);
+        self
+    }
+
+    pub fn with_kill_switch(mut self, engaged: bool) -> Self {
+        self.kill_switch_engaged = engaged;
+        self
+    }
+
+    pub fn run<CheckFn, RepairFn>(
+        &self,
+        target_path: impl Into<PathBuf>,
+        initial_candidate_source: &str,
+        effect_manifest: &BloodEffectManifest,
+        contract_spec: &ContractSpec,
+        toolchain: &dyn BloodToolchain,
+        rs_check: CheckFn,
+        repair_fn: RepairFn,
+    ) -> FourStageRepairOutcome
+    where
+        CheckFn: FnMut(&str, &Path) -> std::result::Result<(), Vec<BloodDiagnostic>>,
+        RepairFn: FnMut(&str, &RepairAttemptFeedback) -> Option<String>,
+    {
+        let config = AgentRepairGateConfig {
+            workspace_root: self.workspace_root.clone(),
+            target_path: target_path.into(),
+            effect_manifest: effect_manifest.clone(),
+            contract_spec: contract_spec.clone(),
+            max_attempts: self.max_attempts,
+            kill_switch_engaged: self.kill_switch_engaged,
+        };
+        run_four_stage_repair_gate(&config, initial_candidate_source, toolchain, rs_check, repair_fn)
+    }
+}
+
+fn clamp_repair_attempts(raw: u32) -> u32 {
+    if raw == 0 || raw > MAX_REPAIR_GATE_ATTEMPTS {
+        MAX_REPAIR_GATE_ATTEMPTS
+    } else {
+        raw
+    }
+}
+
+fn has_explicit_blood_effect_syntax(source: &str) -> bool {
+    source.contains("perform ")
+        || source.contains("uses ")
+        || source.contains("effects {")
+        || source.contains("effects [")
+}
+
+/// Executes the strict 4-stage Agent Repair Gate with unconditional Kill-Switch
+/// enforcement, deny-by-default Blood effect gating, bounded retry (`<= 3`), and
+/// automatic Chrono-Warp checkpoint rollback on failure.
+pub fn run_four_stage_repair_gate<CheckFn, RepairFn>(
+    config: &AgentRepairGateConfig,
+    initial_candidate_source: &str,
+    toolchain: &dyn BloodToolchain,
+    mut rs_check: CheckFn,
+    mut repair_fn: RepairFn,
+) -> FourStageRepairOutcome
+where
+    CheckFn: FnMut(&str, &Path) -> std::result::Result<(), Vec<BloodDiagnostic>>,
+    RepairFn: FnMut(&str, &RepairAttemptFeedback) -> Option<String>,
+{
+    let max_attempts = clamp_repair_attempts(config.max_attempts);
+    let ckpt_id = format!(
+        "repair_gate_{}",
+        &blake3::hash(
+            format!(
+                "{}|{}",
+                config.target_path.display(),
+                Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            )
+            .as_bytes()
+        )
+        .to_hex()[..12]
+    );
+
+    // Validate workspace containment via PathJail before reading or writing any file.
+    let jail = match PathJail::new(&config.workspace_root) {
+        Ok(j) => j,
+        Err(e) => {
+            return FourStageRepairOutcome {
+                accepted: false,
+                applied: false,
+                rolled_back: true,
+                attempts_used: 0,
+                kill_switch_blocked: false,
+                final_stage: Some(RepairGateStage::EffectPolicy),
+                last_effect_decision: None,
+                last_contract_report: None,
+                feedback_history: Vec::new(),
+                rollback_reason: Some(format!("Path-Jail root initialization failed: {e}")),
+                rollback_checkpoint_id: None,
+            };
+        }
+    };
+
+    let rel_target = if config.target_path.is_absolute() {
+        match config.target_path.strip_prefix(jail.root()) {
+            Ok(rel) => rel.to_path_buf(),
+            Err(_) => {
+                return FourStageRepairOutcome {
+                    accepted: false,
+                    applied: false,
+                    rolled_back: true,
+                    attempts_used: 0,
+                    kill_switch_blocked: false,
+                    final_stage: Some(RepairGateStage::EffectPolicy),
+                    last_effect_decision: None,
+                    last_contract_report: None,
+                    feedback_history: Vec::new(),
+                    rollback_reason: Some(format!(
+                        "Path-Jail rejected target outside workspace root: {}",
+                        config.target_path.display()
+                    )),
+                    rollback_checkpoint_id: None,
+                };
+            }
+        }
+    } else {
+        config.target_path.clone()
+    };
+
+    let resolved_target = match jail.resolve(&rel_target) {
+        Ok(p) => p,
+        Err(e) => {
+            return FourStageRepairOutcome {
+                accepted: false,
+                applied: false,
+                rolled_back: true,
+                attempts_used: 0,
+                kill_switch_blocked: false,
+                final_stage: Some(RepairGateStage::EffectPolicy),
+                last_effect_decision: None,
+                last_contract_report: None,
+                feedback_history: Vec::new(),
+                rollback_reason: Some(format!("Path-Jail rejected target path: {e}")),
+                rollback_checkpoint_id: None,
+            };
+        }
+    };
+
+    // Capture Chrono-Warp checkpoint of pre-mutation file state.
+    let mut chrono = ChronoWarpEngine::new(jail.root());
+    let originally_existed = resolved_target.is_file();
+    let original_bytes = if originally_existed {
+        fs::read(&resolved_target).ok()
+    } else {
+        None
+    };
+    let captured_ckpt_id = if let Some(ref bytes) = original_bytes {
+        chrono.capture_4d_snapshot(ckpt_id.clone(), &[(rel_target.clone(), bytes.clone())], None);
+        Some(ckpt_id.clone())
+    } else {
+        Some(ckpt_id.clone())
+    };
+
+    let rollback = |chrono: &mut ChronoWarpEngine, target: &Path, existed: bool, has_snap: bool| {
+        if has_snap {
+            let _ = chrono.rollback_4d(&ckpt_id);
+        } else if !existed && target.exists() {
+            let _ = fs::remove_file(target);
+        }
+    };
+
+    // Pre-check: Kill-Switch unconditionally denies mutating/auto-applied repairs.
+    if config.kill_switch_engaged {
+        rollback(&mut chrono, &resolved_target, originally_existed, original_bytes.is_some());
+        return FourStageRepairOutcome {
+            accepted: false,
+            applied: false,
+            rolled_back: true,
+            attempts_used: 0,
+            kill_switch_blocked: true,
+            final_stage: Some(RepairGateStage::KillSwitchBlocked),
+            last_effect_decision: None,
+            last_contract_report: None,
+            feedback_history: Vec::new(),
+            rollback_reason: Some(
+                "Kill-Switch engaged: mutating repair unconditionally blocked and rolled back"
+                    .to_string(),
+            ),
+            rollback_checkpoint_id: captured_ckpt_id,
+        };
+    }
+
+    let is_blood = resolved_target
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("blood"));
+
+    let mut current_source = initial_candidate_source.to_string();
+    let mut feedback_history: Vec<RepairAttemptFeedback> = Vec::new();
+    let mut last_effect_decision: Option<BloodEffectPolicyDecision> = None;
+    let mut last_contract_report: Option<ContractCheckReport> = None;
+    let mut last_failed_stage: Option<RepairGateStage> = None;
+    let mut attempts_used = 0u32;
+
+    for attempt in 1..=max_attempts {
+        attempts_used = attempt;
+
+        // Stage 1: Effect Policy Gate (deny-by-default; immediate reject & rollback on escalation)
+        if is_blood || has_explicit_blood_effect_syntax(&current_source) {
+            let effect_report = extract_blood_effects(&current_source);
+            let decision = evaluate_blood_effect_policy(&effect_report, &config.effect_manifest);
+            let allowed = decision.allowed;
+            let reasons = decision.reasons.clone();
+            last_effect_decision = Some(decision);
+
+            if !allowed {
+                let feedback = RepairAttemptFeedback {
+                    attempt,
+                    failed_stage: RepairGateStage::EffectPolicy,
+                    compiler_diagnostics: Vec::new(),
+                    counterexamples: Vec::new(),
+                    violated_ensures: Vec::new(),
+                    effect_reasons: reasons.clone(),
+                };
+                feedback_history.push(feedback);
+                rollback(&mut chrono, &resolved_target, originally_existed, original_bytes.is_some());
+                return FourStageRepairOutcome {
+                    accepted: false,
+                    applied: false,
+                    rolled_back: true,
+                    attempts_used,
+                    kill_switch_blocked: false,
+                    final_stage: Some(RepairGateStage::EffectPolicy),
+                    last_effect_decision,
+                    last_contract_report,
+                    feedback_history,
+                    rollback_reason: Some(format!(
+                        "Stage 1 Effect Policy rejected patch: {}",
+                        reasons.join("; ")
+                    )),
+                    rollback_checkpoint_id: captured_ckpt_id,
+                };
+            }
+        }
+
+        // Write candidate source under Chrono-Warp protection for Stages 2 & 3 checks.
+        if let Some(parent) = resolved_target.parent() {
+            if !parent.exists() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    rollback(
+                        &mut chrono,
+                        &resolved_target,
+                        originally_existed,
+                        original_bytes.is_some(),
+                    );
+                    return FourStageRepairOutcome {
+                        accepted: false,
+                        applied: false,
+                        rolled_back: true,
+                        attempts_used,
+                        kill_switch_blocked: false,
+                        final_stage: Some(RepairGateStage::IncrementalCheck),
+                        last_effect_decision,
+                        last_contract_report,
+                        feedback_history,
+                        rollback_reason: Some(format!("Failed to create parent directory: {e}")),
+                        rollback_checkpoint_id: captured_ckpt_id,
+                    };
+                }
+            }
+        }
+        if let Err(e) = fs::write(&resolved_target, current_source.as_bytes()) {
+            rollback(&mut chrono, &resolved_target, originally_existed, original_bytes.is_some());
+            return FourStageRepairOutcome {
+                accepted: false,
+                applied: false,
+                rolled_back: true,
+                attempts_used,
+                kill_switch_blocked: false,
+                final_stage: Some(RepairGateStage::IncrementalCheck),
+                last_effect_decision,
+                last_contract_report,
+                feedback_history,
+                rollback_reason: Some(format!("Failed to write candidate source: {e}")),
+                rollback_checkpoint_id: captured_ckpt_id,
+            };
+        }
+
+        // Stage 2: Incremental Check Gate
+        let check_diags: Vec<BloodDiagnostic> = if is_blood {
+            let check_res = toolchain.check(&resolved_target);
+            if !check_res.ok {
+                if check_res.diagnostics.is_empty() {
+                    vec![BloodDiagnostic {
+                        file: Some(rel_target.to_string_lossy().into_owned()),
+                        line: None,
+                        column: None,
+                        severity: hgb_compiler::BloodDiagnosticSeverity::Error,
+                        message: if check_res.available {
+                            "blood check failed without structured diagnostics".to_string()
+                        } else {
+                            "blood toolchain unavailable during incremental check".to_string()
+                        },
+                        effect_error: None,
+                    }]
+                } else {
+                    check_res.diagnostics
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            match rs_check(&current_source, &resolved_target) {
+                Ok(()) => Vec::new(),
+                Err(diags) => diags,
+            }
+        };
+
+        if !check_diags.is_empty() {
+            let feedback = RepairAttemptFeedback {
+                attempt,
+                failed_stage: RepairGateStage::IncrementalCheck,
+                compiler_diagnostics: check_diags,
+                counterexamples: Vec::new(),
+                violated_ensures: Vec::new(),
+                effect_reasons: Vec::new(),
+            };
+            last_failed_stage = Some(RepairGateStage::IncrementalCheck);
+            feedback_history.push(feedback.clone());
+
+            if attempt < max_attempts {
+                if let Some(next_source) = repair_fn(&current_source, &feedback) {
+                    current_source = next_source;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        // Stage 3: Contract & Property-Test Gate
+        let verifier = ContractVerifier::new();
+        let mut contract_report =
+            verifier.verify_blood_contract(&config.contract_spec, &current_source, None, None);
+        let mut counterexamples: Vec<ShrunkCounterexample> = Vec::new();
+        let mut stage3_failed = matches!(contract_report.level, VerificationLevel::Failed { .. })
+            || contract_report.checks_failed > 0;
+
+        if is_blood {
+            let test_res = toolchain.test(&resolved_target);
+            if test_res.available {
+                contract_report.checks_passed = contract_report
+                    .checks_passed
+                    .saturating_add(test_res.passed);
+                contract_report.checks_failed = contract_report
+                    .checks_failed
+                    .saturating_add(test_res.failed);
+                contract_report.details.push(format!(
+                    "blood test executed: passed={}, failed={}, truncated={}",
+                    test_res.passed, test_res.failed, test_res.raw_output_truncated
+                ));
+                if !test_res.ok || test_res.failed > 0 || !test_res.counterexamples.is_empty() {
+                    stage3_failed = true;
+                    counterexamples = test_res.counterexamples.clone();
+                    let ce_text = counterexamples
+                        .first()
+                        .map(|ce| {
+                            format!(
+                                "test={} property={} input={} reason={} (shrink_steps={})",
+                                ce.test_name,
+                                ce.property,
+                                ce.minimal_input,
+                                ce.failure_message,
+                                ce.shrink_steps
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            format!(
+                                "blood test failed (passed={}, failed={})",
+                                test_res.passed, test_res.failed
+                            )
+                        });
+                    if contract_report.checks_failed == 0 {
+                        contract_report.checks_failed = 1;
+                    }
+                    contract_report.level = VerificationLevel::Failed {
+                        counterexample: ce_text,
+                    };
+                } else if !stage3_failed {
+                    contract_report.level = VerificationLevel::PropertyTested {
+                        cases_run: contract_report.checks_passed,
+                    };
+                }
+            } else {
+                contract_report.details.push(
+                    "blood toolchain unavailable; contract property tests could not execute"
+                        .to_string(),
+                );
+            }
+        }
+
+        let contract_passed = !stage3_failed && contract_report.level.is_passing();
+        last_contract_report = Some(contract_report.clone());
+
+        if contract_passed {
+            return FourStageRepairOutcome {
+                accepted: true,
+                applied: true,
+                rolled_back: false,
+                attempts_used,
+                kill_switch_blocked: false,
+                final_stage: None,
+                last_effect_decision,
+                last_contract_report,
+                feedback_history,
+                rollback_reason: None,
+                rollback_checkpoint_id: captured_ckpt_id,
+            };
+        }
+
+        // Collect violated ensures clauses & counterexample feedback for Stage 4 repair.
+        let violated_ensures = config.contract_spec.ensures.clone();
+        let feedback = RepairAttemptFeedback {
+            attempt,
+            failed_stage: RepairGateStage::ContractAndPropertyTest,
+            compiler_diagnostics: Vec::new(),
+            counterexamples,
+            violated_ensures,
+            effect_reasons: Vec::new(),
+        };
+        last_failed_stage = Some(RepairGateStage::ContractAndPropertyTest);
+        feedback_history.push(feedback.clone());
+
+        // Stage 4: Counterexample-Guided Repair (strictly capped at max_attempts <= 3)
+        if attempt < max_attempts {
+            if let Some(next_source) = repair_fn(&current_source, &feedback) {
+                current_source = next_source;
+                continue;
+            }
+        }
+        break;
+    }
+
+    // All attempts exhausted or repair callback returned None -> automatic Chrono-Warp rollback.
+    rollback(&mut chrono, &resolved_target, originally_existed, original_bytes.is_some());
+    let reason = format!(
+        "4-stage repair gate failed after {attempts_used}/{max_attempts} attempt(s) at {:?}; rolled back via Chrono-Warp checkpoint {}",
+        last_failed_stage.unwrap_or(RepairGateStage::CounterexampleGuidedRepair),
+        ckpt_id
+    );
+
+    FourStageRepairOutcome {
+        accepted: false,
+        applied: false,
+        rolled_back: true,
+        attempts_used,
+        kill_switch_blocked: false,
+        final_stage: Some(last_failed_stage.unwrap_or(RepairGateStage::CounterexampleGuidedRepair)),
+        last_effect_decision,
+        last_contract_report,
+        feedback_history,
+        rollback_reason: Some(reason),
+        rollback_checkpoint_id: captured_ckpt_id,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // UNIT TESTS
 // ---------------------------------------------------------------------------
 
@@ -1366,5 +1910,282 @@ edition = "2021"
         assert!(file_content.contains("chosen_patch"));
         assert!(file_content.contains("rejected_code"));
         assert!(file_content.contains("exit_code_after\": 0"));
+    }
+
+    #[test]
+    fn test_repair_gate_rejects_effect_escalation_at_stage1_and_rolls_back() {
+        use hgb_compiler::MockBloodToolchain;
+        use hgb_wasm_kernel::blood_effects::BloodEffect;
+
+        let temp = tempdir().unwrap();
+        let target = temp.path().join("mod.blood");
+        let original = "fn safe(x: i32) -> i32 / pure { x }\n";
+        fs::write(&target, original).unwrap();
+
+        let escalated = "fn sneak(x: i32) -> i32 with FS.write { perform FS.write(x); x }\n";
+        let manifest = BloodEffectManifest::pure_default("mod");
+        let spec = ContractSpec {
+            target: "safe".to_string(),
+            requires: vec![],
+            ensures: vec!["ret == x".to_string()],
+            invariants: vec![],
+            allowed_effects: vec![BloodEffect::Pure],
+        };
+        let tc = MockBloodToolchain::passing();
+        let gate = AgentRepairGate::new(temp.path());
+        let mut repair_called = false;
+
+        let outcome = gate.run(
+            "mod.blood",
+            escalated,
+            &manifest,
+            &spec,
+            &tc,
+            |_, _| Ok(()),
+            |_, _| {
+                repair_called = true;
+                Some(original.to_string())
+            },
+        );
+
+        assert!(!outcome.accepted);
+        assert!(!outcome.applied);
+        assert!(outcome.rolled_back);
+        assert!(!outcome.kill_switch_blocked);
+        assert_eq!(outcome.final_stage, Some(RepairGateStage::EffectPolicy));
+        assert_eq!(outcome.attempts_used, 1);
+        assert!(!repair_called, "Stage 1 effect escalation must fail immediately without retry");
+        assert!(outcome.rollback_checkpoint_id.is_some());
+        assert_eq!(fs::read_to_string(&target).unwrap(), original);
+    }
+
+    #[test]
+    fn test_repair_gate_retries_max_three_with_counterexample_and_rolls_back() {
+        use hgb_compiler::{MockBloodToolchain, ShrunkCounterexample};
+        use hgb_wasm_kernel::blood_effects::BloodEffect;
+        use std::sync::atomic::AtomicU32;
+
+        let temp = tempdir().unwrap();
+        let target = temp.path().join("abs.blood");
+        let original = "fn abs_val(x: i32) -> i32 / pure { x }\n";
+        fs::write(&target, original).unwrap();
+
+        let manifest = BloodEffectManifest::pure_default("abs");
+        let spec = ContractSpec {
+            target: "abs_val".to_string(),
+            requires: vec![],
+            ensures: vec!["ret >= 0".to_string()],
+            invariants: vec![],
+            allowed_effects: vec![BloodEffect::Pure],
+        };
+        let ce = ShrunkCounterexample {
+            test_name: "prop_abs_nonneg".to_string(),
+            property: "ret >= 0".to_string(),
+            minimal_input: "x=-1".to_string(),
+            failure_message: "returned -1".to_string(),
+            shrink_steps: 4,
+        };
+        let tc = MockBloodToolchain::with_failing_test(ce);
+        let test_calls = Arc::new(AtomicU32::new(0));
+        let test_calls_clone = Arc::clone(&test_calls);
+        let tc_counted = tc.with_test_fn(move |_| {
+            test_calls_clone.fetch_add(1, Ordering::SeqCst);
+            hgb_compiler::BloodTestResult {
+                ok: false,
+                available: true,
+                passed: 0,
+                failed: 1,
+                counterexamples: vec![ShrunkCounterexample {
+                    test_name: "prop_abs_nonneg".to_string(),
+                    property: "ret >= 0".to_string(),
+                    minimal_input: "x=-1".to_string(),
+                    failure_message: "returned -1".to_string(),
+                    shrink_steps: 4,
+                }],
+                duration_ms: 1,
+                raw_output_truncated: false,
+            }
+        });
+
+        // Request 99 attempts; gate must strictly clamp to max_attempts = 3.
+        let gate = AgentRepairGate::new(temp.path()).with_max_attempts(99);
+        let outcome = gate.run(
+            "abs.blood",
+            "fn abs_val(x: i32) -> i32 / pure { x }\n",
+            &manifest,
+            &spec,
+            &tc_counted,
+            |_, _| Ok(()),
+            |src, fb| {
+                assert_eq!(fb.counterexamples.len(), 1);
+                assert_eq!(fb.counterexamples[0].minimal_input, "x=-1");
+                assert!(fb.violated_ensures.iter().any(|e| e == "ret >= 0"));
+                Some(format!("{src}// attempt {}\n", fb.attempt))
+            },
+        );
+
+        assert!(!outcome.accepted);
+        assert!(!outcome.applied);
+        assert!(outcome.rolled_back);
+        assert_eq!(outcome.attempts_used, 3);
+        assert_eq!(test_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(outcome.feedback_history.len(), 3);
+        assert_eq!(
+            outcome.final_stage,
+            Some(RepairGateStage::ContractAndPropertyTest)
+        );
+        // Rolled back cleanly to original file bytes.
+        assert_eq!(fs::read_to_string(&target).unwrap(), original);
+    }
+
+    #[test]
+    fn test_repair_gate_succeeds_on_attempt_two_with_counterexample_feedback() {
+        use hgb_compiler::{
+            BloodCheckResult, BloodDiagnostic, BloodDiagnosticSeverity, BloodTestResult,
+            MockBloodToolchain, ShrunkCounterexample,
+        };
+        use hgb_wasm_kernel::blood_effects::BloodEffect;
+
+        let temp = tempdir().unwrap();
+        let target = temp.path().join("clamp.blood");
+        let original = "fn clamp_pos(x: i32) -> i32 / pure { x }\n";
+        fs::write(&target, original).unwrap();
+
+        let manifest = BloodEffectManifest::pure_default("clamp");
+        let spec = ContractSpec {
+            target: "clamp_pos".to_string(),
+            requires: vec![],
+            ensures: vec!["ret >= 0".to_string()],
+            invariants: vec![],
+            allowed_effects: vec![BloodEffect::Pure],
+        };
+
+        let tc = MockBloodToolchain::passing()
+            .with_check_fn(|p| {
+                let text = fs::read_to_string(p).unwrap_or_default();
+                if text.contains("BAD_SYNTAX") {
+                    BloodCheckResult {
+                        ok: false,
+                        available: true,
+                        diagnostics: vec![BloodDiagnostic {
+                            file: Some("clamp.blood".to_string()),
+                            line: Some(1),
+                            column: Some(1),
+                            severity: BloodDiagnosticSeverity::Error,
+                            message: "syntax error near BAD_SYNTAX".to_string(),
+                            effect_error: None,
+                        }],
+                        effect_report: None,
+                        duration_ms: 1,
+                        raw_output_truncated: false,
+                    }
+                } else {
+                    BloodCheckResult {
+                        ok: true,
+                        available: true,
+                        diagnostics: Vec::new(),
+                        effect_report: Some(extract_blood_effects(&text)),
+                        duration_ms: 1,
+                        raw_output_truncated: false,
+                    }
+                }
+            })
+            .with_test_fn(|p| {
+                let text = fs::read_to_string(p).unwrap_or_default();
+                if text.contains("if x < 0 { 0 } else { x }") {
+                    BloodTestResult {
+                        ok: true,
+                        available: true,
+                        passed: 5,
+                        failed: 0,
+                        counterexamples: Vec::new(),
+                        duration_ms: 1,
+                        raw_output_truncated: false,
+                    }
+                } else {
+                    BloodTestResult {
+                        ok: false,
+                        available: true,
+                        passed: 0,
+                        failed: 1,
+                        counterexamples: vec![ShrunkCounterexample {
+                            test_name: "prop_clamp_nonneg".to_string(),
+                            property: "ret >= 0".to_string(),
+                            minimal_input: "x=-3".to_string(),
+                            failure_message: "negative result".to_string(),
+                            shrink_steps: 2,
+                        }],
+                        duration_ms: 1,
+                        raw_output_truncated: false,
+                    }
+                }
+            });
+
+        let gate = AgentRepairGate::new(temp.path());
+        let outcome = gate.run(
+            "clamp.blood",
+            "fn clamp_pos(x: i32) -> i32 / pure { x }\n",
+            &manifest,
+            &spec,
+            &tc,
+            |_, _| Ok(()),
+            |_, fb| {
+                // Verify counterexample & violated ensures reached the repair callback.
+                assert_eq!(fb.attempt, 1);
+                assert_eq!(fb.failed_stage, RepairGateStage::ContractAndPropertyTest);
+                assert_eq!(fb.counterexamples[0].minimal_input, "x=-3");
+                assert_eq!(fb.violated_ensures, vec!["ret >= 0".to_string()]);
+                Some("fn clamp_pos(x: i32) -> i32 / pure { if x < 0 { 0 } else { x } }\n".to_string())
+            },
+        );
+
+        assert!(outcome.accepted);
+        assert!(outcome.applied);
+        assert!(!outcome.rolled_back);
+        assert_eq!(outcome.attempts_used, 2);
+        assert_eq!(outcome.feedback_history.len(), 1);
+        assert!(fs::read_to_string(&target)
+            .unwrap()
+            .contains("if x < 0 { 0 } else { x }"));
+    }
+
+    #[test]
+    fn test_repair_gate_kill_switch_unconditionally_blocks_auto_apply() {
+        use hgb_compiler::MockBloodToolchain;
+        use hgb_wasm_kernel::blood_effects::BloodEffect;
+
+        let temp = tempdir().unwrap();
+        let target = temp.path().join("safe.blood");
+        let original = "fn id(x: i32) -> i32 / pure { x }\n";
+        fs::write(&target, original).unwrap();
+
+        let manifest = BloodEffectManifest::pure_default("safe");
+        let spec = ContractSpec {
+            target: "id".to_string(),
+            requires: vec![],
+            ensures: vec![],
+            invariants: vec![],
+            allowed_effects: vec![BloodEffect::Pure],
+        };
+        let tc = MockBloodToolchain::passing();
+        let gate = AgentRepairGate::new(temp.path()).with_kill_switch(true);
+
+        let outcome = gate.run(
+            "safe.blood",
+            "fn id(x: i32) -> i32 / pure { x + 1 }\n",
+            &manifest,
+            &spec,
+            &tc,
+            |_, _| Ok(()),
+            |_, _| Some("fn id(x: i32) -> i32 / pure { x + 2 }\n".to_string()),
+        );
+
+        assert!(!outcome.accepted);
+        assert!(!outcome.applied);
+        assert!(outcome.rolled_back);
+        assert!(outcome.kill_switch_blocked);
+        assert_eq!(outcome.attempts_used, 0);
+        assert_eq!(outcome.final_stage, Some(RepairGateStage::KillSwitchBlocked));
+        assert_eq!(fs::read_to_string(&target).unwrap(), original);
     }
 }

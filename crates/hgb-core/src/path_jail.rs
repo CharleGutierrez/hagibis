@@ -17,6 +17,11 @@ impl PathJail {
     /// Create a new PathJail anchored at `root`
     pub fn new(root: impl AsRef<Path>) -> Result<Self> {
         let r = root.as_ref();
+        if path_contains_nul(r) {
+            return Err(HgbError::Security(
+                "PathJail rejected root path containing NUL byte".to_string(),
+            ));
+        }
         let canonical_root = if r.exists() {
             r.canonicalize().map_err(|e| {
                 HgbError::Security(format!(
@@ -25,8 +30,9 @@ impl PathJail {
                 ))
             })?
         } else {
-            // If the root directory doesn't exist yet, normalize without resolving non-existent paths
-            r.to_path_buf()
+            // If the root directory doesn't exist yet, normalize lexical `.` / `..` segments
+            // without resolving non-existent paths.
+            normalize_lexical(r)
         };
 
         Ok(Self {
@@ -44,6 +50,13 @@ impl PathJail {
     pub fn check_boundary(&self, rel_path: impl AsRef<Path>) -> Result<PathBuf> {
         let p = rel_path.as_ref();
         let s = p.to_string_lossy();
+
+        // 0. Strictly reject embedded NUL bytes (including non-UTF-8 Unix paths)
+        if path_contains_nul(p) {
+            return Err(HgbError::Security(
+                "Path boundary violation: NUL byte detected in path".to_string(),
+            ));
+        }
 
         // 1. Strictly reject empty paths
         if s.trim().is_empty() {
@@ -166,16 +179,7 @@ impl PathJail {
                 } else {
                     // Normalize lexical `.` / `..` segments before comparing against jail root
                     // so broken relative symlinks like `<root>/sub/../../../etc/missing` cannot pass.
-                    let mut norm = PathBuf::new();
-                    for comp in resolved.components() {
-                        match comp {
-                            Component::ParentDir => {
-                                norm.pop();
-                            }
-                            Component::CurDir => {}
-                            other => norm.push(other.as_os_str()),
-                        }
-                    }
+                    let norm = normalize_lexical(&resolved);
                     if !norm.starts_with(&canonical_root) {
                         return Err(HgbError::Security(format!(
                             "Path boundary violation: broken symlink '{}' points outside jail root: '{}'",
@@ -228,7 +232,9 @@ impl PathJail {
                         } else {
                             accumulated.parent().unwrap_or(&canonical_root).join(link_dest)
                         };
-                        let resolved_canon = resolved.canonicalize().unwrap_or(resolved);
+                        let resolved_canon = resolved
+                            .canonicalize()
+                            .unwrap_or_else(|_| normalize_lexical(&resolved));
                         if !resolved_canon.starts_with(&canonical_root) {
                             return Err(HgbError::Security(format!(
                                 "Path boundary violation: intermediate symlink '{}' points outside jail root: '{}'",
@@ -242,6 +248,32 @@ impl PathJail {
         }
 
         Ok(())
+    }
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut norm = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => {
+                norm.pop();
+            }
+            Component::CurDir => {}
+            other => norm.push(other.as_os_str()),
+        }
+    }
+    norm
+}
+
+fn path_contains_nul(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().contains(&0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy().contains('\0')
     }
 }
 
@@ -309,6 +341,22 @@ mod tests {
                 assert!(!jail.is_safe("escape_link/passwd"));
             }
         }
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn test_path_jail_rejects_nul_byte_injection() {
+        let temp = std::env::temp_dir().join(format!("path_jail_test_{}", uuid::Uuid::new_v4().simple()));
+        let _ = fs::create_dir_all(&temp);
+
+        assert!(PathJail::new("safe\0root").is_err());
+
+        let jail = PathJail::new(&temp).expect("Create jail");
+        assert!(jail.check_boundary("file.txt\0.rs").is_err());
+        assert!(jail.check_boundary("\0").is_err());
+        assert!(jail.resolve("src/main.rs\0").is_err());
+        assert!(!jail.is_safe("notes\0.md"));
 
         let _ = fs::remove_dir_all(&temp);
     }

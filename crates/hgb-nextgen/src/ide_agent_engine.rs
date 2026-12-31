@@ -1,4 +1,8 @@
 use crate::rootless_sandbox::{RootlessSandboxEngine, SandboxConfig};
+pub use crate::self_healing_vibe_loop::{
+    run_four_stage_repair_gate, AgentRepairGate, AgentRepairGateConfig, FourStageRepairOutcome,
+    RepairAttemptFeedback, RepairGateStage, MAX_REPAIR_GATE_ATTEMPTS,
+};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Instant;
@@ -164,6 +168,44 @@ impl Drop for PgidKillGuard {
 pub struct IdeAgentEngine;
 
 impl IdeAgentEngine {
+    /// Validates a candidate IDE agent patch through the strict 4-stage Agent Repair Gate,
+    /// honoring Kill-Switch unconditional denial and automatic Chrono-Warp rollback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_patch_with_repair_gate<CheckFn, RepairFn>(
+        workspace_root: &Path,
+        relative_target: &str,
+        candidate_source: &str,
+        effect_manifest: &hgb_wasm_kernel::blood_effects::BloodEffectManifest,
+        contract_spec: &hgb_compiler::ContractSpec,
+        toolchain: &dyn hgb_compiler::BloodToolchain,
+        alignment_gate: Option<&hgb_core::sovereign_alignment_gate::SovereignAlignmentGate>,
+        kill_switch_override: bool,
+        max_attempts: u32,
+        rs_check: CheckFn,
+        repair_fn: RepairFn,
+    ) -> FourStageRepairOutcome
+    where
+        CheckFn: FnMut(&str, &Path) -> Result<(), Vec<hgb_compiler::BloodDiagnostic>>,
+        RepairFn: FnMut(&str, &RepairAttemptFeedback) -> Option<String>,
+    {
+        let kill_switch_engaged = kill_switch_override
+            || alignment_gate
+                .map(|g| g.is_kill_switch_engaged())
+                .unwrap_or(false);
+        let gate = AgentRepairGate::new(workspace_root)
+            .with_max_attempts(max_attempts)
+            .with_kill_switch(kill_switch_engaged);
+        gate.run(
+            relative_target,
+            candidate_source,
+            effect_manifest,
+            contract_spec,
+            toolchain,
+            rs_check,
+            repair_fn,
+        )
+    }
+
     /// 100% Real Git Diff & Gutter Hunk Calculator
     pub async fn compute_file_git_diff(path_str: &str, root: &Path) -> Result<GitFileDiff, String> {
         let mut cmd = tokio::process::Command::new("git");

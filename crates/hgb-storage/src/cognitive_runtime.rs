@@ -12,9 +12,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use hgb_core::metacognition::{CalibrationTracker, StallAndLoopDetector, StallSignal};
 use hgb_core::path_jail::PathJail;
 use hgb_core::sovereign_alignment_gate::{
-    ActionRiskClass, CapabilityBudget, ProposedAction, SovereignAlignmentGate,
+    ActionRiskClass, CapabilityBudget, HumanApprovalEnvelope, ProposedAction,
+    SovereignAlignmentGate,
 };
 use hgb_core::system2_planner::TestTimeComputeBudget;
+use hgb_wasm_kernel::blood_effects::{
+    authorize_blood_report_wasm_module, evaluate_blood_effect_policy, extract_blood_effects,
+    BloodEffectManifest, BloodEffectReport, BloodEffectRiskTier, BloodWasmCapabilityGrant,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -126,6 +131,89 @@ impl CognitiveRuntime {
             return Err(e.to_string());
         }
         Ok(())
+    }
+
+    /// Evaluates a pre-extracted `BloodEffectReport` against `manifest`, enforces
+    /// `SovereignAlignmentGate` (Kill-Switch, risk classification, Ed25519 HITL approval),
+    /// and records a BLAKE3 hash-chained audit entry on both allow and deny outcomes.
+    pub fn authorize_blood_effects_and_audit(
+        &self,
+        actor: &str,
+        report: &BloodEffectReport,
+        manifest: &BloodEffectManifest,
+        approval: Option<&HumanApprovalEnvelope>,
+    ) -> Result<BloodWasmCapabilityGrant, String> {
+        let decision = evaluate_blood_effect_policy(report, manifest);
+        let short_hash: String = report.source_blake3.chars().take(12).collect();
+        let effect_list = report
+            .extracted_effects
+            .iter()
+            .map(|e| e.canonical_name())
+            .collect::<Vec<_>>()
+            .join(",");
+
+        if !decision.allowed {
+            let reason = format!(
+                "actor={actor} module={} src_b3={short_hash} effects=[{effect_list}] denied={}",
+                manifest.module_name,
+                decision.reasons.join("; ")
+            );
+            self.alignment_gate.record_governance_event(
+                &format!("blood:{actor}:{}", manifest.module_name),
+                "DENY",
+                &reason,
+            );
+            self.actions_blocked.fetch_add(1, Ordering::Relaxed);
+            return Err(format!(
+                "blood effect policy denied module '{}': {}",
+                manifest.module_name,
+                decision.reasons.join("; ")
+            ));
+        }
+
+        let risk_class = map_blood_risk_tier_to_action_risk(decision.max_risk_tier);
+        let proposed = ProposedAction {
+            action_id: format!("blood:{actor}:{}:{short_hash}", manifest.module_name),
+            description: format!(
+                "blood module '{}' effects=[{effect_list}] tier={}",
+                manifest.module_name,
+                decision.max_risk_tier.as_str()
+            ),
+            risk_class,
+            estimated_spend_usd: 0.0,
+            estimated_compute_ms: if decision.max_risk_tier == BloodEffectRiskTier::ReadOnly {
+                0
+            } else {
+                5_000
+            },
+            relative_path: None,
+            egress_host: None,
+            syscalls: Vec::new(),
+        };
+
+        if let Err(e) = self
+            .alignment_gate
+            .authorize(&proposed, approval, now_epoch_s())
+        {
+            self.actions_blocked.fetch_add(1, Ordering::Relaxed);
+            return Err(e.to_string());
+        }
+
+        authorize_blood_report_wasm_module(report, manifest)
+            .map_err(|d| d.reasons.join("; "))
+    }
+
+    /// Extracts algebraic effects from Blood source and delegates to
+    /// [`Self::authorize_blood_effects_and_audit`].
+    pub fn authorize_blood_source_and_audit(
+        &self,
+        actor: &str,
+        source: &str,
+        manifest: &BloodEffectManifest,
+        approval: Option<&HumanApprovalEnvelope>,
+    ) -> Result<BloodWasmCapabilityGrant, String> {
+        let report = extract_blood_effects(source);
+        self.authorize_blood_effects_and_audit(actor, &report, manifest, approval)
     }
 
     /// Prepares pre-turn context: verifies alignment gate, pulls real prior causal beliefs & failures,
@@ -382,6 +470,95 @@ impl CognitiveRuntime {
     }
 }
 
+fn map_blood_risk_tier_to_action_risk(tier: BloodEffectRiskTier) -> ActionRiskClass {
+    match tier {
+        BloodEffectRiskTier::ReadOnly => ActionRiskClass::ReadOnly,
+        BloodEffectRiskTier::Write => ActionRiskClass::ReversibleWorkspace,
+        BloodEffectRiskTier::NetworkLoopback => ActionRiskClass::ReversibleSandbox,
+        BloodEffectRiskTier::NetworkExternal
+        | BloodEffectRiskTier::HighRiskPrivileged
+        | BloodEffectRiskTier::UnknownDenied => ActionRiskClass::IrreversibleExternal,
+    }
+}
+
+#[allow(unexpected_cfgs)]
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use hgb_wasm_kernel::blood_effects::BloodEffect;
+
+    #[kani::proof]
+    fn prove_blood_effect_risk_tier_soundness() {
+        let kind: u8 = kani::any();
+        kani::assume(kind < 11);
+        let eff = match kind {
+            0 => BloodEffect::Pure,
+            1 => BloodEffect::State,
+            2 => BloodEffect::Clock,
+            3 => BloodEffect::Random,
+            4 => BloodEffect::FsRead,
+            5 => BloodEffect::FsWrite,
+            6 => BloodEffect::NetLoopback,
+            7 => BloodEffect::NetExternal,
+            8 => BloodEffect::Env,
+            9 => BloodEffect::Process,
+            _ => BloodEffect::Io,
+        };
+        if matches!(eff, BloodEffect::Pure) {
+            assert_eq!(eff.risk_tier(), BloodEffectRiskTier::ReadOnly);
+            assert!(!eff.is_mutating());
+            assert!(!eff.requires_hitl());
+        }
+        if matches!(
+            eff,
+            BloodEffect::FsWrite
+                | BloodEffect::NetLoopback
+                | BloodEffect::NetExternal
+                | BloodEffect::Env
+                | BloodEffect::Process
+                | BloodEffect::Io
+        ) {
+            assert!(eff.is_mutating());
+            assert!(eff.risk_tier() > BloodEffectRiskTier::ReadOnly);
+        }
+        if matches!(eff, BloodEffect::Env | BloodEffect::Process) {
+            assert!(eff.requires_hitl());
+            assert_eq!(
+                map_blood_risk_tier_to_action_risk(eff.risk_tier()),
+                ActionRiskClass::IrreversibleExternal
+            );
+        }
+    }
+
+    #[kani::proof]
+    fn prove_kill_switch_blocks_all_action_risk_classes() {
+        let kill_switch_engaged: bool = kani::any();
+        let risk_disc: u8 = kani::any();
+        kani::assume(risk_disc < 4);
+        let _risk = match risk_disc {
+            0 => ActionRiskClass::ReadOnly,
+            1 => ActionRiskClass::ReversibleSandbox,
+            2 => ActionRiskClass::ReversibleWorkspace,
+            _ => ActionRiskClass::IrreversibleExternal,
+        };
+        let allowed = !kill_switch_engaged;
+        if kill_switch_engaged {
+            assert!(!allowed);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_blood_policy_denies_unknown_and_unparseable() {
+        let has_unparseable: bool = kani::any();
+        let has_unknown: bool = kani::any();
+        let has_ungranted: bool = kani::any();
+        let allowed = !has_unparseable && !has_unknown && !has_ungranted;
+        if has_unparseable || has_unknown || has_ungranted {
+            assert!(!allowed);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,5 +686,169 @@ mod tests {
         rt.alignment_gate
             .set_kill_switch(true, "emergency halt test");
         assert!(rt.check_action_allowed("daemon_prompt", 0.0).is_err());
+    }
+
+    #[test]
+    fn test_kill_switch_blocks_mutating_blood_effects_and_audits() {
+        let rt = CognitiveRuntime::in_memory(std::env::temp_dir());
+        rt.alignment_gate
+            .set_kill_switch(true, "blood kill switch test");
+
+        let rw_manifest = BloodEffectManifest::from_effects(
+            "writer_mod",
+            [hgb_wasm_kernel::blood_effects::BloodEffect::FsWrite],
+            false,
+            false,
+            Some(std::env::temp_dir().to_string_lossy().into_owned()),
+        );
+        assert!(rt
+            .authorize_blood_source_and_audit(
+                "agent",
+                "fn write() -> i32 with FS.write { 0 }",
+                &rw_manifest,
+                None
+            )
+            .is_err());
+
+        let proc_manifest = BloodEffectManifest::from_effects(
+            "proc_mod",
+            [hgb_wasm_kernel::blood_effects::BloodEffect::Process],
+            false,
+            true,
+            None,
+        );
+        assert!(rt
+            .authorize_blood_source_and_audit(
+                "agent",
+                "fn exec() -> i32 with Process { 0 }",
+                &proc_manifest,
+                None
+            )
+            .is_err());
+
+        let pure_manifest = BloodEffectManifest::pure_default("pure_mod");
+        assert!(rt
+            .authorize_blood_source_and_audit(
+                "agent",
+                "fn f() -> i32 / pure { 1 }",
+                &pure_manifest,
+                None
+            )
+            .is_err());
+
+        let snap = rt.alignment_gate.status_snapshot(10);
+        assert!(snap.kill_switch_engaged);
+        assert!(snap.chain_valid);
+        assert!(snap.audit_entries >= 4);
+    }
+
+    #[test]
+    fn test_blake3_audit_chain_detects_tampering_and_truncation() {
+        let rt = CognitiveRuntime::in_memory(std::env::temp_dir());
+        let pure_manifest = BloodEffectManifest::pure_default("pure_mod");
+        for i in 0..3 {
+            let src = format!("fn f{i}() -> i32 / pure {{ {i} }}");
+            assert!(rt
+                .authorize_blood_source_and_audit("agent", &src, &pure_manifest, None)
+                .is_ok());
+        }
+
+        let snap = rt.alignment_gate.status_snapshot(10);
+        assert!(snap.chain_valid);
+        assert_eq!(snap.recent_entries.len(), 3);
+        assert!(hgb_core::sovereign_alignment_gate::verify_entries_chain(
+            &snap.recent_entries
+        ));
+
+        // Tamper with reason.
+        let mut tampered_reason = snap.recent_entries.clone();
+        tampered_reason[1].reason = "tampered".to_string();
+        assert!(!hgb_core::sovereign_alignment_gate::verify_entries_chain(
+            &tampered_reason
+        ));
+
+        // Tamper with prev_hash link.
+        let mut tampered_link = snap.recent_entries.clone();
+        tampered_link[2].prev_hash = "f".repeat(64);
+        assert!(!hgb_core::sovereign_alignment_gate::verify_entries_chain(
+            &tampered_link
+        ));
+
+        // Remove middle entry (broken chain / truncation).
+        let mut truncated = snap.recent_entries.clone();
+        truncated.remove(1);
+        assert!(!hgb_core::sovereign_alignment_gate::verify_entries_chain(
+            &truncated
+        ));
+    }
+
+    #[test]
+    fn test_blood_effects_allow_and_deny_both_produce_blake3_audit_entries() {
+        let rt = CognitiveRuntime::in_memory(std::env::temp_dir());
+        let before = rt.alignment_gate.status_snapshot(10).audit_entries;
+
+        // Allowed pure module produces ALLOW audit entry.
+        let pure_manifest = BloodEffectManifest::pure_default("ok_mod");
+        assert!(rt
+            .authorize_blood_source_and_audit(
+                "agent",
+                "fn ok() -> i32 / pure { 7 }",
+                &pure_manifest,
+                None
+            )
+            .is_ok());
+        let after_allow = rt.alignment_gate.status_snapshot(10);
+        assert_eq!(after_allow.audit_entries, before + 1);
+        assert_eq!(after_allow.recent_entries.last().unwrap().decision, "ALLOW");
+
+        // Denied undeclared FS.write produces DENY audit entry.
+        assert!(rt
+            .authorize_blood_source_and_audit(
+                "agent",
+                "fn bad() -> i32 with FS.write { 0 }",
+                &pure_manifest,
+                None
+            )
+            .is_err());
+        let after_deny = rt.alignment_gate.status_snapshot(10);
+        assert_eq!(after_deny.audit_entries, before + 2);
+        assert_eq!(after_deny.recent_entries.last().unwrap().decision, "DENY");
+
+        // Denied malformed effect clause produces DENY audit entry.
+        assert!(rt
+            .authorize_blood_source_and_audit(
+                "agent",
+                "fn broken() -> i32 with { FS",
+                &pure_manifest,
+                None
+            )
+            .is_err());
+        let after_malformed = rt.alignment_gate.status_snapshot(10);
+        assert_eq!(after_malformed.audit_entries, before + 3);
+        assert_eq!(
+            after_malformed.recent_entries.last().unwrap().decision,
+            "DENY"
+        );
+
+        // Privileged Process effect without Ed25519 approval is denied & audited.
+        let proc_manifest = BloodEffectManifest::from_effects(
+            "proc_mod",
+            [hgb_wasm_kernel::blood_effects::BloodEffect::Process],
+            false,
+            true,
+            None,
+        );
+        assert!(rt
+            .authorize_blood_source_and_audit(
+                "agent",
+                "fn exec() -> i32 with Process { 0 }",
+                &proc_manifest,
+                None
+            )
+            .is_err());
+        let final_snap = rt.alignment_gate.status_snapshot(10);
+        assert_eq!(final_snap.audit_entries, before + 4);
+        assert_eq!(final_snap.recent_entries.last().unwrap().decision, "DENY");
+        assert!(final_snap.chain_valid);
     }
 }

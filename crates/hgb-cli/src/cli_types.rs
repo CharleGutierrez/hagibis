@@ -669,6 +669,64 @@ pub enum AgySubcommand {
 }
 
 #[derive(Subcommand)]
+pub(crate) enum BloodSubcommand {
+    /// Detect optional Blood compiler toolchain availability and version
+    Status {
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Run `blood check` with structured diagnostics and static effect extraction
+    Check {
+        /// Path to a Blood source file or package
+        path: PathBuf,
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Run `blood test` and display pass/fail counts with shrunk counterexamples
+    Test {
+        /// Path to a Blood source file or package
+        path: PathBuf,
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Extract algebraic effects and evaluate them against a deny-by-default manifest
+    Effects {
+        /// Path to a Blood source file
+        file: PathBuf,
+        /// Comma-separated granted effects (default: pure only)
+        #[arg(long = "manifest-effects")]
+        manifest_effects: Option<String>,
+        /// Allow external network egress effects (Net.external)
+        #[arg(long = "allow-external-net", default_value_t = false)]
+        allow_external_net: bool,
+        /// Allow HITL-gated privileged effects (Env, Process)
+        #[arg(long = "allow-hitl", default_value_t = false)]
+        allow_hitl: bool,
+        /// Workspace root required for FS.read / FS.write / IO effects
+        #[arg(long = "workspace-root")]
+        workspace_root: Option<PathBuf>,
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Compile a Blood source file to a wasm32-wasi module via optional `blood` CLI
+    #[command(name = "build-wasm")]
+    BuildWasm {
+        /// Path to a Blood source file
+        file: PathBuf,
+        /// Output .wasm path (defaults to <file> with .wasm extension)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 pub(crate) enum Commands {
     /// Native Editor Integration & LSP Predictions
     LspGhostBridge,
@@ -1257,6 +1315,12 @@ pub(crate) enum Commands {
         /// Attempt 3-iteration self-healing loop on invariant failures
         #[arg(long)]
         heal: bool,
+        /// Run Rattle-inspired security kernel contract verification suite
+        #[arg(long, default_value_t = false)]
+        contracts: bool,
+        /// Emit machine-readable JSON output (with --contracts)
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 
     /// Workspace Checkpoint Time-Machine (create, list, rewind)
@@ -4234,6 +4298,12 @@ pub(crate) enum Commands {
         /// Emit machine-readable JSON output
         #[arg(long, default_value_t = false)]
         json: bool,
+    },
+
+    /// Optional Blood language toolchain driver & algebraic-effect policy inspector
+    Blood {
+        #[command(subcommand)]
+        action: BloodSubcommand,
     },
 }
 
