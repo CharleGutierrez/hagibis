@@ -66,14 +66,21 @@ let activeAiAbortController = null;
 let activeAiCancelReason = "";
 
 function cancelActiveAiRequest(reason) {
-  if (!activeAiAbortController) return false;
-  const ctrl = activeAiAbortController;
-  const r = String(reason || "cancelled_by_user");
-  activeAiCancelReason = r;
-  try { ctrl._hgbCancelReason = r; } catch (_) {}
-  activeAiAbortController = null;
-  try { ctrl.abort(); } catch (_) {}
-  return true;
+  const hadActive = Boolean(activeAiAbortController);
+  const hadStream = Boolean(typeof bridgeState !== "undefined" && bridgeState.aiStream && bridgeState.aiStream.active);
+  if (activeAiAbortController) {
+    const ctrl = activeAiAbortController;
+    const r = String(reason || "cancelled_by_user");
+    activeAiCancelReason = r;
+    try { ctrl._hgbCancelReason = r; } catch (_) {}
+    activeAiAbortController = null;
+    try { ctrl.abort(); } catch (_) {}
+  }
+  if ((hadActive || hadStream) && typeof bridgeState !== "undefined") {
+    bridgeState.aiStream = { active: false, model: "", prompt: "", text: "", chars: 0, thinking_chars: 0, started_ms: 0 };
+    broadcastAiStreamThrottled(true);
+  }
+  return hadActive;
 }
 
 function isSlowOrThinkingModel(name) {
@@ -3797,10 +3804,11 @@ async function runUiAction(action, params) {
     } finally {
       requestFinished = true;
       clearAllTimers();
-      if (activeAiAbortController === controller) {
+      if (activeAiAbortController === controller || !activeAiAbortController) {
         bridgeState.aiStream = { active: false, model: "", prompt: "", text: "", chars: 0, thinking_chars: 0, started_ms: 0 };
-        activeAiAbortController = null;
+        if (activeAiAbortController === controller) activeAiAbortController = null;
         activeAiCancelReason = "";
+        broadcastAiStreamThrottled(true);
       }
     }
   }

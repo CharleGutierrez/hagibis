@@ -14,6 +14,8 @@ let selectedModelId = "";
 let lastAiAnswer = "";
 let lastContainerId = "";
 let aiInFlight = false;
+let localAiInFlight = false;
+let remoteAiActive = false;
 let activeThinkingBody = null;
 let activeThinkingModel = "auto";
 let activeThinkingStart = 0;
@@ -100,7 +102,7 @@ function syncRemoteAiState(st) {
     activatePopupTab("telemetry");
     didAutoFocusAiTab = true;
   }
-  if (!aiInFlight && typeof st.ai_history_version === "number" && st.ai_history_version !== lastRenderedAiHistoryVersion) {
+  if (!localAiInFlight && typeof st.ai_history_version === "number" && st.ai_history_version !== lastRenderedAiHistoryVersion) {
     lastRenderedAiHistoryVersion = st.ai_history_version;
     browser.runtime.sendMessage({ type: "hagibis_ui_run_action", action: "ai_chat_history", params: {} })
       .then((res) => {
@@ -113,10 +115,11 @@ function syncRemoteAiState(st) {
         }
       }).catch(() => {});
   }
-  if (!aiInFlight) {
+  if (!localAiInFlight) {
     const box = document.getElementById("ai-chat-log");
     if (stream && stream.active) {
-      setAiBusyState(true);
+      remoteAiActive = true;
+      refreshAiBusyUi();
       if (box) {
         if (!liveStreamBubble) {
           liveStreamBubble = document.createElement("div");
@@ -141,11 +144,14 @@ function syncRemoteAiState(st) {
         }
         box.scrollTop = box.scrollHeight;
       }
-    } else if (liveStreamBubble) {
-      if (liveStreamBubble.parentNode) liveStreamBubble.parentNode.removeChild(liveStreamBubble);
+    } else {
+      if (liveStreamBubble && liveStreamBubble.parentNode) liveStreamBubble.parentNode.removeChild(liveStreamBubble);
       liveStreamBubble = null;
       liveStreamBody = null;
-      setAiBusyState(false);
+      if (remoteAiActive || aiInFlight) {
+        remoteAiActive = false;
+        refreshAiBusyUi();
+      }
     }
     const lastErr = st.ai_last_error && typeof st.ai_last_error === "object" ? st.ai_last_error : null;
     if (lastErr && lastErr.ts_ms && lastErr.ts_ms > lastRenderedAiErrorTs) {
@@ -184,6 +190,10 @@ function setAiBusyState(busy) {
     const el = document.getElementById(pid);
     if (el) el.disabled = aiInFlight;
   }
+}
+
+function refreshAiBusyUi() {
+  setAiBusyState(localAiInFlight || remoteAiActive);
 }
 
 function appendInlineFormatted(parent, text) {
@@ -424,7 +434,7 @@ function appendAiBubble(role, text, metaLabel) {
 }
 
 async function submitAiPrompt(promptText) {
-  if (aiInFlight) return;
+  if (localAiInFlight || remoteAiActive) return;
   const prompt = String(promptText || "").trim();
   if (!prompt) return;
   const input = document.getElementById("input-ai-prompt");
@@ -469,7 +479,8 @@ async function submitAiPrompt(promptText) {
       tBody.textContent = `Thinking with ${modelLabel}... ${secs}s`;
     }, 1000);
   }
-  setAiBusyState(true);
+  localAiInFlight = true;
+  refreshAiBusyUi();
   let res = null;
   try {
     res = await browser.runtime.sendMessage({
@@ -492,7 +503,9 @@ async function submitAiPrompt(promptText) {
     if (thinkingBubble && thinkingBubble.parentNode) thinkingBubble.parentNode.removeChild(thinkingBubble);
     activeThinkingBody = null;
     activeHasStreamedText = false;
-    setAiBusyState(false);
+    localAiInFlight = false;
+    remoteAiActive = false;
+    refreshAiBusyUi();
   }
   const ansText = res && res.ok ? String(res.answer || (res.data && res.data.message && res.data.message.content) || "") : "";
   setOutput({
@@ -716,7 +729,7 @@ async function refreshStatus() {
     document.getElementById("stat-rtt").textContent = st.last_rtt_ms !== null && st.last_rtt_ms !== undefined ? `${st.last_rtt_ms}ms` : "--";
     document.getElementById("stat-queue").textContent = String(st.queued_events || 0);
     document.getElementById("stat-events").textContent = String((st.recent_events || []).length);
-    if (aiInFlight && activeThinkingBody && st.ai_stream && st.ai_stream.active) {
+    if (localAiInFlight && activeThinkingBody && st.ai_stream && st.ai_stream.active) {
       const secs = Math.floor((Date.now() - activeThinkingStart) / 1000);
       if (st.ai_stream.text) {
         const chatLog = document.getElementById("ai-chat-log");
@@ -1049,6 +1062,14 @@ document.getElementById("input-ai-prompt").addEventListener("keydown", (ev) => {
 });
 document.getElementById("btn-ai-cancel").addEventListener("click", async () => {
   await runAction("ask_hagibis_cancel");
+  if (!localAiInFlight) {
+    if (liveStreamBubble && liveStreamBubble.parentNode) liveStreamBubble.parentNode.removeChild(liveStreamBubble);
+    liveStreamBubble = null;
+    liveStreamBody = null;
+    remoteAiActive = false;
+    refreshAiBusyUi();
+    showPopupToast("AI request stopped.");
+  }
 });
 document.getElementById("btn-ai-clear").addEventListener("click", async () => {
   if (!armPopupConfirm(document.getElementById("btn-ai-clear"), "Confirm Clear?")) return;
@@ -1666,7 +1687,16 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape" && aiInFlight) {
       runAction("ask_hagibis_cancel");
-      showPopupToast("Cancelling AI request…");
+      if (!localAiInFlight) {
+        if (liveStreamBubble && liveStreamBubble.parentNode) liveStreamBubble.parentNode.removeChild(liveStreamBubble);
+        liveStreamBubble = null;
+        liveStreamBody = null;
+        remoteAiActive = false;
+        refreshAiBusyUi();
+        showPopupToast("AI request stopped.");
+      } else {
+        showPopupToast("Cancelling AI request…");
+      }
     }
   });
 }

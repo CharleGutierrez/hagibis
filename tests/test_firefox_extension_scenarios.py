@@ -3313,6 +3313,209 @@ vm.runInNewContext(bgCode, bgSb);
         res = _run_node_vm(script, str(EXT_DIR / "background.js"), str(EXT_DIR / "content_bridge.js"), timeout=30)
         self.assertIn("SEC_REGRESSION_OK", res.stdout)
 
+    def test_t4_08_ai_busy_state_never_deadlocks_on_remote_stream_or_cancel(self) -> None:
+        script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const [bgPath, sbPath, popPath] = process.argv.slice(1);
+const bgCode = fs.readFileSync(bgPath, 'utf8');
+const sbCode = fs.readFileSync(sbPath, 'utf8');
+const popCode = fs.readFileSync(popPath, 'utf8');
+
+function mkEl(tag) {
+  const props = {};
+  const listeners = {};
+  return {
+    tagName: (tag || 'div').toUpperCase(),
+    className: '', textContent: '', value: '', disabled: false, children: [],
+    parentNode: null,
+    style: { setProperty: (k, v) => { props[k] = v; } },
+    dataset: {},
+    classList: {
+      _set: new Set(),
+      toggle(c, force) { const on = force !== undefined ? Boolean(force) : !this._set.has(c); if (on) this._set.add(c); else this._set.delete(c); return on; },
+      add(c) { this._set.add(c); },
+      remove(c) { this._set.delete(c); },
+      contains(c) { return this._set.has(c); },
+    },
+    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    _emit(ev, payload) { for (const fn of (listeners[ev] || [])) fn(payload); },
+    appendChild(c) { if (c && typeof c === 'object') c.parentNode = this; this.children.push(c); return c; },
+    removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); if (c) c.parentNode = null; return c; },
+    setAttribute: () => {},
+    getBoundingClientRect: () => ({}),
+    options: [], childElementCount: 0, scrollTop: 0, scrollHeight: 100, clientHeight: 100, offsetTop: 10, clientWidth: 420,
+  };
+}
+
+// 1. background.js: ask_hagibis_cancel clears bridgeState.aiStream.active with or without active controller
+let bgOnMsg = null;
+const bgBroadcasts = [];
+let bgPortOnConnect = null;
+const bgSb = {
+  console, Date, Math, JSON, Array, Object, String, Number, Boolean, Promise, Map, Set, RegExp, URL, Error,
+  AbortController,
+  MutationObserver: function() { this.observe = () => {}; this.disconnect = () => {}; },
+  PerformanceObserver: function() { this.observe = () => {}; this.disconnect = () => {}; },
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+  browser: {
+    runtime: {
+      id: 'hagibis-bridge@local.hagibis',
+      getManifest: () => ({ version: '0.4.1' }),
+      getURL: (p) => 'moz-extension://own/' + (p || ''),
+      connectNative: () => ({ postMessage: () => {}, disconnect: () => {}, onDisconnect: { addListener: () => {} }, onMessage: { addListener: () => {} } }),
+      onMessage: { addListener: (fn) => { bgOnMsg = fn; } },
+      onConnect: { addListener: (fn) => { bgPortOnConnect = fn; } },
+    },
+    tabs: { query: async () => [] },
+    storage: { local: { get: async () => ({}), set: async () => {} } },
+    action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
+    webRequest: { onBeforeRequest: { addListener: () => {} }, onCompleted: { addListener: () => {} }, onErrorOccurred: { addListener: () => {} } },
+    commands: { onCommand: { addListener: () => {} } },
+    omnibox: { onInputChanged: { addListener: () => {} }, onInputEntered: { addListener: () => {} } },
+    alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  },
+};
+vm.runInNewContext(bgCode, bgSb);
+if (bgPortOnConnect) {
+  bgPortOnConnect({
+    name: 'hagibis_ui_stream',
+    sender: { url: 'moz-extension://own/sidebar.html' },
+    postMessage: (m) => bgBroadcasts.push(m),
+    onDisconnect: { addListener: () => {} },
+    disconnect: () => {},
+  });
+}
+
+(async () => {
+  // 1a. Active AbortController case
+  let aborted = false;
+  vm.runInNewContext(`
+    activeAiAbortController = { abort() { this._aborted = true; } };
+    bridgeState.aiStream = { active: true, model: 'qwen2.5-coder:1.5b', prompt: 'p', text: 'partial', chars: 7, thinking_chars: 0, started_ms: Date.now() };
+  `, bgSb);
+  const cancelRes1 = await bgOnMsg({ type: 'hagibis_ui_run_action', action: 'ask_hagibis_cancel', params: {} }, { url: 'moz-extension://own/sidebar.html' });
+  assert.strictEqual(cancelRes1.ok, true);
+  assert.strictEqual(cancelRes1.cancelled, true);
+  assert.strictEqual(vm.runInNewContext('bridgeState.aiStream.active', bgSb), false);
+  assert.ok(bgBroadcasts.some((m) => m.type === 'ai_stream' && m.stream && m.stream.active === false));
+
+  // 1b. Stale stream with null controller case
+  vm.runInNewContext(`
+    activeAiAbortController = null;
+    bridgeState.aiStream = { active: true, model: 'qwen2.5-coder:1.5b', prompt: 'stale', text: '', chars: 0, thinking_chars: 0, started_ms: Date.now() };
+  `, bgSb);
+  const cancelRes2 = await bgOnMsg({ type: 'hagibis_ui_run_action', action: 'ask_hagibis_cancel', params: {} }, { url: 'moz-extension://own/sidebar.html' });
+  assert.strictEqual(cancelRes2.ok, true);
+  assert.strictEqual(vm.runInNewContext('bridgeState.aiStream.active', bgSb), false);
+
+  // 2. sidebar.js: remote stream active -> busy, stream inactive -> unlocked, submitSbPrompt works
+  const sbEls = new Map();
+  const sbDispatched = [];
+  let sbStatus = { connected: true, recent_events: [], ai_stream: { active: false } };
+  const sbBody = mkEl('body');
+  const sbStored = {};
+  const sbCtx = {
+    console, Date, Math, JSON, Array, Object, String, Number, Boolean, Promise, Map, Set, RegExp, URL, Error,
+    innerWidth: 420,
+    setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+    addEventListener: () => {}, removeEventListener: () => {},
+    localStorage: { getItem: (k) => (k in sbStored ? sbStored[k] : null), setItem: (k, v) => { sbStored[k] = String(v); } },
+    document: {
+      body: sbBody,
+      hidden: false,
+      createElement: mkEl,
+      createTextNode: (t) => ({ nodeType: 3, textContent: t }),
+      getElementById: (id) => { if (!sbEls.has(id)) sbEls.set(id, mkEl('div')); return sbEls.get(id); },
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+    },
+    browser: {
+      runtime: {
+        sendMessage: async (m) => {
+          if (m.type === 'hagibis_ui_get_status') return sbStatus;
+          if (m.type === 'hagibis_ui_run_action') {
+            sbDispatched.push(m.action);
+            if (m.action === 'ask_hagibis') return { ok: true, mode: 'ollama', model: 'qwen2.5-coder:1.5b', answer: 'pong' };
+          }
+          return { ok: true, history: [] };
+        },
+        getURL: (p) => 'moz-extension://test/' + p,
+      },
+      tabs: { create: async (o) => o },
+      windows: { create: async (o) => o },
+    },
+    navigator: { clipboard: { writeText: async () => {} } },
+  };
+  sbCtx.window = sbCtx;
+  vm.runInNewContext(sbCode, sbCtx);
+
+  sbStatus = { connected: true, recent_events: [], ai_stream: { active: true, model: 'qwen2.5-coder:1.5b', text: 'hi', started_ms: Date.now() } };
+  await vm.runInNewContext('poll()', sbCtx);
+  assert.strictEqual(sbEls.get('sb-ask').disabled, true);
+  assert.strictEqual(sbEls.get('sb-ask').textContent, '...');
+  assert.strictEqual(sbEls.get('sb-ai-cancel').disabled, false);
+
+  sbStatus = { connected: true, recent_events: [], ai_stream: { active: false } };
+  await vm.runInNewContext('poll()', sbCtx);
+  assert.strictEqual(sbEls.get('sb-ask').disabled, false);
+  assert.strictEqual(sbEls.get('sb-ask').textContent, 'Ask');
+  assert.strictEqual(sbEls.get('sb-ai-cancel').disabled, true);
+
+  await vm.runInNewContext("submitSbPrompt('hello')", sbCtx);
+  assert.ok(sbDispatched.includes('ask_hagibis'), 'submitSbPrompt must dispatch ask_hagibis after remote stream ends');
+  assert.strictEqual(sbEls.get('sb-ask').disabled, false);
+  assert.strictEqual(sbEls.get('sb-ask').textContent, 'Ask');
+
+  // 3. popup.js: syncRemoteAiState active -> busy, inactive -> unlocked
+  const popEls = new Map();
+  const popStored = {};
+  const popCtx = {
+    console, Date, Math, JSON, Array, Object, String, Number, Boolean, Promise, Map, Set, RegExp, URL, Error,
+    innerWidth: 580,
+    setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+    addEventListener: () => {}, removeEventListener: () => {},
+    localStorage: { getItem: (k) => (k in popStored ? popStored[k] : null), setItem: (k, v) => { popStored[k] = String(v); } },
+    document: {
+      body: mkEl('body'),
+      hidden: false,
+      createElement: mkEl,
+      createTextNode: (t) => ({ nodeType: 3, textContent: t }),
+      getElementById: (id) => { if (!popEls.has(id)) popEls.set(id, mkEl('div')); return popEls.get(id); },
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+    },
+    browser: {
+      runtime: {
+        sendMessage: async () => ({ ok: true, history: [] }),
+        getURL: (p) => 'moz-extension://test/' + p,
+      },
+      tabs: { create: async (o) => o },
+      windows: { create: async (o) => o },
+    },
+    navigator: { clipboard: { writeText: async () => {} } },
+  };
+  popCtx.window = popCtx;
+  vm.runInNewContext(popCode, popCtx);
+
+  vm.runInNewContext("syncRemoteAiState({ ai_stream: { active: true, model: 'qwen2.5-coder:1.5b', text: 'hi', started_ms: Date.now() } })", popCtx);
+  assert.strictEqual(popEls.get('btn-ask-hagibis').disabled, true);
+  assert.strictEqual(popEls.get('btn-ask-hagibis').textContent, 'Thinking...');
+  assert.strictEqual(popEls.get('btn-ai-cancel').disabled, false);
+
+  vm.runInNewContext("syncRemoteAiState({ ai_stream: { active: false } })", popCtx);
+  assert.strictEqual(popEls.get('btn-ask-hagibis').disabled, false);
+  assert.strictEqual(popEls.get('btn-ask-hagibis').textContent, 'Ask');
+  assert.strictEqual(popEls.get('btn-ai-cancel').disabled, true);
+
+  console.log('AI_BUSY_STATE_REGRESSION_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        res = _run_node_vm(script, str(EXT_DIR / "background.js"), str(EXT_DIR / "sidebar.js"), str(EXT_DIR / "popup.js"), timeout=30)
+        self.assertIn("AI_BUSY_STATE_REGRESSION_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

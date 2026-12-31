@@ -244,7 +244,7 @@ async function poll() {
     document.getElementById("sb-stats").textContent =
       `PID ${st.host_pid || "--"} • RTT ${st.last_rtt_ms ?? "--"}ms • Queue ${st.queued_events || 0}`;
     lastEvents = Array.isArray(st.recent_events) ? st.recent_events : [];
-    if (sbAiInFlight && activeSbThinkingBody && st.ai_stream && st.ai_stream.active) {
+    if (sbLocalAiInFlight && activeSbThinkingBody && st.ai_stream && st.ai_stream.active) {
       const secs = Math.floor((Date.now() - activeSbThinkingStart) / 1000);
       if (st.ai_stream.text) {
         const chatLog = document.getElementById("sb-ai-log");
@@ -256,7 +256,7 @@ async function poll() {
         activeSbHasStreamedText = true;
         activeSbThinkingBody.textContent = `Thinking with ${st.ai_stream.model || activeSbThinkingModel}... ${secs}s (${st.ai_stream.thinking_chars} reasoning chars)`;
       }
-    } else if (!sbAiInFlight) {
+    } else if (!sbLocalAiInFlight) {
       if (typeof st.ai_history_version === "number" && st.ai_history_version !== lastSbAiHistoryVersion) {
         lastSbAiHistoryVersion = st.ai_history_version;
         sbRun("ai_chat_history").then((res) => {
@@ -271,7 +271,8 @@ async function poll() {
       }
       const box = document.getElementById("sb-ai-log");
       if (st.ai_stream && st.ai_stream.active) {
-        setSbAiBusyState(true);
+        sbRemoteAiActive = true;
+        refreshSbAiBusyUi();
         if (box) {
           const stick = isNearBottom(box);
           if (!sbLiveStreamBubble) {
@@ -297,11 +298,14 @@ async function poll() {
           }
           if (stick) box.scrollTop = box.scrollHeight;
         }
-      } else if (sbLiveStreamBubble) {
-        if (sbLiveStreamBubble.parentNode) sbLiveStreamBubble.parentNode.removeChild(sbLiveStreamBubble);
+      } else {
+        if (sbLiveStreamBubble && sbLiveStreamBubble.parentNode) sbLiveStreamBubble.parentNode.removeChild(sbLiveStreamBubble);
         sbLiveStreamBubble = null;
         sbLiveStreamBody = null;
-        setSbAiBusyState(false);
+        if (sbRemoteAiActive || sbAiInFlight) {
+          sbRemoteAiActive = false;
+          refreshSbAiBusyUi();
+        }
       }
       const lastErr = st.ai_last_error && typeof st.ai_last_error === "object" ? st.ai_last_error : null;
       if (lastErr && lastErr.ts_ms && lastErr.ts_ms > lastSbAiErrorTs) {
@@ -703,6 +707,8 @@ function appendSbAiBubble(role, text, metaLabel) {
 }
 
 let sbAiInFlight = false;
+let sbLocalAiInFlight = false;
+let sbRemoteAiActive = false;
 let activeSbThinkingBody = null;
 let activeSbThinkingModel = "auto";
 let activeSbThinkingStart = 0;
@@ -736,14 +742,18 @@ function setSbAiBusyState(busy) {
     stopBtn.disabled = !sbAiInFlight;
     if (stopBtn.classList && stopBtn.classList.toggle) stopBtn.classList.toggle("danger", sbAiInFlight);
   }
-  for (const pid of ["sb-preset-summary", "sb-preset-fix"]) {
+  for (const pid of ["sb-preset-summary", "sb-preset-fix", "sb-preset-audit", "sb-preset-plan"]) {
     const el = document.getElementById(pid);
     if (el) el.disabled = sbAiInFlight;
   }
 }
 
+function refreshSbAiBusyUi() {
+  setSbAiBusyState(sbLocalAiInFlight || sbRemoteAiActive);
+}
+
 async function submitSbPrompt(promptText) {
-  if (sbAiInFlight) return;
+  if (sbLocalAiInFlight || sbRemoteAiActive) return;
   const prompt = String(promptText || "").trim();
   if (!prompt) return;
   const input = document.getElementById("sb-prompt");
@@ -787,7 +797,8 @@ async function submitSbPrompt(promptText) {
       tTxt.textContent = `Thinking with ${modelLabel}... ${secs}s`;
     }, 1000);
   }
-  setSbAiBusyState(true);
+  sbLocalAiInFlight = true;
+  refreshSbAiBusyUi();
   let res = null;
   try {
     res = await sbRun("ask_hagibis", {
@@ -804,7 +815,9 @@ async function submitSbPrompt(promptText) {
     if (thinkingBubble && thinkingBubble.parentNode) thinkingBubble.parentNode.removeChild(thinkingBubble);
     activeSbThinkingBody = null;
     activeSbHasStreamedText = false;
-    setSbAiBusyState(false);
+    sbLocalAiInFlight = false;
+    sbRemoteAiActive = false;
+    refreshSbAiBusyUi();
   }
   const ansText = res && res.ok ? String(res.answer || (res.data && res.data.message && res.data.message.content) || "") : "";
   document.getElementById("sb-output").textContent = JSON.stringify({
@@ -844,7 +857,16 @@ document.getElementById("sb-prompt").addEventListener("keydown", (ev) => {
   }
 });
 document.getElementById("sb-ai-cancel").addEventListener("click", async () => {
-  document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("ask_hagibis_cancel"), null, 2);
+  const res = await sbRun("ask_hagibis_cancel");
+  document.getElementById("sb-output").textContent = JSON.stringify(res, null, 2);
+  if (!sbLocalAiInFlight) {
+    if (sbLiveStreamBubble && sbLiveStreamBubble.parentNode) sbLiveStreamBubble.parentNode.removeChild(sbLiveStreamBubble);
+    sbLiveStreamBubble = null;
+    sbLiveStreamBody = null;
+    sbRemoteAiActive = false;
+    refreshSbAiBusyUi();
+    showSbToast("AI request stopped.");
+  }
 });
 document.getElementById("sb-ai-clear").addEventListener("click", async () => {
   if (!armSbConfirm(document.getElementById("sb-ai-clear"), "Confirm Clear?")) return;
@@ -1412,7 +1434,16 @@ function initSidebarLayout() {
       if (ev.key !== "Escape") return;
       if (sbAiInFlight) {
         sbRun("ask_hagibis_cancel").catch(() => {});
-        showSbToast("Cancelling AI request…");
+        if (!sbLocalAiInFlight) {
+          if (sbLiveStreamBubble && sbLiveStreamBubble.parentNode) sbLiveStreamBubble.parentNode.removeChild(sbLiveStreamBubble);
+          sbLiveStreamBubble = null;
+          sbLiveStreamBody = null;
+          sbRemoteAiActive = false;
+          refreshSbAiBusyUi();
+          showSbToast("AI request stopped.");
+        } else {
+          showSbToast("Cancelling AI request…");
+        }
       } else if (sbLayoutState.focusedPane) {
         sbLayoutState.focusedPane = "";
         saveSidebarLayout(sbLayoutState);
@@ -1754,9 +1785,17 @@ if (typeof browser !== "undefined" && browser.runtime && typeof browser.runtime.
           const out = document.getElementById("sb-output");
           if (out) out.textContent = `RAM Watchdog: ${JSON.stringify(ev.pressure)}`;
         }
-        if (ev.type === "ai_stream" && ev.stream && ev.stream.active && sbAiInFlight && activeSbThinkingBody && ev.stream.text) {
+        if (ev.type === "ai_stream" && ev.stream && ev.stream.active && sbLocalAiInFlight && activeSbThinkingBody && ev.stream.text) {
           activeSbHasStreamedText = true;
           activeSbThinkingBody.textContent = `${ev.stream.text}\n\n... (streaming)`;
+        }
+        if (ev.type === "ai_stream" && ev.stream && !ev.stream.active && !sbLocalAiInFlight) {
+          if (sbLiveStreamBubble && sbLiveStreamBubble.parentNode) sbLiveStreamBubble.parentNode.removeChild(sbLiveStreamBubble);
+          sbLiveStreamBubble = null;
+          sbLiveStreamBody = null;
+          sbRemoteAiActive = false;
+          refreshSbAiBusyUi();
+          poll().catch(() => {});
         }
       });
     }
