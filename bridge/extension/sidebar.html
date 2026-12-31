@@ -87,7 +87,7 @@
           </div>
         </div>
         <div class="sb-pane-body">
-          <div class="row">
+          <div class="row sb-model-row">
             <select id="sb-model-select" aria-label="Select AI Model">
               <option value="">Load models…</option>
             </select>
@@ -113,7 +113,10 @@
               <option value="full">Full</option>
               <option value="off">Off</option>
             </select>
-            <input type="checkbox" id="sb-ai-context" checked title="Attach Context">
+            <label class="sb-ctx-toggle" for="sb-ai-context" title="Attach active tab context">
+              <input type="checkbox" id="sb-ai-context" checked>
+              <span>Ctx</span>
+            </label>
             <button type="button" class="sb-tool-btn" id="sb-focus-ai" title="Maximize/restore AI pane">⤢</button>
             <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="ai" title="Move up">↑</button>
             <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="ai" title="Move down">↓</button>

@@ -1449,7 +1449,16 @@ function applyPopupWidthPreset(presetId) {
   const body = (typeof document !== "undefined" && document.body) ? document.body : null;
   if (body && body.dataset) body.dataset.popupWidth = found.id;
   const btn = document.getElementById("btn-popup-width");
-  if (btn) btn.textContent = found.label;
+  if (btn) {
+    btn.textContent = found.label;
+    const presetPx = parseInt(found.label, 10);
+    const vw = (typeof window !== "undefined" && typeof window.innerWidth === "number") ? window.innerWidth : 0;
+    if (vw > 0 && Number.isFinite(presetPx) && vw < presetPx) {
+      btn.title = `Width preset: ${found.label} (clamped to ${vw}px viewport). Click to cycle.`;
+    } else {
+      btn.title = "Cycle popup width (580px / 680px / 760px / 460px)";
+    }
+  }
   try {
     if (typeof localStorage !== "undefined" && localStorage && typeof localStorage.setItem === "function") {
       localStorage.setItem(POPUP_WIDTH_KEY, found.id);
