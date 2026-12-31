@@ -86,20 +86,47 @@
     }
   }
 
+  function serializeMockBody(raw) {
+    if (typeof raw === "string") return raw;
+    if (raw === null || raw === undefined) return "";
+    if (typeof raw === "object") {
+      try { return JSON.stringify(raw); } catch (_) { return "{}"; }
+    }
+    return String(raw);
+  }
+
+  function normalizePageMock(r) {
+    const pat = String((r && (r.url_pattern || r.pattern || r.url)) || "").trim();
+    if (!pat) return null;
+    return {
+      ...r,
+      url_pattern: pat,
+      body: serializeMockBody(r.body),
+      status: Number((r && r.status) || 200),
+      headers: r && r.headers && typeof r.headers === "object" ? r.headers : {},
+    };
+  }
+
   // Receive mock rules & control commands from ISOLATED content_bridge.js
   window.addEventListener("message", (ev) => {
     if (ev.source !== window || !ev.data || ev.data.__hgb_bridge__ !== "to_page") return;
     const msg = ev.data;
     if (msg.type === "add_mock" && msg.rule && typeof msg.rule === "object") {
-      pageMocks.push(msg.rule);
-      if (pageMocks.length > 64) pageMocks.shift();
-      window.__HGB_EXEC_STATE__.mock_count = pageMocks.length;
+      const norm = normalizePageMock(msg.rule);
+      if (norm) {
+        pageMocks.push(norm);
+        if (pageMocks.length > 64) pageMocks.shift();
+        window.__HGB_EXEC_STATE__.mock_count = pageMocks.length;
+      }
     } else if (msg.type === "clear_mocks") {
       pageMocks.length = 0;
       window.__HGB_EXEC_STATE__.mock_count = 0;
     } else if (msg.type === "set_mocks" && Array.isArray(msg.rules)) {
       pageMocks.length = 0;
-      for (const r of msg.rules.slice(0, 64)) pageMocks.push(r);
+      for (const r of msg.rules.slice(0, 64)) {
+        const norm = normalizePageMock(r);
+        if (norm) pageMocks.push(norm);
+      }
       window.__HGB_EXEC_STATE__.mock_count = pageMocks.length;
     }
   });
@@ -113,7 +140,7 @@
       const started = Date.now();
       const mock = findMock(reqUrl, method);
       if (mock) {
-        const bodyStr = typeof mock.body === "string" ? mock.body : String(mock.body || "");
+        const bodyStr = serializeMockBody(mock.body);
         const status = Number(mock.status || 200);
         const safeReqUrl = redactSecrets(reqUrl);
         postTelemetry("ajax_activity", {
@@ -180,7 +207,7 @@
         const mock = findMock(meta.url, meta.method);
         if (mock) {
           const self = this;
-          const bodyStr = typeof mock.body === "string" ? mock.body : String(mock.body || "");
+          const bodyStr = serializeMockBody(mock.body);
           const status = Number(mock.status || 200);
           const statusText = status >= 200 && status < 300 ? "OK" : "Mocked";
           const headersObj = mock.headers && typeof mock.headers === "object" ? mock.headers : {};

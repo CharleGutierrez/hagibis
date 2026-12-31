@@ -3516,6 +3516,155 @@ if (bgPortOnConnect) {
         res = _run_node_vm(script, str(EXT_DIR / "background.js"), str(EXT_DIR / "sidebar.js"), str(EXT_DIR / "popup.js"), timeout=30)
         self.assertIn("AI_BUSY_STATE_REGRESSION_OK", res.stdout)
 
+    def test_t4_09_qa_p0_p1_contract_and_security_fixes(self) -> None:
+        from bridge.firefox_process_controller import inspect_memory_pressure
+        from bridge.self_healing_loop import ChronoWarpSnapshotStore
+
+        # 1. Python RAM pressure returns both recommendation and advice keys
+        pressure = inspect_memory_pressure()
+        self.assertIn("recommendation", pressure)
+        self.assertIn("advice", pressure)
+        self.assertEqual(pressure["advice"], pressure["recommendation"])
+
+        # 2. ChronoWarpSnapshotStore.rollback exists and daemon.py references rollback
+        self.assertTrue(hasattr(ChronoWarpSnapshotStore, "rollback"))
+        daemon_src = (_REPO_ROOT / "bridge" / "daemon.py").read_text(encoding="utf-8")
+        self.assertIn('hasattr(snaps, "rollback")', daemon_src)
+        self.assertIn('self.governance_gate.record_event("heal_patch_approve"', daemon_src)
+
+        # 3. popup.css dark theme & responsive overflow fixes
+        css_src = (EXT_DIR / "popup.css").read_text(encoding="utf-8")
+        self.assertIn("color-scheme: dark;", css_src)
+        self.assertNotIn("body.popup-body[data-popup-width=\"compact\"] { width: 460px; }", css_src)
+        self.assertNotIn("min(var(--sb-tel-h), 185px)", css_src)
+        self.assertIn("flex-wrap: wrap;", css_src.split(".sb-pane-tools {")[1].split("}")[0])
+
+        # 4. background.js contract & security regressions via Node VM
+        script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const [bgPath] = process.argv.slice(1);
+const bgCode = fs.readFileSync(bgPath, 'utf8');
+
+const postedNative = [];
+const fetchCalls = [];
+let ctxMenuListener = null;
+const registeredMv3 = [];
+const bgSb = {
+  console, Date, Math, JSON, Array, Object, String, Number, Boolean, Promise, Map, Set, RegExp, URL, Error,
+  AbortController, TextEncoder, TextDecoder,
+  MutationObserver: function() { this.observe = () => {}; this.disconnect = () => {}; },
+  PerformanceObserver: function() { this.observe = () => {}; this.disconnect = () => {}; },
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  fetch: async (url, opts) => {
+    fetchCalls.push({ url: String(url), opts: opts || {} });
+    if (String(url).endsWith('/api/models')) {
+      return { ok: true, status: 200, json: async () => [{ id: 'ide-m1', provider: 'ollama' }] };
+    }
+    if (String(url).endsWith('/api/cognitive/status')) {
+      return { ok: true, status: 200, json: async () => ({ alignment: { kill_switch_engaged: true } }) };
+    }
+    if (String(url).endsWith('/api/ide/rca')) {
+      return { ok: true, status: 200, json: async () => ({ root_cause: 'test' }) };
+    }
+    return { ok: true, status: 200, text: async () => '{}', json: async () => ({}) };
+  },
+  browser: {
+    runtime: {
+      id: 'hagibis-bridge@local.hagibis',
+      getManifest: () => ({ version: '0.4.1' }),
+      getURL: (p) => 'moz-extension://own/' + (p || ''),
+      connectNative: () => ({ postMessage: (m) => postedNative.push(m), disconnect: () => {}, onDisconnect: { addListener: () => {} }, onMessage: { addListener: () => {} } }),
+      onMessage: { addListener: () => {} },
+      onConnect: { addListener: () => {} },
+    },
+    tabs: {
+      query: async () => [{ id: 1, windowId: 1, index: 0, active: true, pinned: true, mutedInfo: { muted: true }, url: 'https://bank.example/account', title: 'Bank' }],
+      get: async () => ({ id: 1, windowId: 1, index: 0, active: true, pinned: true, mutedInfo: { muted: true }, url: 'https://bank.example/account', title: 'Bank' }),
+      sendMessage: async () => ({ ok: true }),
+    },
+    scripting: {
+      registerContentScripts: async (specs) => { registeredMv3.push(...specs); },
+      getRegisteredContentScripts: async () => registeredMv3.slice(),
+      unregisterContentScripts: async () => {},
+    },
+    contextMenus: {
+      create: () => {}, removeAll: async () => {},
+      onClicked: { addListener: (fn) => { ctxMenuListener = fn; } },
+    },
+    storage: { local: { get: async () => ({}), set: async () => {} } },
+    action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
+    webRequest: { onBeforeRequest: { addListener: () => {} }, onCompleted: { addListener: () => {} }, onErrorOccurred: { addListener: () => {} } },
+    commands: { onCommand: { addListener: () => {} } },
+    omnibox: { onInputChanged: { addListener: () => {} }, onInputEntered: { addListener: () => {} } },
+    alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
+  },
+};
+vm.runInNewContext(bgCode, bgSb);
+
+(async () => {
+  // P0-1: proxy_rule_add parses proxy_url & rejects invalid URL
+  const prOk = await vm.runInNewContext("runUiAction('proxy_rule_add', { host_pattern: 'api.staging', proxy_url: 'socks5://127.0.0.1:1080' })", bgSb);
+  assert.strictEqual(prOk.ok, true);
+  assert.strictEqual(prOk.rule.type, 'socks');
+  assert.strictEqual(prOk.rule.host, '127.0.0.1');
+  assert.strictEqual(prOk.rule.port, 1080);
+  const prBad = await vm.runInNewContext("runUiAction('proxy_rule_add', { host_pattern: 'bad', proxy_url: 'ftp://evil' })", bgSb);
+  assert.strictEqual(prBad.ok, false);
+  assert.strictEqual(prBad.error, 'invalid_proxy_url');
+
+  // P0-2: script_register supports inline {code} and MV3 file paths
+  const usInline = await vm.runInNewContext("runUiAction('script_register', { matches: ['http://127.0.0.1/*'], js: [{ code: 'window.__x=1;' }] })", bgSb);
+  assert.strictEqual(usInline.ok, true);
+  assert.strictEqual(usInline.mode, 'inline');
+  const usMv3 = await vm.runInNewContext("runUiAction('script_register', { matches: ['http://127.0.0.1/*'], js: ['page_hook.js'] })", bgSb);
+  assert.strictEqual(usMv3.ok, true);
+  assert.ok(registeredMv3.length === 1 && registeredMv3[0].id);
+  const usList = await vm.runInNewContext("runUiAction('script_list', {})", bgSb);
+  assert.strictEqual(usList.count, 2);
+  await vm.runInNewContext(`runUiAction('script_unregister', { id: '${usInline.id}' })`, bgSb);
+  assert.strictEqual((await vm.runInNewContext("runUiAction('script_list', {})", bgSb)).count, 1);
+
+  // P0-7: serializeTab preserves pinned & mutedInfo
+  const ser = vm.runInNewContext("serializeTab({ id: 7, windowId: 1, index: 2, active: true, pinned: true, mutedInfo: { muted: true }, url: 'http://127.0.0.1/', title: 't' })", bgSb);
+  assert.strictEqual(ser.pinned, true);
+  assert.strictEqual(ser.mutedInfo.muted, true);
+
+  // P0-8: deniedDomains blocks set_network_mock, handleIpcCommand, and contextMenu selection
+  await vm.runInNewContext("saveSettings({ deniedDomains: ['bank.example'], modelUrl: 'http://127.0.0.1:4173', ideUrl: 'http://127.0.0.1:4173' })", bgSb);
+  const mockDenied = await vm.runInNewContext("runUiAction('set_network_mock', { tab_id: 1, mock: { url_pattern: '/api' } })", bgSb);
+  assert.strictEqual(mockDenied.ok, false);
+  assert.strictEqual(mockDenied.error, 'domain_denied_by_user_policy');
+  const beforeNative = postedNative.length;
+  await vm.runInNewContext("handleIpcCommand('firefox.cmd.exec_script', { request_id: 'r-deny', tab_id: 1, code: 'return 1' })", bgSb);
+  assert.ok(postedNative.slice(beforeNative).some((m) => m.type === 'command_error' && m.error === 'domain_denied_by_user_policy'));
+  const beforeSel = postedNative.length;
+  if (ctxMenuListener) ctxMenuListener({ menuItemId: 'hagibis-send-selection', pageUrl: 'https://bank.example/account', selectionText: 'secret' }, { id: 1, url: 'https://bank.example/account' });
+  assert.strictEqual(postedNative.slice(beforeSel).filter((m) => m.type === 'selection_context').length, 0);
+
+  // P1-3: ide_rca sends symptom
+  await vm.runInNewContext("runUiAction('ide_rca', { error: 'TypeError: boom' })", bgSb);
+  const rcaCall = fetchCalls.find((c) => c.url.endsWith('/api/ide/rca'));
+  assert.ok(rcaCall && JSON.parse(rcaCall.opts.body).symptom.includes('TypeError: boom'));
+
+  // P1-4: ide_models wraps Web IDE raw array response
+  const mRes = await vm.runInNewContext("runUiAction('ide_models', {})", bgSb);
+  assert.strictEqual(mRes.ok, true);
+  assert.ok(Array.isArray(mRes.data.models) && mRes.data.models[0].id === 'ide-m1');
+
+  // P1-6: ide_status extracts nested alignment.kill_switch_engaged
+  const stRes = await vm.runInNewContext("runUiAction('ide_status', {})", bgSb);
+  assert.strictEqual(stRes.kill_switch_engaged, true);
+  const snap = vm.runInNewContext("getUiStatusSnapshot(false)", bgSb);
+  assert.strictEqual(snap.kill_switch_engaged, true);
+
+  console.log('QA_P0_P1_REGRESSION_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        res = _run_node_vm(script, str(EXT_DIR / "background.js"), timeout=30)
+        self.assertIn("QA_P0_P1_REGRESSION_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

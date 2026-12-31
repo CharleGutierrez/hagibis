@@ -543,7 +543,10 @@ class HagibisFirefoxDaemon:
                         break
             if found:
                 try:
-                    self.governance_gate.record_audit("heal_patch_approve", {"id": pid})
+                    if hasattr(self.governance_gate, "record_event"):
+                        self.governance_gate.record_event("heal_patch_approve", {"id": pid})
+                    elif hasattr(self.governance_gate, "record_audit"):
+                        self.governance_gate.record_audit("heal_patch_approve", {"id": pid})
                 except Exception:
                     pass
                 result = {"ok": True, "id": pid, "status": "approved"}
@@ -552,10 +555,17 @@ class HagibisFirefoxDaemon:
         elif cmd == "heal_patch_rollback":
             snap_id = str(payload.get("snapshot_id", "")).strip()
             snaps = getattr(self.healer, "snapshot_store", None)
-            if snap_id and snaps is not None and hasattr(snaps, "restore"):
+            if snap_id and snaps is not None and (hasattr(snaps, "rollback") or hasattr(snaps, "restore")):
                 try:
-                    snaps.restore(snap_id)
-                    result = {"ok": True, "rolled_back": True, "snapshot_id": snap_id}
+                    if hasattr(snaps, "rollback"):
+                        rb_ok = bool(snaps.rollback(snap_id))
+                    else:
+                        rb_res = snaps.restore(snap_id)
+                        rb_ok = True if rb_res is None else bool(rb_res)
+                    if rb_ok:
+                        result = {"ok": True, "rolled_back": True, "snapshot_id": snap_id}
+                    else:
+                        result = {"ok": False, "error": "snapshot_not_found", "snapshot_id": snap_id}
                 except Exception as exc:
                     result = {"ok": False, "error": f"rollback_failed: {exc}"}
             else:
@@ -624,18 +634,33 @@ class HagibisFirefoxDaemon:
             self._last_ide_telemetry_push = now
 
         def _send() -> None:
+            import os
+            import pathlib
             import urllib.request
             try:
+                summary = f"firefox_bridge:{str(kind)[:64]}: {json.dumps(payload)[:400]}"
                 body = json.dumps({
+                    "rca_summary": summary,
                     "source": "firefox_bridge",
                     "kind": str(kind)[:64],
                     "payload": payload,
                     "ts_ms": int(time.time() * 1000),
                 }).encode("utf-8")
+                headers = {"Content-Type": "application/json"}
+                token = os.environ.get("HGB_IDE_TOKEN", "").strip()
+                if not token:
+                    tok_path = pathlib.Path.home() / ".hgb" / "ide_token"
+                    if tok_path.is_file():
+                        try:
+                            token = tok_path.read_text(encoding="utf-8").strip()
+                        except Exception:
+                            token = ""
+                if token:
+                    headers["Authorization"] = f"Bearer {token}"
                 req = urllib.request.Request(
                     "http://127.0.0.1:4173/api/ide/telemetry_ingest",
                     data=body,
-                    headers={"Content-Type": "application/json"},
+                    headers=headers,
                     method="POST",
                 )
                 with urllib.request.urlopen(req, timeout=1.5):

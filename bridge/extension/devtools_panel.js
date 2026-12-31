@@ -5,9 +5,40 @@ let lastErrors = [];
 let lastFailed = [];
 let dtStreamPort = null;
 let dtAiInFlight = false;
+let dtLocalAiInFlight = false;
+let dtRemoteAiActive = false;
 let dtSettingsHydrated = false;
 let dtActiveWaitBody = null;
 let dtHasStreamed = false;
+let dtFailedRefreshTimer = null;
+const dtArmedButtons = new WeakMap();
+
+function armDtConfirm(btn, label) {
+  if (!btn) return true;
+  const entry = dtArmedButtons.get(btn);
+  if (entry) {
+    clearTimeout(entry.timer);
+    dtArmedButtons.delete(btn);
+    btn.textContent = entry.orig;
+    if (btn.classList && btn.classList.remove) btn.classList.remove("confirm-armed");
+    return true;
+  }
+  const orig = btn.textContent;
+  btn.textContent = label || "Confirm?";
+  if (btn.classList && btn.classList.add) btn.classList.add("confirm-armed");
+  announceDt(`Press again to confirm ${orig}`);
+  const timer = setTimeout(() => {
+    dtArmedButtons.delete(btn);
+    btn.textContent = orig;
+    if (btn.classList && btn.classList.remove) btn.classList.remove("confirm-armed");
+  }, 3500);
+  dtArmedButtons.set(btn, { orig, timer });
+  return false;
+}
+
+function refreshDtAiBusyUi() {
+  setDtAiBusy(dtLocalAiInFlight || dtRemoteAiActive);
+}
 
 function announceDt(msg) {
   const el = document.getElementById("dt-live-status");
@@ -57,7 +88,7 @@ function renderDtRichText(container, raw) {
     if (part.startsWith("```") && part.endsWith("```")) {
       const nl = part.indexOf("\n");
       const lang = nl > 3 ? part.slice(3, nl).trim() : "code";
-      const codeText = nl >= 0 ? part.slice(nl + 1, -3) : part.slice(3, -3);
+      const codeText = nl >= 0 ? part.slice(nl + 1, -3).replace(/\n$/, "") : part.slice(3, -3).replace(/\n$/, "");
       const bar = document.createElement("div");
       bar.className = "ai-code-bar";
       const lbl = document.createElement("span");
@@ -71,9 +102,16 @@ function renderDtRichText(container, raw) {
           if (navigator.clipboard && navigator.clipboard.writeText) {
             await navigator.clipboard.writeText(codeText);
             copyBtn.textContent = "Copied!";
+            announceDt("Code copied.");
             setTimeout(() => { copyBtn.textContent = "Copy"; }, 1200);
+          } else {
+            announceDt("Clipboard unavailable.");
           }
-        } catch (_) {}
+        } catch (_) {
+          copyBtn.textContent = "Failed";
+          announceDt("Copy failed.");
+          setTimeout(() => { copyBtn.textContent = "Copy"; }, 1200);
+        }
       });
       bar.appendChild(lbl);
       bar.appendChild(copyBtn);
@@ -83,10 +121,36 @@ function renderDtRichText(container, raw) {
       container.appendChild(bar);
       container.appendChild(pre);
     } else {
-      const p = document.createElement("div");
-      p.className = "ai-p";
-      appendDtInline(p, part);
-      container.appendChild(p);
+      const lines = part.split(/\r?\n/);
+      let ul = null;
+      const flush = () => { if (ul) { container.appendChild(ul); ul = null; } };
+      lines.forEach((rawLine) => {
+        const line = rawLine.trim();
+        if (!line) { flush(); return; }
+        const hm = line.match(/^#{1,4}\s+(.+)$/);
+        if (hm) {
+          flush();
+          const h = document.createElement("div");
+          h.className = "ai-heading";
+          appendDtInline(h, hm[1]);
+          container.appendChild(h);
+          return;
+        }
+        const lm = line.match(/^[-*•]\s+(.+)$/);
+        if (lm) {
+          if (!ul) { ul = document.createElement("ul"); ul.className = "ai-list"; }
+          const li = document.createElement("li");
+          appendDtInline(li, lm[1]);
+          ul.appendChild(li);
+          return;
+        }
+        flush();
+        const p = document.createElement("div");
+        p.className = "ai-p";
+        appendDtInline(p, rawLine);
+        container.appendChild(p);
+      });
+      flush();
     }
   });
 }
@@ -223,7 +287,10 @@ function renderDtErrorFeed() {
 }
 
 async function submitDtPrompt(text, extraCtx) {
-  if (dtAiInFlight) return;
+  if (dtLocalAiInFlight || dtRemoteAiActive) {
+    announceDt("AI is currently busy.");
+    return;
+  }
   const prompt = String(text || "").trim();
   if (!prompt) return;
   const inp = document.getElementById("dt-ai-prompt");
@@ -236,6 +303,17 @@ async function submitDtPrompt(text, extraCtx) {
   const started = Date.now();
   dtHasStreamed = false;
   if (box) {
+    const userRow = document.createElement("div");
+    userRow.className = "ai-msg ai-user";
+    const uMeta = document.createElement("div");
+    uMeta.className = "ai-meta";
+    uMeta.textContent = "YOU";
+    const uTxt = document.createElement("div");
+    uTxt.className = "ai-text";
+    uTxt.textContent = prompt;
+    userRow.appendChild(uMeta);
+    userRow.appendChild(uTxt);
+    box.appendChild(userRow);
     waitRow = document.createElement("div");
     waitRow.className = "ai-msg ai-assistant";
     const meta = document.createElement("div");
@@ -255,7 +333,8 @@ async function submitDtPrompt(text, extraCtx) {
       body.textContent = `Thinking (${backend})... ${secs}s`;
     }, 1000);
   }
-  setDtAiBusy(true);
+  dtLocalAiInFlight = true;
+  refreshDtAiBusyUi();
   let res = null;
   try {
     res = await dtRun("ask_hagibis", {
@@ -270,7 +349,9 @@ async function submitDtPrompt(text, extraCtx) {
     if (waitRow && waitRow.parentNode) waitRow.parentNode.removeChild(waitRow);
     dtActiveWaitBody = null;
     dtHasStreamed = false;
-    setDtAiBusy(false);
+    dtLocalAiInFlight = false;
+    dtRemoteAiActive = false;
+    refreshDtAiBusyUi();
   }
   setDtOut({ ok: Boolean(res && res.ok), mode: res && res.mode, model: res && res.model, error: res && res.error });
   const hist = await dtRun("ai_chat_history", {}).catch(() => null);
@@ -298,8 +379,10 @@ async function refreshDtStatus() {
       badge.textContent = st.connected ? "CONNECTED" : "OFFLINE";
       badge.className = st.connected ? "badge ok" : "badge err";
     }
-    const recBtn = document.getElementById("dt-reconnect");
-    if (recBtn) recBtn.disabled = Boolean(st && st.connected);
+    if (st && st.ai_stream && typeof st.ai_stream === "object" && !dtLocalAiInFlight) {
+      dtRemoteAiActive = Boolean(st.ai_stream.active);
+      refreshDtAiBusyUi();
+    }
     if (st && Array.isArray(st.recent_events)) {
       const tid = getInspectedTabId();
       lastErrors = st.recent_events.filter((e) => {
@@ -320,10 +403,14 @@ async function inspectSelectedDollarZero() {
   if (!browser.devtools || !browser.devtools.inspectedWindow) {
     return { ok: false, error: "inspectedWindow_unavailable" };
   }
-  const expr = `(() => { const el = $0; if (!el) return null; return { tag: el.tagName, id: el.id || '', classes: String(el.className || ''), text: String(el.innerText || '').slice(0, 200), html: String(el.outerHTML || '').slice(0, 600) }; })()`;
-  const out = await browser.devtools.inspectedWindow.eval(expr);
-  const info = Array.isArray(out) ? out[0] : out;
-  return info ? { ok: true, element: info } : { ok: false, error: "no_element_selected_in_inspector" };
+  try {
+    const expr = `(() => { const el = $0; if (!el) return null; return { tag: el.tagName, id: el.id || '', classes: String(el.className || ''), text: String(el.innerText || '').slice(0, 200), html: String(el.outerHTML || '').slice(0, 600) }; })()`;
+    const out = await browser.devtools.inspectedWindow.eval(expr);
+    const info = Array.isArray(out) ? out[0] : out;
+    return info ? { ok: true, element: info } : { ok: false, error: "no_element_selected_in_inspector" };
+  } catch (err) {
+    return { ok: false, error: String((err && err.message) || err || "eval_failed") };
+  }
 }
 
 dtOn("dt-refresh", "click", refreshDtStatus);
@@ -343,14 +430,20 @@ dtOn("dt-out-copy", "click", async () => {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       await navigator.clipboard.writeText(txt);
       announceDt("Output copied.");
+    } else {
+      announceDt("Clipboard unavailable.");
     }
-  } catch (_) {}
+  } catch (_) {
+    announceDt("Copy failed.");
+  }
 });
 dtOn("dt-out-clear", "click", () => {
   const el = document.getElementById("dt-output");
   if (el) el.textContent = "";
 });
 dtOn("dt-ai-clear", "click", async () => {
+  if (!armDtConfirm(document.getElementById("dt-ai-clear"), "Confirm?")) return;
+  if (dtLocalAiInFlight || dtRemoteAiActive) await dtRun("ask_hagibis_cancel", {}).catch(() => {});
   await dtRun("ai_chat_clear", {});
   renderDtAiLog([]);
   announceDt("AI chat cleared.");
@@ -388,7 +481,15 @@ dtOn("dt-ai-prompt", "keydown", (ev) => {
     submitDtPrompt(ev.target.value);
   }
 });
-dtOn("dt-ai-stop", "click", async () => setDtOut(await dtRun("ask_hagibis_cancel", {})));
+dtOn("dt-ai-stop", "click", async () => {
+  const res = await dtRun("ask_hagibis_cancel", {});
+  setDtOut(res);
+  if (!dtLocalAiInFlight && res && res.ok) {
+    dtRemoteAiActive = false;
+    refreshDtAiBusyUi();
+    announceDt("AI request stopped.");
+  }
+});
 dtOn("dt-eval-run", "click", async () => {
   const code = document.getElementById("dt-eval-code").value;
   if (!browser.devtools || !browser.devtools.inspectedWindow) {
@@ -412,22 +513,33 @@ dtOn("dt-eval-run", "click", async () => {
   }
 });
 dtOn("dt-send-healer", "click", async () => {
+  const btn = document.getElementById("dt-send-healer");
+  if (btn && btn.disabled) return;
+  if (btn) btn.disabled = true;
   try {
     const healTrigger = await dtRun("trigger_self_heal", {});
     const errSummary = lastEvalError
       || (lastErrors[0] ? `${lastErrors[0].type}: ${lastErrors[0].detail || ""}` : "")
       || (lastFailed[0] ? `${lastFailed[0].method} ${lastFailed[0].status} ${lastFailed[0].url}` : "");
     const rcaRes = errSummary ? await dtRun("ide_rca", { error: errSummary }).catch(() => null) : null;
-    setDtOut({ ok: true, self_heal: healTrigger, error_attached: errSummary || null, ide_rca: rcaRes });
+    const allOk = Boolean((healTrigger && healTrigger.ok) || (rcaRes && rcaRes.ok));
+    setDtOut({ ok: allOk, self_heal: healTrigger, error_attached: errSummary || null, ide_rca: rcaRes });
   } catch (err) {
     setDtOut({ ok: false, error: String((err && err.message) || err) });
+  } finally {
+    if (btn) btn.disabled = false;
   }
 });
 
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape" && dtAiInFlight) {
+      ev.preventDefault();
       dtRun("ask_hagibis_cancel", {}).catch(() => {});
+      if (!dtLocalAiInFlight) {
+        dtRemoteAiActive = false;
+        refreshDtAiBusyUi();
+      }
       announceDt("Cancelling AI request.");
     }
   });
@@ -439,14 +551,37 @@ if (typeof browser !== "undefined" && browser.runtime && typeof browser.runtime.
     if (dtStreamPort && dtStreamPort.onMessage && typeof dtStreamPort.onMessage.addListener === "function") {
       dtStreamPort.onMessage.addListener((ev) => {
         if (!ev || typeof ev !== "object") return;
-        if (ev.type === "failed_request") refreshDtStatus().catch(() => {});
+        if (ev.type === "connection_status") {
+          const badge = document.getElementById("dt-badge");
+          if (badge) {
+            badge.textContent = ev.connected ? "CONNECTED" : "OFFLINE";
+            badge.className = ev.connected ? "badge ok" : "badge err";
+          }
+        }
+        if (ev.type === "failed_request") {
+          if (dtFailedRefreshTimer !== null) clearTimeout(dtFailedRefreshTimer);
+          dtFailedRefreshTimer = setTimeout(() => {
+            dtFailedRefreshTimer = null;
+            refreshDtStatus().catch(() => {});
+          }, 300);
+        }
         if (ev.type === "picked_element" && ev.element && ev.element.selector) {
           setDtOut({ picked_element: ev.element });
           announceDt(`Picked element ${ev.element.selector}`);
         }
-        if (ev.type === "ai_stream" && ev.stream && ev.stream.active && dtAiInFlight && dtActiveWaitBody && ev.stream.text) {
-          dtHasStreamed = true;
-          dtActiveWaitBody.textContent = `${ev.stream.text}\n\n... (streaming)`;
+        if (ev.type === "ai_stream" && ev.stream) {
+          if (ev.stream.active && dtLocalAiInFlight && dtActiveWaitBody && ev.stream.text) {
+            dtHasStreamed = true;
+            dtActiveWaitBody.textContent = `${ev.stream.text}\n\n... (streaming)`;
+          } else if (!dtLocalAiInFlight) {
+            dtRemoteAiActive = Boolean(ev.stream.active);
+            refreshDtAiBusyUi();
+            if (!ev.stream.active) {
+              dtRun("ai_chat_history", {}).then((h) => {
+                if (h && h.ok && Array.isArray(h.history)) renderDtAiLog(h.history);
+              }).catch(() => {});
+            }
+          }
         }
       });
     }

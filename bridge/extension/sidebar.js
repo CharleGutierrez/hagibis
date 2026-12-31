@@ -229,6 +229,18 @@ async function poll() {
       }
     }
     if (typeof st.kill_switch_engaged === "boolean") syncSbKillSwitchUi(st.kill_switch_engaged);
+    if (st.macro_recording && typeof st.macro_recording === "object") {
+      const wantRec = Boolean(st.macro_recording.active);
+      if (wantRec !== macroRecording) {
+        macroRecording = wantRec;
+        const mBtn = document.getElementById("sb-macro");
+        if (mBtn) {
+          mBtn.textContent = macroRecording ? "Stop Macro" : "Rec Macro";
+          if (mBtn.classList && mBtn.classList.toggle) mBtn.classList.toggle("danger", macroRecording);
+          if (typeof mBtn.setAttribute === "function") mBtn.setAttribute("aria-pressed", macroRecording ? "true" : "false");
+        }
+      }
+    }
     const badge = document.getElementById("sb-badge");
     if (st.ok === false && st.error) {
       if (badge) {
@@ -348,7 +360,15 @@ async function sbRun(action, params) {
     ) {
       finalParams.tab_id = sbTargetTabId;
     }
-    return await browser.runtime.sendMessage({ type: "hagibis_ui_run_action", action, params: finalParams });
+    const res = await browser.runtime.sendMessage({ type: "hagibis_ui_run_action", action, params: finalParams });
+    if (res && res.error === "tab_not_found" && sbTargetTabId !== null) {
+      sbTargetTabId = null;
+      const tSel = document.getElementById("sb-target-tab");
+      if (tSel) tSel.value = "";
+      showSbToast("Target tab closed — reset to Auto.", "err");
+      refreshSbTargetTabs().catch(() => {});
+    }
+    return res;
   } catch (err) {
     return { ok: false, error: String(err && err.message ? err.message : err) };
   }
@@ -388,12 +408,17 @@ document.getElementById("sb-macro").addEventListener("click", async () => {
     document.getElementById("sb-output").textContent = JSON.stringify(res, null, 2);
   } else {
     const res = await sbRun("macro_stop");
-    macroRecording = false;
-    btn.textContent = "Rec Macro";
-    btn.classList.remove("danger");
-    if (typeof btn.setAttribute === "function") btn.setAttribute("aria-pressed", "false");
-    const steps = (res && res.result && Array.isArray(res.result.steps)) ? res.result.steps : (res && Array.isArray(res.steps) ? res.steps : null);
-    if (steps) lastSbMacroSteps = steps;
+    if (res && res.ok) {
+      macroRecording = false;
+      btn.textContent = "Rec Macro";
+      btn.classList.remove("danger");
+      if (typeof btn.setAttribute === "function") btn.setAttribute("aria-pressed", "false");
+      const steps = (res.result && Array.isArray(res.result.steps)) ? res.result.steps : (Array.isArray(res.steps) ? res.steps : null);
+      if (steps) lastSbMacroSteps = steps;
+      showSbToast(`Macro stopped (${lastSbMacroSteps.length} steps).`, "ok");
+    } else {
+      showSbToast("Could not stop macro.", "err");
+    }
     document.getElementById("sb-output").textContent = JSON.stringify(res, null, 2).slice(0, 5000);
   }
 });
@@ -442,7 +467,15 @@ document.getElementById("sb-model-load").addEventListener("click", async () => {
   const active = res.data.active_model || res.data.current_model || "";
   if (badge) badge.textContent = active ? String(active).slice(0, 20) : "--";
   sel.textContent = "";
-  (res.data.models || []).forEach((m) => {
+  const models = Array.isArray(res.data.models) ? res.data.models : [];
+  if (!models.length) {
+    const emptyOpt = document.createElement("option");
+    emptyOpt.value = "";
+    emptyOpt.textContent = "No models available";
+    sel.appendChild(emptyOpt);
+    return;
+  }
+  models.forEach((m) => {
     const id = typeof m === "string" ? m : (m.id || m.model || "");
     const opt = document.createElement("option");
     opt.value = id;
@@ -461,7 +494,14 @@ document.getElementById("sb-model-use").addEventListener("click", async () => {
     provider: opt && opt.dataset && opt.dataset.provider ? opt.dataset.provider : undefined,
   });
   document.getElementById("sb-output").textContent = JSON.stringify(res, null, 2);
-  if (res && res.ok) document.getElementById("sb-model-badge").textContent = sel.value.slice(0, 20);
+  if (res && res.ok) {
+    const badge = document.getElementById("sb-model-badge");
+    if (badge) {
+      badge.className = "badge";
+      badge.textContent = sel.value.slice(0, 20);
+    }
+    showSbToast(`Model: ${sel.value.slice(0, 20)}`, "ok");
+  }
 });
 function appendSbInlineFormatted(parent, text) {
   const s = String(text || "");
@@ -838,12 +878,21 @@ async function submitSbPrompt(promptText) {
     const fbLabel = res.fallback_reason === "timeout_switched_to_fast_model" ? " (fast fallback)" : "";
     const tpsLabel = res.tok_per_sec ? ` • ${res.tok_per_sec} t/s` : "";
     appendSbAiBubble("assistant", answer, `${(res.mode || "ai").toUpperCase()}${res.model ? ` • ${res.model}` : ""}${fbLabel}${res.partial ? " • partial" : ""}${contLabel}${tpsLabel}`);
+    if (res.model) {
+      const badge = document.getElementById("sb-model-badge");
+      if (badge) badge.textContent = String(res.model).slice(0, 20);
+    }
   } else {
     lastSbAiErrorTs = Date.now() + 500;
+    const isCancelled = Boolean(res && res.cancelled);
     const metaLabel = (res && res.timed_out)
       ? "AI TIMED OUT"
-      : ((res && res.cancelled) ? "AI CANCELLED" : "AI ERROR");
-    appendSbAiBubble("error", `${(res && res.error) || "request_failed"}${res && res.hint ? `\n${res.hint}` : ""}`, metaLabel);
+      : (isCancelled ? "AI CANCELLED" : "AI ERROR");
+    appendSbAiBubble(
+      "error",
+      isCancelled ? "Request cancelled." : `${(res && res.error) || "request_failed"}${res && res.hint ? `\n${res.hint}` : ""}`,
+      metaLabel
+    );
   }
 }
 
@@ -859,7 +908,7 @@ document.getElementById("sb-prompt").addEventListener("keydown", (ev) => {
 document.getElementById("sb-ai-cancel").addEventListener("click", async () => {
   const res = await sbRun("ask_hagibis_cancel");
   document.getElementById("sb-output").textContent = JSON.stringify(res, null, 2);
-  if (!sbLocalAiInFlight) {
+  if (!sbLocalAiInFlight && res && res.ok) {
     if (sbLiveStreamBubble && sbLiveStreamBubble.parentNode) sbLiveStreamBubble.parentNode.removeChild(sbLiveStreamBubble);
     sbLiveStreamBubble = null;
     sbLiveStreamBody = null;
@@ -870,7 +919,10 @@ document.getElementById("sb-ai-cancel").addEventListener("click", async () => {
 });
 document.getElementById("sb-ai-clear").addEventListener("click", async () => {
   if (!armSbConfirm(document.getElementById("sb-ai-clear"), "Confirm Clear?")) return;
-  await sbRun("ai_chat_clear");
+  if (sbLocalAiInFlight || sbRemoteAiActive) await sbRun("ask_hagibis_cancel");
+  lastSbAnswer = "";
+  const res = await sbRun("ai_chat_clear");
+  if (res && typeof res.ai_history_version === "number") lastSbAiHistoryVersion = res.ai_history_version;
   renderSbAiLog([]);
   showSbToast("Chat cleared.", "ok");
 });
@@ -912,7 +964,15 @@ sbRun("ide_models").then((res) => {
   if (badge) badge.textContent = active ? String(active).slice(0, 20) : "--";
   if (!sel) return;
   sel.textContent = "";
-  (res.data.models || []).forEach((m) => {
+  const models = Array.isArray(res.data.models) ? res.data.models : [];
+  if (!models.length) {
+    const emptyOpt = document.createElement("option");
+    emptyOpt.value = "";
+    emptyOpt.textContent = "No models available";
+    sel.appendChild(emptyOpt);
+    return;
+  }
+  models.forEach((m) => {
     const id = typeof m === "string" ? m : (m.id || m.model || "");
     const opt = document.createElement("option");
     opt.value = id;
@@ -930,21 +990,47 @@ function sbOn(id, ev, fn) {
 }
 
 sbOn("sb-model-warm", "click", async () => {
-  const sel = document.getElementById("sb-model-select");
-  const model = sel && sel.value ? sel.value : undefined;
-  const res = await sbRun("ollama_warm_model", { model });
-  document.getElementById("sb-output").textContent = JSON.stringify(res, null, 2);
-  const badge = document.getElementById("sb-model-badge");
-  if (res && res.ok && badge) badge.className = "badge warm";
+  const btn = document.getElementById("sb-model-warm");
+  if (btn && btn.disabled) return;
+  const orig = btn ? btn.textContent : "Warm";
+  if (btn) { btn.disabled = true; btn.textContent = "Warming..."; }
+  try {
+    const sel = document.getElementById("sb-model-select");
+    const model = sel && sel.value ? sel.value : undefined;
+    const res = await sbRun("ollama_warm_model", { model });
+    document.getElementById("sb-output").textContent = JSON.stringify(res, null, 2);
+    const badge = document.getElementById("sb-model-badge");
+    if (res && res.ok && badge) {
+      badge.className = "badge warm";
+      showSbToast("Model warmed.", "ok");
+    } else {
+      showSbToast("Warm failed.", "err");
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
 });
 sbOn("sb-undo-page", "click", async () => {
-  document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("undo_page_changes"), null, 2);
+  const res = await sbRun("undo_page_changes");
+  document.getElementById("sb-output").textContent = JSON.stringify(res, null, 2);
+  showSbToast(res && res.ok ? "Page edits undone." : "Undo failed.", res && res.ok ? "ok" : "err");
 });
 sbOn("sb-export-bug-report", "click", async () => {
   const res = await sbRun("export_bug_report");
   if (res && res.ok && res.report_md) {
-    try { if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(res.report_md); } catch (_) {}
     document.getElementById("sb-output").textContent = res.report_md;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(res.report_md);
+        showSbToast("Bug report copied!", "ok");
+      } else {
+        showSbToast("Report ready in Console Output.", "ok");
+      }
+    } catch (_) {
+      showSbToast("Report ready — copy from Console Output.", "ok");
+    }
+  } else {
+    showSbToast("Bug report export failed.", "err");
   }
 });
 
@@ -1038,6 +1124,11 @@ function computeAutoArrangement(width, mode) {
   return "balanced";
 }
 
+function getSbLayoutStorageKey() {
+  const s = detectSbSurface();
+  return s === "sidebar" ? SB_LAYOUT_STORAGE_KEY : `${SB_LAYOUT_STORAGE_KEY}_${s}`;
+}
+
 function loadSidebarLayout() {
   const base = {
     ...SB_LAYOUT_DEFAULTS,
@@ -1049,7 +1140,7 @@ function loadSidebarLayout() {
   };
   try {
     if (typeof localStorage !== "undefined" && localStorage && typeof localStorage.getItem === "function") {
-      const raw = localStorage.getItem(SB_LAYOUT_STORAGE_KEY);
+      const raw = localStorage.getItem(getSbLayoutStorageKey());
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === "object") {
@@ -1075,7 +1166,7 @@ function loadSidebarLayout() {
 function saveSidebarLayout(state) {
   try {
     if (typeof localStorage !== "undefined" && localStorage && typeof localStorage.setItem === "function") {
-      localStorage.setItem(SB_LAYOUT_STORAGE_KEY, JSON.stringify(state));
+      localStorage.setItem(getSbLayoutStorageKey(), JSON.stringify(state));
     }
   } catch (_) {}
 }
@@ -1252,6 +1343,7 @@ function attachHorizontalSplitter(id, stateKey, min, max, defaultVal) {
       try { el.setPointerCapture(ev.pointerId); } catch (_) {}
     }
     const onMove = (mEv) => {
+      if (ev.pointerId !== undefined && mEv.pointerId !== undefined && mEv.pointerId !== ev.pointerId) return;
       sbLayoutState[stateKey] = clampBoundary(startVal + (Number(mEv.clientY || 0) - startY), min, max, defaultVal);
       applySidebarLayout(sbLayoutState);
     };
@@ -1312,8 +1404,10 @@ function attachVerticalSplitter(id) {
       try { el.setPointerCapture(ev.pointerId); } catch (_) {}
     }
     const onMove = (mEv) => {
+      if (ev.pointerId !== undefined && mEv.pointerId !== undefined && mEv.pointerId !== ev.pointerId) return;
       const deltaPct = ((Number(mEv.clientX || 0) - startX) / totalW) * 100;
-      sbLayoutState.leftColPct = clampBoundary(startPct + deltaPct, 28, 72, 54);
+      const maxPct = Math.max(28, Math.min(72, Math.floor(((totalW - 240) / totalW) * 100)));
+      sbLayoutState.leftColPct = clampBoundary(startPct + deltaPct, 28, maxPct, 54);
       applySidebarLayout(sbLayoutState);
     };
     const onUp = () => {
@@ -1433,18 +1527,20 @@ function initSidebarLayout() {
     document.addEventListener("keydown", (ev) => {
       if (ev.key !== "Escape") return;
       if (sbAiInFlight) {
-        sbRun("ask_hagibis_cancel").catch(() => {});
-        if (!sbLocalAiInFlight) {
-          if (sbLiveStreamBubble && sbLiveStreamBubble.parentNode) sbLiveStreamBubble.parentNode.removeChild(sbLiveStreamBubble);
-          sbLiveStreamBubble = null;
-          sbLiveStreamBody = null;
-          sbRemoteAiActive = false;
-          refreshSbAiBusyUi();
-          showSbToast("AI request stopped.");
-        } else {
-          showSbToast("Cancelling AI request…");
-        }
+        ev.preventDefault();
+        sbRun("ask_hagibis_cancel").then((res) => {
+          if (!sbLocalAiInFlight && res && res.ok) {
+            if (sbLiveStreamBubble && sbLiveStreamBubble.parentNode) sbLiveStreamBubble.parentNode.removeChild(sbLiveStreamBubble);
+            sbLiveStreamBubble = null;
+            sbLiveStreamBody = null;
+            sbRemoteAiActive = false;
+            refreshSbAiBusyUi();
+            showSbToast("AI request stopped.");
+          }
+        }).catch(() => {});
+        showSbToast("Cancelling AI request…");
       } else if (sbLayoutState.focusedPane) {
+        ev.preventDefault();
         sbLayoutState.focusedPane = "";
         saveSidebarLayout(sbLayoutState);
         applySidebarLayout(sbLayoutState);
@@ -1460,7 +1556,18 @@ function initSidebarLayout() {
   }
   if (typeof ResizeObserver === "function" && typeof document !== "undefined" && document.body) {
     try {
-      const ro = new ResizeObserver(() => applySidebarLayout(sbLayoutState));
+      let roRaf = null;
+      const ro = new ResizeObserver(() => {
+        if (typeof requestAnimationFrame === "function") {
+          if (roRaf !== null) return;
+          roRaf = requestAnimationFrame(() => {
+            roRaf = null;
+            applySidebarLayout(sbLayoutState);
+          });
+        } else {
+          applySidebarLayout(sbLayoutState);
+        }
+      });
       ro.observe(document.body);
     } catch (_) {}
   }
@@ -1479,14 +1586,21 @@ function formatSbMacroExport(steps, fmt) {
   if (fmt === "playwright") {
     const body = list.map((s) => {
       const sel = JSON.stringify(String(s.selector || ""));
-      if (s.kind === "click") return `  await page.locator(${sel}).click();`;
-      if (s.kind === "input" || s.kind === "change") return s.redacted ? `  // redacted ${sel}` : `  await page.locator(${sel}).fill(${JSON.stringify(String(s.value || ""))});`;
-      return `  // step: ${s.kind} ${sel}`;
+      const kind = String(s.kind || s.type || "").toLowerCase();
+      if (kind === "click") return `  await page.locator(${sel}).click();`;
+      if (kind === "input" || kind === "change") return s.redacted ? `  // redacted ${sel}` : `  await page.locator(${sel}).fill(${JSON.stringify(String(s.value || ""))});`;
+      if (kind === "submit") return `  await page.locator(${sel}).press('Enter');`;
+      return `  // step: ${kind} ${sel}`;
     }).join("\n");
     return `import { test } from '@playwright/test';\n\ntest('hagibis macro', async ({ page }) => {\n${body}\n});\n`;
   }
   if (fmt === "python_unittest") {
-    return `import json, time, unittest\nfrom bridge.ipc_bus import LocalIpcBus\n\nclass TestHagibisMacro(unittest.TestCase):\n    def test_flow(self):\n        steps = json.loads(${JSON.stringify(JSON.stringify(list))})\n        self.assertEqual(len(steps), ${list.length})\n`;
+    const stepItems = JSON.stringify(list.map((s) => ({
+      kind: String(s.kind || s.type || "click"),
+      selector: String(s.selector || ""),
+      text: s.redacted ? "" : String(s.value || ""),
+    })), null, 8);
+    return `import json, time, unittest\nfrom bridge.ipc_bus import LocalIpcBus\n\nclass TestHagibisMacro(unittest.TestCase):\n    def test_flow(self):\n        steps = json.loads(${JSON.stringify(stepItems)})\n        bus = LocalIpcBus(ws_port=0)\n        bus.start_in_background()\n        try:\n            for i, step in enumerate(steps):\n                bus.publish_threadsafe("firefox.cmd.dispatch_synthetic_event", {"request_id": f"macro-{i}", "kind": step["kind"], "selector": step["selector"], "text": step["text"]}, source="unittest")\n                time.sleep(0.15)\n            self.assertEqual(len(steps), ${list.length})\n        finally:\n            bus.stop_background()\n`;
   }
   if (fmt === "hgb_cli") {
     return list.map((s) => {
@@ -1625,7 +1739,10 @@ async function refreshSbFailedRequests() {
     mockBtn.type = "button"; mockBtn.className = "ai-code-btn"; mockBtn.textContent = "Mock 200";
     mockBtn.addEventListener("click", async () => {
       let pat = f.url;
-      try { pat = new URL(f.url).pathname; } catch (_) {}
+      try {
+        const pn = new URL(f.url).pathname;
+        pat = (pn && pn !== "/") ? pn : f.url;
+      } catch (_) {}
       document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("set_network_mock", { mock: { url_pattern: pat, status: 200, headers: { "Content-Type": "application/json" }, body: '{"ok":true,"mocked":true}' } }), null, 2);
     });
     acts.appendChild(curlBtn); acts.appendChild(mockBtn);
@@ -1655,26 +1772,48 @@ sbOn("sb-vp-tablet", "click", async () => { document.getElementById("sb-output")
 sbOn("sb-vp-desktop", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("viewport_preset", { preset: "desktop" }), null, 2); });
 sbOn("sb-ports-scan", "click", async () => {
   const bar = document.getElementById("sb-ports-bar");
-  const res = await sbRun("scan_dev_servers");
-  if (!bar) return;
-  bar.textContent = "";
-  (res && Array.isArray(res.servers) ? res.servers : []).forEach((s) => {
-    const chip = document.createElement("button");
-    chip.type = "button";
-    chip.className = s.up ? "port-chip up" : "port-chip";
-    chip.textContent = `:${s.port}${s.up ? " UP" : ""}`;
-    chip.addEventListener("click", () => { if (browser && browser.tabs && browser.tabs.create && /^http:\/\/127\.0\.0\.1:\d+$/.test(String(s.url || ""))) browser.tabs.create({ url: s.url }); });
-    bar.appendChild(chip);
-  });
+  const btn = document.getElementById("sb-ports-scan");
+  if (bar) bar.textContent = "Scanning loopback ports...";
+  if (btn) btn.disabled = true;
+  try {
+    const res = await sbRun("scan_dev_servers");
+    if (!bar) return;
+    bar.textContent = "";
+    const servers = res && Array.isArray(res.servers) ? res.servers : [];
+    if (!servers.length) {
+      bar.textContent = "No dev servers detected.";
+      return;
+    }
+    servers.forEach((s) => {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = s.up ? "port-chip up" : "port-chip";
+      chip.textContent = `:${s.port}${s.up ? " UP" : ""}`;
+      chip.addEventListener("click", () => {
+        if (browser && browser.tabs && browser.tabs.create && isSbLoopbackUrl(s.url, true)) {
+          browser.tabs.create({ url: s.url });
+        }
+      });
+      bar.appendChild(chip);
+    });
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 });
 
 sbOn("sb-snap-save", "click", async () => {
   const name = ((document.getElementById("sb-snap-name") || {}).value || "").trim();
-  document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("dev_snapshot_save", { name }), null, 2);
+  if (!name) { showSbToast("Enter snapshot name.", "err"); return; }
+  const res = await sbRun("dev_snapshot_save", { name });
+  document.getElementById("sb-output").textContent = JSON.stringify(res, null, 2);
+  showSbToast(res && res.ok ? `Saved "${name}".` : "Snapshot save failed.", res && res.ok ? "ok" : "err");
 });
 sbOn("sb-snap-load", "click", async () => {
   const name = ((document.getElementById("sb-snap-name") || {}).value || "").trim();
-  document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("dev_snapshot_load", { name }), null, 2);
+  if (!name) { showSbToast("Enter snapshot name.", "err"); return; }
+  const res = await sbRun("dev_snapshot_load", { name });
+  document.getElementById("sb-output").textContent = JSON.stringify(res, null, 2);
+  showSbToast(res && res.ok ? `Loaded "${name}".` : "Snapshot load failed.", res && res.ok ? "ok" : "err");
 });
 sbOn("sb-snap-del", "click", async () => {
   const name = ((document.getElementById("sb-snap-name") || {}).value || "").trim();
@@ -1686,13 +1825,20 @@ sbOn("sb-snap-list", "click", async () => {
   document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("dev_snapshot_list"), null, 2);
 });
 
-sbOn("sb-proc-tree-btn", "click", async () => {
+async function refreshSbProcTree() {
   const list = document.getElementById("sb-proc-list");
   const res = await sbRun("firefox_proc_list");
   const data = (res && res.result) || res;
   const procs = data && Array.isArray(data.processes) ? data.processes : [];
   if (!list) return;
   list.textContent = "";
+  if (!procs.length) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.textContent = res && res.ok === false ? `Proc error: ${res.error || "offline"}` : "No processes returned.";
+    list.appendChild(empty);
+    return;
+  }
   procs.slice(0, 12).forEach((pr) => {
     const row = document.createElement("div");
     row.className = "tab-item";
@@ -1712,12 +1858,14 @@ sbOn("sb-proc-tree-btn", "click", async () => {
       if (!pr.safe_to_terminate) return;
       if (!armSbConfirm(killBtn, "Confirm?")) return;
       document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("firefox_proc_terminate", { pid: pr.pid }), null, 2);
+      refreshSbProcTree().catch(() => {});
     });
     acts.appendChild(niceBtn); acts.appendChild(killBtn);
     row.appendChild(lbl); row.appendChild(acts);
     list.appendChild(row);
   });
-});
+}
+sbOn("sb-proc-tree-btn", "click", refreshSbProcTree);
 sbOn("sb-mem-pressure-btn", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("firefox_mem_pressure"), null, 2); });
 sbOn("sb-addon-list-btn", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("addon_list"), null, 2).slice(0, 4000); });
 sbOn("sb-privacy-btn", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("privacy_get"), null, 2); });
@@ -1726,15 +1874,19 @@ sbOn("sb-tab-pin", "click", async () => {
   const tl = await sbRun("tab_list", {});
   const cur = (tl && Array.isArray(tl.tabs)) ? tl.tabs.find((t) => sbTargetTabId !== null ? t.id === sbTargetTabId : t.active) : null;
   const nextPin = !(cur && cur.pinned);
-  document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("tab_pin", { pinned: nextPin }), null, 2);
-  showSbToast(nextPin ? "Tab pinned." : "Tab unpinned.", "ok");
+  const res = await sbRun("tab_pin", { pinned: nextPin });
+  document.getElementById("sb-output").textContent = JSON.stringify(res, null, 2);
+  if (res && res.ok) showSbToast(nextPin ? "Tab pinned." : "Tab unpinned.", "ok");
+  else showSbToast("Pin failed.", "err");
 });
 sbOn("sb-tab-mute", "click", async () => {
   const tl = await sbRun("tab_list", {});
   const cur = (tl && Array.isArray(tl.tabs)) ? tl.tabs.find((t) => sbTargetTabId !== null ? t.id === sbTargetTabId : t.active) : null;
   const nextMute = !(cur && cur.mutedInfo && cur.mutedInfo.muted);
-  document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("tab_mute", { muted: nextMute }), null, 2);
-  showSbToast(nextMute ? "Tab muted." : "Tab unmuted.", "ok");
+  const res = await sbRun("tab_mute", { muted: nextMute });
+  document.getElementById("sb-output").textContent = JSON.stringify(res, null, 2);
+  if (res && res.ok) showSbToast(nextMute ? "Tab muted." : "Tab unmuted.", "ok");
+  else showSbToast("Mute failed.", "err");
 });
 sbOn("sb-tab-dup", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("tab_duplicate"), null, 2); });
 sbOn("sb-tab-pdf", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("tab_save_pdf"), null, 2); });
@@ -1754,7 +1906,7 @@ sbOn("sb-ide-rca-btn", "click", async () => { document.getElementById("sb-output
 sbOn("sb-ide-tests-btn", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("ide_run_tests"), null, 2).slice(0, 4000); });
 sbOn("sb-ide-cp-btn", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("ide_checkpoints", { op: "list" }), null, 2).slice(0, 4000); });
 sbOn("sb-inbox-btn", "click", async () => { document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("browser_inbox_list"), null, 2).slice(0, 4000); });
-sbOn("sb-hitl-refresh", "click", async () => {
+async function refreshSbHitl() {
   const res = await sbRun("ide_hitl_pending");
   const pending = res && res.ide_hitl && Array.isArray(res.ide_hitl.pending) ? res.ide_hitl.pending : [];
   lastSbHitlId = (pending[0] && pending[0].id) ? String(pending[0].id) : "";
@@ -1763,15 +1915,52 @@ sbOn("sb-hitl-refresh", "click", async () => {
   if (aBtn) aBtn.disabled = !lastSbHitlId;
   if (dBtn) dBtn.disabled = !lastSbHitlId;
   document.getElementById("sb-output").textContent = JSON.stringify(res, null, 2).slice(0, 4000);
-});
+}
+sbOn("sb-hitl-refresh", "click", refreshSbHitl);
 sbOn("sb-hitl-approve", "click", async () => {
   if (!lastSbHitlId) { showSbToast("No pending HITL request.", "err"); return; }
-  document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("ide_hitl_decide", { id: lastSbHitlId, decision: "approve" }), null, 2);
+  const aBtn = document.getElementById("sb-hitl-approve");
+  const dBtn = document.getElementById("sb-hitl-deny");
+  if (!armSbConfirm(aBtn, "Confirm Approve?")) return;
+  if (aBtn) aBtn.disabled = true;
+  if (dBtn) dBtn.disabled = true;
+  try {
+    const res = await sbRun("ide_hitl_decide", { id: lastSbHitlId, decision: "approve" });
+    document.getElementById("sb-output").textContent = JSON.stringify(res, null, 2);
+    showSbToast(res && res.ok ? "HITL approved." : "HITL approve failed.", res && res.ok ? "ok" : "err");
+  } finally {
+    lastSbHitlId = "";
+    refreshSbHitl().catch(() => {});
+  }
 });
 sbOn("sb-hitl-deny", "click", async () => {
   if (!lastSbHitlId) { showSbToast("No pending HITL request.", "err"); return; }
-  document.getElementById("sb-output").textContent = JSON.stringify(await sbRun("ide_hitl_decide", { id: lastSbHitlId, decision: "deny" }), null, 2);
+  const aBtn = document.getElementById("sb-hitl-approve");
+  const dBtn = document.getElementById("sb-hitl-deny");
+  if (!armSbConfirm(dBtn, "Confirm Deny?")) return;
+  if (aBtn) aBtn.disabled = true;
+  if (dBtn) dBtn.disabled = true;
+  try {
+    const res = await sbRun("ide_hitl_decide", { id: lastSbHitlId, decision: "deny" });
+    document.getElementById("sb-output").textContent = JSON.stringify(res, null, 2);
+    showSbToast(res && res.ok ? "HITL denied." : "HITL deny failed.", res && res.ok ? "ok" : "err");
+  } finally {
+    lastSbHitlId = "";
+    refreshSbHitl().catch(() => {});
+  }
 });
+
+// Hydrate Kill-Switch state silently on sidebar init
+sbRun("ide_status").then((res) => {
+  const engaged = res && res.ok
+    ? (typeof res.kill_switch_engaged === "boolean"
+      ? res.kill_switch_engaged
+      : (res.data && res.data.alignment && typeof res.data.alignment.kill_switch_engaged === "boolean"
+        ? res.data.alignment.kill_switch_engaged
+        : (res.data && typeof res.data.kill_switch_engaged === "boolean" ? res.data.kill_switch_engaged : null)))
+    : null;
+  if (engaged !== null) syncSbKillSwitchUi(engaged);
+}).catch(() => {});
 
 if (typeof browser !== "undefined" && browser.runtime && typeof browser.runtime.connect === "function") {
   try {
@@ -1781,13 +1970,46 @@ if (typeof browser !== "undefined" && browser.runtime && typeof browser.runtime.
         if (!ev || typeof ev !== "object") return;
         if (ev.type === "picked_element") renderSbPickedChip(ev.element);
         if (ev.type === "snapshot" && ev.last_picked_element) renderSbPickedChip(ev.last_picked_element);
-        if (ev.type === "ram_pressure" && ev.pressure && ev.pressure.advice && ev.pressure.advice !== "ok") {
-          const out = document.getElementById("sb-output");
-          if (out) out.textContent = `RAM Watchdog: ${JSON.stringify(ev.pressure)}`;
+        if (ev.type === "kill_switch" && typeof ev.engaged === "boolean") syncSbKillSwitchUi(ev.engaged);
+        if (ev.type === "settings_updated" && ev.settings) {
+          if (ev.settings.aiBackend === "workspace_agent" || ev.settings.aiBackend === "ollama") {
+            const bEl = document.getElementById("sb-ai-backend");
+            if (bEl) bEl.value = ev.settings.aiBackend;
+          }
+          if (Array.isArray(ev.settings.promptSnippets)) {
+            const bar = document.getElementById("sb-custom-snippets");
+            if (bar) {
+              bar.textContent = "";
+              ev.settings.promptSnippets.forEach((sn) => {
+                if (!sn || !sn.name || !sn.prompt) return;
+                const b = document.createElement("button");
+                b.type = "button";
+                b.className = "btn preset-btn";
+                b.textContent = sn.name;
+                b.addEventListener("click", () => submitSbPrompt(sn.prompt));
+                bar.appendChild(b);
+              });
+            }
+          }
         }
-        if (ev.type === "ai_stream" && ev.stream && ev.stream.active && sbLocalAiInFlight && activeSbThinkingBody && ev.stream.text) {
-          activeSbHasStreamedText = true;
-          activeSbThinkingBody.textContent = `${ev.stream.text}\n\n... (streaming)`;
+        if (ev.type === "ram_pressure" && ev.pressure) {
+          const advice = String(ev.pressure.recommendation || ev.pressure.advice || "ok");
+          if (advice !== "ok") {
+            const out = document.getElementById("sb-output");
+            if (out) out.textContent = `RAM Watchdog: ${JSON.stringify(ev.pressure)}`;
+          }
+        }
+        if (ev.type === "ai_stream" && ev.stream && ev.stream.active) {
+          if (sbLocalAiInFlight && activeSbThinkingBody && ev.stream.text) {
+            activeSbHasStreamedText = true;
+            activeSbThinkingBody.textContent = `${ev.stream.text}\n\n... (streaming)`;
+          } else if (!sbLocalAiInFlight) {
+            sbRemoteAiActive = true;
+            refreshSbAiBusyUi();
+            if (sbLiveStreamBody && ev.stream.text) {
+              sbLiveStreamBody.textContent = `${ev.stream.text}\n\n... (streaming)`;
+            }
+          }
         }
         if (ev.type === "ai_stream" && ev.stream && !ev.stream.active && !sbLocalAiInFlight) {
           if (sbLiveStreamBubble && sbLiveStreamBubble.parentNode) sbLiveStreamBubble.parentNode.removeChild(sbLiveStreamBubble);

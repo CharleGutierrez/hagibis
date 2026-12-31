@@ -335,6 +335,7 @@ def inspect_memory_pressure(uid: Optional[int] = None, *, heavy_pss_mb: float = 
         "firefox_total_rss_mb": snap["total_rss_mb"],
         "heavy_processes": heavy,
         "recommendation": recommendation,
+        "advice": recommendation,
     }
 
 

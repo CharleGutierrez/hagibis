@@ -15,6 +15,13 @@ function setOptDirty(dirty) {
   optIsDirty = Boolean(dirty);
   const badge = document.getElementById("opt-dirty-badge");
   if (badge && badge.style) badge.style.display = optIsDirty ? "inline-block" : "none";
+  if (optIsDirty) {
+    const fb = document.getElementById("opt-feedback");
+    if (fb && fb.textContent === "Saved!") {
+      fb.textContent = "";
+      fb.className = "muted";
+    }
+  }
 }
 
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
@@ -124,7 +131,8 @@ async function loadOptions() {
 }
 
 document.getElementById("opt-rule-add").addEventListener("click", () => {
-  const host = document.getElementById("opt-rule-host").value.trim();
+  const rawHost = document.getElementById("opt-rule-host").value.trim();
+  const host = rawHost.toLowerCase().replace(/^https?:\/\//i, "").split(/[/?#:]/)[0];
   if (!host) {
     setOptFeedback("Enter a host pattern to add a rule.", "err");
     return;
@@ -207,20 +215,22 @@ document.getElementById("opt-save").addEventListener("click", async () => {
   const modelUrlEl = document.getElementById("opt-model-url");
   const modelUrl = (modelUrlEl ? modelUrlEl.value.trim() : "") || "http://127.0.0.1:11434";
   if (!isLoopbackOriginUrl(modelUrl)) {
-    document.getElementById("opt-feedback").textContent = "Model Switcher URL must be loopback http://127.0.0.1|localhost.";
+    setOptFeedback("Model Switcher URL must be loopback http://127.0.0.1|localhost.", "err");
     return;
   }
   const cockpitUrlEl = document.getElementById("opt-cockpit-url");
   const cockpitUrl = (cockpitUrlEl ? cockpitUrlEl.value.trim() : "") || "http://127.0.0.1:8998/cockpit";
   if (!isLoopbackHttpUrl(cockpitUrl)) {
-    document.getElementById("opt-feedback").textContent = "Cockpit URL must be loopback http://127.0.0.1|localhost.";
+    setOptFeedback("Cockpit URL must be loopback http://127.0.0.1|localhost.", "err");
     return;
   }
   const ideUrl = document.getElementById("opt-ide-url").value.trim() || "http://127.0.0.1:4173";
   if (!isLoopbackOriginUrl(ideUrl)) {
-    document.getElementById("opt-feedback").textContent = "IDE URL must be loopback http://127.0.0.1|localhost.";
+    setOptFeedback("IDE URL must be loopback http://127.0.0.1|localhost.", "err");
     return;
   }
+  const pendingRuleHost = (document.getElementById("opt-rule-host") || {}).value || "";
+  const pendingSnipName = (document.getElementById("opt-snippet-name") || {}).value || "";
   const settings = {
     modelUrl: modelUrl.replace(/\/+$/, ""),
     cockpitUrl,
@@ -254,7 +264,11 @@ document.getElementById("opt-save").addEventListener("click", async () => {
     const res = await browser.runtime.sendMessage({ type: "hagibis_ui_save_settings", settings });
     if (res && res.ok) {
       setOptDirty(false);
-      setOptFeedback("Saved!", "ok");
+      if (pendingRuleHost.trim() || pendingSnipName.trim()) {
+        setOptFeedback("Saved! (Note: un-added rule/snippet text was not added — click Add Rule / Add.)", "ok");
+      } else {
+        setOptFeedback("Saved!", "ok");
+      }
     } else {
       setOptFeedback("Save failed.", "err");
     }
@@ -263,56 +277,89 @@ document.getElementById("opt-save").addEventListener("click", async () => {
   }
 });
 
-document.getElementById("opt-test").addEventListener("click", async () => {
-  const modelUrlEl = document.getElementById("opt-model-url");
-  const typedModelUrl = ((modelUrlEl ? modelUrlEl.value.trim() : "") || "http://127.0.0.1:11434").replace(/\/+$/, "");
-  const cockpitUrlEl = document.getElementById("opt-cockpit-url");
-  const typedCockpitUrl = ((cockpitUrlEl ? cockpitUrlEl.value.trim() : "") || "http://127.0.0.1:8998/cockpit").replace(/\/+$/, "");
-  const typedUrl = document.getElementById("opt-ide-url").value.trim().replace(/\/+$/, "") || "http://127.0.0.1:4173";
-  const typedToken = document.getElementById("opt-ide-token").value.trim();
-  let nativePing;
+async function optFetchProbe(url, opts) {
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 5000) : null;
   try {
-    nativePing = await browser.runtime.sendMessage({ type: "hagibis_ui_ping" });
-  } catch (err) {
-    nativePing = { ok: false, error: String((err && err.message) || err) };
+    const o = opts && typeof opts === "object" ? { ...opts } : {};
+    if (ctrl) o.signal = ctrl.signal;
+    return await fetch(url, o);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
   }
-  let modelCheck = { ok: false, skipped: true };
-  if (isLoopbackOriginUrl(typedModelUrl)) {
+}
+
+document.getElementById("opt-test").addEventListener("click", async () => {
+  const testBtn = document.getElementById("opt-test");
+  const diagEl = document.getElementById("opt-diag");
+  if (testBtn && testBtn.disabled) return;
+  const origLabel = testBtn ? testBtn.textContent : "Test Native Connection";
+  if (testBtn) { testBtn.disabled = true; testBtn.textContent = "Testing..."; }
+  if (diagEl) diagEl.textContent = "Probing Native Host, Model, Cockpit, and Web IDE...";
+  try {
+    const modelUrlEl = document.getElementById("opt-model-url");
+    const typedModelUrl = ((modelUrlEl ? modelUrlEl.value.trim() : "") || "http://127.0.0.1:11434").replace(/\/+$/, "");
+    const cockpitUrlEl = document.getElementById("opt-cockpit-url");
+    const typedCockpitUrl = ((cockpitUrlEl ? cockpitUrlEl.value.trim() : "") || "http://127.0.0.1:8998/cockpit").replace(/\/+$/, "");
+    const typedUrl = document.getElementById("opt-ide-url").value.trim().replace(/\/+$/, "") || "http://127.0.0.1:4173";
+    const typedToken = document.getElementById("opt-ide-token").value.trim();
+    let nativePing;
     try {
-      const probePath = /:11434$/i.test(typedModelUrl) ? "/api/tags" : "/api/models";
-      const resp = await fetch(`${typedModelUrl}${probePath}`, { method: "GET" });
-      modelCheck = { ok: resp.ok, status: resp.status, url: typedModelUrl };
+      nativePing = await browser.runtime.sendMessage({ type: "hagibis_ui_ping" });
     } catch (err) {
-      modelCheck = { ok: false, error: String(err && err.message ? err.message : err) };
+      nativePing = { ok: false, error: String((err && err.message) || err) };
     }
-  }
-  let cockpitCheck = { ok: false, skipped: true };
-  if (isLoopbackHttpUrl(typedCockpitUrl)) {
-    try {
-      const resp = await fetch(typedCockpitUrl, { method: "GET" });
-      cockpitCheck = { ok: resp.ok, status: resp.status, url: typedCockpitUrl };
-    } catch (err) {
-      cockpitCheck = { ok: false, error: String(err && err.message ? err.message : err) };
+    const badge = document.getElementById("opt-badge");
+    if (badge) {
+      badge.textContent = nativePing && nativePing.ok ? "CONNECTED" : "OFFLINE";
+      badge.className = nativePing && nativePing.ok ? "badge ok" : "badge err";
     }
-  }
-  let ideCheck = { ok: false, skipped: true };
-  if (isLoopbackOriginUrl(typedUrl)) {
-    try {
-      const headers = typedToken ? { Authorization: `Bearer ${typedToken}` } : {};
-      const resp = await fetch(`${typedUrl}/api/models`, { method: "GET", headers });
-      ideCheck = { ok: resp.ok, status: resp.status, url: typedUrl };
-    } catch (err) {
-      ideCheck = { ok: false, error: String(err && err.message ? err.message : err) };
+    let modelCheck = { ok: false, skipped: true };
+    if (isLoopbackOriginUrl(typedModelUrl)) {
+      try {
+        const probePath = /:11434$/i.test(typedModelUrl) ? "/api/tags" : "/api/models";
+        const resp = await optFetchProbe(`${typedModelUrl}${probePath}`, { method: "GET" });
+        modelCheck = { ok: resp.ok, status: resp.status, url: typedModelUrl };
+      } catch (err) {
+        modelCheck = { ok: false, error: String(err && err.message ? err.message : err) };
+      }
     }
-  } else {
-    ideCheck = { ok: false, error: "ide_url_must_be_loopback" };
+    let cockpitCheck = { ok: false, skipped: true };
+    if (isLoopbackHttpUrl(typedCockpitUrl)) {
+      try {
+        let resp = await optFetchProbe(typedCockpitUrl, { method: "GET" });
+        if (resp.status === 404) {
+          const origin = new URL(typedCockpitUrl).origin;
+          resp = await optFetchProbe(`${origin}/api/health`, { method: "GET" });
+        }
+        cockpitCheck = { ok: resp.ok, status: resp.status, url: typedCockpitUrl };
+      } catch (err) {
+        cockpitCheck = { ok: false, error: String(err && err.message ? err.message : err) };
+      }
+    }
+    let ideCheck = { ok: false, skipped: true };
+    if (isLoopbackOriginUrl(typedUrl)) {
+      try {
+        const headers = typedToken ? { Authorization: `Bearer ${typedToken}` } : {};
+        const resp = await optFetchProbe(`${typedUrl}/api/models`, { method: "GET", headers });
+        ideCheck = { ok: resp.ok, status: resp.status, url: typedUrl };
+      } catch (err) {
+        ideCheck = { ok: false, error: String(err && err.message ? err.message : err) };
+      }
+    } else {
+      ideCheck = { ok: false, error: "ide_url_must_be_loopback" };
+    }
+    if (diagEl) {
+      diagEl.textContent = JSON.stringify({
+        native_ping: nativePing,
+        model_probe: modelCheck,
+        cockpit_probe: cockpitCheck,
+        ide_probe: ideCheck,
+      }, null, 2);
+    }
+  } finally {
+    if (testBtn) { testBtn.disabled = false; testBtn.textContent = origLabel; }
   }
-  document.getElementById("opt-diag").textContent = JSON.stringify({
-    native_ping: nativePing,
-    model_probe: modelCheck,
-    cockpit_probe: cockpitCheck,
-    ide_probe: ideCheck,
-  }, null, 2);
 });
 
 loadOptions();

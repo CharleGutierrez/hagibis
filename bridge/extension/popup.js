@@ -533,15 +533,20 @@ async function submitAiPrompt(promptText) {
     }
   } else {
     lastRenderedAiErrorTs = Date.now() + 500;
+    const isCancelled = Boolean(res && res.cancelled);
     const metaLabel = (res && res.timed_out)
       ? "AI TIMED OUT"
-      : ((res && res.cancelled) ? "AI CANCELLED" : "AI ERROR");
-    const detail = (res && res.error) || "request_failed";
-    const hint = (res && res.hint) ? `\n${res.hint}` : "";
-    const attemptsStr = res && Array.isArray(res.attempts) && res.attempts.length
-      ? `\n${res.attempts.map((a) => `${a.backend}: ${a.status || 0} ${a.error || "ok"} (${a.duration_ms || 0}ms)`).join("\n")}`
-      : "";
-    appendAiBubble("error", `${detail}${hint}${attemptsStr}`, metaLabel);
+      : (isCancelled ? "AI CANCELLED" : "AI ERROR");
+    if (isCancelled) {
+      appendAiBubble("error", "Request cancelled.", metaLabel);
+    } else {
+      const detail = (res && res.error) || "request_failed";
+      const hint = (res && res.hint) ? `\n${res.hint}` : "";
+      const attemptsStr = res && Array.isArray(res.attempts) && res.attempts.length
+        ? `\n${res.attempts.map((a) => `${a.backend}: ${a.status || 0} ${a.error || "ok"} (${a.duration_ms || 0}ms)`).join("\n")}`
+        : "";
+      appendAiBubble("error", `${detail}${hint}${attemptsStr}`, metaLabel);
+    }
   }
 }
 
@@ -612,15 +617,25 @@ async function animateAllStages() {
   if (animRunning) return;
   animRunning = true;
   animCancel = false;
+  const runBtn = document.getElementById("btn-anim-run");
+  const stopBtn = document.getElementById("btn-anim-stop");
+  if (runBtn) runBtn.disabled = true;
+  if (stopBtn) stopBtn.disabled = false;
   PIPELINE_STAGES.forEach((s) => {
     const el = document.getElementById(`proc-node-${s}`);
     if (el) el.className = "proc-node";
   });
   for (let i = 0; i < PIPELINE_STAGES.length; i++) {
-    if (animCancel) break;
+    if (animCancel) {
+      const cap = document.getElementById("proc-caption");
+      if (cap) cap.textContent = "Animation stopped.";
+      break;
+    }
     await runPipelineStage(PIPELINE_STAGES[i], i);
   }
   animRunning = false;
+  if (runBtn) runBtn.disabled = false;
+  if (stopBtn) stopBtn.disabled = true;
 }
 
 async function loadIdeModels() {
@@ -633,6 +648,13 @@ async function loadIdeModels() {
   selectedModelId = active;
   if (badge) badge.textContent = active ? String(active).slice(0, 22) : "--";
   sel.textContent = "";
+  if (!models.length) {
+    const emptyOpt = document.createElement("option");
+    emptyOpt.value = "";
+    emptyOpt.textContent = "No models available";
+    sel.appendChild(emptyOpt);
+    return;
+  }
   models.forEach((m) => {
     const opt = document.createElement("option");
     const id = typeof m === "string" ? m : (m.id || m.model || "");
@@ -829,8 +851,13 @@ document.getElementById("btn-kill-switch").addEventListener("click", async () =>
 
 document.getElementById("btn-sidebar").addEventListener("click", async () => {
   if (browser.sidebarAction && typeof browser.sidebarAction.open === "function") {
-    await browser.sidebarAction.open();
-    window.close();
+    try {
+      await browser.sidebarAction.open();
+      window.close();
+    } catch (err) {
+      setOutput(`Failed to open sidebar: ${(err && err.message) || err}`);
+      showPopupToast("Could not open sidebar.", "err");
+    }
   } else {
     setOutput("Sidebar API unavailable in this context.");
   }
@@ -986,14 +1013,21 @@ document.getElementById("btn-macro-export").addEventListener("click", async () =
 });
 document.getElementById("btn-macro-import").addEventListener("click", () => {
   try {
-    const raw = document.getElementById("input-macro-json").value || "[]";
+    const raw = (document.getElementById("input-macro-json").value || "").trim();
+    if (!raw) {
+      showPopupToast("Paste macro JSON array first.", "err");
+      setOutput("Empty macro JSON — paste a valid JSON array.");
+      return;
+    }
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) throw new Error("Macro JSON must be an array of steps");
     lastMacroSteps = parsed;
     document.getElementById("macro-status").textContent = `${lastMacroSteps.length} steps`;
     setOutput({ ok: true, imported_steps: lastMacroSteps.length });
+    showPopupToast(`Imported ${lastMacroSteps.length} macro steps.`, "ok");
   } catch (err) {
     setOutput(`Invalid macro JSON: ${err}`);
+    showPopupToast("Invalid macro JSON.", "err");
   }
 });
 
@@ -1061,8 +1095,8 @@ document.getElementById("input-ai-prompt").addEventListener("keydown", (ev) => {
   }
 });
 document.getElementById("btn-ai-cancel").addEventListener("click", async () => {
-  await runAction("ask_hagibis_cancel");
-  if (!localAiInFlight) {
+  const res = await runAction("ask_hagibis_cancel");
+  if (!localAiInFlight && res && res.ok) {
     if (liveStreamBubble && liveStreamBubble.parentNode) liveStreamBubble.parentNode.removeChild(liveStreamBubble);
     liveStreamBubble = null;
     liveStreamBody = null;
@@ -1073,8 +1107,10 @@ document.getElementById("btn-ai-cancel").addEventListener("click", async () => {
 });
 document.getElementById("btn-ai-clear").addEventListener("click", async () => {
   if (!armPopupConfirm(document.getElementById("btn-ai-clear"), "Confirm Clear?")) return;
+  if (localAiInFlight || remoteAiActive) await runAction("ask_hagibis_cancel");
   lastAiAnswer = "";
-  await runAction("ai_chat_clear");
+  const res = await runAction("ai_chat_clear");
+  if (res && typeof res.ai_history_version === "number") lastRenderedAiHistoryVersion = res.ai_history_version;
   renderAiChatLog([]);
   showPopupToast("Chat cleared.", "ok");
 });
@@ -1124,9 +1160,14 @@ document.getElementById("btn-self-heal").addEventListener("click", () => runActi
 document.getElementById("btn-cockpit-status").addEventListener("click", () => runAction("cockpit_status"));
 document.getElementById("btn-ide-status").addEventListener("click", async () => {
   const res = await runAction("ide_status");
-  if (res && res.ok && res.data && typeof res.data.kill_switch_engaged === "boolean") {
-    setKillSwitchVisual(res.data.kill_switch_engaged);
-  }
+  const engaged = res && res.ok
+    ? (typeof res.kill_switch_engaged === "boolean"
+      ? res.kill_switch_engaged
+      : (res.data && res.data.alignment && typeof res.data.alignment.kill_switch_engaged === "boolean"
+        ? res.data.alignment.kill_switch_engaged
+        : (res.data && typeof res.data.kill_switch_engaged === "boolean" ? res.data.kill_switch_engaged : null)))
+    : null;
+  if (engaged !== null) setKillSwitchVisual(engaged);
 });
 document.getElementById("btn-refresh-models").addEventListener("click", loadIdeModels);
 document.getElementById("btn-apply-model").addEventListener("click", async () => {
@@ -1138,7 +1179,11 @@ document.getElementById("btn-apply-model").addEventListener("click", async () =>
   if (res && res.ok) {
     selectedModelId = sel.value;
     const badge = document.getElementById("active-model-badge");
-    if (badge) badge.textContent = sel.value.slice(0, 22);
+    if (badge) {
+      badge.className = "badge";
+      badge.textContent = sel.value.slice(0, 22);
+    }
+    showPopupToast(`Model: ${sel.value.slice(0, 22)}`, "ok");
   }
 });
 document.getElementById("btn-anim-run").addEventListener("click", animateAllStages);
@@ -1221,25 +1266,58 @@ document.getElementById("btn-necko-add").addEventListener("click", () => {
 document.getElementById("btn-necko-list").addEventListener("click", () => runAction("net_rule_list"));
 document.getElementById("btn-necko-clear").addEventListener("click", () => runAction("net_rule_clear"));
 
+function renderContainerSelect(containers, preferredId) {
+  const sel = document.getElementById("select-container-id");
+  if (!sel) return;
+  sel.textContent = "";
+  const list = Array.isArray(containers) ? containers : [];
+  if (!list.length) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "No containers";
+    sel.appendChild(opt);
+    return;
+  }
+  list.forEach((c) => {
+    const opt = document.createElement("option");
+    opt.value = String(c.cookieStoreId || "");
+    opt.textContent = String(c.name || c.cookieStoreId || "container");
+    if (preferredId && opt.value === preferredId) opt.selected = true;
+    sel.appendChild(opt);
+  });
+  if (preferredId) sel.value = preferredId;
+  else if (!sel.value && list[0] && list[0].cookieStoreId) sel.value = list[0].cookieStoreId;
+  lastContainerId = sel.value || "";
+}
+
 document.getElementById("btn-container-create").addEventListener("click", async () => {
   const name = document.getElementById("input-container-name").value.trim();
-  if (!name) return;
+  if (!name) { showPopupToast("Enter a container name.", "err"); return; }
   const res = await runAction("container_create", { name, color: "toolbar", icon: "circle" });
   if (res && res.ok && res.container && res.container.cookieStoreId) {
     lastContainerId = res.container.cookieStoreId;
+    const listed = await runAction("container_list");
+    if (listed && listed.ok && Array.isArray(listed.containers)) renderContainerSelect(listed.containers, lastContainerId);
+    showPopupToast(`Created container "${name}".`, "ok");
   }
 });
 document.getElementById("btn-container-open").addEventListener("click", async () => {
-  let csid = lastContainerId;
-  if (!csid) {
+  const sel = document.getElementById("select-container-id");
+  const typedName = (document.getElementById("input-container-name").value || "").trim().toLowerCase();
+  let csid = (sel && sel.value) ? sel.value : lastContainerId;
+  if (!csid || typedName) {
     const listed = await runAction("container_list");
     if (listed && listed.ok && Array.isArray(listed.containers) && listed.containers.length > 0) {
-      csid = listed.containers[0].cookieStoreId;
-      lastContainerId = csid;
+      const matched = typedName
+        ? listed.containers.find((c) => String(c.name || "").toLowerCase() === typedName)
+        : null;
+      csid = matched ? matched.cookieStoreId : (csid || listed.containers[0].cookieStoreId);
+      renderContainerSelect(listed.containers, csid);
     }
   }
   if (!csid) {
     setOutput("Create or list a container first.");
+    showPopupToast("Select or create a container first.", "err");
     return;
   }
   let targetUrl = currentCockpitUrl;
@@ -1250,7 +1328,10 @@ document.getElementById("btn-container-open").addEventListener("click", async ()
   } catch (_) {}
   await runAction("container_open_tab", { cookie_store_id: csid, url: targetUrl });
 });
-document.getElementById("btn-container-list").addEventListener("click", () => runAction("container_list"));
+document.getElementById("btn-container-list").addEventListener("click", async () => {
+  const res = await runAction("container_list");
+  if (res && res.ok && Array.isArray(res.containers)) renderContainerSelect(res.containers, lastContainerId);
+});
 
 document.getElementById("btn-purge-cache").addEventListener("click", () => {
   if (!armPopupConfirm(document.getElementById("btn-purge-cache"), "Confirm Purge?")) return;
@@ -1282,7 +1363,7 @@ initProcessGrid();
 try {
   if (typeof localStorage !== "undefined" && localStorage && typeof localStorage.getItem === "function") {
     const savedTab = localStorage.getItem("hagibis_popup_active_tab");
-    if (savedTab) activatePopupTab(savedTab);
+    if (savedTab && document.getElementById(`panel-${savedTab}`)) activatePopupTab(savedTab);
   }
 } catch (_) {}
 refreshStatus();
@@ -1302,6 +1383,13 @@ browser.runtime.sendMessage({ type: "hagibis_ui_run_action", action: "ide_models
     if (badge) badge.textContent = active ? String(active).slice(0, 22) : "--";
     if (!sel) return;
     sel.textContent = "";
+    if (!models.length) {
+      const emptyOpt = document.createElement("option");
+      emptyOpt.value = "";
+      emptyOpt.textContent = "No models available";
+      sel.appendChild(emptyOpt);
+      return;
+    }
     models.forEach((m) => {
       const opt = document.createElement("option");
       const id = typeof m === "string" ? m : (m.id || m.model || "");
@@ -1315,9 +1403,14 @@ browser.runtime.sendMessage({ type: "hagibis_ui_run_action", action: "ide_models
 // Hydrate Kill-Switch state silently from Web IDE
 browser.runtime.sendMessage({ type: "hagibis_ui_run_action", action: "ide_status", params: {} })
   .then((res) => {
-    if (res && res.ok && res.data && typeof res.data.kill_switch_engaged === "boolean") {
-      setKillSwitchVisual(res.data.kill_switch_engaged);
-    }
+    const engaged = res && res.ok
+      ? (typeof res.kill_switch_engaged === "boolean"
+        ? res.kill_switch_engaged
+        : (res.data && res.data.alignment && typeof res.data.alignment.kill_switch_engaged === "boolean"
+          ? res.data.alignment.kill_switch_engaged
+          : (res.data && typeof res.data.kill_switch_engaged === "boolean" ? res.data.kill_switch_engaged : null)))
+      : null;
+    if (engaged !== null) setKillSwitchVisual(engaged);
   }).catch(() => {});
 setInterval(refreshStatus, 4000);
 
@@ -1401,15 +1494,21 @@ onEl("btn-snap-baseline", "click", async () => {
   const res = await runAction("capture_screenshot", { send_native: false });
   if (res && res.ok && res.data_url) {
     baselineShotDataUrl = res.data_url;
+    await runAction("visual_diff_set_baseline", { data_url: baselineShotDataUrl }).catch(() => {});
     const badge = document.getElementById("diff-pct-badge");
     if (badge) badge.textContent = "BASE OK";
     const box = document.getElementById("visual-diff-box");
     if (box) box.textContent = "Baseline captured. Make changes, then click Visual Diff.";
+    showPopupToast("Baseline saved.", "ok");
   }
 });
 onEl("btn-visual-diff", "click", async () => {
   const box = document.getElementById("visual-diff-box");
   const badge = document.getElementById("diff-pct-badge");
+  if (!baselineShotDataUrl) {
+    const saved = await runAction("visual_diff_get_baseline").catch(() => null);
+    if (saved && saved.ok && saved.data_url) baselineShotDataUrl = saved.data_url;
+  }
   if (!baselineShotDataUrl) {
     if (box) box.textContent = "Snap a baseline screenshot first.";
     return;
@@ -1430,7 +1529,9 @@ onEl("btn-visual-diff", "click", async () => {
     const cB = document.createElement("canvas"); cB.width = w; cB.height = h;
     const cD = document.createElement("canvas"); cD.width = w; cD.height = h; cD.className = "diff-canvas";
     const ctxA = cA.getContext("2d"); ctxA.drawImage(imgA, 0, 0, w, h);
-    const ctxB = cB.getContext("2d"); ctxB.drawImage(imgB, 0, 0, w, h);
+    const ctxB = cB.getContext("2d");
+    const scaleB = Math.min(w / (imgB.width || w), h / (imgB.height || h));
+    ctxB.drawImage(imgB, 0, 0, Math.round((imgB.width || w) * scaleB), Math.round((imgB.height || h) * scaleB));
     const dA = ctxA.getImageData(0, 0, w, h).data;
     const dB = ctxB.getImageData(0, 0, w, h).data;
     const ctxD = cD.getContext("2d");
@@ -1457,11 +1558,24 @@ onEl("btn-visual-diff", "click", async () => {
 });
 
 onEl("btn-warm-model", "click", async () => {
-  const sel = document.getElementById("select-ai-model");
-  const model = sel && sel.value ? sel.value : selectedModelId;
-  const res = await runAction("ollama_warm_model", { model });
-  const badge = document.getElementById("active-model-badge");
-  if (res && res.ok && badge) badge.className = "badge warm";
+  const btn = document.getElementById("btn-warm-model");
+  if (btn && btn.disabled) return;
+  const orig = btn ? btn.textContent : "Warm";
+  if (btn) { btn.disabled = true; btn.textContent = "Warming..."; }
+  try {
+    const sel = document.getElementById("select-ai-model");
+    const model = sel && sel.value ? sel.value : selectedModelId;
+    const res = await runAction("ollama_warm_model", { model });
+    const badge = document.getElementById("active-model-badge");
+    if (res && res.ok && badge) {
+      badge.className = "badge warm";
+      showPopupToast("Model warmed.", "ok");
+    } else {
+      showPopupToast("Warm failed.", "err");
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
 });
 browser.runtime.sendMessage({ type: "hagibis_ui_run_action", action: "ollama_ps", params: {} })
   .then((res) => {
@@ -1475,29 +1589,41 @@ browser.runtime.sendMessage({ type: "hagibis_ui_run_action", action: "ollama_ps"
   }).catch(() => {});
 
 onEl("btn-ai-run-plan", "click", async () => {
-  const match = String(lastAiAnswer || "").match(/```json\s*([\s\S]*?)```/i);
-  if (!match) {
-    setOutput("No JSON agent plan block found in latest AI answer.");
+  const blocks = String(lastAiAnswer || "").match(/```json\s*([\s\S]*?)```/gi) || [];
+  let steps = null;
+  for (const rawBlock of blocks) {
+    const inner = rawBlock.replace(/^```json\s*/i, "").replace(/```$/, "");
+    try {
+      const parsed = JSON.parse(inner);
+      if (Array.isArray(parsed) && parsed.length > 0 && parsed[0] && (parsed[0].action || parsed[0].kind || parsed[0].type)) {
+        steps = parsed;
+        break;
+      }
+    } catch (_) {}
+  }
+  if (!steps) {
+    setOutput("No valid JSON agent plan array found in latest AI answer.");
+    showPopupToast("No agent plan found.", "err");
     return;
   }
-  try {
-    const steps = JSON.parse(match[1]);
-    if (!Array.isArray(steps)) throw new Error("Plan must be a JSON array");
-    await runAction("run_agent_steps", { steps, dry_run: false });
-  } catch (err) {
-    setOutput(`Invalid plan JSON: ${err}`);
-  }
+  if (!armPopupConfirm(document.getElementById("btn-ai-run-plan"), `Run ${steps.length} steps?`)) return;
+  await runAction("run_agent_steps", { steps, dry_run: false });
 });
 
 onEl("btn-export-bug-report", "click", async () => {
   const res = await runAction("export_bug_report");
   if (res && res.ok && res.report_md) {
+    setOutput(res.report_md);
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText(res.report_md);
+        showPopupToast("Bug report copied!", "ok");
+      } else {
+        showPopupToast("Report ready in Output.", "ok");
       }
-    } catch (_) {}
-    setOutput(res.report_md);
+    } catch (_) {
+      showPopupToast("Report ready — click Copy Output.", "ok");
+    }
   }
 });
 
@@ -1529,7 +1655,14 @@ async function refreshFailedRequests() {
       const safeMethod = /^[A-Z]+$/.test(String(f.method || "").toUpperCase()) ? String(f.method).toUpperCase() : "GET";
       const safeUrl = "'" + String(f.url || "").replace(/'/g, "'\\''") + "'";
       const cmd = `curl -i -X ${safeMethod} ${safeUrl}`;
-      try { if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(cmd); } catch (_) {}
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(cmd);
+          showPopupToast("curl copied!", "ok");
+        }
+      } catch (_) {
+        showPopupToast("Copy failed — see Output.", "err");
+      }
       setOutput(cmd);
     });
     const mockBtn = document.createElement("button");
@@ -1538,7 +1671,10 @@ async function refreshFailedRequests() {
     mockBtn.textContent = "Mock 200";
     mockBtn.addEventListener("click", () => {
       let pat = f.url;
-      try { pat = new URL(f.url).pathname; } catch (_) {}
+      try {
+        const pn = new URL(f.url).pathname;
+        pat = (pn && pn !== "/") ? pn : f.url;
+      } catch (_) {}
       runAction("set_network_mock", { mock: { url_pattern: pat, status: 200, headers: { "Content-Type": "application/json" }, body: '{"ok":true,"mocked":true}' } });
     });
     acts.appendChild(curlBtn);
@@ -1663,58 +1799,88 @@ onEl("btn-picked-clear", "click", async () => {
   renderPopupPickedChip(null);
 });
 onEl("btn-container-delete", "click", async () => {
-  if (!lastContainerId) { setOutput("Select/create a container first."); return; }
-  if (!armPopupConfirm(document.getElementById("btn-container-delete"), "Confirm Del?")) return;
-  await runAction("container_remove", { cookie_store_id: lastContainerId });
-  lastContainerId = "";
+  const sel = document.getElementById("select-container-id");
+  const csid = (sel && sel.value) ? sel.value : lastContainerId;
+  if (!csid) { setOutput("Select/create a container first."); showPopupToast("Select a container first.", "err"); return; }
+  const cName = (sel && sel.options && sel.selectedIndex >= 0 && sel.options[sel.selectedIndex])
+    ? sel.options[sel.selectedIndex].textContent
+    : csid;
+  if (!armPopupConfirm(document.getElementById("btn-container-delete"), `Del "${String(cName).slice(0, 12)}"?`)) return;
+  const res = await runAction("container_remove", { cookie_store_id: csid });
+  if (res && res.ok) {
+    lastContainerId = "";
+    const listed = await runAction("container_list");
+    if (listed && listed.ok && Array.isArray(listed.containers)) renderContainerSelect(listed.containers, "");
+    showPopupToast(`Deleted "${cName}".`, "ok");
+  } else {
+    showPopupToast("Container delete failed.", "err");
+  }
 });
 onEl("btn-tab-hard-reload", "click", () => runAction("tab_reload", { bypass_cache: true }));
 onEl("btn-tab-pin", "click", async () => {
   const tl = await runAction("tab_list");
-  const cur = (tl && tl.ok && Array.isArray(tl.tabs)) ? tl.tabs.find((t) => t && t.active) : null;
+  const cur = (tl && tl.ok && Array.isArray(tl.tabs))
+    ? (tl.tabs.find((t) => t && t.active && t.windowId !== undefined) || tl.tabs.find((t) => t && t.active))
+    : null;
   const nextPin = !(cur && cur.pinned);
-  await runAction("tab_pin", { pinned: nextPin });
-  showPopupToast(nextPin ? "Tab pinned." : "Tab unpinned.", "ok");
+  const res = await runAction("tab_pin", { pinned: nextPin });
+  if (res && res.ok) showPopupToast(nextPin ? "Tab pinned." : "Tab unpinned.", "ok");
+  else showPopupToast("Pin failed.", "err");
 });
 onEl("btn-tab-mute", "click", async () => {
   const tl = await runAction("tab_list");
-  const cur = (tl && tl.ok && Array.isArray(tl.tabs)) ? tl.tabs.find((t) => t && t.active) : null;
+  const cur = (tl && tl.ok && Array.isArray(tl.tabs))
+    ? (tl.tabs.find((t) => t && t.active && t.windowId !== undefined) || tl.tabs.find((t) => t && t.active))
+    : null;
   const nextMute = !(cur && cur.mutedInfo && cur.mutedInfo.muted);
-  await runAction("tab_mute", { muted: nextMute });
-  showPopupToast(nextMute ? "Tab muted." : "Tab unmuted.", "ok");
+  const res = await runAction("tab_mute", { muted: nextMute });
+  if (res && res.ok) showPopupToast(nextMute ? "Tab muted." : "Tab unmuted.", "ok");
+  else showPopupToast("Mute failed.", "err");
 });
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape" && aiInFlight) {
-      runAction("ask_hagibis_cancel");
-      if (!localAiInFlight) {
-        if (liveStreamBubble && liveStreamBubble.parentNode) liveStreamBubble.parentNode.removeChild(liveStreamBubble);
-        liveStreamBubble = null;
-        liveStreamBody = null;
-        remoteAiActive = false;
-        refreshAiBusyUi();
-        showPopupToast("AI request stopped.");
-      } else {
-        showPopupToast("Cancelling AI request…");
-      }
+      ev.preventDefault();
+      if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+      runAction("ask_hagibis_cancel").then((res) => {
+        if (!localAiInFlight && res && res.ok) {
+          if (liveStreamBubble && liveStreamBubble.parentNode) liveStreamBubble.parentNode.removeChild(liveStreamBubble);
+          liveStreamBubble = null;
+          liveStreamBody = null;
+          remoteAiActive = false;
+          refreshAiBusyUi();
+          showPopupToast("AI request stopped.");
+        }
+      }).catch(() => {});
+      showPopupToast("Cancelling AI request…");
     }
   });
 }
 onEl("btn-tab-dup", "click", () => runAction("tab_duplicate", {}));
 onEl("btn-tab-pdf", "click", () => runAction("tab_save_pdf", {}));
-onEl("btn-tab-zoom-in", "click", () => runAction("tab_zoom", { zoom_factor: 1.25 }));
-onEl("btn-tab-zoom-out", "click", () => runAction("tab_zoom", { zoom_factor: 0.9 }));
+async function stepPopupZoom(delta) {
+  let cur = 1.0;
+  try {
+    if (browser.tabs && typeof browser.tabs.getZoom === "function") {
+      cur = Number(await browser.tabs.getZoom()) || 1.0;
+    }
+  } catch (_) {}
+  const next = Math.max(0.5, Math.min(2.5, Number((cur + delta).toFixed(2))));
+  return runAction("tab_zoom", { zoom_factor: next });
+}
+onEl("btn-tab-zoom-in", "click", () => stepPopupZoom(0.15));
+onEl("btn-tab-zoom-out", "click", () => stepPopupZoom(-0.15));
 onEl("btn-proxy-add", "click", () => {
   const h = (document.getElementById("input-proxy-host") || {}).value || "";
   const u = (document.getElementById("input-proxy-url") || {}).value || "";
-  if (!h || !u) return;
+  if (!h.trim() || !u.trim()) { showPopupToast("Enter host pattern and proxy URL.", "err"); return; }
   runAction("proxy_rule_add", { host_pattern: h.trim(), proxy_url: u.trim() });
 });
 onEl("btn-proxy-clear", "click", () => runAction("proxy_rule_clear", {}));
 onEl("btn-userscript-add", "click", () => {
   const m = (document.getElementById("input-userscript-match") || {}).value || "";
   const c = (document.getElementById("input-userscript-code") || {}).value || "";
-  if (!m || !c) return;
+  if (!m.trim() || !c.trim()) { showPopupToast("Enter match pattern and JS code.", "err"); return; }
   runAction("script_register", { matches: [m.trim()], js: [{ code: c }] });
 });
 onEl("btn-userscript-list", "click", () => runAction("script_list", {}));
@@ -1727,8 +1893,28 @@ if (typeof browser !== "undefined" && browser.runtime && typeof browser.runtime.
         if (!ev || typeof ev !== "object") return;
         if (ev.type === "picked_element") renderPopupPickedChip(ev.element);
         if (ev.type === "snapshot" && ev.last_picked_element) renderPopupPickedChip(ev.last_picked_element);
+        if (ev.type === "kill_switch" && typeof ev.engaged === "boolean") setKillSwitchVisual(ev.engaged);
+        if (ev.type === "settings_updated" && ev.settings) {
+          if (ev.settings.aiBackend === "workspace_agent" || ev.settings.aiBackend === "ollama") {
+            const bEl = document.getElementById("select-ai-backend");
+            if (bEl) bEl.value = ev.settings.aiBackend;
+          }
+          if (Array.isArray(ev.settings.promptSnippets) && typeof renderCustomSnippets === "function") {
+            renderCustomSnippets(ev.settings.promptSnippets);
+          }
+        }
         if (ev.type === "ai_stream" && ev.stream) {
-          syncRemoteAiState({ ai_stream: ev.stream });
+          if (localAiInFlight && activeThinkingBody && ev.stream.active && ev.stream.text) {
+            const chatLog = document.getElementById("ai-chat-log");
+            const stick = isPopupNearBottom(chatLog);
+            activeHasStreamedText = true;
+            const secs = Math.floor((Date.now() - activeThinkingStart) / 1000);
+            activeThinkingBody.textContent = `${ev.stream.text}\n\n... (${secs}s)`;
+            if (chatLog && stick) chatLog.scrollTop = chatLog.scrollHeight;
+          } else {
+            syncRemoteAiState({ ai_stream: ev.stream });
+            if (!ev.stream.active && !localAiInFlight) refreshStatus().catch(() => {});
+          }
         }
       });
     }

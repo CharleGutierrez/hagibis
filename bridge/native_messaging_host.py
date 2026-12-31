@@ -101,12 +101,14 @@ def write_native_message(stream: BinaryIO, payload: Dict[str, Any]) -> None:
     """Writes one 4-byte little-endian length-prefixed JSON message to Firefox stdout."""
     raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     if len(raw) > SAFE_OUTBOUND_LIMIT:
-        err_payload = {
+        err_payload: Dict[str, Any] = {
             "type": "bridge_error",
             "error": "outbound_payload_too_large",
             "byte_len": len(raw),
             "max_bytes": SAFE_OUTBOUND_LIMIT,
         }
+        if payload.get("request_id") is not None:
+            err_payload["request_id"] = payload.get("request_id")
         raw = json.dumps(err_payload, separators=(",", ":")).encode("utf-8")
     stream.write(struct.pack("<I", len(raw)) + raw)
     stream.flush()

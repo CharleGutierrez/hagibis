@@ -1893,19 +1893,20 @@
     let skipped = 0;
     let prevInputKey = "";
     for (const step of list) {
+      const stepKind = step ? String(step.kind || step.type || "").toLowerCase() : "";
       if (!step || !step.selector || step.redacted || step.value === "[REDACTED]") {
         skipped += 1;
         results.push({ ok: false, skipped: true, reason: "redacted_or_invalid", selector: step && step.selector });
         continue;
       }
-      if (step.kind === "click") {
+      if (stepKind === "click") {
         prevInputKey = "";
         results.push(dispatchSyntheticEvent({ selector: step.selector, event_kind: "click" }));
         replayed += 1;
-      } else if (step.kind === "input" || step.kind === "change") {
+      } else if (stepKind === "input" || stepKind === "change") {
         const checkedKey = step.checked === undefined ? "" : String(step.checked);
         const key = `${step.selector}\0${String(step.value ?? "")}\0${checkedKey}`;
-        if (step.kind === "change" && key === prevInputKey) {
+        if (stepKind === "change" && key === prevInputKey) {
           skipped += 1;
           results.push({ ok: true, skipped: true, reason: "dedup_change_after_input", selector: step.selector });
           continue;
@@ -1927,7 +1928,7 @@
           results.push(dispatchSyntheticEvent({ selector: step.selector, event_kind: "input", text: step.value || "" }));
           replayed += 1;
         }
-      } else if (step.kind === "submit") {
+      } else if (stepKind === "submit") {
         prevInputKey = "";
         const form = findElementPiercingShadow(step.selector);
         if (form) {
@@ -2098,8 +2099,8 @@
       if (msg.event_type === "js_reload" || msg.event_type === "html_refresh") {
         const snap = captureFormState();
         try { sessionStorage.setItem("__hgb_hmr_state__", JSON.stringify(snap)); } catch (_) {}
-        window.location.reload();
         sendResponse({ ok: true, mode: "reload_with_state" });
+        setTimeout(() => { try { window.location.reload(); } catch (_) {} }, 20);
         return true;
       }
       sendResponse({ ok: false, reason: "unsupported_hmr_payload" });
@@ -2128,11 +2129,13 @@
     }
     if (msg.type === "hagibis_set_network_mock") {
       const rule = msg.mock || msg;
+      const added = addNetworkMock(rule);
+      const normalized = added && added.mock ? added.mock : rule;
       const targetOrigin = (window.location && window.location.origin && window.location.origin !== "null") ? window.location.origin : "*";
       try {
-        window.postMessage({ __hgb_bridge__: "to_page", type: "add_mock", rule }, targetOrigin);
+        window.postMessage({ __hgb_bridge__: "to_page", type: "add_mock", rule: normalized }, targetOrigin);
       } catch (_) {}
-      sendResponse(addNetworkMock(rule));
+      sendResponse(added);
       return true;
     }
     if (msg.type === "hagibis_clear_network_mocks") {

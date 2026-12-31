@@ -102,8 +102,8 @@
       <div class="card-title">
         <h2 class="card-title-h2">Scripting Engine (browser.scripting)</h2>
         <select id="select-world" aria-label="Script execution world" style="width:auto;">
-          <option value="ISOLATED">ISOLATED</option>
-          <option value="MAIN">MAIN</option>
+          <option value="MAIN">MAIN (MV3)</option>
+          <option value="ISOLATED">ISOLATED (auto→MAIN)</option>
         </select>
       </div>
       <textarea id="input-script-code" aria-label="JavaScript code to execute">return { title: document.title, url: location.href };</textarea>
@@ -239,8 +239,13 @@
       <div class="card-title"><h2 class="card-title-h2">Multi-Account Sandbox Containers</h2></div>
       <div class="row">
         <input type="text" id="input-container-name" aria-label="Sandbox container name" placeholder="Container name (e.g. HagibisLab)">
+        <select id="select-container-id" aria-label="Select sandbox container" style="width:auto;min-width:105px;">
+          <option value="">Container…</option>
+        </select>
+      </div>
+      <div class="inline-actions">
         <button type="button" class="btn" id="btn-container-create">Create</button>
-        <button type="button" class="btn" id="btn-container-open" title="Reopen active tab URL in this container">Open Tab</button>
+        <button type="button" class="btn" id="btn-container-open" title="Reopen active tab URL in selected container">Open Tab</button>
         <button type="button" class="btn" id="btn-container-list">List</button>
         <button type="button" class="btn danger" id="btn-container-delete">Delete</button>
       </div>

@@ -200,15 +200,62 @@ const proxyRules = [];
 const appliedCssByTab = new Map();
 const MAX_FAILED_REQUESTS = 30;
 const DEV_SCAN_PORTS = [3000, 4173, 5173, 8000, 8080, 8765, 8998, 11434];
+const inlineUserScripts = [];
+let inlineScriptIdSeq = 0;
+const MAX_INLINE_USER_SCRIPTS = 32;
+const baselineShotsByTab = new Map();
+const lastDomainRuleApplyByTab = new Map();
 const DENIED_TAB_ACTIONS = new Set([
   "semantic_dom", "dom_query", "computed_style", "extract_intelligence",
   "send_page_context", "capture_screenshot", "exec_script", "dispatch_event",
-  "macro_start", "macro_stop", "macro_replay", "run_agent_steps", "export_state",
+  "macro_start", "macro_stop", "macro_get", "macro_replay", "run_agent_steps", "export_state",
   "import_state_json", "clear_site_storage", "bookmark_save", "css_insert",
-  "css_remove", "highlight_selector", "start_picker", "hmr_reload",
+  "css_remove", "highlight_selector", "start_picker", "stop_picker", "hmr_reload",
   "apply_domain_rules", "trigger_self_heal", "storage_inspect",
   "web_vitals", "layout_overflow_check",
+  "set_network_mock", "clear_network_mocks", "tab_save_pdf",
 ]);
+const TAB_INDEPENDENT_ACTIONS = new Set([
+  "ai_chat_history", "ai_chat_clear", "ask_hagibis_cancel", "ide_models", "ide_select_model",
+  "ide_status", "ide_kill_switch", "ide_search", "ide_rca", "ide_run_tests",
+  "ide_checkpoints", "ide_hitl_pending", "ide_hitl_decide", "ollama_ps", "ollama_warm_model",
+  "cockpit_status", "firefox_proc_list", "firefox_proc_nice", "firefox_proc_terminate",
+  "firefox_mem_pressure", "browser_inbox_list", "heal_proposals_list", "heal_patch_approve",
+  "heal_patch_rollback", "scan_dev_servers", "dev_snapshot_list", "dev_snapshot_delete",
+  "failed_requests_list", "clear_failed_requests", "net_rule_add", "net_rule_list", "net_rule_clear",
+  "proxy_rule_add", "proxy_rule_list", "proxy_rule_clear", "script_list", "script_unregister",
+  "addon_list", "privacy_get", "dns_resolve", "history_search", "sessions_recent",
+  "sessions_restore", "browsing_data_clear", "container_list", "container_create",
+  "container_remove", "tab_list", "download_list", "clear_picked_element", "pipeline_step",
+]);
+
+async function fetchWithTimeout(url, opts, timeoutMs = 12000) {
+  const o = opts && typeof opts === "object" ? { ...opts } : {};
+  if (o.signal || typeof AbortController !== "function") {
+    return fetch(url, o);
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, timeoutMs);
+  o.signal = ctrl.signal;
+  try {
+    return await fetch(url, o);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function matchGlobPattern(pattern, url) {
+  const p = String(pattern || "").trim();
+  const u = String(url || "");
+  if (!p) return false;
+  if (p === "<all_urls>" || p === "*") return true;
+  const escaped = p.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+  try {
+    return new RegExp(`^${escaped}$`, "i").test(u);
+  } catch (_) {
+    return false;
+  }
+}
 
 function sanitizeDeniedDomains(list) {
   if (!Array.isArray(list)) return [];
@@ -340,6 +387,8 @@ const bridgeState = {
   aiLastError: null,
   lastPickedElement: null,
   ramPressure: null,
+  killSwitchEngaged: false,
+  macroRecording: { active: false, tabId: null },
   failedRequests: [],
   aiStream: { active: false, model: "", prompt: "", text: "", chars: 0, thinking_chars: 0, started_ms: 0 },
   settings: {
@@ -375,16 +424,16 @@ function recordUiEvent(envelope) {
     const summary = {
       type,
       ts_ms: (envelope && envelope.ts_ms) || Date.now(),
-      url: envelope && envelope.url ? String(envelope.url).slice(0, 140) : "",
+      url: envelope && envelope.url ? redactSecrets(String(envelope.url).slice(0, 140)) : "",
       tab_id: envelope && envelope.tab_id !== undefined ? envelope.tab_id : null,
       detail: "",
     };
-    if (envelope && envelope.error) summary.detail = String(envelope.error).slice(0, 160);
+    if (envelope && envelope.error) summary.detail = redactSecrets(String(envelope.error).slice(0, 160));
     else if (envelope && envelope.status_code) summary.detail = `HTTP ${envelope.status_code}`;
     else if (envelope && envelope.data && typeof envelope.data === "object") {
-      if (envelope.data.message) summary.detail = String(envelope.data.message).slice(0, 160);
+      if (envelope.data.message) summary.detail = redactSecrets(String(envelope.data.message).slice(0, 160));
       else if (envelope.data.selector) summary.detail = String(envelope.data.selector).slice(0, 160);
-      else if (envelope.data.text) summary.detail = String(envelope.data.text).slice(0, 160);
+      else if (envelope.data.text) summary.detail = redactSecrets(String(envelope.data.text).slice(0, 160));
       else if (envelope.data.count !== undefined) summary.detail = `count=${envelope.data.count}`;
       else if (envelope.data.direction) summary.detail = `${envelope.data.direction} ${envelope.data.byte_length || 0}B`;
     }
@@ -833,8 +882,9 @@ function saveSettings(next) {
       streams: { ...DEFAULT_SETTINGS.streams, ...bridgeState.settings.streams, ...((next && next.streams) || {}) },
     };
     bridgeState.settings = merged;
+    const { ideToken: _secret, ...publicSettings } = merged;
+    broadcastUiEvent({ type: "settings_updated", settings: { ...publicSettings, ideTokenConfigured: Boolean(merged.ideToken) } });
     if (browser.storage && browser.storage.local && typeof browser.storage.local.set === "function") {
-      const { ideToken: _secret, ...publicSettings } = merged;
       return browser.storage.local
         .set({
           [SETTINGS_STORAGE_KEY]: publicSettings,
@@ -906,6 +956,10 @@ function serializeTab(t) {
     windowId: t.windowId,
     index: t.index,
     active: Boolean(t.active),
+    pinned: Boolean(t.pinned),
+    mutedInfo: t.mutedInfo && typeof t.mutedInfo === "object"
+      ? { muted: Boolean(t.mutedInfo.muted) }
+      : { muted: false },
     url: t.url || "",
     title: t.title || "",
     status: t.status || "",
@@ -963,6 +1017,7 @@ function connectNativeHost() {
     nativePort = null;
     bridgeState.connected = false;
     updateActionBadge(false);
+    broadcastUiEvent({ type: "connection_status", connected: false });
     for (const [id, entry] of pendingUiPings.entries()) {
       clearTimeout(entry.timer);
       entry.resolve({ ok: false, error: "native_host_disconnected" });
@@ -986,6 +1041,7 @@ function connectNativeHost() {
         bridgeState.settings.ideToken = msg.ide_token.trim();
       }
       updateActionBadge(true);
+      broadcastUiEvent({ type: "connection_status", connected: true, pid: msg.pid || null });
       recordUiEvent({ type: "host_ready", detail: `pid=${msg.pid || "?"}`, ts_ms: Date.now() });
       return;
     }
@@ -1017,6 +1073,17 @@ function connectNativeHost() {
         pendingHostRpcs.delete(id);
         entry.resolve(msg.result || { ok: false, error: "empty_host_rpc_result" });
       }
+      return;
+    }
+    if (msg.type === "bridge_error") {
+      const id = msg.request_id;
+      if (id && pendingHostRpcs.has(id)) {
+        const entry = pendingHostRpcs.get(id);
+        clearTimeout(entry.timer);
+        pendingHostRpcs.delete(id);
+        entry.resolve({ ok: false, error: msg.error || "bridge_error", byte_len: msg.byte_len, max_bytes: msg.max_bytes });
+      }
+      recordUiEvent({ type: "bridge_error", error: msg.error || "bridge_error", ts_ms: Date.now() });
       return;
     }
     if (msg.type === "ipc_command") {
@@ -1065,6 +1132,25 @@ async function handleIpcCommand(topic, payload) {
     }
     const tab = await getActiveTabSafe();
     return tab && typeof tab.id === "number" ? tab.id : null;
+  }
+
+  if (DENIED_TAB_ACTIONS.has(cmd) || cmd === "import_state") {
+    const checkTid = await resolveTargetTabId();
+    if (checkTid !== null && browser.tabs && typeof browser.tabs.get === "function") {
+      let checkTab = null;
+      try { checkTab = await browser.tabs.get(checkTid); } catch (_) {}
+      if (checkTab && checkTab.url && isDeniedUrl(checkTab.url)) {
+        postNative({
+          type: "command_error",
+          topic,
+          command: cmd,
+          request_id: reqId,
+          error: "domain_denied_by_user_policy",
+          ts_ms: Date.now(),
+        });
+        return;
+      }
+    }
   }
 
   if (cmd === "ping") {
@@ -1304,7 +1390,9 @@ async function handleIpcCommand(topic, payload) {
       type: "exec_script_result",
       request_id: reqId,
       tab_id: tabId,
+      requested_world: world,
       world: execRes.world || world,
+      world_downgraded: Boolean(execRes.world_downgraded),
       results: execRes.results || [],
       error: execRes.ok ? undefined : execRes.error,
       ts_ms: Date.now(),
@@ -1646,8 +1734,10 @@ function applyHeaderMutations(existingHeaders, mutations) {
   return out;
 }
 
-function attachResponseBodyRewrite(requestId, findStr, replaceStr) {
+function attachResponseBodyRewrite(requestId, rewriteOps) {
   if (!browser.webRequest || typeof browser.webRequest.filterResponseData !== "function") return;
+  const ops = Array.isArray(rewriteOps) ? rewriteOps.filter((o) => o && o.find) : [];
+  if (!ops.length) return;
   let filter;
   try {
     filter = browser.webRequest.filterResponseData(requestId);
@@ -1687,9 +1777,11 @@ function attachResponseBodyRewrite(requestId, findStr, replaceStr) {
       const merged = new Uint8Array(totalBytes);
       let off = 0;
       for (const c of chunks) { merged.set(c, off); off += c.byteLength; }
-      const txt = dec.decode(merged);
-      const next = txt.split(findStr).join(replaceStr);
-      filter.write(enc.encode(next));
+      let txt = dec.decode(merged);
+      for (const op of ops) {
+        txt = txt.split(op.find).join(op.replace || "");
+      }
+      filter.write(enc.encode(txt));
     }
     filter.close();
   };
@@ -1976,13 +2068,41 @@ async function executeInternalKernelCommand(cmd, p, tab, tabId) {
     const hostPat = String(params.host_pattern || "").trim();
     if (!hostPat) return { ok: false, error: "host_pattern_required" };
     if (proxyRules.length >= MAX_PROXY_RULES) proxyRules.shift();
-    const pType = String(params.type || "direct").toLowerCase();
+    let ruleType = "direct";
+    let ruleHost = params.host ? String(params.host) : "";
+    let rulePort = Number(params.port || 0);
+    if (params.proxy_url !== undefined && params.proxy_url !== null && String(params.proxy_url).trim()) {
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(String(params.proxy_url).trim());
+      } catch (_) {
+        return { ok: false, error: "invalid_proxy_url" };
+      }
+      const schemeMap = {
+        "http:": "http",
+        "https:": "https",
+        "socks:": "socks",
+        "socks5:": "socks",
+        "socks4:": "socks4",
+      };
+      const mapped = schemeMap[String(parsedUrl.protocol || "").toLowerCase()];
+      if (!mapped || !parsedUrl.hostname) {
+        return { ok: false, error: "invalid_proxy_url" };
+      }
+      ruleType = mapped;
+      ruleHost = parsedUrl.hostname;
+      rulePort = parsedUrl.port ? Number(parsedUrl.port) : (mapped === "https" ? 443 : (mapped === "http" ? 80 : 1080));
+    } else {
+      const rawType = String(params.type || "direct").toLowerCase();
+      const normType = rawType === "socks5" ? "socks" : rawType;
+      ruleType = ["http", "https", "socks", "socks4", "direct"].includes(normType) ? normType : "direct";
+    }
     const rule = {
       id: `pr-${++proxyRuleIdSeq}`,
       host_pattern: hostPat,
-      type: ["http", "https", "socks", "socks4", "direct"].includes(pType) ? pType : "direct",
-      host: params.host ? String(params.host) : "",
-      port: Number(params.port || 0),
+      type: ruleType,
+      host: ruleHost,
+      port: Number.isFinite(rulePort) ? rulePort : 0,
     };
     proxyRules.push(rule);
     return { ok: true, rule, count: proxyRules.length };
@@ -2006,10 +2126,30 @@ async function executeInternalKernelCommand(cmd, p, tab, tabId) {
 
   // 9. Dynamic Content Scripts, CSS Injection & Download Control
   if (cmd === "script_register") {
+    const rawSpec = params.script && typeof params.script === "object" ? params.script : params;
+    const inlineCode = typeof rawSpec.code === "string" && rawSpec.code.trim()
+      ? rawSpec.code
+      : (Array.isArray(rawSpec.js) && rawSpec.js.length > 0 && rawSpec.js[0] && typeof rawSpec.js[0] === "object" && typeof rawSpec.js[0].code === "string"
+        ? rawSpec.js.map((j) => (j && typeof j.code === "string" ? j.code : "")).join("\n")
+        : "");
+    if (inlineCode) {
+      const matches = Array.isArray(rawSpec.matches) && rawSpec.matches.length > 0
+        ? rawSpec.matches.map((m) => String(m || "").trim()).filter(Boolean)
+        : [];
+      if (!matches.length) return { ok: false, error: "matches_required" };
+      const id = String(rawSpec.id || `hgb-us-${++inlineScriptIdSeq}`).trim();
+      const idx = inlineUserScripts.findIndex((s) => s.id === id);
+      const entry = { id, matches, code: inlineCode.slice(0, 65536), world: "MAIN", mode: "inline" };
+      if (idx >= 0) inlineUserScripts[idx] = entry;
+      else {
+        if (inlineUserScripts.length >= MAX_INLINE_USER_SCRIPTS) inlineUserScripts.shift();
+        inlineUserScripts.push(entry);
+      }
+      return { ok: true, id, mode: "inline", matches };
+    }
     if (!browser.scripting || typeof browser.scripting.registerContentScripts !== "function") {
       return { ok: false, error: "scripting_register_unavailable" };
     }
-    const rawSpec = params.script && typeof params.script === "object" ? params.script : params;
     const allowedKeys = [
       "id",
       "matches",
@@ -2025,22 +2165,32 @@ async function executeInternalKernelCommand(cmd, p, tab, tabId) {
     for (const k of allowedKeys) {
       if (rawSpec[k] !== undefined) spec[k] = rawSpec[k];
     }
+    if (!spec.id) spec.id = `hgb-cs-${++inlineScriptIdSeq}`;
     await browser.scripting.registerContentScripts([spec]);
-    return { ok: true, id: spec.id || null };
+    return { ok: true, id: spec.id };
   }
   if (cmd === "script_list") {
-    if (!browser.scripting || typeof browser.scripting.getRegisteredContentScripts !== "function") {
-      return { ok: false, error: "scripting_register_unavailable" };
+    let scripts = [];
+    if (browser.scripting && typeof browser.scripting.getRegisteredContentScripts === "function") {
+      try { scripts = await browser.scripting.getRegisteredContentScripts(); } catch (_) {}
     }
-    const scripts = await browser.scripting.getRegisteredContentScripts();
-    return { ok: true, count: scripts.length, scripts };
+    const combined = scripts.concat(inlineUserScripts.map((s) => ({ id: s.id, matches: s.matches, mode: "inline" })));
+    return { ok: true, count: combined.length, scripts: combined };
   }
   if (cmd === "script_unregister") {
-    if (!browser.scripting || typeof browser.scripting.unregisterContentScripts !== "function") {
-      return { ok: false, error: "scripting_register_unavailable" };
+    const ids = Array.isArray(params.ids) ? params.ids.map(String) : (params.id ? [String(params.id)] : null);
+    if (!ids) {
+      inlineUserScripts.length = 0;
+    } else {
+      for (let i = inlineUserScripts.length - 1; i >= 0; i--) {
+        if (ids.includes(inlineUserScripts[i].id)) inlineUserScripts.splice(i, 1);
+      }
     }
-    const ids = Array.isArray(params.ids) ? params.ids : (params.id ? [String(params.id)] : undefined);
-    await browser.scripting.unregisterContentScripts(ids ? { ids } : undefined);
+    if (browser.scripting && typeof browser.scripting.unregisterContentScripts === "function") {
+      try {
+        await browser.scripting.unregisterContentScripts(ids ? { ids } : undefined);
+      } catch (_) {}
+    }
     return { ok: true, ids: ids || "all" };
   }
   if (cmd === "css_insert" || cmd === "css_remove") {
@@ -2172,7 +2322,7 @@ async function runUiAction(action, params) {
   const hasTabsGet = Boolean(browser.tabs && typeof browser.tabs.get === "function");
   if (explicitTabId !== null && hasTabsGet) {
     try { tab = await browser.tabs.get(explicitTabId); } catch (_) { tab = null; }
-    if (!tab) {
+    if (!tab && !TAB_INDEPENDENT_ACTIONS.has(action) && action !== "ask_hagibis") {
       return { ok: false, error: "tab_not_found", tab_id: explicitTabId };
     }
   }
@@ -2188,7 +2338,26 @@ async function runUiAction(action, params) {
   }
 
   if (action === "failed_requests_list") {
-    return { ok: true, count: bridgeState.failedRequests.length, items: bridgeState.failedRequests.slice() };
+    const items = (explicitTabId !== null && !p.all_tabs)
+      ? bridgeState.failedRequests.filter((f) => f && f.tab_id === explicitTabId)
+      : bridgeState.failedRequests.slice();
+    return { ok: true, count: items.length, items };
+  }
+  if (action === "visual_diff_set_baseline") {
+    const key = tabId !== null ? String(tabId) : "global";
+    const dataUrl = typeof p.data_url === "string" ? p.data_url : "";
+    if (!dataUrl) return { ok: false, error: "empty_baseline" };
+    if (baselineShotsByTab.size >= 8 && !baselineShotsByTab.has(key)) {
+      const oldest = baselineShotsByTab.keys().next().value;
+      baselineShotsByTab.delete(oldest);
+    }
+    baselineShotsByTab.set(key, dataUrl);
+    return { ok: true, key, byte_len: dataUrl.length };
+  }
+  if (action === "visual_diff_get_baseline") {
+    const key = tabId !== null ? String(tabId) : "global";
+    const dataUrl = baselineShotsByTab.get(key) || null;
+    return { ok: Boolean(dataUrl), key, data_url: dataUrl };
   }
   if (action === "clear_failed_requests") {
     bridgeState.failedRequests.length = 0;
@@ -2264,7 +2433,7 @@ async function runUiAction(action, params) {
   if (action === "ollama_ps") {
     const modelBase = assertLoopbackIdeUrl(bridgeState.settings.modelUrl || DEFAULT_SETTINGS.modelUrl);
     if (typeof fetch !== "function") return { ok: false, error: "fetch_unavailable", models: [] };
-    const resp = await fetch(`${modelBase}/api/ps`, { method: "GET", redirect: "error" });
+    const resp = await fetchWithTimeout(`${modelBase}/api/ps`, { method: "GET", redirect: "error" }, 8000);
     const data = await resp.json().catch(() => ({}));
     return { ok: resp.ok, status: resp.status, models: Array.isArray(data.models) ? data.models : [] };
   }
@@ -2405,7 +2574,10 @@ async function runUiAction(action, params) {
   }
   if (action === "export_state") {
     if (!tab || !tab.url) return { ok: false, error: "no_active_tab" };
-    const cookies = browser.cookies ? await browser.cookies.getAll({ url: tab.url }) : [];
+    let cookies = [];
+    if (browser.cookies && typeof browser.cookies.getAll === "function") {
+      try { cookies = await browser.cookies.getAll({ url: tab.url }); } catch (_) { cookies = []; }
+    }
     const normalizedCookies = cookies.map((c) => ({ ...c, url: synthesizeCookieUrl(c) || tab.url }));
     let domState = null;
     try {
@@ -2464,10 +2636,13 @@ async function runUiAction(action, params) {
     let sem = null;
     try {
       sem = await sendTabMessageSafe(tabId, { type: "hagibis_get_semantic_dom", max_nodes: 80 });
-    } catch (_) {}
-    const safeSem = sem && typeof sem === "object"
-      ? { ...sem, nodes: sanitizeNodeListForRelay(sem.nodes) }
-      : sem;
+    } catch (err) {
+      return { ok: false, sent: false, error: String((err && err.message) || err || "content_script_unavailable") };
+    }
+    if (!sem || typeof sem !== "object" || sem.ok === false) {
+      return { ok: false, sent: false, error: (sem && sem.error) || "content_script_unavailable" };
+    }
+    const safeSem = { ...sem, nodes: sanitizeNodeListForRelay(sem.nodes) };
     postNative({
       type: "page_context",
       tab_id: tabId,
@@ -2479,7 +2654,7 @@ async function runUiAction(action, params) {
     return {
       ok: true,
       sent: true,
-      node_count: sem && Array.isArray(sem.nodes) ? sem.nodes.length : 0,
+      node_count: Array.isArray(sem.nodes) ? sem.nodes.length : 0,
     };
   }
   if (action === "capture_screenshot") {
@@ -2526,22 +2701,32 @@ async function runUiAction(action, params) {
     return { ok: true, tab_id: tabId, result };
   }
   if (action === "macro_start" || action === "macro_stop" || action === "macro_get" || action === "macro_replay") {
-    if (tabId === null) return { ok: false, error: "no_active_tab" };
+    const effectiveTid = (action === "macro_stop" && bridgeState.macroRecording && bridgeState.macroRecording.active && typeof bridgeState.macroRecording.tabId === "number")
+      ? bridgeState.macroRecording.tabId
+      : tabId;
+    if (effectiveTid === null) return { ok: false, error: "no_active_tab" };
     const msgType = `hagibis_${action}`;
-    const result = await sendTabMessageSafe(tabId, {
+    const result = await sendTabMessageSafe(effectiveTid, {
       type: msgType,
       steps: p.steps,
     });
-    if (action === "macro_stop" && result && Array.isArray(result.steps) && result.steps.length > 0) {
-      postNative({
-        type: "macro_recorded",
-        tab_id: tabId,
-        url: tab ? tab.url || "" : "",
-        steps: result.steps,
-        ts_ms: Date.now(),
-      });
+    if (action === "macro_start" && (!result || result.ok !== false)) {
+      bridgeState.macroRecording = { active: true, tabId: effectiveTid };
+    } else if (action === "macro_stop") {
+      if (!result || result.ok !== false) {
+        bridgeState.macroRecording = { active: false, tabId: null };
+      }
+      if (result && Array.isArray(result.steps) && result.steps.length > 0) {
+        postNative({
+          type: "macro_recorded",
+          tab_id: effectiveTid,
+          url: tab ? tab.url || "" : "",
+          steps: result.steps,
+          ts_ms: Date.now(),
+        });
+      }
     }
-    return { ok: true, tab_id: tabId, result };
+    return { ok: true, tab_id: effectiveTid, result };
   }
   if (action === "extract_intelligence") {
     if (tabId === null) return { ok: false, error: "no_active_tab" };
@@ -2561,7 +2746,10 @@ async function runUiAction(action, params) {
   }
   if (action === "storage_inspect") {
     if (!tab || !tab.url) return { ok: false, error: "no_active_tab" };
-    const cookies = browser.cookies ? await browser.cookies.getAll({ url: tab.url }) : [];
+    let cookies = [];
+    if (browser.cookies && typeof browser.cookies.getAll === "function") {
+      try { cookies = await browser.cookies.getAll({ url: tab.url }); } catch (_) { cookies = []; }
+    }
     const maskedCookies = cookies.map((c) => ({
       name: c.name,
       domain: c.domain,
@@ -2617,7 +2805,8 @@ async function runUiAction(action, params) {
     if (!tab || !tab.url) return { ok: false, error: "no_active_tab" };
     let removedCookies = 0;
     if (browser.cookies && typeof browser.cookies.getAll === "function" && typeof browser.cookies.remove === "function") {
-      const cookies = await browser.cookies.getAll({ url: tab.url });
+      let cookies = [];
+      try { cookies = await browser.cookies.getAll({ url: tab.url }); } catch (_) { cookies = []; }
       for (const c of cookies) {
         try {
           await browser.cookies.remove({ url: tab.url, name: c.name });
@@ -2678,26 +2867,40 @@ async function runUiAction(action, params) {
       headers.Authorization = `Bearer ${bridgeState.settings.ideToken}`;
     }
     if (action === "ide_status") {
-      const resp = await fetch(`${baseUrl}/api/cognitive/status`, { method: "GET", headers });
+      const resp = await fetchWithTimeout(`${baseUrl}/api/cognitive/status`, { method: "GET", headers }, 8000);
       const body = await resp.json().catch(() => ({}));
-      return { ok: resp.ok, status: resp.status, data: body };
+      if (resp.ok && body && typeof body === "object") {
+        const engaged = Boolean(
+          (body.alignment && body.alignment.kill_switch_engaged !== undefined)
+            ? body.alignment.kill_switch_engaged
+            : body.kill_switch_engaged
+        );
+        const changed = bridgeState.killSwitchEngaged !== engaged;
+        bridgeState.killSwitchEngaged = engaged;
+        if (changed) broadcastUiEvent({ type: "kill_switch", engaged });
+      }
+      return { ok: resp.ok, status: resp.status, kill_switch_engaged: bridgeState.killSwitchEngaged, data: body };
     }
-    const resp = await fetch(`${baseUrl}/api/cognitive/kill_switch`, {
+    const resp = await fetchWithTimeout(`${baseUrl}/api/cognitive/kill_switch`, {
       method: "POST",
       headers,
       body: JSON.stringify({
         engaged: Boolean(p.engaged),
         reason: String(p.reason || "firefox_extension"),
       }),
-    });
+    }, 8000);
     const body = await resp.json().catch(() => ({}));
-    return { ok: resp.ok, status: resp.status, data: body };
+    if (resp.ok) {
+      bridgeState.killSwitchEngaged = Boolean(p.engaged);
+      broadcastUiEvent({ type: "kill_switch", engaged: bridgeState.killSwitchEngaged });
+    }
+    return { ok: resp.ok, status: resp.status, kill_switch_engaged: bridgeState.killSwitchEngaged, data: body };
   }
   if (action === "ide_models") {
     const modelBase = assertLoopbackIdeUrl(bridgeState.settings.modelUrl || DEFAULT_SETTINGS.modelUrl);
     const isOllamaPort = /:11434$/i.test(modelBase);
     if (isOllamaPort) {
-      const resp = await fetch(`${modelBase}/api/tags`, { method: "GET" });
+      const resp = await fetchWithTimeout(`${modelBase}/api/tags`, { method: "GET" }, 8000);
       const raw = await resp.json().catch(() => ({}));
       const list = Array.isArray(raw.models)
         ? raw.models.map((m) => {
@@ -2737,8 +2940,14 @@ async function runUiAction(action, params) {
     if (bridgeState.settings.ideToken) {
       headers.Authorization = `Bearer ${bridgeState.settings.ideToken}`;
     }
-    const resp = await fetch(`${modelBase}/api/models`, { method: "GET", headers });
-    const data = await resp.json().catch(() => ({}));
+    const resp = await fetchWithTimeout(`${modelBase}/api/models`, { method: "GET", headers }, 8000);
+    const rawData = await resp.json().catch(() => ({}));
+    const data = Array.isArray(rawData)
+      ? {
+          active_model: bridgeState.settings.selectedModel || (rawData[0] ? (typeof rawData[0] === "string" ? rawData[0] : (rawData[0].id || rawData[0].name || rawData[0].model || "")) : ""),
+          models: rawData,
+        }
+      : rawData;
     return { ok: resp.ok, status: resp.status, source: "web_ide", endpoint: modelBase, data };
   }
   if (action === "ide_select_model") {
@@ -2753,11 +2962,11 @@ async function runUiAction(action, params) {
         const ideBase = assertLoopbackIdeUrl(bridgeState.settings.ideUrl);
         const headers = { "Content-Type": "application/json" };
         if (bridgeState.settings.ideToken) headers.Authorization = `Bearer ${bridgeState.settings.ideToken}`;
-        await fetch(`${ideBase}/api/model/select`, {
+        await fetchWithTimeout(`${ideBase}/api/model/select`, {
           method: "POST",
           headers,
           body: JSON.stringify({ model: chosen, provider: p.provider || "ollama" }),
-        });
+        }, 4000);
       } catch (_) {}
       return {
         ok: true,
@@ -2771,11 +2980,11 @@ async function runUiAction(action, params) {
     if (bridgeState.settings.ideToken) {
       headers.Authorization = `Bearer ${bridgeState.settings.ideToken}`;
     }
-    const resp = await fetch(`${modelBase}/api/model/select`, {
+    const resp = await fetchWithTimeout(`${modelBase}/api/model/select`, {
       method: "POST",
       headers,
       body: JSON.stringify({ model: chosen, provider: p.provider ? String(p.provider).trim() : undefined }),
-    });
+    }, 8000);
     const data = await resp.json().catch(() => ({}));
     return { ok: resp.ok, status: resp.status, source: "web_ide", endpoint: modelBase, data };
   }
@@ -2786,11 +2995,11 @@ async function runUiAction(action, params) {
       headers.Authorization = `Bearer ${bridgeState.settings.ideToken}`;
     }
     const stage = String(p.stage || "L16").trim().toUpperCase();
-    const resp = await fetch(`${baseUrl}/api/cognitive/pipeline/step`, {
+    const resp = await fetchWithTimeout(`${baseUrl}/api/cognitive/pipeline/step`, {
       method: "POST",
       headers,
       body: JSON.stringify({ layer: stage, stage }),
-    });
+    }, 10000);
     const data = await resp.json().catch(() => ({}));
     return { ok: resp.ok, status: resp.status, stage, data };
   }
@@ -2828,12 +3037,12 @@ async function runUiAction(action, params) {
     if (!query) return { ok: false, error: "empty_query" };
     const headers = { "Content-Type": "application/json" };
     if (bridgeState.settings.ideToken) headers.Authorization = `Bearer ${bridgeState.settings.ideToken}`;
-    const resp = await fetch(`${ideBase}/api/global_search`, {
+    const resp = await fetchWithTimeout(`${ideBase}/api/global_search`, {
       method: "POST",
       redirect: "error",
       headers,
       body: JSON.stringify({ query }),
-    });
+    }, 12000);
     const data = await resp.json().catch(() => ({}));
     return { ok: resp.ok, status: resp.status, data };
   }
@@ -2843,18 +3052,28 @@ async function runUiAction(action, params) {
     if (bridgeState.settings.ideToken) headers.Authorization = `Bearer ${bridgeState.settings.ideToken}`;
     const latestErr = bridgeState.recentEvents.find((ev) => ev && /error|fail|console/i.test(String(ev.type || "")));
     const denied = Boolean(tab && tab.url && isDeniedUrl(tab.url));
+    const errText = String(p.error || (latestErr ? `${latestErr.type}: ${latestErr.detail || ""}` : "")).slice(0, 600);
+    const pageUrl = denied ? "" : (tab ? tab.url || "" : "");
+    const failedList = denied ? [] : bridgeState.failedRequests.slice(0, 6);
+    const pickedEl = denied ? null : bridgeState.lastPickedElement;
+    const symptomParts = [];
+    if (errText) symptomParts.push(errText);
+    if (pageUrl) symptomParts.push(`url=${pageUrl}`);
+    if (failedList.length) symptomParts.push(`failed=${failedList.map((f) => `${f.method} ${f.status} ${f.url}`).join("; ").slice(0, 240)}`);
+    if (pickedEl && pickedEl.selector) symptomParts.push(`el=${pickedEl.selector}`);
     const body = {
-      url: denied ? "" : (tab ? tab.url || "" : ""),
-      error: String(p.error || (latestErr ? `${latestErr.type}: ${latestErr.detail || ""}` : "")).slice(0, 600),
-      failed_requests: denied ? [] : bridgeState.failedRequests.slice(0, 6),
-      picked_element: denied ? null : bridgeState.lastPickedElement,
+      symptom: symptomParts.join(" | ") || "browser_runtime_diagnostics",
+      url: pageUrl,
+      error: errText,
+      failed_requests: failedList,
+      picked_element: pickedEl,
     };
-    const resp = await fetch(`${ideBase}/api/ide/rca`, {
+    const resp = await fetchWithTimeout(`${ideBase}/api/ide/rca`, {
       method: "POST",
       redirect: "error",
       headers,
       body: JSON.stringify(body),
-    });
+    }, 15000);
     const data = await resp.json().catch(() => ({}));
     return { ok: resp.ok, status: resp.status, data };
   }
@@ -2862,12 +3081,12 @@ async function runUiAction(action, params) {
     const ideBase = assertLoopbackIdeUrl(bridgeState.settings.ideUrl);
     const headers = { "Content-Type": "application/json" };
     if (bridgeState.settings.ideToken) headers.Authorization = `Bearer ${bridgeState.settings.ideToken}`;
-    const resp = await fetch(`${ideBase}/api/tests/run`, {
+    const resp = await fetchWithTimeout(`${ideBase}/api/tests/run`, {
       method: "POST",
       redirect: "error",
       headers,
       body: JSON.stringify({ filter: p.filter ? String(p.filter).trim() : undefined }),
-    });
+    }, 60000);
     const data = await resp.json().catch(() => ({}));
     return { ok: resp.ok, status: resp.status, data };
   }
@@ -2878,21 +3097,31 @@ async function runUiAction(action, params) {
     const op = String(p.op || "list").toLowerCase();
     let resp;
     if (op === "create") {
-      resp = await fetch(`${ideBase}/api/checkpoints`, {
+      resp = await fetchWithTimeout(`${ideBase}/api/checkpoints/create`, {
         method: "POST",
         redirect: "error",
         headers,
         body: JSON.stringify({ label: String(p.label || "browser-checkpoint").slice(0, 80) }),
-      });
+      }, 12000);
     } else if (op === "restore") {
-      resp = await fetch(`${ideBase}/api/checkpoints/restore`, {
-        method: "POST",
-        redirect: "error",
-        headers,
-        body: JSON.stringify({ id: String(p.id || "").trim() }),
-      });
+      const ckptId = String(p.id || p.checkpoint_id || "").trim();
+      if (p.path) {
+        resp = await fetchWithTimeout(`${ideBase}/api/checkpoints/restore_file`, {
+          method: "POST",
+          redirect: "error",
+          headers,
+          body: JSON.stringify({ checkpoint_id: ckptId, path: String(p.path) }),
+        }, 12000);
+      } else {
+        resp = await fetchWithTimeout(`${ideBase}/api/rollback`, {
+          method: "POST",
+          redirect: "error",
+          headers,
+          body: JSON.stringify({ checkpoint_id: ckptId }),
+        }, 12000);
+      }
     } else {
-      resp = await fetch(`${ideBase}/api/checkpoints`, { method: "GET", redirect: "error", headers });
+      resp = await fetchWithTimeout(`${ideBase}/api/checkpoints`, { method: "GET", redirect: "error", headers }, 10000);
     }
     const data = await resp.json().catch(() => ({}));
     return { ok: resp.ok, status: resp.status, op, data };
@@ -2905,14 +3134,30 @@ async function runUiAction(action, params) {
     let ideHitl = null;
     let cockpitState = null;
     try {
-      const r1 = await fetch(`${ideBase}/api/cognitive/hitl`, { method: "GET", redirect: "error", headers });
+      const r1 = await fetchWithTimeout(`${ideBase}/api/cognitive/hitl`, { method: "GET", redirect: "error", headers }, 8000);
       if (r1.ok) ideHitl = await r1.json().catch(() => null);
     } catch (_) {}
     try {
-      const r2 = await fetch(`${cockpitOrigin}/api/cockpit/state`, { method: "GET", redirect: "error" });
+      const r2 = await fetchWithTimeout(`${cockpitOrigin}/api/cockpit/state`, { method: "GET", redirect: "error", headers }, 8000);
       if (r2.ok) cockpitState = await r2.json().catch(() => null);
     } catch (_) {}
-    return { ok: Boolean(ideHitl || cockpitState), ide_hitl: ideHitl, cockpit_state: cockpitState };
+    if (!cockpitState) {
+      try {
+        const r3 = await fetchWithTimeout(`${ideBase}/api/cockpit/state`, { method: "GET", redirect: "error", headers }, 8000);
+        if (r3.ok) cockpitState = await r3.json().catch(() => null);
+      } catch (_) {}
+    }
+    const normPending = (ideHitl && Array.isArray(ideHitl.pending))
+      ? ideHitl.pending
+      : (cockpitState && Array.isArray(cockpitState.pending_approvals)
+        ? cockpitState.pending_approvals
+        : (cockpitState && Array.isArray(cockpitState.pending_tools)
+          ? cockpitState.pending_tools
+          : (cockpitState && Array.isArray(cockpitState.pending) ? cockpitState.pending : [])));
+    const normalizedIdeHitl = ideHitl && typeof ideHitl === "object"
+      ? { ...ideHitl, pending: normPending }
+      : { pending: normPending };
+    return { ok: Boolean(ideHitl || cockpitState), ide_hitl: normalizedIdeHitl, cockpit_state: cockpitState };
   }
   if (action === "ide_hitl_decide") {
     const decision = String(p.decision || "").toLowerCase() === "approve" ? "approve" : "deny";
@@ -2921,13 +3166,16 @@ async function runUiAction(action, params) {
     const headers = { "Content-Type": "application/json" };
     if (bridgeState.settings.ideToken) headers.Authorization = `Bearer ${bridgeState.settings.ideToken}`;
     let ideRes = null;
+    const hitlPayload = decision === "approve"
+      ? { id, challenge_id: p.challenge_id || id, approved: true, signature_hex: p.signature_hex || "" }
+      : { id, approved: false };
     try {
-      const r1 = await fetch(`${ideBase}/api/cognitive/hitl/${decision}`, {
+      const r1 = await fetchWithTimeout(`${ideBase}/api/cognitive/hitl/${decision}`, {
         method: "POST",
         redirect: "error",
         headers,
-        body: JSON.stringify({ id, approved: decision === "approve" }),
-      });
+        body: JSON.stringify(hitlPayload),
+      }, 8000);
       ideRes = { ok: r1.ok, status: r1.status, data: await r1.json().catch(() => ({})) };
     } catch (err) {
       ideRes = { ok: false, error: String((err && err.message) || err) };
@@ -2935,13 +3183,26 @@ async function runUiAction(action, params) {
     if (!ideRes.ok) {
       try {
         const cockpitOrigin = extractLoopbackOrigin(bridgeState.settings.cockpitUrl || DEFAULT_SETTINGS.cockpitUrl);
-        const r2 = await fetch(`${cockpitOrigin}/api/agent/approve_tool`, {
+        const r2 = await fetchWithTimeout(`${cockpitOrigin}/api/agent/approve_tool`, {
           method: "POST",
           redirect: "error",
-          headers: { "Content-Type": "application/json" },
+          headers,
           body: JSON.stringify({ id, approved: decision === "approve" }),
-        });
-        return { ok: r2.ok, status: r2.status, decision, source: "cockpit", data: await r2.json().catch(() => ({})) };
+        }, 8000);
+        if (r2.ok) {
+          return { ok: true, status: r2.status, decision, source: "cockpit", data: await r2.json().catch(() => ({})) };
+        }
+      } catch (_) {}
+      try {
+        const r3 = await fetchWithTimeout(`${ideBase}/api/agent/approve_tool`, {
+          method: "POST",
+          redirect: "error",
+          headers,
+          body: JSON.stringify({ id, approved: decision === "approve" }),
+        }, 8000);
+        if (r3.ok) {
+          return { ok: true, status: r3.status, decision, source: "web_ide_tool", data: await r3.json().catch(() => ({})) };
+        }
       } catch (_) {}
     }
     return { ok: Boolean(ideRes && ideRes.ok), decision, source: "web_ide", data: ideRes };
@@ -3031,14 +3292,19 @@ async function runUiAction(action, params) {
     const origin = extractLoopbackOrigin(bridgeState.settings.cockpitUrl || DEFAULT_SETTINGS.cockpitUrl);
     if (typeof fetch !== "function") return { ok: false, error: "fetch_unavailable" };
     const t0 = Date.now();
-    const resp = await fetch(`${origin}/health`, { method: "GET", redirect: "error" });
+    const headers = {};
+    if (bridgeState.settings.ideToken) headers.Authorization = `Bearer ${bridgeState.settings.ideToken}`;
+    let resp = await fetchWithTimeout(`${origin}/health`, { method: "GET", redirect: "error" }, 8000);
+    if (resp.status === 404) {
+      resp = await fetchWithTimeout(`${origin}/api/health`, { method: "GET", redirect: "error" }, 8000);
+    }
     const text = await resp.text().catch(() => "");
     let healthData = {};
     try { healthData = text ? JSON.parse(text) : {}; } catch (_) { healthData = { raw: text.slice(0, 400) }; }
     let cockpitData = null;
     for (const cPath of ["/api/cockpit/state", "/api/cockpit/status"]) {
       try {
-        const cResp = await fetch(`${origin}${cPath}`, { method: "GET", redirect: "error" });
+        const cResp = await fetchWithTimeout(`${origin}${cPath}`, { method: "GET", redirect: "error", headers }, 8000);
         if (cResp.ok) {
           cockpitData = await cResp.json().catch(() => null);
           if (cockpitData) break;
@@ -3183,6 +3449,8 @@ async function runUiAction(action, params) {
     let ollamaBaseForProbe = "";
     let timeoutHandle = null;
     let ceilingHandle = null;
+    let busyExtensions = 0;
+    const MAX_BUSY_EXTENSIONS = 2;
     const totalStart = Date.now();
     const probeOllamaBusy = async () => {
       if (!ollamaBaseForProbe || typeof fetch !== "function") return false;
@@ -3208,10 +3476,11 @@ async function runUiAction(action, params) {
       timeoutHandle = setTimeout(() => {
         if (requestFinished || thisCtrl !== controller || (thisCtrl.signal && thisCtrl.signal.aborted)) return;
         const isUltraStalled = isUltraHeavyCpuModel(usedModel) && activePartial.text.length === 0 && activePartial.thinkingChars === 0;
-        if (!hasExplicitTimeout && !isUltraStalled && (Date.now() - totalStart < ceilingTimeoutMs - 10000)) {
+        if (!hasExplicitTimeout && !isUltraStalled && busyExtensions < MAX_BUSY_EXTENSIONS && (Date.now() - totalStart < ceilingTimeoutMs - 10000)) {
           probeOllamaBusy().then((busy) => {
             if (requestFinished || thisCtrl !== controller || (thisCtrl.signal && thisCtrl.signal.aborted)) return;
-            if (busy && (Date.now() - totalStart < ceilingTimeoutMs - 10000)) {
+            if (busy && busyExtensions < MAX_BUSY_EXTENSIONS && (Date.now() - totalStart < ceilingTimeoutMs - 10000)) {
+              busyExtensions += 1;
               scheduleAbortTimeout(streamIdleMs);
               return;
             }
@@ -3399,29 +3668,46 @@ async function runUiAction(action, params) {
               const dec = new TextDecoder("utf-8");
               let buf = "";
               let full = "";
+              let streamErr = "";
+              let sawStructured = false;
+              const processStreamLine = (rawLine) => {
+                if (!rawLine) {
+                  if (full && !sawStructured) full += "\n";
+                  return;
+                }
+                const trimmed = rawLine.trim();
+                if (!trimmed || trimmed === "[DONE]" || trimmed === "data: [DONE]") return;
+                const isSseData = trimmed.startsWith("data:");
+                const payloadStr = isSseData ? trimmed.slice(5).trim() : rawLine;
+                try {
+                  const obj = JSON.parse(payloadStr);
+                  sawStructured = true;
+                  if (obj && (obj.status === "error" || (typeof obj.error === "string" && obj.error))) {
+                    streamErr = String(obj.error || "workspace_agent_error");
+                    return;
+                  }
+                  const tok = obj.delta || obj.token || (obj.message && obj.message.content) || obj.content || obj.reply || obj.response || "";
+                  if (typeof tok === "string") full += tok;
+                } catch (_) {
+                  if (isSseData) sawStructured = true;
+                  full += (isSseData ? payloadStr : rawLine);
+                }
+                bridgeState.aiStream.text = full.slice(0, MAX_AI_ANSWER_CHARS);
+                bridgeState.aiStream.chars = full.length;
+                broadcastAiStreamThrottled();
+              };
               while (true) {
                 const ch = await reader.read();
                 if (!ch || ch.done) break;
                 buf += dec.decode(ch.value, { stream: true });
                 const lines = buf.split("\n");
                 buf = lines.pop() || "";
-                for (const rawLine of lines) {
-                  let line = rawLine.trim();
-                  if (!line || line === "[DONE]" || line === "data: [DONE]") continue;
-                  if (line.startsWith("data:")) line = line.slice(5).trim();
-                  try {
-                    const obj = JSON.parse(line);
-                    const tok = obj.delta || obj.token || (obj.message && obj.message.content) || obj.content || obj.reply || obj.response || "";
-                    if (typeof tok === "string") full += tok;
-                  } catch (_) {
-                    full += line;
-                  }
-                  bridgeState.aiStream.text = full.slice(0, MAX_AI_ANSWER_CHARS);
-                  bridgeState.aiStream.chars = full.length;
-                  broadcastAiStreamThrottled();
-                }
+                for (const rawLine of lines) processStreamLine(rawLine);
               }
-              if (full.trim()) {
+              if (buf) processStreamLine(buf);
+              if (streamErr && !full.trim()) {
+                attempts.push({ backend: "web_ide_stream", endpoint: `${ideBase}/api/chat_stream`, status: sResp.status, error: streamErr, duration_ms: Date.now() - tStream });
+              } else if (full.trim()) {
                 attempts.push({ backend: "web_ide_stream", endpoint: `${ideBase}/api/chat_stream`, status: sResp.status, error: null, duration_ms: Date.now() - tStream });
                 await recordTurn(full.trim(), "workspace_agent");
                 return {
@@ -3448,14 +3734,47 @@ async function runUiAction(action, params) {
         }
         const t0 = Date.now();
         try {
+          bridgeState.aiStream = {
+            active: true,
+            model: requestedBackend === "workspace_agent" ? "workspace_agent" : (p.model || "web_ide"),
+            prompt: prompt.slice(0, 500),
+            text: "",
+            chars: 0,
+            thinking_chars: 0,
+            started_ms: totalStart,
+          };
+          broadcastAiStreamThrottled(true);
           const fetchOpts = { method: "POST", redirect: "error", headers, body: JSON.stringify(chatBody) };
           if (controller) fetchOpts.signal = controller.signal;
           const resp = await fetch(`${ideBase}/api/chat`, fetchOpts);
-          const data = await resp.json().catch(() => ({}));
+          let data = null;
+          let parseFailed = false;
+          if (typeof resp.text === "function") {
+            const rawText = await resp.text().catch(() => "");
+            if (rawText) {
+              try {
+                data = JSON.parse(rawText);
+              } catch (_) {
+                parseFailed = true;
+              }
+            }
+          } else {
+            data = await resp.json().catch(() => null);
+          }
           if (wasAborted(null)) {
             const abortErr = new Error(timedOut ? "timeout" : "cancelled");
             abortErr.name = "AbortError";
             throw abortErr;
+          }
+          if (resp.ok && parseFailed) {
+            attempts.push({
+              backend: "web_ide",
+              endpoint: `${ideBase}/api/chat`,
+              status: resp.status,
+              error: "invalid_non_json_response",
+              duration_ms: Date.now() - t0,
+            });
+            return null;
           }
           attempts.push({
             backend: "web_ide",
@@ -3464,8 +3783,18 @@ async function runUiAction(action, params) {
             error: resp.ok ? null : String((data && data.error) || `HTTP ${resp.status}`),
             duration_ms: Date.now() - t0,
           });
-          if (resp.ok) {
-            const answer = extractSafeAiAnswer(data);
+          if (resp.ok && data) {
+            const answer = String(extractSafeAiAnswer(data) || "").trim();
+            if (!answer) {
+              attempts.push({
+                backend: "web_ide",
+                endpoint: `${ideBase}/api/chat`,
+                status: resp.status,
+                error: "empty_ide_response",
+                duration_ms: Date.now() - t0,
+              });
+              return null;
+            }
             await recordTurn(answer, requestedBackend === "workspace_agent" ? "workspace_agent" : (p.model || "web_ide"));
             return {
               ok: true,
@@ -3696,8 +4025,9 @@ async function runUiAction(action, params) {
                 attempts,
               };
             }
-            if (timedOut && (!hasExplicitTimeout || p.allow_timeout_fallback === true)) {
+            if (timedOut && !activeAiCancelReason && (!hasExplicitTimeout || p.allow_timeout_fallback === true)) {
               const tagsCtrl = typeof AbortController === "function" ? new AbortController() : null;
+              activeAiAbortController = tagsCtrl;
               const tagsTimer = tagsCtrl ? setTimeout(() => { try { tagsCtrl.abort(); } catch (_) {} }, 5000) : null;
               let fallbackModel = "";
               try {
@@ -3710,6 +4040,9 @@ async function runUiAction(action, params) {
                 }
               } catch (_) {} finally {
                 if (tagsTimer !== null) clearTimeout(tagsTimer);
+              }
+              if (activeAiCancelReason === "cancelled_by_user" || activeAiCancelReason === "superseded") {
+                return recordAiError(buildAbortResult("ollama"));
               }
               if (fallbackModel && fallbackModel !== usedModel) {
                 attempts.push({
@@ -3849,6 +4182,8 @@ function getUiStatusSnapshot(includeToken = false) {
     ai_last_error: bridgeState.aiLastError,
     last_picked_element: bridgeState.lastPickedElement,
     ram_pressure: bridgeState.ramPressure,
+    kill_switch_engaged: Boolean(bridgeState.killSwitchEngaged),
+    macro_recording: bridgeState.macroRecording,
     failed_request_count: bridgeState.failedRequests.length,
     recent_events: bridgeState.recentEvents.slice(0, MAX_UI_EVENTS),
     settings: settingsOut,
@@ -3969,6 +4304,9 @@ browser.webRequest.onBeforeRequest.addListener(
               filter.disconnect();
             }
           } catch (_) {}
+          pendingRequests.set(`${details.requestId}:mockRule`, {
+            status: Number(rule.mock_status || 200),
+          });
           break;
         }
       }
@@ -4032,6 +4370,7 @@ try {
   browser.webRequest.onBeforeRequest.addListener(
     (details) => {
       if (neckoRules.length === 0) return;
+      const rewriteOps = [];
       for (const r of neckoRules) {
         if (!matchNeckoRule(details.url, r)) continue;
         if (r.block) {
@@ -4039,8 +4378,11 @@ try {
           return { cancel: true };
         }
         if (r.rewrite_find) {
-          attachResponseBodyRewrite(details.requestId, r.rewrite_find, r.rewrite_replace || "");
+          rewriteOps.push({ find: r.rewrite_find, replace: r.rewrite_replace || "" });
         }
+      }
+      if (rewriteOps.length > 0) {
+        attachResponseBodyRewrite(details.requestId, rewriteOps);
       }
     },
     { urls: ["http://*/*", "https://*/*"] },
@@ -4073,13 +4415,21 @@ if (browser.webRequest && browser.webRequest.onHeadersReceived) {
   try {
     browser.webRequest.onHeadersReceived.addListener(
       (details) => {
-        if (neckoRules.length === 0 || !details.responseHeaders) return;
+        const mockMeta = pendingRequests.get(`${details.requestId}:mockRule`);
+        if (mockMeta) pendingRequests.delete(`${details.requestId}:mockRule`);
+        if (!details.responseHeaders) return;
         let headers = details.responseHeaders;
         let changed = false;
-        for (const r of neckoRules) {
-          if (r.resp_headers && matchNeckoRule(details.url, r)) {
-            headers = applyHeaderMutations(headers, r.resp_headers);
-            changed = true;
+        if (mockMeta) {
+          headers = applyHeaderMutations(headers, { "Content-Type": "application/json" });
+          changed = true;
+        }
+        if (neckoRules.length > 0) {
+          for (const r of neckoRules) {
+            if (r.resp_headers && matchNeckoRule(details.url, r)) {
+              headers = applyHeaderMutations(headers, r.resp_headers);
+              changed = true;
+            }
           }
         }
         if (changed) return { responseHeaders: headers };
@@ -4120,6 +4470,12 @@ if (browser.tabs && browser.tabs.onRemoved) {
   browser.tabs.onRemoved.addListener((tabId, removeInfo) => {
     if (tabId === lastActiveWebTabId) {
       lastActiveWebTabId = null;
+    }
+    appliedCssByTab.delete(tabId);
+    baselineShotsByTab.delete(String(tabId));
+    lastDomainRuleApplyByTab.delete(tabId);
+    if (bridgeState.macroRecording && bridgeState.macroRecording.tabId === tabId) {
+      bridgeState.macroRecording = { active: false, tabId: null };
     }
     if (!isStreamAllowedBySettings("tab_removed")) return;
     postNative({
@@ -4181,7 +4537,13 @@ if (browser.tabs && browser.tabs.onUpdated) {
 if (browser.webNavigation && browser.webNavigation.onCommitted) {
   browser.webNavigation.onCommitted.addListener((details) => {
     if (details.frameId === 0 && details.url && !isDeniedUrl(details.url)) {
+      lastDomainRuleApplyByTab.set(details.tabId, { url: details.url, ts: Date.now() });
       applyDomainRulesForTab(details.tabId, details.url).catch(() => {});
+      for (const s of inlineUserScripts) {
+        if (s.matches.some((pat) => matchGlobPattern(pat, details.url))) {
+          executeUserScriptSafe(details.tabId, "MAIN", s.code, []).catch(() => {});
+        }
+      }
     }
     if (!isStreamAllowedBySettings("webnav_committed")) return;
     postNative({
@@ -4206,8 +4568,12 @@ if (browser.webNavigation && browser.webNavigation.onCompleted) {
         ts_ms: Date.now(),
       });
     }
-    if (details.frameId === 0 && bridgeState.settings.domainRules.length > 0) {
-      applyDomainRulesForTab(details.tabId, details.url || "").catch(() => {});
+    if (details.frameId === 0 && details.url && !isDeniedUrl(details.url) && bridgeState.settings.domainRules.length > 0) {
+      const prev = lastDomainRuleApplyByTab.get(details.tabId);
+      if (!prev || prev.url !== details.url || (Date.now() - prev.ts) > 1500) {
+        lastDomainRuleApplyByTab.set(details.tabId, { url: details.url, ts: Date.now() });
+        applyDomainRulesForTab(details.tabId, details.url).catch(() => {});
+      }
     }
   });
 }
@@ -4294,10 +4660,12 @@ function createMenuItems() {
 if (browser.contextMenus && browser.contextMenus.onClicked) {
   browser.contextMenus.onClicked.addListener((info, tab) => {
     if (info.menuItemId === "hagibis-send-selection") {
+      const selUrl = info.pageUrl || (tab ? tab.url : "");
+      if (selUrl && isDeniedUrl(selUrl)) return;
       postNative({
         type: "selection_context",
         tab_id: tab ? tab.id : null,
-        url: info.pageUrl || (tab ? tab.url : ""),
+        url: selUrl,
         selection_text: String(info.selectionText || "").slice(0, 8192),
         ts_ms: Date.now(),
       });
@@ -4433,10 +4801,12 @@ if (browser.omnibox && browser.omnibox.onInputEntered) {
       sendUiPing().catch(() => {});
       runUiAction("cockpit_status", {}).catch(() => {});
     } else if (lower === "ide") {
-      try {
-        const safeIdeUrl = assertLoopbackIdeUrl(bridgeState.settings.ideUrl || DEFAULT_SETTINGS.ideUrl);
-        if (browser.tabs && browser.tabs.create) browser.tabs.create({ url: safeIdeUrl });
-      } catch (_) {}
+      loadSettings().then(() => {
+        try {
+          const safeIdeUrl = assertLoopbackIdeUrl(bridgeState.settings.ideUrl || DEFAULT_SETTINGS.ideUrl);
+          if (browser.tabs && browser.tabs.create) browser.tabs.create({ url: safeIdeUrl });
+        } catch (_) {}
+      }).catch(() => {});
     } else if (lower === "dom") {
       runUiAction("send_page_context", {}).catch(() => {});
     } else if (lower === "md") {
@@ -4457,29 +4827,49 @@ if (browser.omnibox && browser.omnibox.onInputEntered) {
     } else if (lower === "ram") {
       runUiAction("firefox_mem_pressure", {}).then((res) => {
         const inner = (res && res.result) || res;
-        if (inner && inner.advice && inner.advice !== "ok") {
+        const advice = inner ? String(inner.recommendation || inner.advice || "ok") : "ok";
+        if (advice !== "ok") {
           return executeInternalKernelCommand("tab_discard", { all_background: true }, null, null);
         }
         return inner;
       }).catch(() => {});
     } else if (lower === "ports") {
-      runUiAction("scan_dev_servers", {}).catch(() => {});
+      runUiAction("scan_dev_servers", {}).then((res) => {
+        const up = (res && Array.isArray(res.servers)) ? res.servers.filter((s) => s.up).map((s) => `:${s.port}`).join(", ") : "";
+        recordUiEvent({ type: "omnibox_ports", detail: up ? `UP: ${up}` : "No dev servers up", ts_ms: Date.now() });
+      }).catch(() => {});
     } else if (lower === "vitals") {
-      runUiAction("web_vitals", {}).catch(() => {});
+      runUiAction("web_vitals", {}).then((res) => {
+        recordUiEvent({ type: "omnibox_vitals", detail: res && res.ok ? JSON.stringify(res).slice(0, 140) : "vitals_failed", ts_ms: Date.now() });
+      }).catch(() => {});
     } else if (lower.startsWith("mock ")) {
       const pat = raw.slice(5).trim();
-      if (pat) runUiAction("set_network_mock", { mock: { url_pattern: pat, status: 200, headers: { "Content-Type": "application/json" }, body: '{"ok":true,"mocked":true}' } }).catch(() => {});
+      if (pat) {
+        runUiAction("set_network_mock", { mock: { url_pattern: pat, status: 200, headers: { "Content-Type": "application/json" }, body: '{"ok":true,"mocked":true}' } })
+          .then((res) => recordUiEvent({ type: "omnibox_mock", detail: `${pat} (${res && res.ok ? "ok" : "err"})`, ts_ms: Date.now() }))
+          .catch(() => {});
+      }
     } else if (lower.startsWith("snap save ")) {
-      runUiAction("dev_snapshot_save", { name: raw.slice(10).trim() }).catch(() => {});
+      const nm = raw.slice(10).trim();
+      runUiAction("dev_snapshot_save", { name: nm })
+        .then((res) => recordUiEvent({ type: "omnibox_snap", detail: `save ${nm} (${res && res.ok ? "ok" : "err"})`, ts_ms: Date.now() }))
+        .catch(() => {});
     } else if (lower.startsWith("snap load ")) {
-      runUiAction("dev_snapshot_load", { name: raw.slice(10).trim() }).catch(() => {});
+      const nm = raw.slice(10).trim();
+      runUiAction("dev_snapshot_load", { name: nm })
+        .then((res) => recordUiEvent({ type: "omnibox_snap", detail: `load ${nm} (${res && res.ok ? "ok" : "err"})`, ts_ms: Date.now() }))
+        .catch(() => {});
     } else if (lower === "snap list") {
-      runUiAction("dev_snapshot_list", {}).catch(() => {});
+      runUiAction("dev_snapshot_list", {})
+        .then((res) => recordUiEvent({ type: "omnibox_snap", detail: `count=${res && Array.isArray(res.snapshots) ? res.snapshots.length : 0}`, ts_ms: Date.now() }))
+        .catch(() => {});
     } else if (lower === "inbox") {
       if (browser.sidebarAction && typeof browser.sidebarAction.open === "function") {
         try { browser.sidebarAction.open().catch(() => {}); } catch (_) {}
       }
-      runUiAction("browser_inbox_list", {}).catch(() => {});
+      runUiAction("browser_inbox_list", {})
+        .then((res) => recordUiEvent({ type: "omnibox_inbox", detail: `count=${res && res.count ? res.count : 0}`, ts_ms: Date.now() }))
+        .catch(() => {});
     } else if (lower === "clear") {
       runUiAction("ai_chat_clear", {}).catch(() => {});
     } else if (lower.startsWith("ask ")) {
@@ -4505,9 +4895,10 @@ browser.alarms.onAlarm.addListener((alarm) => {
       sendHostRpc("host_mem_pressure", {}).then((res) => {
         const pressure = (res && res.result) || res;
         if (!pressure || typeof pressure !== "object" || pressure.ok === false) return;
-        bridgeState.ramPressure = pressure;
-        broadcastUiEvent({ type: "ram_pressure", pressure });
-        const advice = String(pressure.advice || "ok");
+        const advice = String(pressure.recommendation || pressure.advice || "ok");
+        const normPressure = { ...pressure, advice, recommendation: advice };
+        bridgeState.ramPressure = normPressure;
+        broadcastUiEvent({ type: "ram_pressure", pressure: normPressure });
         if (advice === "discard_idle_tabs" || advice === "throttle_and_discard") {
           if (browser.action && typeof browser.action.setBadgeText === "function") {
             try {
