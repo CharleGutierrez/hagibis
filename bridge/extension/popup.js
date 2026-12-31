@@ -23,10 +23,68 @@ let lastRenderedAiErrorTs = 0;
 let liveStreamBubble = null;
 let liveStreamBody = null;
 let didAutoFocusAiTab = false;
+let popupSettingsHydrated = false;
+let popupToastTimer = null;
+const popupArmedButtons = new WeakMap();
+
+function announcePopup(msg) {
+  const el = document.getElementById("popup-live-status");
+  if (el) el.textContent = String(msg || "");
+}
+
+function showPopupToast(msg, kind) {
+  const el = document.getElementById("popup-toast");
+  if (el) {
+    el.textContent = String(msg || "");
+    el.className = kind === "err" ? "toast-bar err" : (kind === "ok" ? "toast-bar ok" : "toast-bar");
+    if (popupToastTimer !== null) clearTimeout(popupToastTimer);
+    popupToastTimer = setTimeout(() => {
+      if (el.textContent === String(msg || "")) el.textContent = "";
+    }, 3500);
+  }
+  announcePopup(msg);
+}
+
+function armPopupConfirm(btn, armedLabel) {
+  if (!btn) return true;
+  const entry = popupArmedButtons.get(btn);
+  if (entry) {
+    clearTimeout(entry.timer);
+    popupArmedButtons.delete(btn);
+    btn.textContent = entry.orig;
+    if (btn.classList && btn.classList.remove) btn.classList.remove("confirm-armed");
+    return true;
+  }
+  const orig = btn.textContent;
+  btn.textContent = armedLabel || "Confirm?";
+  if (btn.classList && btn.classList.add) btn.classList.add("confirm-armed");
+  announcePopup(`Press again to confirm ${orig}`);
+  const timer = setTimeout(() => {
+    popupArmedButtons.delete(btn);
+    btn.textContent = orig;
+    if (btn.classList && btn.classList.remove) btn.classList.remove("confirm-armed");
+  }, 3500);
+  popupArmedButtons.set(btn, { orig, timer });
+  return false;
+}
+
+function isPopupNearBottom(el) {
+  if (!el || typeof el.scrollHeight !== "number" || typeof el.scrollTop !== "number" || typeof el.clientHeight !== "number") {
+    return true;
+  }
+  return (el.scrollHeight - el.scrollTop - el.clientHeight) < 48;
+}
 
 function activatePopupTab(target) {
   if (!target) return;
-  document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset && b.dataset.tab === target));
+  document.querySelectorAll(".tab-btn").forEach((b) => {
+    const active = Boolean(b.dataset && b.dataset.tab === target);
+    b.classList.toggle("active", active);
+    if (typeof b.setAttribute === "function") {
+      b.setAttribute("aria-selected", active ? "true" : "false");
+      b.setAttribute("tabindex", active ? "0" : "-1");
+    }
+  });
   document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${target}`));
   try {
     if (typeof localStorage !== "undefined" && localStorage && typeof localStorage.setItem === "function") {
@@ -116,6 +174,11 @@ function setAiBusyState(busy) {
   if (askBtn) {
     askBtn.disabled = aiInFlight;
     askBtn.textContent = aiInFlight ? "Thinking..." : "Ask";
+  }
+  const stopBtn = document.getElementById("btn-ai-cancel");
+  if (stopBtn) {
+    stopBtn.disabled = !aiInFlight;
+    if (stopBtn.classList && stopBtn.classList.toggle) stopBtn.classList.toggle("danger", aiInFlight);
   }
   for (const pid of ["btn-ai-preset-summary", "btn-ai-preset-fix", "btn-ai-preset-audit", "btn-ai-preset-plan"]) {
     const el = document.getElementById(pid);
@@ -475,6 +538,7 @@ function setKillSwitchVisual(engaged) {
   if (!btn) return;
   btn.classList.toggle("engaged", killSwitchEngaged);
   btn.textContent = killSwitchEngaged ? "Release Kill" : "Kill-Switch";
+  if (typeof btn.setAttribute === "function") btn.setAttribute("aria-pressed", killSwitchEngaged ? "true" : "false");
 }
 
 function initProcessGrid() {
@@ -487,6 +551,7 @@ function initProcessGrid() {
     node.id = `proc-node-${stage}`;
     node.textContent = stage;
     node.title = `Step ${stage}`;
+    if (typeof node.setAttribute === "function") node.setAttribute("aria-label", `Stage ${stage}: idle`);
     node.addEventListener("click", () => runPipelineStage(stage, idx));
     grid.appendChild(node);
   });
@@ -496,9 +561,15 @@ async function runPipelineStage(stage, idx) {
   const node = document.getElementById(`proc-node-${stage}`);
   const cap = document.getElementById("proc-caption");
   const bar = document.getElementById("proc-svg-progress");
-  if (node) node.className = "proc-node active";
+  const wrap = document.getElementById("proc-progress-wrap");
+  if (node) {
+    node.className = "proc-node active";
+    node.textContent = `${stage}…`;
+    if (typeof node.setAttribute === "function") node.setAttribute("aria-label", `Stage ${stage}: running`);
+  }
   if (cap) cap.textContent = `Running ${stage}...`;
   if (bar) bar.setAttribute("x2", String(Math.round(((idx + 0.5) / PIPELINE_STAGES.length) * 320)));
+  if (wrap && typeof wrap.setAttribute === "function") wrap.setAttribute("aria-valuenow", String(Math.round(((idx + 0.5) / PIPELINE_STAGES.length) * 100)));
   let res;
   try {
     res = await browser.runtime.sendMessage({
@@ -510,8 +581,13 @@ async function runPipelineStage(stage, idx) {
     res = { ok: false, error: String(err && err.message ? err.message : err) };
   }
   const ok = Boolean(res && res.ok && (!res.data || res.data.passed !== false));
-  if (node) node.className = ok ? "proc-node ok" : "proc-node err";
+  if (node) {
+    node.className = ok ? "proc-node ok" : "proc-node err";
+    node.textContent = ok ? `${stage}✓` : `${stage}✕`;
+    if (typeof node.setAttribute === "function") node.setAttribute("aria-label", `Stage ${stage}: ${ok ? "passed" : "failed"}`);
+  }
   if (bar) bar.setAttribute("x2", String(Math.round(((idx + 1) / PIPELINE_STAGES.length) * 320)));
+  if (wrap && typeof wrap.setAttribute === "function") wrap.setAttribute("aria-valuenow", String(Math.round(((idx + 1) / PIPELINE_STAGES.length) * 100)));
   if (cap) {
     const detail = (res && res.data && (res.data.summary || res.data.error)) || (res && res.error) || (ok ? "PASS" : "FAIL");
     cap.textContent = `${stage}: ${String(detail).slice(0, 72)}`;
@@ -618,11 +694,17 @@ function renderEvents(events) {
 }
 
 async function refreshStatus() {
+  if (typeof document !== "undefined" && document.hidden) return;
   try {
     const st = await browser.runtime.sendMessage({ type: "hagibis_ui_get_status" });
     if (!st) return;
     if (st.settings && st.settings.ideUrl) currentIdeUrl = st.settings.ideUrl;
     if (st.settings && st.settings.cockpitUrl) currentCockpitUrl = st.settings.cockpitUrl;
+    if (!popupSettingsHydrated && st.settings && (st.settings.aiBackend === "workspace_agent" || st.settings.aiBackend === "ollama")) {
+      popupSettingsHydrated = true;
+      const bEl = document.getElementById("select-ai-backend");
+      if (bEl) bEl.value = st.settings.aiBackend;
+    }
     const badge = document.getElementById("status-badge");
     if (badge) {
       badge.textContent = st.connected ? "CONNECTED" : "OFFLINE";
@@ -637,10 +719,11 @@ async function refreshStatus() {
     if (aiInFlight && activeThinkingBody && st.ai_stream && st.ai_stream.active) {
       const secs = Math.floor((Date.now() - activeThinkingStart) / 1000);
       if (st.ai_stream.text) {
+        const chatLog = document.getElementById("ai-chat-log");
+        const stick = isPopupNearBottom(chatLog);
         activeHasStreamedText = true;
         activeThinkingBody.textContent = `${st.ai_stream.text}\n\n... (${secs}s)`;
-        const chatLog = document.getElementById("ai-chat-log");
-        if (chatLog) chatLog.scrollTop = chatLog.scrollHeight;
+        if (chatLog && stick) chatLog.scrollTop = chatLog.scrollHeight;
       } else if (st.ai_stream.thinking_chars > 0) {
         activeHasStreamedText = true;
         activeThinkingBody.textContent = `Thinking with ${st.ai_stream.model || activeThinkingModel}... ${secs}s (${st.ai_stream.thinking_chars} reasoning chars)`;
@@ -669,9 +752,23 @@ async function runAction(action, params) {
   }
 }
 
-document.querySelectorAll(".tab-btn").forEach((btn) => {
+const popupTabBtns = Array.from(document.querySelectorAll(".tab-btn"));
+popupTabBtns.forEach((btn, idx) => {
   btn.addEventListener("click", () => {
     activatePopupTab(btn.dataset.tab);
+  });
+  btn.addEventListener("keydown", (ev) => {
+    let nextIdx = -1;
+    if (ev.key === "ArrowRight") nextIdx = (idx + 1) % popupTabBtns.length;
+    else if (ev.key === "ArrowLeft") nextIdx = (idx - 1 + popupTabBtns.length) % popupTabBtns.length;
+    else if (ev.key === "Home") nextIdx = 0;
+    else if (ev.key === "End") nextIdx = popupTabBtns.length - 1;
+    if (nextIdx >= 0) {
+      ev.preventDefault();
+      const target = popupTabBtns[nextIdx];
+      activatePopupTab(target.dataset.tab);
+      if (typeof target.focus === "function") target.focus();
+    }
   });
 });
 
@@ -709,8 +806,12 @@ document.getElementById("btn-pick-element").addEventListener("click", async () =
 
 document.getElementById("btn-kill-switch").addEventListener("click", async () => {
   const next = !killSwitchEngaged;
+  if (next && !armPopupConfirm(document.getElementById("btn-kill-switch"), "Confirm Halt?")) return;
   const res = await runAction("ide_kill_switch", { engaged: next, reason: "firefox_popup_toggle" });
-  if (res && res.ok) setKillSwitchVisual(next);
+  if (res && res.ok) {
+    setKillSwitchVisual(next);
+    showPopupToast(next ? "Kill-switch engaged." : "Kill-switch released.", next ? "err" : "ok");
+  }
 });
 
 document.getElementById("btn-sidebar").addEventListener("click", async () => {
@@ -924,7 +1025,10 @@ document.getElementById("btn-set-mock").addEventListener("click", () => {
 document.getElementById("btn-clear-mocks").addEventListener("click", () => runAction("clear_network_mocks"));
 document.getElementById("btn-export-state").addEventListener("click", () => runAction("export_state"));
 document.getElementById("btn-storage-inspect").addEventListener("click", () => runAction("storage_inspect", { reveal: false }));
-document.getElementById("btn-clear-storage").addEventListener("click", () => runAction("clear_site_storage"));
+document.getElementById("btn-clear-storage").addEventListener("click", () => {
+  if (!armPopupConfirm(document.getElementById("btn-clear-storage"), "Confirm Clear?")) return;
+  runAction("clear_site_storage");
+});
 document.getElementById("btn-import-state").addEventListener("click", () => {
   try {
     const parsed = JSON.parse(document.getElementById("input-import-state").value || "{}");
@@ -947,9 +1051,11 @@ document.getElementById("btn-ai-cancel").addEventListener("click", async () => {
   await runAction("ask_hagibis_cancel");
 });
 document.getElementById("btn-ai-clear").addEventListener("click", async () => {
+  if (!armPopupConfirm(document.getElementById("btn-ai-clear"), "Confirm Clear?")) return;
   lastAiAnswer = "";
   await runAction("ai_chat_clear");
   renderAiChatLog([]);
+  showPopupToast("Chat cleared.", "ok");
 });
 const btnAiExpand = document.getElementById("btn-ai-expand");
 if (btnAiExpand) {
@@ -958,22 +1064,27 @@ if (btnAiExpand) {
     if (!box) return;
     const isExp = box.classList.toggle("expanded");
     btnAiExpand.textContent = isExp ? "Compact" : "Expand";
+    if (typeof btnAiExpand.setAttribute === "function") btnAiExpand.setAttribute("aria-expanded", isExp ? "true" : "false");
   });
 }
 document.getElementById("btn-ai-copy").addEventListener("click", async () => {
   const btn = document.getElementById("btn-ai-copy");
-  if (!lastAiAnswer) return;
+  if (!lastAiAnswer) { showPopupToast("No answer to copy.", "err"); return; }
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       await navigator.clipboard.writeText(lastAiAnswer);
+      showPopupToast("Answer copied.", "ok");
       if (btn) {
         const orig = btn.textContent;
         btn.textContent = "Copied!";
         setTimeout(() => { btn.textContent = orig; }, 1200);
       }
+    } else {
+      showPopupToast("Clipboard unavailable.", "err");
     }
   } catch (err) {
     setOutput(`Copy failed: ${err}`);
+    showPopupToast("Copy failed.", "err");
   }
 });
 document.getElementById("btn-ai-preset-summary").addEventListener("click", () => {
@@ -1048,6 +1159,8 @@ async function refreshFirefoxProcs() {
     killBtn.disabled = !p.safe_to_terminate;
     killBtn.title = p.safe_to_terminate ? "Terminate disposable child process" : "Protected browser process";
     killBtn.addEventListener("click", async () => {
+      if (!p.safe_to_terminate) return;
+      if (!armPopupConfirm(killBtn, "Confirm?")) return;
       await runAction("firefox_proc_terminate", { pid: p.pid });
       await refreshFirefoxProcs();
     });
@@ -1060,7 +1173,10 @@ async function refreshFirefoxProcs() {
 
 document.getElementById("btn-proc-refresh").addEventListener("click", refreshFirefoxProcs);
 document.getElementById("btn-mem-pressure").addEventListener("click", () => runAction("firefox_mem_pressure"));
-document.getElementById("btn-discard-idle").addEventListener("click", () => runAction("tab_discard", { all_background: true }));
+document.getElementById("btn-discard-idle").addEventListener("click", () => {
+  if (!armPopupConfirm(document.getElementById("btn-discard-idle"), "Confirm Discard?")) return;
+  runAction("tab_discard", { all_background: true });
+});
 
 document.getElementById("btn-necko-add").addEventListener("click", () => {
   const urlPattern = document.getElementById("input-necko-pattern").value.trim();
@@ -1116,6 +1232,7 @@ document.getElementById("btn-container-open").addEventListener("click", async ()
 document.getElementById("btn-container-list").addEventListener("click", () => runAction("container_list"));
 
 document.getElementById("btn-purge-cache").addEventListener("click", () => {
+  if (!armPopupConfirm(document.getElementById("btn-purge-cache"), "Confirm Purge?")) return;
   runAction("browsing_data_clear", { data_types: { cache: true, serviceWorkers: true } });
 });
 document.getElementById("btn-sessions-recent").addEventListener("click", () => runAction("sessions_recent", { max_results: 10 }));
@@ -1526,12 +1643,33 @@ onEl("btn-picked-clear", "click", async () => {
 });
 onEl("btn-container-delete", "click", async () => {
   if (!lastContainerId) { setOutput("Select/create a container first."); return; }
+  if (!armPopupConfirm(document.getElementById("btn-container-delete"), "Confirm Del?")) return;
   await runAction("container_remove", { cookie_store_id: lastContainerId });
   lastContainerId = "";
 });
 onEl("btn-tab-hard-reload", "click", () => runAction("tab_reload", { bypass_cache: true }));
-onEl("btn-tab-pin", "click", () => runAction("tab_pin", { pinned: true }));
-onEl("btn-tab-mute", "click", () => runAction("tab_mute", { muted: true }));
+onEl("btn-tab-pin", "click", async () => {
+  const tl = await runAction("tab_list");
+  const cur = (tl && tl.ok && Array.isArray(tl.tabs)) ? tl.tabs.find((t) => t && t.active) : null;
+  const nextPin = !(cur && cur.pinned);
+  await runAction("tab_pin", { pinned: nextPin });
+  showPopupToast(nextPin ? "Tab pinned." : "Tab unpinned.", "ok");
+});
+onEl("btn-tab-mute", "click", async () => {
+  const tl = await runAction("tab_list");
+  const cur = (tl && tl.ok && Array.isArray(tl.tabs)) ? tl.tabs.find((t) => t && t.active) : null;
+  const nextMute = !(cur && cur.mutedInfo && cur.mutedInfo.muted);
+  await runAction("tab_mute", { muted: nextMute });
+  showPopupToast(nextMute ? "Tab muted." : "Tab unmuted.", "ok");
+});
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && aiInFlight) {
+      runAction("ask_hagibis_cancel");
+      showPopupToast("Cancelling AI request…");
+    }
+  });
+}
 onEl("btn-tab-dup", "click", () => runAction("tab_duplicate", {}));
 onEl("btn-tab-pdf", "click", () => runAction("tab_save_pdf", {}));
 onEl("btn-tab-zoom-in", "click", () => runAction("tab_zoom", { zoom_factor: 1.25 }));

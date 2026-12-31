@@ -4,6 +4,92 @@ let lastEvalError = null;
 let lastErrors = [];
 let lastFailed = [];
 let dtStreamPort = null;
+let dtAiInFlight = false;
+let dtSettingsHydrated = false;
+let dtActiveWaitBody = null;
+let dtHasStreamed = false;
+
+function announceDt(msg) {
+  const el = document.getElementById("dt-live-status");
+  if (el) el.textContent = String(msg || "");
+}
+
+function setDtAiBusy(busy) {
+  dtAiInFlight = Boolean(busy);
+  const askBtn = document.getElementById("dt-ai-ask");
+  if (askBtn) {
+    askBtn.disabled = dtAiInFlight;
+    askBtn.textContent = dtAiInFlight ? "..." : "Ask";
+  }
+  const stopBtn = document.getElementById("dt-ai-stop");
+  if (stopBtn) {
+    stopBtn.disabled = !dtAiInFlight;
+    if (stopBtn.classList && stopBtn.classList.toggle) stopBtn.classList.toggle("danger", dtAiInFlight);
+  }
+}
+
+function appendDtInline(parent, text) {
+  const re = /(`[^`\n]+`|\*\*[^*\n]+\*\*)/g;
+  let last = 0;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+    const tok = m[0];
+    if (tok.startsWith("`")) {
+      const code = document.createElement("code");
+      code.className = "ai-inline-code";
+      code.textContent = tok.slice(1, -1);
+      parent.appendChild(code);
+    } else {
+      const strong = document.createElement("strong");
+      strong.textContent = tok.slice(2, -2);
+      parent.appendChild(strong);
+    }
+    last = re.lastIndex;
+  }
+  if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+}
+
+function renderDtRichText(container, raw) {
+  const parts = String(raw || "").split(/(```[^\n]*\n[\s\S]*?```)/g);
+  parts.forEach((part) => {
+    if (!part) return;
+    if (part.startsWith("```") && part.endsWith("```")) {
+      const nl = part.indexOf("\n");
+      const lang = nl > 3 ? part.slice(3, nl).trim() : "code";
+      const codeText = nl >= 0 ? part.slice(nl + 1, -3) : part.slice(3, -3);
+      const bar = document.createElement("div");
+      bar.className = "ai-code-bar";
+      const lbl = document.createElement("span");
+      lbl.textContent = lang || "code";
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "ai-code-btn";
+      copyBtn.textContent = "Copy";
+      copyBtn.addEventListener("click", async () => {
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(codeText);
+            copyBtn.textContent = "Copied!";
+            setTimeout(() => { copyBtn.textContent = "Copy"; }, 1200);
+          }
+        } catch (_) {}
+      });
+      bar.appendChild(lbl);
+      bar.appendChild(copyBtn);
+      const pre = document.createElement("pre");
+      pre.className = "ai-code";
+      pre.textContent = codeText;
+      container.appendChild(bar);
+      container.appendChild(pre);
+    } else {
+      const p = document.createElement("div");
+      p.className = "ai-p";
+      appendDtInline(p, part);
+      container.appendChild(p);
+    }
+  });
+}
 
 function setDtOut(val) {
   const el = document.getElementById("dt-output");
@@ -41,15 +127,16 @@ function renderDtAiLog(history) {
     box.appendChild(empty);
     return;
   }
-  items.slice(-8).forEach((m) => {
+  items.slice(-12).forEach((m) => {
     const b = document.createElement("div");
-    b.className = m.role === "user" ? "ai-msg ai-user" : "ai-msg ai-assistant";
+    b.className = m.role === "user" ? "ai-msg ai-user" : (m.role === "error" ? "ai-msg ai-error" : "ai-msg ai-assistant");
     const meta = document.createElement("div");
     meta.className = "ai-meta";
-    meta.textContent = m.role === "user" ? "YOU" : `HAGIBIS${m.model ? ` • ${m.model}` : ""}`;
+    meta.textContent = m.role === "user" ? "YOU" : (m.role === "error" ? "AI ERROR" : `HAGIBIS${m.model ? ` • ${m.model}` : ""}`);
     const txt = document.createElement("div");
     txt.className = "ai-text";
-    txt.textContent = String(m.content || "");
+    if (m.role === "assistant") renderDtRichText(txt, String(m.content || ""));
+    else txt.textContent = String(m.content || "");
     b.appendChild(meta);
     b.appendChild(txt);
     box.appendChild(b);
@@ -136,6 +223,7 @@ function renderDtErrorFeed() {
 }
 
 async function submitDtPrompt(text, extraCtx) {
+  if (dtAiInFlight) return;
   const prompt = String(text || "").trim();
   if (!prompt) return;
   const inp = document.getElementById("dt-ai-prompt");
@@ -143,35 +231,82 @@ async function submitDtPrompt(text, extraCtx) {
   const backendEl = document.getElementById("dt-ai-backend");
   const backend = backendEl ? backendEl.value : "ollama";
   const box = document.getElementById("dt-ai-log");
+  let waitRow = null;
+  let timer = null;
+  const started = Date.now();
+  dtHasStreamed = false;
   if (box) {
-    const wait = document.createElement("div");
-    wait.className = "muted";
-    wait.textContent = `Thinking (${backend})...`;
-    box.appendChild(wait);
+    waitRow = document.createElement("div");
+    waitRow.className = "ai-msg ai-assistant";
+    const meta = document.createElement("div");
+    meta.className = "ai-meta";
+    meta.textContent = `HAGIBIS • ${backend}`;
+    const body = document.createElement("div");
+    body.className = "ai-text";
+    body.textContent = `Thinking (${backend})... 0s`;
+    dtActiveWaitBody = body;
+    waitRow.appendChild(meta);
+    waitRow.appendChild(body);
+    box.appendChild(waitRow);
     box.scrollTop = box.scrollHeight;
+    timer = setInterval(() => {
+      if (dtHasStreamed) return;
+      const secs = Math.floor((Date.now() - started) / 1000);
+      body.textContent = `Thinking (${backend})... ${secs}s`;
+    }, 1000);
   }
-  const res = await dtRun("ask_hagibis", {
-    prompt,
-    backend,
-    context: extraCtx || undefined,
-    context_mode: "compact",
-    use_ide: true,
-  }).catch((err) => ({ ok: false, error: String((err && err.message) || err) }));
+  setDtAiBusy(true);
+  let res = null;
+  try {
+    res = await dtRun("ask_hagibis", {
+      prompt,
+      backend,
+      context: extraCtx || undefined,
+      context_mode: "compact",
+      use_ide: true,
+    }).catch((err) => ({ ok: false, error: String((err && err.message) || err) }));
+  } finally {
+    if (timer !== null) clearInterval(timer);
+    if (waitRow && waitRow.parentNode) waitRow.parentNode.removeChild(waitRow);
+    dtActiveWaitBody = null;
+    dtHasStreamed = false;
+    setDtAiBusy(false);
+  }
   setDtOut({ ok: Boolean(res && res.ok), mode: res && res.mode, model: res && res.model, error: res && res.error });
   const hist = await dtRun("ai_chat_history", {}).catch(() => null);
   if (hist && hist.ok && Array.isArray(hist.history)) renderDtAiLog(hist.history);
+  if (res && !res.ok && box) {
+    const errDiv = document.createElement("div");
+    errDiv.className = "ai-msg ai-error";
+    errDiv.textContent = String(res.error || "request_failed");
+    box.appendChild(errDiv);
+    box.scrollTop = box.scrollHeight;
+    announceDt(`AI error: ${res.error || "request_failed"}`);
+  }
 }
 
 async function refreshDtStatus() {
   try {
     const st = await browser.runtime.sendMessage({ type: "hagibis_ui_get_status" });
+    if (!dtSettingsHydrated && st && st.settings && (st.settings.aiBackend === "workspace_agent" || st.settings.aiBackend === "ollama")) {
+      dtSettingsHydrated = true;
+      const bEl = document.getElementById("dt-ai-backend");
+      if (bEl) bEl.value = st.settings.aiBackend;
+    }
     const badge = document.getElementById("dt-badge");
     if (st && badge) {
       badge.textContent = st.connected ? "CONNECTED" : "OFFLINE";
       badge.className = st.connected ? "badge ok" : "badge err";
     }
+    const recBtn = document.getElementById("dt-reconnect");
+    if (recBtn) recBtn.disabled = Boolean(st && st.connected);
     if (st && Array.isArray(st.recent_events)) {
-      lastErrors = st.recent_events.filter((e) => e && /error|fail|console/i.test(String(e.type || "")));
+      const tid = getInspectedTabId();
+      lastErrors = st.recent_events.filter((e) => {
+        if (!e || !/error|fail|console/i.test(String(e.type || ""))) return false;
+        if (tid !== null && e.tab_id !== undefined && e.tab_id !== null && Number(e.tab_id) !== Number(tid)) return false;
+        return true;
+      });
     }
     const fRes = await dtRun("failed_requests_list", {}).catch(() => null);
     if (fRes && fRes.ok && Array.isArray(fRes.items)) lastFailed = fRes.items;
@@ -196,6 +331,29 @@ dtOn("dt-errors-refresh", "click", refreshDtStatus);
 dtOn("dt-ping", "click", async () => {
   setDtOut(await browser.runtime.sendMessage({ type: "hagibis_ui_ping" }).catch((e) => ({ ok: false, error: String(e) })));
   await refreshDtStatus();
+});
+dtOn("dt-reconnect", "click", async () => {
+  setDtOut(await browser.runtime.sendMessage({ type: "hagibis_ui_reconnect" }).catch((e) => ({ ok: false, error: String(e) })));
+  await refreshDtStatus();
+});
+dtOn("dt-out-copy", "click", async () => {
+  const el = document.getElementById("dt-output");
+  const txt = el ? el.textContent || "" : "";
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(txt);
+      announceDt("Output copied.");
+    }
+  } catch (_) {}
+});
+dtOn("dt-out-clear", "click", () => {
+  const el = document.getElementById("dt-output");
+  if (el) el.textContent = "";
+});
+dtOn("dt-ai-clear", "click", async () => {
+  await dtRun("ai_chat_clear", {});
+  renderDtAiLog([]);
+  announceDt("AI chat cleared.");
 });
 dtOn("dt-semantic-dom", "click", async () => setDtOut(await dtRun("semantic_dom", { max_nodes: 120 })));
 dtOn("dt-extract-intel", "click", async () => setDtOut(await dtRun("extract_intelligence", { send_native: true })));
@@ -266,12 +424,30 @@ dtOn("dt-send-healer", "click", async () => {
   }
 });
 
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && dtAiInFlight) {
+      dtRun("ask_hagibis_cancel", {}).catch(() => {});
+      announceDt("Cancelling AI request.");
+    }
+  });
+}
+
 if (typeof browser !== "undefined" && browser.runtime && typeof browser.runtime.connect === "function") {
   try {
     dtStreamPort = browser.runtime.connect({ name: "hagibis_ui_stream" });
     if (dtStreamPort && dtStreamPort.onMessage && typeof dtStreamPort.onMessage.addListener === "function") {
       dtStreamPort.onMessage.addListener((ev) => {
-        if (ev && ev.type === "failed_request") refreshDtStatus().catch(() => {});
+        if (!ev || typeof ev !== "object") return;
+        if (ev.type === "failed_request") refreshDtStatus().catch(() => {});
+        if (ev.type === "picked_element" && ev.element && ev.element.selector) {
+          setDtOut({ picked_element: ev.element });
+          announceDt(`Picked element ${ev.element.selector}`);
+        }
+        if (ev.type === "ai_stream" && ev.stream && ev.stream.active && dtAiInFlight && dtActiveWaitBody && ev.stream.text) {
+          dtHasStreamed = true;
+          dtActiveWaitBody.textContent = `${ev.stream.text}\n\n... (streaming)`;
+        }
       });
     }
   } catch (_) {}

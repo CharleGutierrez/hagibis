@@ -2,6 +2,28 @@
 
 let domainRules = [];
 let promptSnippets = [];
+let optIsDirty = false;
+
+function setOptFeedback(msg, kind) {
+  const el = document.getElementById("opt-feedback");
+  if (!el) return;
+  el.textContent = String(msg || "");
+  el.className = kind === "err" ? "err" : (kind === "ok" ? "ok" : "muted");
+}
+
+function setOptDirty(dirty) {
+  optIsDirty = Boolean(dirty);
+  const badge = document.getElementById("opt-dirty-badge");
+  if (badge && badge.style) badge.style.display = optIsDirty ? "inline-block" : "none";
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("beforeunload", (ev) => {
+    if (!optIsDirty) return;
+    ev.preventDefault();
+    ev.returnValue = "";
+  });
+}
 
 function renderPromptSnippets() {
   const list = document.getElementById("opt-snippets-list");
@@ -23,6 +45,7 @@ function renderPromptSnippets() {
     del.textContent = "Delete";
     del.addEventListener("click", () => {
       promptSnippets.splice(idx, 1);
+      setOptDirty(true);
       renderPromptSnippets();
     });
     row.appendChild(meta);
@@ -53,6 +76,7 @@ function renderDomainRules() {
     del.textContent = "Delete";
     del.addEventListener("click", () => {
       domainRules.splice(idx, 1);
+      setOptDirty(true);
       renderDomainRules();
     });
     row.appendChild(meta);
@@ -93,14 +117,18 @@ async function loadOptions() {
     renderPromptSnippets();
     const deniedEl = document.getElementById("opt-denied-domains");
     if (deniedEl) deniedEl.value = Array.isArray(s.deniedDomains) ? s.deniedDomains.join("\n") : "";
+    setOptDirty(false);
   } catch (err) {
-    document.getElementById("opt-feedback").textContent = `Load failed: ${err}`;
+    setOptFeedback(`Load failed: ${err}`, "err");
   }
 }
 
 document.getElementById("opt-rule-add").addEventListener("click", () => {
   const host = document.getElementById("opt-rule-host").value.trim();
-  if (!host) return;
+  if (!host) {
+    setOptFeedback("Enter a host pattern to add a rule.", "err");
+    return;
+  }
   domainRules.push({
     host,
     css: document.getElementById("opt-rule-css").value,
@@ -112,6 +140,8 @@ document.getElementById("opt-rule-add").addEventListener("click", () => {
   document.getElementById("opt-rule-css").value = "";
   document.getElementById("opt-rule-mock-url").value = "";
   document.getElementById("opt-rule-mock-body").value = "";
+  setOptDirty(true);
+  setOptFeedback("Rule added — click Save Settings to persist.", "ok");
   renderDomainRules();
 });
 
@@ -122,12 +152,25 @@ if (optSnippetAddBtn) {
     const promptEl = document.getElementById("opt-snippet-prompt");
     const name = nameEl ? nameEl.value.trim() : "";
     const prompt = promptEl ? promptEl.value.trim() : "";
-    if (!name || !prompt) return;
+    if (!name || !prompt) {
+      setOptFeedback("Enter both snippet label and prompt template.", "err");
+      return;
+    }
     promptSnippets.push({ name: name.slice(0, 40), prompt: prompt.slice(0, 600) });
     if (nameEl) nameEl.value = "";
     if (promptEl) promptEl.value = "";
+    setOptDirty(true);
+    setOptFeedback("Snippet added — click Save Settings to persist.", "ok");
     renderPromptSnippets();
   });
+}
+
+for (const dirtyId of ["opt-model-url", "opt-cockpit-url", "opt-ide-url", "opt-ide-token", "opt-ai-backend", "opt-hmr", "opt-auto-ram-guard", "opt-dom", "opt-ws", "opt-layout", "opt-ajax", "opt-webnav", "opt-tabs", "opt-denied-domains"]) {
+  const el = document.getElementById(dirtyId);
+  if (el && typeof el.addEventListener === "function") {
+    el.addEventListener("change", () => setOptDirty(true));
+    el.addEventListener("input", () => setOptDirty(true));
+  }
 }
 
 function isLoopbackOriginUrl(raw) {
@@ -209,15 +252,22 @@ document.getElementById("opt-save").addEventListener("click", async () => {
   };
   try {
     const res = await browser.runtime.sendMessage({ type: "hagibis_ui_save_settings", settings });
-    document.getElementById("opt-feedback").textContent = res && res.ok ? "Saved!" : "Save failed.";
+    if (res && res.ok) {
+      setOptDirty(false);
+      setOptFeedback("Saved!", "ok");
+    } else {
+      setOptFeedback("Save failed.", "err");
+    }
   } catch (err) {
-    document.getElementById("opt-feedback").textContent = `Save error: ${(err && err.message) || err}`;
+    setOptFeedback(`Save error: ${(err && err.message) || err}`, "err");
   }
 });
 
 document.getElementById("opt-test").addEventListener("click", async () => {
   const modelUrlEl = document.getElementById("opt-model-url");
   const typedModelUrl = ((modelUrlEl ? modelUrlEl.value.trim() : "") || "http://127.0.0.1:11434").replace(/\/+$/, "");
+  const cockpitUrlEl = document.getElementById("opt-cockpit-url");
+  const typedCockpitUrl = ((cockpitUrlEl ? cockpitUrlEl.value.trim() : "") || "http://127.0.0.1:8998/cockpit").replace(/\/+$/, "");
   const typedUrl = document.getElementById("opt-ide-url").value.trim().replace(/\/+$/, "") || "http://127.0.0.1:4173";
   const typedToken = document.getElementById("opt-ide-token").value.trim();
   let nativePing;
@@ -236,6 +286,15 @@ document.getElementById("opt-test").addEventListener("click", async () => {
       modelCheck = { ok: false, error: String(err && err.message ? err.message : err) };
     }
   }
+  let cockpitCheck = { ok: false, skipped: true };
+  if (isLoopbackHttpUrl(typedCockpitUrl)) {
+    try {
+      const resp = await fetch(typedCockpitUrl, { method: "GET" });
+      cockpitCheck = { ok: resp.ok, status: resp.status, url: typedCockpitUrl };
+    } catch (err) {
+      cockpitCheck = { ok: false, error: String(err && err.message ? err.message : err) };
+    }
+  }
   let ideCheck = { ok: false, skipped: true };
   if (isLoopbackOriginUrl(typedUrl)) {
     try {
@@ -248,8 +307,12 @@ document.getElementById("opt-test").addEventListener("click", async () => {
   } else {
     ideCheck = { ok: false, error: "ide_url_must_be_loopback" };
   }
-  // Does not overwrite unsaved form inputs!
-  document.getElementById("opt-diag").textContent = JSON.stringify({ native_ping: nativePing, model_probe: modelCheck, ide_probe: ideCheck }, null, 2);
+  document.getElementById("opt-diag").textContent = JSON.stringify({
+    native_ping: nativePing,
+    model_probe: modelCheck,
+    cockpit_probe: cockpitCheck,
+    ide_probe: ideCheck,
+  }, null, 2);
 });
 
 loadOptions();

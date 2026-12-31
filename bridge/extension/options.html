@@ -6,19 +6,20 @@
   <link rel="stylesheet" href="popup.css">
 </head>
 <body class="options-body">
-  <div class="header" style="border-radius:8px; margin-bottom:14px; border:1px solid var(--border);">
+  <header class="header" style="border-radius:8px; margin-bottom:14px; border:1px solid var(--border);">
     <div class="brand">
-      <img src="icons/hagibis.svg" alt="Hagibis">
+      <img src="icons/hagibis.svg" alt="">
       <div>
-        <div class="brand-title">Hagibis AI — Firefox Bridge Options</div>
+        <h1 class="brand-title-h1">Hagibis AI — Firefox Bridge Options</h1>
         <div class="brand-sub">Native Messaging Host: hagibis_firefox_bridge • v0.4.1</div>
       </div>
     </div>
-    <span class="badge warn" id="opt-badge">CHECKING</span>
-  </div>
+    <span class="badge warn" id="opt-badge" role="status" aria-live="polite">CHECKING</span>
+  </header>
 
+  <main>
   <div class="card">
-    <div class="card-title">Connection &amp; Web IDE (Loopback Only)</div>
+    <div class="card-title"><h2 class="card-title-h2">Connection &amp; Web IDE (Loopback Only)</h2></div>
     <div class="row">
       <label for="opt-model-url" style="min-width:150px;">Model Switcher URL (Ollama)</label>
       <input type="text" id="opt-model-url" value="http://127.0.0.1:11434">
@@ -44,34 +45,34 @@
     </div>
     <div class="muted" style="margin-bottom:6px;">Security invariant: Bearer tokens are only sent to http://127.0.0.1, localhost, or [::1].</div>
     <div class="toggle-line">
-      <span>Enable HMR Hot-Reload &amp; State Preservation</span>
+      <label for="opt-hmr" style="cursor:pointer;flex:1;">Enable HMR Hot-Reload &amp; State Preservation</label>
       <input type="checkbox" id="opt-hmr" checked>
     </div>
     <div class="toggle-line">
-      <span>Auto-Discard Idle Tabs on 8 GB RAM Pressure (RAM Watchdog)</span>
+      <label for="opt-auto-ram-guard" style="cursor:pointer;flex:1;">Auto-Discard Idle Tabs on 8 GB RAM Pressure (RAM Watchdog)</label>
       <input type="checkbox" id="opt-auto-ram-guard">
     </div>
   </div>
 
   <div class="card">
-    <div class="card-title">Telemetry Streams</div>
-    <div class="toggle-line"><span>DOM Mutations &amp; Semantic Previews</span><input type="checkbox" id="opt-dom" checked></div>
-    <div class="toggle-line"><span>WebSocket Frame Inspector</span><input type="checkbox" id="opt-ws" checked></div>
-    <div class="toggle-line"><span>Layout Thrash (CLS / Jank)</span><input type="checkbox" id="opt-layout" checked></div>
-    <div class="toggle-line"><span>AJAX / Fetch Activity &amp; Mocks</span><input type="checkbox" id="opt-ajax" checked></div>
-    <div class="toggle-line"><span>WebNavigation Lifecycle</span><input type="checkbox" id="opt-webnav" checked></div>
-    <div class="toggle-line"><span>Tab Lifecycle Events</span><input type="checkbox" id="opt-tabs" checked></div>
+    <div class="card-title"><h2 class="card-title-h2">Telemetry Streams</h2></div>
+    <div class="toggle-line"><label for="opt-dom" style="cursor:pointer;flex:1;">DOM Mutations &amp; Semantic Previews</label><input type="checkbox" id="opt-dom" checked></div>
+    <div class="toggle-line"><label for="opt-ws" style="cursor:pointer;flex:1;">WebSocket Frame Inspector</label><input type="checkbox" id="opt-ws" checked></div>
+    <div class="toggle-line"><label for="opt-layout" style="cursor:pointer;flex:1;">Layout Thrash (CLS / Jank)</label><input type="checkbox" id="opt-layout" checked></div>
+    <div class="toggle-line"><label for="opt-ajax" style="cursor:pointer;flex:1;">AJAX / Fetch Activity &amp; Mocks</label><input type="checkbox" id="opt-ajax" checked></div>
+    <div class="toggle-line"><label for="opt-webnav" style="cursor:pointer;flex:1;">WebNavigation Lifecycle</label><input type="checkbox" id="opt-webnav" checked></div>
+    <div class="toggle-line"><label for="opt-tabs" style="cursor:pointer;flex:1;">Tab Lifecycle Events</label><input type="checkbox" id="opt-tabs" checked></div>
   </div>
 
   <div class="card">
-    <div class="card-title">Per-Domain Persistent Auto-Rules</div>
+    <div class="card-title"><h2 class="card-title-h2">Per-Domain Persistent Auto-Rules</h2></div>
     <div class="row">
-      <input type="text" id="opt-rule-host" placeholder="Host (e.g. 127.0.0.1 or app.local)">
-      <input type="text" id="opt-rule-mock-url" placeholder="Optional mock URL pattern">
-      <input type="number" id="opt-rule-mock-status" value="200" style="width:74px;">
+      <input type="text" id="opt-rule-host" aria-label="Rule host pattern" placeholder="Host (e.g. 127.0.0.1 or app.local)">
+      <input type="text" id="opt-rule-mock-url" aria-label="Rule optional mock URL pattern" placeholder="Optional mock URL pattern">
+      <input type="number" id="opt-rule-mock-status" aria-label="Rule mock HTTP status code" value="200" style="width:74px;">
     </div>
-    <textarea id="opt-rule-css" placeholder="Optional CSS injected automatically on matching host"></textarea>
-    <textarea id="opt-rule-mock-body" placeholder='Optional mock JSON body e.g. {"mock":true}' style="margin-top:6px;"></textarea>
+    <textarea id="opt-rule-css" aria-label="Rule optional injected CSS" placeholder="Optional CSS injected automatically on matching host"></textarea>
+    <textarea id="opt-rule-mock-body" aria-label="Rule optional mock JSON body" placeholder='Optional mock JSON body e.g. {"mock":true}' style="margin-top:6px;"></textarea>
     <div class="row" style="margin-top:6px;">
       <button type="button" class="btn" id="opt-rule-add">Add Rule</button>
     </div>
@@ -79,32 +80,40 @@
   </div>
 
   <div class="card">
-    <div class="card-title">Custom AI Prompt Snippets</div>
+    <div class="card-title"><h2 class="card-title-h2">Custom AI Prompt Snippets</h2></div>
     <div class="row">
-      <input type="text" id="opt-snippet-name" placeholder="Chip label (e.g. Tailwind Fix)" style="max-width:180px;">
-      <input type="text" id="opt-snippet-prompt" placeholder="Prompt template sent to Ask Hagibis AI">
+      <input type="text" id="opt-snippet-name" aria-label="Snippet chip label" placeholder="Chip label (e.g. Tailwind Fix)" style="max-width:180px;">
+      <input type="text" id="opt-snippet-prompt" aria-label="Snippet prompt template" placeholder="Prompt template sent to Ask Hagibis AI">
       <button type="button" class="btn" id="opt-snippet-add">Add</button>
     </div>
     <div id="opt-snippets-list" class="muted" style="margin-top:6px;">No custom prompt snippets saved.</div>
   </div>
 
   <div class="card">
-    <div class="card-title">Sensitive-Domain Denylist (Zero-Touch Sites)</div>
-    <textarea id="opt-denied-domains" placeholder="One domain per line (e.g. bank.com, mail.google.com, .gov)"></textarea>
+    <div class="card-title"><h2 class="card-title-h2">Sensitive-Domain Denylist (Zero-Touch Sites)</h2></div>
+    <textarea id="opt-denied-domains" aria-label="Sensitive domain denylist" placeholder="One domain per line (e.g. bank.com, mail.google.com, .gov)"></textarea>
     <div class="muted" style="margin-top:4px;">Telemetry, DOM extraction, mocks, macros, and AI page context are automatically disabled on matching hosts.</div>
   </div>
 
-  <div class="card">
+  <div class="card sticky-save-bar">
     <div class="inline-actions">
       <button type="button" class="btn primary" id="opt-save">Save Settings</button>
       <button type="button" class="btn" id="opt-test">Test Native Connection</button>
-      <span class="muted" id="opt-feedback"></span>
+      <span class="badge warn" id="opt-dirty-badge" style="display:none;">Unsaved changes</span>
+      <span class="muted" id="opt-feedback" role="status" aria-live="polite"></span>
     </div>
   </div>
 
   <div class="card">
-    <div class="card-title">Omnibox &amp; DevTools Quick Reference</div>
-    <pre class="output" style="margin:0;">Address bar (keyword: hgb):
+    <div class="card-title"><h2 class="card-title-h2">Omnibox, Keyboard Shortcuts &amp; DevTools Reference</h2></div>
+    <pre class="output unclipped" style="margin:0;">Keyboard shortcuts:
+  Alt+Shift+H   Open Hagibis Bridge Popup
+  Alt+Shift+B   Toggle Hagibis Symbiosis Sidebar
+  Alt+Shift+P   Activate Visual Element Picker
+  Alt+Shift+A   Ask Hagibis AI about active selection or page
+  Alt+Shift+R   HMR Reload active tab
+
+Address bar (keyword: hgb):
   hgb ping        Ping Native Messaging host
   hgb status      Probe Cockpit :8998 &amp; Native Host
   hgb ide         Open Hagibis Web IDE
@@ -128,12 +137,17 @@ DevTools: Press F12 -> open the "Hagibis AI" tab.</pre>
   </div>
 
   <div class="card">
-    <div class="card-title">Local Setup Diagnostics</div>
-    <pre class="output" id="opt-diag" style="margin:0;">Run:
-python3 bridge/install_firefox_bridge.py
+    <div class="card-title"><h2 class="card-title-h2">Local Setup Commands</h2></div>
+    <pre class="output unclipped" style="margin:0;">python3 bridge/install_firefox_bridge.py
 systemctl --user status hgb-firefox-bridge.service
 hgb browser status --json</pre>
   </div>
+
+  <div class="card">
+    <div class="card-title"><h2 class="card-title-h2">Live Connection Probe Diagnostics</h2></div>
+    <pre class="output" id="opt-diag" style="margin:0;">Click "Test Native Connection" to probe Native Host, Ollama, Cockpit, and Web IDE.</pre>
+  </div>
+  </main>
 
   <script src="options.js"></script>
 </body>

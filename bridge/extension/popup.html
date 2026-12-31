@@ -8,50 +8,51 @@
 <body class="popup-body">
   <header class="header">
     <div class="brand">
-      <img src="icons/hagibis.svg" alt="Hagibis">
+      <img src="icons/hagibis.svg" alt="">
       <div>
-        <div class="brand-title">Hagibis AI Bridge</div>
+        <h1 class="brand-title-h1">Hagibis AI Bridge</h1>
         <div class="brand-sub" id="ext-meta">v0.4.1 • hgb-ff-mv3-v1</div>
       </div>
     </div>
     <div class="header-actions">
       <button type="button" class="sb-layout-btn" id="btn-popup-width" title="Cycle popup width (580px / 680px / 760px / 460px)">580px</button>
       <button type="button" class="sb-layout-btn accent" id="btn-popout-sidebar" title="Open Hagibis Symbiosis in a wide 1040×780 window">Pop Out ↗</button>
-      <span class="badge warn" id="status-badge">CHECKING</span>
+      <span class="badge warn" id="status-badge" role="status" aria-live="polite">CHECKING</span>
     </div>
   </header>
 
-  <section class="stats-row">
+  <main>
+  <section class="stats-row" aria-label="Bridge connection metrics">
     <div><span class="stat-label">HOST PID</span><span class="stat-val" id="stat-pid">--</span></div>
     <div><span class="stat-label">RTT</span><span class="stat-val" id="stat-rtt">--</span></div>
     <div><span class="stat-label">QUEUED</span><span class="stat-val" id="stat-queue">0</span></div>
     <div><span class="stat-label">EVENTS</span><span class="stat-val" id="stat-events">0</span></div>
   </section>
 
-  <nav class="toolbar">
+  <nav class="toolbar" aria-label="Primary bridge actions">
     <button type="button" class="btn primary" id="btn-ping">Ping</button>
     <button type="button" class="btn" id="btn-reconnect">Reconnect</button>
     <button type="button" class="btn" id="btn-send-ctx">Send Page</button>
     <button type="button" class="btn" id="btn-screenshot">Shot</button>
     <button type="button" class="btn" id="btn-pick-element">Pick</button>
-    <button type="button" class="btn kill-btn" id="btn-kill-switch">Kill-Switch</button>
+    <button type="button" class="btn kill-btn" id="btn-kill-switch" aria-pressed="false">Kill-Switch</button>
     <button type="button" class="btn" id="btn-sidebar">Sidebar</button>
-    <button type="button" class="btn primary" id="btn-open-cockpit">Cockpit PWA</button>
+    <button type="button" class="btn" id="btn-open-cockpit">Cockpit PWA</button>
     <button type="button" class="btn" id="btn-open-ide">Web IDE</button>
     <button type="button" class="btn" id="btn-options">Options</button>
   </nav>
 
-  <div class="tabs" role="tablist">
-    <button type="button" class="tab-btn active" data-tab="perception">Perception</button>
-    <button type="button" class="tab-btn" data-tab="control">Control</button>
-    <button type="button" class="tab-btn" data-tab="network">Net &amp; State</button>
-    <button type="button" class="tab-btn" data-tab="internals">Internals</button>
-    <button type="button" class="tab-btn" data-tab="telemetry">AI &amp; Log</button>
+  <div class="tabs" role="tablist" aria-label="Hagibis sections">
+    <button type="button" class="tab-btn active" id="tab-btn-perception" role="tab" aria-selected="true" aria-controls="panel-perception" tabindex="0" data-tab="perception">Perception</button>
+    <button type="button" class="tab-btn" id="tab-btn-control" role="tab" aria-selected="false" aria-controls="panel-control" tabindex="-1" data-tab="control">Control</button>
+    <button type="button" class="tab-btn" id="tab-btn-network" role="tab" aria-selected="false" aria-controls="panel-network" tabindex="-1" data-tab="network">Net &amp; State</button>
+    <button type="button" class="tab-btn" id="tab-btn-internals" role="tab" aria-selected="false" aria-controls="panel-internals" tabindex="-1" data-tab="internals">Internals</button>
+    <button type="button" class="tab-btn" id="tab-btn-telemetry" role="tab" aria-selected="false" aria-controls="panel-telemetry" tabindex="-1" data-tab="telemetry">AI &amp; Log</button>
   </div>
 
-  <section class="panel active" id="panel-perception">
+  <section class="panel active" id="panel-perception" role="tabpanel" aria-labelledby="tab-btn-perception">
     <div class="card">
-      <div class="card-title">Semantic Viewport DOM, Intelligence &amp; HMR</div>
+      <div class="card-title"><h2 class="card-title-h2">Semantic Viewport DOM, Intelligence &amp; HMR</h2></div>
       <div class="inline-actions">
         <button type="button" class="btn primary" id="btn-semantic-dom">Extract Semantic DOM</button>
         <button type="button" class="btn" id="btn-extract-intel">Markdown/Tables/A11y</button>
@@ -62,11 +63,11 @@
     </div>
     <div class="card">
       <div class="card-title">
-        <span>Vitals, Responsive &amp; Visual Diff</span>
+        <h2 class="card-title-h2">Vitals, Responsive &amp; Visual Diff</h2>
         <span class="badge" id="diff-pct-badge">--</span>
       </div>
       <div class="inline-actions" style="margin-bottom:6px;">
-        <button type="button" class="btn primary" id="btn-web-vitals">Web Vitals</button>
+        <button type="button" class="btn" id="btn-web-vitals">Web Vitals</button>
         <button type="button" class="btn" id="btn-ask-why-slow">Ask AI: Why Slow?</button>
         <button type="button" class="btn" id="btn-overflow-check">Overflow Check</button>
       </div>
@@ -75,46 +76,46 @@
         <button type="button" class="btn" id="btn-vp-tablet">Tablet 768</button>
         <button type="button" class="btn" id="btn-vp-desktop">Desktop 1440</button>
         <button type="button" class="btn" id="btn-snap-baseline">Snap Baseline</button>
-        <button type="button" class="btn primary" id="btn-visual-diff">Visual Diff</button>
+        <button type="button" class="btn" id="btn-visual-diff">Visual Diff</button>
       </div>
-      <div id="visual-diff-box" class="muted">Snap a baseline before edits, then run Visual Diff.</div>
+      <div id="visual-diff-box" class="muted" role="status" aria-live="polite">Snap a baseline before edits, then run Visual Diff.</div>
     </div>
     <div class="card">
-      <div class="card-title">Shadow DOM &amp; Iframe Query</div>
+      <div class="card-title"><h2 class="card-title-h2">Shadow DOM &amp; Iframe Query</h2></div>
       <div class="row">
-        <input type="text" id="input-dom-selector" value="button, a, input" placeholder="CSS selector">
+        <input type="text" id="input-dom-selector" aria-label="Shadow DOM CSS selector" value="button, a, input" placeholder="CSS selector">
         <button type="button" class="btn" id="btn-dom-query">Query</button>
         <button type="button" class="btn" id="btn-highlight-el">Highlight</button>
       </div>
     </div>
     <div class="card">
-      <div class="card-title">Computed Style Inspector</div>
+      <div class="card-title"><h2 class="card-title-h2">Computed Style Inspector</h2></div>
       <div class="row">
-        <input type="text" id="input-style-selector" value="body" placeholder="CSS selector">
+        <input type="text" id="input-style-selector" aria-label="Computed style CSS selector" value="body" placeholder="CSS selector">
         <button type="button" class="btn" id="btn-computed-style">Inspect</button>
       </div>
     </div>
   </section>
 
-  <section class="panel" id="panel-control">
+  <section class="panel" id="panel-control" role="tabpanel" aria-labelledby="tab-btn-control">
     <div class="card">
       <div class="card-title">
-        <span>Scripting Engine (browser.scripting)</span>
-        <select id="select-world" style="width:auto;">
+        <h2 class="card-title-h2">Scripting Engine (browser.scripting)</h2>
+        <select id="select-world" aria-label="Script execution world" style="width:auto;">
           <option value="ISOLATED">ISOLATED</option>
           <option value="MAIN">MAIN</option>
         </select>
       </div>
-      <textarea id="input-script-code">return { title: document.title, url: location.href };</textarea>
+      <textarea id="input-script-code" aria-label="JavaScript code to execute">return { title: document.title, url: location.href };</textarea>
       <div class="row" style="margin-top:6px;">
         <button type="button" class="btn primary" id="btn-exec-script">Execute Script</button>
       </div>
     </div>
     <div class="card">
-      <div class="card-title">Synthetic Event Dispatcher</div>
+      <div class="card-title"><h2 class="card-title-h2">Synthetic Event Dispatcher</h2></div>
       <div class="row">
-        <input type="text" id="input-event-selector" placeholder="#selector">
-        <select id="select-event-kind" style="width:110px;">
+        <input type="text" id="input-event-selector" aria-label="Target element selector for event" placeholder="#selector">
+        <select id="select-event-kind" aria-label="Synthetic event type" style="width:110px;">
           <option value="click">click</option>
           <option value="input">input</option>
           <option value="scroll">scroll</option>
@@ -122,14 +123,14 @@
         </select>
       </div>
       <div class="row">
-        <input type="text" id="input-event-text" placeholder="Text (for input event)">
+        <input type="text" id="input-event-text" aria-label="Text for input event" placeholder="Text (for input event)">
         <button type="button" class="btn" id="btn-dispatch-event">Dispatch</button>
       </div>
     </div>
     <div class="card">
       <div class="card-title">
-        <span>Action Macro Recorder</span>
-        <span class="muted" id="macro-status">idle</span>
+        <h2 class="card-title-h2">Action Macro Recorder</h2>
+        <span class="muted" id="macro-status" role="status" aria-live="polite">idle</span>
       </div>
       <div class="inline-actions">
         <button type="button" class="btn primary" id="btn-macro-start">Record</button>
@@ -144,11 +145,11 @@
         <button type="button" class="btn" id="btn-macro-export">Export</button>
         <button type="button" class="btn" id="btn-macro-import">Import JSON</button>
       </div>
-      <textarea id="input-macro-json" placeholder="Macro steps JSON (export/import)" style="margin-top:6px;"></textarea>
+      <textarea id="input-macro-json" aria-label="Macro steps JSON" placeholder="Macro steps JSON (export/import)" style="margin-top:6px;"></textarea>
     </div>
     <div class="card">
       <div class="card-title">
-        <span>Tabs, Bookmarks &amp; Downloads</span>
+        <h2 class="card-title-h2">Tabs, Bookmarks &amp; Downloads</h2>
         <button type="button" class="btn" id="btn-tab-list">Refresh Tabs</button>
       </div>
       <div class="inline-actions" style="margin-bottom:6px;">
@@ -159,14 +160,14 @@
     </div>
   </section>
 
-  <section class="panel" id="panel-network">
+  <section class="panel" id="panel-network" role="tabpanel" aria-labelledby="tab-btn-network">
     <div class="card">
-      <div class="card-title">Fetch / XHR Network Mock</div>
+      <div class="card-title"><h2 class="card-title-h2">Fetch / XHR Network Mock</h2></div>
       <div class="row">
-        <input type="text" id="input-mock-pattern" value="/api/mock" placeholder="URL substring">
-        <input type="number" id="input-mock-status" value="200" style="width:70px;">
+        <input type="text" id="input-mock-pattern" aria-label="Mock URL substring pattern" value="/api/mock" placeholder="URL substring">
+        <input type="number" id="input-mock-status" aria-label="Mock HTTP status code" value="200" style="width:70px;">
       </div>
-      <textarea id="input-mock-body">{"status":"MOCKED_BY_HAGIBIS"}</textarea>
+      <textarea id="input-mock-body" aria-label="Mock response body">{"status":"MOCKED_BY_HAGIBIS"}</textarea>
       <div class="inline-actions" style="margin-top:6px;">
         <button type="button" class="btn primary" id="btn-set-mock">Add Mock</button>
         <button type="button" class="btn danger" id="btn-clear-mocks">Clear Mocks</button>
@@ -174,9 +175,9 @@
     </div>
     <div class="card">
       <div class="card-title">
-        <span>Failed Requests (4xx / 5xx)</span>
+        <h2 class="card-title-h2">Failed Requests (4xx / 5xx)</h2>
         <div class="inline-actions">
-          <button type="button" class="btn primary" id="btn-failed-reqs">Refresh</button>
+          <button type="button" class="btn" id="btn-failed-reqs">Refresh</button>
           <button type="button" class="btn danger" id="btn-failed-reqs-clear">Clear</button>
         </div>
       </div>
@@ -185,13 +186,13 @@
       </div>
     </div>
     <div class="card">
-      <div class="card-title">Session State Sync (Cookies / Storage / IndexedDB)</div>
+      <div class="card-title"><h2 class="card-title-h2">Session State Sync (Cookies / Storage / IndexedDB)</h2></div>
       <div class="inline-actions" style="margin-bottom:6px;">
-        <button type="button" class="btn primary" id="btn-export-state">Export State</button>
+        <button type="button" class="btn" id="btn-export-state">Export State</button>
         <button type="button" class="btn" id="btn-storage-inspect">Inspect Storage</button>
         <button type="button" class="btn danger" id="btn-clear-storage">Clear Site Storage</button>
       </div>
-      <textarea id="input-import-state" placeholder='Paste {"cookies":[...],"dom_state":{...}} JSON to import'></textarea>
+      <textarea id="input-import-state" aria-label="Session state JSON to import" placeholder='Paste {"cookies":[...],"dom_state":{...}} JSON to import'></textarea>
       <div class="row" style="margin-top:6px;">
         <button type="button" class="btn" id="btn-import-state">Import State JSON</button>
       </div>
@@ -199,10 +200,10 @@
     </div>
   </section>
 
-  <section class="panel" id="panel-internals">
+  <section class="panel" id="panel-internals" role="tabpanel" aria-labelledby="tab-btn-internals">
     <div class="card">
       <div class="card-title">
-        <span>Firefox Process Tree &amp; 8 GB RAM Saver</span>
+        <h2 class="card-title-h2">Firefox Process Tree &amp; 8 GB RAM Saver</h2>
         <span class="badge" id="proc-mem-badge">--</span>
       </div>
       <div class="inline-actions" style="margin-bottom:6px;">
@@ -213,38 +214,39 @@
       <div id="proc-tree-list" class="event-list" style="max-height:140px;"></div>
     </div>
     <div class="card">
-      <div class="card-title">Necko Intercept, Blocking &amp; Header Rewrite</div>
+      <div class="card-title"><h2 class="card-title-h2">Necko Intercept, Blocking &amp; Header Rewrite</h2></div>
       <div class="row">
-        <input type="text" id="input-necko-pattern" value="doubleclick.net" placeholder="URL substring">
-        <label style="display:flex;align-items:center;gap:4px;white-space:nowrap;font-size:10px;">
-          <input type="checkbox" id="chk-necko-block" checked> Block
+        <input type="text" id="input-necko-pattern" aria-label="Necko URL substring pattern" value="doubleclick.net" placeholder="URL substring">
+        <label class="sb-ctx-toggle" for="chk-necko-block">
+          <input type="checkbox" id="chk-necko-block" checked>
+          <span>Block</span>
         </label>
       </div>
       <div class="row">
-        <input type="text" id="input-necko-hdr" placeholder="Resp header e.g. X-Hagibis: 1">
+        <input type="text" id="input-necko-hdr" aria-label="Response header override" placeholder="Resp header e.g. X-Hagibis: 1">
       </div>
       <div class="row">
-        <input type="text" id="input-necko-find" placeholder="Body rewrite find">
-        <input type="text" id="input-necko-replace" placeholder="Replace with">
+        <input type="text" id="input-necko-find" aria-label="Body rewrite find text" placeholder="Body rewrite find">
+        <input type="text" id="input-necko-replace" aria-label="Body rewrite replacement text" placeholder="Replace with">
       </div>
       <div class="inline-actions">
-        <button type="button" class="btn primary" id="btn-necko-add">Add Rule</button>
+        <button type="button" class="btn" id="btn-necko-add">Add Rule</button>
         <button type="button" class="btn" id="btn-necko-list">List</button>
         <button type="button" class="btn danger" id="btn-necko-clear">Clear</button>
       </div>
     </div>
     <div class="card">
-      <div class="card-title">Multi-Account Sandbox Containers</div>
+      <div class="card-title"><h2 class="card-title-h2">Multi-Account Sandbox Containers</h2></div>
       <div class="row">
-        <input type="text" id="input-container-name" placeholder="Container name (e.g. HagibisLab)">
-        <button type="button" class="btn primary" id="btn-container-create">Create</button>
+        <input type="text" id="input-container-name" aria-label="Sandbox container name" placeholder="Container name (e.g. HagibisLab)">
+        <button type="button" class="btn" id="btn-container-create">Create</button>
         <button type="button" class="btn" id="btn-container-open" title="Reopen active tab URL in this container">Open Tab</button>
         <button type="button" class="btn" id="btn-container-list">List</button>
         <button type="button" class="btn danger" id="btn-container-delete">Delete</button>
       </div>
     </div>
     <div class="card">
-      <div class="card-title">Tab Power Strip, Proxy Router &amp; User-Scripts</div>
+      <div class="card-title"><h2 class="card-title-h2">Tab Power Strip, Proxy Router &amp; User-Scripts</h2></div>
       <div class="inline-actions" style="margin-bottom:6px;">
         <button type="button" class="btn" id="btn-tab-hard-reload">Hard Reload</button>
         <button type="button" class="btn" id="btn-tab-pin">Pin</button>
@@ -255,29 +257,29 @@
         <button type="button" class="btn" id="btn-tab-zoom-out">Zoom−</button>
       </div>
       <div class="row">
-        <input type="text" id="input-proxy-host" placeholder="Proxy host match (e.g. api.staging)">
-        <input type="text" id="input-proxy-url" placeholder="socks5://127.0.0.1:1080 or http://...">
+        <input type="text" id="input-proxy-host" aria-label="Proxy host match pattern" placeholder="Proxy host match (e.g. api.staging)">
+        <input type="text" id="input-proxy-url" aria-label="Proxy server URL" placeholder="socks5://127.0.0.1:1080 or http://...">
         <button type="button" class="btn" id="btn-proxy-add">Add Proxy</button>
         <button type="button" class="btn danger" id="btn-proxy-clear">Clear</button>
       </div>
       <div class="row">
-        <input type="text" id="input-userscript-match" placeholder="Script match (e.g. http://127.0.0.1/*)">
-        <input type="text" id="input-userscript-code" placeholder="console.log('hgb');">
+        <input type="text" id="input-userscript-match" aria-label="User script URL match pattern" placeholder="Script match (e.g. http://127.0.0.1/*)">
+        <input type="text" id="input-userscript-code" aria-label="User script JavaScript code" placeholder="console.log('hgb');">
         <button type="button" class="btn" id="btn-userscript-add">Register</button>
         <button type="button" class="btn" id="btn-userscript-list">List</button>
       </div>
     </div>
     <div class="card">
       <div class="card-title">
-        <span>Localhost Dev-Server Quick Bar</span>
-        <button type="button" class="btn primary" id="btn-scan-ports">Scan Ports</button>
+        <h2 class="card-title-h2">Localhost Dev-Server Quick Bar</h2>
+        <button type="button" class="btn" id="btn-scan-ports">Scan Ports</button>
       </div>
       <div id="dev-ports-bar" class="snippet-bar">
         <span class="muted">Click Scan Ports to probe 3000, 4173, 5173, 8000, 8080, 8765, 8998, 11434.</span>
       </div>
     </div>
     <div class="card">
-      <div class="card-title">Browser Kernel Ops (Cache, History, Add-ons, DNS)</div>
+      <div class="card-title"><h2 class="card-title-h2">Browser Kernel Ops (Cache, History, Add-ons, DNS)</h2></div>
       <div class="inline-actions" style="margin-bottom:6px;">
         <button type="button" class="btn danger" id="btn-purge-cache">Purge Cache+SW</button>
         <button type="button" class="btn" id="btn-sessions-recent">Closed Tabs</button>
@@ -286,71 +288,76 @@
         <button type="button" class="btn" id="btn-privacy-get">Privacy</button>
       </div>
       <div class="row">
-        <input type="text" id="input-dns-host" value="localhost" placeholder="Hostname for DNS">
+        <input type="text" id="input-dns-host" aria-label="Hostname for DNS lookup" value="localhost" placeholder="Hostname for DNS">
         <button type="button" class="btn" id="btn-dns-resolve">DNS</button>
       </div>
       <div class="row">
-        <input type="text" id="input-history-query" placeholder="History search query">
+        <input type="text" id="input-history-query" aria-label="Browser history search query" placeholder="History search query">
         <button type="button" class="btn" id="btn-history-search">History</button>
       </div>
     </div>
   </section>
 
-  <section class="panel" id="panel-telemetry">
+  <section class="panel" id="panel-telemetry" role="tabpanel" aria-labelledby="tab-btn-telemetry">
     <div class="card">
       <div class="card-title">
-        <span>AI Model Switcher (Local → Frontier)</span>
+        <h2 class="card-title-h2">AI Model Switcher (Local → Frontier)</h2>
         <span class="badge" id="active-model-badge">--</span>
       </div>
       <div class="row">
         <select id="select-ai-model" aria-label="Select AI Model">
           <option value="">Load models (:11434)…</option>
         </select>
-        <button type="button" class="btn" id="btn-refresh-models">Load</button>
-        <button type="button" class="btn" id="btn-warm-model">Warm</button>
-        <button type="button" class="btn primary" id="btn-apply-model">Use</button>
+        <button type="button" class="btn" id="btn-refresh-models" title="Refresh available models list">Refresh</button>
+        <button type="button" class="btn" id="btn-warm-model" title="Preload model into memory">Warm</button>
+        <button type="button" class="btn primary" id="btn-apply-model" title="Set selected model active">Use</button>
       </div>
     </div>
     <div class="card">
       <div class="card-title">
-        <span>Process Animator (L1 → L16)</span>
+        <h2 class="card-title-h2">Process Animator (L1 → L16)</h2>
         <div class="inline-actions">
-          <button type="button" class="btn primary" id="btn-anim-run">Animate</button>
-          <button type="button" class="btn danger" id="btn-anim-stop">Stop</button>
+          <button type="button" class="btn" id="btn-anim-run">Animate</button>
+          <button type="button" class="btn" id="btn-anim-stop">Stop</button>
         </div>
       </div>
-      <svg viewBox="0 0 320 6" width="100%" height="6" aria-hidden="true">
-        <line x1="0" y1="3" x2="320" y2="3" stroke="#1e293b" stroke-width="2" />
-        <line id="proc-svg-progress" x1="0" y1="3" x2="0" y2="3" stroke="#22d3ee" stroke-width="2" />
-      </svg>
+      <div id="proc-progress-wrap" role="progressbar" aria-label="Pipeline progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+        <svg viewBox="0 0 320 6" width="100%" height="6" aria-hidden="true">
+          <line x1="0" y1="3" x2="320" y2="3" stroke="#475569" stroke-width="2" />
+          <line id="proc-svg-progress" x1="0" y1="3" x2="0" y2="3" stroke="#22d3ee" stroke-width="2" />
+        </svg>
+      </div>
       <div class="proc-grid" id="proc-grid"></div>
-      <div class="proc-caption" id="proc-caption">Click Animate or any stage L1–L16 to probe live Hagibis.</div>
+      <div class="proc-caption" id="proc-caption" role="status" aria-live="polite">Click Animate or any stage L1–L16 to probe live Hagibis.</div>
     </div>
     <div class="card">
       <div class="card-title">
-        <span>Ask Hagibis AI &amp; Cognitive OS</span>
-        <div style="display:flex;align-items:center;gap:4px;font-weight:500;font-size:10px;color:var(--muted);">
-          <select id="select-ai-backend" aria-label="AI Backend" style="width:auto;padding:2px 4px;font-size:10px;">
+        <h2 class="card-title-h2">Ask Hagibis AI &amp; Cognitive OS</h2>
+        <div style="display:flex;align-items:center;gap:4px;font-weight:500;font-size:0.6875rem;color:var(--muted);">
+          <select id="select-ai-backend" aria-label="AI Backend" style="width:auto;min-height:24px;padding:2px 4px;font-size:0.6875rem;">
             <option value="ollama">Ollama</option>
             <option value="workspace_agent">Agent</option>
           </select>
           <span id="ai-ctx-estimate">~400t</span>
-          <select id="select-ai-ctx-mode" aria-label="AI context mode" style="width:auto;padding:2px 4px;font-size:10px;">
+          <select id="select-ai-ctx-mode" aria-label="AI context mode" style="width:auto;min-height:24px;padding:2px 4px;font-size:0.6875rem;">
             <option value="compact">Compact</option>
             <option value="balanced" selected>Balanced</option>
             <option value="full">Full</option>
             <option value="off">Off</option>
           </select>
-          <input type="checkbox" id="chk-ai-context" checked title="Attach Page Context">
+          <label class="sb-ctx-toggle" for="chk-ai-context" title="Attach Page Context">
+            <input type="checkbox" id="chk-ai-context" checked>
+            <span>Ctx</span>
+          </label>
         </div>
       </div>
       <div id="picked-chip" class="picked-chip">
         <span id="picked-chip-label" class="picked-chip-label">Picked element</span>
         <button type="button" class="ai-code-btn" id="btn-picked-ask">Ask AI</button>
-        <button type="button" class="ai-code-btn" id="btn-picked-clear">✕</button>
+        <button type="button" class="ai-code-btn" id="btn-picked-clear" aria-label="Clear picked element" title="Clear picked element">✕</button>
       </div>
       <div class="row" style="margin-bottom:5px;">
-        <select id="select-ai-compare-tab" aria-label="Compare with another tab" style="font-size:10px;padding:3px 5px;">
+        <select id="select-ai-compare-tab" aria-label="Compare with another tab" style="min-height:24px;font-size:0.6875rem;padding:3px 5px;">
           <option value="">Compare: None (single tab)</option>
         </select>
       </div>
@@ -361,15 +368,15 @@
         <button type="button" class="btn preset-btn" id="btn-ai-preset-plan">Agent Plan</button>
       </div>
       <div id="ai-custom-snippets" class="snippet-bar"></div>
-      <div class="ai-chat-log" id="ai-chat-log"></div>
+      <div class="ai-chat-log" id="ai-chat-log" role="log" aria-label="AI conversation"></div>
       <div class="row" style="margin-top:6px;">
-        <input type="text" id="input-ai-prompt" placeholder="Ask Hagibis about this page (Enter to send)...">
+        <input type="text" id="input-ai-prompt" aria-label="Ask Hagibis AI prompt" placeholder="Ask Hagibis about this page (Enter to send)...">
         <button type="button" class="btn primary" id="btn-ask-hagibis">Ask</button>
-        <button type="button" class="btn danger" id="btn-ai-cancel">Stop</button>
+        <button type="button" class="btn" id="btn-ai-cancel" disabled>Stop</button>
       </div>
       <div class="inline-actions">
         <button type="button" class="btn" id="btn-ai-copy">Copy Answer</button>
-        <button type="button" class="btn" id="btn-ai-expand">Expand</button>
+        <button type="button" class="btn" id="btn-ai-expand" aria-expanded="false">Expand</button>
         <button type="button" class="btn" id="btn-ai-run-plan">Run Plan</button>
         <button type="button" class="btn" id="btn-export-bug-report">Bug Report (.md)</button>
         <button type="button" class="btn danger" id="btn-ai-clear">Clear Chat</button>
@@ -381,14 +388,19 @@
     </div>
     <div class="card">
       <div class="card-title">
-        <span>Live Telemetry Ring Buffer</span>
+        <h2 class="card-title-h2">Live Telemetry Ring Buffer</h2>
         <button type="button" class="btn danger" id="btn-clear-events">Clear</button>
       </div>
-      <div class="event-list" id="event-list"></div>
+      <div class="event-list" id="event-list" role="log" aria-label="Live telemetry events"></div>
     </div>
   </section>
+  </main>
 
-  <pre class="output" id="output-box">Ready. Click any action to communicate with Firefox or the Hagibis native host.</pre>
+  <div id="popup-live-status" class="sr-only" role="status" aria-live="polite"></div>
+  <details class="popup-drawer" id="popup-output-drawer" open>
+    <summary><span>Output &amp; Status</span><span id="popup-toast" class="toast-bar"></span></summary>
+    <pre class="output" id="output-box">Ready. Click any action to communicate with Firefox or the Hagibis native host.</pre>
+  </details>
   <script src="popup.js"></script>
 </body>
 </html>

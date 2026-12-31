@@ -6,24 +6,25 @@
   <link rel="stylesheet" href="popup.css">
 </head>
 <body class="sidebar-body" data-sb-arrange="balanced" data-sb-density="edge">
-  <div class="sb-topbar">
+  <header class="sb-topbar">
     <div class="sb-topbar-row">
       <div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0;">
-        <span style="font-weight:700;font-size:12px;color:#f8fafc;white-space:nowrap;">Hagibis Symbiosis</span>
-        <span class="badge warn" id="sb-badge">CHECKING</span>
+        <h1 class="sb-title" style="white-space:nowrap;">Hagibis Symbiosis</h1>
+        <span class="badge warn" id="sb-badge" role="status" aria-live="polite">CHECKING</span>
         <span class="badge" id="sb-layout-badge">AUTO</span>
         <span class="badge" id="sb-surface-badge">SIDEBAR</span>
       </div>
-      <div class="muted" id="sb-stats" style="font-family:var(--mono);font-size:10px;white-space:nowrap;">PID -- • RTT -- • Queue 0</div>
+      <div class="muted" id="sb-stats" style="font-family:var(--mono);font-size:0.6875rem;white-space:nowrap;">PID -- • RTT -- • Queue 0</div>
     </div>
     <div class="sb-layout-bar" role="toolbar" aria-label="Sidebar layout presets">
-      <button type="button" class="sb-layout-btn active" id="sb-preset-auto" data-sb-layout="auto">Auto</button>
-      <button type="button" class="sb-layout-btn" id="sb-preset-ai" data-sb-layout="ai_focus">AI Focus</button>
-      <button type="button" class="sb-layout-btn" id="sb-preset-debug" data-sb-layout="debug">Debug</button>
-      <button type="button" class="sb-layout-btn" id="sb-preset-split" data-sb-layout="split">Split</button>
+      <button type="button" class="sb-layout-btn active" id="sb-preset-auto" data-sb-layout="auto" aria-pressed="true">Auto</button>
+      <button type="button" class="sb-layout-btn" id="sb-preset-ai" data-sb-layout="ai_focus" aria-pressed="false">AI Focus</button>
+      <button type="button" class="sb-layout-btn" id="sb-preset-debug" data-sb-layout="debug" aria-pressed="false">Debug</button>
+      <button type="button" class="sb-layout-btn" id="sb-preset-split" data-sb-layout="split" aria-pressed="false">Split</button>
       <button type="button" class="sb-layout-btn" id="sb-layout-reset" title="Reset boundaries and pane layout">Reset</button>
       <span class="sb-layout-sep" aria-hidden="true"></span>
       <button type="button" class="sb-layout-btn" id="sb-density-btn" title="Cycle border/spacing density (Edge / Normal / Spacious)">Border: Edge</button>
+      <button type="button" class="sb-layout-btn" id="sb-open-options" title="Open Hagibis Options &amp; setup">Options ⚙</button>
       <button type="button" class="sb-layout-btn accent" id="sb-popout-win" title="Open Hagibis Symbiosis in a wide 1040×780 window">Pop Out ↗</button>
       <button type="button" class="sb-layout-btn accent" id="sb-open-tab" title="Open Hagibis Symbiosis in a full browser tab">Full Tab</button>
     </div>
@@ -33,17 +34,19 @@
       </select>
       <button type="button" class="sb-layout-btn" id="sb-target-refresh" title="Refresh open web tabs">↻ Tabs</button>
     </div>
-  </div>
+    <div id="sb-live-status" class="sr-only" role="status" aria-live="polite"></div>
+    <span id="sb-toast" class="toast-bar" aria-live="polite"></span>
+  </header>
 
-  <div class="sb-workbench" id="sb-workbench">
+  <main class="sb-workbench" id="sb-workbench">
     <div class="sb-col sb-col-primary" id="sb-col-primary">
       <div class="card sb-pane" data-pane="actions" id="sb-pane-actions">
         <div class="card-title">
-          <span>Quick Actions</span>
+          <h2 class="card-title-h2">Quick Actions</h2>
           <div class="sb-pane-tools">
-            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="actions" title="Move up">↑</button>
-            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="actions" title="Move down">↓</button>
-            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="actions" title="Collapse/expand">−</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="actions" title="Move Quick Actions up" aria-label="Move Quick Actions up">↑</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="actions" title="Move Quick Actions down" aria-label="Move Quick Actions down">↓</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="actions" title="Collapse or expand Quick Actions" aria-label="Collapse Quick Actions" aria-expanded="true">−</button>
           </div>
         </div>
         <div class="sb-pane-body">
@@ -54,36 +57,41 @@
             <button type="button" class="btn" id="sb-pick">Pick</button>
             <button type="button" class="btn" id="sb-shot">Shot</button>
             <button type="button" class="btn" id="sb-hmr">HMR</button>
-            <button type="button" class="btn" id="sb-macro">Rec Macro</button>
+            <button type="button" class="btn" id="sb-macro" aria-pressed="false">Rec Macro</button>
             <button type="button" class="btn" id="sb-macro-replay">Replay</button>
-            <select id="sb-macro-fmt" aria-label="Macro export format" style="width:auto;padding:2px 4px;font-size:10px;">
-              <option value="json">JSON</option>
-              <option value="playwright">Playwright</option>
-              <option value="python_unittest">Py unittest</option>
-              <option value="hgb_cli">hgb CLI</option>
-            </select>
-            <button type="button" class="btn" id="sb-macro-export">Export Macro</button>
-            <button type="button" class="btn" id="sb-export">Export State</button>
-            <button type="button" class="btn" id="sb-procs">Procs</button>
             <button type="button" class="btn danger" id="sb-discard">RAM Saver</button>
-            <button type="button" class="btn kill-btn" id="sb-kill-switch">Kill-Switch</button>
+            <button type="button" class="btn kill-btn" id="sb-kill-switch" aria-pressed="false">Kill-Switch</button>
             <button type="button" class="btn" id="sb-open-cockpit">Cockpit</button>
             <button type="button" class="btn" id="sb-open-ide">Web IDE</button>
-            <button type="button" class="btn" id="sb-ping">Ping</button>
-            <button type="button" class="btn" id="sb-copy">Copy</button>
           </div>
+          <details class="sb-more-actions">
+            <summary>More actions &amp; export</summary>
+            <div class="inline-actions">
+              <select id="sb-macro-fmt" aria-label="Macro export format" style="width:auto;min-height:24px;padding:2px 4px;font-size:0.6875rem;">
+                <option value="json">JSON</option>
+                <option value="playwright">Playwright</option>
+                <option value="python_unittest">Py unittest</option>
+                <option value="hgb_cli">hgb CLI</option>
+              </select>
+              <button type="button" class="btn" id="sb-macro-export">Export Macro</button>
+              <button type="button" class="btn" id="sb-export">Export State</button>
+              <button type="button" class="btn" id="sb-procs">Procs</button>
+              <button type="button" class="btn" id="sb-ping">Ping</button>
+              <button type="button" class="btn" id="sb-copy">Copy</button>
+            </div>
+          </details>
           <img id="sb-shot-preview" class="shot-preview" alt="Tab screenshot">
         </div>
       </div>
 
       <div class="card sb-pane" data-pane="model" id="sb-pane-model">
         <div class="card-title">
-          <span>AI Model Switcher</span>
+          <h2 class="card-title-h2">AI Model Switcher</h2>
           <div class="sb-pane-tools">
             <span class="badge" id="sb-model-badge">--</span>
-            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="model" title="Move up">↑</button>
-            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="model" title="Move down">↓</button>
-            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="model" title="Collapse/expand">−</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="model" title="Move AI Model Switcher up" aria-label="Move AI Model Switcher up">↑</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="model" title="Move AI Model Switcher down" aria-label="Move AI Model Switcher down">↓</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="model" title="Collapse or expand AI Model Switcher" aria-label="Collapse AI Model Switcher" aria-expanded="true">−</button>
           </div>
         </div>
         <div class="sb-pane-body">
@@ -91,23 +99,23 @@
             <select id="sb-model-select" aria-label="Select AI Model">
               <option value="">Load models…</option>
             </select>
-            <button type="button" class="btn" id="sb-model-load">Load</button>
-            <button type="button" class="btn" id="sb-model-warm">Warm</button>
-            <button type="button" class="btn primary" id="sb-model-use">Use</button>
+            <button type="button" class="btn" id="sb-model-load" title="Refresh available models list">Refresh</button>
+            <button type="button" class="btn" id="sb-model-warm" title="Preload model into memory">Warm</button>
+            <button type="button" class="btn primary" id="sb-model-use" title="Set selected model active">Use</button>
           </div>
         </div>
       </div>
 
       <div class="card sb-pane" data-pane="ai" id="sb-pane-ai">
         <div class="card-title">
-          <span>Ask Hagibis AI</span>
+          <h2 class="card-title-h2">Ask Hagibis AI</h2>
           <div class="sb-pane-tools">
-            <select id="sb-ai-backend" aria-label="Sidebar AI backend" style="width:auto;padding:2px 4px;font-size:10px;">
+            <select id="sb-ai-backend" aria-label="Sidebar AI backend" style="width:auto;min-height:24px;padding:2px 4px;font-size:0.6875rem;">
               <option value="ollama">Ollama</option>
               <option value="workspace_agent">Agent</option>
             </select>
-            <span id="sb-ai-ctx-est" class="muted" style="font-size:9.5px;">~550t</span>
-            <select id="sb-ai-ctx-mode" aria-label="Sidebar AI context mode" style="width:auto;padding:2px 4px;font-size:10px;">
+            <span id="sb-ai-ctx-est" class="muted" style="font-size:0.6875rem;">~550t</span>
+            <select id="sb-ai-ctx-mode" aria-label="Sidebar AI context mode" style="width:auto;min-height:24px;padding:2px 4px;font-size:0.6875rem;">
               <option value="compact">Compact</option>
               <option value="balanced" selected>Balanced</option>
               <option value="full">Full</option>
@@ -117,10 +125,10 @@
               <input type="checkbox" id="sb-ai-context" checked>
               <span>Ctx</span>
             </label>
-            <button type="button" class="sb-tool-btn" id="sb-focus-ai" title="Maximize/restore AI pane">⤢</button>
-            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="ai" title="Move up">↑</button>
-            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="ai" title="Move down">↓</button>
-            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="ai" title="Collapse/expand">−</button>
+            <button type="button" class="sb-tool-btn" id="sb-focus-ai" title="Maximize or restore Ask Hagibis AI" aria-label="Maximize Ask Hagibis AI" aria-pressed="false">⤢</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="ai" title="Move Ask Hagibis AI up" aria-label="Move Ask Hagibis AI up">↑</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="ai" title="Move Ask Hagibis AI down" aria-label="Move Ask Hagibis AI down">↓</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="ai" title="Collapse or expand Ask Hagibis AI" aria-label="Collapse Ask Hagibis AI" aria-expanded="true">−</button>
           </div>
         </div>
         <div class="sb-pane-body">
@@ -128,105 +136,107 @@
             <span id="sb-picked-label" class="picked-chip-label">Picked element</span>
             <button type="button" class="ai-code-btn" id="sb-picked-ask">Ask AI</button>
             <button type="button" class="ai-code-btn" id="sb-picked-search">IDE</button>
-            <button type="button" class="ai-code-btn" id="sb-picked-clear">✕</button>
+            <button type="button" class="ai-code-btn" id="sb-picked-clear" aria-label="Clear picked element" title="Clear picked element">✕</button>
           </div>
           <div class="row" style="margin-bottom:4px;">
-            <select id="sb-ai-compare-tab" aria-label="Compare with another tab" style="font-size:10px;padding:2px 4px;">
+            <select id="sb-ai-compare-tab" aria-label="Compare with another tab" style="min-height:24px;font-size:0.6875rem;padding:2px 4px;">
               <option value="">Compare: None</option>
             </select>
           </div>
           <div id="sb-custom-snippets" class="snippet-bar"></div>
-          <div class="ai-chat-log" id="sb-ai-log" style="margin-bottom:0;"></div>
-          <div class="sb-splitter sb-splitter-h" id="sb-split-ai" role="separator" aria-orientation="horizontal" tabindex="0" title="Drag to resize AI chat height (double-click to reset)"></div>
-          <div class="row" style="margin-top:4px;">
-            <input type="text" id="sb-prompt" placeholder="Ask about this tab (Enter to send)...">
-            <button type="button" class="btn primary" id="sb-ask">Ask</button>
-            <button type="button" class="btn danger" id="sb-ai-cancel">Stop</button>
-          </div>
-          <div class="inline-actions" style="margin-top:5px;">
-            <button type="button" class="btn preset-btn" id="sb-preset-summary">Summarize</button>
-            <button type="button" class="btn preset-btn" id="sb-preset-fix">Fix Errors</button>
-            <button type="button" class="btn preset-btn" id="sb-preset-audit">Audit</button>
-            <button type="button" class="btn preset-btn" id="sb-preset-plan">Plan</button>
-            <button type="button" class="btn" id="sb-ai-copy">Copy</button>
-            <button type="button" class="btn" id="sb-self-heal">Self-Heal</button>
-            <button type="button" class="btn" id="sb-undo-page">Undo Edits</button>
-            <button type="button" class="btn" id="sb-export-bug-report">Bug .md</button>
-            <button type="button" class="btn" id="sb-ai-expand">Expand</button>
-            <button type="button" class="btn danger" id="sb-ai-clear">Clear Chat</button>
+          <div class="ai-chat-log" id="sb-ai-log" role="log" aria-label="AI conversation" style="margin-bottom:0;"></div>
+          <div class="sb-splitter sb-splitter-h" id="sb-split-ai" role="separator" aria-orientation="horizontal" aria-label="Resize AI chat height" aria-controls="sb-ai-log" aria-valuemin="120" aria-valuemax="760" aria-valuenow="280" tabindex="0" title="Drag or use Arrow keys to resize AI chat height (double-click or Home to reset)"></div>
+          <div class="sb-composer-sticky">
+            <div class="row" style="margin-top:4px;">
+              <input type="text" id="sb-prompt" aria-label="Ask Hagibis AI prompt" placeholder="Ask about this tab (Enter to send)...">
+              <button type="button" class="btn primary" id="sb-ask">Ask</button>
+              <button type="button" class="btn" id="sb-ai-cancel" disabled>Stop</button>
+            </div>
+            <div class="inline-actions" style="margin-top:5px;">
+              <button type="button" class="btn preset-btn" id="sb-preset-summary">Summarize</button>
+              <button type="button" class="btn preset-btn" id="sb-preset-fix">Fix Errors</button>
+              <button type="button" class="btn preset-btn" id="sb-preset-audit">Audit</button>
+              <button type="button" class="btn preset-btn" id="sb-preset-plan">Plan</button>
+              <button type="button" class="btn" id="sb-ai-copy">Copy</button>
+              <button type="button" class="btn" id="sb-self-heal">Self-Heal</button>
+              <button type="button" class="btn" id="sb-undo-page">Undo Edits</button>
+              <button type="button" class="btn" id="sb-export-bug-report">Bug .md</button>
+              <button type="button" class="btn" id="sb-ai-expand" aria-expanded="false">Expand</button>
+              <button type="button" class="btn danger" id="sb-ai-clear">Clear Chat</button>
+            </div>
           </div>
         </div>
       </div>
     </div>
 
-    <div class="sb-splitter sb-splitter-v" id="sb-split-cols" role="separator" aria-orientation="vertical" tabindex="0" title="Drag to resize columns (double-click to reset)"></div>
+    <div class="sb-splitter sb-splitter-v" id="sb-split-cols" role="separator" aria-orientation="vertical" aria-label="Resize sidebar columns" aria-controls="sb-workbench" aria-valuemin="28" aria-valuemax="72" aria-valuenow="54" tabindex="0" title="Drag or use Arrow keys to resize columns (double-click or Home to reset)"></div>
 
     <div class="sb-col sb-col-secondary" id="sb-col-secondary">
       <div class="card sb-pane" data-pane="heal" id="sb-pane-heal">
         <div class="card-title">
-          <span>Self-Heal Diff &amp; Snapshot Gate</span>
+          <h2 class="card-title-h2">Self-Heal Diff &amp; Snapshot Gate</h2>
           <div class="sb-pane-tools">
-            <button type="button" class="btn" id="sb-heal-refresh" style="padding:2px 6px;font-size:10px;">Refresh</button>
-            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="heal" title="Move up">↑</button>
-            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="heal" title="Move down">↓</button>
-            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="heal" title="Collapse/expand">−</button>
+            <button type="button" class="btn" id="sb-heal-refresh">Refresh</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="heal" title="Move Self-Heal Gate up" aria-label="Move Self-Heal Gate up">↑</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="heal" title="Move Self-Heal Gate down" aria-label="Move Self-Heal Gate down">↓</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="heal" title="Collapse or expand Self-Heal Gate" aria-label="Collapse Self-Heal Gate" aria-expanded="true">−</button>
           </div>
         </div>
         <div class="sb-pane-body">
           <div id="sb-heal-diff-box" class="muted" style="margin-bottom:6px;">No pending self-heal proposals.</div>
           <div class="inline-actions">
-            <button type="button" class="btn primary" id="sb-heal-approve">Approve Patch</button>
-            <button type="button" class="btn danger" id="sb-heal-rollback">Rollback Snapshot</button>
+            <button type="button" class="btn primary" id="sb-heal-approve" disabled>Approve Patch</button>
+            <button type="button" class="btn danger" id="sb-heal-rollback" disabled>Rollback Snapshot</button>
           </div>
         </div>
       </div>
 
       <div class="card sb-pane" data-pane="telemetry" id="sb-pane-telemetry">
         <div class="card-title">
-          <span>Telemetry Stream</span>
+          <h2 class="card-title-h2">Telemetry Stream</h2>
           <div class="sb-pane-tools">
-            <button type="button" class="btn danger" id="sb-clear" style="padding:2px 6px;font-size:10px;">Clear</button>
-            <button type="button" class="sb-tool-btn" id="sb-focus-tel" title="Maximize/restore Telemetry pane">⤢</button>
-            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="telemetry" title="Move up">↑</button>
-            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="telemetry" title="Move down">↓</button>
-            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="telemetry" title="Collapse/expand">−</button>
+            <button type="button" class="btn danger" id="sb-clear">Clear</button>
+            <button type="button" class="sb-tool-btn" id="sb-focus-tel" title="Maximize or restore Telemetry Stream" aria-label="Maximize Telemetry Stream" aria-pressed="false">⤢</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="telemetry" title="Move Telemetry Stream up" aria-label="Move Telemetry Stream up">↑</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="telemetry" title="Move Telemetry Stream down" aria-label="Move Telemetry Stream down">↓</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="telemetry" title="Collapse or expand Telemetry Stream" aria-label="Collapse Telemetry Stream" aria-expanded="true">−</button>
           </div>
         </div>
         <div class="sb-pane-body">
           <div class="inline-actions" style="margin-bottom:6px;">
-            <button type="button" class="btn active-filter" data-filter="all">All</button>
-            <button type="button" class="btn" data-filter="error">Errors</button>
-            <button type="button" class="btn" data-filter="network">Network</button>
-            <button type="button" class="btn" data-filter="dom">DOM</button>
-            <button type="button" class="btn" data-filter="tab">Tabs</button>
+            <button type="button" class="btn active-filter" data-filter="all" aria-pressed="true">All</button>
+            <button type="button" class="btn" data-filter="error" aria-pressed="false">Errors</button>
+            <button type="button" class="btn" data-filter="network" aria-pressed="false">Network</button>
+            <button type="button" class="btn" data-filter="dom" aria-pressed="false">DOM</button>
+            <button type="button" class="btn" data-filter="tab" aria-pressed="false">Tabs</button>
           </div>
-          <div class="event-list" id="sb-events"></div>
-          <div class="sb-splitter sb-splitter-h" id="sb-split-tel" role="separator" aria-orientation="horizontal" tabindex="0" title="Drag to resize Telemetry height (double-click to reset)"></div>
+          <div class="event-list" id="sb-events" role="log" aria-label="Telemetry events"></div>
+          <div class="sb-splitter sb-splitter-h" id="sb-split-tel" role="separator" aria-orientation="horizontal" aria-label="Resize telemetry height" aria-controls="sb-events" aria-valuemin="90" aria-valuemax="640" aria-valuenow="220" tabindex="0" title="Drag or use Arrow keys to resize Telemetry height (double-click or Home to reset)"></div>
         </div>
       </div>
 
       <div class="card sb-pane" data-pane="output" id="sb-pane-output">
         <div class="card-title">
-          <span>Console Output</span>
+          <h2 class="card-title-h2">Console Output</h2>
           <div class="sb-pane-tools">
-            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="output" title="Move up">↑</button>
-            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="output" title="Move down">↓</button>
-            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="output" title="Collapse/expand">−</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="output" title="Move Console Output up" aria-label="Move Console Output up">↑</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="output" title="Move Console Output down" aria-label="Move Console Output down">↓</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="output" title="Collapse or expand Console Output" aria-label="Collapse Console Output" aria-expanded="true">−</button>
           </div>
         </div>
         <div class="sb-pane-body">
           <pre class="output" id="sb-output">Sidebar live. Auto-polling every 4s + live push stream.</pre>
-          <div class="sb-splitter sb-splitter-h" id="sb-split-out" role="separator" aria-orientation="horizontal" tabindex="0" title="Drag to resize Output height (double-click to reset)"></div>
+          <div class="sb-splitter sb-splitter-h" id="sb-split-out" role="separator" aria-orientation="horizontal" aria-label="Resize console output height" aria-controls="sb-output" aria-valuemin="64" aria-valuemax="480" aria-valuenow="130" tabindex="0" title="Drag or use Arrow keys to resize Output height (double-click or Home to reset)"></div>
         </div>
       </div>
 
       <div class="card sb-pane collapsed" data-pane="net" id="sb-pane-net">
         <div class="card-title">
-          <span>Network, Failed Requests &amp; Mocks</span>
+          <h2 class="card-title-h2">Network, Failed Requests &amp; Mocks</h2>
           <div class="sb-pane-tools">
-            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="net" title="Move up">↑</button>
-            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="net" title="Move down">↓</button>
-            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="net" title="Collapse/expand">−</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="net" title="Move Network &amp; Mocks up" aria-label="Move Network and Mocks up">↑</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="net" title="Move Network &amp; Mocks down" aria-label="Move Network and Mocks down">↓</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="net" title="Collapse or expand Network &amp; Mocks" aria-label="Expand Network and Mocks" aria-expanded="false">+</button>
           </div>
         </div>
         <div class="sb-pane-body">
@@ -238,12 +248,12 @@
             <div class="muted">No failed requests captured.</div>
           </div>
           <div class="row">
-            <input type="text" id="sb-mock-pat" placeholder="Mock URL pattern (e.g. /api/user)">
+            <input type="text" id="sb-mock-pat" aria-label="Mock URL pattern" placeholder="Mock URL pattern (e.g. /api/user)">
             <button type="button" class="btn primary" id="sb-mock-add">Mock 200</button>
             <button type="button" class="btn danger" id="sb-mock-clear">Clear</button>
           </div>
           <div class="row">
-            <input type="text" id="sb-necko-pat" placeholder="Necko block pattern">
+            <input type="text" id="sb-necko-pat" aria-label="Necko block pattern" placeholder="Necko block pattern">
             <button type="button" class="btn danger" id="sb-necko-add">Block</button>
             <button type="button" class="btn" id="sb-necko-clear">Clear</button>
           </div>
@@ -252,11 +262,11 @@
 
       <div class="card sb-pane collapsed" data-pane="vitals" id="sb-pane-vitals">
         <div class="card-title">
-          <span>Vitals, Viewport, Ports &amp; Snapshots</span>
+          <h2 class="card-title-h2">Vitals, Viewport, Ports &amp; Snapshots</h2>
           <div class="sb-pane-tools">
-            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="vitals" title="Move up">↑</button>
-            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="vitals" title="Move down">↓</button>
-            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="vitals" title="Collapse/expand">−</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="vitals" title="Move Vitals &amp; Snapshots up" aria-label="Move Vitals and Snapshots up">↑</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="vitals" title="Move Vitals &amp; Snapshots down" aria-label="Move Vitals and Snapshots down">↓</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="vitals" title="Collapse or expand Vitals &amp; Snapshots" aria-label="Expand Vitals and Snapshots" aria-expanded="false">+</button>
           </div>
         </div>
         <div class="sb-pane-body">
@@ -270,7 +280,7 @@
           </div>
           <div id="sb-ports-bar" class="snippet-bar"></div>
           <div class="row" style="margin-top:4px;">
-            <input type="text" id="sb-snap-name" placeholder="Snapshot name (e.g. admin-login)">
+            <input type="text" id="sb-snap-name" aria-label="Snapshot name" placeholder="Snapshot name (e.g. admin-login)">
             <button type="button" class="btn primary" id="sb-snap-save">Save</button>
             <button type="button" class="btn" id="sb-snap-load">Load</button>
             <button type="button" class="btn danger" id="sb-snap-del">Del</button>
@@ -281,11 +291,11 @@
 
       <div class="card sb-pane collapsed" data-pane="kernel" id="sb-pane-kernel">
         <div class="card-title">
-          <span>Processes, Tabs &amp; Kernel Ops</span>
+          <h2 class="card-title-h2">Processes, Tabs &amp; Kernel Ops</h2>
           <div class="sb-pane-tools">
-            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="kernel" title="Move up">↑</button>
-            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="kernel" title="Move down">↓</button>
-            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="kernel" title="Collapse/expand">−</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="kernel" title="Move Processes &amp; Kernel Ops up" aria-label="Move Processes and Kernel Ops up">↑</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="kernel" title="Move Processes &amp; Kernel Ops down" aria-label="Move Processes and Kernel Ops down">↓</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="kernel" title="Collapse or expand Processes &amp; Kernel Ops" aria-label="Expand Processes and Kernel Ops" aria-expanded="false">+</button>
           </div>
         </div>
         <div class="sb-pane-body">
@@ -304,8 +314,8 @@
             <button type="button" class="btn" id="sb-tab-pdf">PDF</button>
           </div>
           <div class="row">
-            <input type="text" id="sb-proxy-host" placeholder="Proxy host match">
-            <input type="text" id="sb-proxy-url" placeholder="socks5://127.0.0.1:1080">
+            <input type="text" id="sb-proxy-host" aria-label="Proxy host match" placeholder="Proxy host match">
+            <input type="text" id="sb-proxy-url" aria-label="Proxy server URL" placeholder="socks5://127.0.0.1:1080">
             <button type="button" class="btn" id="sb-proxy-add">Proxy</button>
             <button type="button" class="btn danger" id="sb-proxy-clear">Clear</button>
           </div>
@@ -314,16 +324,16 @@
 
       <div class="card sb-pane collapsed" data-pane="ide" id="sb-pane-ide">
         <div class="card-title">
-          <span>Web IDE Bridge, RCA, Tests &amp; HITL</span>
+          <h2 class="card-title-h2">Web IDE Bridge, RCA, Tests &amp; HITL</h2>
           <div class="sb-pane-tools">
-            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="ide" title="Move up">↑</button>
-            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="ide" title="Move down">↓</button>
-            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="ide" title="Collapse/expand">−</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="up" data-pane-target="ide" title="Move Web IDE Bridge up" aria-label="Move Web IDE Bridge up">↑</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="down" data-pane-target="ide" title="Move Web IDE Bridge down" aria-label="Move Web IDE Bridge down">↓</button>
+            <button type="button" class="sb-tool-btn" data-pane-action="collapse" data-pane-target="ide" title="Collapse or expand Web IDE Bridge" aria-label="Expand Web IDE Bridge" aria-expanded="false">+</button>
           </div>
         </div>
         <div class="sb-pane-body">
           <div class="row">
-            <input type="text" id="sb-ide-search-q" placeholder="Search repo symbols or text...">
+            <input type="text" id="sb-ide-search-q" aria-label="Search repository symbols or text" placeholder="Search repo symbols or text...">
             <button type="button" class="btn primary" id="sb-ide-search-btn">Search</button>
           </div>
           <div class="inline-actions" style="margin-bottom:5px;">
@@ -334,13 +344,13 @@
           </div>
           <div class="inline-actions">
             <button type="button" class="btn" id="sb-hitl-refresh">HITL Pending</button>
-            <button type="button" class="btn primary" id="sb-hitl-approve">Approve</button>
-            <button type="button" class="btn danger" id="sb-hitl-deny">Deny</button>
+            <button type="button" class="btn primary" id="sb-hitl-approve" disabled>Approve</button>
+            <button type="button" class="btn danger" id="sb-hitl-deny" disabled>Deny</button>
           </div>
         </div>
       </div>
     </div>
-  </div>
+  </main>
   <script src="sidebar.js"></script>
 </body>
 </html>
