@@ -583,7 +583,7 @@ pub const BLOOD_IDE_OVERLAY_HTML: &str = r#"<style id="hgb-blood-style">
 
 /// Injects Blood Monarch syntax highlighting and contract badge UI into the served HTML shell.
 pub fn inject_blood_ide_assets(html: &str) -> String {
-    if html.contains("id=\"hgb-blood-script\"") {
+    if html.contains("id=\"hgb-blood-script\"") || html.contains("id=\"hgb-blood-panel\"") {
         return html.to_string();
     }
     if let Some(pos) = html.rfind("</body>") {
@@ -1371,8 +1371,12 @@ impl VisualIdeServer {
             .route("/api/browser/status", get(Self::handle_browser_bridge_status))
             .route("/api/browser/command", post(Self::handle_browser_bridge_command))
             // Blood Language & Rattle-Inspired Contract Verification endpoints (auth + Path-Jail protected)
+            .route("/api/blood/status", get(Self::handle_blood_status))
             .route("/api/blood/check", post(Self::handle_blood_check))
+            .route("/api/blood/lint", post(Self::handle_blood_lint))
             .route("/api/blood/test", post(Self::handle_blood_test))
+            .route("/api/blood/fuzz", post(Self::handle_blood_fuzz))
+            .route("/api/blood/map", post(Self::handle_blood_map))
             .route("/api/blood/effects", post(Self::handle_blood_effects))
             .route("/api/blood/build_wasm", post(Self::handle_blood_build_wasm))
             .route("/api/contracts/status", get(Self::handle_contracts_status))
@@ -1686,6 +1690,7 @@ impl VisualIdeServer {
                 || path == "/api/cognitive/eval/history"
                 || path == "/api/cognitive/mesh/peers"
                 || path == "/api/cognitive/apex_governance"
+                || path == "/api/blood/status"
                 || path == "/api/contracts/status"
                 || path == "/api/checkpoints"
                 || (path.starts_with("/api/checkpoints/") && path.ends_with("/diff"))

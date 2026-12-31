@@ -2,9 +2,320 @@ use hgb_compiler::{BloodCheckResult, BloodToolchain, BloodToolchainStatus, CliBl
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::io::BufReader;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
+
+/// Bounded per-request timeout for the lazy `blood lsp` stdio client.
+pub const BLOOD_LSP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Strict per-message payload cap (512 KiB) for `blood lsp` framing.
+pub const BLOOD_LSP_MAX_MESSAGE_BYTES: usize = 512 * 1024;
+/// Maximum LSP header block size accepted before aborting framing.
+const BLOOD_LSP_MAX_HEADER_BYTES: usize = 8 * 1024;
+/// Short timeout used during graceful `shutdown` + `exit` teardown.
+const BLOOD_LSP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Encodes a JSON-RPC payload with LSP `Content-Length` framing.
+pub fn encode_lsp_message(payload: &str) -> Vec<u8> {
+    let header = format!("Content-Length: {}\r\n\r\n", payload.len());
+    let mut framed = Vec::with_capacity(header.len() + payload.len());
+    framed.extend_from_slice(header.as_bytes());
+    framed.extend_from_slice(payload.as_bytes());
+    framed
+}
+
+/// Parses and bounds-checks an LSP `Content-Length` header value.
+///
+/// Rejects missing, negative, non-numeric, overflowing, duplicate, and oversized
+/// (`> BLOOD_LSP_MAX_MESSAGE_BYTES`) lengths.
+pub fn parse_lsp_content_length(header: &str) -> Result<usize, String> {
+    let mut found: Option<usize> = None;
+    for raw_line in header.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                if found.is_some() {
+                    return Err("Duplicate Content-Length header rejected".to_string());
+                }
+                let trimmed = value.trim();
+                if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(format!("Invalid Content-Length value: '{trimmed}'"));
+                }
+                let len = trimmed
+                    .parse::<usize>()
+                    .map_err(|_| format!("Content-Length overflow: '{trimmed}'"))?;
+                if len > BLOOD_LSP_MAX_MESSAGE_BYTES {
+                    return Err(format!(
+                        "Content-Length {len} exceeds maximum {BLOOD_LSP_MAX_MESSAGE_BYTES} bytes"
+                    ));
+                }
+                found = Some(len);
+            }
+        }
+    }
+    found.ok_or_else(|| "Missing Content-Length header".to_string())
+}
+
+/// Lazy, memory-bounded stdio client for the optional `blood lsp` server.
+pub struct BloodLspClient {
+    child: Child,
+    stdin: ChildStdin,
+    stdout_reader: BufReader<ChildStdout>,
+    next_id: u64,
+    initialized: bool,
+    workspace_root: PathBuf,
+}
+
+impl Drop for BloodLspClient {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+impl BloodLspClient {
+    fn spawn(binary: &str, workspace_root: PathBuf) -> Result<Self, String> {
+        let bin = binary.trim();
+        if bin.is_empty() || bin.contains('\0') {
+            return Err("Invalid Blood LSP binary name".to_string());
+        }
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.arg("lsp")
+            .env("BLOOD_JOBS", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn Blood LSP '{bin} lsp': {e}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Blood LSP stdin pipe unavailable".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Blood LSP stdout pipe unavailable".to_string())?;
+        Ok(Self {
+            child,
+            stdin,
+            stdout_reader: BufReader::new(stdout),
+            next_id: 1,
+            initialized: false,
+            workspace_root,
+        })
+    }
+
+    async fn send_json(&mut self, value: &serde_json::Value) -> Result<(), String> {
+        let payload = serde_json::to_string(value)
+            .map_err(|e| format!("Failed to serialize LSP JSON payload: {e}"))?;
+        if payload.len() > BLOOD_LSP_MAX_MESSAGE_BYTES {
+            return Err(format!(
+                "Outgoing LSP payload ({} bytes) exceeds cap ({BLOOD_LSP_MAX_MESSAGE_BYTES} bytes)",
+                payload.len()
+            ));
+        }
+        let framed = encode_lsp_message(&payload);
+        self.stdin
+            .write_all(&framed)
+            .await
+            .map_err(|e| format!("Failed to write to Blood LSP stdin: {e}"))?;
+        self.stdin
+            .flush()
+            .await
+            .map_err(|e| format!("Failed to flush Blood LSP stdin: {e}"))?;
+        Ok(())
+    }
+
+    async fn read_json(&mut self) -> Result<serde_json::Value, String> {
+        let mut header = String::new();
+        let mut total_header_bytes = 0usize;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = self
+                .stdout_reader
+                .read_line(&mut line)
+                .await
+                .map_err(|e| format!("Failed reading Blood LSP header: {e}"))?;
+            if n == 0 {
+                return Err("Blood LSP closed stdout unexpectedly".to_string());
+            }
+            total_header_bytes = total_header_bytes.saturating_add(n);
+            if total_header_bytes > BLOOD_LSP_MAX_HEADER_BYTES {
+                return Err("Blood LSP header block exceeded 8 KiB cap".to_string());
+            }
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            header.push_str(&line);
+        }
+        let content_len = parse_lsp_content_length(&header)?;
+        let mut body = vec![0u8; content_len];
+        self.stdout_reader
+            .read_exact(&mut body)
+            .await
+            .map_err(|e| format!("Failed reading Blood LSP message body: {e}"))?;
+        serde_json::from_slice(&body)
+            .map_err(|e| format!("Failed parsing Blood LSP JSON response: {e}"))
+    }
+
+    async fn send_request(&mut self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+        let req_id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        let msg = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": method,
+            "params": params,
+        });
+        let timeout_res = tokio::time::timeout(BLOOD_LSP_REQUEST_TIMEOUT, async {
+            self.send_json(&msg).await?;
+            loop {
+                let incoming = self.read_json().await?;
+                if incoming.get("id").and_then(|v| v.as_u64()) == Some(req_id) {
+                    return Ok(incoming);
+                }
+            }
+        })
+        .await;
+        match timeout_res {
+            Ok(inner) => inner,
+            Err(_) => Err(format!("Blood LSP request '{method}' timed out after {:?}", BLOOD_LSP_REQUEST_TIMEOUT)),
+        }
+    }
+
+    async fn send_notification(&mut self, method: &str, params: serde_json::Value) -> Result<(), String> {
+        let msg = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        match tokio::time::timeout(BLOOD_LSP_REQUEST_TIMEOUT, self.send_json(&msg)).await {
+            Ok(inner) => inner,
+            Err(_) => Err(format!("Blood LSP notification '{method}' timed out")),
+        }
+    }
+
+    /// Initializes the `blood lsp` session for the configured workspace root.
+    pub async fn initialize(&mut self) -> Result<(), String> {
+        if self.initialized {
+            return Ok(());
+        }
+        let root_uri = path_to_file_uri(&self.workspace_root);
+        let resp = self
+            .send_request(
+                "initialize",
+                serde_json::json!({
+                    "processId": std::process::id(),
+                    "rootUri": root_uri,
+                    "capabilities": {
+                        "textDocument": {
+                            "hover": { "contentFormat": ["markdown", "plaintext"] }
+                        }
+                    }
+                }),
+            )
+            .await?;
+        if let Some(err) = resp.get("error") {
+            return Err(format!("Blood LSP initialize failed: {err}"));
+        }
+        self.send_notification("initialized", serde_json::json!({})).await?;
+        self.initialized = true;
+        Ok(())
+    }
+
+    /// Queries `textDocument/hover` on a validated workspace file path.
+    pub async fn hover(
+        &mut self,
+        canonical_path: &Path,
+        line: usize,
+        character: usize,
+    ) -> Result<Option<LspHoverResponse>, String> {
+        if !self.initialized {
+            self.initialize().await?;
+        }
+        let uri = path_to_file_uri(canonical_path);
+        const MAX_DIDOPEN_BYTES: u64 = 512 * 1024;
+        if let Ok(meta) = std::fs::metadata(canonical_path) {
+            if meta.is_file() && meta.len() <= MAX_DIDOPEN_BYTES {
+                if let Ok(text) = std::fs::read_to_string(canonical_path) {
+                    let _ = self
+                        .send_notification(
+                            "textDocument/didOpen",
+                            serde_json::json!({
+                                "textDocument": {
+                                    "uri": uri,
+                                    "languageId": "blood",
+                                    "version": 1,
+                                    "text": text,
+                                }
+                            }),
+                        )
+                        .await;
+                }
+            }
+        }
+        let resp = self
+            .send_request(
+                "textDocument/hover",
+                serde_json::json!({
+                    "textDocument": { "uri": uri },
+                    "position": {
+                        "line": line.saturating_sub(1),
+                        "character": character.saturating_sub(1),
+                    }
+                }),
+            )
+            .await?;
+        if let Some(err) = resp.get("error") {
+            return Err(format!("Blood LSP hover error: {err}"));
+        }
+        Ok(parse_lsp_hover_response(resp.get("result")))
+    }
+}
+
+fn path_to_file_uri(path: &Path) -> String {
+    format!("file://{}", path.to_string_lossy())
+}
+
+fn parse_lsp_hover_response(result: Option<&serde_json::Value>) -> Option<LspHoverResponse> {
+    let obj = result?.as_object()?;
+    let contents_val = obj.get("contents")?;
+    let contents = if let Some(s) = contents_val.as_str() {
+        s.to_string()
+    } else if let Some(v) = contents_val.get("value").and_then(|v| v.as_str()) {
+        v.to_string()
+    } else if let Some(arr) = contents_val.as_array() {
+        arr.iter()
+            .filter_map(|item| {
+                item.as_str()
+                    .or_else(|| item.get("value").and_then(|v| v.as_str()))
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    } else {
+        return None;
+    };
+    if contents.is_empty() {
+        return None;
+    }
+    let range = obj.get("range").and_then(|r| {
+        let start = r.get("start")?;
+        let end = r.get("end")?;
+        Some(LspRange {
+            start_line: start.get("line")?.as_u64()? as usize + 1,
+            start_character: start.get("character")?.as_u64()? as usize + 1,
+            end_line: end.get("line")?.as_u64()? as usize + 1,
+            end_character: end.get("character")?.as_u64()? as usize + 1,
+        })
+    });
+    Some(LspHoverResponse { contents, range })
+}
 
 /// Returns `true` when `ext` (without leading dot) is a supported LSP source extension.
 pub fn is_supported_language_ext(ext: &str) -> bool {
@@ -146,6 +457,63 @@ impl LspEngine {
         let default_tc = CliBloodToolchain::default();
         let tc: &dyn BloodToolchain = toolchain.unwrap_or(&default_tc);
         Ok(tc.check(&canonical))
+    }
+
+    /// Starts a lazy, memory-bounded `blood lsp` stdio client.
+    ///
+    /// Gracefully returns `Err` when the optional `blood` binary is unavailable.
+    pub fn start_blood_lsp(&self, binary: Option<&str>) -> Result<BloodLspClient, String> {
+        let bin = binary.unwrap_or("blood");
+        let root = std::fs::canonicalize(&self.workspace_root)
+            .unwrap_or_else(|_| self.workspace_root.clone());
+        BloodLspClient::spawn(bin, root)
+    }
+
+    /// Queries hover info from a lazy `blood lsp` process for a Path-Jail-contained `.blood` file.
+    pub async fn query_blood_lsp_hover(
+        &self,
+        raw_path: &str,
+        line: usize,
+        character: usize,
+    ) -> Result<Option<LspHoverResponse>, String> {
+        let canonical = self
+            .resolve_contained_path(raw_path)
+            .ok_or_else(|| format!("Path rejected by LSP Path-Jail containment: '{}'", raw_path))?;
+        if detect_language_from_path(&canonical) != "blood" {
+            return Err(format!(
+                "Expected a .blood source file for Blood LSP hover, got '{}'",
+                raw_path
+            ));
+        }
+        let mut client = self.start_blood_lsp(None)?;
+        let res = client.hover(&canonical, line, character).await;
+        Self::shutdown_blood_lsp(client).await;
+        res
+    }
+
+    /// Sends graceful LSP `shutdown` + `exit` with a short bounded timeout, then drops/kills.
+    pub async fn shutdown_blood_lsp(mut client: BloodLspClient) {
+        let shutdown_id = client.next_id;
+        client.next_id = client.next_id.saturating_add(1);
+        let shutdown_msg = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": shutdown_id,
+            "method": "shutdown",
+            "params": serde_json::Value::Null,
+        });
+        let exit_msg = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "exit",
+            "params": serde_json::Value::Null,
+        });
+        let _ = tokio::time::timeout(BLOOD_LSP_SHUTDOWN_TIMEOUT, async {
+            let _ = client.send_json(&shutdown_msg).await;
+            let _ = client.read_json().await;
+            let _ = client.send_json(&exit_msg).await;
+        })
+        .await;
+        let _ = client.child.start_kill();
+        drop(client);
     }
 
     /// Defense-in-depth canonical containment check for LSP paths (handles `file://`, `%2e%2e`, symlinks, null bytes).
@@ -695,6 +1063,46 @@ impl UserSession {
         // Blood keyword completions appear for .blood files
         let comps = engine.get_completions("pure.blood", "per", 3);
         assert!(comps.iter().any(|c| c.label == "perform"));
+    }
+
+    #[test]
+    fn test_blood_lsp_framing_and_missing_binary_fallback() {
+        // Encode + round-trip parse
+        let payload = r#"{"jsonrpc":"2.0","id":1,"method":"shutdown"}"#;
+        let framed = encode_lsp_message(payload);
+        let framed_str = std::str::from_utf8(&framed).expect("valid utf8 frame");
+        let (header, body) = framed_str.split_once("\r\n\r\n").expect("header delimiter");
+        let len = parse_lsp_content_length(header).expect("valid Content-Length");
+        assert_eq!(len, payload.len());
+        assert_eq!(body, payload);
+
+        // Case-insensitive + extra headers + exact boundary accepted
+        let multi = format!(
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\ncontent-length: {BLOOD_LSP_MAX_MESSAGE_BYTES}\r\n\r\n"
+        );
+        assert_eq!(
+            parse_lsp_content_length(&multi).expect("boundary accepted"),
+            BLOOD_LSP_MAX_MESSAGE_BYTES
+        );
+
+        // Oversized (> 512 KiB) rejected
+        let oversized = format!("Content-Length: {}\r\n\r\n", BLOOD_LSP_MAX_MESSAGE_BYTES + 1);
+        assert!(parse_lsp_content_length(&oversized).is_err());
+
+        // Malformed / negative / overflow / missing / duplicate rejected
+        assert!(parse_lsp_content_length("Content-Length: -4\r\n\r\n").is_err());
+        assert!(parse_lsp_content_length("Content-Length: +4\r\n\r\n").is_err());
+        assert!(parse_lsp_content_length("Content-Length: abc\r\n\r\n").is_err());
+        assert!(parse_lsp_content_length("Content-Length: 999999999999999999999999999\r\n\r\n").is_err());
+        assert!(parse_lsp_content_length("Content-Length: \r\n\r\n").is_err());
+        assert!(parse_lsp_content_length("Content-Type: text/plain\r\n\r\n").is_err());
+        assert!(parse_lsp_content_length("Content-Length: 10\r\nContent-Length: 10\r\n\r\n").is_err());
+
+        // Missing binary must degrade gracefully without panicking
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let engine = LspEngine::new(temp_dir.path().to_path_buf());
+        let res = engine.start_blood_lsp(Some("nonexistent-blood-lsp-xyz"));
+        assert!(res.is_err());
     }
 }
 

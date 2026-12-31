@@ -646,6 +646,11 @@ fn is_declaration_keyword(ident: &str) -> bool {
             | "loop"
             | "where"
             | "pub"
+            | "layer"
+            | "type"
+            | "extern"
+            | "provide"
+            | "fails"
     )
 }
 
@@ -675,8 +680,30 @@ fn map_effect_exact(raw: &str) -> Option<Vec<BloodEffect>> {
     }
 }
 
+/// Strips `.Fixed`, `.Live`, or `.Mock` provider suffixes strictly for `std.sys.*` paths
+/// so known Blood 0.0.28 providers map cleanly while unknown names still fail closed.
+fn strip_std_sys_provider_suffix(raw: &str) -> Option<&str> {
+    if !raw.starts_with("std.sys.") {
+        return None;
+    }
+    for suffix in [".Fixed", ".Live", ".Mock"] {
+        if let Some(base) = raw.strip_suffix(suffix) {
+            return Some(base);
+        }
+    }
+    None
+}
+
 fn map_effect_clause_name(raw: &str) -> Vec<BloodEffect> {
-    map_effect_exact(raw).unwrap_or_else(|| vec![BloodEffect::Unknown(raw.to_string())])
+    if let Some(exact) = map_effect_exact(raw) {
+        return exact;
+    }
+    if let Some(base) = strip_std_sys_provider_suffix(raw) {
+        if let Some(mapped) = map_effect_exact(base) {
+            return mapped;
+        }
+    }
+    vec![BloodEffect::Unknown(raw.to_string())]
 }
 
 fn map_perform_effect_name(raw: &str) -> Vec<BloodEffect> {
@@ -834,6 +861,100 @@ fn parse_delimited_effect_list(
 
     out_unparseable.push(format!(
         "line {trigger_line}: unclosed '{open_ch}' in effect clause at EOF"
+    ));
+}
+
+/// Parses and skips a Blood `0.0.28` `fails { ErrorTypeA, ErrorTypeB }` clause inside
+/// a function or layer header so error-type identifiers are never misclassified as
+/// algebraic effects, while still enforcing balanced braces and valid identifier syntax.
+fn skip_fails_clause(
+    tokens: &[Token],
+    i: &mut usize,
+    trigger_line: usize,
+    out_unparseable: &mut Vec<String>,
+) {
+    let Some(first) = tokens.get(*i) else {
+        out_unparseable.push(format!(
+            "line {trigger_line}: empty fails clause at EOF"
+        ));
+        return;
+    };
+
+    if first.kind != TokenKind::LBrace {
+        out_unparseable.push(format!(
+            "line {trigger_line}: malformed fails clause; expected '{{' before '{}'",
+            token_preview(first)
+        ));
+        return;
+    }
+
+    // Consume opening '{'
+    *i += 1;
+    if tokens.get(*i).is_some_and(|t| t.kind == TokenKind::RBrace) {
+        *i += 1;
+        return;
+    }
+
+    let mut expect_err_type = true;
+    while *i < tokens.len() {
+        let tok = &tokens[*i];
+        if tok.kind == TokenKind::RBrace {
+            if expect_err_type {
+                out_unparseable.push(format!(
+                    "line {trigger_line}: empty item before closing '}}' in fails clause"
+                ));
+            }
+            *i += 1;
+            return;
+        }
+        if let TokenKind::Ident(ref kw) = tok.kind {
+            if is_declaration_keyword(kw) {
+                out_unparseable.push(format!(
+                    "line {trigger_line}: unclosed '{{' in fails clause before keyword '{kw}'"
+                ));
+                return;
+            }
+        }
+        if expect_err_type {
+            match parse_dotted_ident(tokens, i) {
+                Ok(_error_type) => {
+                    expect_err_type = false;
+                }
+                Err(msg) => {
+                    out_unparseable.push(format!(
+                        "line {trigger_line}: malformed fails clause: {msg}"
+                    ));
+                    if *i < tokens.len()
+                        && tokens[*i].kind != TokenKind::RBrace
+                        && !matches!(tokens[*i].kind, TokenKind::Semi | TokenKind::LBrace)
+                    {
+                        *i += 1;
+                    }
+                    if tokens.get(*i).is_some_and(|t| t.kind == TokenKind::Comma) {
+                        *i += 1;
+                        expect_err_type = true;
+                    } else if tokens.get(*i).is_some_and(|t| t.kind == TokenKind::RBrace) {
+                        *i += 1;
+                        return;
+                    } else {
+                        return;
+                    }
+                }
+            }
+        } else if tok.kind == TokenKind::Comma {
+            *i += 1;
+            expect_err_type = true;
+        } else {
+            out_unparseable.push(format!(
+                "line {trigger_line}: expected ',' or '}}' in fails clause, got '{}'",
+                token_preview(tok)
+            ));
+            return;
+        }
+    }
+
+    out_unparseable.push(format!(
+        "line {trigger_line}: unclosed '{{' in fails clause at EOF"
     ));
 }
 
@@ -995,10 +1116,89 @@ fn has_unbalanced_delim(tokens: &[Token], start: usize, open: &TokenKind, close:
     true
 }
 
-fn skip_angle_generics(tokens: &[Token], i: &mut usize) {
+fn scan_nested_header_tokens(
+    tokens: &[Token],
+    start: usize,
+    end: usize,
+    out_effects: &mut BTreeSet<BloodEffect>,
+    out_unparseable: &mut Vec<String>,
+) {
+    let mut k = start;
+    while k < end {
+        let tk = &tokens[k].kind;
+        let tk_line = tokens[k].line;
+        match tk {
+            TokenKind::Ident(kw) if kw == "needs" || kw == "with" || kw == "effects" => {
+                k += 1;
+                parse_effect_clause(tokens, &mut k, tk_line, true, out_effects, out_unparseable);
+                continue;
+            }
+            TokenKind::Ident(kw) if kw == "fails" => {
+                k += 1;
+                skip_fails_clause(tokens, &mut k, tk_line, out_unparseable);
+                continue;
+            }
+            TokenKind::Ident(kw) if kw == "extern" => {
+                if matches!(tokens.get(k + 1).map(|t| &t.kind), Some(TokenKind::Ident(n)) if n == "service")
+                {
+                    out_effects.insert(BloodEffect::Process);
+                    k += 2;
+                    continue;
+                }
+            }
+            TokenKind::Ident(kw) if kw == "ffi" => {
+                if matches!(tokens.get(k + 1).map(|t| &t.kind), Some(TokenKind::Dot))
+                    && matches!(tokens.get(k + 2).map(|t| &t.kind), Some(TokenKind::Ident(n)) if n == "symbols")
+                {
+                    out_effects.insert(BloodEffect::Process);
+                    k += 3;
+                    continue;
+                }
+            }
+            TokenKind::Other('@') => {
+                if matches!(tokens.get(k + 1).map(|t| &t.kind), Some(TokenKind::Ident(n)) if n == "indirect" || n == "c_fn")
+                {
+                    out_effects.insert(BloodEffect::Process);
+                    k += 2;
+                    continue;
+                }
+            }
+            TokenKind::Ident(kw) if kw == "provide" => {
+                k += 1;
+                if matches!(tokens.get(k).map(|t| &t.kind), Some(TokenKind::LBrace)) {
+                    parse_delimited_effect_list(
+                        tokens,
+                        &mut k,
+                        tk_line,
+                        TokenKind::RBrace,
+                        '{',
+                        '}',
+                        out_effects,
+                        out_unparseable,
+                    );
+                    continue;
+                }
+                out_unparseable.push(format!(
+                    "line {tk_line}: malformed 'provide' inside header (expected '{{')"
+                ));
+                continue;
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+}
+
+fn skip_angle_generics(
+    tokens: &[Token],
+    i: &mut usize,
+    out_effects: &mut BTreeSet<BloodEffect>,
+    out_unparseable: &mut Vec<String>,
+) {
     if !matches!(tokens.get(*i).map(|t| &t.kind), Some(TokenKind::LAngle)) {
         return;
     }
+    let start = *i + 1;
     let mut depth = 0usize;
     while *i < tokens.len() {
         match tokens[*i].kind {
@@ -1006,21 +1206,33 @@ fn skip_angle_generics(tokens: &[Token], i: &mut usize) {
             TokenKind::RAngle => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
+                    let end = *i;
+                    scan_nested_header_tokens(tokens, start, end, out_effects, out_unparseable);
                     *i += 1;
                     return;
                 }
             }
-            TokenKind::LBrace | TokenKind::Semi => return,
+            TokenKind::LBrace | TokenKind::Semi => {
+                scan_nested_header_tokens(tokens, start, *i, out_effects, out_unparseable);
+                return;
+            }
             _ => {}
         }
         *i += 1;
     }
+    scan_nested_header_tokens(tokens, start, *i, out_effects, out_unparseable);
 }
 
-fn skip_balanced_parens(tokens: &[Token], i: &mut usize) -> bool {
+fn skip_balanced_parens(
+    tokens: &[Token],
+    i: &mut usize,
+    out_effects: &mut BTreeSet<BloodEffect>,
+    out_unparseable: &mut Vec<String>,
+) -> bool {
     if !matches!(tokens.get(*i).map(|t| &t.kind), Some(TokenKind::LParen)) {
         return false;
     }
+    let start = *i + 1;
     let mut depth = 0usize;
     while *i < tokens.len() {
         match tokens[*i].kind {
@@ -1028,6 +1240,8 @@ fn skip_balanced_parens(tokens: &[Token], i: &mut usize) -> bool {
             TokenKind::RParen => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
+                    let end = *i;
+                    scan_nested_header_tokens(tokens, start, end, out_effects, out_unparseable);
                     *i += 1;
                     return true;
                 }
@@ -1036,6 +1250,7 @@ fn skip_balanced_parens(tokens: &[Token], i: &mut usize) -> bool {
         }
         *i += 1;
     }
+    scan_nested_header_tokens(tokens, start, *i, out_effects, out_unparseable);
     false
 }
 
@@ -1078,8 +1293,283 @@ pub fn extract_blood_effects(source: &str) -> BloodEffectReport {
                 i += 1;
                 continue;
             }
+            TokenKind::Other('@') => {
+                // Blood 0.0.28 privileged/unsafe function attributes: @indirect, @c_fn
+                if let Some(Token {
+                    kind: TokenKind::Ident(attr),
+                    ..
+                }) = tokens.get(i + 1)
+                {
+                    if attr == "indirect" || attr == "c_fn" {
+                        extracted_effects.insert(BloodEffect::Process);
+                        if let Some((sig_idx, _)) = fn_stack.last().copied() {
+                            if let Some(sig) = function_signatures.get_mut(sig_idx) {
+                                sig.effects.insert(BloodEffect::Process);
+                            }
+                        }
+                        i += 2;
+                        continue;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            TokenKind::Ident(ident) if !prev_is_dot && ident == "extern" => {
+                if matches!(
+                    tokens.get(i + 1).map(|t| &t.kind),
+                    Some(TokenKind::Ident(next)) if next == "service"
+                ) {
+                    extracted_effects.insert(BloodEffect::Process);
+                    if let Some((sig_idx, _)) = fn_stack.last().copied() {
+                        if let Some(sig) = function_signatures.get_mut(sig_idx) {
+                            sig.effects.insert(BloodEffect::Process);
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            TokenKind::Ident(ident) if !prev_is_dot && ident == "ffi" => {
+                if matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokenKind::Dot))
+                    && matches!(
+                        tokens.get(i + 2).map(|t| &t.kind),
+                        Some(TokenKind::Ident(seg)) if seg == "symbols"
+                    )
+                {
+                    extracted_effects.insert(BloodEffect::Process);
+                    if let Some((sig_idx, _)) = fn_stack.last().copied() {
+                        if let Some(sig) = function_signatures.get_mut(sig_idx) {
+                            sig.effects.insert(BloodEffect::Process);
+                        }
+                    }
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            TokenKind::Ident(ident) if !prev_is_dot && ident == "provide" => {
+                i += 1;
+                if matches!(tokens.get(i).map(|t| &t.kind), Some(TokenKind::LBrace)) {
+                    let mut provided = BTreeSet::new();
+                    parse_delimited_effect_list(
+                        &tokens,
+                        &mut i,
+                        line,
+                        TokenKind::RBrace,
+                        '{',
+                        '}',
+                        &mut provided,
+                        &mut unparseable_effect_clauses,
+                    );
+                    for eff in provided {
+                        extracted_effects.insert(eff.clone());
+                        if let Some((sig_idx, _)) = fn_stack.last().copied() {
+                            if let Some(sig) = function_signatures.get_mut(sig_idx) {
+                                sig.effects.insert(eff);
+                            }
+                        }
+                    }
+                } else {
+                    unparseable_effect_clauses.push(format!(
+                        "line {line}: malformed provide clause; expected '{{...}}'"
+                    ));
+                }
+                continue;
+            }
+            TokenKind::Ident(ident) if !prev_is_dot && ident == "layer" => {
+                // Blood 0.0.28: `layer S.Wrap: S needs { std.sys.Net } fails { std.sys.IoError }`
+                i += 1;
+                if matches!(tokens.get(i).map(|t| &t.kind), Some(TokenKind::Ident(_))) {
+                    let _ = parse_dotted_ident(&tokens, &mut i);
+                }
+                let mut paren_depth = 0usize;
+                let mut angle_depth = 0usize;
+                let mut bracket_depth = 0usize;
+                while i < tokens.len() {
+                    let tk = &tokens[i].kind;
+                    let tk_line = tokens[i].line;
+                    if paren_depth == 0 && angle_depth == 0 && bracket_depth == 0 {
+                        match tk {
+                            TokenKind::Ident(kw)
+                                if kw == "needs" || kw == "with" || kw == "effects" =>
+                            {
+                                i += 1;
+                                parse_effect_clause(
+                                    &tokens,
+                                    &mut i,
+                                    tk_line,
+                                    true,
+                                    &mut extracted_effects,
+                                    &mut unparseable_effect_clauses,
+                                );
+                                continue;
+                            }
+                            TokenKind::Ident(kw) if kw == "fails" => {
+                                i += 1;
+                                skip_fails_clause(
+                                    &tokens,
+                                    &mut i,
+                                    tk_line,
+                                    &mut unparseable_effect_clauses,
+                                );
+                                continue;
+                            }
+                            TokenKind::LBrace | TokenKind::Semi => break,
+                            TokenKind::Ident(kw)
+                                if matches!(
+                                    kw.as_str(),
+                                    "fn" | "layer"
+                                        | "module"
+                                        | "type"
+                                        | "extern"
+                                        | "provide"
+                                        | "pub"
+                                ) =>
+                            {
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    match tk {
+                        TokenKind::LParen => {
+                            let _ = skip_balanced_parens(
+                                &tokens,
+                                &mut i,
+                                &mut extracted_effects,
+                                &mut unparseable_effect_clauses,
+                            );
+                            continue;
+                        }
+                        TokenKind::LAngle => {
+                            skip_angle_generics(
+                                &tokens,
+                                &mut i,
+                                &mut extracted_effects,
+                                &mut unparseable_effect_clauses,
+                            );
+                            continue;
+                        }
+                        TokenKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                        TokenKind::RAngle => angle_depth = angle_depth.saturating_sub(1),
+                        TokenKind::LBracket => bracket_depth += 1,
+                        TokenKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                continue;
+            }
             TokenKind::Ident(ident) if !prev_is_dot && ident == "fn" => {
-                // Function declarations require `fn <name>` (skips `fn(...)` type syntax).
+                // Handle anonymous/type-alias function signatures: `fn(...) -> T needs { ... }`
+                if matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokenKind::LParen)) {
+                    i += 1;
+                    let mut anon_effects = BTreeSet::new();
+                    let _params_closed = skip_balanced_parens(
+                        &tokens,
+                        &mut i,
+                        &mut anon_effects,
+                        &mut unparseable_effect_clauses,
+                    );
+                    let mut paren_depth = 0usize;
+                    let mut angle_depth = 0usize;
+                    let mut bracket_depth = 0usize;
+
+                    while i < tokens.len() {
+                        let tk = &tokens[i].kind;
+                        let tk_line = tokens[i].line;
+                        if paren_depth == 0 && angle_depth == 0 && bracket_depth == 0 {
+                            match tk {
+                                TokenKind::Ident(kw)
+                                    if kw == "with" || kw == "effects" || kw == "needs" =>
+                                {
+                                    i += 1;
+                                    parse_effect_clause(
+                                        &tokens,
+                                        &mut i,
+                                        tk_line,
+                                        true,
+                                        &mut anon_effects,
+                                        &mut unparseable_effect_clauses,
+                                    );
+                                    continue;
+                                }
+                                TokenKind::Ident(kw) if kw == "fails" => {
+                                    i += 1;
+                                    skip_fails_clause(
+                                        &tokens,
+                                        &mut i,
+                                        tk_line,
+                                        &mut unparseable_effect_clauses,
+                                    );
+                                    continue;
+                                }
+                                TokenKind::Slash => {
+                                    i += 1;
+                                    parse_effect_clause(
+                                        &tokens,
+                                        &mut i,
+                                        tk_line,
+                                        true,
+                                        &mut anon_effects,
+                                        &mut unparseable_effect_clauses,
+                                    );
+                                    continue;
+                                }
+                                TokenKind::LBrace
+                                | TokenKind::RBrace
+                                | TokenKind::Semi
+                                | TokenKind::Comma
+                                | TokenKind::RParen
+                                | TokenKind::RBracket
+                                | TokenKind::Eq => break,
+                                TokenKind::Ident(kw) if is_declaration_keyword(kw) => break,
+                                _ => {}
+                            }
+                        }
+                        match tk {
+                            TokenKind::LParen => {
+                                let _ = skip_balanced_parens(
+                                    &tokens,
+                                    &mut i,
+                                    &mut anon_effects,
+                                    &mut unparseable_effect_clauses,
+                                );
+                                continue;
+                            }
+                            TokenKind::LAngle => {
+                                skip_angle_generics(
+                                    &tokens,
+                                    &mut i,
+                                    &mut anon_effects,
+                                    &mut unparseable_effect_clauses,
+                                );
+                                continue;
+                            }
+                            TokenKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                            TokenKind::RAngle => angle_depth = angle_depth.saturating_sub(1),
+                            TokenKind::LBracket => bracket_depth += 1,
+                            TokenKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+
+                    for eff in anon_effects {
+                        extracted_effects.insert(eff.clone());
+                        if let Some((sig_idx, _)) = fn_stack.last().copied() {
+                            if let Some(sig) = function_signatures.get_mut(sig_idx) {
+                                sig.effects.insert(eff);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // Named function declarations: `fn <name>...`
                 let Some(Token {
                     kind: TokenKind::Ident(fn_name),
                     ..
@@ -1091,8 +1581,18 @@ pub fn extract_blood_effects(source: &str) -> BloodEffectReport {
                 let fn_name = fn_name.clone();
                 let mut sig_effects = BTreeSet::new();
                 i += 2;
-                skip_angle_generics(&tokens, &mut i);
-                let _params_closed = skip_balanced_parens(&tokens, &mut i);
+                skip_angle_generics(
+                    &tokens,
+                    &mut i,
+                    &mut sig_effects,
+                    &mut unparseable_effect_clauses,
+                );
+                let _params_closed = skip_balanced_parens(
+                    &tokens,
+                    &mut i,
+                    &mut sig_effects,
+                    &mut unparseable_effect_clauses,
+                );
 
                 let mut paren_depth = 0usize;
                 let mut angle_depth = 0usize;
@@ -1119,6 +1619,16 @@ pub fn extract_blood_effects(source: &str) -> BloodEffectReport {
                                 );
                                 continue;
                             }
+                            TokenKind::Ident(kw) if kw == "fails" => {
+                                i += 1;
+                                skip_fails_clause(
+                                    &tokens,
+                                    &mut i,
+                                    tk_line,
+                                    &mut unparseable_effect_clauses,
+                                );
+                                continue;
+                            }
                             TokenKind::Slash => {
                                 saw_effect_clause = true;
                                 i += 1;
@@ -1141,7 +1651,8 @@ pub fn extract_blood_effects(source: &str) -> BloodEffectReport {
                                         TokenKind::Ident(ref next_kw)
                                             if next_kw == "with"
                                                 || next_kw == "effects"
-                                                || next_kw == "needs" =>
+                                                || next_kw == "needs"
+                                                || next_kw == "fails" =>
                                         {
                                             break;
                                         }
@@ -1151,14 +1662,34 @@ pub fn extract_blood_effects(source: &str) -> BloodEffectReport {
                                 continue;
                             }
                             TokenKind::LBrace | TokenKind::Semi | TokenKind::Eq => break,
-                            TokenKind::Ident(kw) if kw == "fn" || kw == "module" => break,
+                            TokenKind::Ident(kw)
+                                if kw == "fn" || kw == "module" || kw == "layer" =>
+                            {
+                                break;
+                            }
                             _ => {}
                         }
                     }
                     match tk {
-                        TokenKind::LParen => paren_depth += 1,
+                        TokenKind::LParen => {
+                            let _ = skip_balanced_parens(
+                                &tokens,
+                                &mut i,
+                                &mut sig_effects,
+                                &mut unparseable_effect_clauses,
+                            );
+                            continue;
+                        }
+                        TokenKind::LAngle => {
+                            skip_angle_generics(
+                                &tokens,
+                                &mut i,
+                                &mut sig_effects,
+                                &mut unparseable_effect_clauses,
+                            );
+                            continue;
+                        }
                         TokenKind::RParen => paren_depth = paren_depth.saturating_sub(1),
-                        TokenKind::LAngle => angle_depth += 1,
                         TokenKind::RAngle => angle_depth = angle_depth.saturating_sub(1),
                         TokenKind::LBracket => bracket_depth += 1,
                         TokenKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
@@ -1358,7 +1889,104 @@ pub fn extract_blood_effects(source: &str) -> BloodEffectReport {
     }
 }
 
-/// Parses structured effect summaries emitted by the Blood compiler CLI (JSON or line format).
+fn merge_compiler_json_value(
+    json: &serde_json::Value,
+    extracted_effects: &mut BTreeSet<BloodEffect>,
+    function_signatures: &mut Vec<BloodFunctionEffectSignature>,
+    unparseable_effect_clauses: &mut Vec<String>,
+) {
+    if let Some(raw_effects) = json.get("extracted_effects").or_else(|| json.get("effects")) {
+        if let Some(arr) = raw_effects.as_array() {
+            for item in arr {
+                match item.as_str() {
+                    Some(s) => {
+                        let name = s.trim();
+                        if name.is_empty() {
+                            unparseable_effect_clauses
+                                .push("empty effect entry in compiler JSON".to_string());
+                        } else {
+                            for eff in map_effect_clause_name(name) {
+                                extracted_effects.insert(eff);
+                            }
+                        }
+                    }
+                    None => unparseable_effect_clauses
+                        .push(format!("non-string effect entry in compiler JSON: {item}")),
+                }
+            }
+        } else {
+            unparseable_effect_clauses.push(format!(
+                "expected array for 'effects' in compiler JSON, got: {raw_effects}"
+            ));
+        }
+    }
+    if let Some(raw_fns) = json
+        .get("function_signatures")
+        .or_else(|| json.get("functions"))
+    {
+        if let Some(fns) = raw_fns.as_array() {
+            for (idx, fn_obj) in fns.iter().enumerate() {
+                let name = fn_obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let line = fn_obj
+                    .get("line")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+                    .unwrap_or(idx + 1);
+                let mut sig_effects = BTreeSet::new();
+                if let Some(raw_fn_eff) = fn_obj.get("effects") {
+                    if let Some(eff_arr) = raw_fn_eff.as_array() {
+                        for item in eff_arr {
+                            if let Some(s) = item.as_str() {
+                                for eff in map_effect_clause_name(s.trim()) {
+                                    extracted_effects.insert(eff.clone());
+                                    sig_effects.insert(eff);
+                                }
+                            } else {
+                                unparseable_effect_clauses.push(format!(
+                                    "non-string effect in function '{name}': {item}"
+                                ));
+                            }
+                        }
+                    } else {
+                        unparseable_effect_clauses.push(format!(
+                            "expected array for function '{name}' effects in compiler JSON, got: {raw_fn_eff}"
+                        ));
+                    }
+                }
+                if sig_effects.is_empty() && unparseable_effect_clauses.is_empty() {
+                    sig_effects.insert(BloodEffect::Pure);
+                }
+                function_signatures.push(BloodFunctionEffectSignature {
+                    name,
+                    effects: sig_effects,
+                    line,
+                });
+            }
+        } else {
+            unparseable_effect_clauses.push(format!(
+                "expected array for 'function_signatures' in compiler JSON, got: {raw_fns}"
+            ));
+        }
+    }
+    if let Some(raw_errs) = json.get("unparseable_effect_clauses") {
+        if let Some(errs) = raw_errs.as_array() {
+            for err in errs {
+                match err.as_str() {
+                    Some(s) => unparseable_effect_clauses.push(s.to_string()),
+                    None => unparseable_effect_clauses.push(err.to_string()),
+                }
+            }
+        } else {
+            unparseable_effect_clauses.push(raw_errs.to_string());
+        }
+    }
+}
+
+/// Parses structured effect summaries emitted by the Blood compiler CLI (JSON, JSONL, or line format).
 pub fn extract_blood_effects_from_compiler_output(output: &str) -> BloodEffectReport {
     let source_blake3 = blake3::hash(output.as_bytes()).to_hex().to_string();
     let trimmed = output.trim();
@@ -1368,103 +1996,22 @@ pub fn extract_blood_effects_from_compiler_output(output: &str) -> BloodEffectRe
     let mut unparseable_effect_clauses = Vec::new();
 
     if trimmed.starts_with('{') && trimmed.ends_with('}') {
-        match serde_json::from_str::<serde_json::Value>(trimmed) {
-            Ok(json) => {
-                if let Some(arr) = json
-                    .get("extracted_effects")
-                    .or_else(|| json.get("effects"))
-                    .and_then(|v| v.as_array())
-                {
-                    for item in arr {
-                        match item.as_str() {
-                            Some(s) => {
-                                let name = s.trim();
-                                if name.is_empty() {
-                                    unparseable_effect_clauses
-                                        .push("empty effect entry in compiler JSON".to_string());
-                                } else {
-                                    for eff in map_effect_clause_name(name) {
-                                        extracted_effects.insert(eff);
-                                    }
-                                }
-                            }
-                            None => unparseable_effect_clauses
-                                .push(format!("non-string effect entry in compiler JSON: {item}")),
-                        }
-                    }
-                }
-                if let Some(fns) = json
-                    .get("function_signatures")
-                    .or_else(|| json.get("functions"))
-                    .and_then(|v| v.as_array())
-                {
-                    for (idx, fn_obj) in fns.iter().enumerate() {
-                        let name = fn_obj
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("unknown")
-                            .to_string();
-                        let line = fn_obj
-                            .get("line")
-                            .and_then(|v| v.as_u64())
-                            .map(|v| v as usize)
-                            .unwrap_or(idx + 1);
-                        let mut sig_effects = BTreeSet::new();
-                        if let Some(eff_arr) = fn_obj.get("effects").and_then(|v| v.as_array()) {
-                            for item in eff_arr {
-                                if let Some(s) = item.as_str() {
-                                    for eff in map_effect_clause_name(s.trim()) {
-                                        extracted_effects.insert(eff.clone());
-                                        sig_effects.insert(eff);
-                                    }
-                                } else {
-                                    unparseable_effect_clauses.push(format!(
-                                        "non-string effect in function '{name}': {item}"
-                                    ));
-                                }
-                            }
-                        }
-                        if sig_effects.is_empty() && unparseable_effect_clauses.is_empty() {
-                            sig_effects.insert(BloodEffect::Pure);
-                        }
-                        function_signatures.push(BloodFunctionEffectSignature {
-                            name,
-                            effects: sig_effects,
-                            line,
-                        });
-                    }
-                }
-                if let Some(errs) = json
-                    .get("unparseable_effect_clauses")
-                    .and_then(|v| v.as_array())
-                {
-                    for err in errs {
-                        if let Some(s) = err.as_str() {
-                            unparseable_effect_clauses.push(s.to_string());
-                        }
-                    }
-                }
-                if extracted_effects.is_empty() && unparseable_effect_clauses.is_empty() {
-                    extracted_effects.insert(BloodEffect::Pure);
-                }
-                return BloodEffectReport {
-                    extracted_effects,
-                    function_signatures,
-                    unparseable_effect_clauses,
-                    source_blake3,
-                };
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            merge_compiler_json_value(
+                &json,
+                &mut extracted_effects,
+                &mut function_signatures,
+                &mut unparseable_effect_clauses,
+            );
+            if extracted_effects.is_empty() && unparseable_effect_clauses.is_empty() {
+                extracted_effects.insert(BloodEffect::Pure);
             }
-            Err(e) => {
-                unparseable_effect_clauses.push(format!(
-                    "malformed JSON compiler effect report: {e}"
-                ));
-                return BloodEffectReport {
-                    extracted_effects,
-                    function_signatures,
-                    unparseable_effect_clauses,
-                    source_blake3,
-                };
-            }
+            return BloodEffectReport {
+                extracted_effects,
+                function_signatures,
+                unparseable_effect_clauses,
+                source_blake3,
+            };
         }
     }
 
@@ -1476,7 +2023,29 @@ pub fn extract_blood_effects_from_compiler_output(output: &str) -> BloodEffectRe
         }
         let lower = line.to_ascii_lowercase();
 
-        if let Some(rest) = strip_prefix_ci(line, "effects:")
+        if line.starts_with('{') || line.starts_with('[') {
+            match serde_json::from_str::<serde_json::Value>(line) {
+                Ok(json) => {
+                    if json.is_object() {
+                        merge_compiler_json_value(
+                            &json,
+                            &mut extracted_effects,
+                            &mut function_signatures,
+                            &mut unparseable_effect_clauses,
+                        );
+                    } else {
+                        unparseable_effect_clauses.push(format!(
+                            "line {line_no}: expected JSON object in compiler effect report: {line}"
+                        ));
+                    }
+                }
+                Err(e) => {
+                    unparseable_effect_clauses.push(format!(
+                        "line {line_no}: malformed or truncated JSON compiler effect report: {e}"
+                    ));
+                }
+            }
+        } else if let Some(rest) = strip_prefix_ci(line, "effects:")
             .or_else(|| strip_prefix_ci(line, "effect:"))
             .or_else(|| strip_prefix_ci(line, "uses:"))
         {
@@ -1511,6 +2080,12 @@ pub fn extract_blood_effects_from_compiler_output(output: &str) -> BloodEffectRe
             || lower.starts_with("pub fn ")
             || lower.starts_with("perform ")
             || lower.starts_with("uses ")
+            || lower.starts_with("layer ")
+            || lower.starts_with("provide ")
+            || lower.starts_with("extern ")
+            || lower.starts_with("@indirect")
+            || lower.starts_with("@c_fn")
+            || lower.starts_with("ffi.")
         {
             let sub = extract_blood_effects(line);
             extracted_effects.extend(sub.extracted_effects);
@@ -2103,5 +2678,172 @@ mod tests {
         let bad_out = "effects: { FS\n";
         let rep3 = extract_blood_effects_from_compiler_output(bad_out);
         assert!(!rep3.unparseable_effect_clauses.is_empty());
+    }
+
+    #[test]
+    fn test_blood_0028_fails_clause_not_misclassified_and_unclosed_rejected() {
+        let src = r#"
+            pub fn main() -> i32 needs { std.sys.Stdio } fails { std.sys.IoError, CustomErr } {
+                0
+            }
+            pub fn pure_fallible() -> i32 fails { std.sys.IoError } {
+                1
+            }
+        "#;
+        let rep = extract_blood_effects(src);
+        assert!(
+            rep.unparseable_effect_clauses.is_empty(),
+            "unexpected unparseable clauses: {:?}",
+            rep.unparseable_effect_clauses
+        );
+        assert!(rep.extracted_effects.contains(&BloodEffect::Io));
+        assert!(
+            !rep.extracted_effects
+                .iter()
+                .any(|e| matches!(e, BloodEffect::Unknown(_))),
+            "fails error types must not become Unknown effects: {:?}",
+            rep.extracted_effects
+        );
+        assert_eq!(rep.function_signatures.len(), 2);
+        assert_eq!(
+            rep.function_signatures[1].effects,
+            BTreeSet::from([BloodEffect::Pure])
+        );
+
+        let bad = "pub fn broken() -> i32 fails { std.sys.IoError";
+        let bad_rep = extract_blood_effects(bad);
+        assert!(!bad_rep.unparseable_effect_clauses.is_empty());
+        let manifest = BloodEffectManifest::pure_default("broken");
+        assert!(!evaluate_blood_effect_policy(&bad_rep, &manifest).allowed);
+    }
+
+    #[test]
+    fn test_blood_0028_ffi_and_authority_escape_hatches_require_process_hitl() {
+        let cases = [
+            "extern service NativeBridge { fn ping() -> i32; }",
+            "fn grab() -> i32 { ffi.symbols(); 0 }",
+            "@indirect\nfn call_ptr() -> i32 { 0 }",
+            "@c_fn\nfn raw_c() -> i32 { 0 }",
+            "fn unsafe_prov() -> i32 { provide { std.Unsafe } 0 }",
+        ];
+        let no_hitl = BloodEffectManifest::from_effects(
+            "esc",
+            [BloodEffect::Process],
+            true,
+            false,
+            Some("/tmp/hgb_safe_ws".to_string()),
+        );
+        for src in cases {
+            let rep = extract_blood_effects(src);
+            assert!(
+                rep.extracted_effects.contains(&BloodEffect::Process),
+                "expected Process effect for: {src}, got {:?}",
+                rep.extracted_effects
+            );
+            let dec = evaluate_blood_effect_policy(&rep, &no_hitl);
+            assert!(!dec.allowed, "expected deny without HITL for: {src}");
+            assert!(dec.requires_hitl_approval, "expected HITL flag for: {src}");
+        }
+    }
+
+    #[test]
+    fn test_blood_0028_provide_host_clock_fixed_and_unknown_fail_closed() {
+        let host_src = "fn run() -> i32 { provide { std.sys.Host } 0 }";
+        let host_rep = extract_blood_effects(host_src);
+        assert!(host_rep.unparseable_effect_clauses.is_empty());
+        assert!(host_rep.extracted_effects.contains(&BloodEffect::Io));
+        let pure = BloodEffectManifest::pure_default("host");
+        let dec = evaluate_blood_effect_policy(&host_rep, &pure);
+        assert!(!dec.allowed);
+        assert!(dec.requires_alignment_gate);
+
+        let clock_src = "fn run() -> i32 { provide { std.sys.Clock.Fixed } 0 }";
+        let clock_rep = extract_blood_effects(clock_src);
+        assert!(clock_rep.unparseable_effect_clauses.is_empty());
+        assert_eq!(
+            clock_rep.extracted_effects,
+            BTreeSet::from([BloodEffect::Clock])
+        );
+
+        let fs_live = "fn run() -> i32 { provide { std.sys.Fs.Live } 0 }";
+        let fs_rep = extract_blood_effects(fs_live);
+        assert!(fs_rep.extracted_effects.contains(&BloodEffect::FsRead));
+        assert!(fs_rep.extracted_effects.contains(&BloodEffect::FsWrite));
+
+        let unknown_src = "fn run() -> i32 { provide { CustomDanger } 0 }";
+        let unknown_rep = extract_blood_effects(unknown_src);
+        assert!(unknown_rep
+            .extracted_effects
+            .contains(&BloodEffect::Unknown("CustomDanger".to_string())));
+        let allow_all = BloodEffectManifest::from_effects(
+            "u",
+            [BloodEffect::Unknown("CustomDanger".to_string())],
+            true,
+            true,
+            Some("/tmp/hgb_safe_ws".to_string()),
+        );
+        assert!(!evaluate_blood_effect_policy(&unknown_rep, &allow_all).allowed);
+    }
+
+    #[test]
+    fn test_blood_0028_layer_and_anonymous_fn_type_effects() {
+        let src = r#"
+            layer S.Wrap: S needs { std.sys.Net } fails { std.sys.IoError }
+            type ExecFn = fn() -> i32 needs { Process }
+        "#;
+        let rep = extract_blood_effects(src);
+        assert!(
+            rep.unparseable_effect_clauses.is_empty(),
+            "unexpected unparseable: {:?}",
+            rep.unparseable_effect_clauses
+        );
+        assert!(rep.extracted_effects.contains(&BloodEffect::NetExternal));
+        assert!(rep.extracted_effects.contains(&BloodEffect::Process));
+        assert!(
+            !rep.extracted_effects
+                .iter()
+                .any(|e| matches!(e, BloodEffect::Unknown(_))),
+            "unexpected unknown effect: {:?}",
+            rep.extracted_effects
+        );
+    }
+
+    #[test]
+    fn test_compiler_output_mixed_text_jsonl_and_non_string_unparseable() {
+        let mixed = concat!(
+            "checking package hgb_scratch...\n",
+            "{\"extracted_effects\":[\"FS.read\"],\"unparseable_effect_clauses\":[{\"code\":42,\"detail\":\"bad_row\"},99]}\n",
+            "effects: Clock\n",
+            "done.\n"
+        );
+        let rep = extract_blood_effects_from_compiler_output(mixed);
+        assert!(rep.extracted_effects.contains(&BloodEffect::FsRead));
+        assert!(rep.extracted_effects.contains(&BloodEffect::Clock));
+        assert_eq!(rep.unparseable_effect_clauses.len(), 2);
+        assert!(rep.unparseable_effect_clauses[0].contains("bad_row"));
+        assert_eq!(rep.unparseable_effect_clauses[1], "99");
+
+        let manifest = BloodEffectManifest::read_only_sandbox("mixed")
+            .with_workspace_root("/tmp/hgb_safe_ws");
+        assert!(!evaluate_blood_effect_policy(&rep, &manifest).allowed);
+    }
+
+    #[test]
+    fn test_nested_header_fn_and_generic_effects_extracted() {
+        let cases = [
+            "fn foo(cb: fn() -> i32 needs { std.sys.Process }) -> i32 { 0 }",
+            "fn foo<T: fn() needs { std.sys.Process }>() {}",
+            "fn foo() -> (i32, fn() needs { std.sys.Process }) { 0 }",
+            "type Cb = fn(inner: fn() -> i32 needs { std.sys.Process }) -> i32;",
+        ];
+        for src in cases {
+            let rep = extract_blood_effects(src);
+            assert!(
+                rep.extracted_effects.contains(&BloodEffect::Process),
+                "expected Process effect for `{src}`, got {:?}",
+                rep.extracted_effects
+            );
+            assert!(!rep.is_pure(), "expected non-pure for `{src}`");
+        }
     }
 }

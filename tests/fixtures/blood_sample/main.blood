@@ -1,0 +1,17 @@
+namespace blood_sample
+
+pub fn add_pure(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+pub fn touch_fs() -> i32 needs { std.sys.Fs } {
+    0
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("blood_sample ok\n")?
+}
+
+test "add_pure_works" {
+    assert add_pure(2, 3) == 5
+}

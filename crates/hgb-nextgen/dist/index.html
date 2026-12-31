@@ -1078,6 +1078,7 @@
             <button type="button" class="btn btn-green" aria-label="Compute Myers SES Diff" onclick="triggerDiff()" title="Myers SES Diff"><i class="fa fa-code-compare"></i> <span class="btn-text">Diff</span></button>
             <button type="button" class="btn btn-green" aria-label="Toggle Terminal Drawer" onclick="toggleTerminal()" title="Toggle Terminal Drawer (Ctrl+` / Ctrl+J)"><i class="fa fa-terminal"></i> <span class="btn-text">Term</span></button>
             <button type="button" class="btn mobile-hide" style="background:#450a0a; border-color:#991b1b; color:#fca5a5;" aria-label="Atomic Rollback to Checkpoint" onclick="triggerRollback()" title="1-Click Atomic Rollback to previous checkpoint"><i class="fa fa-rotate-left"></i> <span class="btn-text-optional">Rollback</span></button>
+            <button type="button" class="btn" id="btn-blood-panel" style="background:#3f1218; border-color:#991b1b; color:#fecaca;" aria-label="Toggle Blood and Contracts Panel" aria-expanded="false" aria-controls="hgb-blood-panel" title="Blood Language &amp; Security Contracts"><i class="fa fa-shield-halved"></i> <span class="btn-text">Blood</span></button>
             <button type="button" class="btn btn-indigo" id="pwa-install-btn" style="display:none; background:#4338ca; border-color:#6366f1;" aria-label="Install Hagibis Desktop PWA" onclick="installPwaApp()" title="Install Hagibis as Native Desktop PWA"><i class="fa fa-download"></i> <span class="btn-text">Install</span></button>
             <button type="button" class="btn mobile-hide" id="compact-mode-btn" aria-label="Toggle Compact Density" onclick="toggleCompactDensity()" title="Toggle Laptop Compact Density (Maximize Screen Space)"><i class="fa fa-compress"></i></button>
             <button type="button" class="btn mobile-hide" id="efficiency-mode-btn" aria-label="Toggle Hardware Efficiency Profile" onclick="toggleEfficiencyMode()" title="Hardware Efficiency Profile (8GB / i3-7th Gen / Low GPU Mode)" style="color:#10b981;"><i class="fa fa-bolt"></i></button>
@@ -13150,6 +13151,393 @@ sim_out = execute_scenario(scenario_name)
         }, 20000);
         initServiceWorker();
         window.HgbWasmKernel.init();
+    </script>
+    <style id="hgb-blood-panel-style">
+        #hgb-blood-panel {
+            position: fixed;
+            right: 14px;
+            bottom: 34px;
+            z-index: 9985;
+            width: min(520px, calc(100vw - 28px));
+            max-height: min(68vh, 540px);
+            display: none;
+            flex-direction: column;
+            gap: 8px;
+            padding: 12px;
+            background: rgba(15, 17, 23, 0.97);
+            border: 1px solid rgba(148, 163, 184, 0.3);
+            border-radius: 10px;
+            box-shadow: 0 16px 40px rgba(0, 0, 0, 0.6);
+            color: #e2e8f0;
+            font: 12px/1.4 system-ui, -apple-system, sans-serif;
+            overflow: auto;
+        }
+        #hgb-blood-panel.open { display: flex; }
+        .hgb-bp-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+        .hgb-bp-title { font-weight: 700; font-size: 13px; color: #fca5a5; display: flex; align-items: center; gap: 6px; }
+        .hgb-bp-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+        .hgb-bp-actions button {
+            background: #1e293b; color: #e2e8f0; border: 1px solid #334155;
+            border-radius: 6px; padding: 4px 9px; cursor: pointer; font-size: 11px; font-weight: 600;
+        }
+        .hgb-bp-actions button:hover { background: #334155; }
+        .hgb-bp-badge {
+            display: inline-block; padding: 2px 6px; border-radius: 4px;
+            font-weight: 700; font-size: 10px; letter-spacing: 0.04em;
+        }
+        .hgb-bp-badge-PROVEN { background: #065f46; color: #6ee7b7; }
+        .hgb-bp-badge-BOUNDED { background: #1e3a8a; color: #93c5fd; }
+        .hgb-bp-badge-TESTED { background: #155e75; color: #67e8f9; }
+        .hgb-bp-badge-FAILED { background: #7f1d1d; color: #fca5a5; }
+        .hgb-bp-badge-UNVERIFIED { background: #44403c; color: #d6d3d1; }
+        .hgb-bp-chips { display: flex; flex-wrap: wrap; gap: 4px; min-height: 20px; align-items: center; }
+        .hgb-bp-chip {
+            padding: 2px 7px; border-radius: 999px; font-size: 10px;
+            font-family: ui-monospace, SFMono-Regular, monospace;
+            background: #1e293b; border: 1px solid #475569; color: #cbd5e1;
+        }
+        #hgb-blood-output {
+            background: #090b10; border: 1px solid #1e293b; border-radius: 6px;
+            padding: 8px; max-height: 180px; overflow: auto;
+            font: 11px/1.45 ui-monospace, SFMono-Regular, monospace; color: #cbd5e1;
+        }
+        .hgb-bp-diag {
+            padding: 3px 5px; border-radius: 4px; cursor: pointer;
+            white-space: pre-wrap; word-break: break-word;
+        }
+        .hgb-bp-diag:hover { background: rgba(56, 189, 248, 0.12); }
+        .hgb-bp-diag-err { color: #fca5a5; }
+        .hgb-bp-diag-warn { color: #fde68a; }
+        #hgb-contracts-cards {
+            display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px;
+        }
+        .hgb-bp-card {
+            background: #0f172a; border: 1px solid #334155; border-radius: 6px; padding: 7px;
+            display: flex; flex-direction: column; gap: 4px;
+        }
+        .hgb-bp-card-title { font-size: 11px; font-weight: 600; color: #e2e8f0; word-break: break-word; }
+        .hgb-bp-card-meta { font-size: 10px; color: #94a3b8; font-family: ui-monospace, SFMono-Regular, monospace; }
+    </style>
+    <aside id="hgb-blood-panel" role="region" aria-label="Blood and Security Contracts Panel" data-lang-support="blood">
+        <div class="hgb-bp-header">
+            <div class="hgb-bp-title">
+                <span>Blood &amp; Contracts</span>
+                <span id="hgb-blood-status" class="hgb-bp-badge hgb-bp-badge-UNVERIFIED">UNVERIFIED</span>
+            </div>
+            <button type="button" class="btn" id="hgb-bp-close" aria-label="Close Blood and Contracts Panel" style="padding:2px 7px; font-size:11px;">Close</button>
+        </div>
+        <div id="hgb-blood-effects" class="hgb-bp-chips" aria-label="Active file effects">
+            <span class="hgb-bp-chip">Effects: --</span>
+        </div>
+        <div class="hgb-bp-actions">
+            <button type="button" id="hgb-bp-check" title="Run /api/blood/check">Check</button>
+            <button type="button" id="hgb-bp-lint" title="Run /api/blood/lint">Lint</button>
+            <button type="button" id="hgb-bp-test" title="Run /api/blood/test">Test</button>
+            <button type="button" id="hgb-bp-fuzz" title="Run bounded VM fuzz via /api/blood/fuzz">Fuzz (VM)</button>
+            <button type="button" id="hgb-bp-map" title="Inspect compiler-authoritative signatures via /api/blood/map">Map Sigs</button>
+            <button type="button" id="hgb-bp-wasm" title="Run /api/blood/build_wasm">Build WASM</button>
+            <button type="button" id="hgb-bp-contracts" title="Verify 4 security kernel contracts via /api/contracts/status">Verify Contracts</button>
+        </div>
+        <div id="hgb-blood-output" aria-live="polite">Open a .blood file or run a check.</div>
+        <div id="hgb-contracts-cards" aria-label="Security kernel contracts"></div>
+    </aside>
+    <script id="hgb-blood-panel-script">
+        (function () {
+            'use strict';
+            const toggleBtn = document.getElementById('btn-blood-panel');
+            const panel = document.getElementById('hgb-blood-panel');
+            const closeBtn = document.getElementById('hgb-bp-close');
+            const statusEl = document.getElementById('hgb-blood-status');
+            const effectsEl = document.getElementById('hgb-blood-effects');
+            const outputEl = document.getElementById('hgb-blood-output');
+            const cardsEl = document.getElementById('hgb-contracts-cards');
+            if (!toggleBtn || !panel) return;
+
+            const ALLOWED_BADGES = ['PROVEN', 'BOUNDED', 'TESTED', 'FAILED', 'UNVERIFIED'];
+
+            function bloodApiBase() {
+                return (window.location.protocol === 'file:' || !window.location.host)
+                    ? 'http://127.0.0.1:4173'
+                    : '';
+            }
+
+            function bloodAuthHeaders(isJson) {
+                const h = {};
+                if (isJson) h['Content-Type'] = 'application/json';
+                try {
+                    const tok = (typeof getAuthToken === 'function')
+                        ? getAuthToken()
+                        : (sessionStorage.getItem('hgb_token') || '');
+                    if (tok) {
+                        h['Authorization'] = 'Bearer ' + tok;
+                        h['X-Hgb-Token'] = tok;
+                    }
+                } catch (_) {}
+                return h;
+            }
+
+            function activeBloodPath() {
+                try {
+                    if (typeof activeTabIdx !== 'undefined' && typeof openTabs !== 'undefined' &&
+                        activeTabIdx >= 0 && openTabs[activeTabIdx] && openTabs[activeTabIdx].path) {
+                        return String(openTabs[activeTabIdx].path);
+                    }
+                    if (window.activeTabPath) return String(window.activeTabPath);
+                } catch (_) {}
+                return window.prompt('Workspace-relative .blood file path:', 'main.blood') || '';
+            }
+
+            function clearNode(node) {
+                if (!node) return;
+                while (node.firstChild) node.removeChild(node.firstChild);
+            }
+
+            function setStatusBadge(label, badge) {
+                if (!statusEl) return;
+                const norm = ALLOWED_BADGES.indexOf(badge) >= 0 ? badge : 'UNVERIFIED';
+                statusEl.className = 'hgb-bp-badge hgb-bp-badge-' + norm;
+                statusEl.textContent = label || norm;
+            }
+
+            function renderEffectChips(effects) {
+                if (!effectsEl) return;
+                clearNode(effectsEl);
+                const list = Array.isArray(effects) ? effects : [];
+                if (list.length === 0) {
+                    const chip = document.createElement('span');
+                    chip.className = 'hgb-bp-chip';
+                    chip.textContent = 'Effects: none reported';
+                    effectsEl.appendChild(chip);
+                    return;
+                }
+                list.forEach(function (eff) {
+                    const chip = document.createElement('span');
+                    chip.className = 'hgb-bp-chip';
+                    chip.textContent = String(eff);
+                    effectsEl.appendChild(chip);
+                });
+            }
+
+            function appendOutputLine(text, className, lineNum, colNum) {
+                if (!outputEl) return;
+                const row = document.createElement('div');
+                row.className = 'hgb-bp-diag' + (className ? ' ' + className : '');
+                row.textContent = text;
+                if (typeof lineNum === 'number' && lineNum > 0) {
+                    row.title = 'Jump to line ' + lineNum;
+                    row.addEventListener('click', function () {
+                        try {
+                            if (typeof editorInstance !== 'undefined' && editorInstance) {
+                                editorInstance.revealLineInCenter(lineNum);
+                                editorInstance.setPosition({ lineNumber: lineNum, column: Math.max(1, colNum || 1) });
+                                editorInstance.focus();
+                            }
+                        } catch (_) {}
+                    });
+                }
+                outputEl.appendChild(row);
+            }
+
+            function renderContractsCards(kernels) {
+                if (!cardsEl) return;
+                clearNode(cardsEl);
+                (Array.isArray(kernels) ? kernels : []).forEach(function (k) {
+                    const card = document.createElement('div');
+                    card.className = 'hgb-bp-card';
+
+                    const head = document.createElement('div');
+                    head.style.display = 'flex';
+                    head.style.justifyContent = 'space-between';
+                    head.style.alignItems = 'center';
+                    head.style.gap = '4px';
+
+                    const title = document.createElement('span');
+                    title.className = 'hgb-bp-card-title';
+                    title.textContent = String(k.target || 'kernel');
+
+                    const kb = ALLOWED_BADGES.indexOf(k.badge) >= 0 ? k.badge : 'UNVERIFIED';
+                    const badge = document.createElement('span');
+                    badge.className = 'hgb-bp-badge hgb-bp-badge-' + kb;
+                    badge.textContent = kb;
+
+                    head.appendChild(title);
+                    head.appendChild(badge);
+                    card.appendChild(head);
+
+                    const meta = document.createElement('div');
+                    meta.className = 'hgb-bp-card-meta';
+                    meta.textContent = 'pass=' + (k.checks_passed || 0) + ' fail=' + (k.checks_failed || 0) + ' adv=' + (k.adversarial_rejections || 0);
+                    card.appendChild(meta);
+
+                    if (k.counterexample) {
+                        const ce = document.createElement('div');
+                        ce.className = 'hgb-bp-diag hgb-bp-diag-err';
+                        ce.textContent = String(k.counterexample);
+                        card.appendChild(ce);
+                    }
+                    cardsEl.appendChild(card);
+                });
+            }
+
+            function registerBloodMonarchSafe() {
+                if (typeof monaco === 'undefined' || !monaco.languages) return false;
+                if (monaco.languages.getLanguages().some(function (l) { return l.id === 'blood'; })) return true;
+                monaco.languages.register({ id: 'blood', extensions: ['.blood'], aliases: ['Blood', 'blood'] });
+                monaco.languages.setMonarchTokensProvider('blood', {
+                    keywords: ['fn', 'effect', 'with', 'effects', 'perform', 'handle', 'module', 'uses', 'let', 'mut', 'if', 'else', 'match', 'return', 'requires', 'ensures', 'invariant'],
+                    typeKeywords: ['i32', 'i64', 'u32', 'u64', 'f32', 'f64', 'bool', 'str', 'String', 'Unit', 'Pure', 'State', 'Clock', 'Random', 'FS', 'Net', 'Env', 'Process', 'IO'],
+                    tokenizer: {
+                        root: [
+                            [/\/\/.*$/, 'comment'],
+                            [/\/\*/, 'comment', '@comment'],
+                            [/"([^"\\]|\\.)*"/, 'string'],
+                            [/\b\d+(\.\d+)?\b/, 'number'],
+                            [/[a-zA-Z_][\w.]*/, { cases: { '@keywords': 'keyword', '@typeKeywords': 'type', '@default': 'identifier' } }],
+                            [/[{}()\[\]]/, '@brackets'],
+                            [/[+\-*/=<>!&|,:;]/, 'operator']
+                        ],
+                        comment: [
+                            [/[^\/*]+/, 'comment'],
+                            [/\/\*/, 'comment', '@push'],
+                            [/\*\//, 'comment', '@pop'],
+                            [/[\/*]/, 'comment']
+                        ]
+                    }
+                });
+                return true;
+            }
+
+            async function refreshBloodStatus() {
+                try {
+                    const res = await fetch(bloodApiBase() + '/api/blood/status', {
+                        method: 'GET',
+                        headers: bloodAuthHeaders(false),
+                    });
+                    const data = await res.json();
+                    if (!res.ok) {
+                        setStatusBadge('STATUS ' + res.status, 'UNVERIFIED');
+                        return;
+                    }
+                    const ver = data.version ? ('blood ' + data.version) : 'blood unavailable';
+                    const compat = typeof data.compatibility === 'string'
+                        ? data.compatibility
+                        : (data.compatibility && Object.keys(data.compatibility)[0]) || 'unknown';
+                    const badge = data.available ? (compat === 'compatible' ? 'TESTED' : 'UNVERIFIED') : 'UNVERIFIED';
+                    setStatusBadge(ver + ' (' + compat + ')', badge);
+                } catch (_) {
+                    setStatusBadge('blood unreachable', 'UNVERIFIED');
+                }
+            }
+
+            async function runBloodPanelPost(endpoint, label, extraBody) {
+                const path = activeBloodPath();
+                if (!path) return;
+                clearNode(outputEl);
+                appendOutputLine('Running ' + label + ' on ' + path + '...');
+                try {
+                    const body = Object.assign({ path: path }, extraBody || {});
+                    const res = await fetch(bloodApiBase() + endpoint, {
+                        method: 'POST',
+                        headers: bloodAuthHeaders(true),
+                        body: JSON.stringify(body),
+                    });
+                    const data = await res.json();
+                    clearNode(outputEl);
+                    const badge = ALLOWED_BADGES.indexOf(data.badge) >= 0 ? data.badge : 'UNVERIFIED';
+                    appendOutputLine(label + ' [HTTP ' + res.status + '] — ' + badge, data.ok === false ? 'hgb-bp-diag-err' : '');
+
+                    if (data.effect_report && Array.isArray(data.effect_report.extracted_effects)) {
+                        renderEffectChips(data.effect_report.extracted_effects);
+                    } else if (Array.isArray(data.combined_effects)) {
+                        renderEffectChips(data.combined_effects);
+                    }
+
+                    if (Array.isArray(data.diagnostics) && data.diagnostics.length > 0) {
+                        data.diagnostics.forEach(function (d) {
+                            const loc = (d.file || path) + (d.line ? (':' + d.line + (d.column ? ':' + d.column : '')) : '');
+                            const sev = String(d.severity || 'note').toLowerCase();
+                            const cls = sev === 'error' ? 'hgb-bp-diag-err' : (sev === 'warning' ? 'hgb-bp-diag-warn' : '');
+                            appendOutputLine(loc + ' [' + sev + '] ' + (d.message || ''), cls, d.line, d.column);
+                        });
+                    }
+                    if (Array.isArray(data.counterexamples) && data.counterexamples.length > 0) {
+                        data.counterexamples.forEach(function (ce) {
+                            const tok = ce.replay_token ? (' token=' + ce.replay_token) : '';
+                            appendOutputLine(
+                                'CE ' + (ce.test_name || '') + ' (' + (ce.property || '') + '): ' + (ce.minimal_input || '') + ' — ' + (ce.failure_message || '') + tok,
+                                'hgb-bp-diag-err'
+                            );
+                        });
+                    }
+                    if (Array.isArray(data.signatures) && data.signatures.length > 0) {
+                        data.signatures.forEach(function (s) {
+                            appendOutputLine(String(s.sig || s.name || ''));
+                        });
+                    }
+                    if (data.error) {
+                        appendOutputLine('Error: ' + String(data.error), 'hgb-bp-diag-err');
+                    }
+                } catch (err) {
+                    clearNode(outputEl);
+                    appendOutputLine(label + ' failed: ' + String(err), 'hgb-bp-diag-err');
+                }
+            }
+
+            async function refreshPanelContracts() {
+                clearNode(outputEl);
+                appendOutputLine('Verifying security kernel contracts...');
+                try {
+                    const res = await fetch(bloodApiBase() + '/api/contracts/status', {
+                        method: 'GET',
+                        headers: bloodAuthHeaders(false),
+                    });
+                    const data = await res.json();
+                    clearNode(outputEl);
+                    const badge = ALLOWED_BADGES.indexOf(data.badge) >= 0 ? data.badge : 'UNVERIFIED';
+                    appendOutputLine('Security Kernel Contracts [HTTP ' + res.status + '] — ' + badge, badge === 'FAILED' ? 'hgb-bp-diag-err' : '');
+                    renderContractsCards(data.kernels || []);
+                } catch (err) {
+                    clearNode(outputEl);
+                    appendOutputLine('Contracts verification failed: ' + String(err), 'hgb-bp-diag-err');
+                }
+            }
+
+            function setOpen(open) {
+                if (open) {
+                    panel.classList.add('open');
+                    toggleBtn.setAttribute('aria-expanded', 'true');
+                    refreshBloodStatus();
+                } else {
+                    panel.classList.remove('open');
+                    toggleBtn.setAttribute('aria-expanded', 'false');
+                }
+            }
+
+            toggleBtn.addEventListener('click', function () {
+                setOpen(!panel.classList.contains('open'));
+            });
+            if (closeBtn) closeBtn.addEventListener('click', function () { setOpen(false); });
+
+            const bind = function (id, fn) {
+                const el = document.getElementById(id);
+                if (el) el.addEventListener('click', fn);
+            };
+            bind('hgb-bp-check', function () { runBloodPanelPost('/api/blood/check', 'Blood Check'); });
+            bind('hgb-bp-lint', function () { runBloodPanelPost('/api/blood/lint', 'Blood Lint'); });
+            bind('hgb-bp-test', function () { runBloodPanelPost('/api/blood/test', 'Blood Test'); });
+            bind('hgb-bp-fuzz', function () { runBloodPanelPost('/api/blood/fuzz', 'Blood Fuzz (VM)', { secs: 2, shrink_probes: 50 }); });
+            bind('hgb-bp-map', function () { runBloodPanelPost('/api/blood/map', 'Blood Map Sigs'); });
+            bind('hgb-bp-wasm', function () { runBloodPanelPost('/api/blood/build_wasm', 'Blood Build WASM'); });
+            bind('hgb-bp-contracts', refreshPanelContracts);
+
+            if (!registerBloodMonarchSafe()) {
+                let tries = 0;
+                const timer = setInterval(function () {
+                    tries += 1;
+                    if (registerBloodMonarchSafe() || tries >= 25) clearInterval(timer);
+                }, 300);
+            }
+        })();
     </script>
 </body>
 </html>

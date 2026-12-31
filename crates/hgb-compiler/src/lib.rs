@@ -32,11 +32,17 @@ pub use unsloth_gguf_ingestor::{
 };
 pub use formal_verification::*;
 pub use blood_toolchain::{
-    parse_blood_diagnostics, parse_blood_test_output, read_bounded_bytes, BloodCheckResult,
-    BloodDiagnostic, BloodDiagnosticSeverity, BloodTestResult, BloodToolchain,
-    BloodToolchainStatus, BloodWasmBuildResult, CliBloodToolchain, MockBloodToolchain,
-    ShrunkCounterexample, BLOOD_BUILD_TIMEOUT, BLOOD_CHECK_TIMEOUT, BLOOD_DETECT_TIMEOUT,
-    BLOOD_MAX_OUTPUT_BYTES, BLOOD_TEST_TIMEOUT,
+    check_blood_version_compatibility, discover_blood_package_root, extract_replay_token,
+    is_valid_replay_token, merge_authoritative_effects, parse_blood_check_json,
+    parse_blood_diagnostics, parse_blood_lint_json, parse_blood_map_json, parse_blood_test_output,
+    read_bounded_bytes, BloodCheckResult, BloodDiagnostic, BloodDiagnosticSeverity,
+    BloodSignatureEntry, BloodSignatureMapResult, BloodTestResult, BloodToolchain,
+    BloodToolchainStatus, BloodUpgradeCheckResult, BloodVersionCompatibility, BloodWasmBuildResult,
+    CliBloodToolchain, MockBloodToolchain, ShrunkCounterexample, BLOOD_BUILD_TIMEOUT,
+    BLOOD_CHECK_TIMEOUT, BLOOD_DEFAULT_JOBS, BLOOD_DETECT_TIMEOUT, BLOOD_LINT_TIMEOUT,
+    BLOOD_MAP_TIMEOUT, BLOOD_MAX_FUZZ_SECS, BLOOD_MAX_OUTPUT_BYTES, BLOOD_MAX_SHRINK_PROBES,
+    BLOOD_MIN_FUZZ_SECS, BLOOD_MIN_SHRINK_PROBES, BLOOD_TEST_TIMEOUT, BLOOD_UPGRADE_TIMEOUT,
+    MIN_SUPPORTED_BLOOD_VERSION,
 };
 pub use hgb_wasm_kernel::blood_effects::{
     authorize_blood_report_wasm_module, authorize_blood_wasm_module, build_wasi_cap_strings,

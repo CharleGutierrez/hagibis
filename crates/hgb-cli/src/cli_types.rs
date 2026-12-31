@@ -724,6 +724,66 @@ pub(crate) enum BloodSubcommand {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Run `blood lint` with structured diagnostics
+    Lint {
+        /// Path to a Blood source file or package
+        path: PathBuf,
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Run bounded `blood test --fuzz` property fuzzing
+    Fuzz {
+        /// Path to a Blood source file or package
+        path: PathBuf,
+        /// Fuzz duration in seconds (clamped to 1..=5)
+        #[arg(long, default_value_t = 3)]
+        secs: u32,
+        /// Maximum shrink probes for counterexamples (clamped to 1..=200)
+        #[arg(long, default_value_t = 50)]
+        shrink_probes: u32,
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Replay a specific shrunk Blood counterexample via `--replay <token>`
+    Replay {
+        /// Path to a Blood source file or package
+        path: PathBuf,
+        /// Replay token matching `^bt1_[A-Za-z0-9_-]+$`
+        #[arg(long)]
+        token: String,
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Inspect compiler-reported function signatures and effects via `blood map --sig --json`
+    Map {
+        /// Path to a Blood source file or package
+        path: PathBuf,
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Scaffold a new pure Blood 0.0.28 WASM plugin package without overwriting existing files
+    #[command(name = "new-plugin")]
+    NewPlugin {
+        /// Plugin identifier (`[a-zA-Z0-9_-]+`, no leading '.' or '-')
+        name: String,
+        /// Target directory for package.blood and main.blood (defaults to `./<name>`)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Check installed Blood version compatibility, toolchain list, and rewrite availability
+    #[command(name = "upgrade-check")]
+    UpgradeCheck {
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]

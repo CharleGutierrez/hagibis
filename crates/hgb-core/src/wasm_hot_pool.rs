@@ -32,6 +32,42 @@ pub const DEFAULT_WASM_FUEL: u64 = 10_000_000;
 /// Default maximum linear memory pages allowed for dynamic plugins (256 pages = 16 MiB)
 pub const DEFAULT_MAX_PLUGIN_MEMORY_PAGES: u32 = 256;
 
+/// Default maximum input buffer length accepted by Blood WASM ABI calls (16 MiB)
+pub const MAX_BLOOD_WASM_INPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Configuration governing Blood `0.0.28` WASM guest ABI execution and trap isolation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BloodWasmAbiConfig {
+    pub call_ctors: bool,
+    pub alloc_export: String,
+    pub free_export: String,
+    pub discard_on_trap: bool,
+}
+
+impl Default for BloodWasmAbiConfig {
+    fn default() -> Self {
+        Self {
+            call_ctors: true,
+            alloc_export: "blood_alloc".to_string(),
+            free_export: "blood_free".to_string(),
+            discard_on_trap: true,
+        }
+    }
+}
+
+/// Structured outcome of a single isolated Blood WASM guest invocation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BloodWasmExecutionResult {
+    pub ok: bool,
+    pub output: Vec<u8>,
+    pub return_code: i32,
+    pub trapped: bool,
+    pub instance_discarded: bool,
+    pub trap_message: Option<String>,
+    pub fuel_consumed: u64,
+    pub duration_us: u64,
+}
+
 /// WebAssembly module linear memory limits inspected from binary sections
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WasmMemoryLimits {
@@ -224,6 +260,7 @@ pub struct WasmHotPool {
     total_execution_time_us: AtomicU64,
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
+    blood_trap_discards: AtomicU64,
     pgo_engine: Arc<RwLock<Option<Arc<WasmPgoJitEngine>>>>,
     router: Arc<HardwareAwareWorkloadRouter>,
     dynamic_registry: Arc<RwLock<HashMap<String, DynamicPluginMetadata>>>,
@@ -272,6 +309,7 @@ impl WasmHotPool {
             total_execution_time_us: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
+            blood_trap_discards: AtomicU64::new(0),
             pgo_engine: Arc::new(RwLock::new(None)),
             router,
             dynamic_registry: Arc::new(RwLock::new(HashMap::new())),
@@ -288,6 +326,314 @@ impl WasmHotPool {
     /// Access the internal Wasmtime Engine
     pub fn engine(&self) -> &Engine {
         &self.engine
+    }
+
+    /// Number of Blood WASM guest instances discarded after an escaping trap/exception.
+    pub fn blood_trap_discard_count(&self) -> u64 {
+        self.blood_trap_discards.load(Ordering::Relaxed)
+    }
+
+    /// Execute a Blood `0.0.28` WASM guest module in a fresh, isolated, fuel-metered store.
+    ///
+    /// Enforces Blood's strict trap non-re-entry contract: on any trap in `__wasm_call_ctors`,
+    /// `blood_alloc`, `export_fn`, or `blood_free`, the guest `Instance` and `Store` are dropped
+    /// immediately without calling `blood_free` or any other export, and
+    /// `blood_trap_discards` is incremented.
+    pub fn execute_blood_wasm_module(
+        &self,
+        wasm_bytes: &[u8],
+        export_fn: &str,
+        input: &[u8],
+        fuel_budget: u64,
+        abi: &BloodWasmAbiConfig,
+    ) -> Result<BloodWasmExecutionResult> {
+        if wasm_bytes.is_empty() {
+            return Err(HgbError::Execution(
+                "Blood WASM module bytes are empty".to_string(),
+            ));
+        }
+        if export_fn.is_empty() {
+            return Err(HgbError::Execution(
+                "Blood WASM export function name is empty".to_string(),
+            ));
+        }
+        if input.len() > MAX_BLOOD_WASM_INPUT_BYTES {
+            return Err(HgbError::Security(format!(
+                "Blood WASM input length {} exceeds maximum allowed {} bytes",
+                input.len(),
+                MAX_BLOOD_WASM_INPUT_BYTES
+            )));
+        }
+
+        // Validate declared memory section bounds before compiling/instantiating.
+        let mem_limits =
+            crate::autonomous_wasm_plugin_healer::inspect_wasm_memory_limits(wasm_bytes)?;
+        if mem_limits.initial_pages > self.max_memory_pages {
+            return Err(HgbError::Security(format!(
+                "Blood WASM memory bounds violation: initial pages {} exceeds max {}",
+                mem_limits.initial_pages, self.max_memory_pages
+            )));
+        }
+        if let Some(max_pages) = mem_limits.maximum_pages {
+            if max_pages > self.max_memory_pages {
+                return Err(HgbError::Security(format!(
+                    "Blood WASM memory bounds violation: maximum pages {} exceeds max {}",
+                    max_pages, self.max_memory_pages
+                )));
+            }
+        }
+
+        let module = Module::new(&self.engine, wasm_bytes).map_err(|e| {
+            HgbError::Execution(format!("Blood WASM module compilation failed: {}", e))
+        })?;
+
+        let max_mem_bytes = (self.max_memory_pages as usize).saturating_mul(65536);
+        let limits = StoreLimitsBuilder::new().memory_size(max_mem_bytes).build();
+        let effective_fuel = fuel_budget.max(1);
+
+        let mut store = Store::new(
+            &self.engine,
+            WasmPluginHostState {
+                fuel_limit: effective_fuel,
+                logs: Vec::new(),
+                memory_kv: HashMap::new(),
+                limits,
+            },
+        );
+        store.limiter(|s| &mut s.limits);
+        store.set_fuel(effective_fuel).map_err(|e| {
+            HgbError::Execution(format!(
+                "Failed to configure fuel budget for Blood WASM module: {}",
+                e
+            ))
+        })?;
+        let fuel_before = store.get_fuel().unwrap_or(effective_fuel);
+
+        // Fresh empty linker: deny-by-default with zero ambient host imports.
+        let linker: Linker<WasmPluginHostState> = Linker::new(&self.engine);
+        let exec_start = Instant::now();
+
+        let instance = match linker.instantiate(&mut store, &module) {
+            Ok(inst) => inst,
+            Err(e) => {
+                let is_trap = e.downcast_ref::<Trap>().is_some();
+                let fuel_consumed = fuel_before.saturating_sub(store.get_fuel().unwrap_or(0));
+                let duration_us = exec_start.elapsed().as_micros() as u64;
+                drop(store);
+                if is_trap {
+                    self.blood_trap_discards.fetch_add(1, Ordering::Relaxed);
+                    return Ok(BloodWasmExecutionResult {
+                        ok: false,
+                        output: Vec::new(),
+                        return_code: -1,
+                        trapped: true,
+                        instance_discarded: true,
+                        trap_message: Some(format!("Blood WASM instantiation trapped: {e:#}")),
+                        fuel_consumed,
+                        duration_us,
+                    });
+                }
+                return Err(HgbError::Execution(format!(
+                    "Blood WASM instantiation failed: {}",
+                    e
+                )));
+            }
+        };
+
+        // Re-check instantiated linear memory export bounds against max_memory_pages.
+        let exported_mem = instance.get_memory(&mut store, "memory");
+        if let Some(mem) = exported_mem {
+            if mem.size(&store) > u64::from(self.max_memory_pages) {
+                let actual_pages = mem.size(&store);
+                drop(store);
+                return Err(HgbError::Security(format!(
+                    "Blood WASM exported memory {} pages exceeds max {}",
+                    actual_pages, self.max_memory_pages
+                )));
+            }
+        }
+
+        // Run optional global constructors once before invoking export_fn.
+        if abi.call_ctors {
+            if let Ok(ctors) = instance.get_typed_func::<(), ()>(&mut store, "__wasm_call_ctors") {
+                if let Err(e) = ctors.call(&mut store, ()) {
+                    let fuel_consumed = fuel_before.saturating_sub(store.get_fuel().unwrap_or(0));
+                    let duration_us = exec_start.elapsed().as_micros() as u64;
+                    drop(store);
+                    self.blood_trap_discards.fetch_add(1, Ordering::Relaxed);
+                    return Ok(BloodWasmExecutionResult {
+                        ok: false,
+                        output: Vec::new(),
+                        return_code: -1,
+                        trapped: true,
+                        instance_discarded: true,
+                        trap_message: Some(format!("__wasm_call_ctors trapped: {e:#}")),
+                        fuel_consumed,
+                        duration_us,
+                    });
+                }
+            }
+        }
+
+        // Optional Blood guest input allocation via blood_alloc(size, align) -> ptr.
+        let mut allocated_arg: Option<(i32, i32)> = None;
+        if !input.is_empty() {
+            if let (Some(mem), Ok(alloc_fn)) = (
+                exported_mem,
+                instance.get_typed_func::<(i32, i32), i32>(&mut store, &abi.alloc_export),
+            ) {
+                let req_len = i32::try_from(input.len()).map_err(|_| {
+                    HgbError::Security("Blood WASM input length exceeds i32::MAX".to_string())
+                })?;
+                let ptr = match alloc_fn.call(&mut store, (req_len, 16)) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let fuel_consumed =
+                            fuel_before.saturating_sub(store.get_fuel().unwrap_or(0));
+                        let duration_us = exec_start.elapsed().as_micros() as u64;
+                        drop(store);
+                        self.blood_trap_discards.fetch_add(1, Ordering::Relaxed);
+                        return Ok(BloodWasmExecutionResult {
+                            ok: false,
+                            output: Vec::new(),
+                            return_code: -1,
+                            trapped: true,
+                            instance_discarded: true,
+                            trap_message: Some(format!("{} trapped: {e:#}", abi.alloc_export)),
+                            fuel_consumed,
+                            duration_us,
+                        });
+                    }
+                };
+
+                if ptr <= 0 {
+                    drop(store);
+                    return Err(HgbError::Execution(format!(
+                        "Blood WASM {} returned invalid pointer {} (0 indicates allocation failure)",
+                        abi.alloc_export, ptr
+                    )));
+                }
+
+                let start = ptr as usize;
+                let end = match start.checked_add(input.len()) {
+                    Some(v) => v,
+                    None => {
+                        drop(store);
+                        return Err(HgbError::Security(
+                            "Blood WASM input allocation range overflow".to_string(),
+                        ));
+                    }
+                };
+
+                let oob_mem_len = {
+                    let data_mut = mem.data_mut(&mut store);
+                    if let Some(dst) = data_mut.get_mut(start..end) {
+                        dst.copy_from_slice(input);
+                        None
+                    } else {
+                        Some(data_mut.len())
+                    }
+                };
+                if let Some(mem_len) = oob_mem_len {
+                    drop(store);
+                    return Err(HgbError::Security(format!(
+                        "Blood WASM {} returned out-of-bounds range {}..{} (memory size {} bytes)",
+                        abi.alloc_export, start, end, mem_len
+                    )));
+                }
+
+                allocated_arg = Some((ptr, req_len));
+            }
+        }
+
+        // Invoke target export: prefer (i32, i32) -> i32 when input was allocated, else () -> i32.
+        let call_outcome = if let Some((ptr, len)) = allocated_arg {
+            if let Ok(func) =
+                instance.get_typed_func::<(i32, i32), i32>(&mut store, export_fn)
+            {
+                func.call(&mut store, (ptr, len))
+            } else if let Ok(func) = instance.get_typed_func::<(), i32>(&mut store, export_fn) {
+                func.call(&mut store, ())
+            } else {
+                drop(store);
+                return Err(HgbError::Execution(format!(
+                    "Blood WASM export '{}' not found or has unsupported signature",
+                    export_fn
+                )));
+            }
+        } else if let Ok(func) = instance.get_typed_func::<(), i32>(&mut store, export_fn) {
+            func.call(&mut store, ())
+        } else if let Ok(func) = instance.get_typed_func::<(i32, i32), i32>(&mut store, export_fn)
+        {
+            func.call(&mut store, (0, 0))
+        } else {
+            drop(store);
+            return Err(HgbError::Execution(format!(
+                "Blood WASM export '{}' not found or has unsupported signature",
+                export_fn
+            )));
+        };
+
+        let rc = match call_outcome {
+            Ok(code) => code,
+            Err(e) => {
+                // Strict Blood ABI rule: NEVER call blood_free or re-enter after a trap.
+                let fuel_consumed = fuel_before.saturating_sub(store.get_fuel().unwrap_or(0));
+                let duration_us = exec_start.elapsed().as_micros() as u64;
+                let _discard = abi.discard_on_trap;
+                drop(store);
+                self.blood_trap_discards.fetch_add(1, Ordering::Relaxed);
+                return Ok(BloodWasmExecutionResult {
+                    ok: false,
+                    output: Vec::new(),
+                    return_code: -1,
+                    trapped: true,
+                    instance_discarded: true,
+                    trap_message: Some(format!("{e:#}")),
+                    fuel_consumed,
+                    duration_us,
+                });
+            }
+        };
+
+        // Clean return only: release allocated input buffer if blood_free(i32, i32) -> () exists.
+        if let Some((ptr, len)) = allocated_arg {
+            if let Ok(free_fn) =
+                instance.get_typed_func::<(i32, i32), ()>(&mut store, &abi.free_export)
+            {
+                if let Err(e) = free_fn.call(&mut store, (ptr, len)) {
+                    let fuel_consumed = fuel_before.saturating_sub(store.get_fuel().unwrap_or(0));
+                    let duration_us = exec_start.elapsed().as_micros() as u64;
+                    drop(store);
+                    self.blood_trap_discards.fetch_add(1, Ordering::Relaxed);
+                    return Ok(BloodWasmExecutionResult {
+                        ok: false,
+                        output: Vec::new(),
+                        return_code: -1,
+                        trapped: true,
+                        instance_discarded: true,
+                        trap_message: Some(format!("{} trapped: {e:#}", abi.free_export)),
+                        fuel_consumed,
+                        duration_us,
+                    });
+                }
+            }
+        }
+
+        let fuel_consumed = fuel_before.saturating_sub(store.get_fuel().unwrap_or(0));
+        let duration_us = exec_start.elapsed().as_micros() as u64;
+        drop(store);
+
+        Ok(BloodWasmExecutionResult {
+            ok: rc >= 0,
+            output: Vec::new(),
+            return_code: rc,
+            trapped: false,
+            instance_discarded: false,
+            trap_message: None,
+            fuel_consumed,
+            duration_us,
+        })
     }
 
     /// Internal factory to construct an execution slot with pre-bound host functions
@@ -1754,5 +2100,179 @@ mod tests {
         assert_eq!(pool.status().cached_modules_count, 0);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn build_clean_blood_abi_wasm() -> Vec<u8> {
+        let src = r#"
+        (module
+            (memory (export "memory") 1 4)
+            (global $ctors_ran (mut i32) (i32.const 0))
+            (global $heap (mut i32) (i32.const 1024))
+            (func (export "__wasm_call_ctors")
+                (global.set $ctors_ran (i32.const 1))
+            )
+            (func (export "blood_alloc") (param $size i32) (param $align i32) (result i32)
+                (local $ptr i32)
+                (local.set $ptr (global.get $heap))
+                (if (i32.gt_u (i32.add (local.get $ptr) (local.get $size)) (i32.const 65536))
+                    (then (return (i32.const 0)))
+                )
+                (global.set $heap (i32.add (local.get $ptr) (local.get $size)))
+                (local.get $ptr)
+            )
+            (func (export "blood_free") (param $ptr i32) (param $size i32)
+            )
+            (func (export "run") (param $ptr i32) (param $len i32) (result i32)
+                (i32.add
+                    (i32.mul (global.get $ctors_ran) (i32.const 100))
+                    (i32.add
+                        (local.get $len)
+                        (i32.load8_u (local.get $ptr))
+                    )
+                )
+            )
+        )
+        "#;
+        wat::parse_str(src).expect("valid clean blood abi wat")
+    }
+
+    fn build_trapping_blood_abi_wasm() -> Vec<u8> {
+        // blood_free traps with integer divide-by-zero so a buggy re-entry after
+        // run's `unreachable` trap would alter trap_message.
+        let src = r#"
+        (module
+            (memory (export "memory") 1 4)
+            (func (export "__wasm_call_ctors"))
+            (func (export "blood_alloc") (param $size i32) (param $align i32) (result i32)
+                (i32.const 1024)
+            )
+            (func (export "blood_free") (param $ptr i32) (param $size i32)
+                (drop (i32.div_s (i32.const 1) (i32.const 0)))
+            )
+            (func (export "run") (param $ptr i32) (param $len i32) (result i32)
+                (unreachable)
+            )
+        )
+        "#;
+        wat::parse_str(src).expect("valid trapping blood abi wat")
+    }
+
+    #[test]
+    fn test_blood_wasm_abi_clean_execution_and_trap_discard() {
+        let pool = WasmHotPool::new(2).expect("init pool");
+        let abi = BloodWasmAbiConfig::default();
+        let clean = build_clean_blood_abi_wasm();
+        let trapping = build_trapping_blood_abi_wasm();
+
+        // 1. Clean Blood ABI execution: ctors ran (100) + len (1) + 'A' (65) = 166.
+        let res1 = pool
+            .execute_blood_wasm_module(&clean, "run", b"A", 1_000_000, &abi)
+            .expect("clean blood exec");
+        assert!(res1.ok);
+        assert_eq!(res1.return_code, 166);
+        assert!(!res1.trapped);
+        assert!(!res1.instance_discarded);
+        assert!(res1.trap_message.is_none());
+        assert_eq!(pool.blood_trap_discard_count(), 0);
+
+        // 2. Trapping execution discards instance, increments discard counter, and never calls blood_free.
+        let trap_res = pool
+            .execute_blood_wasm_module(&trapping, "run", b"X", 1_000_000, &abi)
+            .expect("trap blood exec returns Ok(trapped)");
+        assert!(!trap_res.ok);
+        assert!(trap_res.trapped);
+        assert!(trap_res.instance_discarded);
+        assert_eq!(trap_res.return_code, -1);
+        let msg = trap_res.trap_message.unwrap_or_default();
+        assert!(msg.contains("unreachable"), "unexpected trap message: {}", msg);
+        assert!(!msg.contains("divide by zero"), "blood_free must not run after trap");
+        assert_eq!(pool.blood_trap_discard_count(), 1);
+
+        // 3. Subsequent clean execution on a fresh isolated instance succeeds.
+        let res2 = pool
+            .execute_blood_wasm_module(&clean, "run", b"B", 1_000_000, &abi)
+            .expect("post-trap clean blood exec");
+        assert!(res2.ok);
+        assert_eq!(res2.return_code, 167); // 100 + 1 + 66
+        assert!(!res2.trapped);
+        assert!(!res2.instance_discarded);
+        assert_eq!(pool.blood_trap_discard_count(), 1);
+    }
+
+    #[test]
+    fn test_blood_wasm_abi_ctors_trap_and_free_trap_discard() {
+        let pool = WasmHotPool::new(2).expect("init pool");
+        let abi = BloodWasmAbiConfig::default();
+
+        let ctors_trap_wasm = wat::parse_str(
+            r#"
+            (module
+                (memory (export "memory") 1 4)
+                (func (export "__wasm_call_ctors") (unreachable))
+                (func (export "blood_free") (param i32 i32)
+                    (drop (i32.div_s (i32.const 1) (i32.const 0)))
+                )
+                (func (export "run") (result i32) (i32.const 0))
+            )
+            "#,
+        )
+        .expect("ctors trap wat");
+        let res_ctors = pool
+            .execute_blood_wasm_module(&ctors_trap_wasm, "run", &[], 1_000_000, &abi)
+            .expect("ctors trap result");
+        assert!(!res_ctors.ok);
+        assert!(res_ctors.trapped);
+        assert!(res_ctors.instance_discarded);
+        assert!(res_ctors
+            .trap_message
+            .unwrap_or_default()
+            .contains("__wasm_call_ctors"));
+        assert_eq!(pool.blood_trap_discard_count(), 1);
+
+        let free_trap_wasm = wat::parse_str(
+            r#"
+            (module
+                (memory (export "memory") 1 4)
+                (func (export "blood_alloc") (param i32 i32) (result i32) (i32.const 256))
+                (func (export "blood_free") (param i32 i32) (unreachable))
+                (func (export "run") (param i32 i32) (result i32) (i32.const 7))
+            )
+            "#,
+        )
+        .expect("free trap wat");
+        let res_free = pool
+            .execute_blood_wasm_module(&free_trap_wasm, "run", b"ok", 1_000_000, &abi)
+            .expect("free trap result");
+        assert!(!res_free.ok);
+        assert!(res_free.trapped);
+        assert!(res_free.instance_discarded);
+        assert!(res_free
+            .trap_message
+            .unwrap_or_default()
+            .contains("blood_free"));
+        assert_eq!(pool.blood_trap_discard_count(), 2);
+    }
+
+    #[test]
+    fn test_blood_wasm_abi_memory_bounds_rejected() {
+        let pool = WasmHotPool::new(1).expect("init pool");
+        let oversized = wat::parse_str(
+            r#"
+            (module
+                (memory (export "memory") 512)
+                (func (export "run") (result i32) (i32.const 0))
+            )
+            "#,
+        )
+        .expect("oversized wat");
+        let err = pool.execute_blood_wasm_module(
+            &oversized,
+            "run",
+            &[],
+            1_000_000,
+            &BloodWasmAbiConfig::default(),
+        );
+        assert!(err.is_err());
+        assert!(err.unwrap_err().to_string().contains("memory bounds violation"));
     }
 }

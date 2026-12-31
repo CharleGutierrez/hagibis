@@ -2437,6 +2437,7 @@ mod contract_tests {
             minimal_input: "x=-1".to_string(),
             failure_message: "returned -1".to_string(),
             shrink_steps: 5,
+            replay_token: None,
         };
         let failing_tc = MockBloodToolchain::with_failing_test(ce);
         let ok_src = "fn pure_fn(x: i32) -> i32 / pure { x }";

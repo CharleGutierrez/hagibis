@@ -1,0 +1,194 @@
+name: Blood & Security Kernel Contracts CI
+
+on:
+  push:
+    branches: [ "main" ]
+    paths:
+      - "crates/hgb-wasm-kernel/**"
+      - "crates/hgb-core/src/path_jail.rs"
+      - "crates/hgb-core/src/wasm_hot_pool.rs"
+      - "crates/hgb-core/src/autonomous_wasm_plugin_healer.rs"
+      - "crates/hgb-storage/src/cognitive_runtime.rs"
+      - "crates/hgb-compiler/**"
+      - "crates/hgb-nextgen/src/lsp_engine.rs"
+      - "crates/hgb-nextgen/src/invariant_shield.rs"
+      - "crates/hgb-nextgen/src/self_healing_vibe_loop.rs"
+      - "crates/hgb-nextgen/src/visual_ide_cognitive.rs"
+      - "crates/hgb-cli/src/commands/blood_verify.rs"
+      - "crates/hgb-cli/src/cli_types.rs"
+      - "crates/hgb-cli/src/main.rs"
+      - "tests/fixtures/blood_sample/**"
+      - ".github/workflows/blood-contracts-ci.yml"
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - "crates/hgb-wasm-kernel/**"
+      - "crates/hgb-core/src/path_jail.rs"
+      - "crates/hgb-core/src/wasm_hot_pool.rs"
+      - "crates/hgb-core/src/autonomous_wasm_plugin_healer.rs"
+      - "crates/hgb-storage/src/cognitive_runtime.rs"
+      - "crates/hgb-compiler/**"
+      - "crates/hgb-nextgen/src/lsp_engine.rs"
+      - "crates/hgb-nextgen/src/invariant_shield.rs"
+      - "crates/hgb-nextgen/src/self_healing_vibe_loop.rs"
+      - "crates/hgb-nextgen/src/visual_ide_cognitive.rs"
+      - "crates/hgb-cli/src/commands/blood_verify.rs"
+      - "crates/hgb-cli/src/cli_types.rs"
+      - "crates/hgb-cli/src/main.rs"
+      - "tests/fixtures/blood_sample/**"
+      - ".github/workflows/blood-contracts-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-blood-contracts-gate:
+    name: "Rust Blood & Security Kernel Contracts Gate"
+    runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_JOBS: "1"
+      OMP_NUM_THREADS: "1"
+      RAYON_NUM_THREADS: "1"
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust Toolchain Cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-blood-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-blood-cargo-
+            ${{ runner.os }}-cargo-
+
+      - name: Install Clippy Component
+        run: rustup component add clippy
+
+      - name: Run Targeted Blood & Contract Unit Tests
+        run: |
+          cargo test -p hgb-wasm-kernel --lib -- --test-threads=1
+          cargo test -p hgb-core --lib path_jail -- --test-threads=1
+          cargo test -p hgb-core --lib wasm_hot_pool -- --test-threads=1
+          cargo test -p hgb-core --lib autonomous_wasm_plugin_healer -- --test-threads=1
+          cargo test -p hgb-storage --lib cognitive_runtime -- --test-threads=1
+          cargo test -p hgb-compiler --lib -- --test-threads=1
+          cargo test -p hgb-nextgen --lib lsp_engine -- --test-threads=1
+          cargo test -p hgb-nextgen --lib invariant_shield -- --test-threads=1
+          cargo test -p hgb-nextgen --lib self_healing_vibe_loop -- --test-threads=1
+          cargo test -p hgb-nextgen --lib visual_ide_cognitive -- --test-threads=1
+          cargo test -p hgb-cli --bin hgb blood_verify -- --test-threads=1
+
+      - name: Run Clippy on Blood & Contract Crates
+        run: |
+          cargo clippy -p hgb-wasm-kernel -p hgb-compiler --lib
+
+  blood-live-toolchain-e2e:
+    name: "Blood Live Toolchain E2E"
+    runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_JOBS: "1"
+      BLOOD_JOBS: "1"
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust Toolchain Cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-blood-e2e-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-blood-e2e-cargo-
+            ${{ runner.os }}-blood-cargo-
+            ${{ runner.os }}-cargo-
+
+      - name: Install Blood Toolchain via Official HTTPS Installer
+        env:
+          EXPECTED_SHA256: ${{ vars.BLOOD_INSTALL_SHA256 }}
+        run: |
+          set -euo pipefail
+          installer="$(mktemp /tmp/blood-install.XXXXXX.sh)"
+          trap 'rm -f "$installer"' EXIT
+          curl --proto '=https' --tlsv1.2 -fsSL "https://blood-lang.org/install.sh" -o "$installer"
+          test -s "$installer"
+          actual_sha256="$(sha256sum "$installer" | awk '{print $1}')"
+          echo "blood install.sh sha256: ${actual_sha256}"
+          if [ -n "${EXPECTED_SHA256}" ]; then
+            echo "${EXPECTED_SHA256}  ${installer}" | sha256sum --check -
+          elif [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "ERROR: BLOOD_INSTALL_SHA256 repository variable must be set to run remote Blood installer on pull requests." >&2
+            exit 1
+          else
+            echo "NOTE: Set repository variable BLOOD_INSTALL_SHA256 to pin the installer digest."
+          fi
+          head -n 5 "$installer"
+          sh "$installer"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Blood Binary Version
+        run: blood --version
+
+      - name: Run Live Blood Integration Test
+        run: |
+          cargo test -p hgb-compiler --test blood_live_integration -- --nocapture
+
+  kani-formal-proofs:
+    name: "Kani Formal Proofs"
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ github.event_name != 'workflow_dispatch' }}
+    env:
+      CARGO_BUILD_JOBS: "1"
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust Toolchain Cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-kani-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-kani-cargo-
+            ${{ runner.os }}-blood-cargo-
+            ${{ runner.os }}-cargo-
+
+      - name: Install Kani Verifier
+        run: |
+          set -euo pipefail
+          cargo install --locked kani-verifier
+          cargo kani setup
+
+      - name: Run Kani Proofs (hgb-compiler & hgb-storage)
+        run: |
+          set -euo pipefail
+          mkdir -p kani-logs
+          cargo kani -p hgb-compiler 2>&1 | tee kani-logs/hgb-compiler-kani.log
+          cargo kani -p hgb-storage 2>&1 | tee kani-logs/hgb-storage-kani.log
+
+      - name: Upload Kani Proof Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kani-formal-proof-logs
+          path: kani-logs/
+          retention-days: 14

@@ -3,14 +3,19 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 
 use colored::Colorize;
 use hgb_compiler::{
-    read_bounded_bytes, BloodCheckResult, BloodDiagnostic, BloodDiagnosticSeverity,
-    BloodTestResult, BloodToolchain, BloodToolchainStatus, BloodWasmBuildResult,
-    CliBloodToolchain, ContractVerifier, SecurityKernelVerificationSuite, VerificationLevel,
+    check_blood_version_compatibility, is_valid_replay_token, read_bounded_bytes,
+    BloodCheckResult, BloodDiagnostic, BloodDiagnosticSeverity, BloodSignatureMapResult,
+    BloodTestResult, BloodToolchain, BloodToolchainStatus, BloodUpgradeCheckResult,
+    BloodVersionCompatibility, BloodWasmBuildResult, CliBloodToolchain, ContractVerifier,
+    SecurityKernelVerificationSuite, VerificationLevel, BLOOD_MAX_FUZZ_SECS,
+    BLOOD_MAX_SHRINK_PROBES, BLOOD_MIN_FUZZ_SECS, BLOOD_MIN_SHRINK_PROBES,
 };
+use hgb_core::autonomous_wasm_plugin_healer::scaffold_blood_wasm_plugin;
 use hgb_wasm_kernel::blood_effects::{
     evaluate_blood_effect_policy, extract_blood_effects, BloodEffect, BloodEffectManifest,
     BloodEffectPolicyDecision, BloodEffectReport,
@@ -28,6 +33,38 @@ pub(crate) struct BloodEffectsEvaluation {
     pub(crate) report: BloodEffectReport,
     pub(crate) manifest: BloodEffectManifest,
     pub(crate) decision: BloodEffectPolicyDecision,
+}
+
+/// Structured JSON output payload for `hgb blood status --json`.
+///
+/// Flattens `BloodToolchainStatus` so existing top-level fields remain
+/// backwards-compatible while adding `compatibility`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct BloodStatusOutput {
+    #[serde(flatten)]
+    pub(crate) status: BloodToolchainStatus,
+    pub(crate) compatibility: Option<BloodVersionCompatibility>,
+}
+
+/// Structured JSON output payload for `hgb blood new-plugin --json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct BloodNewPluginResult {
+    pub(crate) name: String,
+    pub(crate) directory: String,
+    pub(crate) package_blood_path: String,
+    pub(crate) main_blood_path: String,
+}
+
+/// Validates that `dir` is non-empty, contains no NUL bytes, and has no `..` traversal components.
+pub(crate) fn validate_plugin_dir_path(path: &Path) -> Result<(), String> {
+    validate_path_no_nul(path)?;
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "target directory '{}' rejected: parent-directory traversal ('..') is disallowed",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Validates that `path` is non-empty and contains no embedded NUL byte.
@@ -150,6 +187,31 @@ pub(crate) fn execute_blood_subcommand(
         BloodSubcommand::BuildWasm { file, out, json } => {
             execute_blood_build_wasm(file, out.as_deref(), json)
         }
+        BloodSubcommand::Lint { path, json } => execute_blood_lint(path, json),
+        BloodSubcommand::Fuzz {
+            path,
+            secs,
+            shrink_probes,
+            json,
+        } => execute_blood_fuzz(path, secs, shrink_probes, json),
+        BloodSubcommand::Replay { path, token, json } => execute_blood_replay(path, &token, json),
+        BloodSubcommand::Map { path, json } => execute_blood_map(path, json),
+        BloodSubcommand::NewPlugin { name, dir, json } => {
+            execute_blood_new_plugin(&name, dir.as_deref(), json)
+        }
+        BloodSubcommand::UpgradeCheck { json } => execute_blood_upgrade_check(json),
+    }
+}
+
+/// Builds a backwards-compatible status payload enriched with version compatibility.
+pub(crate) fn build_blood_status_output(status: BloodToolchainStatus) -> BloodStatusOutput {
+    let compatibility = status
+        .version
+        .as_deref()
+        .map(check_blood_version_compatibility);
+    BloodStatusOutput {
+        status,
+        compatibility,
     }
 }
 
@@ -176,6 +238,136 @@ pub(crate) fn run_blood_test_with_toolchain(
 ) -> Result<BloodTestResult, String> {
     validate_path_no_nul(path)?;
     Ok(toolchain.test(path))
+}
+
+/// Runs `blood lint` with pre-flight NUL-byte validation.
+pub(crate) fn run_blood_lint_with_toolchain(
+    toolchain: &dyn BloodToolchain,
+    path: &Path,
+) -> Result<BloodCheckResult, String> {
+    validate_path_no_nul(path)?;
+    Ok(toolchain.lint(path))
+}
+
+/// Runs `blood test --fuzz` with pre-flight NUL-byte validation and bounded clamping.
+pub(crate) fn run_blood_fuzz_with_toolchain(
+    toolchain: &dyn BloodToolchain,
+    path: &Path,
+    secs: u32,
+    shrink_probes: u32,
+) -> Result<(u32, u32, BloodTestResult), String> {
+    validate_path_no_nul(path)?;
+    let clamped_secs = secs.clamp(BLOOD_MIN_FUZZ_SECS, BLOOD_MAX_FUZZ_SECS);
+    let clamped_probes = shrink_probes.clamp(BLOOD_MIN_SHRINK_PROBES, BLOOD_MAX_SHRINK_PROBES);
+    let result = toolchain.fuzz(path, clamped_secs, clamped_probes);
+    Ok((clamped_secs, clamped_probes, result))
+}
+
+/// Runs `blood test --replay <token>` with NUL-byte and strict `bt1_` token validation.
+pub(crate) fn run_blood_replay_with_toolchain(
+    toolchain: &dyn BloodToolchain,
+    path: &Path,
+    token: &str,
+) -> Result<BloodTestResult, String> {
+    validate_path_no_nul(path)?;
+    if !is_valid_replay_token(token) {
+        return Err(format!(
+            "rejected invalid replay token '{token}': expected ^bt1_[A-Za-z0-9_-]+$"
+        ));
+    }
+    Ok(toolchain.replay(path, token))
+}
+
+/// Runs `blood map --sig --json` with pre-flight NUL-byte validation.
+pub(crate) fn run_blood_map_with_toolchain(
+    toolchain: &dyn BloodToolchain,
+    path: &Path,
+) -> Result<BloodSignatureMapResult, String> {
+    validate_path_no_nul(path)?;
+    Ok(toolchain.inspect_signatures(path))
+}
+
+/// Scaffolds a pure Blood `0.0.28` WASM plugin (`package.blood` + `main.blood`)
+/// without overwriting any existing files or allowing path traversal/NUL bytes.
+pub(crate) fn scaffold_new_blood_plugin_to_disk(
+    name: &str,
+    dir: Option<&Path>,
+) -> Result<BloodNewPluginResult, String> {
+    let (package_blood, main_blood) =
+        scaffold_blood_wasm_plugin(name, "0").map_err(|e| e.to_string())?;
+
+    let target_dir = match dir {
+        Some(custom) => {
+            validate_plugin_dir_path(custom)?;
+            custom.to_path_buf()
+        }
+        None => {
+            let derived = PathBuf::from(name);
+            validate_plugin_dir_path(&derived)?;
+            derived
+        }
+    };
+
+    let package_path = target_dir.join("package.blood");
+    let main_path = target_dir.join("main.blood");
+
+    if fs::symlink_metadata(&package_path).is_ok() {
+        return Err(format!(
+            "refusing to overwrite existing file '{}'",
+            package_path.display()
+        ));
+    }
+    if fs::symlink_metadata(&main_path).is_ok() {
+        return Err(format!(
+            "refusing to overwrite existing file '{}'",
+            main_path.display()
+        ));
+    }
+
+    fs::create_dir_all(&target_dir)
+        .map_err(|e| format!("failed to create directory '{}': {e}", target_dir.display()))?;
+
+    let mut pkg_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&package_path)
+        .map_err(|e| {
+            format!(
+                "refusing to overwrite or create '{}': {e}",
+                package_path.display()
+            )
+        })?;
+    if let Err(e) = pkg_file.write_all(package_blood.as_bytes()) {
+        let _ = fs::remove_file(&package_path);
+        return Err(format!("failed to write '{}': {e}", package_path.display()));
+    }
+
+    let mut main_file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&main_path)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = fs::remove_file(&package_path);
+            return Err(format!(
+                "refusing to overwrite or create '{}': {e}",
+                main_path.display()
+            ));
+        }
+    };
+    if let Err(e) = main_file.write_all(main_blood.as_bytes()) {
+        let _ = fs::remove_file(&main_path);
+        let _ = fs::remove_file(&package_path);
+        return Err(format!("failed to write '{}': {e}", main_path.display()));
+    }
+
+    Ok(BloodNewPluginResult {
+        name: name.to_string(),
+        directory: target_dir.display().to_string(),
+        package_blood_path: package_path.display().to_string(),
+        main_blood_path: main_path.display().to_string(),
+    })
 }
 
 /// Runs `blood build --target wasm32-wasip1` with pre-flight NUL-byte validation.
@@ -280,24 +472,28 @@ pub(crate) fn run_verify_contracts_report(
 /// `hgb blood status [--json]` (always exits 0).
 pub(crate) fn execute_blood_status(json: bool) -> Result<(), Box<dyn std::error::Error>> {
     let status = run_blood_status_with_toolchain(&CliBloodToolchain::default());
+    let output = build_blood_status_output(status);
     if json {
-        println!("{}", serde_json::to_string_pretty(&status)?);
+        println!("{}", serde_json::to_string_pretty(&output)?);
         return Ok(());
     }
 
     println!("{}", "🩸 Blood Toolchain Status".cyan().bold());
-    if status.available {
+    if output.status.available {
         println!("  • Status:   {}", "AVAILABLE".green().bold());
     } else {
         println!("  • Status:   {} (optional)", "NOT INSTALLED".yellow().bold());
     }
-    if let Some(ref version) = status.version {
+    if let Some(ref version) = output.status.version {
         println!("  • Version:  {version}");
     }
-    if let Some(ref binary) = status.binary_path {
+    if let Some(ref compat) = output.compatibility {
+        println!("  • Compat:   {}", format_compatibility(compat));
+    }
+    if let Some(ref binary) = output.status.binary_path {
         println!("  • Binary:   {binary}");
     }
-    println!("  • Message:  {}", status.message);
+    println!("  • Message:  {}", output.status.message);
     Ok(())
 }
 
@@ -378,40 +574,7 @@ pub(crate) fn execute_blood_test(
     if json {
         println!("{}", serde_json::to_string_pretty(&result)?);
     } else {
-        println!("{}", "🩸 Blood Property Tests".cyan().bold());
-        println!("  • Target:   {}", path.display());
-        if !result.available {
-            println!(
-                "  • Toolchain: {} — `blood` is optional and not installed on this host.",
-                "UNAVAILABLE".yellow().bold()
-            );
-        } else {
-            let outcome = if result.ok && result.failed == 0 {
-                "PASSED".green().bold()
-            } else {
-                "FAILED".red().bold()
-            };
-            println!("  • Outcome:  {outcome} ({} ms)", result.duration_ms);
-            println!(
-                "  • Counts:   passed={}, failed={}",
-                result.passed, result.failed
-            );
-            if result.raw_output_truncated {
-                println!("  • Warning:  test output truncated at bounded capture limit");
-            }
-            if !result.counterexamples.is_empty() {
-                println!(
-                    "  • Shrunk Counterexamples ({}):",
-                    result.counterexamples.len()
-                );
-                for ce in &result.counterexamples {
-                    println!("    - {} [property: {}]", ce.test_name.red().bold(), ce.property);
-                    println!("      minimal_input:   {}", ce.minimal_input);
-                    println!("      failure_message: {}", ce.failure_message);
-                    println!("      shrink_steps:    {}", ce.shrink_steps);
-                }
-            }
-        }
+        print_test_result("🩸 Blood Property Tests", &path, &result, None);
     }
 
     if !result.available {
@@ -427,6 +590,322 @@ pub(crate) fn execute_blood_test(
         .into());
     }
     Ok(())
+}
+
+/// `hgb blood lint <path> [--json]`.
+pub(crate) fn execute_blood_lint(
+    path: PathBuf,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let result = run_blood_lint_with_toolchain(&CliBloodToolchain::default(), &path)
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        println!("{}", "🩸 Blood Lint".cyan().bold());
+        println!("  • Target:   {}", path.display());
+        if !result.available {
+            println!(
+                "  • Toolchain: {} — `blood` is optional and not installed on this host.",
+                "UNAVAILABLE".yellow().bold()
+            );
+        } else if result.ok {
+            println!(
+                "  • Outcome:  {} ({} ms)",
+                "PASSED".green().bold(),
+                result.duration_ms
+            );
+        } else {
+            println!(
+                "  • Outcome:  {} ({} ms)",
+                "FAILED".red().bold(),
+                result.duration_ms
+            );
+        }
+        if result.raw_output_truncated {
+            println!("  • Warning:  lint output truncated at bounded capture limit");
+        }
+        if !result.diagnostics.is_empty() {
+            println!("  • Findings ({}):", result.diagnostics.len());
+            for diag in &result.diagnostics {
+                print_diagnostic(diag);
+            }
+        }
+    }
+
+    if !result.available {
+        return Ok(());
+    }
+    let has_error = result
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == BloodDiagnosticSeverity::Error);
+    if !result.ok || has_error {
+        return Err(format!(
+            "blood lint failed for '{}' ({} finding(s))",
+            path.display(),
+            result.diagnostics.len()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// `hgb blood fuzz <path> [--secs 3] [--shrink-probes 50] [--json]`.
+pub(crate) fn execute_blood_fuzz(
+    path: PathBuf,
+    secs: u32,
+    shrink_probes: u32,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (clamped_secs, clamped_probes, result) =
+        run_blood_fuzz_with_toolchain(&CliBloodToolchain::default(), &path, secs, shrink_probes)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        let cfg = format!("secs={clamped_secs}, shrink_probes={clamped_probes}");
+        print_test_result("🩸 Blood Property Fuzz", &path, &result, Some(&cfg));
+    }
+
+    if !result.available {
+        return Ok(());
+    }
+    if !result.ok || result.failed > 0 {
+        return Err(format!(
+            "blood fuzz failed for '{}' (passed={}, failed={})",
+            path.display(),
+            result.passed,
+            result.failed
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// `hgb blood replay <path> --token <TOKEN> [--json]`.
+pub(crate) fn execute_blood_replay(
+    path: PathBuf,
+    token: &str,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let result = run_blood_replay_with_toolchain(&CliBloodToolchain::default(), &path, token)
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        let cfg = format!("token={token}");
+        print_test_result("🩸 Blood Replay", &path, &result, Some(&cfg));
+    }
+
+    if !result.available {
+        return Ok(());
+    }
+    if !result.ok || result.failed > 0 {
+        return Err(format!(
+            "blood replay failed for '{}' with token '{}' (passed={}, failed={})",
+            path.display(),
+            token,
+            result.passed,
+            result.failed
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// `hgb blood map <path> [--json]`.
+pub(crate) fn execute_blood_map(
+    path: PathBuf,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let result = run_blood_map_with_toolchain(&CliBloodToolchain::default(), &path)
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        println!("{}", "🩸 Blood Signature & Effect Map".cyan().bold());
+        println!("  • Target:   {}", path.display());
+        if !result.available {
+            println!(
+                "  • Toolchain: {} — `blood` is optional and not installed on this host.",
+                "UNAVAILABLE".yellow().bold()
+            );
+        } else if result.ok {
+            println!(
+                "  • Outcome:  {} ({} sig(s), {} ms)",
+                "OK".green().bold(),
+                result.signatures.len(),
+                result.duration_ms
+            );
+        } else {
+            println!(
+                "  • Outcome:  {} ({} ms)",
+                "FAILED".red().bold(),
+                result.duration_ms
+            );
+        }
+        if let Some(ref err) = result.error {
+            println!("  • Error:    {}", err.red());
+        }
+        if !result.combined_effects.is_empty() {
+            let effs: Vec<String> = result
+                .combined_effects
+                .iter()
+                .map(BloodEffect::canonical_name)
+                .collect();
+            println!("  • Combined Effects: [{}]", effs.join(", "));
+        }
+        for sig in &result.signatures {
+            let effs: Vec<String> = sig
+                .extracted_effects
+                .iter()
+                .map(BloodEffect::canonical_name)
+                .collect();
+            println!("    - {} [{}]", sig.name.bold(), effs.join(", "));
+            println!("      {}", sig.sig);
+        }
+    }
+
+    if !result.available {
+        return Ok(());
+    }
+    if !result.ok {
+        return Err(format!(
+            "blood map failed for '{}': {}",
+            path.display(),
+            result.error.as_deref().unwrap_or("unknown error")
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// `hgb blood new-plugin <name> [--dir <path>] [--json]`.
+pub(crate) fn execute_blood_new_plugin(
+    name: &str,
+    dir: Option<&Path>,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let created = scaffold_new_blood_plugin_to_disk(name, dir)
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&created)?);
+    } else {
+        println!("{}", "🩸 Scaffolded Blood WASM Plugin".cyan().bold());
+        println!("  • Name:      {}", created.name);
+        println!("  • Directory: {}", created.directory);
+        println!("  • Created:   {}", created.package_blood_path);
+        println!("  • Created:   {}", created.main_blood_path);
+    }
+    Ok(())
+}
+
+/// `hgb blood upgrade-check [--json]`.
+pub(crate) fn execute_blood_upgrade_check(json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let result = CliBloodToolchain::default().upgrade_check();
+    print_upgrade_check(&result, json)
+}
+
+fn print_upgrade_check(
+    result: &BloodUpgradeCheckResult,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(result)?);
+        return Ok(());
+    }
+
+    println!("{}", "🩸 Blood Toolchain Upgrade Check".cyan().bold());
+    println!(
+        "  • Available: {}",
+        if result.status.available {
+            "YES".green().bold()
+        } else {
+            "NO".yellow().bold()
+        }
+    );
+    if let Some(ref v) = result.status.version {
+        println!("  • Version:   {v}");
+    }
+    println!(
+        "  • Compat:    {}",
+        format_compatibility(&result.compatibility)
+    );
+    println!(
+        "  • Rewrite:   {}",
+        if result.rewrite_available {
+            "available"
+        } else {
+            "unavailable"
+        }
+    );
+    if let Some(ref list) = result.toolchain_list_output {
+        println!("  • Toolchains:\n{list}");
+    }
+    println!("  • Message:   {}", result.message);
+    Ok(())
+}
+
+fn format_compatibility(compat: &BloodVersionCompatibility) -> String {
+    match compat {
+        BloodVersionCompatibility::Compatible => "compatible".to_string(),
+        BloodVersionCompatibility::OlderUnsupported { found, minimum } => {
+            format!("older_unsupported (found={found}, minimum={minimum})")
+        }
+        BloodVersionCompatibility::NewerUntested { found, tested } => {
+            format!("newer_untested (found={found}, tested={tested})")
+        }
+        BloodVersionCompatibility::Unknown => "unknown".to_string(),
+    }
+}
+
+fn print_test_result(title: &str, path: &Path, result: &BloodTestResult, extra: Option<&str>) {
+    println!("{}", title.cyan().bold());
+    println!("  • Target:   {}", path.display());
+    if let Some(info) = extra {
+        println!("  • Config:   {info}");
+    }
+    if !result.available {
+        println!(
+            "  • Toolchain: {} — `blood` is optional and not installed on this host.",
+            "UNAVAILABLE".yellow().bold()
+        );
+        return;
+    }
+    let outcome = if result.ok && result.failed == 0 {
+        "PASSED".green().bold()
+    } else {
+        "FAILED".red().bold()
+    };
+    println!("  • Outcome:  {outcome} ({} ms)", result.duration_ms);
+    println!(
+        "  • Counts:   passed={}, failed={}",
+        result.passed, result.failed
+    );
+    if result.raw_output_truncated {
+        println!("  • Warning:  test output truncated at bounded capture limit");
+    }
+    if !result.counterexamples.is_empty() {
+        println!(
+            "  • Shrunk Counterexamples ({}):",
+            result.counterexamples.len()
+        );
+        for ce in &result.counterexamples {
+            println!("    - {} [property: {}]", ce.test_name.red().bold(), ce.property);
+            println!("      minimal_input:   {}", ce.minimal_input);
+            println!("      failure_message: {}", ce.failure_message);
+            println!("      shrink_steps:    {}", ce.shrink_steps);
+            if let Some(ref token) = ce.replay_token {
+                println!("      replay_token:    {token}");
+            }
+        }
+    }
 }
 
 /// `hgb blood effects <file> [--manifest-effects <csv>] [--allow-external-net] [--allow-hitl] [--workspace-root <dir>] [--json]`.
@@ -770,6 +1249,260 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn test_cli_parse_new_blood_subcommands() {
+        let lint = parse_cli(&["hgb", "blood", "lint", "pkg", "--json"]);
+        assert!(matches!(
+            lint.command,
+            Some(Commands::Blood {
+                action: BloodSubcommand::Lint { ref path, json: true }
+            }) if path == Path::new("pkg")
+        ));
+
+        let fuzz_default = parse_cli(&["hgb", "blood", "fuzz", "pkg"]);
+        assert!(matches!(
+            fuzz_default.command,
+            Some(Commands::Blood {
+                action: BloodSubcommand::Fuzz {
+                    ref path,
+                    secs: 3,
+                    shrink_probes: 50,
+                    json: false,
+                }
+            }) if path == Path::new("pkg")
+        ));
+
+        let fuzz_custom = parse_cli(&[
+            "hgb",
+            "blood",
+            "fuzz",
+            "pkg",
+            "--secs",
+            "9",
+            "--shrink-probes",
+            "500",
+            "--json",
+        ]);
+        assert!(matches!(
+            fuzz_custom.command,
+            Some(Commands::Blood {
+                action: BloodSubcommand::Fuzz {
+                    ref path,
+                    secs: 9,
+                    shrink_probes: 500,
+                    json: true,
+                }
+            }) if path == Path::new("pkg")
+        ));
+
+        let replay = parse_cli(&[
+            "hgb",
+            "blood",
+            "replay",
+            "pkg",
+            "--token",
+            "bt1_seed-42_ok",
+            "--json",
+        ]);
+        assert!(matches!(
+            replay.command,
+            Some(Commands::Blood {
+                action: BloodSubcommand::Replay {
+                    ref path,
+                    ref token,
+                    json: true,
+                }
+            }) if path == Path::new("pkg") && token == "bt1_seed-42_ok"
+        ));
+
+        let map = parse_cli(&["hgb", "blood", "map", "pkg", "--json"]);
+        assert!(matches!(
+            map.command,
+            Some(Commands::Blood {
+                action: BloodSubcommand::Map { ref path, json: true }
+            }) if path == Path::new("pkg")
+        ));
+
+        let new_plugin = parse_cli(&[
+            "hgb",
+            "blood",
+            "new-plugin",
+            "fast-hash",
+            "--dir",
+            "plugins/fast-hash",
+            "--json",
+        ]);
+        assert!(matches!(
+            new_plugin.command,
+            Some(Commands::Blood {
+                action: BloodSubcommand::NewPlugin {
+                    ref name,
+                    dir: Some(ref d),
+                    json: true,
+                }
+            }) if name == "fast-hash" && d == Path::new("plugins/fast-hash")
+        ));
+
+        let upgrade = parse_cli(&["hgb", "blood", "upgrade-check", "--json"]);
+        assert!(matches!(
+            upgrade.command,
+            Some(Commands::Blood {
+                action: BloodSubcommand::UpgradeCheck { json: true }
+            })
+        ));
+    }
+
+    #[test]
+    fn test_blood_status_output_backwards_compatible_json() {
+        let mock = MockBloodToolchain::passing();
+        let status = run_blood_status_with_toolchain(&mock);
+        let out = build_blood_status_output(status);
+        assert_eq!(out.compatibility, Some(BloodVersionCompatibility::Compatible));
+
+        let json_val = serde_json::to_value(&out).expect("serialize status output");
+        assert_eq!(json_val.get("available").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            json_val.get("version").and_then(|v| v.as_str()),
+            Some("blood 0.0.28-mock")
+        );
+        assert!(json_val.get("binary_path").is_some());
+        assert!(json_val.get("message").is_some());
+        assert_eq!(
+            json_val.get("compatibility").and_then(|v| v.as_str()),
+            Some("compatible")
+        );
+
+        let missing_out =
+            build_blood_status_output(run_blood_status_with_toolchain(&MockBloodToolchain::missing_binary()));
+        assert!(missing_out.compatibility.is_none());
+    }
+
+    #[test]
+    fn test_run_blood_lint_fuzz_replay_map_with_mock_toolchain() {
+        let target = Path::new("plugin.blood");
+
+        let lint_fail = BloodCheckResult {
+            ok: false,
+            available: true,
+            diagnostics: vec![BloodDiagnostic {
+                file: Some("plugin.blood".to_string()),
+                line: Some(4),
+                column: Some(1),
+                severity: BloodDiagnosticSeverity::Error,
+                message: "unused capability".to_string(),
+                effect_error: None,
+            }],
+            effect_report: None,
+            duration_ms: 3,
+            raw_output_truncated: false,
+        };
+        let fuzz_fail = BloodTestResult {
+            ok: false,
+            available: true,
+            passed: 10,
+            failed: 1,
+            counterexamples: vec![hgb_compiler::ShrunkCounterexample {
+                test_name: "prop_id".to_string(),
+                property: "monotonic".to_string(),
+                minimal_input: "0".to_string(),
+                failure_message: "assertion failed".to_string(),
+                shrink_steps: 5,
+                replay_token: Some("bt1_abc123_ok".to_string()),
+            }],
+            duration_ms: 12,
+            raw_output_truncated: false,
+        };
+        let replay_ok = BloodTestResult {
+            ok: true,
+            available: true,
+            passed: 1,
+            failed: 0,
+            counterexamples: Vec::new(),
+            duration_ms: 2,
+            raw_output_truncated: false,
+        };
+        let sig_map = hgb_compiler::parse_blood_map_json(
+            r#"{"sigs":[{"name":"blood_sample.main","file":"main.blood","kind":"fn","sig":"pub fn blood_sample.main() needs { std.sys.Stdio } fails { std.sys.IoError }"}]}"#,
+        );
+
+        let mock = MockBloodToolchain::passing()
+            .with_lint_result(lint_fail)
+            .with_fuzz_result(fuzz_fail)
+            .with_replay_result(replay_ok)
+            .with_signature_map_result(sig_map);
+
+        // Lint
+        let lint_res = run_blood_lint_with_toolchain(&mock, target).expect("lint ok");
+        assert!(lint_res.available);
+        assert!(!lint_res.ok);
+        assert_eq!(lint_res.diagnostics.len(), 1);
+        assert!(run_blood_lint_with_toolchain(&mock, Path::new("bad\0.blood")).is_err());
+
+        // Fuzz clamps secs to 1..=5 and shrink_probes to 1..=200
+        let (secs_hi, probes_hi, fuzz_res) =
+            run_blood_fuzz_with_toolchain(&mock, target, 99, 999).expect("fuzz high clamp");
+        assert_eq!(secs_hi, 5);
+        assert_eq!(probes_hi, 200);
+        assert_eq!(fuzz_res.failed, 1);
+
+        let (secs_lo, probes_lo, _) =
+            run_blood_fuzz_with_toolchain(&mock, target, 0, 0).expect("fuzz low clamp");
+        assert_eq!(secs_lo, 1);
+        assert_eq!(probes_lo, 1);
+
+        // Replay accepts valid bt1_ tokens and blocks injection
+        let rep_res =
+            run_blood_replay_with_toolchain(&mock, target, "bt1_abc123_ok").expect("valid token");
+        assert!(rep_res.ok);
+        assert_eq!(rep_res.passed, 1);
+        assert!(run_blood_replay_with_toolchain(&mock, target, "bt1_bad; rm -rf /").is_err());
+        assert!(run_blood_replay_with_toolchain(&mock, target, "bt2_wrong_prefix").is_err());
+        assert!(run_blood_replay_with_toolchain(&mock, target, "--engine").is_err());
+        assert!(run_blood_replay_with_toolchain(&mock, target, "bt1_cmd$(whoami)").is_err());
+
+        // Map
+        let map_res = run_blood_map_with_toolchain(&mock, target).expect("map ok");
+        assert!(map_res.ok);
+        assert_eq!(map_res.signatures.len(), 1);
+        assert!(map_res.combined_effects.contains(&BloodEffect::Io));
+        assert!(run_blood_map_with_toolchain(&mock, Path::new("bad\0.blood")).is_err());
+
+        // Upgrade-check renders cleanly against missing binary (optional toolchain)
+        let upgrade_res = CliBloodToolchain::new("definitely-missing-blood-bin-xyz-999")
+            .upgrade_check();
+        assert!(!upgrade_res.status.available);
+        assert_eq!(upgrade_res.compatibility, BloodVersionCompatibility::Unknown);
+        assert!(print_upgrade_check(&upgrade_res, false).is_ok());
+        assert!(print_upgrade_check(&upgrade_res, true).is_ok());
+    }
+
+    #[test]
+    fn test_scaffold_new_blood_plugin_writes_and_guards_overwrite_and_traversal() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let plugin_dir = dir.path().join("my-plugin");
+
+        let created = scaffold_new_blood_plugin_to_disk("my-plugin", Some(&plugin_dir))
+            .expect("scaffold plugin");
+        assert_eq!(created.name, "my-plugin");
+        let pkg_text = fs::read_to_string(plugin_dir.join("package.blood"))
+            .expect("read package.blood");
+        let main_text = fs::read_to_string(plugin_dir.join("main.blood"))
+            .expect("read main.blood");
+        assert!(pkg_text.contains("name: \"my-plugin\""));
+        assert!(pkg_text.contains("entry: \"my_plugin.main\""));
+        assert!(main_text.contains("namespace my_plugin"));
+        assert!(main_text.contains("@export(\"run\")"));
+
+        // Refuse to overwrite existing files
+        assert!(scaffold_new_blood_plugin_to_disk("my-plugin", Some(&plugin_dir)).is_err());
+
+        // Reject traversal in plugin name and in --dir
+        assert!(scaffold_new_blood_plugin_to_disk("../escape", Some(&dir.path().join("a"))).is_err());
+        assert!(scaffold_new_blood_plugin_to_disk("ok_name", Some(Path::new("../escape"))).is_err());
+        assert!(scaffold_new_blood_plugin_to_disk("ok\0name", Some(&dir.path().join("b"))).is_err());
+        assert!(scaffold_new_blood_plugin_to_disk("ok_name", Some(Path::new("dir\0bad"))).is_err());
     }
 
     #[test]

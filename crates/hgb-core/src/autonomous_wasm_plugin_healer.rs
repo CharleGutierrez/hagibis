@@ -36,7 +36,8 @@ use wasmtime::Module;
 
 use crate::error::{HgbError, Result};
 use crate::wasm_hot_pool::{
-    DynamicPluginMetadata, WasmHotPool, WasmMemoryLimits,
+    BloodWasmAbiConfig, BloodWasmExecutionResult, DynamicPluginMetadata, WasmHotPool,
+    WasmMemoryLimits,
 };
 use crate::wasm_plugin_hot_reloader::WasmPluginHotReloader;
 use crate::wasm_plugin_kernel::WasmPluginManifest;
@@ -506,21 +507,7 @@ impl AutonomousWasmPluginHealer {
         description: &str,
     ) -> Result<(WasmModuleCertificate, PathBuf, BloodWasmCapabilityGrant)> {
         // Pre-execution gate MUST succeed before accepting or injecting the plugin.
-        if tool_name.is_empty()
-            || tool_name.starts_with('.')
-            || tool_name.contains('/')
-            || tool_name.contains('\\')
-            || tool_name.contains('\0')
-            || tool_name.contains("..")
-            || !tool_name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        {
-            return Err(HgbError::Security(format!(
-                "Invalid Blood plugin tool name '{}': must match [a-zA-Z0-9_-]+ without path separators",
-                tool_name
-            )));
-        }
+        validate_blood_plugin_name(tool_name)?;
         let grant = self.authorize_blood_plugin(blood_source, manifest)?;
 
         let memory_limits = self.validate_memory_bounds(wasm_bytes)?;
@@ -582,6 +569,25 @@ impl AutonomousWasmPluginHealer {
         });
         self.total_healed.fetch_add(1, Ordering::Relaxed);
         Ok((certificate, wasm_file, grant))
+    }
+
+    /// Executes a compiled Blood WASM plugin in an isolated, fuel-metered store using
+    /// Blood `0.0.28` ABI defaults and strict trap non-re-entry (discarding the instance
+    /// immediately on any escaping trap).
+    pub fn execute_blood_plugin_trap_safe(
+        &self,
+        wasm_bytes: &[u8],
+        export_fn: &str,
+        input: &[u8],
+        fuel_budget: u64,
+    ) -> Result<BloodWasmExecutionResult> {
+        self.hot_pool.execute_blood_wasm_module(
+            wasm_bytes,
+            export_fn,
+            input,
+            fuel_budget,
+            &BloodWasmAbiConfig::default(),
+        )
     }
 
     fn is_blood_targeted(tool_name: &str, source_code: &str) -> bool {
@@ -1533,6 +1539,59 @@ pub export fn hgb_tool_invoke(input_ptr: [*]const u8, input_len: usize) u64 {{
     }
 }
 
+/// Validates a Blood WASM plugin name against strict identifier and path-safety rules.
+///
+/// Requires a non-empty ASCII `[a-zA-Z0-9_-]+` string with no leading `.` or `-`,
+/// no `/`, `\`, `..`, or NUL bytes.
+pub fn validate_blood_plugin_name(plugin_name: &str) -> Result<()> {
+    if plugin_name.is_empty()
+        || plugin_name.starts_with('.')
+        || plugin_name.starts_with('-')
+        || plugin_name.contains('/')
+        || plugin_name.contains('\\')
+        || plugin_name.contains('\0')
+        || plugin_name.contains("..")
+        || !plugin_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(HgbError::Security(format!(
+            "Invalid Blood plugin tool name '{}': must match [a-zA-Z0-9_-]+ without leading '.'/'-' or path separators",
+            plugin_name
+        )));
+    }
+    Ok(())
+}
+
+/// Scaffolds a Blood `0.0.28` WASM plugin package returning `(package_blood, main_blood)`.
+///
+/// Hyphens in `plugin_name` are replaced with `_` for the Blood namespace and `entry`
+/// identifier while keeping `Package.name` verbatim.
+pub fn scaffold_blood_wasm_plugin(plugin_name: &str, body_expr: &str) -> Result<(String, String)> {
+    validate_blood_plugin_name(plugin_name)?;
+    if body_expr.contains('\0') {
+        return Err(HgbError::Security(
+            "Blood plugin body expression must not contain NUL bytes".to_string(),
+        ));
+    }
+    let body = body_expr.trim();
+    if body.is_empty() {
+        return Err(HgbError::Execution(
+            "Blood plugin body expression must not be empty".to_string(),
+        ));
+    }
+    let ns_ident = plugin_name.replace('-', "_");
+    let package_blood = format!(
+        "Package {{\n    name: \"{}\"\n    version: \"0.1.0\"\n    entry: \"{}.main\"\n}}\n",
+        plugin_name, ns_ident
+    );
+    let main_blood = format!(
+        "namespace {}\n\n@export(\"run\")\npub fn run() -> i32 {{\n    {}\n}}\n\ntest \"plugin_smoke\" {{\n    let _ = run();\n}}\n",
+        ns_ident, body
+    );
+    Ok((package_blood, main_blood))
+}
+
 /// Parse initial and maximum memory pages from WebAssembly Text format (WAT)
 fn parse_wat_memory_limits(wat_text: &str) -> Result<WasmMemoryLimits> {
     let mem_idx = wat_text
@@ -2044,6 +2103,86 @@ mod tests {
         });
         assert!(heal_err.is_err());
         assert!(!pool.has_plugin("rogue.blood"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_scaffold_blood_wasm_plugin_valid_and_validation_guards() {
+        let (pkg, main) =
+            scaffold_blood_wasm_plugin("my_plugin", "42").expect("valid scaffold");
+        assert_eq!(
+            pkg,
+            "Package {\n    name: \"my_plugin\"\n    version: \"0.1.0\"\n    entry: \"my_plugin.main\"\n}\n"
+        );
+        assert!(main.starts_with("namespace my_plugin\n"));
+        assert!(main.contains("@export(\"run\")\npub fn run() -> i32 {\n    42\n}"));
+        assert!(main.contains("test \"plugin_smoke\""));
+
+        // Hyphens sanitized in namespace and entry while preserved in Package.name.
+        let (pkg_h, main_h) =
+            scaffold_blood_wasm_plugin("fast-hash", "1 + 2").expect("hyphen scaffold");
+        assert!(pkg_h.contains("name: \"fast-hash\""));
+        assert!(pkg_h.contains("entry: \"fast_hash.main\""));
+        assert!(main_h.starts_with("namespace fast_hash\n"));
+
+        // Path traversal, leading dot/dash, slashes, and NUL bytes must be rejected.
+        for bad in ["../evil", "", ".hidden", "-flag", "a/b", "a\\b", "bad\0name"] {
+            assert!(
+                validate_blood_plugin_name(bad).is_err(),
+                "expected rejection for {:?}",
+                bad
+            );
+            assert!(
+                scaffold_blood_wasm_plugin(bad, "0").is_err(),
+                "expected scaffold rejection for {:?}",
+                bad
+            );
+        }
+        assert!(scaffold_blood_wasm_plugin("ok_name", "1\02").is_err());
+        assert!(scaffold_blood_wasm_plugin("ok_name", "   ").is_err());
+    }
+
+    #[test]
+    fn test_execute_blood_plugin_trap_safe_clean_and_trap() {
+        let tmp =
+            std::env::temp_dir().join(format!("hgb_test_blood_trapsafe_{}", uuid::Uuid::new_v4()));
+        let pool = Arc::new(WasmHotPool::new(2).expect("pool"));
+        let healer = AutonomousWasmPluginHealer::new(pool.clone(), &tmp).expect("healer");
+
+        let clean_wasm = generate_valid_test_wasm();
+        let ok_res = healer
+            .execute_blood_plugin_trap_safe(&clean_wasm, "run", &[], 1_000_000)
+            .expect("clean run");
+        assert!(ok_res.ok);
+        assert_eq!(ok_res.return_code, 42);
+        assert!(!ok_res.trapped);
+        assert!(!ok_res.instance_discarded);
+        assert_eq!(pool.blood_trap_discard_count(), 0);
+
+        let trap_wasm = wat::parse_str(
+            r#"
+            (module
+                (memory (export "memory") 1 4)
+                (func (export "blood_alloc") (param i32 i32) (result i32) (i32.const 128))
+                (func (export "blood_free") (param i32 i32)
+                    (drop (i32.div_s (i32.const 1) (i32.const 0)))
+                )
+                (func (export "run") (param i32 i32) (result i32) (unreachable))
+            )
+            "#,
+        )
+        .expect("trap wat");
+        let trap_res = healer
+            .execute_blood_plugin_trap_safe(&trap_wasm, "run", b"hi", 1_000_000)
+            .expect("trap run returns Ok");
+        assert!(!trap_res.ok);
+        assert!(trap_res.trapped);
+        assert!(trap_res.instance_discarded);
+        let msg = trap_res.trap_message.unwrap_or_default();
+        assert!(msg.contains("unreachable"), "unexpected trap message: {}", msg);
+        assert!(!msg.contains("divide by zero"));
+        assert_eq!(pool.blood_trap_discard_count(), 1);
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -11,7 +11,8 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
 use hgb_compiler::{
-    BloodToolchain, CliBloodToolchain, ContractVerifier, VerificationLevel,
+    check_blood_version_compatibility, BloodToolchain, BloodVersionCompatibility,
+    CliBloodToolchain, ContractVerifier, VerificationLevel,
 };
 use hgb_core::cognitive_eval_harness::{
     CognitivePromotionGate, EvalDomain, LockedBenchmarkSuite, TrajectoryLedger,
@@ -19,8 +20,7 @@ use hgb_core::cognitive_eval_harness::{
 use hgb_core::execution_mode::probe_host_capabilities;
 use hgb_core::path_jail::PathJail;
 use hgb_wasm_kernel::blood_effects::{
-    authorize_blood_wasm_module, evaluate_blood_effect_policy, extract_blood_effects,
-    BloodEffectManifest,
+    evaluate_blood_effect_policy, extract_blood_effects, BloodEffectManifest,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -56,6 +56,49 @@ pub(crate) fn compute_hitl_signature(key: &[u8; 32], signing_payload: &str) -> S
     blake3::keyed_hash(key, signing_payload.as_bytes())
         .to_hex()
         .to_string()
+}
+
+/// Atomically verifies and consumes a single-use signed HITL challenge.
+///
+/// Checks existence, unused status, TTL expiry, and constant-time keyed-BLAKE3
+/// signature equality (`blake3::Hash::eq`) while holding the challenge map lock.
+pub(crate) fn consume_verified_hitl_challenge(
+    state: &VisualIdeServer,
+    challenge_id: &str,
+    provided_sig: &str,
+) -> Result<HitlChallenge, &'static str> {
+    let mut map = state
+        .hitl_challenges
+        .lock()
+        .map_err(|_| "HITL challenge store lock poisoned")?;
+    let ch = map
+        .get_mut(challenge_id)
+        .ok_or("Unknown HITL challenge_id")?;
+    if ch.used {
+        return Err("HITL challenge already consumed (replay rejected)");
+    }
+    if now_epoch_s() > ch.expires_at_epoch_s {
+        ch.used = true;
+        return Err("HITL challenge expired");
+    }
+    let expected = compute_hitl_signature(&state.hitl_signing_key, &ch.signing_payload);
+    let provided_bytes = hex::decode(provided_sig.trim()).ok();
+    let expected_bytes = hex::decode(&expected).ok();
+    let sig_ok = match (provided_bytes, expected_bytes) {
+        (Some(p), Some(e)) if p.len() == 32 && e.len() == 32 => {
+            let mut pa = [0u8; 32];
+            let mut ea = [0u8; 32];
+            pa.copy_from_slice(&p);
+            ea.copy_from_slice(&e);
+            blake3::Hash::from(pa) == blake3::Hash::from(ea)
+        }
+        _ => false,
+    };
+    if !sig_ok {
+        return Err("Invalid HITL approval signature");
+    }
+    ch.used = true;
+    Ok(ch.clone())
 }
 
 impl VisualIdeServer {
@@ -573,41 +616,10 @@ impl VisualIdeServer {
                 .into_response();
         };
 
-        let challenge_opt = state
-            .hitl_challenges
-            .lock()
-            .ok()
-            .and_then(|mut map| {
-                let ch = map.get_mut(challenge_id)?;
-                if ch.used {
-                    return Some(Err("HITL challenge already consumed (replay rejected)"));
-                }
-                if now_epoch_s() > ch.expires_at_epoch_s {
-                    ch.used = true;
-                    return Some(Err("HITL challenge expired"));
-                }
-                let expected = compute_hitl_signature(&state.hitl_signing_key, &ch.signing_payload);
-                let provided_bytes = hex::decode(provided_sig.trim()).ok();
-                let expected_bytes = hex::decode(&expected).ok();
-                let sig_ok = match (provided_bytes, expected_bytes) {
-                    (Some(p), Some(e)) if p.len() == 32 && e.len() == 32 => {
-                        let mut pa = [0u8; 32];
-                        let mut ea = [0u8; 32];
-                        pa.copy_from_slice(&p);
-                        ea.copy_from_slice(&e);
-                        blake3::Hash::from(pa) == blake3::Hash::from(ea)
-                    }
-                    _ => false,
-                };
-                if !sig_ok {
-                    return Some(Err("Invalid HITL approval signature"));
-                }
-                ch.used = true;
-                Some(Ok(ch.clone()))
-            });
+        let challenge_res = consume_verified_hitl_challenge(&state, challenge_id, provided_sig);
 
-        match challenge_opt {
-            Some(Ok(ch)) => {
+        match challenge_res {
+            Ok(ch) => {
                 // Record operator approval into hash-chained alignment audit log
                 let prev_ks = state.alignment_gate.is_kill_switch_engaged();
                 state.alignment_gate.set_kill_switch(
@@ -627,14 +639,9 @@ impl VisualIdeServer {
                 )
                     .into_response()
             }
-            Some(Err(reason)) => (
+            Err(reason) => (
                 StatusCode::FORBIDDEN,
                 Json(serde_json::json!({ "approved": false, "error": reason })),
-            )
-                .into_response(),
-            None => (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({ "approved": false, "error": "Unknown HITL challenge_id" })),
             )
                 .into_response(),
         }
@@ -1124,6 +1131,222 @@ impl VisualIdeServer {
         }
     }
 
+    pub(crate) async fn handle_blood_status(
+        State(_state): State<Arc<Self>>,
+    ) -> impl IntoResponse {
+        let status = tokio::task::spawn_blocking(|| CliBloodToolchain::default().detect())
+            .await
+            .unwrap_or_else(|e| hgb_compiler::BloodToolchainStatus {
+                available: false,
+                version: None,
+                binary_path: None,
+                message: format!("blood detect worker failed: {e}"),
+            });
+        let compatibility = match status.version.as_deref() {
+            Some(v) => check_blood_version_compatibility(v),
+            None => BloodVersionCompatibility::Unknown,
+        };
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "available": status.available,
+                "version": status.version,
+                "binary_path": status.binary_path,
+                "message": status.message,
+                "compatibility": compatibility,
+                "status": status,
+            })),
+        )
+            .into_response()
+    }
+
+    pub(crate) async fn handle_blood_lint(
+        State(state): State<Arc<Self>>,
+        Json(payload): Json<serde_json::Value>,
+    ) -> impl IntoResponse {
+        let Some(raw_path) = payload.get("path").and_then(|v| v.as_str()) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": "missing 'path' field" })),
+            )
+                .into_response();
+        };
+        let target = match resolve_blood_request_path(&state, raw_path) {
+            Ok(p) => p,
+            Err(resp) => return resp.into_response(),
+        };
+        let res = tokio::task::spawn_blocking(move || CliBloodToolchain::default().lint(&target))
+            .await
+            .unwrap_or_else(|e| hgb_compiler::BloodCheckResult {
+                ok: false,
+                available: false,
+                diagnostics: vec![hgb_compiler::BloodDiagnostic {
+                    file: None,
+                    line: None,
+                    column: None,
+                    severity: hgb_compiler::BloodDiagnosticSeverity::Error,
+                    message: format!("blood lint worker failed: {e}"),
+                    effect_error: None,
+                }],
+                effect_report: None,
+                duration_ms: 0,
+                raw_output_truncated: false,
+            });
+        let badge = if !res.available {
+            "UNVERIFIED"
+        } else if res.ok {
+            "TESTED"
+        } else {
+            "FAILED"
+        };
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": res.ok,
+                "available": res.available,
+                "badge": badge,
+                "diagnostics": res.diagnostics,
+                "effect_report": res.effect_report,
+                "duration_ms": res.duration_ms,
+                "raw_output_truncated": res.raw_output_truncated,
+            })),
+        )
+            .into_response()
+    }
+
+    pub(crate) async fn handle_blood_fuzz(
+        State(state): State<Arc<Self>>,
+        Json(payload): Json<serde_json::Value>,
+    ) -> impl IntoResponse {
+        let Some(raw_path) = payload.get("path").and_then(|v| v.as_str()) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": "missing 'path' field" })),
+            )
+                .into_response();
+        };
+        let target = match resolve_blood_request_path(&state, raw_path) {
+            Ok(p) => p,
+            Err(resp) => return resp.into_response(),
+        };
+        let secs = payload
+            .get("secs")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(2)
+            .clamp(1, 3);
+        let shrink_probes = payload
+            .get("shrink_probes")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(50)
+            .clamp(1, 100);
+        let res = tokio::task::spawn_blocking(move || {
+            CliBloodToolchain::default().fuzz(&target, secs, shrink_probes)
+        })
+        .await
+        .unwrap_or_else(|e| hgb_compiler::BloodTestResult {
+            ok: false,
+            available: false,
+            passed: 0,
+            failed: 1,
+            counterexamples: vec![hgb_compiler::ShrunkCounterexample {
+                test_name: "blood_fuzz_worker".to_string(),
+                property: "worker_execution".to_string(),
+                minimal_input: raw_path.to_string(),
+                failure_message: format!("blood fuzz worker failed: {e}"),
+                shrink_steps: 0,
+                replay_token: None,
+            }],
+            duration_ms: 0,
+            raw_output_truncated: false,
+        });
+        let mut replay_tokens = Vec::new();
+        for ce in &res.counterexamples {
+            if let Some(ref tok) = ce.replay_token {
+                let t = tok.trim();
+                if !t.is_empty() && !replay_tokens.iter().any(|x: &String| x == t) {
+                    replay_tokens.push(t.to_string());
+                }
+            }
+        }
+        let badge = if !res.available {
+            "UNVERIFIED"
+        } else if res.ok && res.failed == 0 && res.counterexamples.is_empty() {
+            "TESTED"
+        } else {
+            "FAILED"
+        };
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": res.ok,
+                "available": res.available,
+                "badge": badge,
+                "lane": "vm",
+                "secs": secs,
+                "shrink_probes": shrink_probes,
+                "passed": res.passed,
+                "failed": res.failed,
+                "counterexamples": res.counterexamples,
+                "replay_tokens": replay_tokens,
+                "duration_ms": res.duration_ms,
+                "raw_output_truncated": res.raw_output_truncated,
+            })),
+        )
+            .into_response()
+    }
+
+    pub(crate) async fn handle_blood_map(
+        State(state): State<Arc<Self>>,
+        Json(payload): Json<serde_json::Value>,
+    ) -> impl IntoResponse {
+        let Some(raw_path) = payload.get("path").and_then(|v| v.as_str()) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": "missing 'path' field" })),
+            )
+                .into_response();
+        };
+        let target = match resolve_blood_request_path(&state, raw_path) {
+            Ok(p) => p,
+            Err(resp) => return resp.into_response(),
+        };
+        let res = tokio::task::spawn_blocking(move || {
+            CliBloodToolchain::default().inspect_signatures(&target)
+        })
+        .await
+        .unwrap_or_else(|e| hgb_compiler::BloodSignatureMapResult {
+            ok: false,
+            available: false,
+            signatures: Vec::new(),
+            combined_effects: std::collections::BTreeSet::new(),
+            error: Some(format!("blood map worker failed: {e}")),
+            duration_ms: 0,
+        });
+        let badge = if !res.available {
+            "UNVERIFIED"
+        } else if res.ok {
+            "TESTED"
+        } else {
+            "FAILED"
+        };
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": res.ok,
+                "available": res.available,
+                "badge": badge,
+                "signatures": res.signatures,
+                "combined_effects": res.combined_effects,
+                "error": res.error,
+                "duration_ms": res.duration_ms,
+            })),
+        )
+            .into_response()
+    }
+
     pub(crate) async fn handle_blood_check(
         State(state): State<Arc<Self>>,
         Json(payload): Json<serde_json::Value>,
@@ -1206,6 +1429,7 @@ impl VisualIdeServer {
                     minimal_input: raw_path.to_string(),
                     failure_message: format!("blood test worker failed: {e}"),
                     shrink_steps: 0,
+                    replay_token: None,
                 }],
                 duration_ms: 0,
                 raw_output_truncated: false,
@@ -1304,12 +1528,20 @@ impl VisualIdeServer {
 
         let report = extract_blood_effects(&source);
         let decision = evaluate_blood_effect_policy(&report, &manifest);
+        let audit_res = state.cognitive_runtime.authorize_blood_effects_and_audit(
+            "web_ide_effects",
+            &report,
+            &manifest,
+            None,
+        );
         let badge = if decision.allowed { "TESTED" } else { "FAILED" };
         (
             StatusCode::OK,
             Json(serde_json::json!({
                 "ok": true,
                 "allowed": decision.allowed,
+                "audited": true,
+                "audit_allowed": audit_res.is_ok(),
                 "badge": badge,
                 "effect_report": report,
                 "policy_decision": decision,
@@ -1415,26 +1647,103 @@ impl VisualIdeServer {
             None => BloodEffectManifest::pure_default(mod_name),
         };
         if manifest.allow_hitl_privileged || manifest.allow_external_network {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({
-                    "ok": false,
-                    "badge": "FAILED",
-                    "error": "HTTP build_wasm cannot self-grant external network or HITL privileged effects"
-                })),
-            )
-                .into_response();
-        }
-        if let Some(ref ws_root) = manifest.workspace_root {
-            let active_root = state.active_workspace_root();
-            let ws_path = std::path::Path::new(ws_root);
-            let canon_ws = ws_path.canonicalize().unwrap_or_else(|_| ws_path.to_path_buf());
-            if !canon_ws.starts_with(&active_root) {
+            let challenge_id = payload
+                .get("hitl_challenge_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let hitl_sig = payload
+                .get("hitl_signature")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let (Some(cid), Some(sig)) = (challenge_id, hitl_sig) else {
+                state.alignment_gate.record_governance_event(
+                    "blood:web_ide_build_wasm",
+                    "DENY",
+                    "unsigned HTTP self-grant of external network or HITL privileged effects rejected",
+                );
                 return (
                     StatusCode::FORBIDDEN,
                     Json(serde_json::json!({
                         "ok": false,
                         "badge": "FAILED",
+                        "audited": true,
+                        "error": "HTTP build_wasm cannot self-grant external network or HITL privileged effects without a signed one-shot HITL challenge"
+                    })),
+                )
+                    .into_response();
+            };
+            match consume_verified_hitl_challenge(&state, cid, sig) {
+                Ok(ch) => {
+                    let action_lower = ch.action_summary.to_ascii_lowercase();
+                    if !action_lower.contains("blood") || !action_lower.contains("build_wasm") {
+                        state.alignment_gate.record_governance_event(
+                            "blood:web_ide_build_wasm",
+                            "DENY",
+                            &format!(
+                                "HITL challenge scope mismatch for challenge={} action={}",
+                                ch.challenge_id, ch.action_summary
+                            ),
+                        );
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({
+                                "ok": false,
+                                "badge": "FAILED",
+                                "audited": true,
+                                "error": "HITL challenge is not scoped to blood build_wasm"
+                            })),
+                        )
+                            .into_response();
+                    }
+                    state.alignment_gate.record_governance_event(
+                        "blood:web_ide_build_wasm",
+                        "HITL_ELEVATED",
+                        &format!(
+                            "challenge={} module={} action={}",
+                            ch.challenge_id, manifest.module_name, ch.action_summary
+                        ),
+                    );
+                }
+                Err(reason) => {
+                    state.alignment_gate.record_governance_event(
+                        "blood:web_ide_build_wasm",
+                        "DENY",
+                        &format!("signed HITL verification failed for challenge={cid}: {reason}"),
+                    );
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({
+                            "ok": false,
+                            "badge": "FAILED",
+                            "audited": true,
+                            "error": format!("HITL authorization rejected: {reason}")
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        if let Some(ref ws_root) = manifest.workspace_root {
+            let active_root = state.active_workspace_root();
+            let ws_path = std::path::Path::new(ws_root);
+            let has_parent_dir = ws_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir));
+            let canon_ws = ws_path.canonicalize().unwrap_or_else(|_| ws_path.to_path_buf());
+            if has_parent_dir || !canon_ws.starts_with(&active_root) {
+                state.alignment_gate.record_governance_event(
+                    "blood:web_ide_build_wasm",
+                    "DENY",
+                    "manifest workspace_root escaped active IDE workspace",
+                );
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "badge": "FAILED",
+                        "audited": true,
                         "error": "manifest workspace_root escapes active IDE workspace"
                     })),
                 )
@@ -1442,17 +1751,24 @@ impl VisualIdeServer {
             }
         }
 
-        // Pre-build deny-by-default algebraic-effect gate
-        let grant = match authorize_blood_wasm_module(&src_text, &manifest) {
+        // Pre-build deny-by-default algebraic-effect gate with BLAKE3 hash-chained audit logging
+        let report = extract_blood_effects(&src_text);
+        let grant = match state.cognitive_runtime.authorize_blood_effects_and_audit(
+            "web_ide_build_wasm",
+            &report,
+            &manifest,
+            None,
+        ) {
             Ok(g) => g,
-            Err(decision) => {
+            Err(reason) => {
                 return (
                     StatusCode::FORBIDDEN,
                     Json(serde_json::json!({
                         "ok": false,
                         "badge": "FAILED",
-                        "error": "Blood WASM build denied by algebraic-effect policy",
-                        "policy_decision": decision,
+                        "audited": true,
+                        "error": format!("Blood WASM build denied by algebraic-effect policy: {reason}"),
+                        "effect_report": report,
                     })),
                 )
                     .into_response();
@@ -1492,6 +1808,7 @@ impl VisualIdeServer {
                 "ok": res.ok,
                 "available": res.available,
                 "badge": badge,
+                "audited": true,
                 "output_path": res.output_path,
                 "wasm_bytes_len": res.wasm_bytes_len,
                 "diagnostics": res.diagnostics,
@@ -2506,6 +2823,171 @@ mod tests {
         assert!(injected.contains("/api/blood/build_wasm"));
         assert!(injected.contains("/api/contracts/status"));
         assert!(injected.contains("UNVERIFIED"));
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_blood_status_endpoint_and_blake3_audit_on_effects() {
+        let (server, base, tmp, task) = spawn_test_server("blood-audit-tok").await;
+        let client = reqwest::Client::new();
+        let auth = "Bearer blood-audit-tok";
+
+        std::fs::write(
+            tmp.path().join("pure.blood"),
+            "fn id(x: i32) -> i32 / pure { x }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("mut.blood"),
+            "fn boom() -> i32 with FS.write { perform FS.write(1); 0 }\n",
+        )
+        .unwrap();
+
+        // Read-only /api/blood/status requires auth and stays open under Kill-Switch.
+        let unauth = client
+            .get(format!("{base}/api/blood/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        server.alignment_gate.set_kill_switch(true, "ro status test");
+        let status_resp = client
+            .get(format!("{base}/api/blood/status"))
+            .header("Authorization", auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_json: serde_json::Value = status_resp.json().await.unwrap();
+        assert_eq!(status_json["ok"], true);
+        assert!(status_json.get("compatibility").is_some());
+        assert!(status_json.get("available").is_some());
+        server.alignment_gate.set_kill_switch(false, "release ro status test");
+
+        // Both ALLOW and DENY calls to /api/blood/effects append BLAKE3 audit records.
+        let before = server.alignment_gate.status_snapshot(10).audit_entries;
+        let allow_resp = client
+            .post(format!("{base}/api/blood/effects"))
+            .header("Authorization", auth)
+            .json(&serde_json::json!({ "path": "pure.blood" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(allow_resp.status(), StatusCode::OK);
+        let allow_json: serde_json::Value = allow_resp.json().await.unwrap();
+        assert_eq!(allow_json["allowed"], true);
+        assert_eq!(allow_json["audited"], true);
+
+        let deny_resp = client
+            .post(format!("{base}/api/blood/effects"))
+            .header("Authorization", auth)
+            .json(&serde_json::json!({ "path": "mut.blood" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(deny_resp.status(), StatusCode::OK);
+        let deny_json: serde_json::Value = deny_resp.json().await.unwrap();
+        assert_eq!(deny_json["allowed"], false);
+        assert_eq!(deny_json["audited"], true);
+
+        let after = server.alignment_gate.status_snapshot(10);
+        assert!(after.chain_valid);
+        assert!(
+            after.audit_entries >= before + 2,
+            "expected >= {} audit entries, got {}",
+            before + 2,
+            after.audit_entries
+        );
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_blood_build_wasm_requires_signed_hitl_for_privileged_effects() {
+        let (server, base, tmp, task) = spawn_test_server("blood-hitl-tok").await;
+        let client = reqwest::Client::new();
+        let auth = "Bearer blood-hitl-tok";
+
+        std::fs::write(
+            tmp.path().join("priv_ok.blood"),
+            "fn id(x: i32) -> i32 / pure { x }\n",
+        )
+        .unwrap();
+
+        let mut priv_manifest_struct = BloodEffectManifest::pure_default("priv_ok");
+        priv_manifest_struct.allow_hitl_privileged = true;
+        let priv_manifest = serde_json::to_value(&priv_manifest_struct).unwrap();
+
+        // 1. Unsigned self-grant of allow_hitl_privileged must return 403 and be audited.
+        let before_audit = server.alignment_gate.status_snapshot(10).audit_entries;
+        let unsigned_resp = client
+            .post(format!("{base}/api/blood/build_wasm"))
+            .header("Authorization", auth)
+            .json(&serde_json::json!({
+                "path": "priv_ok.blood",
+                "manifest": priv_manifest,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unsigned_resp.status(), StatusCode::FORBIDDEN);
+        let after_unsigned = server.alignment_gate.status_snapshot(10);
+        assert!(after_unsigned.chain_valid);
+        assert!(after_unsigned.audit_entries > before_audit);
+
+        // 2. Request a real HITL challenge and sign it with server.hitl_signing_key.
+        let ch_resp = client
+            .post(format!("{base}/api/cognitive/hitl/request"))
+            .header("Authorization", auth)
+            .json(&serde_json::json!({
+                "action_summary": "blood build_wasm privileged elevation",
+                "risk_class": "high_risk_privileged"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ch_resp.status(), StatusCode::OK);
+        let ch_json: serde_json::Value = ch_resp.json().await.unwrap();
+        let challenge_id = ch_json["challenge_id"].as_str().unwrap().to_string();
+        let signing_payload = ch_json["signing_payload"].as_str().unwrap().to_string();
+        let signature = compute_hitl_signature(&server.hitl_signing_key, &signing_payload);
+
+        // 3. Valid one-shot signed challenge passes the 403 gate.
+        let signed_resp = client
+            .post(format!("{base}/api/blood/build_wasm"))
+            .header("Authorization", auth)
+            .json(&serde_json::json!({
+                "path": "priv_ok.blood",
+                "manifest": priv_manifest,
+                "hitl_challenge_id": challenge_id,
+                "hitl_signature": signature,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(
+            signed_resp.status(),
+            StatusCode::FORBIDDEN,
+            "valid signed HITL challenge must pass the 403 elevation gate"
+        );
+        assert_eq!(signed_resp.status(), StatusCode::OK);
+
+        // 4. Replaying the exact same consumed challenge must return 403.
+        let replay_resp = client
+            .post(format!("{base}/api/blood/build_wasm"))
+            .header("Authorization", auth)
+            .json(&serde_json::json!({
+                "path": "priv_ok.blood",
+                "manifest": priv_manifest,
+                "hitl_challenge_id": challenge_id,
+                "hitl_signature": signature,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay_resp.status(), StatusCode::FORBIDDEN);
 
         task.abort();
     }
