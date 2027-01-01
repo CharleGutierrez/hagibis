@@ -1142,10 +1142,36 @@ pub struct MultiTenantComponentSandbox {
     signing_key: SigningKey,
 }
 
+fn generate_ephemeral_signing_key() -> SigningKey {
+    static KEY_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mut seed = [0u8; 32];
+    let mut filled = false;
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut seed).is_ok() {
+            filled = true;
+        }
+    }
+    if !filled {
+        let seq = KEY_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut h = blake3::Hasher::new();
+        h.update(b"HGB-EPHEMERAL-SANDBOX-SIGNING-KEY:v1:");
+        h.update(&now_epoch_ns().to_le_bytes());
+        h.update(&std::process::id().to_le_bytes());
+        h.update(&seq.to_le_bytes());
+        seed.copy_from_slice(h.finalize().as_bytes());
+    }
+    SigningKey::from_bytes(&seed)
+}
+
 impl MultiTenantComponentSandbox {
-    /// Initialize Wasmtime engine with fuel metering and epoch interruption enabled.
+    /// Initialize Wasmtime engine with fuel metering, epoch interruption, and an ephemeral CSPRNG Ed25519 key.
     pub fn new(cap_mgr: Arc<DynamicCapabilityManager>) -> Result<Self, AbiError> {
-        Self::with_signing_key(cap_mgr, SigningKey::from_bytes(&[0x47u8; 32]))
+        Self::with_signing_key(cap_mgr, generate_ephemeral_signing_key())
+    }
+
+    /// Expose the active Ed25519 verifying key bytes for independent audit verification.
+    pub fn verifying_key_bytes(&self) -> [u8; 32] {
+        self.signing_key.verifying_key().to_bytes()
     }
 
     pub fn with_signing_key(
@@ -1232,15 +1258,34 @@ impl MultiTenantComponentSandbox {
                         }
                     };
 
-                    // Re-verify metadata right before opening to fail closed on dangling/external symlinks.
-                    if fs::symlink_metadata(&resolved).is_err() {
-                        return CAP_ERR_NOT_FOUND;
+                    // Open with O_NOFOLLOW | O_CLOEXEC on Unix to eliminate symlink-swap TOCTOU races.
+                    let mut opts = OpenOptions::new();
+                    opts.read(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
                     }
-                    let mut file = match OpenOptions::new().read(true).open(&resolved) {
+                    let mut file = match opts.open(&resolved) {
                         Ok(f) => f,
                         Err(e) if e.kind() == ErrorKind::NotFound => return CAP_ERR_NOT_FOUND,
-                        Err(_) => return CAP_ERR_IO,
+                        Err(_) => {
+                            caller.data_mut().record_denied(
+                                "fs_read",
+                                &req_path,
+                                "Blocked symlink-swap or unreadable target",
+                            );
+                            return CAP_ERR_DENIED;
+                        }
                     };
+                    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                        caller.data_mut().record_denied(
+                            "fs_read",
+                            &req_path,
+                            "Refused non-regular file (FIFO/device/socket)",
+                        );
+                        return CAP_ERR_DENIED;
+                    }
                     let mut buf = Vec::new();
                     let mut limited = (&mut file).take((DEFAULT_MAX_FS_READ_BYTES as u64) + 1);
                     if limited.read_to_end(&mut buf).is_err() {
@@ -1347,14 +1392,23 @@ impl MultiTenantComponentSandbox {
                         }
                     }
 
-                    let mut file = match OpenOptions::new()
-                        .create(true)
-                        .write(true)
-                        .truncate(true)
-                        .open(&resolved)
+                    let mut opts = OpenOptions::new();
+                    opts.create(true).write(true).truncate(true);
+                    #[cfg(unix)]
                     {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+                    }
+                    let mut file = match opts.open(&resolved) {
                         Ok(f) => f,
-                        Err(_) => return CAP_ERR_IO,
+                        Err(_) => {
+                            caller.data_mut().record_denied(
+                                "fs_write",
+                                &req_path,
+                                "Blocked symlink-swap or unwritable target",
+                            );
+                            return CAP_ERR_DENIED;
+                        }
                     };
                     if file.write_all(&data_bytes).is_err() || file.flush().is_err() {
                         return CAP_ERR_IO;

@@ -891,10 +891,43 @@ pub fn create_cockpit_hud_router(state: Arc<DaemonState>) -> Router {
 
 /// WebSocket upgrade handler for `/ws/cockpit_hud`
 pub async fn ws_cockpit_hud_handler(
+    headers: axum::http::HeaderMap,
     ws: WebSocketUpgrade,
     State(state): State<Arc<DaemonState>>,
-) -> impl axum::response::IntoResponse {
-    ws.on_upgrade(move |socket| handle_cockpit_hud_socket(socket, state))
+) -> std::result::Result<axum::response::Response, axum::http::StatusCode> {
+    if let Some(host_val) = headers.get(axum::http::header::HOST) {
+        let ok = host_val
+            .to_str()
+            .map(crate::mcp_sse_server::is_loopback_header_value)
+            .unwrap_or(false);
+        if !ok {
+            return Err(axum::http::StatusCode::FORBIDDEN);
+        }
+    }
+    if let Some(origin_val) = headers.get(axum::http::header::ORIGIN) {
+        let ok = origin_val
+            .to_str()
+            .map(crate::mcp_sse_server::is_loopback_header_value)
+            .unwrap_or(false);
+        if !ok {
+            return Err(axum::http::StatusCode::FORBIDDEN);
+        }
+    }
+    if std::env::var("HGB_HUD_REQUIRE_AUTH").as_deref() == Ok("1") {
+        let expected = crate::mcp_sse_server::get_or_create_auth_token()
+            .map_err(|_| axum::http::StatusCode::UNAUTHORIZED)?;
+        let provided = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .map(str::trim)
+            .ok_or(axum::http::StatusCode::UNAUTHORIZED)?;
+        use subtle::ConstantTimeEq;
+        if provided.len() != expected.len() || !bool::from(provided.as_bytes().ct_eq(expected.as_bytes())) {
+            return Err(axum::http::StatusCode::UNAUTHORIZED);
+        }
+    }
+    Ok(ws.on_upgrade(move |socket| handle_cockpit_hud_socket(socket, state)))
 }
 
 /// Handle connected Cockpit HUD WebSocket client
@@ -1266,6 +1299,20 @@ impl HagibisDaemon {
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok((mut stream, _)) => {
+                            #[cfg(target_os = "linux")]
+                            {
+                                if let Ok(cred) = stream.peer_cred() {
+                                    let expected_uid = unsafe { libc::geteuid() };
+                                    if cred.uid() != expected_uid {
+                                        eprintln!(
+                                            "Daemon IPC: rejected UDS peer with uid {} (expected {})",
+                                            cred.uid(),
+                                            expected_uid
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
                             let state = Arc::clone(&self.state);
                             tokio::spawn(async move {
                                 const MAX_PAYLOAD_SIZE: usize = 64 * 1024 * 1024; // 64 MB

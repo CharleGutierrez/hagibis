@@ -18,6 +18,7 @@ pub use enterprise_control_plane::{
     EnterpriseControlPlane, DEFAULT_ENTERPRISE_CONTROL_PORT,
 };
 pub mod proxy_server;
+pub mod opencode_bridge;
 pub mod remote_bot;
 pub mod mcp_sse_server;
 pub mod event_driven_pipeline_engine;

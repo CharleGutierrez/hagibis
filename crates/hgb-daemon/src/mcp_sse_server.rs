@@ -20,8 +20,9 @@ use tokio::sync::mpsc::{self, Sender};
 use tokio::sync::RwLock;
 
 use axum::extract::{Query, Request, State};
-use axum::http::header::AUTHORIZATION;
+use axum::http::header::{AUTHORIZATION, HOST, ORIGIN};
 use axum::http::StatusCode;
+use subtle::ConstantTimeEq;
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -160,6 +161,7 @@ pub struct McpSseState {
     pub swarm_orchestrator: Arc<std::sync::RwLock<Option<Arc<crate::distributed_swarm_orchestrator::DistributedSwarmOrchestrator>>>>,
     pub unified_hardware_loop: Arc<crate::unified_neural_hardware_loop::UnifiedNeuralHardwareLoop>,
     pub vector_memory_mesh: Arc<hgb_storage::vector_mcp_memory_mesh::VectorMcpMemoryMesh>,
+    pub opencode_bridge: Arc<crate::opencode_bridge::OpencodeBridgeEngine>,
 }
 
 impl McpSseState {
@@ -207,6 +209,7 @@ impl McpSseState {
             swarm_orchestrator: Arc::new(std::sync::RwLock::new(None)),
             unified_hardware_loop: crate::unified_neural_hardware_loop::UnifiedNeuralHardwareLoop::new(),
             vector_memory_mesh,
+            opencode_bridge: Arc::new(crate::opencode_bridge::OpencodeBridgeEngine::new(ws)),
         }
     }
 
@@ -264,11 +267,20 @@ impl McpSseServer {
         Arc::clone(&self.state)
     }
 
-    /// Construct Axum router for MCP SSE with Bearer auth middleware for /sse and /message
+    /// Construct Axum router for MCP SSE, Opencode Bridge & alerts with constant-time Bearer + loopback auth.
     pub fn create_router(state: Arc<McpSseState>) -> Router {
         let protected_routes = Router::new()
             .route("/sse", get(handle_sse_connect))
             .route("/message", post(handle_client_message))
+            .route("/api/v1/alerts", post(handle_security_alert))
+            .route(
+                "/v1/opencode/execute/stream",
+                post(crate::opencode_bridge::handle_opencode_execute_stream),
+            )
+            .route(
+                "/v1/opencode/status",
+                get(crate::opencode_bridge::handle_opencode_status),
+            )
             .route_layer(middleware::from_fn_with_state(
                 Arc::clone(&state),
                 require_bearer_auth,
@@ -277,7 +289,6 @@ impl McpSseServer {
         Router::new()
             .merge(protected_routes)
             .route("/status", get(handle_status))
-            .route("/api/v1/alerts", post(handle_security_alert))
             .with_state(state)
     }
 
@@ -324,16 +335,73 @@ impl McpSseServer {
     }
 }
 
-/// Axum middleware requiring Bearer token authorization on /sse and /message endpoints
+/// Validate that an HTTP `Host` or `Origin` header references strictly loopback (`127.0.0.1`, `localhost`, `[::1]`)
+/// with an optional valid port (`1..=65535`) and no trailing hostname/authority garbage.
+pub fn is_loopback_header_value(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "null" || trimmed.contains('\\') {
+        return false;
+    }
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| trimmed.strip_prefix("ws://"))
+        .or_else(|| trimmed.strip_prefix("wss://"))
+        .unwrap_or(&trimmed);
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let rest = if let Some(after_v6) = authority.strip_prefix("[::1]") {
+        after_v6
+    } else if let Some(after_v4) = authority.strip_prefix("127.0.0.1") {
+        after_v4
+    } else if let Some(after_lh) = authority.strip_prefix("localhost") {
+        after_lh
+    } else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(port_str) = rest.strip_prefix(':') else {
+        return false;
+    };
+    if port_str.is_empty() || port_str.len() > 5 || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    matches!(port_str.parse::<u16>(), Ok(1..=65535))
+}
+
+/// Axum middleware enforcing loopback Host/Origin (anti-DNS-rebinding/CSRF) and
+/// length-hiding constant-time Bearer auth (SHA-256 + `subtle::ConstantTimeEq`).
 pub async fn require_bearer_auth(
     State(state): State<Arc<McpSseState>>,
     req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
+    if let Some(host_val) = req.headers().get(HOST) {
+        let ok = host_val.to_str().map(is_loopback_header_value).unwrap_or(false);
+        if !ok {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    if let Some(origin_val) = req.headers().get(ORIGIN) {
+        let ok = origin_val.to_str().map(is_loopback_header_value).unwrap_or(false);
+        if !ok {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    if state.auth_token.is_empty() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
     if let Some(auth_val) = req.headers().get(AUTHORIZATION) {
         if let Ok(auth_str) = auth_val.to_str() {
             if let Some(token) = auth_str.strip_prefix("Bearer ") {
-                if token.trim() == state.auth_token.as_str() {
+                use sha2::{Digest, Sha256};
+                let provided_digest = Sha256::digest(token.trim().as_bytes());
+                let expected_digest = Sha256::digest(state.auth_token.as_bytes());
+                if bool::from(provided_digest.as_slice().ct_eq(expected_digest.as_slice())) {
                     return Ok(next.run(req).await);
                 }
             }
@@ -1422,6 +1490,58 @@ mod tests {
             .unwrap();
         let resp = app.clone().oneshot(unauth_sse).await.unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 6. Unauthenticated POST /api/v1/alerts -> 401 UNAUTHORIZED
+        let unauth_alert = Request::builder()
+            .uri("/api/v1/alerts")
+            .method("POST")
+            .header("Content-Type", "application/json")
+            .body(Body::from(r#"{"component":"test"}"#))
+            .unwrap();
+        let resp = app.clone().oneshot(unauth_alert).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 7. Non-loopback Origin / Host -> 403 FORBIDDEN (DNS-rebinding / CSRF protection)
+        let bad_origin = Request::builder()
+            .uri("/v1/opencode/status")
+            .method("GET")
+            .header("Origin", "https://evil.example")
+            .header("Authorization", format!("Bearer {}", token))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(bad_origin).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let bad_host = Request::builder()
+            .uri("/v1/opencode/status")
+            .method("GET")
+            .header("Host", "attacker.example:8083")
+            .header("Authorization", format!("Bearer {}", token))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(bad_host).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 8. Authenticated loopback GET /v1/opencode/status -> 200 OK
+        let status_ok = Request::builder()
+            .uri("/v1/opencode/status")
+            .method("GET")
+            .header("Host", "127.0.0.1:8083")
+            .header("Origin", "http://127.0.0.1:8083")
+            .header("Authorization", format!("Bearer {}", token))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(status_ok).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 9. Strict loopback authority rejects suffix/port spoofing
+        assert!(is_loopback_header_value("http://127.0.0.1:8083"));
+        assert!(is_loopback_header_value("http://localhost"));
+        assert!(is_loopback_header_value("http://[::1]:8083"));
+        assert!(!is_loopback_header_value("localhost:8083.evil.com"));
+        assert!(!is_loopback_header_value("http://127.0.0.1:80.evil.com"));
+        assert!(!is_loopback_header_value("http://[::1]evil.com"));
+        assert!(!is_loopback_header_value("http://127.0.0.1:99999"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

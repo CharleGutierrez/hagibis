@@ -12,6 +12,7 @@
 //! - `security-audit-sink`: Cryptographic SHA-256 hash-chained audit ledger verification
 
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -19,12 +20,16 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 use crate::blood_effects::{
     authorize_blood_wasm_module, BloodEffect, BloodEffectManifest, BloodEffectPolicyDecision,
     BloodEffectRiskTier, BloodWasmCapabilityGrant,
 };
-use crate::multitenant_component_sandbox::is_ssrf_blocked_host;
+use crate::multitenant_component_sandbox::{
+    is_ssrf_blocked_host, AllowedNetEndpoint, MultiTenantComponentSandbox, PathJailedMount,
+    TenantSandboxPolicy,
+};
 
 // ============================================================================
 // 1. CAPABILITY TYPES (wit/hardened_dual_sandbox.wit: capability-types)
@@ -127,22 +132,63 @@ pub struct CapabilityToken {
 }
 
 impl CapabilityToken {
-    /// Compute HMAC-like SHA-256 signature for this capability token
+    /// Compute canonical length-prefixed keyed SHA-256 signature binding EVERY field of this token.
     pub fn compute_signature(&self, secret: &[u8]) -> String {
+        fn update_str(h: &mut Sha256, s: &str) {
+            h.update(&(s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+        fn update_vec(h: &mut Sha256, v: &[String]) {
+            h.update(&(v.len() as u64).to_le_bytes());
+            for item in v {
+                update_str(h, item);
+            }
+        }
         let mut hasher = Sha256::new();
+        hasher.update(b"HGB-CAP-TOKEN-V2:");
+        hasher.update(&(secret.len() as u64).to_le_bytes());
         hasher.update(secret);
-        hasher.update(self.token_id.as_bytes());
-        hasher.update(self.principal_id.as_bytes());
+        update_str(&mut hasher, &self.token_id);
+        update_str(&mut hasher, &self.principal_id);
         hasher.update(&self.issued_timestamp_ns.to_le_bytes());
         hasher.update(&self.expiry_timestamp_ns.to_le_bytes());
+        update_vec(&mut hasher, &self.read_roots);
+        update_vec(&mut hasher, &self.write_roots);
+        hasher.update(&[
+            u8::from(self.fs_read_caps.read_exact),
+            u8::from(self.fs_read_caps.read_subtree),
+            u8::from(self.fs_read_caps.allow_symlink),
+            u8::from(self.fs_read_caps.read_metadata),
+            u8::from(self.fs_write_caps.write_atomic),
+            u8::from(self.fs_write_caps.write_append),
+            u8::from(self.fs_write_caps.write_truncate),
+            u8::from(self.fs_write_caps.create_temp),
+            u8::from(self.fs_write_caps.delete_allowed),
+        ]);
+        hasher.update(&[
+            u8::from(self.network.allow_egress),
+            u8::from(self.network.allow_ingress),
+        ]);
+        hasher.update(&self.network.max_bandwidth_kbps.to_le_bytes());
+        update_vec(&mut hasher, &self.network.allowed_hosts);
+        hasher.update(&(self.network.allowed_cidrs.len() as u64).to_le_bytes());
+        for rule in &self.network.allowed_cidrs {
+            update_str(&mut hasher, &rule.cidr);
+            hasher.update(&rule.port_min.to_le_bytes());
+            hasher.update(&rule.port_max.to_le_bytes());
+            hasher.update(&[u8::from(rule.allow_dns)]);
+        }
         hasher.update(&self.compute.instruction_fuel_quota.to_le_bytes());
         hasher.update(&self.compute.memory_ceiling_bytes.to_le_bytes());
-        for r in &self.read_roots {
-            hasher.update(r.as_bytes());
-        }
-        for w in &self.write_roots {
-            hasher.update(w.as_bytes());
-        }
+        hasher.update(&self.compute.timeout_sla_microseconds.to_le_bytes());
+        hasher.update(&self.compute.vcpu_quota.to_le_bytes());
+        hasher.update(&[
+            u8::from(self.compute.allow_simd_vectors),
+            u8::from(self.compute.allow_gpu_tensor),
+            u8::from(self.process.allow_process_spawn),
+            u8::from(self.process.allow_elevated_privileges),
+        ]);
+        update_vec(&mut hasher, &self.process.allowed_binary_hashes);
         let digest = hasher.finalize();
         let mut hex = String::with_capacity(64);
         for byte in digest {
@@ -156,9 +202,12 @@ impl CapabilityToken {
         self.issuer_signature = self.compute_signature(secret);
     }
 
-    /// Verify signature
+    /// Verify signature in constant time to prevent timing side channels.
     pub fn verify_signature(&self, secret: &[u8]) -> bool {
-        self.issuer_signature == self.compute_signature(secret)
+        let expected = self.compute_signature(secret);
+        let a = self.issuer_signature.as_bytes();
+        let b = expected.as_bytes();
+        a.len() == b.len() && bool::from(a.ct_eq(b))
     }
 
     /// Check if expired
@@ -299,12 +348,12 @@ impl CapabilityVerifier {
         }
     }
 
-    /// Check if token is revoked
+    /// Check if token is revoked (fails closed on lock poison)
     pub fn is_revoked(&self, token_id: &str) -> bool {
         self.revoked_token_ids
             .read()
             .map(|lock| lock.contains(token_id))
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 
     /// Verify cryptographic integrity and timestamp validity of a capability token
@@ -364,8 +413,17 @@ impl CapabilityVerifier {
             return Err(self.make_violation(token, "fs-write", path, ViolationSeverity::Critical, msg));
         }
 
-        // Host system paths are strictly forbidden
-        if path.starts_with("/dev/sda") || path.starts_with("/etc") || path.starts_with("/boot") {
+        let target_path = Path::new(path);
+        let normalized_target = normalize_path(target_path);
+        let normalized_str = normalized_target.to_string_lossy();
+
+        // Host system paths are strictly forbidden (checked AFTER normalization)
+        if normalized_str.starts_with("/dev/sda")
+            || normalized_str.starts_with("/etc")
+            || normalized_str.starts_with("/boot")
+            || normalized_str.starts_with("/proc")
+            || normalized_str.starts_with("/sys")
+        {
             return Err(self.make_violation(
                 token,
                 "fs-write",
@@ -374,9 +432,6 @@ impl CapabilityVerifier {
                 format!("Host operating system path '{}' is strictly write-protected", path),
             ));
         }
-
-        let target_path = Path::new(path);
-        let normalized_target = normalize_path(target_path);
 
         let allowed = token.write_roots.iter().any(|root_str| {
             let root_path = normalize_path(Path::new(root_str));
@@ -475,17 +530,21 @@ impl CapabilityVerifier {
             ));
         }
 
-        if !token.process.allowed_binary_hashes.is_empty() {
-            let allowed = token.process.allowed_binary_hashes.iter().any(|h| h == "*" || h == binary_hash);
-            if !allowed {
-                return Err(self.make_violation(
-                    token,
-                    "process-exec",
-                    binary_path,
-                    ViolationSeverity::Critical,
-                    format!("Binary hash '{}' does not match allowed hash whitelist", binary_hash),
-                ));
-            }
+        // Fail closed: require explicit pinned binary hashes (no empty list or wildcard '*')
+        let allowed = !token.process.allowed_binary_hashes.is_empty()
+            && token
+                .process
+                .allowed_binary_hashes
+                .iter()
+                .any(|h| h != "*" && !h.is_empty() && h == binary_hash);
+        if !allowed {
+            return Err(self.make_violation(
+                token,
+                "process-exec",
+                binary_path,
+                ViolationSeverity::Critical,
+                format!("Binary hash '{}' does not match explicit pinned hash whitelist", binary_hash),
+            ));
         }
 
         Ok(true)
@@ -520,17 +579,274 @@ impl CapabilityVerifier {
 // 4. DUAL-SANDBOX ARBITER (wit/hardened_dual_sandbox.wit: dual-sandbox-arbiter)
 // ============================================================================
 
+/// Hard ceiling for WASM plugin linear memory in `MultiTenantWasmArbiterBackend` (32 MiB = 512 pages).
+pub const ARBITER_MAX_WASM_MEMORY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Pluggable real execution backend for `DualSandboxArbiter`.
+pub trait SandboxBackendExecutor: Send + Sync {
+    /// Execute a WASM/WAT payload under `FastWasm` zero-trust isolation.
+    fn execute_fast_wasm(
+        &self,
+        envelope: &ToolInvocationEnvelope,
+        wasm_or_wat: &[u8],
+        entrypoint: &str,
+    ) -> Result<ToolExecutionVerdict, String>;
+
+    /// Execute a workload escalated to `HeavyMicrovm`.
+    fn execute_heavy_microvm(
+        &self,
+        envelope: &ToolInvocationEnvelope,
+    ) -> Result<ToolExecutionVerdict, String>;
+}
+
+/// Production `SandboxBackendExecutor` backed by Wasmtime 18.0 `MultiTenantComponentSandbox`.
+pub struct MultiTenantWasmArbiterBackend {
+    sandbox: Arc<MultiTenantComponentSandbox>,
+}
+
+impl MultiTenantWasmArbiterBackend {
+    pub fn new(sandbox: Arc<MultiTenantComponentSandbox>) -> Self {
+        Self { sandbox }
+    }
+
+    /// Translate a verified `CapabilityToken` into a strict least-privilege `TenantSandboxPolicy`.
+    pub fn policy_from_token(&self, envelope: &ToolInvocationEnvelope) -> TenantSandboxPolicy {
+        let mem_cap = (envelope.token.compute.memory_ceiling_bytes as usize)
+            .clamp(65_536, ARBITER_MAX_WASM_MEMORY_BYTES);
+        let fuel_cap = envelope.token.compute.instruction_fuel_quota.clamp(10_000, 50_000_000);
+        let wall_ms = (envelope.token.compute.timeout_sla_microseconds / 1000).clamp(100, 30_000);
+
+        let mut policy = TenantSandboxPolicy::new(format!("arbiter:{}", envelope.agent_id))
+            .with_max_memory_bytes(mem_cap)
+            .with_max_fuel(fuel_cap)
+            .with_max_wall_time_ms(wall_ms);
+
+        for root in &envelope.token.read_roots {
+            policy = policy.with_mount(PathJailedMount::read_only(root));
+        }
+
+        if envelope.token.network.allow_egress {
+            for host in &envelope.token.network.allowed_hosts {
+                let h = host.trim();
+                let check = h.strip_prefix("*.").unwrap_or(h);
+                if h != "*" && !is_ssrf_blocked_host(check, false) {
+                    policy = policy.with_net_endpoint(AllowedNetEndpoint::new("https", h, 443));
+                }
+            }
+        }
+
+        policy
+    }
+}
+
+impl SandboxBackendExecutor for MultiTenantWasmArbiterBackend {
+    fn execute_fast_wasm(
+        &self,
+        envelope: &ToolInvocationEnvelope,
+        wasm_or_wat: &[u8],
+        entrypoint: &str,
+    ) -> Result<ToolExecutionVerdict, String> {
+        let policy = self.policy_from_token(envelope);
+        let start = Instant::now();
+        match self.sandbox.execute_plugin_consolidated(
+            &policy,
+            wasm_or_wat,
+            entrypoint,
+            envelope.payload_json.as_bytes(),
+        ) {
+            Ok(audit) => {
+                if let Err(sig_err) = audit.verify_signature() {
+                    return Err(format!("Sandbox audit Ed25519 verification failed: {}", sig_err));
+                }
+                let output_str = if audit.output.is_empty() {
+                    serde_json::json!({
+                        "status": if audit.status_code == 0 { "success" } else { "nonzero" },
+                        "status_code": audit.status_code,
+                        "tier": "fast-wasm",
+                        "tool": envelope.tool_name,
+                        "fuel_consumed": audit.fuel_consumed,
+                        "memory_peak_bytes": audit.memory_peak_bytes,
+                        "audit_digest_blake3": blake3_hex(&audit.audit_digest_blake3),
+                        "ed25519_sig_hex": hex_encode(&audit.ed25519_signature),
+                    })
+                    .to_string()
+                } else {
+                    String::from_utf8_lossy(&audit.output).to_string()
+                };
+                Ok(ToolExecutionVerdict {
+                    call_id: envelope.call_id.clone(),
+                    success: !audit.trapped && audit.status_code == 0,
+                    output_payload_json: output_str,
+                    exit_code: audit.status_code,
+                    execution_time_ns: start.elapsed().as_nanos() as u64,
+                    fuel_consumed: audit.fuel_consumed,
+                    tier_used: ExecutionTier::FastWasm,
+                    violation: None,
+                })
+            }
+            Err(abi_err) => {
+                let msg = format!("{:?}", abi_err);
+                let violation = CapabilityViolation {
+                    violation_id: format!("viol_wasm_{}", envelope.call_id),
+                    caller_id: envelope.agent_id.clone(),
+                    attempted_capability: "wasm_exec".to_string(),
+                    target_resource: envelope.tool_name.clone(),
+                    severity: ViolationSeverity::High,
+                    timestamp_ns: SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u64)
+                        .unwrap_or(0),
+                    message: msg.clone(),
+                };
+                Ok(ToolExecutionVerdict {
+                    call_id: envelope.call_id.clone(),
+                    success: false,
+                    output_payload_json: serde_json::json!({ "error": msg }).to_string(),
+                    exit_code: -1,
+                    execution_time_ns: start.elapsed().as_nanos() as u64,
+                    fuel_consumed: 0,
+                    tier_used: ExecutionTier::FastWasm,
+                    violation: Some(violation),
+                })
+            }
+        }
+    }
+
+    fn execute_heavy_microvm(
+        &self,
+        _envelope: &ToolInvocationEnvelope,
+    ) -> Result<ToolExecutionVerdict, String> {
+        Err("HeavyMicrovm executor is not attached to MultiTenantWasmArbiterBackend".to_string())
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{:02x}", b));
+    }
+    out
+}
+
+fn blake3_hex(bytes: &[u8; 32]) -> String {
+    hex_encode(bytes)
+}
+
 /// Workload routing arbiter dynamically arbitrating FastWasm vs HeavyMicrovm
 pub struct DualSandboxArbiter {
     verifier: Arc<CapabilityVerifier>,
     audit_sink: Arc<SecurityAuditSink>,
+    executor: Option<Arc<dyn SandboxBackendExecutor>>,
 }
 
 impl DualSandboxArbiter {
     pub fn new(secret: &[u8]) -> Self {
         let verifier = Arc::new(CapabilityVerifier::new(secret));
         let audit_sink = Arc::new(SecurityAuditSink::new());
-        Self { verifier, audit_sink }
+        Self { verifier, audit_sink, executor: None }
+    }
+
+    /// Construct an arbiter backed by a real execution runtime (`FastWasm` / `HeavyMicrovm`).
+    pub fn with_executor(secret: &[u8], executor: Arc<dyn SandboxBackendExecutor>) -> Self {
+        let verifier = Arc::new(CapabilityVerifier::new(secret));
+        let audit_sink = Arc::new(SecurityAuditSink::new());
+        Self { verifier, audit_sink, executor: Some(executor) }
+    }
+
+    /// Execute a real WASM/WAT payload under strict token verification and tier routing.
+    pub fn execute_wasm_sandboxed(
+        &self,
+        envelope: &ToolInvocationEnvelope,
+        wasm_or_wat: &[u8],
+        entrypoint: &str,
+    ) -> ToolExecutionVerdict {
+        let start = Instant::now();
+        if let Err(msg) = self.verifier.verify_token(&envelope.token) {
+            let violation = CapabilityViolation {
+                violation_id: format!("viol_auth_{}", envelope.call_id),
+                caller_id: envelope.agent_id.clone(),
+                attempted_capability: "token_auth".to_string(),
+                target_resource: envelope.tool_name.clone(),
+                severity: ViolationSeverity::Critical,
+                timestamp_ns: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0),
+                message: msg,
+            };
+            let _ = self.audit_sink.record(
+                &envelope.agent_id,
+                "execute_wasm_sandboxed",
+                "REJECTED_TOKEN_INVALID",
+                1.0,
+            );
+            return ToolExecutionVerdict {
+                call_id: envelope.call_id.clone(),
+                success: false,
+                output_payload_json: serde_json::json!({ "error": "Capability token verification failed" }).to_string(),
+                exit_code: -1,
+                execution_time_ns: start.elapsed().as_nanos() as u64,
+                fuel_consumed: 0,
+                tier_used: ExecutionTier::FastWasm,
+                violation: Some(violation),
+            };
+        }
+
+        let tier = self.route_workload(envelope);
+        let Some(ref executor) = self.executor else {
+            let _ = self.audit_sink.record(
+                &envelope.agent_id,
+                "execute_wasm_sandboxed",
+                "REJECTED_NO_EXECUTOR",
+                0.8,
+            );
+            return ToolExecutionVerdict {
+                call_id: envelope.call_id.clone(),
+                success: false,
+                output_payload_json: serde_json::json!({ "error": "No SandboxBackendExecutor attached" }).to_string(),
+                exit_code: -1,
+                execution_time_ns: start.elapsed().as_nanos() as u64,
+                fuel_consumed: 0,
+                tier_used: tier,
+                violation: None,
+            };
+        };
+
+        let result = match tier {
+            ExecutionTier::FastWasm => executor.execute_fast_wasm(envelope, wasm_or_wat, entrypoint),
+            ExecutionTier::HeavyMicrovm => executor.execute_heavy_microvm(envelope),
+        };
+
+        match result {
+            Ok(verdict) => {
+                let tag = if verdict.success {
+                    format!("SUCCESS_{}", tier)
+                } else {
+                    format!("FAILED_{}", tier)
+                };
+                let risk = if verdict.success { 0.0 } else { 0.6 };
+                let _ = self.audit_sink.record(&envelope.agent_id, "execute_wasm_sandboxed", &tag, risk);
+                verdict
+            }
+            Err(err) => {
+                let _ = self.audit_sink.record(
+                    &envelope.agent_id,
+                    "execute_wasm_sandboxed",
+                    "BACKEND_ERROR",
+                    0.8,
+                );
+                ToolExecutionVerdict {
+                    call_id: envelope.call_id.clone(),
+                    success: false,
+                    output_payload_json: serde_json::json!({ "error": err }).to_string(),
+                    exit_code: -1,
+                    execution_time_ns: start.elapsed().as_nanos() as u64,
+                    fuel_consumed: 0,
+                    tier_used: tier,
+                    violation: None,
+                }
+            }
+        }
     }
 
     pub fn verifier(&self) -> &Arc<CapabilityVerifier> {
@@ -962,6 +1278,7 @@ pub struct AuditEvent {
 pub struct SecurityAuditSink {
     ledger: RwLock<Vec<AuditEvent>>,
     seq: AtomicU64,
+    durable_log_path: RwLock<Option<PathBuf>>,
 }
 
 impl SecurityAuditSink {
@@ -969,6 +1286,23 @@ impl SecurityAuditSink {
         Self {
             ledger: RwLock::new(Vec::new()),
             seq: AtomicU64::new(1),
+            durable_log_path: RwLock::new(None),
+        }
+    }
+
+    /// Construct an audit sink that mirrors every recorded event to a durable JSONL file.
+    pub fn with_jsonl_path(path: PathBuf) -> Self {
+        Self {
+            ledger: RwLock::new(Vec::new()),
+            seq: AtomicU64::new(1),
+            durable_log_path: RwLock::new(Some(path)),
+        }
+    }
+
+    /// Attach or replace the durable JSONL append path at runtime.
+    pub fn set_durable_log_path(&self, path: PathBuf) {
+        if let Ok(mut guard) = self.durable_log_path.write() {
+            *guard = Some(path);
         }
     }
 
@@ -1006,6 +1340,23 @@ impl SecurityAuditSink {
             entry_digest,
         };
 
+        if let Ok(path_guard) = self.durable_log_path.read() {
+            if let Some(ref log_path) = *path_guard {
+                if let Some(parent) = log_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Ok(line) = serde_json::to_string(&event) {
+                    if let Ok(mut file) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(log_path)
+                    {
+                        let _ = writeln!(file, "{}", line);
+                    }
+                }
+            }
+        }
+
         lock.push(event.clone());
         Ok(event)
     }
@@ -1017,8 +1368,8 @@ impl SecurityAuditSink {
         }
 
         let mut prev = "GENESIS_HGB_DUAL_SANDBOX";
-        for (idx, event) in events.iter().enumerate() {
-            if idx > 0 && event.prev_entry_digest != prev {
+        for event in events {
+            if event.prev_entry_digest != prev {
                 return Err(format!("Broken ledger link at sequence {}", event.sequence_number));
             }
 
@@ -1190,5 +1541,193 @@ mod tests {
         let events = arbiter.audit_sink().events();
         assert!(events.len() >= 4);
         assert!(arbiter.audit_sink().verify_ledger_chain(&events).unwrap());
+    }
+
+    #[test]
+    fn test_ephemeral_sandbox_keys_and_constant_time_token_sig() {
+        let cap_a = Arc::new(crate::dynamic_capability_manager::DynamicCapabilityManager::new());
+        let cap_b = Arc::new(crate::dynamic_capability_manager::DynamicCapabilityManager::new());
+        let s1 = MultiTenantComponentSandbox::new(cap_a).expect("sandbox 1");
+        let s2 = MultiTenantComponentSandbox::new(cap_b).expect("sandbox 2");
+        assert_ne!(s1.verifying_key_bytes(), s2.verifying_key_bytes());
+
+        let env = signed_envelope(b"correct-secret", vec![], vec![], false, vec![], false);
+        assert!(env.token.verify_signature(b"correct-secret"));
+        assert!(!env.token.verify_signature(b"wrong-secret"));
+    }
+
+    #[test]
+    fn test_dual_sandbox_arbiter_executes_real_wasm_and_rejects_bad_token() {
+        let secret = b"hgb-real-wasm-arbiter-secret";
+        let cap_mgr = Arc::new(crate::dynamic_capability_manager::DynamicCapabilityManager::new());
+        let sandbox = Arc::new(MultiTenantComponentSandbox::new(cap_mgr).expect("sandbox"));
+        let backend = Arc::new(MultiTenantWasmArbiterBackend::new(sandbox));
+        let arbiter = DualSandboxArbiter::with_executor(secret, backend);
+
+        let wat = br#"(module (func (export "run") (result i32) i32.const 0))"#;
+        let ok_env = signed_envelope(secret, vec![], vec![], false, vec![], false);
+        let verdict = arbiter.execute_wasm_sandboxed(&ok_env, wat, "run");
+        assert!(verdict.success, "expected success, got: {}", verdict.output_payload_json);
+        assert_eq!(verdict.exit_code, 0);
+        assert_eq!(verdict.tier_used, ExecutionTier::FastWasm);
+        assert!(verdict.fuel_consumed > 0);
+        assert!(verdict.output_payload_json.contains("ed25519_sig_hex"));
+
+        // Non-zero guest return code preserves exit_code=42 and signed audit metadata.
+        let wat_42 = br#"(module (func (export "run") (result i32) i32.const 42))"#;
+        let v42 = arbiter.execute_wasm_sandboxed(&ok_env, wat_42, "run");
+        assert!(!v42.success);
+        assert_eq!(v42.exit_code, 42);
+        assert!(v42.output_payload_json.contains("ed25519_sig_hex"));
+
+        // Invalid signature must fail closed before execution.
+        let mut bad_env = ok_env.clone();
+        bad_env.token.issuer_signature = "0".repeat(64);
+        let bad_verdict = arbiter.execute_wasm_sandboxed(&bad_env, wat, "run");
+        assert!(!bad_verdict.success);
+        assert!(bad_verdict.violation.is_some());
+        assert_eq!(bad_verdict.fuel_consumed, 0);
+
+        // Infinite loop must trap on fuel exhaustion.
+        let loop_wat = br#"(module (func (export "run") (result i32) (loop br 0) i32.const 0))"#;
+        let mut low_fuel = signed_envelope(secret, vec![], vec![], false, vec![], false);
+        low_fuel.token.compute.instruction_fuel_quota = 50_000;
+        low_fuel.token.sign(secret);
+        let trap_verdict = arbiter.execute_wasm_sandboxed(&low_fuel, loop_wat, "run");
+        assert!(!trap_verdict.success);
+        assert!(trap_verdict.violation.is_some());
+    }
+
+    #[test]
+    fn test_security_audit_sink_durable_jsonl_chain() {
+        let log_path = std::env::temp_dir().join(format!(
+            "hgb_audit_sink_test_{}.jsonl",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sink = SecurityAuditSink::with_jsonl_path(log_path.clone());
+        sink.record("agent_a", "op_1", "ALLOW", 0.0).unwrap();
+        sink.record("agent_a", "op_2", "DENY", 0.9).unwrap();
+
+        let content = std::fs::read_to_string(&log_path).expect("read jsonl");
+        let parsed: Vec<AuditEvent> = content
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("parse audit line"))
+            .collect();
+        assert_eq!(parsed.len(), 2);
+        assert!(sink.verify_ledger_chain(&parsed).unwrap());
+        let _ = std::fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn test_extreme_token_multifield_forgery_and_verifier_gauntlet() {
+        let secret = b"hgb-extreme-v2-signing-secret";
+        let env = signed_envelope(
+            secret,
+            vec!["a".to_string(), "bc".to_string()],
+            vec!["/".to_string()],
+            false,
+            vec![],
+            false,
+        );
+        let base = env.token;
+        assert!(base.verify_signature(secret));
+
+        // 13 independent field-tampering mutations without re-signing must ALL fail verification.
+        let mut m1 = base.clone();
+        m1.network.allow_egress = true;
+        assert!(!m1.verify_signature(secret), "allow_egress forgery");
+
+        let mut m2 = base.clone();
+        m2.network.allow_ingress = true;
+        assert!(!m2.verify_signature(secret), "allow_ingress forgery");
+
+        let mut m3 = base.clone();
+        m3.network.allowed_hosts.push("evil.com".to_string());
+        assert!(!m3.verify_signature(secret), "allowed_hosts forgery");
+
+        let mut m4 = base.clone();
+        m4.network.allowed_cidrs.push(IpCidrRule {
+            cidr: "0.0.0.0/0".to_string(),
+            port_min: 1,
+            port_max: 65535,
+            allow_dns: true,
+        });
+        assert!(!m4.verify_signature(secret), "allowed_cidrs forgery");
+
+        let mut m5 = base.clone();
+        m5.network.max_bandwidth_kbps = 9999;
+        assert!(!m5.verify_signature(secret), "max_bandwidth_kbps forgery");
+
+        let mut m6 = base.clone();
+        m6.process.allow_process_spawn = true;
+        assert!(!m6.verify_signature(secret), "allow_process_spawn forgery");
+
+        let mut m7 = base.clone();
+        m7.process.allow_elevated_privileges = true;
+        assert!(!m7.verify_signature(secret), "allow_elevated_privileges forgery");
+
+        let mut m8 = base.clone();
+        m8.process.allowed_binary_hashes.push("deadbeef".to_string());
+        assert!(!m8.verify_signature(secret), "allowed_binary_hashes forgery");
+
+        let mut m9 = base.clone();
+        m9.compute.timeout_sla_microseconds += 1;
+        assert!(!m9.verify_signature(secret), "timeout_sla_microseconds forgery");
+
+        let mut m10 = base.clone();
+        m10.compute.vcpu_quota = 64;
+        assert!(!m10.verify_signature(secret), "vcpu_quota forgery");
+
+        let mut m11 = base.clone();
+        m11.compute.allow_simd_vectors = !base.compute.allow_simd_vectors;
+        assert!(!m11.verify_signature(secret), "allow_simd_vectors forgery");
+
+        let mut m12 = base.clone();
+        m12.fs_write_caps.delete_allowed = true;
+        assert!(!m12.verify_signature(secret), "delete_allowed forgery");
+
+        let mut m13 = base.clone();
+        m13.read_roots = vec!["ab".to_string(), "c".to_string()];
+        assert!(!m13.verify_signature(secret), "delimiter boundary shift forgery");
+
+        // Post-normalization OS path denylist must hold even when "/" is in write_roots.
+        let verifier = CapabilityVerifier::new(secret);
+        for bad_path in ["/tmp/../etc/passwd", "/tmp/../boot/vmlinuz", "/tmp/../proc/self/mem"] {
+            assert!(
+                verifier.check_fs_write(&base, bad_path).is_err(),
+                "must reject traversal to {}",
+                bad_path
+            );
+        }
+
+        // check_process_exec must fail closed on empty list and wildcard "*".
+        let mut proc_empty = base.clone();
+        proc_empty.process.allow_process_spawn = true;
+        proc_empty.process.allowed_binary_hashes.clear();
+        proc_empty.sign(secret);
+        assert!(verifier.check_process_exec(&proc_empty, "/bin/sh", "abc").is_err());
+
+        let mut proc_wild = proc_empty.clone();
+        proc_wild.process.allowed_binary_hashes = vec!["*".to_string()];
+        proc_wild.sign(secret);
+        assert!(verifier.check_process_exec(&proc_wild, "/bin/sh", "abc").is_err());
+
+        // SecurityAuditSink chain must detect head truncation, tail tamper, and interior tamper.
+        let sink = SecurityAuditSink::new();
+        sink.record("a", "op1", "ALLOW", 0.0).unwrap();
+        sink.record("a", "op2", "ALLOW", 0.1).unwrap();
+        sink.record("a", "op3", "DENY", 0.9).unwrap();
+        let events = sink.events();
+        assert!(sink.verify_ledger_chain(&events).unwrap());
+        assert!(sink.verify_ledger_chain(&events[1..]).is_err(), "head truncation must fail");
+        let mut interior = events.clone();
+        interior[1].decision = "TAMPERED".to_string();
+        assert!(sink.verify_ledger_chain(&interior).is_err(), "interior tamper must fail");
+        let mut tail = events.clone();
+        tail[2].entry_digest = "f".repeat(64);
+        assert!(sink.verify_ledger_chain(&tail).is_err(), "tail tamper must fail");
     }
 }

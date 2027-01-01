@@ -143,7 +143,18 @@ impl GeminiProvider {
             "gemini-1.5-flash" => std::borrow::Cow::Borrowed("gemini-1.5-flash"),
             _ => {
                 if raw.starts_with("gemini-") || raw.starts_with("models/gemini-") {
-                    std::borrow::Cow::Borrowed(raw)
+                    let stripped = raw.strip_prefix("models/").unwrap_or(raw);
+                    let valid = !stripped.is_empty()
+                        && stripped.len() <= 64
+                        && !stripped.contains("..")
+                        && stripped
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-');
+                    if valid {
+                        std::borrow::Cow::Borrowed(stripped)
+                    } else {
+                        std::borrow::Cow::Borrowed("gemini-2.5-flash")
+                    }
                 } else {
                     std::borrow::Cow::Borrowed("gemini-2.5-flash")
                 }
@@ -172,8 +183,55 @@ struct ContentMessage {
 }
 
 #[derive(Serialize)]
+struct GeminiSystemInstruction {
+    parts: Vec<ContentPart>,
+}
+
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct GeminiGenerationConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_mime_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_schema: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_output_tokens: Option<u32>,
+}
+
+#[derive(Serialize)]
 struct StandardGeminiPayload {
     contents: Vec<ContentMessage>,
+    #[serde(rename = "systemInstruction", skip_serializing_if = "Option::is_none")]
+    system_instruction: Option<GeminiSystemInstruction>,
+    #[serde(rename = "generationConfig", skip_serializing_if = "Option::is_none")]
+    generation_config: Option<GeminiGenerationConfig>,
+    #[serde(rename = "cachedContent", skip_serializing_if = "Option::is_none")]
+    cached_content: Option<String>,
+}
+
+impl StandardGeminiPayload {
+    fn from_contents(contents: Vec<ContentMessage>) -> Self {
+        Self {
+            contents,
+            system_instruction: None,
+            generation_config: None,
+            cached_content: None,
+        }
+    }
+}
+
+/// Request envelope for deterministic structured-JSON Gemini control-loop calls.
+#[derive(Debug, Clone)]
+pub struct GeminiStructuredRequest {
+    pub prompt: String,
+    pub system_instruction: Option<String>,
+    pub response_schema: serde_json::Value,
+    pub model: Option<String>,
+    pub temperature: Option<f32>,
+    pub cached_content: Option<String>,
+    pub max_output_tokens: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -327,7 +385,7 @@ impl GeminiProvider {
                     "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
                     model_name
                 );
-                let payload = StandardGeminiPayload { contents };
+                let payload = StandardGeminiPayload::from_contents(contents);
                 let body = serde_json::to_string(&payload)
                     .map_err(|e| HgbError::Serialization(e.to_string()))?;
                 (u, body)
@@ -344,7 +402,7 @@ impl GeminiProvider {
                 let payload = CloudCodeGeminiPayload {
                     project: "",
                     model: model_name,
-                    request: StandardGeminiPayload { contents },
+                    request: StandardGeminiPayload::from_contents(contents),
                 };
                 let body = serde_json::to_string(&payload)
                     .map_err(|e| HgbError::Serialization(e.to_string()))?;
@@ -380,6 +438,148 @@ impl GeminiProvider {
         }
 
         Err(HgbError::Execution("No output content returned by Gemini".to_string()))
+    }
+
+    /// Execute a schema-constrained JSON reasoning call (used by the Opencode <-> Hagibis FSM).
+    /// Supports both AI Studio API Key (`v1beta`, including `cachedContent`) and Google OAuth
+    /// Cloud Code (`v1internal`, pinning `systemInstruction` instead of `cachedContent`).
+    pub async fn complete_structured_json(&self, req: &GeminiStructuredRequest) -> Result<String> {
+        let sanitized = Self::sanitize_model(req.model.as_deref());
+        let primary = self.effective_model_for_auth(&sanitized);
+        match self.complete_structured_single(req, &primary).await {
+            Ok(res) => Ok(res),
+            Err(primary_err) => {
+                let err_msg = primary_err.to_string();
+                if Self::should_retry_with_fallback(&err_msg) {
+                    let mut last_err = primary_err;
+                    for &fallback in self.fallback_models() {
+                        if fallback == primary {
+                            continue;
+                        }
+                        match self.complete_structured_single(req, fallback).await {
+                            Ok(res) => return Ok(res),
+                            Err(err) => last_err = err,
+                        }
+                    }
+                    Err(last_err)
+                } else {
+                    Err(primary_err)
+                }
+            }
+        }
+    }
+
+    fn strip_json_markdown_fences(raw: &str) -> &str {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("```json") {
+            rest.trim_start().strip_suffix("```").unwrap_or(rest).trim()
+        } else if let Some(rest) = trimmed.strip_prefix("```") {
+            rest.trim_start().strip_suffix("```").unwrap_or(rest).trim()
+        } else {
+            trimmed
+        }
+    }
+
+    async fn complete_structured_single(
+        &self,
+        req: &GeminiStructuredRequest,
+        model_name: &str,
+    ) -> Result<String> {
+        let contents = vec![ContentMessage {
+            role: "user".to_string(),
+            parts: vec![ContentPart::Text {
+                text: req.prompt.clone(),
+            }],
+        }];
+        let system_instruction = req.system_instruction.as_ref().map(|sys| GeminiSystemInstruction {
+            parts: vec![ContentPart::Text { text: sys.clone() }],
+        });
+        let generation_config = Some(GeminiGenerationConfig {
+            temperature: req.temperature.or(Some(0.0)),
+            response_mime_type: Some("application/json".to_string()),
+            response_schema: Some(req.response_schema.clone()),
+            max_output_tokens: req.max_output_tokens,
+        });
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+
+        let (url, body_json) = match &self.auth {
+            GeminiAuth::ApiKey(key) => {
+                let hv = HeaderValue::from_str(key).map_err(|e| {
+                    HgbError::Authentication(format!("Invalid Gemini API key header: {e}"))
+                })?;
+                headers.insert("x-goog-api-key", hv);
+                let u = format!(
+                    "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
+                    model_name
+                );
+                let payload = StandardGeminiPayload {
+                    contents,
+                    system_instruction,
+                    generation_config,
+                    cached_content: req.cached_content.clone(),
+                };
+                let body = serde_json::to_string(&payload)
+                    .map_err(|e| HgbError::Serialization(e.to_string()))?;
+                (u, body)
+            }
+            GeminiAuth::OAuth(mgr) => {
+                let mut mgr_clone = mgr.clone();
+                let access_token = mgr_clone.get_valid_access_token().await?;
+                let auth_header = HeaderValue::from_str(&format!("Bearer {}", access_token))
+                    .map_err(|e| HgbError::Authentication(format!("Invalid auth header: {e}")))?;
+                headers.insert(AUTHORIZATION, auth_header);
+                headers.insert(USER_AGENT, HeaderValue::from_static("antigravity/2.0.0"));
+
+                let u = "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent".to_string();
+                let payload = CloudCodeGeminiPayload {
+                    project: "",
+                    model: model_name,
+                    request: StandardGeminiPayload {
+                        contents,
+                        system_instruction,
+                        generation_config,
+                        // Explicit cachedContents endpoint is unavailable on v1internal.
+                        cached_content: None,
+                    },
+                };
+                let body = serde_json::to_string(&payload)
+                    .map_err(|e| HgbError::Serialization(e.to_string()))?;
+                (u, body)
+            }
+        };
+
+        let response = self
+            .client
+            .post(&url)
+            .headers(headers)
+            .body(body_json)
+            .send()
+            .await
+            .map_err(|e| HgbError::Network(format!("Failed to connect to Gemini API: {e}")))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let err_text = response.text().await.unwrap_or_default();
+            return Err(HgbError::Network(format!(
+                "Gemini API returned HTTP {}: {}",
+                status, err_text
+            )));
+        }
+
+        let resp_json: GeminiOuterResponse = response
+            .json()
+            .await
+            .map_err(|e| HgbError::Serialization(format!("Failed to parse Gemini response: {e}")))?;
+
+        let raw = Self::extract_response_text(resp_json)
+            .ok_or_else(|| HgbError::Execution("No output content returned by Gemini".to_string()))?;
+        let cleaned = Self::strip_json_markdown_fences(&raw);
+        let _: serde_json::Value = serde_json::from_str(cleaned).map_err(|e| {
+            HgbError::Serialization(format!("Gemini structured output was not valid JSON: {e}"))
+        })?;
+        Ok(cleaned.to_string())
     }
 
     /// Fire-and-forget DNS/TLS/HTTP2 warm-up and OAuth token refresh for Gemini endpoints.
@@ -503,7 +703,7 @@ impl GeminiProvider {
                     "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse",
                     model_name
                 );
-                let payload = StandardGeminiPayload { contents };
+                let payload = StandardGeminiPayload::from_contents(contents);
                 let body = serde_json::to_string(&payload)
                     .map_err(|e| (HgbError::Serialization(e.to_string()), false))?;
                 (u, body)
@@ -523,7 +723,7 @@ impl GeminiProvider {
                 let payload = CloudCodeGeminiPayload {
                     project: "",
                     model: model_name,
-                    request: StandardGeminiPayload { contents },
+                    request: StandardGeminiPayload::from_contents(contents),
                 };
                 let body = serde_json::to_string(&payload)
                     .map_err(|e| (HgbError::Serialization(e.to_string()), false))?;
@@ -667,7 +867,7 @@ impl GeminiProvider {
                     "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
                     model_name
                 );
-                let payload = StandardGeminiPayload { contents };
+                let payload = StandardGeminiPayload::from_contents(contents);
                 let body = serde_json::to_string(&payload)
                     .map_err(|e| HgbError::Serialization(e.to_string()))?;
                 (u, body)
@@ -684,7 +884,7 @@ impl GeminiProvider {
                 let payload = CloudCodeGeminiPayload {
                     project: "",
                     model: model_name,
-                    request: StandardGeminiPayload { contents },
+                    request: StandardGeminiPayload::from_contents(contents),
                 };
                 let body = serde_json::to_string(&payload)
                     .map_err(|e| HgbError::Serialization(e.to_string()))?;
@@ -781,5 +981,74 @@ mod tests {
 
         assert_eq!(GeminiProvider::parse_sse_gemini_chunk("data: [DONE]"), None);
         assert_eq!(GeminiProvider::parse_sse_gemini_chunk(": keepalive"), None);
+    }
+
+    #[test]
+    fn structured_payload_serializes_camel_case_and_omits_none() {
+        let plain = StandardGeminiPayload::from_contents(vec![ContentMessage {
+            role: "user".to_string(),
+            parts: vec![ContentPart::Text { text: "ping".to_string() }],
+        }]);
+        let plain_val = serde_json::to_value(&plain).unwrap();
+        assert!(plain_val.get("systemInstruction").is_none());
+        assert!(plain_val.get("generationConfig").is_none());
+        assert!(plain_val.get("cachedContent").is_none());
+
+        let rich = StandardGeminiPayload {
+            contents: vec![ContentMessage {
+                role: "user".to_string(),
+                parts: vec![ContentPart::Text { text: "fix".to_string() }],
+            }],
+            system_instruction: Some(GeminiSystemInstruction {
+                parts: vec![ContentPart::Text { text: "strict json".to_string() }],
+            }),
+            generation_config: Some(GeminiGenerationConfig {
+                temperature: Some(0.0),
+                response_mime_type: Some("application/json".to_string()),
+                response_schema: Some(serde_json::json!({"type": "OBJECT"})),
+                max_output_tokens: Some(1024),
+            }),
+            cached_content: Some("cachedContents/abc123".to_string()),
+        };
+        let rich_val = serde_json::to_value(&rich).unwrap();
+        assert_eq!(rich_val["systemInstruction"]["parts"][0]["text"], "strict json");
+        assert_eq!(rich_val["generationConfig"]["responseMimeType"], "application/json");
+        assert_eq!(rich_val["generationConfig"]["responseSchema"]["type"], "OBJECT");
+        assert_eq!(rich_val["generationConfig"]["maxOutputTokens"], 1024);
+        assert_eq!(rich_val["cachedContent"], "cachedContents/abc123");
+    }
+
+    #[test]
+    fn strip_json_markdown_fences_extracts_clean_json() {
+        let fenced = "```json\n{\"action\":\"REWRITE_CODE\"}\n```";
+        assert_eq!(
+            GeminiProvider::strip_json_markdown_fences(fenced),
+            r#"{"action":"REWRITE_CODE"}"#
+        );
+        let plain = r#"  {"action":"ABORT_ROLLBACK"}  "#;
+        assert_eq!(
+            GeminiProvider::strip_json_markdown_fences(plain),
+            r#"{"action":"ABORT_ROLLBACK"}"#
+        );
+    }
+
+    #[test]
+    fn sanitize_model_blocks_path_traversal_and_query_injection() {
+        assert_eq!(
+            GeminiProvider::sanitize_model(Some("gemini-2.5-pro")).as_ref(),
+            "gemini-2.5-pro"
+        );
+        assert_eq!(
+            GeminiProvider::sanitize_model(Some("models/gemini-2.5-pro")).as_ref(),
+            "gemini-2.5-pro"
+        );
+        assert_eq!(
+            GeminiProvider::sanitize_model(Some("gemini-../../files?key=leak")).as_ref(),
+            "gemini-2.5-flash"
+        );
+        assert_eq!(
+            GeminiProvider::sanitize_model(Some("models/gemini-foo#bar")).as_ref(),
+            "gemini-2.5-flash"
+        );
     }
 }

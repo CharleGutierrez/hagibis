@@ -1031,8 +1031,9 @@ mod tests {
             "trigger_purple_team_quarantine_and_healer"
         );
 
-        // 2. McpSseServer (:8083) POST /api/v1/alerts
+        // 2. McpSseServer (:8083) POST /api/v1/alerts (requires Bearer auth)
         let mcp_state = Arc::new(crate::mcp_sse_server::McpSseState::new(tmp.path(), 8083));
+        let mcp_token = mcp_state.auth_token.clone();
         let mcp_router = crate::mcp_sse_server::McpSseServer::create_router(mcp_state);
         let resp = mcp_router
             .oneshot(
@@ -1040,6 +1041,7 @@ mod tests {
                     .method("POST")
                     .uri("/api/v1/alerts")
                     .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {}", mcp_token))
                     .body(Body::from(r#"{"component":"healer","severity":"CRITICAL","reason":"smoke"}"#))
                     .unwrap(),
             )

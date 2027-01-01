@@ -1174,6 +1174,10 @@ impl FirecrackerHardwareRunner {
         cmd.env("TMPDIR", "/dev/shm");
         cmd.env("HGB_MICROVM_JAIL", "1");
         for (k, v) in &spec.env_vars {
+            let ku = k.to_ascii_uppercase();
+            if ku.starts_with("LD_") || ku == "BASH_ENV" || ku == "ENV" || ku == "SHELLOPTS" {
+                continue;
+            }
             cmd.env(k, v);
         }
 
@@ -1185,17 +1189,31 @@ impl FirecrackerHardwareRunner {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
-        // Apply Landlock LSM filesystem boundary in pre_exec hook
+        // Apply Landlock LSM + PR_SET_NO_NEW_PRIVS + POSIX setrlimit fallback in pre_exec hook
         let jail_dir_clone = jail_dir.clone();
+        let cpu_limit_secs = (spec.timeout_ms / 1000).clamp(1, 300);
         unsafe {
             cmd.pre_exec(move || {
+                // Always enforce no-new-privileges even if Landlock is unavailable.
+                let _ = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+                let cpu_lim = libc::rlimit {
+                    rlim_cur: cpu_limit_secs,
+                    rlim_max: cpu_limit_secs + 1,
+                };
+                let _ = libc::setrlimit(libc::RLIMIT_CPU, &cpu_lim);
+                let fsize_lim = libc::rlimit {
+                    rlim_cur: 64 * 1024 * 1024,
+                    rlim_max: 64 * 1024 * 1024,
+                };
+                let _ = libc::setrlimit(libc::RLIMIT_FSIZE, &fsize_lim);
                 let read_paths = [
                     Path::new("/bin"),
                     Path::new("/usr"),
                     Path::new("/lib"),
                     Path::new("/lib64"),
                 ];
-                let _ = LandlockSandbox::apply_strict_sandbox(&jail_dir_clone, &read_paths);
+                LandlockSandbox::apply_strict_sandbox(&jail_dir_clone, &read_paths)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
                 Ok(())
             });
         }
@@ -1271,9 +1289,11 @@ impl FirecrackerHardwareRunner {
         })
     }
 
-    /// Fast inline WASM execution with instruction fuel metering
-    async fn execute_wasm_inline(&self, code_or_wat: &str, _timeout_ms: u64) -> Result<ExecReport, String> {
+    /// Hardened inline WASM execution with memory page inspection (<=512 pages / 32 MiB),
+    /// `StoreLimits`, fuel metering, and epoch interruption watchdog.
+    async fn execute_wasm_inline(&self, code_or_wat: &str, timeout_ms: u64) -> Result<ExecReport, String> {
         let start = Instant::now();
+        let clamped_timeout_ms = timeout_ms.clamp(100, 30_000);
 
         let wasm_bytes = if code_or_wat.trim().starts_with("(module") || code_or_wat.trim().starts_with(";;") {
             wat::parse_str(code_or_wat).map_err(|e| format!("WAT compile error: {}", e))?
@@ -1283,40 +1303,101 @@ impl FirecrackerHardwareRunner {
             code_or_wat.as_bytes().to_vec()
         };
 
+        let limits = hgb_core::autonomous_wasm_plugin_healer::inspect_wasm_memory_limits(&wasm_bytes)
+            .map_err(|e| format!("WASM memory inspection rejected: {}", e))?;
+        let max_pages = hgb_core::autonomous_wasm_plugin_healer::MAX_PLUGIN_MEMORY_PAGES_32MB;
+        if limits.initial_pages > max_pages {
+            return Err(format!(
+                "WASM initial memory {} pages exceeds ceiling {} pages (32 MiB)",
+                limits.initial_pages, max_pages
+            ));
+        }
+        match limits.maximum_pages {
+            Some(m) if m <= max_pages => {}
+            Some(m) => {
+                return Err(format!(
+                    "WASM maximum memory {} pages exceeds ceiling {} pages (32 MiB)",
+                    m, max_pages
+                ));
+            }
+            None if code_or_wat.contains("(memory") || wasm_bytes.starts_with(b"\0asm") => {
+                // Reject unbounded memories if module actually declares a memory section.
+                if let Ok(module_check) = wasmtime::Module::new(&wasmtime::Engine::default(), &wasm_bytes) {
+                    let has_mem = module_check.exports().any(|e| matches!(e.ty(), wasmtime::ExternType::Memory(_)));
+                    if has_mem {
+                        return Err("WASM unbounded linear memory rejected".to_string());
+                    }
+                }
+            }
+            None => {}
+        }
+
         let mut config = wasmtime::Config::new();
         config.consume_fuel(true);
+        config.epoch_interruption(true);
+        config.wasm_memory64(false);
+        config.max_wasm_stack(512 * 1024);
 
         let engine = wasmtime::Engine::new(&config).map_err(|e| format!("Wasmtime init error: {}", e))?;
         let module = wasmtime::Module::new(&engine, &wasm_bytes).map_err(|e| format!("Wasm compile error: {}", e))?;
 
-        let mut store = wasmtime::Store::new(&engine, ());
-        let _ = store.set_fuel(5_000_000);
+        let store_limits = wasmtime::StoreLimitsBuilder::new()
+            .memory_size(32 * 1024 * 1024)
+            .instances(1)
+            .memories(1)
+            .tables(2)
+            .build();
+        let mut store = wasmtime::Store::new(&engine, store_limits);
+        store.limiter(|lim| lim);
+        let _ = store.set_fuel(10_000_000);
+        let tick_ms = 10u64;
+        let deadline_ticks = (clamped_timeout_ms / tick_ms).max(1);
+        store.set_epoch_deadline(deadline_ticks);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let engine_bg = engine.clone();
+        let watchdog = std::thread::spawn(move || {
+            for _ in 0..(deadline_ticks + 5) {
+                if done_bg.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(tick_ms));
+                engine_bg.increment_epoch();
+            }
+        });
 
         let linker = wasmtime::Linker::new(&engine);
-        let instance = linker.instantiate(&mut store, &module).map_err(|e| format!("Wasm instantiate error: {}", e))?;
-
-        let mut stdout = String::new();
-        let mut exit_code = 0;
-
-        if let Ok(func) = instance.get_typed_func::<(), i32>(&mut store, "main") {
-            match func.call(&mut store, ()) {
-                Ok(val) => stdout = format!("main() -> {}", val),
-                Err(e) => {
-                    exit_code = 1;
-                    stdout = format!("Trap: {}", e);
+        let instantiate_res = linker.instantiate(&mut store, &module);
+        let (stdout, exit_code, timed_out) = match instantiate_res {
+            Ok(instance) => {
+                if let Ok(func) = instance.get_typed_func::<(), i32>(&mut store, "main") {
+                    match func.call(&mut store, ()) {
+                        Ok(val) => (format!("main() -> {}", val), 0, false),
+                        Err(e) => {
+                            let s = e.to_string();
+                            let to = s.to_ascii_lowercase().contains("interrupt");
+                            (format!("Trap: {}", s), if to { 124 } else { 1 }, to)
+                        }
+                    }
+                } else if let Ok(func) = instance.get_typed_func::<(), i32>(&mut store, "run") {
+                    match func.call(&mut store, ()) {
+                        Ok(val) => (format!("run() -> {}", val), 0, false),
+                        Err(e) => {
+                            let s = e.to_string();
+                            let to = s.to_ascii_lowercase().contains("interrupt");
+                            (format!("Trap: {}", s), if to { 124 } else { 1 }, to)
+                        }
+                    }
+                } else {
+                    ("WASM module instantiated successfully".to_string(), 0, false)
                 }
             }
-        } else if let Ok(func) = instance.get_typed_func::<(), i32>(&mut store, "run") {
-            match func.call(&mut store, ()) {
-                Ok(val) => stdout = format!("run() -> {}", val),
-                Err(e) => {
-                    exit_code = 1;
-                    stdout = format!("Trap: {}", e);
-                }
-            }
-        } else {
-            stdout = "WASM module instantiated successfully".to_string();
-        }
+            Err(e) => (format!("Wasm instantiate error: {}", e), 1, false),
+        };
+
+        done.store(true, Ordering::Relaxed);
+        let _ = watchdog.join();
 
         let total_us = start.elapsed().as_micros() as u64;
 
@@ -1329,8 +1410,8 @@ impl FirecrackerHardwareRunner {
             duration_ms: total_us / 1000,
             duration_us: total_us,
             memory_consumed_mb: 8,
-            success: exit_code == 0,
-            timed_out: false,
+            success: exit_code == 0 && !timed_out,
+            timed_out,
         })
     }
 
@@ -1349,7 +1430,22 @@ impl FirecrackerHardwareRunner {
         }
         let pause_us = pause_start.elapsed().as_micros() as u64;
 
-        // 2. Stage module binary payload in /dev/shm/<vm_id>/modules/
+        // 2. Validate module_name strictly to prevent path traversal into host filesystem
+        if spec.module_name.is_empty()
+            || spec.module_name.len() > 64
+            || !spec
+                .module_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            if jail.socket_path.exists() {
+                let bridge = FirecrackerSocketBridge::new(&jail.socket_path);
+                let _ = bridge.resume_vm();
+            }
+            return Err(format!("Invalid hotplug module_name: '{}'", spec.module_name));
+        }
+
+        // 3. Stage module binary payload in /dev/shm/<vm_id>/modules/
         let mod_dir = jail.jail_dir.join("modules");
         let _ = fs::create_dir_all(&mod_dir);
         let mod_path = mod_dir.join(format!("{}.wasm", spec.module_name));
