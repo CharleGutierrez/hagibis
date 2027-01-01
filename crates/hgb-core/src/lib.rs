@@ -48,6 +48,7 @@ pub mod syntax_slicer;
 pub mod trace;
 pub mod traits;
 pub mod variant_race;
+pub mod blood_browser;
 pub mod web_browser;
 pub mod mcp;
 pub mod timeline;
@@ -502,6 +503,10 @@ pub use timeline::{TimelineDiff, TimelineInfo, TimelineManager, TimelineMergeRep
 pub use trace::{TraceEvent, TraceEventKind, TraceRingBuffer};
 pub use traits::{HgbProvider, HgbTool};
 pub use variant_race::{DesignArchetype, VariantCandidate, VariantRaceManifest, VariantRaceStatus};
+pub use blood_browser::{
+    BloodBrowserDriver, BloodBrowserRenderOutput, BloodBrowserStatus, BrowserBackendMode,
+    MockBloodBrowserDriver, SystemBloodBrowserDriver,
+};
 pub use web_browser::{WebBrowserEngine, WebPageContent, WebSearchResult};
 
 /// Persist active model selection across CLI, REPL, and TUI sessions

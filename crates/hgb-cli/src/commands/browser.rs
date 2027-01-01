@@ -7,6 +7,12 @@ use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use colored::Colorize;
+use hgb_core::blood_browser::{
+    validate_output_artifact_path_in_jail, BloodBrowserDriver, BrowserBackendMode,
+    SystemBloodBrowserDriver,
+};
+use hgb_core::path_jail::PathJail;
+use hgb_core::WebBrowserEngine;
 
 use crate::cli_types::BrowserSubcommand;
 
@@ -191,6 +197,9 @@ pub fn build_browser_status_report(sock_path: &Path) -> serde_json::Value {
     let native_host_installed = std_manifest.as_ref().is_some_and(|p| p.is_file());
     let snap_host_installed = snap_manifest.as_ref().is_some_and(|p| p.is_file());
 
+    let blood_status = SystemBloodBrowserDriver::new().detect();
+    let backend_mode = BrowserBackendMode::from_env();
+
     serde_json::json!({
         "ok": true,
         "connected": connected,
@@ -202,6 +211,28 @@ pub fn build_browser_status_report(sock_path: &Path) -> serde_json::Value {
         "extension_id": EXTENSION_ID,
         "pong_ts_ms": pong_ts_ms,
         "error": ping_error,
+        "browser_backend_mode": backend_mode.as_str(),
+        "blood_browser": blood_status,
+    })
+}
+
+pub fn build_blood_browser_status_report(driver: &dyn BloodBrowserDriver) -> serde_json::Value {
+    let status = driver.detect();
+    let mode = BrowserBackendMode::from_env();
+    let mcp_config = SystemBloodBrowserDriver::mcp_config_json(status.binary_path.as_deref());
+    let cdp_hint = SystemBloodBrowserDriver::cdp_serve_command_hint(status.binary_path.as_deref(), 9222);
+    serde_json::json!({
+        "ok": true,
+        "backend_mode": mode.as_str(),
+        "available": status.available,
+        "binary_path": status.binary_path,
+        "version": status.version,
+        "cdp_supported": status.cdp_supported,
+        "mcp_supported": status.mcp_supported,
+        "tls_warning": status.tls_warning,
+        "message": status.message,
+        "cdp_serve_hint": cdp_hint,
+        "mcp_config": mcp_config,
     })
 }
 
@@ -244,6 +275,18 @@ pub(crate) fn handle_browser_command(
                     report["snap_host_installed"]
                 );
                 println!("Socket: {}", report["socket_path"].as_str().unwrap_or("--"));
+                let bb_avail = report["blood_browser"]["available"].as_bool().unwrap_or(false);
+                let bb_ver = report["blood_browser"]["version"].as_str().unwrap_or("not installed");
+                println!(
+                    "Blood Browser: {} (mode={} | {})",
+                    if bb_avail {
+                        "AVAILABLE".green().bold()
+                    } else {
+                        "ABSENT (HTTP fallback)".yellow().bold()
+                    },
+                    report["browser_backend_mode"].as_str().unwrap_or("auto"),
+                    bb_ver
+                );
             }
             Ok(())
         }
@@ -327,6 +370,114 @@ pub(crate) fn handle_browser_command(
             }
             Ok(())
         }
+        BrowserSubcommand::BloodStatus { json } => {
+            let report = build_blood_browser_status_report(&SystemBloodBrowserDriver::new());
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let avail = report["available"].as_bool().unwrap_or(false);
+                println!("{}", "🩸 Blood Browser Headless Backend".cyan().bold());
+                println!(
+                    "  • Status:    {}",
+                    if avail {
+                        "AVAILABLE".green().bold()
+                    } else {
+                        "NOT INSTALLED (fallback: reqwest HTTP)".yellow().bold()
+                    }
+                );
+                println!("  • Mode:      {} (HGB_BROWSER_BACKEND)", report["backend_mode"].as_str().unwrap_or("auto"));
+                println!("  • Binary:    {}", report["binary_path"].as_str().unwrap_or("--"));
+                println!("  • Version:   {}", report["version"].as_str().unwrap_or("--"));
+                println!("  • CDP hint:  {}", report["cdp_serve_hint"].as_str().unwrap_or("--"));
+                println!("  • Notice:    {}", report["tls_warning"].as_str().unwrap_or("--").yellow());
+                println!(
+                    "  • MCP JSON:  {}",
+                    serde_json::to_string(&report["mcp_config"]).unwrap_or_default()
+                );
+            }
+            Ok(())
+        }
+        BrowserSubcommand::Fetch {
+            url,
+            backend,
+            max_tokens,
+            json,
+        } => {
+            let mode = BrowserBackendMode::parse(&backend)
+                .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+            let engine = WebBrowserEngine::new().with_backend_mode(mode);
+            let page = engine
+                .browse_url_sync(&url, max_tokens)
+                .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&page)?);
+            } else {
+                println!("# {}", page.title);
+                println!("URL: {} | status={} | tokens={}\n", page.url, page.status_code, page.token_count);
+                println!("{}", page.markdown);
+            }
+            Ok(())
+        }
+        BrowserSubcommand::Screenshot {
+            url,
+            out,
+            timeout_secs,
+            json,
+        } => {
+            let cwd = std::env::current_dir()?;
+            let jail = PathJail::new(&cwd)
+                .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+            let safe_out = validate_output_artifact_path_in_jail(&jail, &out, "png")
+                .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+            let driver = SystemBloodBrowserDriver::new();
+            let saved = driver
+                .screenshot_url(&url, &safe_out, Duration::from_secs(timeout_secs))
+                .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "url": url,
+                        "output_path": saved.display().to_string(),
+                        "backend": "blood-browser",
+                    }))?
+                );
+            } else {
+                println!("{} Screenshot saved to {}", "✔".green().bold(), saved.display());
+            }
+            Ok(())
+        }
+        BrowserSubcommand::Pdf {
+            url,
+            out,
+            timeout_secs,
+            json,
+        } => {
+            let cwd = std::env::current_dir()?;
+            let jail = PathJail::new(&cwd)
+                .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+            let safe_out = validate_output_artifact_path_in_jail(&jail, &out, "pdf")
+                .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+            let driver = SystemBloodBrowserDriver::new();
+            let saved = driver
+                .pdf_url(&url, &safe_out, Duration::from_secs(timeout_secs))
+                .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "url": url,
+                        "output_path": saved.display().to_string(),
+                        "backend": "blood-browser",
+                    }))?
+                );
+            } else {
+                println!("{} PDF saved to {}", "✔".green().bold(), saved.display());
+            }
+            Ok(())
+        }
     }
 }
 
@@ -397,5 +548,43 @@ mod tests {
 
         let _ = handle.join();
         let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_cli_parse_blood_browser_subcommands_and_status_json() {
+        use clap::Parser;
+        use crate::cli_types::{Cli, Commands};
+
+        let parse_on_big_stack = |args: Vec<&'static str>| {
+            std::thread::Builder::new()
+                .stack_size(32 * 1024 * 1024)
+                .spawn(move || Cli::try_parse_from(args))
+                .expect("spawn parser thread")
+                .join()
+                .expect("join parser thread")
+        };
+
+        let c_status = parse_on_big_stack(vec!["hgb", "browser", "blood-status", "--json"]).expect("blood-status");
+        assert!(matches!(c_status.command, Some(Commands::Browser { action: BrowserSubcommand::BloodStatus { json: true } })));
+
+        let c_fetch = parse_on_big_stack(vec!["hgb", "browser", "fetch", "https://example.com", "--backend", "auto", "--max-tokens", "800", "--json"]).expect("fetch");
+        assert!(matches!(c_fetch.command, Some(Commands::Browser { action: BrowserSubcommand::Fetch { max_tokens: 800, json: true, .. } })));
+
+        let c_shot = parse_on_big_stack(vec!["hgb", "browser", "screenshot", "https://example.com", "out.png", "--json"]).expect("screenshot");
+        assert!(matches!(c_shot.command, Some(Commands::Browser { action: BrowserSubcommand::Screenshot { json: true, .. } })));
+
+        let c_pdf = parse_on_big_stack(vec!["hgb", "browser", "pdf", "https://example.com", "out.pdf"]).expect("pdf");
+        assert!(matches!(c_pdf.command, Some(Commands::Browser { action: BrowserSubcommand::Pdf { .. } })));
+
+        // Existing subcommands remain backwards-compatible
+        let c_legacy = parse_on_big_stack(vec!["hgb", "browser", "status", "--json"]).expect("legacy status");
+        assert!(matches!(c_legacy.command, Some(Commands::Browser { action: BrowserSubcommand::Status { json: true } })));
+
+        let mock = hgb_core::MockBloodBrowserDriver::unavailable();
+        let rep = build_blood_browser_status_report(&mock);
+        assert_eq!(rep["ok"], true);
+        assert_eq!(rep["available"], false);
+        assert!(rep["tls_warning"].as_str().unwrap_or("").contains("pre-alpha"));
+        assert_eq!(rep["mcp_config"]["mcpServers"]["blood-browser"]["args"][0], "mcp");
     }
 }

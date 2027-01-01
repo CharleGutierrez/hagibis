@@ -92,6 +92,39 @@ pub enum BrowserSubcommand {
         #[arg(value_parser = ["start", "stop", "restart", "status"])]
         action: String,
     },
+    /// Show optional Blood Browser headless backend detection, capabilities, TLS notice, and MCP config
+    BloodStatus {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fetch a public URL as token-budgeted Markdown using auto-detected Blood Browser or HTTP fallback
+    Fetch {
+        url: String,
+        #[arg(long, default_value = "auto")]
+        backend: String,
+        #[arg(long, default_value_t = 1500)]
+        max_tokens: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Capture a PNG screenshot via optional Blood Browser (PathJail-contained output)
+    Screenshot {
+        url: String,
+        out: PathBuf,
+        #[arg(long, default_value_t = 12)]
+        timeout_secs: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export a PDF via optional Blood Browser (PathJail-contained output)
+    Pdf {
+        url: String,
+        out: PathBuf,
+        #[arg(long, default_value_t = 12)]
+        timeout_secs: u64,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone)]
