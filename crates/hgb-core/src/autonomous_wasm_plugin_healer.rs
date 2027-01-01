@@ -1685,84 +1685,138 @@ pub fn inspect_wasm_memory_limits(wasm_bytes: &[u8]) -> Result<WasmMemoryLimits>
     let mut initial_pages = 1u32;
     let mut maximum_pages: Option<u32> = None;
     let mut found_memory = false;
+    let mut all_bounded = true;
+    let mut observed_min_max = 0u32;
+    let mut observed_max_max = 0u32;
 
     while offset < wasm_bytes.len() {
         let section_id = wasm_bytes[offset];
         offset += 1;
         let section_len = read_leb128_u32(wasm_bytes, &mut offset)? as usize;
-        let section_end = offset + section_len;
+        let section_end = offset
+            .checked_add(section_len)
+            .ok_or_else(|| HgbError::Execution("WASM section length overflow".to_string()))?;
         if section_end > wasm_bytes.len() {
             return Err(HgbError::Execution("WASM section length exceeds binary bounds".to_string()));
         }
 
         if section_id == 5 {
-            // Memory Section
+            // Memory Section: inspect EVERY memory entry (multi-memory safe)
             let mut sec_off = offset;
             let mem_count = read_leb128_u32(wasm_bytes, &mut sec_off)?;
-            if mem_count > 0 && sec_off < section_end {
+            for _ in 0..mem_count {
+                if sec_off >= section_end {
+                    return Err(HgbError::Execution("Truncated WASM memory section".to_string()));
+                }
                 let flags = wasm_bytes[sec_off];
                 sec_off += 1;
                 let min_pages = read_leb128_u32(wasm_bytes, &mut sec_off)?;
-                let max_pages = if (flags & 1) != 0 && sec_off < section_end {
-                    Some(read_leb128_u32(wasm_bytes, &mut sec_off)?)
+                if sec_off > section_end {
+                    return Err(HgbError::Execution("WASM memory entry exceeds section bounds".to_string()));
+                }
+                observed_min_max = observed_min_max.max(min_pages);
+                if (flags & 1) != 0 {
+                    let max_pages = read_leb128_u32(wasm_bytes, &mut sec_off)?;
+                    if sec_off > section_end {
+                        return Err(HgbError::Execution("WASM memory max exceeds section bounds".to_string()));
+                    }
+                    observed_max_max = observed_max_max.max(max_pages);
                 } else {
-                    None
-                };
-                initial_pages = min_pages;
-                maximum_pages = max_pages;
+                    all_bounded = false;
+                }
                 found_memory = true;
             }
-        } else if section_id == 2 && !found_memory {
-            // Import Section: check for imported memory (kind == 2)
+        } else if section_id == 2 {
+            // Import Section: strictly parse all imports and inspect imported memories (kind == 2)
             let mut sec_off = offset;
-            if let Ok(import_count) = read_leb128_u32(wasm_bytes, &mut sec_off) {
-                for _ in 0..import_count {
-                    if sec_off >= section_end {
-                        break;
+            let import_count = read_leb128_u32(wasm_bytes, &mut sec_off)?;
+            for _ in 0..import_count {
+                let mod_len = read_leb128_u32(wasm_bytes, &mut sec_off)? as usize;
+                sec_off = sec_off
+                    .checked_add(mod_len)
+                    .ok_or_else(|| HgbError::Execution("WASM import module length overflow".to_string()))?;
+                if sec_off > section_end {
+                    return Err(HgbError::Execution("WASM import module exceeds section bounds".to_string()));
+                }
+                let field_len = read_leb128_u32(wasm_bytes, &mut sec_off)? as usize;
+                sec_off = sec_off
+                    .checked_add(field_len)
+                    .ok_or_else(|| HgbError::Execution("WASM import field length overflow".to_string()))?;
+                if sec_off >= section_end {
+                    return Err(HgbError::Execution("Truncated WASM import entry".to_string()));
+                }
+                let kind = wasm_bytes[sec_off];
+                sec_off += 1;
+                match kind {
+                    0 => {
+                        // Function import: typeidx
+                        let _ = read_leb128_u32(wasm_bytes, &mut sec_off)?;
                     }
-                    if let Ok(mod_len) = read_leb128_u32(wasm_bytes, &mut sec_off) {
-                        sec_off += mod_len as usize;
-                    }
-                    if let Ok(field_len) = read_leb128_u32(wasm_bytes, &mut sec_off) {
-                        sec_off += field_len as usize;
-                    }
-                    if sec_off >= section_end {
-                        break;
-                    }
-                    let kind = wasm_bytes[sec_off];
-                    sec_off += 1;
-                    if kind == 2 && sec_off < section_end {
+                    1 => {
+                        // Table import: reftype (1 byte) + limits
+                        if sec_off + 1 >= section_end {
+                            return Err(HgbError::Execution("Truncated WASM table import".to_string()));
+                        }
+                        sec_off += 1;
                         let flags = wasm_bytes[sec_off];
                         sec_off += 1;
-                        if let Ok(min_pages) = read_leb128_u32(wasm_bytes, &mut sec_off) {
-                            let max_pages = if (flags & 1) != 0 && sec_off < section_end {
-                                read_leb128_u32(wasm_bytes, &mut sec_off).ok()
-                            } else {
-                                None
-                            };
-                            initial_pages = min_pages;
-                            maximum_pages = max_pages;
-                            found_memory = true;
-                            break;
-                        }
-                    } else if kind == 0 {
-                        let _ = read_leb128_u32(wasm_bytes, &mut sec_off);
-                    } else if kind == 1 {
-                        sec_off += 1;
-                        let flags = if sec_off < section_end { wasm_bytes[sec_off] } else { 0 };
-                        sec_off += 1;
-                        let _ = read_leb128_u32(wasm_bytes, &mut sec_off);
+                        let _ = read_leb128_u32(wasm_bytes, &mut sec_off)?;
                         if (flags & 1) != 0 {
-                            let _ = read_leb128_u32(wasm_bytes, &mut sec_off);
+                            let _ = read_leb128_u32(wasm_bytes, &mut sec_off)?;
                         }
-                    } else if kind == 3 {
-                        sec_off += 2;
                     }
+                    2 => {
+                        // Memory import: limits
+                        if sec_off >= section_end {
+                            return Err(HgbError::Execution("Truncated WASM memory import".to_string()));
+                        }
+                        let flags = wasm_bytes[sec_off];
+                        sec_off += 1;
+                        let min_pages = read_leb128_u32(wasm_bytes, &mut sec_off)?;
+                        observed_min_max = observed_min_max.max(min_pages);
+                        if (flags & 1) != 0 {
+                            let max_pages = read_leb128_u32(wasm_bytes, &mut sec_off)?;
+                            observed_max_max = observed_max_max.max(max_pages);
+                        } else {
+                            all_bounded = false;
+                        }
+                        found_memory = true;
+                    }
+                    3 => {
+                        // Global import: valtype + mutability
+                        sec_off = sec_off
+                            .checked_add(2)
+                            .ok_or_else(|| HgbError::Execution("WASM global import overflow".to_string()))?;
+                    }
+                    4 => {
+                        // Tag import: attribute (1 byte) + typeidx
+                        sec_off = sec_off
+                            .checked_add(1)
+                            .ok_or_else(|| HgbError::Execution("WASM tag import overflow".to_string()))?;
+                        let _ = read_leb128_u32(wasm_bytes, &mut sec_off)?;
+                    }
+                    other => {
+                        return Err(HgbError::Execution(format!(
+                            "Unsupported WASM import kind: {other}"
+                        )));
+                    }
+                }
+                if sec_off > section_end {
+                    return Err(HgbError::Execution("WASM import descriptor exceeds section bounds".to_string()));
                 }
             }
         }
 
         offset = section_end;
+    }
+
+    if found_memory {
+        initial_pages = observed_min_max;
+        maximum_pages = if all_bounded {
+            Some(observed_max_max)
+        } else {
+            None
+        };
     }
 
     Ok(WasmMemoryLimits {
@@ -1774,20 +1828,61 @@ pub fn inspect_wasm_memory_limits(wasm_bytes: &[u8]) -> Result<WasmMemoryLimits>
 /// Decode unsigned LEB128 32-bit integer from byte buffer
 pub fn read_leb128_u32(bytes: &[u8], offset: &mut usize) -> Result<u32> {
     let mut result: u32 = 0;
-    let mut shift = 0;
+    let mut shift = 0u32;
     while *offset < bytes.len() {
+        if shift >= 35 {
+            return Err(HgbError::Execution("LEB128 integer overflow in WASM binary".to_string()));
+        }
         let byte = bytes[*offset];
         *offset += 1;
+        if shift == 28 && (byte & 0xF0) != 0 {
+            return Err(HgbError::Execution("LEB128 u32 value exceeds 32 bits".to_string()));
+        }
         result |= ((byte & 0x7F) as u32) << shift;
         if (byte & 0x80) == 0 {
             return Ok(result);
         }
         shift += 7;
-        if shift > 35 {
-            return Err(HgbError::Execution("LEB128 integer overflow in WASM binary".to_string()));
-        }
     }
     Err(HgbError::Execution("Unexpected EOF reading LEB128 integer".to_string()))
+}
+
+#[cfg(test)]
+mod wasm_limits_security_tests {
+    use super::*;
+
+    #[test]
+    fn test_read_leb128_u32_rejects_shift_and_32bit_overflow() {
+        // 6 continuation bytes would hit shift == 35
+        let too_long = [0x80u8, 0x80, 0x80, 0x80, 0x80, 0x01];
+        let mut off = 0usize;
+        assert!(read_leb128_u32(&too_long, &mut off).is_err());
+
+        // 5th byte sets unused upper bits (> u32::MAX)
+        let over_u32 = [0x80u8, 0x80, 0x80, 0x80, 0x10];
+        let mut off2 = 0usize;
+        assert!(read_leb128_u32(&over_u32, &mut off2).is_err());
+
+        // Valid u32::MAX encoding
+        let max_u32 = [0xFFu8, 0xFF, 0xFF, 0xFF, 0x0F];
+        let mut off3 = 0usize;
+        assert_eq!(read_leb128_u32(&max_u32, &mut off3).expect("valid max"), u32::MAX);
+    }
+
+    #[test]
+    fn test_inspect_wasm_memory_limits_multi_memory_and_malformed_import() {
+        // Section 5 with 2 memories: (1..4) and (2 unbounded)
+        let mut multi_mem = b"\0asm\x01\0\0\0".to_vec();
+        multi_mem.extend_from_slice(&[5, 6, 2, 1, 1, 4, 0, 2]);
+        let limits = inspect_wasm_memory_limits(&multi_mem).expect("multi mem parses");
+        assert_eq!(limits.initial_pages, 2);
+        assert_eq!(limits.maximum_pages, None);
+
+        // Section 2 with truncated import entry must fail closed (not silently return ok)
+        let mut bad_imp = b"\0asm\x01\0\0\0".to_vec();
+        bad_imp.extend_from_slice(&[2, 3, 1, 5, b'a']);
+        assert!(inspect_wasm_memory_limits(&bad_imp).is_err());
+    }
 }
 
 // ============================================================================

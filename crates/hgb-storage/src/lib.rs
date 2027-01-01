@@ -795,6 +795,22 @@ pub mod causal_world_model;
 pub mod cognitive_runtime;
 pub mod db_migrations;
 
+// Batch 2: Portable Encrypted Session/Repro Bundles & Live Model Cost Ledger
+pub mod session_repro_bundle;
+pub use session_repro_bundle::{
+    export_bundle, load_bundle_file, replay_bundle_dry_run, validate_bundle_rel_path,
+    verify_audit_slice, verify_bundle_file, BundleAuditSliceEntry, BundleDiffSnapshot,
+    BundleEnvelope, BundleManifest, BundlePromptEntry, BundleReplayPlan,
+    BundleVerificationReport, SessionBundlePayload, BUNDLE_KDF_ROUNDS, HGB_BUNDLE_FORMAT,
+    MAX_BUNDLE_BYTES,
+};
+
+pub mod model_cost_ledger;
+pub use model_cost_ledger::{
+    CascadeDecision, CascadeDecisionInput, CostLedgerReport, ModelCascadePolicy,
+    ModelCostLedger, ModelInvocationRecord, ModelUsageSummary,
+};
+
 
 
 

@@ -1091,3 +1091,12 @@ pub use purple_team_security::{
 
 // General Autonomous Cognitive OS (Step 2b)
 pub mod memory_consolidation_worker;
+
+// Battery-, Thermal- & Quiet-Hours-Aware Autonomous Cron Scheduler (Feature 5)
+pub mod laptop_aware_scheduler;
+pub use laptop_aware_scheduler::{
+    ConcurrencyGuard, CronExpr, HardwareHealthSnapshot, HardwareProbe, LaptopAwareScheduler,
+    LinuxSysfsHardwareProbe, MockHardwareProbe, QuietHoursWindow, ScheduleJobSpec,
+    ScheduledJobKind, SchedulerRunOutcome, SchedulerSkipReason, SchedulesManifest,
+    MAX_JOB_ID_LEN, MAX_SCHEDULES_MANIFEST_BYTES,
+};

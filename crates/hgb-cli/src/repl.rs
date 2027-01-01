@@ -1189,6 +1189,8 @@ pub struct HagibisRepl {
     human_profile: hgb_core::humanizer::HumanToneProfile,
     humanizer: hgb_core::humanizer::HagibisHumanizer,
     cognitive_runtime: std::sync::Arc<hgb_storage::cognitive_runtime::CognitiveRuntime>,
+    standalone_state: tokio::sync::OnceCell<std::sync::Arc<hgb_daemon::server::DaemonState>>,
+    daemon_offline: std::sync::atomic::AtomicBool,
 }
 
 impl HagibisRepl {
@@ -1207,6 +1209,7 @@ impl HagibisRepl {
             Vec::new(),
         ));
         let cognitive_runtime = std::sync::Arc::new(hgb_storage::cognitive_runtime::CognitiveRuntime::open(&wm_path, gate));
+        let daemon_offline = !client.socket_path().exists();
         Self {
             client,
             model: initial_model,
@@ -1214,6 +1217,8 @@ impl HagibisRepl {
             human_profile: hgb_core::humanizer::HumanToneProfile::Conversational,
             humanizer: hgb_core::humanizer::HagibisHumanizer::default(),
             cognitive_runtime,
+            standalone_state: tokio::sync::OnceCell::new(),
+            daemon_offline: std::sync::atomic::AtomicBool::new(daemon_offline),
         }
     }
 
@@ -1891,39 +1896,72 @@ impl HagibisRepl {
 
                     let (pkey, pdisplay) = hgb_core::classify_model_provider(&clean);
                     let is_local = hgb_core::is_local_model_id(&clean);
-                    let resp = self.dispatch(HgbRequest::ModelSwitch { model: clean.clone() }).await;
+                    let prev_model = self.model.clone();
+                    let switch_start = std::time::Instant::now();
+                    let daemon_reachable = !self.daemon_offline.load(std::sync::atomic::Ordering::Relaxed)
+                        || self.client.socket_path().exists();
 
-                    match resp {
-                        HgbResponse::ModelSwitched { previous, current, duration_ms } => {
-                            self.model = Some(current.clone());
-                            let _ = hgb_core::persist_active_model(&current);
-                            println!("  ✔ Model switched: {} ➔ {} (in {} ms)", previous.dimmed(), current.green().bold(), duration_ms);
-                            if is_local {
-                                if hgb_core::OllamaProvider::is_available() || pkey != "ollama" {
-                                    if pkey == "ollama" {
-                                        hgb_core::OllamaProvider::prewarm_model_async(None, &current);
-                                        println!("  [•] Provider: {} (warming weights in background, zero cloud cost)", pdisplay.magenta());
-                                    } else {
-                                        println!("  [•] Provider: {} (0ms latency, zero cloud cost)", pdisplay.magenta());
-                                    }
+                    if !daemon_reachable {
+                        let previous = prev_model.clone().unwrap_or_else(|| "auto".to_string());
+                        self.model = Some(clean.clone());
+                        let _ = hgb_core::persist_active_model(&clean);
+                        let duration_ms = switch_start.elapsed().as_millis() as u64;
+                        hgb_core::prewarm_model_switch_async(prev_model.as_deref(), &clean);
+                        println!("  ✔ Model switched: {} ➔ {} (in {} ms)", previous.dimmed(), clean.green().bold(), duration_ms);
+                        if is_local {
+                            if hgb_core::OllamaProvider::is_available() || pkey != "ollama" {
+                                if pkey == "ollama" {
+                                    println!("  [•] Provider: {} (unloading previous & warming weights in background, zero cloud cost)", pdisplay.magenta());
                                 } else {
-                                    println!("  [•] Provider: {} (⚠️ OFFLINE at 127.0.0.1:11434 - start with 'ollama serve')", pdisplay.yellow());
+                                    println!("  [•] Provider: {} (0ms latency, zero cloud cost)", pdisplay.magenta());
                                 }
-                            } else if pkey == "gemini" {
-                                let cred = hgb_core::GeminiProvider::credential_status();
-                                println!("  [•] Provider: {} ({})", pdisplay.cyan(), cred.cyan());
                             } else {
-                                println!("  [•] Provider: {}", pdisplay.cyan());
+                                println!("  [•] Provider: {} (⚠️ OFFLINE at 127.0.0.1:11434 - start with 'ollama serve')", pdisplay.yellow());
                             }
+                        } else if pkey == "gemini" {
+                            let cred = hgb_core::GeminiProvider::credential_status();
+                            println!("  [•] Provider: {} ({} • warming TLS/auth in background)", pdisplay.cyan(), cred.cyan());
+                        } else {
+                            println!("  [•] Provider: {} (warming TLS in background)", pdisplay.cyan());
                         }
-                        HgbResponse::Error(err) => {
-                            println!("  {} Failed to switch model: {}", "✖".red().bold(), err);
-                        }
-                        other => {
-                            self.model = Some(clean.clone());
-                            let _ = hgb_core::persist_active_model(&clean);
-                            println!("  ✔ Model set to: {}", clean.green().bold());
-                            self.render_response(other);
+                    } else {
+                        let resp = self.dispatch(HgbRequest::ModelSwitch { model: clean.clone() }).await;
+
+                        match resp {
+                            HgbResponse::ModelSwitched { previous, current, duration_ms } => {
+                                self.model = Some(current.clone());
+                                let _ = hgb_core::persist_active_model(&current);
+                                // Keep local CLI HTTP/TLS pool warm for direct streaming on frontier models.
+                                if !is_local {
+                                    hgb_core::prewarm_model_switch_async(prev_model.as_deref(), &current);
+                                }
+                                println!("  ✔ Model switched: {} ➔ {} (in {} ms)", previous.dimmed(), current.green().bold(), duration_ms);
+                                if is_local {
+                                    if hgb_core::OllamaProvider::is_available() || pkey != "ollama" {
+                                        if pkey == "ollama" {
+                                            println!("  [•] Provider: {} (unloading previous & warming weights in background, zero cloud cost)", pdisplay.magenta());
+                                        } else {
+                                            println!("  [•] Provider: {} (0ms latency, zero cloud cost)", pdisplay.magenta());
+                                        }
+                                    } else {
+                                        println!("  [•] Provider: {} (⚠️ OFFLINE at 127.0.0.1:11434 - start with 'ollama serve')", pdisplay.yellow());
+                                    }
+                                } else if pkey == "gemini" {
+                                    let cred = hgb_core::GeminiProvider::credential_status();
+                                    println!("  [•] Provider: {} ({} • warming TLS/auth in background)", pdisplay.cyan(), cred.cyan());
+                                } else {
+                                    println!("  [•] Provider: {} (warming TLS in background)", pdisplay.cyan());
+                                }
+                            }
+                            HgbResponse::Error(err) => {
+                                println!("  {} Failed to switch model: {}", "✖".red().bold(), err);
+                            }
+                            other => {
+                                self.model = Some(clean.clone());
+                                let _ = hgb_core::persist_active_model(&clean);
+                                println!("  ✔ Model set to: {}", clean.green().bold());
+                                self.render_response(other);
+                            }
                         }
                     }
                 }
@@ -3784,16 +3822,12 @@ impl HagibisRepl {
         let model_str = self.model.as_deref().unwrap_or("gemini-2.5-flash");
         let is_local = hgb_core::OllamaProvider::is_ollama_model(model_str);
         let started = std::time::Instant::now();
-        let req = HgbRequest::Prompt {
-            prompt: prompt.to_string(),
-            model: self.model.clone(),
-            provider: None,
-            stream: false,
-        };
 
-        // Live animated spinner in REPL while waiting for response
+        // Live animated spinner in REPL while waiting for first token
         let spinner_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let spinner_active_clone = spinner_active.clone();
+        let stream_started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stream_started_clone = stream_started.clone();
         let model_name = model_str.to_string();
 
         let spinner_handle = tokio::spawn(async move {
@@ -3819,10 +3853,39 @@ impl HagibisRepl {
                 tokio::time::sleep(tokio::time::Duration::from_millis(80)).await;
                 tick += 1;
             }
-            // Clear spinner line with ANSI escape sequence \r\x1b[2K
-            print!("\r\x1b[2K");
-            let _ = std::io::stdout().flush();
+            if !stream_started_clone.load(std::sync::atomic::Ordering::Acquire) {
+                print!("\r\x1b[2K");
+                let _ = std::io::stdout().flush();
+            }
         });
+
+        let force_ipc = std::env::var("HGB_FORCE_DAEMON_IPC").ok().as_deref() == Some("1");
+        if !self.human_mode && !force_ipc {
+            if let Some((succeeded, err_opt)) = self
+                .try_stream_prompt_direct(prompt, model_str, started, &spinner_active, &stream_started)
+                .await
+            {
+                spinner_active.store(false, std::sync::atomic::Ordering::Relaxed);
+                let _ = spinner_handle.await;
+                let latency_ms = started.elapsed().as_millis() as u64;
+                let _ = self.cognitive_runtime.record_turn_outcome(
+                    prompt,
+                    "cli_repl",
+                    "repl_prompt_stream",
+                    succeeded,
+                    err_opt.as_deref(),
+                    latency_ms,
+                );
+                return Ok(());
+            }
+        }
+
+        let req = HgbRequest::Prompt {
+            prompt: prompt.to_string(),
+            model: self.model.clone(),
+            provider: None,
+            stream: false,
+        };
 
         let resp = self.dispatch(req).await;
         spinner_active.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -3846,25 +3909,165 @@ impl HagibisRepl {
         Ok(())
     }
 
+    /// Stream tokens directly to stdout for lowest TTFT across Ollama, Gemini, Anthropic, and
+    /// OpenAI-compatible providers. Returns `None` if no direct streaming provider matched or
+    /// failed before emitting any token (so caller seamlessly falls back to `dispatch`).
+    async fn try_stream_prompt_direct(
+        &self,
+        prompt: &str,
+        model_str: &str,
+        started: std::time::Instant,
+        spinner_active: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        stream_started: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<(bool, Option<String>)> {
+        let is_local = hgb_core::OllamaProvider::is_ollama_model(model_str);
+        let (provider_key, _) = hgb_core::classify_model_provider(model_str);
+
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let ground_budget = if is_local { 900 } else { 3500 };
+        let grounded_prompt = if let Ok((augmented, report)) =
+            hgb_core::UniversalPromptGrounder::ground_prompt(prompt, &cwd, ground_budget).await
+        {
+            if report.estimated_total_tokens > 0 {
+                augmented
+            } else {
+                prompt.to_string()
+            }
+        } else {
+            prompt.to_string()
+        };
+
+        let first_emitted = stream_started.clone();
+        let ttft_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let first_flag = first_emitted.clone();
+        let ttft_ref = ttft_ms.clone();
+        let sp_ref = spinner_active.clone();
+        let hdr_model = model_str.to_string();
+
+        let mut on_delta = move |chunk: &str| {
+            use std::io::Write;
+            if !first_flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                sp_ref.store(false, std::sync::atomic::Ordering::Relaxed);
+                ttft_ref.store(started.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+                print!("\r\x1b[2K\n{}\n", format!("🪽 {}:", hdr_model).cyan().bold());
+            }
+            print!("{}", chunk);
+            let _ = std::io::stdout().flush();
+        };
+
+        let sys_prompt = "You are Hagibis (hgb), an elite Systems Rust & Autonomous AI Agent runtime. Answer clearly in natural language or Markdown.";
+        let outcome: Option<hgb_core::Result<String>> = if is_local
+            && hgb_core::OllamaProvider::is_available()
+        {
+            if let Some(ollama) = hgb_core::OllamaProvider::auto_discover() {
+                Some(
+                    ollama
+                        .complete_prompt_streaming(&grounded_prompt, Some(model_str), &mut on_delta)
+                        .await,
+                )
+            } else {
+                None
+            }
+        } else if provider_key == "anthropic" && hgb_core::AnthropicProvider::is_available() {
+            if let Some(anthropic) = hgb_core::AnthropicProvider::auto_discover() {
+                let msgs = vec![hgb_core::AnthropicMessage::user(&grounded_prompt)];
+                Some(
+                    anthropic
+                        .messages_streaming(&msgs, Some(model_str), None, Some(sys_prompt), None, &mut on_delta)
+                        .await,
+                )
+            } else {
+                None
+            }
+        } else if matches!(
+            provider_key,
+            "openai" | "deepseek" | "xai" | "mistral" | "groq" | "nvidia" | "openrouter"
+        ) {
+            let prov_opt = match provider_key {
+                "deepseek" => hgb_core::OpenAiCompatibleProvider::discover_deepseek()
+                    .or_else(hgb_core::OpenAiCompatibleProvider::discover_openrouter),
+                "xai" => hgb_core::OpenAiCompatibleProvider::discover_xai(),
+                "mistral" => hgb_core::OpenAiCompatibleProvider::discover_mistral(),
+                "groq" => hgb_core::OpenAiCompatibleProvider::discover_groq(),
+                "nvidia" => hgb_core::OpenAiCompatibleProvider::discover_nvidia(),
+                "openrouter" => hgb_core::OpenAiCompatibleProvider::discover_openrouter(),
+                _ => hgb_core::OpenAiCompatibleProvider::discover_openai(),
+            };
+            if let Some(prov) = prov_opt {
+                let msgs = vec![
+                    hgb_core::ChatMessage::system(sys_prompt),
+                    hgb_core::ChatMessage::user(&grounded_prompt),
+                ];
+                Some(
+                    prov.chat_completion_streaming(&msgs, Some(model_str), None, None, &mut on_delta)
+                        .await,
+                )
+            } else {
+                None
+            }
+        } else if !is_local && hgb_core::GeminiProvider::is_available() {
+            if let Some(gemini) = hgb_core::GeminiProvider::auto_discover() {
+                Some(
+                    gemini
+                        .complete_streaming(&grounded_prompt, Some(model_str), &mut on_delta)
+                        .await,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let emitted = first_emitted.load(std::sync::atomic::Ordering::Acquire);
+        match outcome {
+            Some(Ok(_full)) => {
+                let total_ms = started.elapsed().as_millis() as u64;
+                let ttft = ttft_ms.load(std::sync::atomic::Ordering::Relaxed);
+                println!(
+                    "\n\n  {}",
+                    format!("⏱️ TTFT {}ms • {}ms • Model: {}", ttft, total_ms, model_str).dimmed()
+                );
+                Some((true, None))
+            }
+            Some(Err(err)) if emitted => {
+                let msg = err.to_string();
+                eprintln!("\n\n  {} Stream error: {}", "✖".red().bold(), msg);
+                Some((false, Some(msg)))
+            }
+            _ => None,
+        }
+    }
+
     pub async fn dispatch(&self, req: HgbRequest) -> HgbResponse {
         let enveloped_req = match req {
             HgbRequest::Enveloped { .. } => req,
             other => other.enveloped(),
         };
 
-        for attempt in 0..3 {
-            if attempt > 0 {
-                tokio::time::sleep(tokio::time::Duration::from_millis(50 * attempt as u64)).await;
-            }
+        if !self.daemon_offline.load(std::sync::atomic::Ordering::Relaxed)
+            || self.client.socket_path().exists()
+        {
             match self.client.send(enveloped_req.clone()).await {
-                Ok(resp) => return resp,
-                Err(_e) => {}
+                Ok(resp) => {
+                    self.daemon_offline.store(false, std::sync::atomic::Ordering::Relaxed);
+                    return resp;
+                }
+                Err(_) => {
+                    self.daemon_offline.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
 
-        // Standalone fallback: retain exact same enveloped request_id
-        let state = std::sync::Arc::new(hgb_daemon::server::DaemonState::new(self.client.socket_path().to_path_buf()));
-        hgb_daemon::server::HagibisDaemon::handle_request(&state, enveloped_req).await
+        // Cached standalone fallback: initialized at most once per REPL session.
+        let sock_path = self.client.socket_path().to_path_buf();
+        let state = self
+            .standalone_state
+            .get_or_init(|| async move {
+                std::sync::Arc::new(hgb_daemon::server::DaemonState::new(sock_path))
+            })
+            .await;
+        hgb_daemon::server::HagibisDaemon::handle_request(state, enveloped_req).await
     }
 
     pub async fn show_models(&self, show_all: bool) {

@@ -108,6 +108,8 @@ struct ChatCompletionRequestBody<'a> {
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stream: bool,
 }
 
 #[derive(Deserialize, Debug)]
@@ -145,6 +147,8 @@ struct ApiErrorPayload {
 }
 
 static SHARED_COMPAT_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+static PREWARMED_ORIGINS: std::sync::RwLock<Option<std::collections::HashMap<String, std::time::Instant>>> =
+    std::sync::RwLock::new(None);
 
 fn shared_compat_client() -> reqwest::Client {
     SHARED_COMPAT_CLIENT
@@ -486,6 +490,59 @@ impl OpenAiCompatibleProvider {
         }
     }
 
+    /// Fire-and-forget DNS/TLS/HTTP2 warm-up HEAD request to the provider origin (deduplicated 15s/host).
+    pub fn prewarm_host_async(endpoint_url: &str) {
+        if cfg!(test) || std::env::var("RUST_TEST").is_ok() {
+            return;
+        }
+        let Ok(parsed) = reqwest::Url::parse(endpoint_url) else {
+            return;
+        };
+        let Some(host) = parsed.host_str() else {
+            return;
+        };
+        let origin = match parsed.port() {
+            Some(port) => format!("{}://{}:{}/", parsed.scheme(), host, port),
+            None => format!("{}://{}/", parsed.scheme(), host),
+        };
+        if let Ok(mut lock) = PREWARMED_ORIGINS.write() {
+            let map = lock.get_or_insert_with(std::collections::HashMap::new);
+            if let Some(last) = map.get(&origin) {
+                if last.elapsed() < Duration::from_secs(15) {
+                    return;
+                }
+            }
+            map.insert(origin.clone(), std::time::Instant::now());
+        }
+        tokio::spawn(async move {
+            let _ = shared_compat_client()
+                .head(&origin)
+                .timeout(Duration::from_secs(3))
+                .send()
+                .await;
+        });
+    }
+
+    /// Parse a single OpenAI-compatible SSE `data:` line into its incremental text delta.
+    pub fn parse_sse_openai_delta(line: &str) -> Option<String> {
+        let data = line.trim().strip_prefix("data:")?.trim();
+        if data.is_empty() || data == "[DONE]" {
+            return None;
+        }
+        let val: serde_json::Value = serde_json::from_str(data).ok()?;
+        let content = val
+            .get("choices")?
+            .get(0)?
+            .get("delta")?
+            .get("content")?
+            .as_str()?;
+        if content.is_empty() {
+            None
+        } else {
+            Some(content.to_string())
+        }
+    }
+
     /// Send a full chat messages array to the completions endpoint
     pub async fn chat_completion(
         &self,
@@ -500,6 +557,7 @@ impl OpenAiCompatibleProvider {
             messages,
             temperature,
             max_tokens,
+            stream: false,
         };
 
         let body_json = serde_json::to_string(&payload)
@@ -583,6 +641,137 @@ impl OpenAiCompatibleProvider {
         )))
     }
 
+    /// Stream chat completion tokens live via SSE (`stream: true`), invoking `on_delta` per token.
+    /// Falls back cleanly to standard JSON parsing if the server returns `application/json`.
+    pub async fn chat_completion_streaming<F: FnMut(&str) + Send>(
+        &self,
+        messages: &[ChatMessage],
+        model: Option<&str>,
+        temperature: Option<f32>,
+        max_tokens: Option<u32>,
+        mut on_delta: F,
+    ) -> Result<String> {
+        let model_name = self.sanitize_model(model);
+        let payload = ChatCompletionRequestBody {
+            model: &model_name,
+            messages,
+            temperature,
+            max_tokens,
+            stream: true,
+        };
+
+        let body_json = serde_json::to_string(&payload)
+            .map_err(|e| HgbError::Serialization(e.to_string()))?;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_static("hagibis/0.1.0 (OpenAI-Compatible Engine)"),
+        );
+        let auth_val = format!("Bearer {}", self.api_key);
+        let auth_header = HeaderValue::from_str(&auth_val)
+            .map_err(|e| HgbError::Authentication(format!("Invalid auth token format: {e}")))?;
+        headers.insert(AUTHORIZATION, auth_header);
+        if matches!(self.flavor, OpenAiCompatibleFlavor::OpenRouter) {
+            headers.insert(
+                "HTTP-Referer",
+                HeaderValue::from_static("https://github.com/CharleGutierrez/hagibis"),
+            );
+            headers.insert("X-Title", HeaderValue::from_static("Hagibis"));
+        }
+
+        let mut response = self
+            .client
+            .post(&self.endpoint_url)
+            .headers(headers)
+            .body(body_json)
+            .send()
+            .await
+            .map_err(|e| HgbError::Network(format!("Failed to connect to {}: {e}", self.provider_name)))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let err_text = response.text().await.unwrap_or_default();
+            if let Ok(parsed) = serde_json::from_str::<ChatCompletionResponseBody>(&err_text) {
+                if let Some(err) = parsed.error {
+                    if let Some(msg) = err.message {
+                        return Err(HgbError::Provider(format!(
+                            "{} API error (HTTP {}): {}",
+                            self.provider_name, status, msg
+                        )));
+                    }
+                }
+            }
+            return Err(HgbError::Network(format!(
+                "{} API returned HTTP {}: {}",
+                self.provider_name, status, err_text
+            )));
+        }
+
+        let is_json = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("application/json"));
+        if is_json {
+            let resp_json: ChatCompletionResponseBody = response
+                .json()
+                .await
+                .map_err(|e| HgbError::Serialization(format!("Failed to parse {} response: {e}", self.provider_name)))?;
+            if let Some(choice) = resp_json.choices.into_iter().next() {
+                if let Some(txt) = choice
+                    .message
+                    .and_then(|m| m.content)
+                    .or(choice.text)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    on_delta(&txt);
+                    return Ok(txt);
+                }
+            }
+            return Err(HgbError::Execution(format!(
+                "No output content returned by {} chat completions API",
+                self.provider_name
+            )));
+        }
+
+        let mut line_buf = Vec::<u8>::new();
+        let mut full_text = String::new();
+        while let Some(bytes) = response
+            .chunk()
+            .await
+            .map_err(|e| HgbError::Network(format!("{} stream read error: {e}", self.provider_name)))?
+        {
+            line_buf.extend_from_slice(&bytes);
+            while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
+                let raw: Vec<u8> = line_buf.drain(..=pos).collect();
+                if let Ok(line) = std::str::from_utf8(&raw) {
+                    if let Some(delta) = Self::parse_sse_openai_delta(line) {
+                        on_delta(&delta);
+                        full_text.push_str(&delta);
+                    }
+                }
+            }
+        }
+        if !line_buf.is_empty() {
+            if let Ok(line) = std::str::from_utf8(&line_buf) {
+                if let Some(delta) = Self::parse_sse_openai_delta(line) {
+                    on_delta(&delta);
+                    full_text.push_str(&delta);
+                }
+            }
+        }
+        if !full_text.is_empty() {
+            Ok(full_text)
+        } else {
+            Err(HgbError::Execution(format!(
+                "No streamed output content returned by {} chat completions API",
+                self.provider_name
+            )))
+        }
+    }
+
     /// Quick ping/health check by requesting a 1-token dummy prompt
     pub async fn ping(&self) -> Result<bool> {
         let messages = vec![ChatMessage::user("ping")];
@@ -641,6 +830,8 @@ struct AnthropicRequestBody<'a> {
     system: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stream: bool,
 }
 
 #[derive(Deserialize, Debug)]
@@ -804,6 +995,7 @@ impl AnthropicProvider {
             messages,
             system,
             temperature,
+            stream: false,
         };
 
         let body_json = serde_json::to_string(&payload)
@@ -870,6 +1062,156 @@ impl AnthropicProvider {
         } else {
             Err(HgbError::Execution(
                 "No output content returned by Anthropic Messages API".to_string(),
+            ))
+        }
+    }
+
+    /// Parse a single Anthropic SSE `data:` line into its incremental text delta.
+    pub fn parse_sse_anthropic_delta(line: &str) -> Option<String> {
+        let data = line.trim().strip_prefix("data:")?.trim();
+        if data.is_empty() || data == "[DONE]" {
+            return None;
+        }
+        let val: serde_json::Value = serde_json::from_str(data).ok()?;
+        if val.get("type")?.as_str()? != "content_block_delta" {
+            return None;
+        }
+        let delta = val.get("delta")?;
+        if delta.get("type")?.as_str()? != "text_delta" {
+            return None;
+        }
+        let text = delta.get("text")?.as_str()?;
+        if text.is_empty() {
+            None
+        } else {
+            Some(text.to_string())
+        }
+    }
+
+    /// Stream Anthropic Messages API tokens live via SSE (`stream: true`), invoking `on_delta`
+    /// per text delta. Gracefully handles non-SSE `application/json` responses.
+    pub async fn messages_streaming<F: FnMut(&str) + Send>(
+        &self,
+        messages: &[AnthropicMessage],
+        model: Option<&str>,
+        max_tokens: Option<u32>,
+        system: Option<&str>,
+        temperature: Option<f32>,
+        mut on_delta: F,
+    ) -> Result<String> {
+        let model_name = Self::sanitize_model(model);
+        let tokens_limit = max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
+        let payload = AnthropicRequestBody {
+            model: &model_name,
+            max_tokens: tokens_limit,
+            messages,
+            system,
+            temperature,
+            stream: true,
+        };
+
+        let body_json = serde_json::to_string(&payload)
+            .map_err(|e| HgbError::Serialization(e.to_string()))?;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_static("hagibis/0.1.0 (Anthropic Messages API)"),
+        );
+        headers.insert(
+            "anthropic-version",
+            HeaderValue::from_static(ANTHROPIC_API_VERSION),
+        );
+        let key_header = HeaderValue::from_str(&self.api_key)
+            .map_err(|e| HgbError::Authentication(format!("Invalid Anthropic API key format: {e}")))?;
+        headers.insert("x-api-key", key_header);
+
+        let mut response = self
+            .client
+            .post(&self.endpoint_url)
+            .headers(headers)
+            .body(body_json)
+            .send()
+            .await
+            .map_err(|e| HgbError::Network(format!("Failed to connect to Anthropic API: {e}")))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let err_text = response.text().await.unwrap_or_default();
+            if let Ok(parsed) = serde_json::from_str::<AnthropicResponseBody>(&err_text) {
+                if let Some(err) = parsed.error {
+                    if let Some(msg) = err.message {
+                        return Err(HgbError::Provider(format!(
+                            "Anthropic API error (HTTP {}): {}",
+                            status, msg
+                        )));
+                    }
+                }
+            }
+            return Err(HgbError::Network(format!(
+                "Anthropic API returned HTTP {}: {}",
+                status, err_text
+            )));
+        }
+
+        let is_json = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("application/json"));
+        if is_json {
+            let resp_json: AnthropicResponseBody = response
+                .json()
+                .await
+                .map_err(|e| HgbError::Serialization(format!("Failed to parse Anthropic response: {e}")))?;
+            let collected_text: String = resp_json
+                .content
+                .into_iter()
+                .filter(|b| b.r#type == "text")
+                .filter_map(|b| b.text)
+                .collect::<Vec<String>>()
+                .join("\n");
+            if !collected_text.trim().is_empty() {
+                on_delta(&collected_text);
+                return Ok(collected_text);
+            }
+            return Err(HgbError::Execution(
+                "No output content returned by Anthropic Messages API".to_string(),
+            ));
+        }
+
+        let mut line_buf = Vec::<u8>::new();
+        let mut full_text = String::new();
+        while let Some(bytes) = response
+            .chunk()
+            .await
+            .map_err(|e| HgbError::Network(format!("Anthropic stream read error: {e}")))?
+        {
+            line_buf.extend_from_slice(&bytes);
+            while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
+                let raw: Vec<u8> = line_buf.drain(..=pos).collect();
+                if let Ok(line) = std::str::from_utf8(&raw) {
+                    if let Some(delta) = Self::parse_sse_anthropic_delta(line) {
+                        on_delta(&delta);
+                        full_text.push_str(&delta);
+                    }
+                }
+            }
+        }
+        if !line_buf.is_empty() {
+            if let Ok(line) = std::str::from_utf8(&line_buf) {
+                if let Some(delta) = Self::parse_sse_anthropic_delta(line) {
+                    on_delta(&delta);
+                    full_text.push_str(&delta);
+                }
+            }
+        }
+        if !full_text.is_empty() {
+            Ok(full_text)
+        } else {
+            Err(HgbError::Execution(
+                "No streamed output content returned by Anthropic Messages API".to_string(),
             ))
         }
     }
@@ -1060,6 +1402,18 @@ mod tests {
         let err = parsed_err.error.unwrap();
         assert_eq!(err.r#type.as_deref(), Some("authentication_error"));
         assert_eq!(err.message.as_deref(), Some("invalid x-api-key"));
+    }
+
+    #[test]
+    fn test_parse_sse_openai_and_anthropic_deltas() {
+        let oai = r#"data: {"choices":[{"delta":{"content":"fast"}}]}"#;
+        assert_eq!(OpenAiCompatibleProvider::parse_sse_openai_delta(oai).as_deref(), Some("fast"));
+        assert_eq!(OpenAiCompatibleProvider::parse_sse_openai_delta("data: [DONE]"), None);
+
+        let ant = r#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"stream"}}"#;
+        assert_eq!(AnthropicProvider::parse_sse_anthropic_delta(ant).as_deref(), Some("stream"));
+        let ant_ping = r#"data: {"type":"ping"}"#;
+        assert_eq!(AnthropicProvider::parse_sse_anthropic_delta(ant_ping), None);
     }
 }
 

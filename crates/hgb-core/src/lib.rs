@@ -475,7 +475,10 @@ pub use memory::{
 };
 pub use package_guard::{PackageEcosystem, PackageGuard, PackageStatus, PackageVerificationReport};
 pub use protocol::{DaemonStatus, DevServerEndpointInfo, DoctorPillar, HgbRequest, HgbResponse, SwarmPodResult, WorkspaceIdentity};
-pub use providers::{GeminiProvider, OllamaModelDetails, OllamaModelTag, OllamaProvider, SharedProviderRouter};
+pub use providers::{
+    prewarm_model_switch_async, GeminiProvider, OllamaModelDetails, OllamaModelTag, OllamaProvider,
+    SharedProviderRouter,
+};
 pub use openai_compatible::{
     AnthropicMessage, AnthropicProvider, ChatMessage, OpenAiCompatibleFlavor,
     OpenAiCompatibleProvider, DEFAULT_ANTHROPIC_MODEL,
@@ -2531,3 +2534,20 @@ pub mod secret_vault;
 pub mod system2_planner;
 pub mod metacognition;
 pub mod sovereign_alignment_gate;
+
+// Core Security Hardening: Egress DLP Firewall, Signed Plugin Registry, Multi-Repo Federated Workspace
+pub mod egress_dlp_firewall;
+pub use egress_dlp_firewall::{
+    DlpConfig, DlpFindingMetadata, DlpRedactionResult, DlpRuleKind, DlpSessionVault,
+    EgressDlpFirewall,
+};
+pub mod signed_plugin_registry;
+pub use signed_plugin_registry::{
+    canonical_plugin_signing_message, sign_plugin_payload, InstalledPluginRecord,
+    PluginInspectionReport, PluginInstallRequest, SignedPluginRegistry, TrustedPublisherKey,
+};
+pub mod multi_repo_workspace;
+pub use multi_repo_workspace::{
+    CrossRepoImpactHit, CrossRepoImpactReport, MultiRepoSnapshot, MultiRepoWorkspace,
+    MultiRepoWorkspaceManifest, RepoMemberSpec,
+};

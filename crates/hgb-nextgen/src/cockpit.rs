@@ -722,6 +722,8 @@ pub struct CockpitState {
     pub processing_tick: usize,
     pub processing_start: Option<chrono::DateTime<chrono::Utc>>,
     pub processing_prompt_preview: String,
+    pub streaming_buffer: String,
+    pub streaming_first_token_ms: Option<u64>,
     pub last_copied_id: Option<String>,
     pub last_copied_time: Option<Instant>,
     pub copy_hitboxes: Arc<Mutex<Vec<CopyHitbox>>>,
@@ -2444,6 +2446,8 @@ impl CockpitState {
             processing_tick: 0,
             processing_start: None,
             processing_prompt_preview: String::new(),
+            streaming_buffer: String::new(),
+            streaming_first_token_ms: None,
             last_copied_id: None,
             last_copied_time: None,
             copy_hitboxes: Arc::new(Mutex::new(Vec::new())),
@@ -3889,6 +3893,211 @@ impl CockpitState {
         self.nodes.get_mut(self.selected_index)
     }
 
+    /// Switch the active model without blocking the UI thread: persists asynchronously,
+    /// unloads any previous local Ollama weights, prewarms the new local model or frontier
+    /// TLS/OAuth connection, and notifies resident `hgbd` if its socket is present.
+    pub fn on_model_switched(&mut self, new_model: &str) {
+        let prev = self.model_pill.clone();
+        let next = new_model.trim().to_string();
+        if next.is_empty() {
+            return;
+        }
+        self.model_pill = next.clone();
+        let persist_name = next.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                let _ = hgb_core::persist_active_model(&persist_name);
+            });
+            hgb_core::prewarm_model_switch_async(Some(&prev), &next);
+            let sock_name = next;
+            handle.spawn(async move {
+                let socket_path = std::env::var("HGB_SOCKET")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|_| {
+                        if let Ok(home) = std::env::var("HOME") {
+                            let hgb_sock = std::path::PathBuf::from(&home).join(".hgb").join("hgb.sock");
+                            if hgb_sock.exists() {
+                                return hgb_sock;
+                            }
+                            if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+                                let xdg_sock = std::path::PathBuf::from(runtime_dir).join("hgb.sock");
+                                if xdg_sock.exists() {
+                                    return xdg_sock;
+                                }
+                            }
+                            if std::path::Path::new("/tmp/hgb.sock").exists() {
+                                return std::path::PathBuf::from("/tmp/hgb.sock");
+                            }
+                            hgb_sock
+                        } else {
+                            let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+                            std::path::PathBuf::from(runtime_dir).join("hgb.sock")
+                        }
+                    });
+                if !socket_path.exists() {
+                    return;
+                }
+                if let Ok(mut stream) = tokio::net::UnixStream::connect(&socket_path).await {
+                    let req = hgb_core::HgbRequest::ModelSwitch { model: sock_name }.enveloped();
+                    if let Ok(encoded) = bincode::serialize(&req) {
+                        use tokio::io::AsyncWriteExt;
+                        let len = (encoded.len() as u32).to_be_bytes();
+                        if stream.write_all(&len).await.is_ok() {
+                            let _ = stream.write_all(&encoded).await;
+                            let _ = stream.flush().await;
+                        }
+                    }
+                }
+            });
+        } else {
+            let _ = hgb_core::persist_active_model(&persist_name);
+        }
+    }
+
+    /// Append a live streamed token chunk to the active assistant buffer and running DAG node.
+    pub fn apply_stream_delta(&mut self, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        let is_first = self.streaming_buffer.is_empty();
+        if is_first {
+            if let Some(start) = self.processing_start {
+                let ms = (Utc::now() - start).num_milliseconds().max(0) as u64;
+                self.streaming_first_token_ms = Some(ms);
+            }
+        }
+        self.streaming_buffer.push_str(delta);
+        if let Some(node) = self.nodes.last_mut() {
+            if matches!(node.status, CockpitNodeStatus::Running { .. }) {
+                if is_first {
+                    node.scratchpad.clear();
+                }
+                node.scratchpad.push_str(delta);
+                node.status = CockpitNodeStatus::Running { progress_pct: 60 };
+            }
+        }
+        self.chat_scroll = 0;
+    }
+
+    /// Submit current prompt in streaming mode so tokens render live as they arrive.
+    pub fn submit_current_prompt_streaming(
+        &mut self,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<PromptStreamEvent>> {
+        let prompt = self.prompt_input.trim().to_string();
+        if prompt.is_empty() || self.is_processing {
+            return None;
+        }
+
+        let mentions = scan_at_mentions(&prompt);
+        for m in mentions {
+            let _ = self.attach_path(&m);
+        }
+
+        self.prompt_history.push(prompt.clone());
+        self.history_index = self.prompt_history.len();
+        self.draft_prompt.clear();
+        self.prompt_input.clear();
+        self.cursor_position = 0;
+        self.chat_scroll = 0;
+
+        let user_msg_text = if !self.attached_files.is_empty() {
+            let mut chips_line = String::new();
+            for att in &self.attached_files {
+                if !chips_line.is_empty() {
+                    chips_line.push(' ');
+                }
+                match att.kind {
+                    AttachmentKind::File => {
+                        chips_line.push_str(&format!("📎 [{} ({})]", att.filename, att.preview_info));
+                    }
+                    AttachmentKind::Image => {
+                        chips_line.push_str(&format!("🖼️ [{} ({})]", att.filename, att.preview_info));
+                    }
+                }
+            }
+            format!("{}\n\n{}", chips_line, prompt)
+        } else {
+            prompt.clone()
+        };
+        self.add_user_message(user_msg_text);
+
+        let mut synthesized_prompt = prompt.clone();
+        if !self.attached_files.is_empty() {
+            synthesized_prompt.push_str("\n\n=== ATTACHED CONTEXT ===");
+            for att in &self.attached_files {
+                match att.kind {
+                    AttachmentKind::File => {
+                        synthesized_prompt.push_str(&format!("\n\n--- Attached File: {} ({}) ---\n", att.filename, att.preview_info));
+                        if let Some(ref text) = att.content {
+                            synthesized_prompt.push_str("```\n");
+                            synthesized_prompt.push_str(text);
+                            if !text.ends_with('\n') {
+                                synthesized_prompt.push('\n');
+                            }
+                            synthesized_prompt.push_str("```\n");
+                        }
+                    }
+                    AttachmentKind::Image => {
+                        synthesized_prompt.push_str(&format!("\n\n--- Attached Image: {} ({}) ---\nPath: {}\n", att.filename, att.preview_info, att.path));
+                    }
+                }
+            }
+        }
+        self.attached_files.clear();
+
+        let node_id = format!("task-{}", self.nodes.len() + 1);
+        let prompt_preview = if prompt.chars().count() > 28 {
+            let prefix: String = prompt.chars().take(25).collect();
+            format!("{}...", prefix)
+        } else {
+            prompt.clone()
+        };
+
+        let mut node = CockpitDagNode::new(&node_id, format!("Prompt: {}", prompt_preview), &self.model_pill);
+        node.status = CockpitNodeStatus::Running { progress_pct: 10 };
+        node.scratchpad = format!("Dispatched prompt: {}\nAwaiting AI microkernel execution...", synthesized_prompt);
+        self.add_node(node);
+        self.selected_index = self.nodes.len() - 1;
+        self.add_log(format!("[EXEC] Dispatched prompt '{}'", prompt_preview));
+
+        self.is_processing = true;
+        self.processing_tick = 0;
+        self.processing_start = Some(Utc::now());
+        self.processing_prompt_preview = prompt_preview;
+        self.streaming_buffer.clear();
+        self.streaming_first_token_ms = None;
+        self.needs_clear = true;
+
+        let history_context: Vec<(String, String)> = self
+            .conversation
+            .iter()
+            .map(|item| {
+                let role = match &item.sender {
+                    CockpitChatSender::User => "user".to_string(),
+                    CockpitChatSender::System => "system".to_string(),
+                    CockpitChatSender::Assistant { .. } => "assistant".to_string(),
+                };
+                (role, item.content.clone())
+            })
+            .collect();
+
+        self.save_session_to_disk();
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let nid = node_id;
+        let model = self.model_pill.clone();
+        let p = synthesized_prompt;
+        let hist = history_context;
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                execute_prompt_with_history_streaming(nid, model, p, hist, tx).await;
+            });
+        }
+
+        Some(rx)
+    }
+
     /// Submit current prompt in prompt buffer to execution pipeline and return background receiver
     pub fn submit_current_prompt(&mut self) -> Option<tokio::sync::oneshot::Receiver<PromptExecutionResult>> {
         let prompt = self.prompt_input.trim().to_string();
@@ -4011,6 +4220,8 @@ impl CockpitState {
         self.is_processing = false;
         self.processing_prompt_preview.clear();
         self.processing_start = None;
+        self.streaming_buffer.clear();
+        self.streaming_first_token_ms = None;
         self.needs_clear = true;
 
         self.telemetry.total_tokens += result.tokens_used;
@@ -4063,6 +4274,8 @@ impl CockpitState {
         let preview = self.processing_prompt_preview.clone();
         self.processing_prompt_preview.clear();
         self.processing_start = None;
+        self.streaming_buffer.clear();
+        self.streaming_first_token_ms = None;
         self.needs_clear = true;
 
         let node_id = format!("task-{}", self.nodes.len());
@@ -4105,6 +4318,240 @@ pub struct PromptExecutionResult {
     pub is_error: bool,
     pub error_msg: Option<String>,
     pub log_msg: String,
+}
+
+/// Incremental event emitted while streaming an AI response inside `/cockpit`.
+#[derive(Debug, Clone)]
+pub enum PromptStreamEvent {
+    Delta(String),
+    Complete(PromptExecutionResult),
+}
+
+/// Stream tokens directly from local (Ollama) or frontier (Gemini, Anthropic, OpenAI-compatible)
+/// providers for lowest possible TTFT, falling back seamlessly to `execute_prompt_with_history`
+/// when a provider is unavailable or requires Codex/Copilot/daemon failover.
+pub async fn execute_prompt_with_history_streaming(
+    node_id: String,
+    model_pill: String,
+    prompt: String,
+    history: Vec<(String, String)>,
+    tx: tokio::sync::mpsc::UnboundedSender<PromptStreamEvent>,
+) {
+    let start_time = Utc::now().timestamp_millis();
+    let resolved_model = if model_pill == "auto" {
+        if hgb_core::GeminiProvider::is_available() {
+            "gemini-2.5-flash".to_string()
+        } else if hgb_core::AnthropicProvider::is_available() {
+            "claude-sonnet-5-5".to_string()
+        } else if hgb_core::CodexAuthEngine::is_available() {
+            "gpt-6-astra".to_string()
+        } else if hgb_core::OpenAiCompatibleProvider::discover_deepseek().is_some() {
+            "deepseek-flash".to_string()
+        } else if hgb_core::OpenAiCompatibleProvider::discover_xai().is_some() {
+            "grok-4.7".to_string()
+        } else if hgb_core::OpenAiCompatibleProvider::discover_mistral().is_some() {
+            "mistral-large-latest".to_string()
+        } else if hgb_core::OpenAiCompatibleProvider::is_openai_available() {
+            "gpt-5.4".to_string()
+        } else if hgb_core::OllamaProvider::is_available() {
+            "qwen2.5-coder:1.5b".to_string()
+        } else {
+            "gemini-2.5-flash".to_string()
+        }
+    } else {
+        model_pill.clone()
+    };
+
+    let force_ipc = std::env::var("HGB_FORCE_DAEMON_IPC").ok().as_deref() == Some("1");
+    if force_ipc {
+        let res = execute_prompt_with_history(node_id, resolved_model, prompt, history).await;
+        let _ = tx.send(PromptStreamEvent::Complete(res));
+        return;
+    }
+
+    let is_local_model = hgb_core::OllamaProvider::is_ollama_model(&resolved_model);
+    let truncate_utf8 = |s: &str, max_chars: usize| -> String {
+        if s.chars().count() <= max_chars {
+            s.to_string()
+        } else {
+            let mut out: String = s.chars().take(max_chars).collect();
+            out.push_str("...");
+            out
+        }
+    };
+
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let ground_budget = if is_local_model { 900 } else { 3500 };
+    let grounded_prompt = if let Ok((augmented, report)) =
+        hgb_core::UniversalPromptGrounder::ground_prompt(&prompt, &cwd, ground_budget).await
+    {
+        if report.estimated_total_tokens > 0 {
+            augmented
+        } else {
+            prompt.clone()
+        }
+    } else {
+        prompt.clone()
+    };
+
+    let system_instructions = "\
+You are Hagibis (hgb), an elite Systems Rust & Autonomous AI Agent runtime.
+Answer directly in clear natural language or Markdown — never wrap normal replies in JSON unless explicitly asked.";
+
+    let (provider_key, _) = hgb_core::classify_model_provider(&resolved_model);
+    let emitted_any = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tx_delta = tx.clone();
+    let emitted_flag = emitted_any.clone();
+
+    let stream_res: Option<hgb_core::Result<String>> = if is_local_model
+        && hgb_core::OllamaProvider::is_available()
+    {
+        if let Some(ollama) = hgb_core::OllamaProvider::auto_discover() {
+            let mut buf = String::new();
+            for (role, cnt) in history.iter().rev().take(4).rev() {
+                buf.push_str(&format!("{}: {}\n\n", role.to_uppercase(), truncate_utf8(cnt, 400)));
+            }
+            buf.push_str(&format!("USER: {}\n\nASSISTANT: ", grounded_prompt));
+            Some(
+                ollama
+                    .complete_prompt_streaming(&buf, Some(&resolved_model), move |delta| {
+                        emitted_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        let _ = tx_delta.send(PromptStreamEvent::Delta(delta.to_string()));
+                    })
+                    .await,
+            )
+        } else {
+            None
+        }
+    } else if provider_key == "anthropic" && hgb_core::AnthropicProvider::is_available() {
+        if let Some(anthropic) = hgb_core::AnthropicProvider::auto_discover() {
+            let mut msgs = Vec::new();
+            for (role, cnt) in history.iter().rev().take(6).rev() {
+                if role == "assistant" {
+                    msgs.push(hgb_core::AnthropicMessage::assistant(truncate_utf8(cnt, 1200)));
+                } else {
+                    msgs.push(hgb_core::AnthropicMessage::user(truncate_utf8(cnt, 1200)));
+                }
+            }
+            msgs.push(hgb_core::AnthropicMessage::user(&grounded_prompt));
+            Some(
+                anthropic
+                    .messages_streaming(
+                        &msgs,
+                        Some(&resolved_model),
+                        None,
+                        Some(system_instructions),
+                        None,
+                        move |delta| {
+                            emitted_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                            let _ = tx_delta.send(PromptStreamEvent::Delta(delta.to_string()));
+                        },
+                    )
+                    .await,
+            )
+        } else {
+            None
+        }
+    } else if matches!(
+        provider_key,
+        "openai" | "deepseek" | "xai" | "mistral" | "groq" | "nvidia" | "openrouter"
+    ) {
+        let prov_opt = match provider_key {
+            "deepseek" => hgb_core::OpenAiCompatibleProvider::discover_deepseek()
+                .or_else(hgb_core::OpenAiCompatibleProvider::discover_openrouter),
+            "xai" => hgb_core::OpenAiCompatibleProvider::discover_xai(),
+            "mistral" => hgb_core::OpenAiCompatibleProvider::discover_mistral(),
+            "groq" => hgb_core::OpenAiCompatibleProvider::discover_groq(),
+            "nvidia" => hgb_core::OpenAiCompatibleProvider::discover_nvidia(),
+            "openrouter" => hgb_core::OpenAiCompatibleProvider::discover_openrouter(),
+            _ => hgb_core::OpenAiCompatibleProvider::discover_openai(),
+        };
+        if let Some(prov) = prov_opt {
+            let mut msgs = vec![hgb_core::ChatMessage::system(system_instructions)];
+            for (role, cnt) in history.iter().rev().take(6).rev() {
+                match role.as_str() {
+                    "assistant" => msgs.push(hgb_core::ChatMessage::assistant(truncate_utf8(cnt, 1200))),
+                    "system" => msgs.push(hgb_core::ChatMessage::system(truncate_utf8(cnt, 1200))),
+                    _ => msgs.push(hgb_core::ChatMessage::user(truncate_utf8(cnt, 1200))),
+                }
+            }
+            msgs.push(hgb_core::ChatMessage::user(&grounded_prompt));
+            Some(
+                prov.chat_completion_streaming(&msgs, Some(&resolved_model), None, None, move |delta| {
+                    emitted_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let _ = tx_delta.send(PromptStreamEvent::Delta(delta.to_string()));
+                })
+                .await,
+            )
+        } else {
+            None
+        }
+    } else if !is_local_model && hgb_core::GeminiProvider::is_available() {
+        if let Some(gemini) = hgb_core::GeminiProvider::auto_discover() {
+            let multi_prompt = if history.is_empty() {
+                grounded_prompt.clone()
+            } else {
+                let mut buf = String::from("Conversation History:\n");
+                for (role, cnt) in history.iter().rev().take(6).rev() {
+                    buf.push_str(&format!("{}: {}\n", role.to_uppercase(), truncate_utf8(cnt, 1200)));
+                }
+                buf.push_str(&format!("\nCurrent Request:\n{}\n", grounded_prompt));
+                buf
+            };
+            Some(
+                gemini
+                    .complete_streaming(&multi_prompt, Some(&resolved_model), move |delta| {
+                        emitted_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        let _ = tx_delta.send(PromptStreamEvent::Delta(delta.to_string()));
+                    })
+                    .await,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    match stream_res {
+        Some(Ok(output)) => {
+            let elapsed = (Utc::now().timestamp_millis() - start_time).max(1) as u64;
+            let approx_tokens = (output.len() / 4 + prompt.len() / 4).max(1) as u64;
+            let log_msg = format!("[STREAM] Completed in {}ms (~{} tok)", elapsed, approx_tokens);
+            let _ = tx.send(PromptStreamEvent::Complete(PromptExecutionResult {
+                node_id,
+                model: resolved_model,
+                prompt,
+                output,
+                tokens_used: approx_tokens,
+                duration_ms: elapsed,
+                tool_call: None,
+                is_error: false,
+                error_msg: None,
+                log_msg,
+            }));
+        }
+        Some(Err(err)) if emitted_any.load(std::sync::atomic::Ordering::Relaxed) => {
+            let elapsed = (Utc::now().timestamp_millis() - start_time).max(1) as u64;
+            let msg = err.to_string();
+            let _ = tx.send(PromptStreamEvent::Complete(PromptExecutionResult {
+                node_id,
+                model: resolved_model,
+                prompt,
+                output: format!("Error: {}", msg),
+                tokens_used: 0,
+                duration_ms: elapsed,
+                tool_call: None,
+                is_error: true,
+                error_msg: Some(msg.clone()),
+                log_msg: format!("[STREAM_ERR] {}", msg),
+            }));
+        }
+        _ => {
+            let res = execute_prompt_with_history(node_id, resolved_model, prompt, history).await;
+            let _ = tx.send(PromptStreamEvent::Complete(res));
+        }
+    }
 }
 
 /// Backward-compatible wrapper for execute_prompt_with_history without prior history
@@ -6495,8 +6942,47 @@ impl CockpitState {
             }
         }
 
-        // If actively processing a prompt, display responsive animated processing card
-        if self.is_processing {
+        // If actively processing a prompt, render live streamed tokens immediately once first chunk arrives;
+        // otherwise display responsive animated processing card.
+        if self.is_processing && !self.streaming_buffer.is_empty() {
+            let elapsed_str = if let Some(start) = self.processing_start {
+                let millis = (Utc::now() - start).num_milliseconds().max(0);
+                format!("{:.1}s", millis as f64 / 1000.0)
+            } else {
+                "0.0s".to_string()
+            };
+            let ttft_part = match self.streaming_first_token_ms {
+                Some(ms) => format!(" • TTFT {}ms", ms),
+                None => String::new(),
+            };
+            chat_lines.push(Line::from(vec![
+                Span::styled(
+                    format!("🪽 {} ", self.model_pill),
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("(streaming • {}{}) [Esc to cancel]", elapsed_str, ttft_part),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]));
+            let raw_lines: Vec<&str> = self.streaming_buffer.lines().collect();
+            let tail_ends_nl = self.streaming_buffer.ends_with('\n');
+            for (idx, line) in raw_lines.iter().enumerate() {
+                let is_last = idx + 1 == raw_lines.len() && !tail_ends_nl;
+                if is_last {
+                    chat_lines.push(Line::from(vec![
+                        Span::raw((*line).to_string()),
+                        Span::styled("▌", Style::default().fg(Color::Cyan)),
+                    ]));
+                } else {
+                    chat_lines.push(Line::from((*line).to_string()));
+                }
+            }
+            if tail_ends_nl || raw_lines.is_empty() {
+                chat_lines.push(Line::from(vec![Span::styled("▌", Style::default().fg(Color::Cyan))]));
+            }
+            chat_lines.push(Line::from(""));
+        } else if self.is_processing {
             const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
             const PULSE_COLORS: &[Color] = &[
                 Color::Cyan,
@@ -7333,7 +7819,7 @@ impl CockpitState {
     }
 
     async fn event_loop<B: ratatui::backend::Backend>(&mut self, terminal: &mut Terminal<B>) -> io::Result<()> {
-        let mut prompt_rx: Option<tokio::sync::oneshot::Receiver<PromptExecutionResult>> = None;
+        let mut prompt_rx: Option<tokio::sync::mpsc::UnboundedReceiver<PromptStreamEvent>> = None;
 
         // Automatically refresh local (Ollama/GGUF/local servers) & frontier serving AI models on startup
         let (model_tx, mut model_rx_opt) = {
@@ -7369,20 +7855,33 @@ impl CockpitState {
                 }
             }
 
-            // Check background prompt execution if active
+            // Check background prompt stream if active (drain all pending deltas each tick)
             if self.is_processing {
                 self.processing_tick = self.processing_tick.wrapping_add(1);
                 if let Some(mut rx) = prompt_rx.take() {
-                    match rx.try_recv() {
-                        Ok(res) => {
-                            self.apply_prompt_result(res);
+                    let mut keep_rx = true;
+                    loop {
+                        match rx.try_recv() {
+                            Ok(PromptStreamEvent::Delta(delta)) => {
+                                self.apply_stream_delta(&delta);
+                            }
+                            Ok(PromptStreamEvent::Complete(res)) => {
+                                self.apply_prompt_result(res);
+                                keep_rx = false;
+                                break;
+                            }
+                            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                                break;
+                            }
+                            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                                self.cancel_processing();
+                                keep_rx = false;
+                                break;
+                            }
                         }
-                        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                            prompt_rx = Some(rx);
-                        }
-                        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                            self.cancel_processing();
-                        }
+                    }
+                    if keep_rx {
+                        prompt_rx = Some(rx);
                     }
                 }
             }
@@ -7395,7 +7894,7 @@ impl CockpitState {
             terminal.draw(|f| self.render_ui(f))?;
 
             let poll_wait = if self.is_processing {
-                Duration::from_millis(50)
+                Duration::from_millis(30)
             } else {
                 Duration::from_millis(250)
             };
@@ -7492,15 +7991,14 @@ impl CockpitState {
                                         }
                                         KeyCode::Enter => {
                                             if let Some((new_model, _)) = filtered_models.get(*selected) {
-                                                self.model_pill = new_model.clone();
-                                                let _ = hgb_core::persist_active_model(new_model);
-                                                if new_model == "auto" {
+                                                let chosen = new_model.clone();
+                                                self.on_model_switched(&chosen);
+                                                if chosen == "auto" {
                                                     self.add_system_notice("Active model set to: ✨ Smart Auto-Route (Autonomous Task Router enabled)".to_string());
-                                                } else if hgb_core::OllamaProvider::is_ollama_model(new_model) && hgb_core::OllamaProvider::is_available() {
-                                                    hgb_core::OllamaProvider::prewarm_model_async(None, new_model);
-                                                    self.add_system_notice(format!("Active model switched to: {} (warming weights in background)", new_model));
+                                                } else if hgb_core::OllamaProvider::is_ollama_model(&chosen) {
+                                                    self.add_system_notice(format!("Active model switched to: {} (unloading previous & warming weights in background)", chosen));
                                                 } else {
-                                                    self.add_system_notice(format!("Active model switched to: {}", new_model));
+                                                    self.add_system_notice(format!("Active model switched to: {} (warming TLS/auth in background)", chosen));
                                                 }
                                             }
                                             self.overlay = CockpitOverlay::None;
@@ -8076,13 +8574,11 @@ impl CockpitState {
                                                 let token = clean.split_whitespace().next().unwrap_or(clean);
                                                 let final_name = token.trim_matches(|c| c == '\'' || c == '"' || c == '`' || c == '(' || c == ')' || c == '[' || c == ']');
                                                 if !final_name.is_empty() {
-                                                    self.model_pill = final_name.to_string();
-                                                    let _ = hgb_core::persist_active_model(final_name);
-                                                    if hgb_core::OllamaProvider::is_ollama_model(final_name) && hgb_core::OllamaProvider::is_available() {
-                                                        hgb_core::OllamaProvider::prewarm_model_async(None, final_name);
-                                                        self.add_system_notice(format!("Active model set to: {} (warming weights in background)", final_name));
+                                                    self.on_model_switched(final_name);
+                                                    if hgb_core::OllamaProvider::is_ollama_model(final_name) {
+                                                        self.add_system_notice(format!("Active model set to: {} (unloading previous & warming weights in background)", final_name));
                                                     } else {
-                                                        self.add_system_notice(format!("Active model set to: {}", final_name));
+                                                        self.add_system_notice(format!("Active model set to: {} (warming TLS/auth in background)", final_name));
                                                     }
                                                 }
                                             }
@@ -8304,7 +8800,7 @@ impl CockpitState {
                                     }
                                     self.clear_prompt();
                                 } else if !input.is_empty() && !self.is_processing {
-                                    prompt_rx = self.submit_current_prompt();
+                                    prompt_rx = self.submit_current_prompt_streaming();
                                 }
                             }
                             KeyCode::Backspace => {
@@ -8981,5 +9477,38 @@ async fn test_scroll_pill_click_to_bottom() {
         assert!(rendered.contains("low"), "HUD should render MGLRU pressure");
         assert!(rendered.contains("Tasks:"), "HUD should render active task counter");
         assert!(rendered.contains("WS HUD: LIVE"), "HUD should display live WebSocket status");
+    }
+
+    #[test]
+    fn test_cockpit_streaming_buffer_and_finalize() {
+        let mut state = CockpitState::new();
+        let mut node = CockpitDagNode::new("task-1", "Prompt: hi", "gemini-2.5-flash");
+        node.status = CockpitNodeStatus::Running { progress_pct: 10 };
+        node.scratchpad = "Awaiting AI microkernel execution...".to_string();
+        state.add_node(node);
+        state.is_processing = true;
+        state.processing_start = Some(Utc::now());
+
+        state.apply_stream_delta("Hello ");
+        state.apply_stream_delta("world!");
+        assert_eq!(state.streaming_buffer, "Hello world!");
+        assert!(state.streaming_first_token_ms.is_some());
+        assert_eq!(state.nodes[0].scratchpad, "Hello world!");
+
+        state.apply_prompt_result(PromptExecutionResult {
+            node_id: "task-1".to_string(),
+            model: "gemini-2.5-flash".to_string(),
+            prompt: "hi".to_string(),
+            output: "Hello world!".to_string(),
+            tokens_used: 3,
+            duration_ms: 42,
+            tool_call: None,
+            is_error: false,
+            error_msg: None,
+            log_msg: "[STREAM] ok".to_string(),
+        });
+        assert!(!state.is_processing);
+        assert!(state.streaming_buffer.is_empty());
+        assert!(state.streaming_first_token_ms.is_none());
     }
 }

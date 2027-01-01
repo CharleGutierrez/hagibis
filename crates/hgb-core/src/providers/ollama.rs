@@ -45,6 +45,10 @@ const CACHE_TTL_SECS: u64 = 30;
 static OLLAMA_AVAIL_CACHE: RwLock<Option<(std::time::Instant, String, bool)>> = RwLock::new(None);
 const AVAIL_CACHE_TTL_SECS: u64 = 15;
 
+/// Deduplication cache for recent model prewarms (prevents competing CLI + daemon prewarms)
+static LAST_PREWARMED_MODEL: RwLock<Option<(std::time::Instant, String)>> = RwLock::new(None);
+const PREWARM_DEDUP_SECS: u64 = 5;
+
 /// Cached check for low-spec host RAM (<= 9 GiB)
 static IS_LOW_SPEC_MEM: OnceLock<bool> = OnceLock::new();
 
@@ -379,21 +383,43 @@ impl OllamaProvider {
         avail
     }
 
-    /// Fire-and-forget background prewarm so switching to a local Ollama model loads weights into RAM immediately.
-    pub fn prewarm_model_async(base_url: Option<&str>, model: &str) {
-        if cfg!(test) || std::env::var("RUST_TEST").is_ok() || std::env::var("HGB_OLLAMA_MOCK").is_ok() {
-            return;
+    /// Build the `/api/chat` prewarm payload using the exact same `options` (`num_ctx`,
+    /// `num_thread`, `num_batch`) as `complete_prompt` so Ollama does not evict and reload
+    /// the model on the first prompt after switching.
+    pub fn build_prewarm_payload(resolved_model: &str, keep_alive: &str) -> Value {
+        let mut payload = serde_json::json!({
+            "model": resolved_model,
+            "messages": [],
+            "keep_alive": keep_alive,
+            "stream": false,
+            "think": false,
+        });
+        if let Some(opts) = Self::build_inference_options_with_prompt(Some("")) {
+            payload["options"] = opts;
         }
+        payload
+    }
+
+    fn strip_local_prefix(model: &str) -> &str {
         let trimmed = model.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let clean = trimmed
+        trimmed
             .strip_prefix("ollama/")
             .or_else(|| trimmed.strip_prefix("local/"))
             .or_else(|| trimmed.strip_prefix("gguf/"))
+            .or_else(|| trimmed.strip_prefix("hf/"))
+            .or_else(|| trimmed.strip_prefix("huggingface/"))
+            .or_else(|| trimmed.strip_prefix("ollama:"))
+            .or_else(|| trimmed.strip_prefix("local:"))
             .unwrap_or(trimmed)
-            .to_string();
+    }
+
+    /// Best-effort unload of a local Ollama model (`keep_alive: 0`) to reclaim RAM immediately
+    /// when switching to a different local or frontier model on memory-constrained hosts.
+    pub fn unload_model_async(base_url: Option<&str>, model: &str) {
+        if cfg!(test) || std::env::var("RUST_TEST").is_ok() || std::env::var("HGB_OLLAMA_MOCK").is_ok() {
+            return;
+        }
+        let clean = Self::strip_local_prefix(model).to_string();
         if clean.is_empty() {
             return;
         }
@@ -403,7 +429,6 @@ impl OllamaProvider {
             .unwrap_or_else(|| DEFAULT_OLLAMA_HOST.to_string())
             .trim_end_matches('/')
             .to_string();
-        let keep_alive = std::env::var("OLLAMA_KEEP_ALIVE").unwrap_or_else(|_| "10m".to_string());
         tokio::spawn(async move {
             let prov = OllamaProvider::new(Some(base.clone()), Some(clean.clone()));
             let resolved = prov.resolve_target_model(Some(&clean));
@@ -411,11 +436,87 @@ impl OllamaProvider {
             let payload = serde_json::json!({
                 "model": resolved,
                 "messages": [],
-                "keep_alive": keep_alive,
+                "keep_alive": 0,
                 "stream": false,
             });
+            let _ = shared_ollama_client()
+                .post(&endpoint)
+                .timeout(Duration::from_secs(3))
+                .json(&payload)
+                .send()
+                .await;
+        });
+    }
+
+    /// Fire-and-forget background switch: unloads `previous_model` (if a different local Ollama
+    /// model) and prewarms `model` with matching inference `options` (`num_ctx`/`num_thread`/
+    /// `num_batch`). Deduplicated for 5s per target model.
+    pub fn switch_and_prewarm_model_async(
+        base_url: Option<&str>,
+        previous_model: Option<&str>,
+        model: &str,
+    ) {
+        if cfg!(test) || std::env::var("RUST_TEST").is_ok() || std::env::var("HGB_OLLAMA_MOCK").is_ok() {
+            return;
+        }
+        let clean_new = Self::strip_local_prefix(model).to_string();
+        if clean_new.is_empty() {
+            return;
+        }
+        if let Ok(mut lock) = LAST_PREWARMED_MODEL.write() {
+            if let Some((instant, ref last)) = *lock {
+                if last == &clean_new && instant.elapsed() < Duration::from_secs(PREWARM_DEDUP_SECS) {
+                    return;
+                }
+            }
+            *lock = Some((std::time::Instant::now(), clean_new.clone()));
+        }
+        let prev_to_unload = previous_model.and_then(|prev| {
+            if !Self::is_ollama_model(prev) {
+                return None;
+            }
+            let clean_prev = Self::strip_local_prefix(prev);
+            if clean_prev.is_empty() || clean_prev.eq_ignore_ascii_case(&clean_new) {
+                None
+            } else {
+                Some(clean_prev.to_string())
+            }
+        });
+        let base = base_url
+            .map(ToString::to_string)
+            .or_else(|| std::env::var("OLLAMA_HOST").ok())
+            .unwrap_or_else(|| DEFAULT_OLLAMA_HOST.to_string())
+            .trim_end_matches('/')
+            .to_string();
+        let keep_alive = std::env::var("OLLAMA_KEEP_ALIVE").unwrap_or_else(|_| "10m".to_string());
+        tokio::spawn(async move {
+            let endpoint = format!("{}/api/chat", base);
+            if let Some(prev_model) = prev_to_unload {
+                let prev_prov = OllamaProvider::new(Some(base.clone()), Some(prev_model.clone()));
+                let prev_resolved = prev_prov.resolve_target_model(Some(&prev_model));
+                let unload_payload = serde_json::json!({
+                    "model": prev_resolved,
+                    "messages": [],
+                    "keep_alive": 0,
+                    "stream": false,
+                });
+                let _ = shared_ollama_client()
+                    .post(&endpoint)
+                    .timeout(Duration::from_secs(3))
+                    .json(&unload_payload)
+                    .send()
+                    .await;
+            }
+            let prov = OllamaProvider::new(Some(base.clone()), Some(clean_new.clone()));
+            let resolved = prov.resolve_target_model(Some(&clean_new));
+            let payload = Self::build_prewarm_payload(&resolved, &keep_alive);
             let _ = shared_ollama_client().post(&endpoint).json(&payload).send().await;
         });
+    }
+
+    /// Fire-and-forget background prewarm so switching to a local Ollama model loads weights into RAM immediately.
+    pub fn prewarm_model_async(base_url: Option<&str>, model: &str) {
+        Self::switch_and_prewarm_model_async(base_url, None, model);
     }
 
     /// Decide whether to enable hidden reasoning/thinking tokens for models that support `think`.
@@ -431,45 +532,56 @@ impl OllamaProvider {
             || lower.contains("prove mathematically")
     }
 
-    /// Read an Ollama NDJSON streaming response into a single completion string.
-    async fn read_ndjson_completion(mut resp: reqwest::Response) -> Result<String> {
-        let mut line_buf = Vec::<u8>::new();
-        let mut content_buf = String::new();
-        let mut thinking_buf = String::new();
-
-        let process_line = |line: &[u8], content_buf: &mut String, thinking_buf: &mut String| {
-            let Ok(text) = std::str::from_utf8(line) else {
-                return false;
-            };
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                return false;
-            }
-            if let Ok(chunk) = serde_json::from_str::<OllamaChatResponse>(trimmed) {
-                if let Some(msg) = chunk.message {
-                    if !msg.content.is_empty() {
-                        content_buf.push_str(&msg.content);
-                    }
-                    if let Some(th) = msg.thinking {
-                        if !th.is_empty() {
-                            thinking_buf.push_str(&th);
-                        }
-                    }
+    /// Parse a single Ollama NDJSON line, appending to buffers and invoking `on_delta` for live tokens.
+    fn process_ndjson_line<F: FnMut(&str)>(
+        line: &[u8],
+        content_buf: &mut String,
+        thinking_buf: &mut String,
+        on_delta: &mut F,
+    ) -> bool {
+        let Ok(text) = std::str::from_utf8(line) else {
+            return false;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Ok(chunk) = serde_json::from_str::<OllamaChatResponse>(trimmed) {
+            if let Some(msg) = chunk.message {
+                if !msg.content.is_empty() {
+                    on_delta(&msg.content);
+                    content_buf.push_str(&msg.content);
                 }
-                if let Some(resp_txt) = chunk.response {
-                    if !resp_txt.is_empty() {
-                        content_buf.push_str(&resp_txt);
-                    }
-                }
-                if let Some(th) = chunk.thinking {
+                if let Some(th) = msg.thinking {
                     if !th.is_empty() {
                         thinking_buf.push_str(&th);
                     }
                 }
-                return chunk.done == Some(true);
             }
-            false
-        };
+            if let Some(resp_txt) = chunk.response {
+                if !resp_txt.is_empty() {
+                    on_delta(&resp_txt);
+                    content_buf.push_str(&resp_txt);
+                }
+            }
+            if let Some(th) = chunk.thinking {
+                if !th.is_empty() {
+                    thinking_buf.push_str(&th);
+                }
+            }
+            return chunk.done == Some(true);
+        }
+        false
+    }
+
+    /// Read an Ollama NDJSON streaming response, forwarding each content delta live to `on_delta`.
+    async fn read_ndjson_completion_with_callback<F: FnMut(&str) + Send>(
+        mut resp: reqwest::Response,
+        mut on_delta: F,
+    ) -> Result<String> {
+        let mut line_buf = Vec::<u8>::new();
+        let mut content_buf = String::new();
+        let mut thinking_buf = String::new();
 
         while let Some(bytes) = resp
             .chunk()
@@ -480,7 +592,7 @@ impl OllamaProvider {
             let mut done = false;
             while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = line_buf.drain(..=pos).collect();
-                if process_line(&line, &mut content_buf, &mut thinking_buf) {
+                if Self::process_ndjson_line(&line, &mut content_buf, &mut thinking_buf, &mut on_delta) {
                     done = true;
                     break;
                 }
@@ -491,16 +603,22 @@ impl OllamaProvider {
         }
 
         if !line_buf.is_empty() {
-            let _ = process_line(&line_buf, &mut content_buf, &mut thinking_buf);
+            let _ = Self::process_ndjson_line(&line_buf, &mut content_buf, &mut thinking_buf, &mut on_delta);
         }
 
         if !content_buf.is_empty() {
             Ok(content_buf)
         } else if !thinking_buf.is_empty() {
+            on_delta(&thinking_buf);
             Ok(thinking_buf)
         } else {
             Err(HgbError::Provider("Empty response returned by Ollama".into()))
         }
+    }
+
+    /// Read an Ollama NDJSON streaming response into a single completion string.
+    async fn read_ndjson_completion(resp: reqwest::Response) -> Result<String> {
+        Self::read_ndjson_completion_with_callback(resp, |_| {}).await
     }
 
     /// Auto-discover local Ollama server and installed models dynamically
@@ -604,28 +722,24 @@ impl OllamaProvider {
     /// Automatically checks against the live installed models currently held by Ollama!
     pub fn is_ollama_model(model: &str) -> bool {
         let m = model.trim().to_lowercase();
-        let clean = m
-            .strip_prefix("ollama/")
-            .or_else(|| m.strip_prefix("local/"))
-            .or_else(|| m.strip_prefix("gguf/"))
-            .or_else(|| m.strip_prefix("hf/"))
-            .or_else(|| m.strip_prefix("huggingface/"))
-            .or_else(|| m.strip_prefix("ollama:"))
-            .or_else(|| m.strip_prefix("local:"))
-            .unwrap_or(&m);
 
-        // 1. Check if model is held by local Ollama!
-        if Self::is_installed_model(clean) || Self::is_installed_model(&m) {
+        // 1. Explicit local prefixes/aliases (O(1), zero network probes)
+        if m == "ollama"
+            || m == "local"
+            || m == "in-process-gguf"
+            || m.starts_with("ollama/")
+            || m.starts_with("local/")
+            || m.starts_with("gguf/")
+            || m.starts_with("hf/")
+            || m.starts_with("huggingface/")
+            || m.starts_with("ollama:")
+            || m.starts_with("local:")
+        {
             return true;
         }
 
-        // 2. Generic local aliases
-        if m == "ollama" || m == "local" || m == "in-process-gguf" || m.starts_with("ollama/") || m.starts_with("local/") || m.starts_with("gguf/") {
-            return true;
-        }
-
-        // 2b. Never classify explicit frontier/cloud API slugs as local Ollama models
-        // (unless tagged with an Ollama tag such as `deepseek-coder:6.7b`).
+        // 2. Fast-path O(1) rejection for explicit frontier/cloud API slugs BEFORE any
+        //    blocking Ollama TCP `/api/tags` probe (unless tagged with `:` like `deepseek-coder:6.7b`).
         if !m.contains(':')
             && (m.starts_with("claude-")
                 || m.starts_with("gpt-")
@@ -655,6 +769,12 @@ impl OllamaProvider {
                 || m.starts_with("deepseek/"))
         {
             return false;
+        }
+
+        // 3. Check if model is actually installed in local Ollama
+        let clean = Self::strip_local_prefix(&m);
+        if Self::is_installed_model(clean) || Self::is_installed_model(&m) {
+            return true;
         }
 
         // 3. Fallback well-known open-source local model architectures
@@ -998,15 +1118,20 @@ impl OllamaProvider {
         messages
     }
 
-    /// Execute completion query against Ollama /api/chat (with /api/generate fallback)
-    pub async fn complete_prompt(&self, prompt: &str, model: Option<&str>) -> Result<String> {
+    /// Execute completion query against Ollama `/api/chat`, streaming tokens live via `on_delta`.
+    pub async fn complete_prompt_streaming<F: FnMut(&str) + Send>(
+        &self,
+        prompt: &str,
+        model: Option<&str>,
+        mut on_delta: F,
+    ) -> Result<String> {
         let resolved_model_str = self.resolve_target_model(model);
         let effective_model = resolved_model_str.as_str();
 
-        // Bypass actual Ollama calls only during unit tests or explicit mock opt-in
-        // (never gate on CARGO_MANIFEST_DIR, which is set during `cargo run`).
         if cfg!(test) || std::env::var("RUST_TEST").is_ok() || std::env::var("HGB_OLLAMA_MOCK").is_ok() {
-            return Ok("{\"test_mode\": true, \"generated\": true}".to_string());
+            let mock = "{\"test_mode\": true, \"generated\": true}";
+            on_delta(mock);
+            return Ok(mock.to_string());
         }
         let endpoint = format!("{}/api/chat", self.base_url);
 
@@ -1038,14 +1163,12 @@ impl OllamaProvider {
         match resp_result {
             Ok(resp) => {
                 if resp.status().is_success() {
-                    return Self::read_ndjson_completion(resp).await;
+                    return Self::read_ndjson_completion_with_callback(resp, on_delta).await;
                 }
 
                 let status_code = resp.status();
                 let error_text = resp.text().await.unwrap_or_default();
 
-                // Auto-Recovery 1: If request exceeds context size (HTTP 400 exceed_context_size_error),
-                // dynamically auto-expand num_ctx to accommodate the prompt and retry immediately!
                 if status_code.as_u16() == 400
                     && (error_text.contains("exceed_context_size_error")
                         || error_text.contains("exceeds the available context size"))
@@ -1073,14 +1196,13 @@ impl OllamaProvider {
                         .await
                     {
                         if retry_resp.status().is_success() {
-                            if let Ok(txt) = Self::read_ndjson_completion(retry_resp).await {
+                            if let Ok(txt) = Self::read_ndjson_completion_with_callback(retry_resp, &mut on_delta).await {
                                 return Ok(txt);
                             }
                         }
                     }
                 }
 
-                // Auto-Recovery 2: If model not found (404), trigger smart auto-recovery with installed models
                 if status_code.as_u16() == 404 {
                     if error_text.contains("not found") {
                         let installed = Self::installed_model_names();
@@ -1089,7 +1211,7 @@ impl OllamaProvider {
                             retry_payload.model = fallback_model.as_str();
                             if let Ok(retry_resp) = self.client.post(&endpoint).headers(headers.clone()).json(&retry_payload).send().await {
                                 if retry_resp.status().is_success() {
-                                    if let Ok(txt) = Self::read_ndjson_completion(retry_resp).await {
+                                    if let Ok(txt) = Self::read_ndjson_completion_with_callback(retry_resp, &mut on_delta).await {
                                         let _ = crate::persist_active_model(fallback_model);
                                         return Ok(txt);
                                     }
@@ -1102,8 +1224,7 @@ impl OllamaProvider {
                         )));
                     }
 
-                    // If /api/chat not supported, fallback to /api/generate
-                    return self.generate_fallback(prompt, effective_model).await;
+                    return self.generate_fallback_streaming(prompt, effective_model, on_delta).await;
                 }
 
                 Err(HgbError::Provider(format!(
@@ -1112,15 +1233,13 @@ impl OllamaProvider {
                 )))
             }
             Err(e) => {
-                // Never double-wait on timeout by retrying /api/generate
                 if e.is_timeout() {
                     return Err(HgbError::Network(format!(
                         "Ollama request timed out on '{}' at {}: {}",
                         effective_model, self.base_url, e
                     )));
                 }
-                // Try fallback to /api/generate
-                self.generate_fallback(prompt, effective_model).await.map_err(|_| {
+                self.generate_fallback_streaming(prompt, effective_model, on_delta).await.map_err(|_| {
                     HgbError::Network(format!(
                         "Failed to communicate with local Ollama server at {}: {}. Ensure 'ollama serve' is running.",
                         self.base_url, e
@@ -1130,7 +1249,17 @@ impl OllamaProvider {
         }
     }
 
-    async fn generate_fallback(&self, prompt: &str, model: &str) -> Result<String> {
+    /// Execute completion query against Ollama /api/chat (with /api/generate fallback)
+    pub async fn complete_prompt(&self, prompt: &str, model: Option<&str>) -> Result<String> {
+        self.complete_prompt_streaming(prompt, model, |_| {}).await
+    }
+
+    async fn generate_fallback_streaming<F: FnMut(&str) + Send>(
+        &self,
+        prompt: &str,
+        model: &str,
+        mut on_delta: F,
+    ) -> Result<String> {
         let endpoint = format!("{}/api/generate", self.base_url);
         let keep_alive_env = std::env::var("OLLAMA_KEEP_ALIVE").unwrap_or_else(|_| "10m".to_string());
         let mut payload = serde_json::json!({
@@ -1157,7 +1286,6 @@ impl OllamaProvider {
             let status = resp.status();
             let err = resp.text().await.unwrap_or_default();
 
-            // Auto-expand num_ctx and retry if context size exceeded in generate fallback
             if status.as_u16() == 400
                 && (err.contains("exceed_context_size_error")
                     || err.contains("exceeds the available context size"))
@@ -1177,7 +1305,7 @@ impl OllamaProvider {
 
                 if let Ok(retry_resp) = self.client.post(&endpoint).json(&retry_payload).send().await {
                     if retry_resp.status().is_success() {
-                        if let Ok(txt) = Self::read_ndjson_completion(retry_resp).await {
+                        if let Ok(txt) = Self::read_ndjson_completion_with_callback(retry_resp, &mut on_delta).await {
                             return Ok(txt);
                         }
                     }
@@ -1194,7 +1322,7 @@ impl OllamaProvider {
             return Err(HgbError::Provider(format!("Ollama generate error {}: {}", status, err)));
         }
 
-        Self::read_ndjson_completion(resp).await
+        Self::read_ndjson_completion_with_callback(resp, on_delta).await
     }
 
     /// Generate real embeddings by calling the Ollama embeddings API with default model
@@ -1460,6 +1588,30 @@ mod tests {
         assert!(opts_large.is_some());
         let num_ctx_large = opts_large.unwrap().get("num_ctx").unwrap().as_u64().unwrap();
         assert!(num_ctx_large >= 16384);
+    }
+
+    #[test]
+    fn test_frontier_models_skip_ollama_and_prewarm_matches_options() {
+        assert!(!OllamaProvider::is_ollama_model("gemini-2.5-flash"));
+        assert!(!OllamaProvider::is_ollama_model("gpt-5.4"));
+        assert!(!OllamaProvider::is_ollama_model("claude-sonnet-5-5"));
+
+        let expected_opts = OllamaProvider::build_inference_options_with_prompt(Some("")).unwrap();
+        let prewarm = OllamaProvider::build_prewarm_payload("qwen2.5-coder:1.5b", "10m");
+        assert_eq!(prewarm["options"]["num_ctx"], expected_opts["num_ctx"]);
+        assert_eq!(prewarm["options"]["num_thread"], expected_opts["num_thread"]);
+        assert_eq!(prewarm["options"]["num_batch"], expected_opts["num_batch"]);
+        assert_eq!(prewarm["think"], false);
+
+        let mut chunks = Vec::new();
+        let mut content = String::new();
+        let mut thinking = String::new();
+        let l1 = br#"{"message":{"role":"assistant","content":"Hel"},"done":false}"#;
+        let l2 = br#"{"message":{"role":"assistant","content":"lo"},"done":true}"#;
+        assert!(!OllamaProvider::process_ndjson_line(l1, &mut content, &mut thinking, &mut |d| chunks.push(d.to_string())));
+        assert!(OllamaProvider::process_ndjson_line(l2, &mut content, &mut thinking, &mut |d| chunks.push(d.to_string())));
+        assert_eq!(chunks, vec!["Hel", "lo"]);
+        assert_eq!(content, "Hello");
     }
 }
 

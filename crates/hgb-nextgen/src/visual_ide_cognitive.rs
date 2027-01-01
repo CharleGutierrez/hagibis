@@ -11,14 +11,20 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
 use hgb_compiler::{
-    check_blood_version_compatibility, BloodToolchain, BloodVersionCompatibility,
-    CliBloodToolchain, ContractVerifier, VerificationLevel,
+    check_blood_version_compatibility, is_valid_replay_token, read_bounded_bytes, BloodToolchain,
+    BloodVersionCompatibility, CliBloodToolchain, ContractSynthesisRequest, ContractSynthesizer,
+    ContractVerifier, VerificationLevel, MAX_SYNTHESIS_SOURCE_BYTES,
 };
 use hgb_core::cognitive_eval_harness::{
     CognitivePromotionGate, EvalDomain, LockedBenchmarkSuite, TrajectoryLedger,
 };
+use hgb_core::egress_dlp_firewall::{DlpConfig, EgressDlpFirewall};
 use hgb_core::execution_mode::probe_host_capabilities;
 use hgb_core::path_jail::PathJail;
+use hgb_storage::model_cost_ledger::{CostLedgerReport, ModelCascadePolicy, ModelCostLedger};
+use hgb_storage::session_repro_bundle::{
+    export_bundle, BundleAuditSliceEntry, SessionBundlePayload,
+};
 use hgb_wasm_kernel::blood_effects::{
     evaluate_blood_effect_policy, extract_blood_effects, BloodEffectManifest,
 };
@@ -99,6 +105,34 @@ pub(crate) fn consume_verified_hitl_challenge(
     }
     ch.used = true;
     Ok(ch.clone())
+}
+
+fn zeroize_string_buffer(mut s: String) {
+    let mut bytes = std::mem::take(&mut s).into_bytes();
+    for b in &mut bytes {
+        *b = std::hint::black_box(0u8);
+    }
+    std::hint::black_box(bytes.as_slice());
+}
+
+struct ZeroizingPassphrase(Option<String>);
+
+impl ZeroizingPassphrase {
+    fn new(s: String) -> Self {
+        Self(Some(s))
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+}
+
+impl Drop for ZeroizingPassphrase {
+    fn drop(&mut self) {
+        if let Some(s) = self.0.take() {
+            zeroize_string_buffer(s);
+        }
+    }
 }
 
 impl VisualIdeServer {
@@ -1910,6 +1944,595 @@ impl VisualIdeServer {
         )
             .into_response()
     }
+
+    pub(crate) async fn handle_dlp_scan(
+        State(state): State<Arc<Self>>,
+        Json(payload): Json<serde_json::Value>,
+    ) -> impl IntoResponse {
+        const DLP_MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
+
+        let path_opt = payload.get("path").and_then(|v| v.as_str());
+        let text_opt = payload.get("text").and_then(|v| v.as_str());
+        let scan_pii = payload
+            .get("scan_pii")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let input = match (path_opt, text_opt) {
+            (Some(raw_path), None) => {
+                let target = match resolve_blood_request_path(&state, raw_path) {
+                    Ok(p) => p,
+                    Err(resp) => return resp.into_response(),
+                };
+                match tokio::task::spawn_blocking(move || {
+                    read_jailed_utf8_bounded(&target, DLP_MAX_INPUT_BYTES)
+                })
+                .await
+                {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(resp)) => return resp.into_response(),
+                    Err(e) => {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "ok": false,
+                                "error": format!("dlp file read worker failed: {e}"),
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            (Some(raw_path), Some(_)) => {
+                // Always enforce Path-Jail first so traversal attempts fail with 403.
+                if let Err(resp) = resolve_blood_request_path(&state, raw_path) {
+                    return resp.into_response();
+                }
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": "provide either 'path' or 'text', not both",
+                    })),
+                )
+                    .into_response();
+            }
+            (None, Some(text)) => {
+                if text.len() > DLP_MAX_INPUT_BYTES {
+                    return (
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        Json(serde_json::json!({
+                            "ok": false,
+                            "error": format!(
+                                "text exceeds maximum allowed size of {DLP_MAX_INPUT_BYTES} bytes"
+                            ),
+                        })),
+                    )
+                        .into_response();
+                }
+                text.to_string()
+            }
+            (None, None) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": "missing 'path' or 'text' field",
+                    })),
+                )
+                    .into_response();
+            }
+        };
+
+        let cfg = DlpConfig {
+            scan_pii,
+            max_input_bytes: DLP_MAX_INPUT_BYTES,
+            ..DlpConfig::default()
+        };
+        let mut firewall = EgressDlpFirewall::new(cfg);
+        let res = firewall.scan_and_redact(&input);
+        firewall.audit_to_gate(&state.alignment_gate, &res);
+
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "redacted_count": res.redacted_count,
+                "findings": res.findings,
+                "redacted_text": res.redacted_text,
+                "audit_summary": res.audit_summary,
+            })),
+        )
+            .into_response()
+    }
+
+    pub(crate) async fn handle_bundle_export(
+        State(state): State<Arc<Self>>,
+        Json(mut payload): Json<serde_json::Value>,
+    ) -> impl IntoResponse {
+        let Some(raw_out_path) = payload
+            .get("out_path")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+        else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "ok": false, "error": "missing 'out_path' field" })),
+            )
+                .into_response();
+        };
+
+        let target = match resolve_blood_request_path(&state, &raw_out_path) {
+            Ok(p) => p,
+            Err(resp) => return resp.into_response(),
+        };
+
+        let has_bundle_ext = target
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext == "hgbbundle");
+        if !has_bundle_ext {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "out_path must use the '.hgbbundle' extension",
+                })),
+            )
+                .into_response();
+        }
+
+        let redact = payload
+            .get("redact")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let passphrase = match payload
+            .as_object_mut()
+            .and_then(|map| map.remove("passphrase"))
+        {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) => {
+                if s.is_empty() {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "ok": false,
+                            "error": "bundle encryption passphrase must not be empty",
+                        })),
+                    )
+                        .into_response();
+                }
+                Some(ZeroizingPassphrase::new(s))
+            }
+            Some(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": "'passphrase' must be a string",
+                    })),
+                )
+                    .into_response();
+            }
+        };
+
+        let blood_replay_tokens = match payload.get("blood_replay_tokens") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(serde_json::Value::Array(items)) => {
+                let mut tokens = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(tok) = item.as_str() else {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "ok": false,
+                                "error": "each entry in 'blood_replay_tokens' must be a string",
+                            })),
+                        )
+                            .into_response();
+                    };
+                    if !is_valid_replay_token(tok) {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "ok": false,
+                                "error": "invalid Blood replay token format (expected bt1_...)",
+                            })),
+                        )
+                            .into_response();
+                    }
+                    tokens.push(tok.to_string());
+                }
+                tokens
+            }
+            Some(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": "'blood_replay_tokens' must be an array of strings",
+                    })),
+                )
+                    .into_response();
+            }
+        };
+
+        let root = state.active_workspace_root();
+        let workspace_label = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("hagibis-workspace")
+            .to_string();
+        let created_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+
+        let audit_snap = state.alignment_gate.status_snapshot(20);
+        let audit_chain_entries: Vec<BundleAuditSliceEntry> = audit_snap
+            .recent_entries
+            .into_iter()
+            .map(|e| BundleAuditSliceEntry {
+                index: e.seq,
+                prev_hash: e.prev_hash,
+                entry_hash: e.entry_hash,
+                action: e.action_id,
+                decision: e.decision,
+                ts_ms: e.timestamp_ms,
+            })
+            .collect();
+
+        let out_for_export = target.clone();
+        let export_res = tokio::task::spawn_blocking(move || {
+            let suite = ContractVerifier::new().verify_hagibis_security_contracts(&root);
+            let contract_reports_json = serde_json::to_value(&suite)
+                .map(|v| vec![v])
+                .unwrap_or_default();
+
+            let bundle_payload = SessionBundlePayload {
+                bundle_version: 1,
+                created_at_ms,
+                workspace_label,
+                dlp_scrubbed: false,
+                dlp_redactions: 0,
+                prompts: Vec::new(),
+                chrono_snapshots: Vec::new(),
+                blood_replay_tokens,
+                contract_reports_json,
+                audit_chain_entries,
+            };
+
+            let res = export_bundle(
+                bundle_payload,
+                &out_for_export,
+                redact,
+                passphrase.as_ref().and_then(ZeroizingPassphrase::as_str),
+            );
+            drop(passphrase);
+            res
+        })
+        .await;
+
+        let manifest = match export_res {
+            Ok(Ok(m)) => m,
+            Ok(Err(e)) => {
+                state.alignment_gate.record_governance_event(
+                    "bundle:export",
+                    "DENY",
+                    &format!("bundle export failed (redact={redact})"),
+                );
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": e,
+                    })),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                state.alignment_gate.record_governance_event(
+                    "bundle:export",
+                    "DENY",
+                    "bundle export worker panicked or failed",
+                );
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!("bundle export worker failed: {e}"),
+                    })),
+                )
+                    .into_response();
+            }
+        };
+
+        state.alignment_gate.record_governance_event(
+            "bundle:export",
+            "ALLOW",
+            &format!(
+                "exported .hgbbundle encrypted={} redact={} entries={} audit_chain_valid={}",
+                manifest.encrypted, redact, manifest.entry_count, manifest.audit_chain_valid
+            ),
+        );
+
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "out_path": raw_out_path,
+                "manifest": manifest,
+            })),
+        )
+            .into_response()
+    }
+
+    pub(crate) async fn handle_telemetry_cost(
+        State(state): State<Arc<Self>>,
+    ) -> impl IntoResponse {
+        let root = state.active_workspace_root();
+        let jail = match PathJail::new(&root) {
+            Ok(j) => j,
+            Err(e) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!("Path-Jail error: {e}"),
+                    })),
+                )
+                    .into_response();
+            }
+        };
+
+        let empty_report = CostLedgerReport {
+            lookback_days: 7,
+            total_calls: 0,
+            total_tokens: 0,
+            total_usd: 0.0,
+            daily_usd: 0.0,
+            models: Vec::new(),
+        };
+
+        let hgb_dir = jail.root().join(".hgb");
+        let report = match std::fs::symlink_metadata(&hgb_dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => empty_report,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!("failed to inspect '.hgb' directory: {e}"),
+                    })),
+                )
+                    .into_response();
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": "refusing to traverse symlink directory '.hgb'",
+                    })),
+                )
+                    .into_response();
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": "'.hgb' is not a directory",
+                    })),
+                )
+                    .into_response();
+            }
+            Ok(_) => {
+                let candidate_db = hgb_dir.join("model_cost_ledger.db");
+                match std::fs::symlink_metadata(&candidate_db) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => empty_report,
+                    Err(e) => {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "ok": false,
+                                "error": format!("failed to inspect model cost ledger: {e}"),
+                            })),
+                        )
+                            .into_response();
+                    }
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({
+                                "ok": false,
+                                "error": "refusing to open symlink as model cost ledger",
+                            })),
+                        )
+                            .into_response();
+                    }
+                    Ok(meta) if !meta.is_file() => {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({
+                                "ok": false,
+                                "error": "model cost ledger path is not a regular file",
+                            })),
+                        )
+                            .into_response();
+                    }
+                    Ok(_) => {
+                        let db_path = match jail.resolve(".hgb/model_cost_ledger.db") {
+                            Ok(p) => p,
+                            Err(e) => {
+                                return (
+                                    StatusCode::FORBIDDEN,
+                                    Json(serde_json::json!({
+                                        "ok": false,
+                                        "error": format!("Path-Jail violation: {e}"),
+                                    })),
+                                )
+                                    .into_response();
+                            }
+                        };
+                        match tokio::task::spawn_blocking(move || {
+                            ModelCostLedger::open_read_only(&db_path)
+                                .and_then(|ledger| ledger.summary_report(7))
+                        })
+                        .await
+                        {
+                            Ok(Ok(r)) => r,
+                            Ok(Err(e)) => {
+                                return (
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    Json(serde_json::json!({
+                                        "ok": false,
+                                        "error": format!("failed to read model cost ledger: {e}"),
+                                    })),
+                                )
+                                    .into_response();
+                            }
+                            Err(e) => {
+                                return (
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    Json(serde_json::json!({
+                                        "ok": false,
+                                        "error": format!("model cost ledger worker failed: {e}"),
+                                    })),
+                                )
+                                    .into_response();
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let policy = ModelCascadePolicy::default();
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "report": report,
+                "policy": policy,
+            })),
+        )
+            .into_response()
+    }
+
+    pub(crate) async fn handle_contracts_synth(
+        State(state): State<Arc<Self>>,
+        Json(payload): Json<serde_json::Value>,
+    ) -> impl IntoResponse {
+        let raw_path = payload.get("path").and_then(|v| v.as_str());
+        let symbol = payload
+            .get("symbol")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+        let spec = payload
+            .get("spec")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+        let raw_source = payload.get("source_code").and_then(|v| v.as_str());
+
+        if let Some(src) = raw_source {
+            if src.len() > MAX_SYNTHESIS_SOURCE_BYTES {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!(
+                            "source_code exceeds maximum allowed size of {MAX_SYNTHESIS_SOURCE_BYTES} bytes"
+                        ),
+                    })),
+                )
+                    .into_response();
+            }
+        }
+
+        let (validated_path_str, source_code) = match raw_path {
+            Some(rp) => {
+                let target = match resolve_blood_request_path(&state, rp) {
+                    Ok(p) => p,
+                    Err(resp) => return resp.into_response(),
+                };
+                let target_str = target.to_string_lossy().to_string();
+                let provided_non_empty = raw_source.is_some_and(|s| !s.trim().is_empty());
+                let resolved_src = if provided_non_empty {
+                    raw_source.map(ToOwned::to_owned)
+                } else {
+                    match tokio::task::spawn_blocking(move || {
+                        read_jailed_utf8_bounded(&target, MAX_SYNTHESIS_SOURCE_BYTES)
+                    })
+                    .await
+                    {
+                        Ok(Ok(s)) => Some(s),
+                        Ok(Err(resp)) => return resp.into_response(),
+                        Err(e) => {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(serde_json::json!({
+                                    "ok": false,
+                                    "error": format!("contract source read worker failed: {e}"),
+                                })),
+                            )
+                                .into_response();
+                        }
+                    }
+                };
+                (Some(target_str), resolved_src)
+            }
+            None => (None, raw_source.map(ToOwned::to_owned)),
+        };
+
+        let language = payload
+            .get("language")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                if validated_path_str.is_some() {
+                    "auto".to_string()
+                } else {
+                    "rust".to_string()
+                }
+            });
+
+        let req = ContractSynthesisRequest {
+            file_path: validated_path_str,
+            symbol,
+            source_code,
+            plain_english_spec: spec,
+            language,
+        };
+
+        let bundle = match ContractSynthesizer::new().synthesize(&req) {
+            Ok(b) => b,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": e,
+                    })),
+                )
+                    .into_response();
+            }
+        };
+
+        let badge = bundle.honest_level.badge();
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "badge": badge,
+                "bundle": bundle,
+            })),
+        )
+            .into_response()
+    }
 }
 
 fn percent_decode_blood_path(input: &str) -> Option<String> {
@@ -2013,6 +2636,73 @@ fn resolve_blood_request_path(
         ));
     }
     Ok(contained)
+}
+
+/// Reads a regular, non-symlink, Path-Jail-verified UTF-8 file up to `max_bytes`.
+fn read_jailed_utf8_bounded(
+    path: &std::path::Path,
+    max_bytes: usize,
+) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        let code = if e.kind() == std::io::ErrorKind::NotFound {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        (
+            code,
+            Json(serde_json::json!({ "ok": false, "error": format!("failed to inspect file: {e}") })),
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "ok": false, "error": "symlinks are forbidden for bounded reads" })),
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "path must refer to a regular file" })),
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("file exceeds maximum allowed size of {max_bytes} bytes"),
+            })),
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": format!("failed to open file: {e}") })),
+        )
+    })?;
+    let (bytes, truncated) = read_bounded_bytes(file, max_bytes);
+    if truncated {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": format!("file exceeded maximum allowed size of {max_bytes} bytes during read"),
+            })),
+        ));
+    }
+    if bytes.contains(&0) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "binary or NUL-containing file rejected" })),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "file must contain valid UTF-8 text" })),
+        )
+    })
 }
 
 fn effective_uid_string() -> Option<String> {
@@ -2989,6 +3679,224 @@ mod tests {
             .unwrap();
         assert_eq!(replay_resp.status(), StatusCode::FORBIDDEN);
 
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_v2_next_wave_dlp_cost_bundle_and_contract_synth_endpoints() {
+        use hgb_storage::session_repro_bundle::verify_bundle_file;
+
+        let (server, base, tmp, task) = spawn_test_server("v2-next-wave-tok").await;
+        let client = reqwest::Client::new();
+        let auth = "Bearer v2-next-wave-tok";
+
+        // 1. Missing auth returns 401 across all 4 endpoints.
+        for endpoint in [
+            "/api/dlp/scan",
+            "/api/bundle/export",
+            "/api/contracts/synth",
+        ] {
+            let resp = client
+                .post(format!("{base}{endpoint}"))
+                .json(&serde_json::json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 on {endpoint}"
+            );
+        }
+        let unauth_cost = client
+            .get(format!("{base}/api/telemetry/cost"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_cost.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Path-Jail traversal (../escape.rs) returns 403 across path-accepting endpoints.
+        let r_dlp_trav = client
+            .post(format!("{base}/api/dlp/scan"))
+            .header("Authorization", auth)
+            .json(&serde_json::json!({ "path": "../escape.rs" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_dlp_trav.status(), StatusCode::FORBIDDEN);
+
+        let r_synth_trav = client
+            .post(format!("{base}/api/contracts/synth"))
+            .header("Authorization", auth)
+            .json(&serde_json::json!({ "path": "../escape.rs" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_synth_trav.status(), StatusCode::FORBIDDEN);
+
+        let r_bundle_trav = client
+            .post(format!("{base}/api/bundle/export"))
+            .header("Authorization", auth)
+            .json(&serde_json::json!({ "out_path": "../escape.hgbbundle" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bundle_trav.status(), StatusCode::FORBIDDEN);
+
+        // 3. POST /api/dlp/scan redacts fake AWS/GitHub tokens, logs to BLAKE3 audit chain,
+        // and never leaks raw secrets in response JSON or audit log.
+        let fake_aws = format!("AKIA{}", "0123456789ABCDEF");
+        let fake_gh = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2");
+        let secret_text = format!("aws={fake_aws} gh={fake_gh}");
+        let audit_before = server.alignment_gate.status_snapshot(20).audit_entries;
+
+        let dlp_resp = client
+            .post(format!("{base}/api/dlp/scan"))
+            .header("Authorization", auth)
+            .json(&serde_json::json!({ "text": secret_text }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dlp_resp.status(), StatusCode::OK);
+        let dlp_raw = dlp_resp.text().await.unwrap();
+        assert!(!dlp_raw.contains(&fake_aws), "raw AWS key leaked in DLP response");
+        assert!(!dlp_raw.contains(&fake_gh), "raw GitHub token leaked in DLP response");
+        let dlp_json: serde_json::Value = serde_json::from_str(&dlp_raw).unwrap();
+        assert_eq!(dlp_json["ok"], true);
+        assert!(dlp_json["redacted_count"].as_u64().unwrap() >= 2);
+        assert!(dlp_json["redacted_text"].as_str().unwrap().contains("<HGB_REDACTED_"));
+
+        let audit_after = server.alignment_gate.status_snapshot(20);
+        assert!(audit_after.chain_valid);
+        assert_eq!(audit_after.audit_entries, audit_before + 1);
+        let audit_json = serde_json::to_string(&audit_after.recent_entries).unwrap();
+        assert!(audit_json.contains("dlp:egress_redacted"));
+        assert!(!audit_json.contains(&fake_aws), "raw AWS key leaked in audit log");
+        assert!(!audit_json.contains(&fake_gh), "raw GitHub token leaked in audit log");
+
+        // 4. POST /api/contracts/synth returns honest "UNVERIFIED" badge + spec + property test.
+        let synth_resp = client
+            .post(format!("{base}/api/contracts/synth"))
+            .header("Authorization", auth)
+            .json(&serde_json::json!({
+                "symbol": "validate_rel_path",
+                "source_code": "/// Must be non-empty with no traversal inside path jail.\npub fn validate_rel_path(p: &str) -> bool { !p.is_empty() }",
+                "spec": "non-empty input, no traversal, result >= 0",
+                "language": "rust"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(synth_resp.status(), StatusCode::OK);
+        let synth_json: serde_json::Value = synth_resp.json().await.unwrap();
+        assert_eq!(synth_json["ok"], true);
+        assert_eq!(synth_json["badge"], "UNVERIFIED");
+        assert_ne!(synth_json["badge"], "PROVEN");
+        assert_eq!(synth_json["bundle"]["spec"]["target"], "validate_rel_path");
+        assert!(!synth_json["bundle"]["rust_property_test"]
+            .as_str()
+            .unwrap()
+            .is_empty());
+
+        // Oversized source_code (> 1 MiB) returns 413 PAYLOAD_TOO_LARGE.
+        let oversized_src = "a".repeat(MAX_SYNTHESIS_SOURCE_BYTES + 1);
+        let synth_big = client
+            .post(format!("{base}/api/contracts/synth"))
+            .header("Authorization", auth)
+            .json(&serde_json::json!({
+                "source_code": oversized_src,
+                "language": "rust"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(synth_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 5. POST /api/bundle/export enforces .hgbbundle extension and valid replay tokens,
+        // and creates a valid .hgbbundle that passes verify_bundle_file.
+        let bad_ext = client
+            .post(format!("{base}/api/bundle/export"))
+            .header("Authorization", auth)
+            .json(&serde_json::json!({ "out_path": "session.json" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_ext.status(), StatusCode::BAD_REQUEST);
+
+        let bad_tok = client
+            .post(format!("{base}/api/bundle/export"))
+            .header("Authorization", auth)
+            .json(&serde_json::json!({
+                "out_path": "badtok.hgbbundle",
+                "blood_replay_tokens": ["invalid_token"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_tok.status(), StatusCode::BAD_REQUEST);
+
+        let export_resp = client
+            .post(format!("{base}/api/bundle/export"))
+            .header("Authorization", auth)
+            .json(&serde_json::json!({
+                "out_path": "repro/session.hgbbundle",
+                "redact": true,
+                "blood_replay_tokens": ["bt1_abc123_XYZ"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(export_resp.status(), StatusCode::OK);
+        let export_json: serde_json::Value = export_resp.json().await.unwrap();
+        assert_eq!(export_json["ok"], true);
+        assert_eq!(export_json["out_path"], "repro/session.hgbbundle");
+        assert_eq!(export_json["manifest"]["audit_chain_valid"], true);
+
+        let bundle_path = tmp.path().join("repro/session.hgbbundle");
+        assert!(bundle_path.exists());
+        let verified = verify_bundle_file(&bundle_path, None).unwrap();
+        assert!(verified.ok, "bundle verification issues: {:?}", verified.issues);
+        assert!(verified.payload_blake3_valid);
+        assert!(verified.audit_chain_valid);
+        assert!(verified.safe_paths);
+
+        // 6. When Kill-Switch is engaged, GET /api/telemetry/cost stays 200 OK
+        // while mutating POST /api/dlp/scan and POST /api/bundle/export return 423 LOCKED.
+        server.alignment_gate.set_kill_switch(true, "v2 ks check");
+
+        let cost_resp = client
+            .get(format!("{base}/api/telemetry/cost"))
+            .header("Authorization", auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cost_resp.status(), StatusCode::OK);
+        let cost_json: serde_json::Value = cost_resp.json().await.unwrap();
+        assert_eq!(cost_json["ok"], true);
+        assert_eq!(cost_json["report"]["total_calls"], 0);
+        assert_eq!(cost_json["report"]["total_tokens"], 0);
+        assert_eq!(cost_json["report"]["total_usd"], 0.0);
+        assert!(!tmp.path().join(".hgb/model_cost_ledger.db").exists());
+
+        let locked_dlp = client
+            .post(format!("{base}/api/dlp/scan"))
+            .header("Authorization", auth)
+            .json(&serde_json::json!({ "text": "hello" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(locked_dlp.status(), StatusCode::LOCKED);
+
+        let locked_bundle = client
+            .post(format!("{base}/api/bundle/export"))
+            .header("Authorization", auth)
+            .json(&serde_json::json!({ "out_path": "blocked.hgbbundle" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(locked_bundle.status(), StatusCode::LOCKED);
+
+        server.alignment_gate.set_kill_switch(false, "v2 ks release");
         task.abort();
     }
 }

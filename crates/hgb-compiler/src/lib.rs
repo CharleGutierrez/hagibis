@@ -22,6 +22,8 @@ pub mod unslop_sanitizer;
 pub mod zeroslop_mutation_cache;
 pub mod autopoietic_self_compiler;
 pub mod unsloth_gguf_ingestor;
+pub mod sarif_sbom_exporter;
+pub mod contract_synthesizer;
 
 // Re-exports
 pub use unsloth_gguf_ingestor::{
@@ -31,6 +33,19 @@ pub use unsloth_gguf_ingestor::{
     UNSLOTH_EXPORT_MANIFEST_NAME, WASM_PAGE_BYTES,
 };
 pub use formal_verification::*;
+pub use sarif_sbom_exporter::{
+    export_blood_check_to_sarif, export_contracts_to_sarif, export_workspace_sbom,
+    merge_sarif_runs, CycloneDxBom, CycloneDxComponent, CycloneDxHash, CycloneDxMetadata,
+    CycloneDxProperty, CycloneDxTool, SarifArtifactLocation, SarifDriver, SarifLocation, SarifLog,
+    SarifMessage, SarifPhysicalLocation, SarifRegion, SarifResult, SarifRule, SarifRuleConfig,
+    SarifRun, SarifTool, WasmPluginAttestationInput, CYCLONEDX_BOM_FORMAT, CYCLONEDX_SPEC_VERSION,
+    RULE_BLOOD_DIAG_ID, RULE_BLOOD_EFF_ID, RULE_CONTRACT_ID, SARIF_SCHEMA_URL, SARIF_VERSION,
+    SBOM_MAX_CARGO_TOML_BYTES,
+};
+pub use contract_synthesizer::{
+    ContractSynthesisRequest, ContractSynthesizer, SynthesizedContractBundle,
+    MAX_SYNTHESIS_SOURCE_BYTES,
+};
 pub use blood_toolchain::{
     check_blood_version_compatibility, discover_blood_package_root, extract_replay_token,
     is_valid_replay_token, merge_authoritative_effects, parse_blood_check_json,

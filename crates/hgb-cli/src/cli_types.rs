@@ -786,6 +786,234 @@ pub(crate) enum BloodSubcommand {
     },
 }
 
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum DlpSubcommand {
+    /// Scan a file (bounded) for secrets and optional PII without printing raw values
+    Scan {
+        /// Path to file to scan
+        path: PathBuf,
+        /// Enable optional PII detection (email, phone, SSN)
+        #[arg(long, default_value_t = false)]
+        pii: bool,
+        /// Emit machine-readable JSON metadata (never contains raw secret values)
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum SbomSubcommand {
+    /// Export a CycloneDX 1.5 SBOM for the current Cargo workspace
+    Export {
+        /// Optional output path for the CycloneDX JSON BOM (atomic, symlink-safe)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Include installed WASM plugins from .hgb/plugins/ in the SBOM
+        #[arg(long, default_value_t = false)]
+        include_wasm: bool,
+        /// Emit BOM JSON directly to stdout
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum BundleSubcommand {
+    /// Export a portable session/repro bundle (.hgbbundle), DLP-scrubbed by default
+    Export {
+        /// Destination .hgbbundle file path
+        out: PathBuf,
+        /// Disable default DLP secret redaction on export
+        #[arg(long, default_value_t = false)]
+        no_redact: bool,
+        /// Environment variable name holding encryption passphrase (never passed as CLI arg)
+        #[arg(long = "passphrase-env")]
+        passphrase_env: Option<String>,
+        /// Emit machine-readable JSON manifest
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Verify integrity, optional MAC authentication, audit chain, and path safety
+    Verify {
+        /// Path to .hgbbundle file
+        file: PathBuf,
+        /// Environment variable name holding decryption passphrase
+        #[arg(long = "passphrase-env")]
+        passphrase_env: Option<String>,
+        /// Emit machine-readable JSON verification report
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Load and dry-run replay a validated .hgbbundle file
+    Replay {
+        /// Path to .hgbbundle file
+        file: PathBuf,
+        /// Perform side-effect-free dry-run replay planning
+        #[arg(long, default_value_t = true)]
+        dry_run: bool,
+        /// Environment variable name holding decryption passphrase
+        #[arg(long = "passphrase-env")]
+        passphrase_env: Option<String>,
+        /// Emit machine-readable JSON replay plan
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum WorkspaceSubcommand {
+    /// Initialize .hgb/workspace.toml manifest in the current directory
+    Init {
+        /// Workspace name (defaults to directory name)
+        #[arg(long)]
+        name: Option<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Show loaded multi-repo workspace manifest and isolated member jails
+    Status {
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Compute cross-repo blast radius for a file changed inside a member repo
+    Impact {
+        /// Member repository ID declared in .hgb/workspace.toml
+        repo_id: String,
+        /// Relative file path inside that member repository
+        file: String,
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum ScheduleSubcommand {
+    /// List jobs configured in .hgb/schedules.toml
+    List {
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Evaluate cron and hardware/quiet-hours gates without executing jobs
+    #[command(name = "dry-run")]
+    DryRun {
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Evaluate safety gates and immediately run a single allowlisted job by ID
+    #[command(name = "run-now")]
+    RunNow {
+        /// Job ID from .hgb/schedules.toml
+        id: String,
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum CostSubcommand {
+    /// Summarize per-model latency percentiles, timeout rate, and USD spend
+    Report {
+        /// Lookback window in days (0 = all recorded invocations)
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+        /// Emit machine-readable JSON report
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum PluginSubcommand {
+    /// List installed signed plugins in .hgb/plugins/
+    List {
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Inspect artifact BLAKE3 digest, WASM memory limits, and Blood effects
+    Inspect {
+        /// Path to candidate plugin artifact
+        path: PathBuf,
+        /// Optional Blood source file for algebraic-effect extraction
+        #[arg(long = "blood-source")]
+        blood_source: Option<PathBuf>,
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Verify and install a signed plugin under the 4-point security gate
+    Install {
+        /// Path to plugin artifact (.wasm or .blood)
+        path: PathBuf,
+        /// Plugin identifier
+        #[arg(long)]
+        name: String,
+        /// Plugin version string
+        #[arg(long)]
+        version: String,
+        /// Trusted publisher ID in .hgb/plugins/trusted_keys.json
+        #[arg(long)]
+        publisher: String,
+        /// Ed25519 signature hex over canonical plugin signing message
+        #[arg(long)]
+        sig: String,
+        /// Comma-separated granted Blood effects (default: pure only)
+        #[arg(long)]
+        grant: Option<String>,
+        /// Optional Blood source file for algebraic-effect authorization
+        #[arg(long = "blood-source")]
+        blood_source: Option<PathBuf>,
+        /// Allow Net.external effect (deny by default)
+        #[arg(long = "allow-external-net", default_value_t = false)]
+        allow_external_net: bool,
+        /// Allow HITL-gated privileged effects (Env, Process)
+        #[arg(long = "allow-hitl", default_value_t = false)]
+        allow_hitl: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Re-verify revocation status, BLAKE3 digest, and Ed25519 signatures for all plugins
+    #[command(name = "verify-all")]
+    VerifyAll {
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Mark an installed plugin as revoked
+    Revoke {
+        /// Installed plugin name
+        name: String,
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum ContractSubcommand {
+    /// Synthesize a contract spec, Rust property-test skeleton, and optional harness stub
+    Synth {
+        /// Source file path (.rs or .blood)
+        file: PathBuf,
+        /// Optional target function/symbol name
+        #[arg(long)]
+        symbol: Option<String>,
+        /// Optional plain-English safety specification
+        #[arg(long)]
+        spec: Option<String>,
+        /// Emit machine-readable JSON bundle
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
 #[derive(Subcommand)]
 pub(crate) enum Commands {
     /// Native Editor Integration & LSP Predictions
@@ -1378,6 +1606,9 @@ pub(crate) enum Commands {
         /// Run Rattle-inspired security kernel contract verification suite
         #[arg(long, default_value_t = false)]
         contracts: bool,
+        /// Optional path to export SARIF 2.1.0 report (with --contracts)
+        #[arg(long)]
+        sarif: Option<PathBuf>,
         /// Emit machine-readable JSON output (with --contracts)
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -2426,10 +2657,13 @@ pub(crate) enum Commands {
         list: bool,
     },
 
-    /// Pre-Flight Behavioral Contract Matrix Generator
+    /// Pre-Flight Behavioral Contract Matrix Generator or NL-to-Contract Synthesizer
+    #[command(args_conflicts_with_subcommands = false)]
     Contract {
+        #[command(subcommand)]
+        action: Option<ContractSubcommand>,
         /// Target symbol or function name (e.g. process_payment)
-        symbol: String,
+        symbol: Option<String>,
         /// Intent description for the contract
         #[arg(short, long, default_value = "Standard nominal processing")]
         intent: String,
@@ -4364,6 +4598,48 @@ pub(crate) enum Commands {
     Blood {
         #[command(subcommand)]
         action: BloodSubcommand,
+    },
+
+    /// Egress DLP firewall scanner (secret-free metadata & audit summary only)
+    Dlp {
+        #[command(subcommand)]
+        action: DlpSubcommand,
+    },
+
+    /// CycloneDX 1.5 SBOM exporter with optional WASM plugin attestations
+    Sbom {
+        #[command(subcommand)]
+        action: SbomSubcommand,
+    },
+
+    /// Portable encrypted session & repro bundle (.hgbbundle) exporter/verifier/replayer
+    Bundle {
+        #[command(subcommand)]
+        action: BundleSubcommand,
+    },
+
+    /// Multi-repo federated workspace manager with per-repo PathJail isolation
+    Workspace {
+        #[command(subcommand)]
+        action: WorkspaceSubcommand,
+    },
+
+    /// Battery-, thermal-, and quiet-hours-aware autonomous cron scheduler
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleSubcommand,
+    },
+
+    /// Live model token, latency percentile, and USD cost ledger reporter
+    Cost {
+        #[command(subcommand)]
+        action: CostSubcommand,
+    },
+
+    /// Ed25519-signed plugin registry with Blood effect & WASM memory gating
+    Plugin {
+        #[command(subcommand)]
+        action: PluginSubcommand,
     },
 }
 

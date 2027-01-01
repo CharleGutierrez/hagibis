@@ -1380,6 +1380,10 @@ impl VisualIdeServer {
             .route("/api/blood/effects", post(Self::handle_blood_effects))
             .route("/api/blood/build_wasm", post(Self::handle_blood_build_wasm))
             .route("/api/contracts/status", get(Self::handle_contracts_status))
+            .route("/api/contracts/synth", post(Self::handle_contracts_synth))
+            .route("/api/dlp/scan", post(Self::handle_dlp_scan))
+            .route("/api/bundle/export", post(Self::handle_bundle_export))
+            .route("/api/telemetry/cost", get(Self::handle_telemetry_cost))
             .layer(axum::middleware::from_fn_with_state(
                 self.clone(),
                 Self::kill_switch_middleware,
@@ -1692,6 +1696,7 @@ impl VisualIdeServer {
                 || path == "/api/cognitive/apex_governance"
                 || path == "/api/blood/status"
                 || path == "/api/contracts/status"
+                || path == "/api/telemetry/cost"
                 || path == "/api/checkpoints"
                 || (path.starts_with("/api/checkpoints/") && path.ends_with("/diff"))
                 || path == "/api/chrono/timeline"

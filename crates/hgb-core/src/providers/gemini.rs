@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 static SHARED_GEMINI_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static LAST_GEMINI_PREWARM: std::sync::RwLock<Option<std::time::Instant>> = std::sync::RwLock::new(None);
 
 fn shared_gemini_client() -> reqwest::Client {
     SHARED_GEMINI_CLIENT
@@ -381,6 +382,219 @@ impl GeminiProvider {
         Err(HgbError::Execution("No output content returned by Gemini".to_string()))
     }
 
+    /// Fire-and-forget DNS/TLS/HTTP2 warm-up and OAuth token refresh for Gemini endpoints.
+    pub fn prewarm_connection_async() {
+        if cfg!(test) || std::env::var("RUST_TEST").is_ok() {
+            return;
+        }
+        if let Ok(mut lock) = LAST_GEMINI_PREWARM.write() {
+            if let Some(last) = *lock {
+                if last.elapsed() < Duration::from_secs(15) {
+                    return;
+                }
+            }
+            *lock = Some(std::time::Instant::now());
+        }
+        tokio::spawn(async move {
+            let client = shared_gemini_client();
+            if let Some(prov) = Self::auto_discover() {
+                match prov.auth {
+                    GeminiAuth::OAuth(mut mgr) => {
+                        let _ = mgr.get_valid_access_token().await;
+                        let _ = client
+                            .head("https://daily-cloudcode-pa.googleapis.com/")
+                            .timeout(Duration::from_secs(3))
+                            .send()
+                            .await;
+                    }
+                    GeminiAuth::ApiKey(_) => {
+                        let _ = client
+                            .head("https://generativelanguage.googleapis.com/")
+                            .timeout(Duration::from_secs(3))
+                            .send()
+                            .await;
+                    }
+                }
+            } else {
+                let _ = client
+                    .head("https://generativelanguage.googleapis.com/")
+                    .timeout(Duration::from_secs(3))
+                    .send()
+                    .await;
+            }
+        });
+    }
+
+    /// Parse a single SSE `data:` line returned by Gemini `:streamGenerateContent?alt=sse`.
+    pub fn parse_sse_gemini_chunk(line: &str) -> Option<String> {
+        let trimmed = line.trim();
+        let data = trimmed.strip_prefix("data:")?.trim();
+        if data.is_empty() || data == "[DONE]" {
+            return None;
+        }
+        let parsed: GeminiOuterResponse = serde_json::from_str(data).ok()?;
+        Self::extract_response_text(parsed)
+    }
+
+    /// Stream Gemini completion tokens live via `:streamGenerateContent?alt=sse`, invoking
+    /// `on_delta` as each SSE chunk arrives. Falls back cleanly to fallback models or
+    /// `complete_single` if no bytes were emitted yet.
+    pub async fn complete_streaming<F: FnMut(&str) + Send>(
+        &self,
+        prompt: &str,
+        model: Option<&str>,
+        mut on_delta: F,
+    ) -> Result<String> {
+        let sanitized = Self::sanitize_model(model);
+        let primary = self.effective_model_for_auth(&sanitized);
+        match self.complete_streaming_single(prompt, &primary, &mut on_delta).await {
+            Ok((text, _emitted)) => Ok(text),
+            Err((primary_err, emitted)) => {
+                if emitted {
+                    return Err(primary_err);
+                }
+                let err_msg = primary_err.to_string();
+                if Self::should_retry_with_fallback(&err_msg) {
+                    let mut last_err = primary_err;
+                    for &fallback in self.fallback_models() {
+                        if fallback == primary {
+                            continue;
+                        }
+                        match self.complete_streaming_single(prompt, fallback, &mut on_delta).await {
+                            Ok((res, _)) => return Ok(res),
+                            Err((err, fb_emitted)) => {
+                                if fb_emitted {
+                                    return Err(err);
+                                }
+                                last_err = err;
+                            }
+                        }
+                    }
+                    Err(last_err)
+                } else {
+                    Err(primary_err)
+                }
+            }
+        }
+    }
+
+    async fn complete_streaming_single<F: FnMut(&str) + Send>(
+        &self,
+        prompt: &str,
+        model_name: &str,
+        on_delta: &mut F,
+    ) -> std::result::Result<(String, bool), (HgbError, bool)> {
+        let contents = vec![ContentMessage {
+            role: "user".to_string(),
+            parts: vec![ContentPart::Text {
+                text: prompt.to_string(),
+            }],
+        }];
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+
+        let (url, body_json) = match &self.auth {
+            GeminiAuth::ApiKey(key) => {
+                if let Ok(hv) = HeaderValue::from_str(key) {
+                    headers.insert("x-goog-api-key", hv);
+                }
+                let u = format!(
+                    "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse",
+                    model_name
+                );
+                let payload = StandardGeminiPayload { contents };
+                let body = serde_json::to_string(&payload)
+                    .map_err(|e| (HgbError::Serialization(e.to_string()), false))?;
+                (u, body)
+            }
+            GeminiAuth::OAuth(mgr) => {
+                let mut mgr_clone = mgr.clone();
+                let access_token = mgr_clone
+                    .get_valid_access_token()
+                    .await
+                    .map_err(|e| (e, false))?;
+                let auth_header = HeaderValue::from_str(&format!("Bearer {}", access_token))
+                    .map_err(|e| (HgbError::Authentication(format!("Invalid auth header: {e}")), false))?;
+                headers.insert(AUTHORIZATION, auth_header);
+                headers.insert(USER_AGENT, HeaderValue::from_static("antigravity/2.0.0"));
+
+                let u = "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse".to_string();
+                let payload = CloudCodeGeminiPayload {
+                    project: "",
+                    model: model_name,
+                    request: StandardGeminiPayload { contents },
+                };
+                let body = serde_json::to_string(&payload)
+                    .map_err(|e| (HgbError::Serialization(e.to_string()), false))?;
+                (u, body)
+            }
+        };
+
+        let mut response = self
+            .client
+            .post(&url)
+            .headers(headers)
+            .body(body_json)
+            .send()
+            .await
+            .map_err(|e| (HgbError::Network(format!("Failed to connect to Gemini API: {e}")), false))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let err_text = response.text().await.unwrap_or_default();
+            return Err((
+                HgbError::Network(format!("Gemini API returned HTTP {}: {}", status, err_text)),
+                false,
+            ));
+        }
+
+        let mut line_buf = Vec::<u8>::new();
+        let mut full_text = String::new();
+        let mut emitted = false;
+
+        while let Some(bytes) = response
+            .chunk()
+            .await
+            .map_err(|e| (HgbError::Network(format!("Gemini stream read error: {e}")), emitted))?
+        {
+            line_buf.extend_from_slice(&bytes);
+            while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
+                let raw: Vec<u8> = line_buf.drain(..=pos).collect();
+                if let Ok(line) = std::str::from_utf8(&raw) {
+                    if let Some(delta) = Self::parse_sse_gemini_chunk(line) {
+                        on_delta(&delta);
+                        full_text.push_str(&delta);
+                        emitted = true;
+                    }
+                }
+            }
+        }
+
+        if !line_buf.is_empty() {
+            if let Ok(line) = std::str::from_utf8(&line_buf) {
+                if let Some(delta) = Self::parse_sse_gemini_chunk(line) {
+                    on_delta(&delta);
+                    full_text.push_str(&delta);
+                    emitted = true;
+                }
+            }
+        }
+
+        if !full_text.is_empty() {
+            return Ok((full_text, emitted));
+        }
+
+        // If SSE stream returned no parsable frames (e.g. non-SSE proxy), try single-shot once
+        match self.complete_single(prompt, model_name).await {
+            Ok(txt) => {
+                on_delta(&txt);
+                Ok((txt, true))
+            }
+            Err(e) => Err((e, false)),
+        }
+    }
+
     /// Multimodal visual completion supporting images encoded as base64 inline payloads
     pub async fn complete_multimodal(
         &self,
@@ -555,5 +769,17 @@ mod tests {
             GeminiProvider::extract_response_text(parsed).as_deref(),
             Some("Hello from Hagibis")
         );
+    }
+
+    #[test]
+    fn parse_sse_gemini_chunk_handles_standard_and_cloudcode() {
+        let std_line = r#"data: {"candidates":[{"content":{"parts":[{"text":"hi "}]}}]}"#;
+        assert_eq!(GeminiProvider::parse_sse_gemini_chunk(std_line).as_deref(), Some("hi "));
+
+        let cc_line = r#"data: {"response":{"candidates":[{"content":{"parts":[{"thought":true,"text":"think"},{"text":"there"}]}}]}}"#;
+        assert_eq!(GeminiProvider::parse_sse_gemini_chunk(cc_line).as_deref(), Some("there"));
+
+        assert_eq!(GeminiProvider::parse_sse_gemini_chunk("data: [DONE]"), None);
+        assert_eq!(GeminiProvider::parse_sse_gemini_chunk(": keepalive"), None);
     }
 }

@@ -2490,9 +2490,12 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         }
-        Commands::Verify { target, invariant, heal, contracts, json } => {
+        Commands::Verify { target, invariant, heal, contracts, sarif, json } => {
+            if !contracts && sarif.is_some() {
+                return Err("--sarif requires --contracts".into());
+            }
             if contracts {
-                return blood_verify::execute_verify_contracts(json);
+                return blood_verify::execute_verify_contracts(json, sarif);
             }
             let repl_helper = HagibisRepl::new(client);
             if let Some(tgt) = target {
@@ -3803,9 +3806,15 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         }
-        Commands::Contract { symbol, intent } => {
+        Commands::Contract { action, symbol, intent } => {
+            if let Some(sub) = action {
+                return v2_next_wave::execute_contract_subcommand(sub);
+            }
+            let Some(sym) = symbol else {
+                return Err("Provide either 'hgb contract synth <file> ...' or 'hgb contract <symbol> [--intent <text>]'".into());
+            };
             let repl_helper = HagibisRepl::new(client);
-            let resp = repl_helper.dispatch(HgbRequest::BehaviorMatrixGenerate { symbol_name: symbol, intent_desc: intent }).await;
+            let resp = repl_helper.dispatch(HgbRequest::BehaviorMatrixGenerate { symbol_name: sym, intent_desc: intent }).await;
             repl_helper.render_response(resp);
             Ok(())
         }
@@ -8087,6 +8096,27 @@ async fn test_calc() { assert!(calculate(5)); }".to_string()
         }
         Commands::Blood { action } => {
             blood_verify::execute_blood_subcommand(action)
+        }
+        Commands::Dlp { action } => {
+            v2_next_wave::execute_dlp_subcommand(action)
+        }
+        Commands::Sbom { action } => {
+            v2_next_wave::execute_sbom_subcommand(action)
+        }
+        Commands::Bundle { action } => {
+            v2_next_wave::execute_bundle_subcommand(action)
+        }
+        Commands::Workspace { action } => {
+            v2_next_wave::execute_workspace_subcommand(action)
+        }
+        Commands::Schedule { action } => {
+            v2_next_wave::execute_schedule_subcommand(action)
+        }
+        Commands::Cost { action } => {
+            v2_next_wave::execute_cost_subcommand(action)
+        }
+        Commands::Plugin { action } => {
+            v2_next_wave::execute_plugin_subcommand(action)
         }
         Commands::Ide { .. } => unreachable!(),
     };

@@ -1624,7 +1624,7 @@ impl HagibisDaemon {
                     }
                 }
 
-                let skip_extra_disk_scans = is_local_ollama && prompt.len() < 160;
+                let skip_extra_disk_scans = prompt.len() < 160 && prompt.split_whitespace().count() <= 12;
                 if !skip_extra_disk_scans && prompt.split_whitespace().count() > 3 {
                     if let Ok(matched) = state.skill_store.match_skills(&prompt).await {
                         let top_skills: Vec<_> = matched.into_iter().take(2).collect();
@@ -1641,7 +1641,7 @@ impl HagibisDaemon {
 
                 // Living Project Memory Auto-Injection:
                 // Inject architectural decisions and notes from .hgb/memory.json if present
-                if !skip_extra_disk_scans {
+                if !skip_extra_disk_scans && ws_ctx.join(".hgb/memory.json").exists() {
                     if let Ok(ledger) = hgb_core::ProjectMemoryLedger::load_or_init(ws_ctx) {
                         let anchor_budget = if is_local_ollama { 180 } else { 400 };
                         let anchor = ledger.render_llm_anchor(anchor_budget);
@@ -2298,9 +2298,7 @@ impl HagibisDaemon {
                 tokio::task::spawn_blocking(move || {
                     let _ = hgb_core::persist_active_model(&clean_bg);
                 });
-                if hgb_core::OllamaProvider::is_ollama_model(&clean) && hgb_core::OllamaProvider::is_available() {
-                    hgb_core::OllamaProvider::prewarm_model_async(None, &clean);
-                }
+                hgb_core::prewarm_model_switch_async(Some(&previous), &clean);
                 HgbResponse::ModelSwitched {
                     previous,
                     current: clean,

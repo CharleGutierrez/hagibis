@@ -8,11 +8,11 @@ use std::path::{Component, Path, PathBuf};
 
 use colored::Colorize;
 use hgb_compiler::{
-    check_blood_version_compatibility, is_valid_replay_token, read_bounded_bytes,
-    BloodCheckResult, BloodDiagnostic, BloodDiagnosticSeverity, BloodSignatureMapResult,
-    BloodTestResult, BloodToolchain, BloodToolchainStatus, BloodUpgradeCheckResult,
-    BloodVersionCompatibility, BloodWasmBuildResult, CliBloodToolchain, ContractVerifier,
-    SecurityKernelVerificationSuite, VerificationLevel, BLOOD_MAX_FUZZ_SECS,
+    check_blood_version_compatibility, export_contracts_to_sarif, is_valid_replay_token,
+    read_bounded_bytes, BloodCheckResult, BloodDiagnostic, BloodDiagnosticSeverity,
+    BloodSignatureMapResult, BloodTestResult, BloodToolchain, BloodToolchainStatus,
+    BloodUpgradeCheckResult, BloodVersionCompatibility, BloodWasmBuildResult, CliBloodToolchain,
+    ContractVerifier, SecurityKernelVerificationSuite, VerificationLevel, BLOOD_MAX_FUZZ_SECS,
     BLOOD_MAX_SHRINK_PROBES, BLOOD_MIN_FUZZ_SECS, BLOOD_MIN_SHRINK_PROBES,
 };
 use hgb_core::autonomous_wasm_plugin_healer::scaffold_blood_wasm_plugin;
@@ -1051,10 +1051,23 @@ pub(crate) fn execute_blood_build_wasm(
     Ok(())
 }
 
-/// `hgb verify --contracts [--json]`.
-pub(crate) fn execute_verify_contracts(json: bool) -> Result<(), Box<dyn std::error::Error>> {
+/// `hgb verify --contracts [--sarif <out.sarif>] [--json]`.
+pub(crate) fn execute_verify_contracts(
+    json: bool,
+    sarif: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let suite = run_verify_contracts_report(&cwd);
+
+    if let Some(ref sarif_path) = sarif {
+        let sarif_log = export_contracts_to_sarif(&suite);
+        let sarif_json = serde_json::to_string_pretty(&sarif_log)?;
+        crate::commands::v2_next_wave::write_bytes_atomic_no_symlink(
+            sarif_path,
+            sarif_json.as_bytes(),
+        )
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    }
 
     if json {
         println!("{}", serde_json::to_string_pretty(&suite)?);
@@ -1073,6 +1086,9 @@ pub(crate) fn execute_verify_contracts(json: bool) -> Result<(), Box<dyn std::er
                 "FAILED".red().bold()
             }
         );
+        if let Some(ref sarif_path) = sarif {
+            println!("  • SARIF Export:    {}", sarif_path.display());
+        }
 
         for kernel in &suite.kernels {
             let badge = kernel.level.badge();
