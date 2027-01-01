@@ -498,6 +498,9 @@ impl ReplEditor {
             let slash_cmds = [
                 ("/help", "Show help manual"),
                 ("/clear", "Clear terminal screen"),
+                ("/reset", "Reset rolling conversation memory for this session"),
+                ("/new", "Start a fresh conversation (alias for /reset)"),
+                ("/context", "Show retained conversation turns and approximate token footprint"),
                 ("/exit", "Exit interactive session"),
                 ("/quit", "Exit interactive session"),
                 ("/ping", "Measure UDS IPC latency"),
@@ -1182,6 +1185,19 @@ impl ReplEditor {
     }
 }
 
+const MAX_REPL_CONVERSATION_ENTRIES: usize = 24;
+const MAX_REPL_STORED_ENTRY_CHARS: usize = 8000;
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars).collect();
+        out.push_str("...");
+        out
+    }
+}
+
 pub struct HagibisRepl {
     client: HgbClient,
     model: Option<String>,
@@ -1191,6 +1207,7 @@ pub struct HagibisRepl {
     cognitive_runtime: std::sync::Arc<hgb_storage::cognitive_runtime::CognitiveRuntime>,
     standalone_state: tokio::sync::OnceCell<std::sync::Arc<hgb_daemon::server::DaemonState>>,
     daemon_offline: std::sync::atomic::AtomicBool,
+    conversation: Vec<(String, String)>,
 }
 
 impl HagibisRepl {
@@ -1219,7 +1236,62 @@ impl HagibisRepl {
             cognitive_runtime,
             standalone_state: tokio::sync::OnceCell::new(),
             daemon_offline: std::sync::atomic::AtomicBool::new(daemon_offline),
+            conversation: Vec::new(),
         }
+    }
+
+    /// Record a completed `(user, assistant)` exchange in the bounded rolling session memory.
+    pub fn record_conversation_turn(&mut self, user_prompt: &str, assistant_reply: &str) {
+        let u = user_prompt.trim();
+        let a = assistant_reply.trim();
+        if u.is_empty() || a.is_empty() {
+            return;
+        }
+        self.conversation
+            .push(("user".to_string(), truncate_chars(u, MAX_REPL_STORED_ENTRY_CHARS)));
+        self.conversation
+            .push(("assistant".to_string(), truncate_chars(a, MAX_REPL_STORED_ENTRY_CHARS)));
+        while self.conversation.len() > MAX_REPL_CONVERSATION_ENTRIES {
+            let excess = self.conversation.len() - MAX_REPL_CONVERSATION_ENTRIES;
+            let drain_count = excess.min(2);
+            self.conversation.drain(0..drain_count);
+        }
+    }
+
+    /// Clear all retained session conversation turns and return how many turns were removed.
+    pub fn clear_conversation(&mut self) -> usize {
+        let turns = self.conversation.len() / 2;
+        self.conversation.clear();
+        turns
+    }
+
+    /// Number of complete `(user, assistant)` turns currently retained in memory.
+    pub fn conversation_turns(&self) -> usize {
+        self.conversation.len() / 2
+    }
+
+    /// Format `current_prompt` with compact rolling conversation history sized for local vs frontier models.
+    pub fn format_prompt_with_history(&self, current_prompt: &str, is_local: bool) -> String {
+        if self.conversation.is_empty() {
+            return current_prompt.to_string();
+        }
+        let max_entries = if is_local { 4 } else { 6 };
+        let max_chars = if is_local { 400 } else { 1200 };
+        let mut buf = String::new();
+        let start = self.conversation.len().saturating_sub(max_entries);
+        for (role, content) in &self.conversation[start..] {
+            buf.push_str(&format!(
+                "{}: {}\n\n",
+                role.to_ascii_uppercase(),
+                truncate_chars(content, max_chars)
+            ));
+        }
+        if is_local {
+            buf.push_str(&format!("USER: {}\n\nASSISTANT: ", current_prompt));
+        } else {
+            buf.push_str(&format!("USER: {}", current_prompt));
+        }
+        buf
     }
 
     #[cfg(test)]
@@ -1469,7 +1541,8 @@ impl HagibisRepl {
         let args = if parts.len() > 1 { parts[1..].join(" ") } else { String::new() };
 
         match cmd.as_str() {
-            "/exit" | "/quit" | "/q" | "/help" | "/?" | "/h" | "/clear" | "/cls" | "/ping"
+            "/exit" | "/quit" | "/q" | "/help" | "/?" | "/h" | "/clear" | "/cls" | "/reset"
+            | "/new" | "/context" | "/ping"
             | "/status" | "/doctor" | "/doc" | "/model" | "/models" | "/login" | "/auth"
             | "/provenance" | "/prov" | "/checkpoint" | "/ckpt" | "/fuzz" | "/verify"
             | "/mesh" | "/cockpit" | "/human"
@@ -1835,6 +1908,29 @@ impl HagibisRepl {
                 print!("\x1B[2J\x1B[1;1H\x1b[3J");
                 let _ = io::stdout().flush();
                 Self::print_banner_with_model(self.model.as_deref());
+            }
+            "/reset" | "/new" => {
+                let cleared = self.clear_conversation();
+                println!(
+                    "  {} Conversation memory cleared ({} turn(s) removed). Starting fresh.",
+                    "✔".green().bold(),
+                    cleared
+                );
+            }
+            "/context" => {
+                let model = self.model.as_deref().unwrap_or("gemini-2.5-flash");
+                let turns = self.conversation_turns();
+                let chars: usize = self.conversation.iter().map(|(_, c)| c.chars().count()).sum();
+                let est_tokens = (chars + 3) / 4;
+                let max_turns = MAX_REPL_CONVERSATION_ENTRIES / 2;
+                let is_local = hgb_core::OllamaProvider::is_ollama_model(model);
+                let sent_window = if is_local { "last 2 turns (400 chars/msg)" } else { "last 3 turns (1200 chars/msg)" };
+                println!("{}", "🧠 Active REPL Conversation Memory".cyan().bold());
+                println!("  • Active Model:   {}", model.green());
+                println!("  • Retained Turns: {} / {}", turns, max_turns);
+                println!("  • Footprint:      ~{} chars (~{} est. tokens)", chars, est_tokens);
+                println!("  • Prompt Window:  {}", sent_window);
+                println!("  • Tip:            Use '/reset' or '/new' to clear; '/model' keeps context.");
             }
             "/ping" => {
                 let resp = self.dispatch(HgbRequest::Ping).await;
@@ -2343,6 +2439,14 @@ impl HagibisRepl {
                 let mut state = hgb_nextgen::CockpitState::new();
                 if let Some(ref m) = self.model {
                     state.model_pill = m.clone();
+                }
+                let model_for_seed = self.model.as_deref().unwrap_or("gemini-2.5-flash");
+                for (role, content) in &self.conversation {
+                    if role == "assistant" {
+                        state.add_assistant_message(content.clone(), model_for_seed, content.len() / 4, 0, None, vec![]);
+                    } else {
+                        state.add_user_message(content.clone());
+                    }
                 }
                 let mut node1 = hgb_nextgen::CockpitDagNode::new("n1", "Microkernel Ingestion", "hgb-core");
                 node1.status = hgb_nextgen::CockpitNodeStatus::Succeeded { duration_ms: 8 };
@@ -3813,7 +3917,7 @@ impl HagibisRepl {
         Ok(true)
     }
 
-    async fn execute_prompt(&self, prompt: &str) -> Result<(), Box<dyn std::error::Error>> {
+    async fn execute_prompt(&mut self, prompt: &str) -> Result<(), Box<dyn std::error::Error>> {
         if let Err(reason) = self.cognitive_runtime.check_action_allowed("cli_repl_prompt", 0.0) {
             eprintln!("{} Cognitive OS alignment gate blocked prompt: {}", "⛔ BLOCKED:".red().bold(), reason);
             return Err(format!("alignment gate blocked: {}", reason).into());
@@ -3861,12 +3965,17 @@ impl HagibisRepl {
 
         let force_ipc = std::env::var("HGB_FORCE_DAEMON_IPC").ok().as_deref() == Some("1");
         if !self.human_mode && !force_ipc {
-            if let Some((succeeded, err_opt)) = self
+            if let Some((succeeded, err_opt, reply_opt)) = self
                 .try_stream_prompt_direct(prompt, model_str, started, &spinner_active, &stream_started)
                 .await
             {
                 spinner_active.store(false, std::sync::atomic::Ordering::Relaxed);
                 let _ = spinner_handle.await;
+                if succeeded {
+                    if let Some(reply) = reply_opt {
+                        self.record_conversation_turn(prompt, &reply);
+                    }
+                }
                 let latency_ms = started.elapsed().as_millis() as u64;
                 let _ = self.cognitive_runtime.record_turn_outcome(
                     prompt,
@@ -3880,8 +3989,9 @@ impl HagibisRepl {
             }
         }
 
+        let prompt_with_history = self.format_prompt_with_history(prompt, is_local);
         let req = HgbRequest::Prompt {
-            prompt: prompt.to_string(),
+            prompt: prompt_with_history,
             model: self.model.clone(),
             provider: None,
             stream: false,
@@ -3896,6 +4006,11 @@ impl HagibisRepl {
             HgbResponse::Error(msg) => (false, Some(msg.as_str())),
             _ => (true, None),
         };
+        if let HgbResponse::Complete { ref output, .. } = resp {
+            if !output.starts_with("🪽 Hagibis Microkernel: No active model") {
+                self.record_conversation_turn(prompt, output);
+            }
+        }
         let _ = self.cognitive_runtime.record_turn_outcome(
             prompt,
             "cli_repl",
@@ -3919,7 +4034,7 @@ impl HagibisRepl {
         started: std::time::Instant,
         spinner_active: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         stream_started: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> Option<(bool, Option<String>)> {
+    ) -> Option<(bool, Option<String>, Option<String>)> {
         let is_local = hgb_core::OllamaProvider::is_ollama_model(model_str);
         let (provider_key, _) = hgb_core::classify_model_provider(model_str);
 
@@ -3956,13 +4071,15 @@ impl HagibisRepl {
         };
 
         let sys_prompt = "You are Hagibis (hgb), an elite Systems Rust & Autonomous AI Agent runtime. Answer clearly in natural language or Markdown.";
+        let history_start = self.conversation.len().saturating_sub(6);
         let outcome: Option<hgb_core::Result<String>> = if is_local
             && hgb_core::OllamaProvider::is_available()
         {
             if let Some(ollama) = hgb_core::OllamaProvider::auto_discover() {
+                let prompt_with_hist = self.format_prompt_with_history(&grounded_prompt, true);
                 Some(
                     ollama
-                        .complete_prompt_streaming(&grounded_prompt, Some(model_str), &mut on_delta)
+                        .complete_prompt_streaming(&prompt_with_hist, Some(model_str), &mut on_delta)
                         .await,
                 )
             } else {
@@ -3970,7 +4087,16 @@ impl HagibisRepl {
             }
         } else if provider_key == "anthropic" && hgb_core::AnthropicProvider::is_available() {
             if let Some(anthropic) = hgb_core::AnthropicProvider::auto_discover() {
-                let msgs = vec![hgb_core::AnthropicMessage::user(&grounded_prompt)];
+                let mut msgs = Vec::new();
+                for (role, cnt) in &self.conversation[history_start..] {
+                    let trimmed = truncate_chars(cnt, 1200);
+                    if role == "assistant" {
+                        msgs.push(hgb_core::AnthropicMessage::assistant(trimmed));
+                    } else {
+                        msgs.push(hgb_core::AnthropicMessage::user(trimmed));
+                    }
+                }
+                msgs.push(hgb_core::AnthropicMessage::user(&grounded_prompt));
                 Some(
                     anthropic
                         .messages_streaming(&msgs, Some(model_str), None, Some(sys_prompt), None, &mut on_delta)
@@ -3994,10 +4120,16 @@ impl HagibisRepl {
                 _ => hgb_core::OpenAiCompatibleProvider::discover_openai(),
             };
             if let Some(prov) = prov_opt {
-                let msgs = vec![
-                    hgb_core::ChatMessage::system(sys_prompt),
-                    hgb_core::ChatMessage::user(&grounded_prompt),
-                ];
+                let mut msgs = vec![hgb_core::ChatMessage::system(sys_prompt)];
+                for (role, cnt) in &self.conversation[history_start..] {
+                    let trimmed = truncate_chars(cnt, 1200);
+                    match role.as_str() {
+                        "assistant" => msgs.push(hgb_core::ChatMessage::assistant(trimmed)),
+                        "system" => msgs.push(hgb_core::ChatMessage::system(trimmed)),
+                        _ => msgs.push(hgb_core::ChatMessage::user(trimmed)),
+                    }
+                }
+                msgs.push(hgb_core::ChatMessage::user(&grounded_prompt));
                 Some(
                     prov.chat_completion_streaming(&msgs, Some(model_str), None, None, &mut on_delta)
                         .await,
@@ -4007,9 +4139,10 @@ impl HagibisRepl {
             }
         } else if !is_local && hgb_core::GeminiProvider::is_available() {
             if let Some(gemini) = hgb_core::GeminiProvider::auto_discover() {
+                let prompt_with_hist = self.format_prompt_with_history(&grounded_prompt, false);
                 Some(
                     gemini
-                        .complete_streaming(&grounded_prompt, Some(model_str), &mut on_delta)
+                        .complete_streaming(&prompt_with_hist, Some(model_str), &mut on_delta)
                         .await,
                 )
             } else {
@@ -4021,19 +4154,19 @@ impl HagibisRepl {
 
         let emitted = first_emitted.load(std::sync::atomic::Ordering::Acquire);
         match outcome {
-            Some(Ok(_full)) => {
+            Some(Ok(full)) => {
                 let total_ms = started.elapsed().as_millis() as u64;
                 let ttft = ttft_ms.load(std::sync::atomic::Ordering::Relaxed);
                 println!(
                     "\n\n  {}",
                     format!("⏱️ TTFT {}ms • {}ms • Model: {}", ttft, total_ms, model_str).dimmed()
                 );
-                Some((true, None))
+                Some((true, None, Some(full)))
             }
             Some(Err(err)) if emitted => {
                 let msg = err.to_string();
                 eprintln!("\n\n  {} Stream error: {}", "✖".red().bold(), msg);
-                Some((false, Some(msg)))
+                Some((false, Some(msg), None))
             }
             _ => None,
         }
@@ -6872,10 +7005,58 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("hgb-repl-ks-{}", uuid::Uuid::new_v4().simple()));
         let rt = std::sync::Arc::new(hgb_storage::cognitive_runtime::CognitiveRuntime::in_memory(&tmp));
         rt.alignment_gate.set_kill_switch(true, "cli kill-switch gate test");
-        let repl = HagibisRepl::new(HgbClient::new()).with_cognitive_runtime(rt.clone());
+        let mut repl = HagibisRepl::new(HgbClient::new()).with_cognitive_runtime(rt.clone());
         let res = repl.execute_prompt("rm -rf /tmp/never-runs").await;
         assert!(res.is_err(), "kill switch must block CLI REPL prompt execution");
         assert!(res.unwrap_err().to_string().contains("alignment gate blocked"));
         assert!(rt.runtime_telemetry()["actions_blocked"].as_u64().unwrap() >= 1);
+    }
+
+    #[test]
+    fn test_repl_conversation_memory_retention_bounds_and_reset() {
+        let mut repl = HagibisRepl::new(HgbClient::new());
+        assert_eq!(repl.conversation_turns(), 0);
+        // Empty history returns raw prompt unchanged
+        assert_eq!(repl.format_prompt_with_history("hello", false), "hello");
+        assert_eq!(repl.format_prompt_with_history("hello", true), "hello");
+
+        // Record 4 turns with long assistant responses to test local vs frontier trimming
+        let long_reply = "A".repeat(1500);
+        for i in 1..=4 {
+            repl.record_conversation_turn(&format!("question-{i}"), &format!("reply-{i}-{long_reply}"));
+        }
+        assert_eq!(repl.conversation_turns(), 4);
+
+        let local_fmt = repl.format_prompt_with_history("follow-up", true);
+        assert!(!local_fmt.contains("question-2"), "local keeps only last 4 entries (2 turns)");
+        assert!(local_fmt.contains("question-3"));
+        assert!(local_fmt.contains("question-4"));
+        assert!(local_fmt.ends_with("USER: follow-up\n\nASSISTANT: "));
+        assert!(local_fmt.contains("..."));
+
+        let frontier_fmt = repl.format_prompt_with_history("follow-up", false);
+        assert!(!frontier_fmt.contains("question-1"), "frontier keeps only last 6 entries (3 turns)");
+        assert!(frontier_fmt.contains("question-2"));
+        assert!(frontier_fmt.contains("question-3"));
+        assert!(frontier_fmt.contains("question-4"));
+        assert!(frontier_fmt.ends_with("USER: follow-up"));
+
+        // Switching models preserves conversation memory
+        repl.set_model(Some("gemini-2.5-flash".to_string()));
+        assert_eq!(repl.conversation_turns(), 4);
+        repl.set_model(Some("qwen2.5-coder:1.5b".to_string()));
+        assert_eq!(repl.conversation_turns(), 4);
+
+        // Recording > 12 turns enforces MAX_REPL_CONVERSATION_ENTRIES (24 entries / 12 turns)
+        for i in 5..=16 {
+            repl.record_conversation_turn(&format!("q-{i}"), &format!("a-{i}"));
+        }
+        assert_eq!(repl.conversation.len(), MAX_REPL_CONVERSATION_ENTRIES);
+        assert_eq!(repl.conversation_turns(), 12);
+
+        // Reset clears all turns
+        assert_eq!(repl.clear_conversation(), 12);
+        assert_eq!(repl.conversation_turns(), 0);
+        assert_eq!(repl.format_prompt_with_history("fresh", false), "fresh");
     }
 }
