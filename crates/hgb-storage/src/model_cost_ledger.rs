@@ -400,6 +400,55 @@ impl ModelCostLedger {
         Ok(())
     }
 
+    /// Total non-negative USD spend recorded for `session_id` across all history.
+    pub fn session_spend_usd(&self, session_id: &str) -> Result<f64, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "model cost ledger connection lock poisoned".to_string())?;
+        query_session_spend_usd(&conn, session_id)
+    }
+
+    /// Total non-negative USD spend recorded within the rolling last 24 hours.
+    pub fn daily_spend_usd(&self) -> Result<f64, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "model cost ledger connection lock poisoned".to_string())?;
+        query_daily_spend_usd(&conn)
+    }
+
+    /// Evaluate `policy` against the current persisted session and rolling 24-hour spend
+    /// using a single lock acquisition for a consistent budget snapshot.
+    pub fn decide_session_cascade(
+        &self,
+        policy: &ModelCascadePolicy,
+        session_id: &str,
+        complexity_score: f64,
+        recent_local_timeout_rate: f64,
+        prefer_local_only: bool,
+        has_sensitive_context: bool,
+    ) -> Result<CascadeDecision, String> {
+        let (session_spend_usd, daily_spend_usd) = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| "model cost ledger connection lock poisoned".to_string())?;
+            (
+                query_session_spend_usd(&conn, session_id)?,
+                query_daily_spend_usd(&conn)?,
+            )
+        };
+        Ok(policy.select_model(&CascadeDecisionInput {
+            complexity_score,
+            recent_local_timeout_rate,
+            session_spend_usd,
+            daily_spend_usd,
+            prefer_local_only,
+            has_sensitive_context,
+        }))
+    }
+
     /// Compute aggregated token, cost, rate, and exact nearest-rank p50/p95 latency metrics.
     /// When `lookback_days == 0`, all stored records are included and `daily_usd` divides by `1.0`.
     pub fn summary_report(&self, lookback_days: u32) -> Result<CostLedgerReport, String> {
@@ -535,6 +584,33 @@ struct ModelAgg {
     timeouts: u64,
     cancels: u64,
     usd: f64,
+}
+
+fn query_session_spend_usd(conn: &Connection, session_id: &str) -> Result<f64, String> {
+    let total: f64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(CASE WHEN estimated_usd > 0.0 THEN estimated_usd ELSE 0.0 END), 0.0)
+             FROM model_invocations
+             WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("failed to query session spend: {e}"))?;
+    Ok(non_neg_finite_or_zero(total))
+}
+
+fn query_daily_spend_usd(conn: &Connection) -> Result<f64, String> {
+    let cutoff_ms = u64_to_i64(current_epoch_ms().saturating_sub(MS_PER_DAY));
+    let total: f64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(CASE WHEN estimated_usd > 0.0 THEN estimated_usd ELSE 0.0 END), 0.0)
+             FROM model_invocations
+             WHERE ts_ms >= ?1",
+            params![cutoff_ms],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("failed to query daily spend: {e}"))?;
+    Ok(non_neg_finite_or_zero(total))
 }
 
 fn percentile_nearest_rank(values: &mut [u64], pct: f64) -> u64 {
@@ -859,5 +935,184 @@ mod tests {
         symlink(&real_dir, &dir_link).expect("symlink dir");
         let err_dir = ModelCostLedger::open_read_only(dir_link.join("ledger.db"));
         assert!(err_dir.is_err(), "must reject symlink parent dir");
+    }
+
+    #[test]
+    fn test_session_and_daily_spend_usd() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("spend_ledger.db");
+        let ledger = ModelCostLedger::open(&db_path).expect("open ledger");
+        let now = current_epoch_ms();
+        let two_days_ago = now.saturating_sub(2 * MS_PER_DAY);
+
+        // Old record in sess-a (> 24h ago): counts toward session, not daily.
+        ledger
+            .record_invocation(&ModelInvocationRecord {
+                ts_ms: two_days_ago,
+                session_id: "sess-a".to_string(),
+                provider: "gemini".to_string(),
+                model: "gemini-2.5-pro".to_string(),
+                prompt_tokens: 100,
+                completion_tokens: 50,
+                ttft_ms: 100,
+                total_ms: 500,
+                timed_out: false,
+                cancelled: false,
+                estimated_usd: 0.30,
+                escalated_from: None,
+            })
+            .expect("record old");
+        // Recent record in sess-a.
+        ledger
+            .record_invocation(&ModelInvocationRecord {
+                ts_ms: now,
+                session_id: "sess-a".to_string(),
+                provider: "gemini".to_string(),
+                model: "gemini-2.5-flash".to_string(),
+                prompt_tokens: 100,
+                completion_tokens: 50,
+                ttft_ms: 80,
+                total_ms: 300,
+                timed_out: false,
+                cancelled: false,
+                estimated_usd: 0.25,
+                escalated_from: None,
+            })
+            .expect("record sess-a recent");
+        // Recent record in sess-b plus a negative entry that must be clamped.
+        ledger
+            .record_invocation(&ModelInvocationRecord {
+                ts_ms: now,
+                session_id: "sess-b".to_string(),
+                provider: "anthropic".to_string(),
+                model: "claude-sonnet-4".to_string(),
+                prompt_tokens: 200,
+                completion_tokens: 100,
+                ttft_ms: 120,
+                total_ms: 600,
+                timed_out: false,
+                cancelled: false,
+                estimated_usd: 0.40,
+                escalated_from: None,
+            })
+            .expect("record sess-b");
+        ledger
+            .record_invocation(&ModelInvocationRecord {
+                ts_ms: now,
+                session_id: "sess-b".to_string(),
+                provider: "anthropic".to_string(),
+                model: "claude-sonnet-4".to_string(),
+                prompt_tokens: 10,
+                completion_tokens: 10,
+                ttft_ms: 50,
+                total_ms: 100,
+                timed_out: false,
+                cancelled: false,
+                estimated_usd: -9.0,
+                escalated_from: None,
+            })
+            .expect("record negative");
+
+        assert!((ledger.session_spend_usd("sess-a").expect("sess-a") - 0.55).abs() < 1e-9);
+        assert!((ledger.session_spend_usd("sess-b").expect("sess-b") - 0.40).abs() < 1e-9);
+        assert!((ledger.session_spend_usd("unknown").expect("unknown") - 0.0).abs() < 1e-9);
+        assert!((ledger.daily_spend_usd().expect("daily") - 0.65).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_decide_session_cascade_escalation_and_budget_caps() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("cascade_ledger.db");
+        let ledger = ModelCostLedger::open(&db_path).expect("open ledger");
+        let now = current_epoch_ms();
+        let policy = ModelCascadePolicy {
+            remote_frontier_model: Some("gemini/gemini-2.5-pro".to_string()),
+            max_session_usd: 0.50,
+            max_daily_usd: 0.80,
+            ..ModelCascadePolicy::default()
+        };
+
+        // Simple prompt stays on local fast model.
+        let simple = ledger
+            .decide_session_cascade(&policy, "sess-1", 0.15, 0.0, false, false)
+            .expect("simple decision");
+        assert_eq!(simple.selected_provider, "local");
+        assert_eq!(simple.selected_model, policy.local_fast_model);
+        assert!(!simple.escalated);
+        assert!(!simple.budget_blocked_remote);
+
+        // Complex prompt under budget escalates to remote with mandatory DLP scrub.
+        let escalated = ledger
+            .decide_session_cascade(&policy, "sess-1", 0.90, 0.0, false, false)
+            .expect("escalated decision");
+        assert_eq!(escalated.selected_provider, "gemini");
+        assert_eq!(escalated.selected_model, "gemini-2.5-pro");
+        assert!(escalated.escalated);
+        assert!(escalated.requires_dlp_scrub);
+        assert!(!escalated.budget_blocked_remote);
+
+        // Local-only preference stays local without marking budget_blocked_remote.
+        let local_only = ledger
+            .decide_session_cascade(&policy, "sess-1", 0.90, 0.0, true, true)
+            .expect("local-only decision");
+        assert_eq!(local_only.selected_provider, "local");
+        assert_eq!(local_only.selected_model, policy.local_medium_model);
+        assert!(!local_only.budget_blocked_remote);
+
+        // Hit session cap on sess-1 (0.50 >= 0.50); sess-2 still within daily cap (0.50 < 0.80).
+        ledger
+            .record_invocation(&ModelInvocationRecord {
+                ts_ms: now,
+                session_id: "sess-1".to_string(),
+                provider: "gemini".to_string(),
+                model: "gemini-2.5-pro".to_string(),
+                prompt_tokens: 1000,
+                completion_tokens: 500,
+                ttft_ms: 200,
+                total_ms: 1000,
+                timed_out: false,
+                cancelled: false,
+                estimated_usd: 0.50,
+                escalated_from: Some("qwen2.5-coder:3b".to_string()),
+            })
+            .expect("record sess-1 cap");
+
+        let sess_blocked = ledger
+            .decide_session_cascade(&policy, "sess-1", 0.90, 0.0, false, false)
+            .expect("session blocked");
+        assert_eq!(sess_blocked.selected_provider, "local");
+        assert_eq!(sess_blocked.selected_model, policy.local_medium_model);
+        assert!(sess_blocked.budget_blocked_remote);
+
+        let sess2_ok = ledger
+            .decide_session_cascade(&policy, "sess-2", 0.90, 0.0, false, false)
+            .expect("sess-2 ok");
+        assert_eq!(sess2_ok.selected_provider, "gemini");
+        assert!(!sess2_ok.budget_blocked_remote);
+
+        // Push daily spend to 0.80 (>= 0.80); sess-2 is now blocked by daily cap.
+        ledger
+            .record_invocation(&ModelInvocationRecord {
+                ts_ms: now,
+                session_id: "sess-2".to_string(),
+                provider: "gemini".to_string(),
+                model: "gemini-2.5-pro".to_string(),
+                prompt_tokens: 600,
+                completion_tokens: 300,
+                ttft_ms: 180,
+                total_ms: 850,
+                timed_out: false,
+                cancelled: false,
+                estimated_usd: 0.30,
+                escalated_from: Some("qwen2.5-coder:3b".to_string()),
+            })
+            .expect("record daily cap");
+
+        let daily_blocked = ledger
+            .decide_session_cascade(&policy, "sess-2", 0.90, 0.0, false, false)
+            .expect("daily blocked");
+        assert_eq!(daily_blocked.selected_provider, "local");
+        assert_eq!(daily_blocked.selected_model, policy.local_medium_model);
+        assert!(daily_blocked.budget_blocked_remote);
     }
 }

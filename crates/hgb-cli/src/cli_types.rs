@@ -1149,6 +1149,9 @@ pub(crate) enum Commands {
         /// Print planned --fix actions without modifying disk
         #[arg(long)]
         dry_run: bool,
+        /// Run Hagibis v3.0 sovereign microkernel self-attestation
+        #[arg(long, default_value_t = false)]
+        v3: bool,
     },
 
     /// Turnkey remote GPU / multi-node mesh worker & pairing
@@ -1639,10 +1642,16 @@ pub(crate) enum Commands {
         /// Run Rattle-inspired security kernel contract verification suite
         #[arg(long, default_value_t = false)]
         contracts: bool,
-        /// Optional path to export SARIF 2.1.0 report (with --contracts)
+        /// Verify an Ed25519-signed Proof-Carrying Patch Bundle (.hgbpcc)
+        #[arg(long)]
+        pcc: Option<PathBuf>,
+        /// Optional trusted Ed25519 public key (hex) for --pcc verification
+        #[arg(long = "trusted-pubkey")]
+        trusted_pubkey: Option<String>,
+        /// Optional path to export SARIF 2.1.0 report (with --contracts or --pcc)
         #[arg(long)]
         sarif: Option<PathBuf>,
-        /// Emit machine-readable JSON output (with --contracts)
+        /// Emit machine-readable JSON output (with --contracts or --pcc)
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -4673,6 +4682,76 @@ pub(crate) enum Commands {
     Plugin {
         #[command(subcommand)]
         action: PluginSubcommand,
+    },
+
+    /// Turnkey OpenCode <-> Hagibis v3.0 bridge integration & execution
+    Opencode {
+        #[command(subcommand)]
+        action: OpencodeSubcommand,
+    },
+
+    /// Hagibis v3.0 sovereign microkernel diagnostics & tooling
+    V3 {
+        #[command(subcommand)]
+        action: V3Subcommand,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum OpencodeSubcommand {
+    /// Atomically configure OpenCode (`opencode.jsonc` 0600) for Hagibis MCP & Streamable HTTP
+    Init {
+        /// Override path to opencode.jsonc
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Loopback MCP/Opencode bridge port
+        #[arg(long, default_value_t = 8083)]
+        port: u16,
+        /// Print planned JSON config without modifying disk
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Query live Opencode bridge status on 127.0.0.1:<port>
+    Status {
+        #[arg(long, default_value_t = 8083)]
+        port: u16,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Submit a `.wat`/`.wasm`/`.blood` artifact to `/v1/opencode/execute/stream`
+    Exec {
+        /// Source or binary artifact path
+        file: PathBuf,
+        /// Exported entrypoint symbol
+        #[arg(long, default_value = "run")]
+        entrypoint: String,
+        /// Enable counterexample-guided Gemini auto-repair loop
+        #[arg(long, default_value_t = false)]
+        auto_repair: bool,
+        #[arg(long, default_value_t = 8083)]
+        port: u16,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Preemptively cancel an in-flight Opencode execution by idempotency key
+    Cancel {
+        idempotency_key: String,
+        #[arg(long, default_value_t = 8083)]
+        port: u16,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum V3Subcommand {
+    /// Run live Hagibis v3.0 sovereign microkernel self-attestation across all 4 security kernels
+    Doctor {
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 

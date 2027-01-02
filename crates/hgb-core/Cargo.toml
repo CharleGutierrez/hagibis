@@ -49,6 +49,7 @@ ndarray = { workspace = true }
 notify = { workspace = true }
 wat = { workspace = true }
 ed25519-dalek = { workspace = true }
+subtle = { workspace = true }
 hgb-wasm-kernel = { workspace = true }
 toml = { workspace = true }
 

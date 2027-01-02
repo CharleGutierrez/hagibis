@@ -26,6 +26,10 @@ tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 bincode = { workspace = true }
+blake3 = { workspace = true }
+ed25519-dalek = { workspace = true }
+libc = { workspace = true }
+reqwest = { workspace = true }
 clap = { workspace = true }
 clap_complete = { workspace = true }
 colored = { workspace = true }
@@ -44,7 +48,6 @@ tracing-subscriber = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 async-trait = { workspace = true }
-reqwest = { workspace = true }
 rusqlite = { workspace = true }
 chrono = { workspace = true }
 hmac = { workspace = true }

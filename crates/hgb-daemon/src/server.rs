@@ -241,7 +241,10 @@ pub struct DaemonState {
     // Pillar 2: Distributed MicroVM Orchestration (firecracker-microvm/firecracker)
     pub firecracker_runner: Arc<crate::firecracker_microvm_runner::FirecrackerMicroVmRunner>,
     // Unified Enterprise Control Plane (MS Power Platform + Oracle APEX 23ai + eBPF/AF_XDP + Mojo)
+    #[cfg(feature = "enterprise")]
     pub enterprise_control: Arc<crate::enterprise_control_plane::EnterpriseControlPlane>,
+    // Protocol v3 active streaming/request cancellation watch senders (keyed by request_id)
+    pub active_cancellations: Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
     // Google Antigravity CLI persistent background agent workflow ledger
     pub agy_background_jobs: Arc<tokio::sync::RwLock<HashMap<String, hgb_core::antigravity_cli_bridge::AgyBackgroundJobStatus>>>,
     // Unified eBPF Syscall Sandbox policy & event ring tail
@@ -414,7 +417,12 @@ impl DaemonState {
             crate::swarm_service::SwarmDaemonService::new(&ws_dir, swarm_port)
                 .unwrap_or_else(|_| crate::swarm_service::SwarmDaemonService::new(".", swarm_port).expect("fallback swarm service"))
         );
-        let p2p_mesh = Arc::new(hgb_nextgen::P2pSwarmMesh::new("local_hgbd_node", "mesh_auth_secret_2026"));
+        let mesh_secret = crate::control_plane_auth::load_or_create_csprng_token_0600(
+            &ws_dir.join(".hgb").join("mesh_auth.token"),
+        )
+        .or_else(|_| crate::control_plane_auth::generate_csprng_hex_token())
+        .unwrap_or_default();
+        let p2p_mesh = Arc::new(hgb_nextgen::P2pSwarmMesh::new("local_hgbd_node", &mesh_secret));
         let shm_bridge = Arc::new(
             crate::shm_grpc_bridge::ShmGrpcBridge::default_bridge()
                 .unwrap_or_else(|_| crate::shm_grpc_bridge::ShmGrpcBridge::new(std::env::temp_dir().join("hgbd_shm.sock")).expect("fallback shm bridge"))
@@ -583,15 +591,19 @@ impl DaemonState {
             crate::firecracker_microvm_runner::FirecrackerMicroVmRunner::new(&ws_dir)
                 .expect("init firecracker microvm runner")
         );
-        let enterprise_control = Arc::new(
-            crate::enterprise_control_plane::EnterpriseControlPlane::new(
-                &ws_dir,
-                &runtime_hgb,
-                Some(Arc::clone(&firecracker_runner)),
-            )
-            .expect("init enterprise control plane")
-        );
-        enterprise_control.attach_zero_copy_transport(Arc::clone(&zero_copy_transport));
+        #[cfg(feature = "enterprise")]
+        let enterprise_control = {
+            let ec = Arc::new(
+                crate::enterprise_control_plane::EnterpriseControlPlane::new(
+                    &ws_dir,
+                    &runtime_hgb,
+                    Some(Arc::clone(&firecracker_runner)),
+                )
+                .expect("init enterprise control plane")
+            );
+            ec.attach_zero_copy_transport(Arc::clone(&zero_copy_transport));
+            ec
+        };
         {
             let supervisor_clone = Arc::clone(&agent_actor_mesh);
             tokio::spawn(async move {
@@ -685,7 +697,9 @@ impl DaemonState {
             eval_driven_gate,
             hardware_telemetry_bridge,
             firecracker_runner,
+            #[cfg(feature = "enterprise")]
             enterprise_control,
+            active_cancellations: Arc::new(std::sync::Mutex::new(HashMap::new())),
             agy_background_jobs: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             ebpf_policy: Arc::new(tokio::sync::RwLock::new(hgb_core::ebpf_syscall_sandbox::EbpfSyscallPolicy::strict())),
             ebpf_counters: Arc::new(tokio::sync::RwLock::new(hgb_core::ebpf_syscall_sandbox::EbpfSandboxCounters::default())),
@@ -878,52 +892,40 @@ impl DaemonState {
 /// Default port for the Cockpit PWA HUD WebSocket service
 pub const DEFAULT_COCKPIT_HUD_PORT: u16 = 8084;
 
-/// Create Axum router for the Cockpit HUD WebSocket endpoint and Enterprise Control Plane API
+/// Create Axum router for the Cockpit HUD WebSocket endpoint and (when enabled) Enterprise Control Plane API
 pub fn create_cockpit_hud_router(state: Arc<DaemonState>) -> Router {
-    let enterprise_router = crate::enterprise_control_plane::create_enterprise_control_plane_router(
-        Arc::clone(&state.enterprise_control),
-    );
-    Router::new()
-        .route("/ws/cockpit_hud", get(ws_cockpit_hud_handler))
-        .with_state(state)
-        .merge(enterprise_router)
+    #[cfg(feature = "enterprise")]
+    {
+        let enterprise_router = crate::enterprise_control_plane::create_enterprise_control_plane_router(
+            Arc::clone(&state.enterprise_control),
+        );
+        Router::new()
+            .route("/ws/cockpit_hud", get(ws_cockpit_hud_handler))
+            .with_state(state)
+            .merge(enterprise_router)
+    }
+    #[cfg(not(feature = "enterprise"))]
+    {
+        Router::new()
+            .route("/ws/cockpit_hud", get(ws_cockpit_hud_handler))
+            .with_state(state)
+    }
 }
 
-/// WebSocket upgrade handler for `/ws/cockpit_hud`
+/// WebSocket upgrade handler for `/ws/cockpit_hud` (loopback Host/Origin + Bearer/`?token=` auth enabled by default)
 pub async fn ws_cockpit_hud_handler(
     headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
     ws: WebSocketUpgrade,
     State(state): State<Arc<DaemonState>>,
 ) -> std::result::Result<axum::response::Response, axum::http::StatusCode> {
-    if let Some(host_val) = headers.get(axum::http::header::HOST) {
-        let ok = host_val
-            .to_str()
-            .map(crate::mcp_sse_server::is_loopback_header_value)
-            .unwrap_or(false);
-        if !ok {
-            return Err(axum::http::StatusCode::FORBIDDEN);
-        }
-    }
-    if let Some(origin_val) = headers.get(axum::http::header::ORIGIN) {
-        let ok = origin_val
-            .to_str()
-            .map(crate::mcp_sse_server::is_loopback_header_value)
-            .unwrap_or(false);
-        if !ok {
-            return Err(axum::http::StatusCode::FORBIDDEN);
-        }
-    }
-    if std::env::var("HGB_HUD_REQUIRE_AUTH").as_deref() == Ok("1") {
+    crate::control_plane_auth::enforce_loopback_headers(&headers)?;
+    if std::env::var("HGB_HUD_ALLOW_UNAUTH_TEST").as_deref() != Ok("1") {
         let expected = crate::mcp_sse_server::get_or_create_auth_token()
             .map_err(|_| axum::http::StatusCode::UNAUTHORIZED)?;
-        let provided = headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "))
-            .map(str::trim)
+        let provided = crate::control_plane_auth::extract_bearer_or_ws_token(&headers, uri.query())
             .ok_or(axum::http::StatusCode::UNAUTHORIZED)?;
-        use subtle::ConstantTimeEq;
-        if provided.len() != expected.len() || !bool::from(provided.as_bytes().ct_eq(expected.as_bytes())) {
+        if !crate::control_plane_auth::constant_time_token_eq(&provided, &expected) {
             return Err(axum::http::StatusCode::UNAUTHORIZED);
         }
     }
@@ -996,7 +998,10 @@ pub fn spawn_telemetry_publisher(state: Arc<DaemonState>, interval: std::time::D
                 let telemetry = state.collect_hud_telemetry().await;
                 let _ = state.hud_broadcast.send(telemetry);
             }
-            let _ = state.enterprise_control.collect_cockpit_packet().await;
+            #[cfg(feature = "enterprise")]
+            {
+                let _ = state.enterprise_control.collect_cockpit_packet().await;
+            }
         }
     })
 }
@@ -1216,11 +1221,12 @@ impl HagibisDaemon {
 
         // Start Autonomous Telemetry & Closed-Loop Self-Healing Watchdog
         let _telemetry_watchdog_handle = self.state.governor_watchdog.start_autonomous_telemetry_loop(std::time::Duration::from_secs(5));
+        #[cfg(feature = "enterprise")]
         let _purple_security_handle = crate::purple_team_security::spawn_background_security_monitor(
             Arc::clone(&self.state.enterprise_control),
             std::time::Duration::from_secs(5),
         );
-        println!("🛡️ Unified Autonomous Telemetry, Self-Healing Watchdog & Purple Team Monitor active");
+        println!("🛡️ Unified Autonomous Telemetry & Self-Healing Watchdog active");
 
         // Start Pillar 2: Autonomous Self-Profiling & PGO Feedback Loop Engine
         let _pgo_loop_handle = Arc::clone(&self.state.pgo_feedback).start_monitoring_loop(std::time::Duration::from_secs(5));
@@ -1239,57 +1245,60 @@ impl HagibisDaemon {
         let _telemetry_pub_handle = spawn_telemetry_publisher(Arc::clone(&self.state), std::time::Duration::from_millis(500));
         println!("🛰️ Cockpit PWA WebSocket HUD active on ws://127.0.0.1:{}/ws/cockpit_hud", hud_port);
 
-        // Start Unified 3D Autonomous Cockpit PWA + /ws/telemetry Hub wired to DaemonCockpitControlHandler
-        let telemetry_ws_hub = Arc::clone(&self.state.enterprise_control.telemetry_hub);
-        let telemetry_ws_addr = telemetry_ws_hub.listen_addr();
-        let telemetry_ws_router = telemetry_ws_hub.router();
-        let _cockpit_ws_handle = tokio::spawn(async move {
-            if let Ok(listener) = tokio::net::TcpListener::bind(telemetry_ws_addr).await {
-                let _ = axum::serve(listener, telemetry_ws_router).await;
-            }
-        });
-        println!(
-            "🕹️ Autonomous 3D Cockpit PWA & /ws/telemetry active on http://{}",
-            telemetry_ws_addr
-        );
+        #[cfg(feature = "enterprise")]
+        {
+            // Start Unified 3D Autonomous Cockpit PWA + /ws/telemetry Hub wired to DaemonCockpitControlHandler
+            let telemetry_ws_hub = Arc::clone(&self.state.enterprise_control.telemetry_hub);
+            let telemetry_ws_addr = telemetry_ws_hub.listen_addr();
+            let telemetry_ws_router = telemetry_ws_hub.router();
+            let _cockpit_ws_handle = tokio::spawn(async move {
+                if let Ok(listener) = tokio::net::TcpListener::bind(telemetry_ws_addr).await {
+                    let _ = axum::serve(listener, telemetry_ws_router).await;
+                }
+            });
+            println!(
+                "🕹️ Autonomous 3D Cockpit PWA & /ws/telemetry active on http://{}",
+                telemetry_ws_addr
+            );
 
-        // Start dedicated Enterprise Control Plane HTTP server (MS Power Platform + Oracle APEX 23ai)
-        let enterprise_port = std::env::var("HGB_ENTERPRISE_PORT")
-            .ok()
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(crate::enterprise_control_plane::DEFAULT_ENTERPRISE_CONTROL_PORT);
-        let _enterprise_server_handle = crate::enterprise_control_plane::spawn_enterprise_control_plane_server(
-            Arc::clone(&self.state.enterprise_control),
-            enterprise_port,
-        )
-        .await;
-        println!(
-            "🏢 Enterprise Control Plane (Power Platform, Oracle APEX 23ai, Polyglot MCP & Raft) active on http://127.0.0.1:{}",
-            enterprise_port
-        );
+            // Start dedicated Enterprise Control Plane HTTP server (MS Power Platform + Oracle APEX 23ai)
+            let enterprise_port = std::env::var("HGB_ENTERPRISE_PORT")
+                .ok()
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(crate::enterprise_control_plane::DEFAULT_ENTERPRISE_CONTROL_PORT);
+            let _enterprise_server_handle = crate::enterprise_control_plane::spawn_enterprise_control_plane_server(
+                Arc::clone(&self.state.enterprise_control),
+                enterprise_port,
+            )
+            .await;
+            println!(
+                "🏢 Enterprise Control Plane (Power Platform, Oracle APEX 23ai, Polyglot MCP & Raft) active on http://127.0.0.1:{}",
+                enterprise_port
+            );
 
-        // Start Upgrade 1: Automated Partition Offloading & Tiered Storage Eviction Daemon (80% threshold)
-        let (_eviction_shutdown_tx, eviction_shutdown_rx) = tokio::sync::watch::channel(false);
-        let _eviction_loop_handle = Arc::clone(&self.state.enterprise_control.eviction_daemon)
-            .spawn_eviction_loop(eviction_shutdown_rx);
-        println!(
-            "💾 Tiered Storage Eviction Daemon active (threshold={:.1}%, cold_tier={})",
-            self.state.enterprise_control.eviction_daemon.config().threshold_pct,
-            self.state.enterprise_control.eviction_daemon.config().cold_tier_root.display(),
-        );
+            // Start Upgrade 1: Automated Partition Offloading & Tiered Storage Eviction Daemon (80% threshold)
+            let (_eviction_shutdown_tx, eviction_shutdown_rx) = tokio::sync::watch::channel(false);
+            let _eviction_loop_handle = Arc::clone(&self.state.enterprise_control.eviction_daemon)
+                .spawn_eviction_loop(eviction_shutdown_rx);
+            println!(
+                "💾 Tiered Storage Eviction Daemon active (threshold={:.1}%, cold_tier={})",
+                self.state.enterprise_control.eviction_daemon.config().threshold_pct,
+                self.state.enterprise_control.eviction_daemon.config().cold_tier_root.display(),
+            );
 
-        // Start Weakness C Daemon: Predictive SQLite Execution-Graph MicroVM Warm Pool Replenisher
-        let (_warm_pool_shutdown_tx, warm_pool_shutdown_rx) = tokio::sync::watch::channel(false);
-        let _warm_pool_daemon_handle = self
-            .state
-            .enterprise_control
-            .warm_pool
-            .spawn_warm_pool_daemon_with_shutdown(warm_pool_shutdown_rx);
-        println!(
-            "🔥 Predictive MicroVM Warm Pool Daemon active (db={}, profiles={})",
-            self.state.enterprise_control.warm_pool.config().db_path.display(),
-            self.state.enterprise_control.warm_pool.config().initial_profiles.len(),
-        );
+            // Start Weakness C Daemon: Predictive SQLite Execution-Graph MicroVM Warm Pool Replenisher
+            let (_warm_pool_shutdown_tx, warm_pool_shutdown_rx) = tokio::sync::watch::channel(false);
+            let _warm_pool_daemon_handle = self
+                .state
+                .enterprise_control
+                .warm_pool
+                .spawn_warm_pool_daemon_with_shutdown(warm_pool_shutdown_rx);
+            println!(
+                "🔥 Predictive MicroVM Warm Pool Daemon active (db={}, profiles={})",
+                self.state.enterprise_control.warm_pool.config().db_path.display(),
+                self.state.enterprise_control.warm_pool.config().initial_profiles.len(),
+            );
+        }
 
         #[cfg(unix)]
         let mut sigterm = signal(SignalKind::terminate())?;
@@ -1336,11 +1345,18 @@ impl HagibisDaemon {
 
                                     match bincode::deserialize::<HgbRequest>(&buf) {
                                         Ok(req) => {
-                                            if let HgbRequest::SubscribeEvents { topic_filter } = req {
-                                                // Streaming mode over UDS socket
+                                            let unwrapped = match req {
+                                                HgbRequest::Enveloped { inner, .. } => *inner,
+                                                other => other,
+                                            };
+                                            if let HgbRequest::SubscribeEvents { topic_filter } = unwrapped {
+                                                // Streaming mode over UDS socket (uniform 4-byte BE framed ack)
                                                 let ack = HgbResponse::EventBusStatusResult(state.event_bus.status());
                                                 if let Ok(encoded) = bincode::serialize(&ack) {
+                                                    let ack_len = (encoded.len() as u32).to_be_bytes();
+                                                    let _ = stream.write_all(&ack_len).await;
                                                     let _ = stream.write_all(&encoded).await;
+                                                    let _ = stream.flush().await;
                                                 }
                                                 let mut rx = state.event_bus.subscribe();
                                                 while let Ok(event) = rx.recv().await {
@@ -1356,8 +1372,27 @@ impl HagibisDaemon {
                                                 }
                                                 return;
                                             }
+                                            if let HgbRequest::StreamPromptV3 {
+                                                request_id,
+                                                prompt,
+                                                model,
+                                                provider,
+                                                thinking_budget: _,
+                                            } = unwrapped
+                                            {
+                                                Self::handle_stream_prompt_v3_uds(
+                                                    &state,
+                                                    &mut stream,
+                                                    request_id,
+                                                    prompt,
+                                                    model,
+                                                    provider,
+                                                )
+                                                .await;
+                                                continue;
+                                            }
 
-                                            let resp = Self::handle_request(&state, req).await;
+                                            let resp = Self::handle_request(&state, unwrapped).await;
                                             if let Ok(encoded) = bincode::serialize(&resp) {
                                                 let resp_len = (encoded.len() as u32).to_be_bytes();
                                                 if stream.write_all(&resp_len).await.is_err() || stream.write_all(&encoded).await.is_err() {
@@ -1415,7 +1450,8 @@ impl HagibisDaemon {
             | HgbRequest::EbpfPolicyGet
             | HgbRequest::EbpfEventsTail { .. }
             | HgbRequest::HardwareCompleteTelemetry
-            | HgbRequest::DeletedMojoMapsCheck => true,
+            | HgbRequest::DeletedMojoMapsCheck
+            | HgbRequest::CancelRequestV3 { .. } => true,
             _ => false,
         }
     }
@@ -3606,31 +3642,47 @@ impl HagibisDaemon {
             }
             // 63. Circular Loop Circuit Breaker & Anti-Thrashing Gate (Stateful PID Governor + AppSec + OTel)
             HgbRequest::CircuitBreakerCheck { turn_number, files, error_output, intent } => {
-                let files_ref: Vec<(&str, &str)> = files.iter().map(|(p, c)| (p.as_str(), c.as_str())).collect();
-                match state
-                    .enterprise_control
-                    .purple_security
-                    .evaluate_daemon_request(
-                        "__daemon_uds_agent__",
-                        turn_number,
-                        &files_ref,
-                        error_output.as_deref(),
-                        &intent,
-                    )
-                    .await
+                #[cfg(feature = "enterprise")]
                 {
-                    Ok(rep) => HgbResponse::CircuitBreakerResult(rep),
-                    Err(e) => HgbResponse::Error(format!("Circuit breaker error: {}", e)),
+                    let files_ref: Vec<(&str, &str)> = files.iter().map(|(p, c)| (p.as_str(), c.as_str())).collect();
+                    match state
+                        .enterprise_control
+                        .purple_security
+                        .evaluate_daemon_request(
+                            "__daemon_uds_agent__",
+                            turn_number,
+                            &files_ref,
+                            error_output.as_deref(),
+                            &intent,
+                        )
+                        .await
+                    {
+                        Ok(rep) => HgbResponse::CircuitBreakerResult(rep),
+                        Err(e) => HgbResponse::Error(format!("Circuit breaker error: {}", e)),
+                    }
+                }
+                #[cfg(not(feature = "enterprise"))]
+                {
+                    let _ = (turn_number, files, error_output, intent);
+                    HgbResponse::Error("CircuitBreakerCheck requires daemon 'enterprise' feature".to_string())
                 }
             }
             // 64. Autonomous AppSec Sentinel & Pre-Apply Vulnerability Gate
             HgbRequest::AppSecAudit { file_path, content } => {
-                let rep = state
-                    .enterprise_control
-                    .purple_security
-                    .audit_code(&file_path, &content)
-                    .await;
-                HgbResponse::AppSecAuditResult(rep)
+                #[cfg(feature = "enterprise")]
+                {
+                    let rep = state
+                        .enterprise_control
+                        .purple_security
+                        .audit_code(&file_path, &content)
+                        .await;
+                    HgbResponse::AppSecAuditResult(rep)
+                }
+                #[cfg(not(feature = "enterprise"))]
+                {
+                    let _ = (file_path, content);
+                    HgbResponse::Error("AppSecAudit requires daemon 'enterprise' feature".to_string())
+                }
             }
             // 65. Cognitive Walkthrough & Invariant Diff Explainer
             HgbRequest::CognitiveWalkthroughExplain { intent, file_diffs } => {
@@ -6034,6 +6086,155 @@ impl HagibisDaemon {
                     deleted_mappings,
                 }
             }
+            HgbRequest::StreamPromptV3 {
+                request_id,
+                prompt,
+                model,
+                provider,
+                thinking_budget: _,
+            } => {
+                let start = std::time::Instant::now();
+                let model_label = model.unwrap_or_else(|| "gemini-2.5-flash".to_string());
+                let text = if provider.as_deref() == Some("ollama") {
+                    hgb_core::OllamaProvider::default()
+                        .complete_prompt_streaming(&prompt, Some(&model_label), |_| {})
+                        .await
+                } else if let Some(gem) = hgb_core::GeminiProvider::auto_discover() {
+                    gem.complete_streaming(&prompt, Some(&model_label), |_| {}).await
+                } else {
+                    hgb_core::OllamaProvider::default()
+                        .complete_prompt_streaming(&prompt, Some(&model_label), |_| {})
+                        .await
+                };
+                match text {
+                    Ok(full) => HgbResponse::StreamEndV3 {
+                        request_id,
+                        tokens_used: full.split_whitespace().count(),
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        cancelled: false,
+                        audit_head_blake3: Some(blake3::hash(full.as_bytes()).to_hex().to_string()),
+                    },
+                    Err(e) => HgbResponse::Error(format!("StreamPromptV3 failed: {}", e)),
+                }
+            }
+            HgbRequest::CancelRequestV3 {
+                target_request_id,
+                reason: _,
+            } => {
+                let start = std::time::Instant::now();
+                let cancelled = {
+                    let mut guard = state.active_cancellations.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(tx) = guard.remove(&target_request_id) {
+                        let _ = tx.send(true);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                HgbResponse::CancelAckV3 {
+                    target_request_id,
+                    cancelled,
+                    elapsed_us: start.elapsed().as_micros() as u64,
+                }
+            }
+        }
+    }
+
+    async fn handle_stream_prompt_v3_uds(
+        state: &Arc<DaemonState>,
+        stream: &mut tokio::net::UnixStream,
+        request_id: String,
+        prompt: String,
+        model: Option<String>,
+        provider: Option<String>,
+    ) {
+        let start = std::time::Instant::now();
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        {
+            let mut guard = state.active_cancellations.lock().unwrap_or_else(|p| p.into_inner());
+            guard.insert(request_id.clone(), cancel_tx);
+        }
+
+        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<String>(256);
+        let prompt_clone = prompt;
+        let model_label = model.unwrap_or_else(|| "gemini-2.5-flash".to_string());
+        let provider_opt = provider;
+        let gen_task = tokio::spawn(async move {
+            let cb = |delta: &str| {
+                let _ = chunk_tx.try_send(delta.to_string());
+            };
+            if provider_opt.as_deref() == Some("ollama") {
+                hgb_core::OllamaProvider::default()
+                    .complete_prompt_streaming(&prompt_clone, Some(&model_label), cb)
+                    .await
+            } else if let Some(gem) = hgb_core::GeminiProvider::auto_discover() {
+                gem.complete_streaming(&prompt_clone, Some(&model_label), cb).await
+            } else {
+                hgb_core::OllamaProvider::default()
+                    .complete_prompt_streaming(&prompt_clone, Some(&model_label), cb)
+                    .await
+            }
+        });
+
+        let mut seq = 0u64;
+        let mut tokens_used = 0usize;
+        let mut cancelled = false;
+        let mut full_hash = blake3::Hasher::new();
+
+        loop {
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        cancelled = true;
+                        gen_task.abort();
+                        break;
+                    }
+                }
+                maybe_chunk = chunk_rx.recv() => {
+                    match maybe_chunk {
+                        Some(payload) => {
+                            seq += 1;
+                            tokens_used += payload.split_whitespace().count().max(1);
+                            full_hash.update(payload.as_bytes());
+                            let frame = HgbResponse::StreamChunkV3 {
+                                request_id: request_id.clone(),
+                                seq,
+                                channel: hgb_core::protocol::StreamChannelV3::Token,
+                                payload,
+                            };
+                            if let Ok(encoded) = bincode::serialize(&frame) {
+                                let len = (encoded.len() as u32).to_be_bytes();
+                                if stream.write_all(&len).await.is_err()
+                                    || stream.write_all(&encoded).await.is_err()
+                                {
+                                    cancelled = true;
+                                    gen_task.abort();
+                                    break;
+                                }
+                                let _ = stream.flush().await;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+
+        if let Ok(mut guard) = state.active_cancellations.lock() {
+            guard.remove(&request_id);
+        }
+        let end_frame = HgbResponse::StreamEndV3 {
+            request_id,
+            tokens_used,
+            duration_ms: start.elapsed().as_millis() as u64,
+            cancelled,
+            audit_head_blake3: Some(full_hash.finalize().to_hex().to_string()),
+        };
+        if let Ok(encoded) = bincode::serialize(&end_frame) {
+            let len = (encoded.len() as u32).to_be_bytes();
+            let _ = stream.write_all(&len).await;
+            let _ = stream.write_all(&encoded).await;
+            let _ = stream.flush().await;
         }
     }
 
@@ -6741,8 +6942,9 @@ mod tests {
             let _ = axum::serve(listener, router).await;
         });
 
-        // Connect WebSocket client to /ws/cockpit_hud
-        let ws_url = format!("ws://127.0.0.1:{}/ws/cockpit_hud", port);
+        // Connect authenticated WebSocket client to /ws/cockpit_hud (Bearer / ?token= auth enforced by default)
+        let hud_token = crate::mcp_sse_server::get_or_create_auth_token().expect("hud auth token");
+        let ws_url = format!("ws://127.0.0.1:{}/ws/cockpit_hud?token={}", port, hud_token);
         let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
             .await
             .expect("Failed to connect to /ws/cockpit_hud");

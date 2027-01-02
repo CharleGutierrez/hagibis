@@ -475,7 +475,7 @@ pub use memory::{
     ProjectRoadmapMilestone, TechDebtEntry,
 };
 pub use package_guard::{PackageEcosystem, PackageGuard, PackageStatus, PackageVerificationReport};
-pub use protocol::{DaemonStatus, DevServerEndpointInfo, DoctorPillar, HgbRequest, HgbResponse, SwarmPodResult, WorkspaceIdentity};
+pub use protocol::{DaemonStatus, DevServerEndpointInfo, DoctorPillar, HgbRequest, HgbResponse, StreamChannelV3, SwarmPodResult, WorkspaceIdentity};
 pub use providers::{
     prewarm_model_switch_async, GeminiProvider, OllamaModelDetails, OllamaModelTag, OllamaProvider,
     SharedProviderRouter,

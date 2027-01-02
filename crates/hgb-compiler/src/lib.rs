@@ -24,6 +24,7 @@ pub mod autopoietic_self_compiler;
 pub mod unsloth_gguf_ingestor;
 pub mod sarif_sbom_exporter;
 pub mod contract_synthesizer;
+pub mod pcc_bundle;
 
 // Re-exports
 pub use unsloth_gguf_ingestor::{
@@ -45,6 +46,11 @@ pub use sarif_sbom_exporter::{
 pub use contract_synthesizer::{
     ContractSynthesisRequest, ContractSynthesizer, SynthesizedContractBundle,
     MAX_SYNTHESIS_SOURCE_BYTES,
+};
+pub use pcc_bundle::{
+    compute_merkle_root_blake3, compute_pcc_audit_entry_hash, PccAuditEntry, PccCapabilityDelta,
+    PccFileDelta, PccVerificationReport, ProofCarryingPatchBundle, ProofCarryingPatchVerifier,
+    PCC_SCHEMA_VERSION_V3,
 };
 pub use blood_toolchain::{
     check_blood_version_compatibility, discover_blood_package_root, extract_replay_token,

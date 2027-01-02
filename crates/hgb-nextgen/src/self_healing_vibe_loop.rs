@@ -20,14 +20,18 @@ use crate::chrono_warp::ChronoWarpEngine;
 use blake3;
 use chrono::Utc;
 use hgb_compiler::{
-    merge_authoritative_effects, BloodDiagnostic, BloodDiagnosticSeverity, BloodToolchain,
-    ContractCheckReport, ContractSpec, ContractVerifier, ShrunkCounterexample, VerificationLevel,
+    compute_pcc_audit_entry_hash, export_contracts_to_sarif, merge_authoritative_effects,
+    BloodDiagnostic, BloodDiagnosticSeverity, BloodToolchain, ContractCheckReport, ContractSpec,
+    ContractVerifier, PccAuditEntry, PccCapabilityDelta, PccFileDelta, ProofCarryingPatchBundle,
+    ProofCarryingPatchVerifier, SecurityKernelVerificationSuite, ShrunkCounterexample,
+    VerificationLevel,
 };
 use hgb_core::error::{HgbError, Result};
+use hgb_core::multi_repo_workspace::{MultiRepoSnapshot, MultiRepoWorkspace};
 use hgb_core::overlayfs_sandbox::OverlaySandbox;
 use hgb_core::path_jail::PathJail;
 use hgb_wasm_kernel::blood_effects::{
-    evaluate_blood_effect_policy, extract_blood_effects, BloodEffectManifest,
+    evaluate_blood_effect_policy, extract_blood_effects, BloodEffect, BloodEffectManifest,
     BloodEffectPolicyDecision,
 };
 use regex::Regex;
@@ -2630,5 +2634,1013 @@ edition = "2021"
         assert_eq!(outcome.attempts_used, 0);
         assert_eq!(outcome.final_stage, Some(RepairGateStage::KillSwitchBlocked));
         assert_eq!(fs::read_to_string(&target).unwrap(), original);
+    }
+}
+
+// ============================================================================
+// Hagibis v3.0 — Atomic Multi-File & Multi-Repo Transactional Repair DAG
+// (Pillar 6.1: Proof-Carrying Patch Bundle `.hgbpcc` minting & rollback)
+// ============================================================================
+
+/// Canonical key identifying a target file inside a federated [`MultiRepoWorkspace`].
+pub fn canonical_tx_file_key(repo_id: &str, relative_path: &str) -> String {
+    format!("{repo_id}::{relative_path}")
+}
+
+/// A single file node participating in an atomic multi-file / multi-repo repair DAG.
+#[derive(Debug, Clone)]
+pub struct TransactionalFileTarget {
+    pub repo_id: String,
+    pub relative_path: String,
+    pub candidate_source: String,
+    pub baseline_effects: Vec<BloodEffect>,
+    pub effect_manifest: BloodEffectManifest,
+    pub contract_spec: ContractSpec,
+    /// Upstream dependencies as `"{repo_id}::{relative_path}"` or unambiguous `relative_path`.
+    pub depends_on: Vec<String>,
+}
+
+/// Configuration controlling an atomic multi-file transactional repair DAG run.
+#[derive(Debug, Clone)]
+pub struct MultiFileTransactionConfig {
+    pub max_attempts: u32,
+    pub kill_switch_engaged: bool,
+    pub bundle_id: String,
+    /// Optional deterministic Ed25519 signing seed. When `None`, OS CSPRNG bytes
+    /// from `/dev/urandom` are used (fail-closed if unavailable).
+    pub signing_key_seed: Option<[u8; 32]>,
+    pub trusted_pubkeys_hex: Option<Vec<String>>,
+    pub wit_interfaces: Vec<String>,
+    pub audit_anchor_prev_hash: String,
+}
+
+impl Default for MultiFileTransactionConfig {
+    fn default() -> Self {
+        Self {
+            max_attempts: MAX_REPAIR_GATE_ATTEMPTS,
+            kill_switch_engaged: false,
+            bundle_id: format!("tx-{}", uuid::Uuid::new_v4()),
+            signing_key_seed: None,
+            trusted_pubkeys_hex: None,
+            wit_interfaces: Vec::new(),
+            audit_anchor_prev_hash: "0".repeat(64),
+        }
+    }
+}
+
+/// Final outcome of executing [`run_multifile_transactional_repair_gate`].
+#[derive(Debug, Clone)]
+pub struct MultiFileTransactionOutcome {
+    pub accepted: bool,
+    pub rolled_back: bool,
+    pub attempts_used: u32,
+    pub failed_file: Option<String>,
+    pub failed_stage: Option<RepairGateStage>,
+    pub topological_order: Vec<String>,
+    pub pcc_bundle: Option<ProofCarryingPatchBundle>,
+    pub rollback_reason: Option<String>,
+}
+
+/// Deterministic Kahn topological sort over `targets`, rejecting duplicate keys,
+/// unknown/ambiguous dependencies, and dependency cycles fail-closed.
+pub fn compute_topological_file_order(
+    targets: &[TransactionalFileTarget],
+) -> std::result::Result<Vec<String>, String> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    if targets.is_empty() {
+        return Err("transactional repair DAG cannot be empty".to_string());
+    }
+
+    let mut nodes: BTreeSet<String> = BTreeSet::new();
+    let mut rel_to_keys: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for target in targets {
+        if target.repo_id.trim().is_empty() || target.relative_path.trim().is_empty() {
+            return Err("DAG node has empty repo_id or relative_path".to_string());
+        }
+        let key = canonical_tx_file_key(&target.repo_id, &target.relative_path);
+        if !nodes.insert(key.clone()) {
+            return Err(format!("duplicate DAG target '{key}'"));
+        }
+        rel_to_keys
+            .entry(target.relative_path.clone())
+            .or_default()
+            .push(key);
+    }
+
+    let mut indegree: BTreeMap<String, usize> = nodes.iter().map(|k| (k.clone(), 0)).collect();
+    let mut dependents: BTreeMap<String, BTreeSet<String>> =
+        nodes.iter().map(|k| (k.clone(), BTreeSet::new())).collect();
+
+    for target in targets {
+        let key = canonical_tx_file_key(&target.repo_id, &target.relative_path);
+        for raw_dep in &target.depends_on {
+            let dep_key = if nodes.contains(raw_dep) {
+                raw_dep.clone()
+            } else if let Some(matches) = rel_to_keys.get(raw_dep) {
+                if matches.len() == 1 {
+                    matches[0].clone()
+                } else {
+                    return Err(format!(
+                        "ambiguous dependency '{raw_dep}' for '{key}'; use '<repo_id>::<relative_path>'"
+                    ));
+                }
+            } else {
+                return Err(format!("unknown dependency '{raw_dep}' referenced by '{key}'"));
+            };
+            if dep_key == key {
+                return Err(format!("self-dependency cycle detected on '{key}'"));
+            }
+            if let Some(children) = dependents.get_mut(&dep_key) {
+                if children.insert(key.clone()) {
+                    if let Some(deg) = indegree.get_mut(&key) {
+                        *deg += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut ready: BTreeSet<String> = indegree
+        .iter()
+        .filter_map(|(k, &d)| if d == 0 { Some(k.clone()) } else { None })
+        .collect();
+    let mut ordered = Vec::with_capacity(nodes.len());
+
+    while let Some(node) = ready.pop_first() {
+        ordered.push(node.clone());
+        if let Some(children) = dependents.get(&node) {
+            for child in children {
+                if let Some(deg) = indegree.get_mut(child) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        ready.insert(child.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    if ordered.len() != nodes.len() {
+        return Err("dependency cycle detected in transactional repair DAG".to_string());
+    }
+    Ok(ordered)
+}
+
+/// Builds a compact deterministic unified diff between optional pre/post file contents.
+pub fn build_simple_unified_diff(
+    rel_path: &str,
+    pre: Option<&str>,
+    post: &str,
+) -> String {
+    let pre_lines: Vec<&str> = pre.map(|s| s.lines().collect()).unwrap_or_default();
+    let post_lines: Vec<&str> = post.lines().collect();
+    if pre.is_some() && pre_lines == post_lines {
+        return String::new();
+    }
+    let mut out = format!("--- a/{rel_path}\n+++ b/{rel_path}\n@@ -1,{} +1,{} @@\n", pre_lines.len(), post_lines.len());
+    for line in &pre_lines {
+        out.push('-');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in &post_lines {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn verification_level_rank(level: &VerificationLevel) -> u8 {
+    match level {
+        VerificationLevel::Failed { .. } => 0,
+        VerificationLevel::Unverified { .. } => 1,
+        VerificationLevel::PropertyTested { .. } => 2,
+        VerificationLevel::BoundedChecked { .. } => 3,
+        VerificationLevel::FormallyProven { .. } => 4,
+    }
+}
+
+/// Computes the honest weakest (minimum-assurance) [`VerificationLevel`] across reports.
+/// Never inflates `PropertyTested` or `BoundedChecked` to `FormallyProven`.
+pub fn compute_weakest_verification_level(reports: &[ContractCheckReport]) -> VerificationLevel {
+    let Some(first) = reports.first() else {
+        return VerificationLevel::Unverified {
+            reason: "no contract reports supplied".to_string(),
+        };
+    };
+    let mut weakest = first.level.clone();
+    let mut weakest_rank = verification_level_rank(&weakest);
+    for report in &reports[1..] {
+        let r = verification_level_rank(&report.level);
+        if r < weakest_rank {
+            weakest = report.level.clone();
+            weakest_rank = r;
+        } else if r == weakest_rank {
+            if let (
+                VerificationLevel::PropertyTested { cases_run: cur },
+                VerificationLevel::PropertyTested { cases_run: other },
+            ) = (&weakest, &report.level)
+            {
+                weakest = VerificationLevel::PropertyTested {
+                    cases_run: (*cur).min(*other),
+                };
+            }
+        }
+    }
+    weakest
+}
+
+fn load_pcc_signing_key(seed: Option<[u8; 32]>) -> std::result::Result<ed25519_dalek::SigningKey, String> {
+    if let Some(raw) = seed {
+        return Ok(ed25519_dalek::SigningKey::from_bytes(&raw));
+    }
+    use std::io::Read;
+    let mut key_bytes = [0u8; 32];
+    let mut urandom = fs::File::open("/dev/urandom")
+        .map_err(|e| format!("failed to open /dev/urandom for PCC signing key: {e}"))?;
+    urandom
+        .read_exact(&mut key_bytes)
+        .map_err(|e| format!("failed to read OS CSPRNG bytes for PCC signing key: {e}"))?;
+    Ok(ed25519_dalek::SigningKey::from_bytes(&key_bytes))
+}
+
+fn write_file_atomic_no_symlink_in_jail(
+    abs_path: &Path,
+    bytes: &[u8],
+) -> std::result::Result<(), String> {
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if let Some(parent) = abs_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create parent directory '{}': {e}", parent.display()))?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(abs_path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to overwrite symlink '{}'", abs_path.display()));
+        }
+    }
+
+    let parent = abs_path
+        .parent()
+        .ok_or_else(|| format!("target path '{}' has no parent directory", abs_path.display()))?;
+    let tmp_path = parent.join(format!(".hgb-tx-{}.tmp", uuid::Uuid::new_v4()));
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("failed to create temp file '{}': {e}", tmp_path.display()))?;
+    if let Err(e) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed writing temp file '{}': {e}", tmp_path.display()));
+    }
+    drop(file);
+
+    if let Err(e) = fs::rename(&tmp_path, abs_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed atomic rename to '{}': {e}", abs_path.display()));
+    }
+    Ok(())
+}
+
+fn rollback_tx_snapshot(
+    snapshot: &MultiRepoSnapshot,
+    created_paths: &[PathBuf],
+    reason: String,
+    attempts_used: u32,
+    failed_file: Option<String>,
+    failed_stage: Option<RepairGateStage>,
+    topological_order: Vec<String>,
+) -> MultiFileTransactionOutcome {
+    let mut rollback_err: Option<String> = None;
+    if let Err(e) = snapshot.rollback_all() {
+        rollback_err = Some(format!("snapshot rollback error: {e}"));
+    }
+    for path in created_paths {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if !meta.file_type().is_symlink() {
+                if let Err(e) = fs::remove_file(path) {
+                    rollback_err = Some(format!(
+                        "{}remove created file '{}' error: {e}",
+                        rollback_err.map(|s| format!("{s}; ")).unwrap_or_default(),
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+    let full_reason = match rollback_err {
+        Some(err) => format!("{reason} ({err})"),
+        None => reason,
+    };
+    MultiFileTransactionOutcome {
+        accepted: false,
+        rolled_back: true,
+        attempts_used,
+        failed_file,
+        failed_stage,
+        topological_order,
+        pcc_bundle: None,
+        rollback_reason: Some(full_reason),
+    }
+}
+
+/// Executes an atomic multi-file / multi-repo transactional repair DAG backed by
+/// [`MultiRepoWorkspace`] + [`MultiRepoSnapshot`] and mints an Ed25519-sealed,
+/// self-verified [`ProofCarryingPatchBundle`] (`.hgbpcc`) on full acceptance.
+///
+/// Any Kill-Switch engagement, dependency cycle, Stage 1 Blood effect escalation
+/// (0 retries), exhausted Stage 2/3 failure, or PCC self-verification failure
+/// rolls back ALL modified and newly-created files atomically with zero residue.
+pub fn run_multifile_transactional_repair_gate<C, V, R>(
+    workspace: &MultiRepoWorkspace,
+    targets: &[TransactionalFileTarget],
+    config: &MultiFileTransactionConfig,
+    mut check_fn: C,
+    mut verify_fn: V,
+    mut repair_fn: R,
+) -> MultiFileTransactionOutcome
+where
+    C: FnMut(&str, &str, &Path) -> std::result::Result<(), String>,
+    V: FnMut(&str, &str, &ContractSpec) -> ContractCheckReport,
+    R: FnMut(
+        &str,
+        RepairGateStage,
+        &str,
+        &std::collections::BTreeMap<String, String>,
+    ) -> Option<std::collections::BTreeMap<String, String>>,
+{
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // 1. Validate & topologically sort DAG fail-closed before touching disk.
+    let topological_order = match compute_topological_file_order(targets) {
+        Ok(order) => order,
+        Err(reason) => {
+            return MultiFileTransactionOutcome {
+                accepted: false,
+                rolled_back: false,
+                attempts_used: 0,
+                failed_file: None,
+                failed_stage: Some(RepairGateStage::IncrementalCheck),
+                topological_order: Vec::new(),
+                pcc_bundle: None,
+                rollback_reason: Some(reason),
+            };
+        }
+    };
+
+    // 2. Unconditional Kill-Switch gate before touching disk.
+    if config.kill_switch_engaged {
+        return MultiFileTransactionOutcome {
+            accepted: false,
+            rolled_back: false,
+            attempts_used: 0,
+            failed_file: None,
+            failed_stage: Some(RepairGateStage::KillSwitchBlocked),
+            topological_order,
+            pcc_bundle: None,
+            rollback_reason: Some("Kill-Switch engaged: multi-file transaction blocked".to_string()),
+        };
+    }
+
+    // Build lookup maps and validate all paths via per-repo PathJails.
+    let mut target_map: BTreeMap<String, &TransactionalFileTarget> = BTreeMap::new();
+    let mut abs_paths: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut pre_contents: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut pre_hashes: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut current_sources: BTreeMap<String, String> = BTreeMap::new();
+    let mut snapshot_pairs: Vec<(&str, &str)> = Vec::with_capacity(targets.len());
+
+    for t in targets {
+        let key = canonical_tx_file_key(&t.repo_id, &t.relative_path);
+        let abs = match workspace.resolve_member_path(&t.repo_id, &t.relative_path) {
+            Ok(p) => p,
+            Err(e) => {
+                return MultiFileTransactionOutcome {
+                    accepted: false,
+                    rolled_back: false,
+                    attempts_used: 0,
+                    failed_file: Some(key),
+                    failed_stage: Some(RepairGateStage::EffectPolicy),
+                    topological_order,
+                    pcc_bundle: None,
+                    rollback_reason: Some(format!("PathJail rejected target: {e}")),
+                };
+            }
+        };
+        let (pre_text, pre_hash) = match fs::symlink_metadata(&abs) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return MultiFileTransactionOutcome {
+                        accepted: false,
+                        rolled_back: false,
+                        attempts_used: 0,
+                        failed_file: Some(key),
+                        failed_stage: Some(RepairGateStage::EffectPolicy),
+                        topological_order,
+                        pcc_bundle: None,
+                        rollback_reason: Some(format!("refusing symlink target '{}'", abs.display())),
+                    };
+                }
+                match fs::read(&abs) {
+                    Ok(bytes) => {
+                        let hash = blake3::hash(&bytes).to_hex().to_string();
+                        let text = String::from_utf8_lossy(&bytes).into_owned();
+                        (Some(text), Some(hash))
+                    }
+                    Err(e) => {
+                        return MultiFileTransactionOutcome {
+                            accepted: false,
+                            rolled_back: false,
+                            attempts_used: 0,
+                            failed_file: Some(key),
+                            failed_stage: Some(RepairGateStage::EffectPolicy),
+                            topological_order,
+                            pcc_bundle: None,
+                            rollback_reason: Some(format!("failed reading pre-state: {e}")),
+                        };
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
+            Err(e) => {
+                return MultiFileTransactionOutcome {
+                    accepted: false,
+                    rolled_back: false,
+                    attempts_used: 0,
+                    failed_file: Some(key),
+                    failed_stage: Some(RepairGateStage::EffectPolicy),
+                    topological_order,
+                    pcc_bundle: None,
+                    rollback_reason: Some(format!("stat failed on pre-state: {e}")),
+                };
+            }
+        };
+        pre_contents.insert(key.clone(), pre_text);
+        pre_hashes.insert(key.clone(), pre_hash);
+        abs_paths.insert(key.clone(), abs);
+        current_sources.insert(key.clone(), t.candidate_source.clone());
+        target_map.insert(key, t);
+        snapshot_pairs.push((t.repo_id.as_str(), t.relative_path.as_str()));
+    }
+
+    // 3. Capture one atomic MultiRepoSnapshot before writing a single byte.
+    let snapshot = match MultiRepoSnapshot::capture_snapshot(workspace, &snapshot_pairs) {
+        Ok(s) => s,
+        Err(e) => {
+            return MultiFileTransactionOutcome {
+                accepted: false,
+                rolled_back: false,
+                attempts_used: 0,
+                failed_file: None,
+                failed_stage: Some(RepairGateStage::EffectPolicy),
+                topological_order,
+                pcc_bundle: None,
+                rollback_reason: Some(format!("failed to capture MultiRepoSnapshot: {e}")),
+            };
+        }
+    };
+
+    let created_paths: Vec<PathBuf> = topological_order
+        .iter()
+        .filter(|k| pre_contents.get(*k).and_then(|v| v.as_ref()).is_none())
+        .filter_map(|k| abs_paths.get(k).cloned())
+        .collect();
+
+    let max_attempts = clamp_repair_attempts(config.max_attempts);
+    let mut attempts_used = 0u32;
+
+    while attempts_used < max_attempts {
+        attempts_used += 1;
+
+        // Stage 1 — Blood Effect Policy across ALL files (0 retries on escalation!).
+        let mut baseline_union: BTreeSet<BloodEffect> = BTreeSet::new();
+        let mut post_union: BTreeSet<BloodEffect> = BTreeSet::new();
+        for key in &topological_order {
+            let Some(target) = target_map.get(key) else {
+                continue;
+            };
+            let Some(src) = current_sources.get(key) else {
+                continue;
+            };
+            for eff in &target.baseline_effects {
+                baseline_union.insert(eff.clone());
+            }
+            let report = extract_blood_effects(src);
+            for eff in &report.extracted_effects {
+                post_union.insert(eff.clone());
+            }
+            let decision = evaluate_blood_effect_policy(&report, &target.effect_manifest);
+            if !decision.allowed {
+                return rollback_tx_snapshot(
+                    &snapshot,
+                    &created_paths,
+                    format!(
+                        "Stage 1 Blood effect policy denied '{key}': {}",
+                        decision.reasons.join("; ")
+                    ),
+                    attempts_used,
+                    Some(key.clone()),
+                    Some(RepairGateStage::EffectPolicy),
+                    topological_order,
+                );
+            }
+            // Enforce monotonicity vs declared baseline_effects as well.
+            if report
+                .extracted_effects
+                .iter()
+                .any(|e| !target.baseline_effects.contains(e) || matches!(e, BloodEffect::Unknown(_)))
+            {
+                return rollback_tx_snapshot(
+                    &snapshot,
+                    &created_paths,
+                    format!("Stage 1 privilege escalation detected in '{key}' vs baseline effects"),
+                    attempts_used,
+                    Some(key.clone()),
+                    Some(RepairGateStage::EffectPolicy),
+                    topological_order,
+                );
+            }
+        }
+
+        // Write all candidate files atomically via PathJail-verified paths.
+        for key in &topological_order {
+            let Some(abs) = abs_paths.get(key) else {
+                continue;
+            };
+            let Some(src) = current_sources.get(key) else {
+                continue;
+            };
+            if let Err(e) = write_file_atomic_no_symlink_in_jail(abs, src.as_bytes()) {
+                return rollback_tx_snapshot(
+                    &snapshot,
+                    &created_paths,
+                    format!("atomic write failed for '{key}': {e}"),
+                    attempts_used,
+                    Some(key.clone()),
+                    Some(RepairGateStage::IncrementalCheck),
+                    topological_order,
+                );
+            }
+        }
+
+        // Stage 2 — Incremental Check across ALL files in topological order.
+        let mut failure: Option<(String, RepairGateStage, String)> = None;
+        for key in &topological_order {
+            let (Some(abs), Some(src)) = (abs_paths.get(key), current_sources.get(key)) else {
+                continue;
+            };
+            if let Err(diag) = check_fn(key, src, abs) {
+                failure = Some((key.clone(), RepairGateStage::IncrementalCheck, diag));
+                break;
+            }
+        }
+
+        // Stage 3 — Contract Verification across ALL files in topological order.
+        let mut contract_reports: Vec<ContractCheckReport> = Vec::with_capacity(topological_order.len());
+        if failure.is_none() {
+            for key in &topological_order {
+                let (Some(target), Some(src)) = (target_map.get(key), current_sources.get(key)) else {
+                    continue;
+                };
+                let report = verify_fn(key, src, &target.contract_spec);
+                let failed = report.checks_failed > 0 || !report.level.is_passing();
+                if failed {
+                    let diag = match &report.level {
+                        VerificationLevel::Failed { counterexample } => counterexample.clone(),
+                        VerificationLevel::Unverified { reason } => reason.clone(),
+                        _ => format!("{} check(s) failed", report.checks_failed),
+                    };
+                    failure = Some((key.clone(), RepairGateStage::ContractAndPropertyTest, diag));
+                    contract_reports.push(report);
+                    break;
+                }
+                contract_reports.push(report);
+            }
+        }
+
+        if let Some((failed_key, failed_stage, diag)) = failure {
+            if attempts_used < max_attempts {
+                if let Some(updated) = repair_fn(&failed_key, failed_stage, &diag, &current_sources)
+                {
+                    for (k, v) in updated {
+                        if current_sources.contains_key(&k) {
+                            current_sources.insert(k, v);
+                        }
+                    }
+                    continue;
+                }
+            }
+            return rollback_tx_snapshot(
+                &snapshot,
+                &created_paths,
+                format!("multi-file transaction failed at '{failed_key}': {diag}"),
+                attempts_used,
+                Some(failed_key),
+                Some(failed_stage),
+                topological_order,
+            );
+        }
+
+        // All files passed all 3 stages: mint & seal ProofCarryingPatchBundle (.hgbpcc).
+        let mut file_deltas = Vec::with_capacity(topological_order.len());
+        for key in &topological_order {
+            let (Some(target), Some(src)) = (target_map.get(key), current_sources.get(key)) else {
+                continue;
+            };
+            let pre_opt = pre_contents.get(key).and_then(|v| v.as_deref());
+            let pre_h = pre_hashes.get(key).and_then(|v| v.clone());
+            let post_h = Some(blake3::hash(src.as_bytes()).to_hex().to_string());
+            file_deltas.push(PccFileDelta {
+                repo_id: target.repo_id.clone(),
+                relative_path: target.relative_path.clone(),
+                pre_blake3: pre_h,
+                post_blake3: post_h,
+                unified_diff: build_simple_unified_diff(&target.relative_path, pre_opt, src),
+            });
+        }
+
+        let verification_level = compute_weakest_verification_level(&contract_reports);
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let suite = SecurityKernelVerificationSuite {
+            prover_detected: match &verification_level {
+                VerificationLevel::FormallyProven { prover } => Some(prover.clone()),
+                _ => None,
+            },
+            overall_passed: true,
+            kernels: contract_reports.clone(),
+            generated_at_ms: now_ms,
+        };
+        let sarif_log = export_contracts_to_sarif(&suite);
+
+        let anchor = if config.audit_anchor_prev_hash.trim().is_empty() {
+            "0".repeat(64)
+        } else {
+            config.audit_anchor_prev_hash.clone()
+        };
+        let action_id = format!("pcc-tx-{}", config.bundle_id);
+        let reason = format!(
+            "accepted {} file(s) after {} attempt(s)",
+            file_deltas.len(),
+            attempts_used
+        );
+        let entry_hash =
+            compute_pcc_audit_entry_hash(1, now_ms, &action_id, "ALLOW", &reason, &anchor);
+        let audit_entries = vec![PccAuditEntry {
+            seq: 1,
+            timestamp_ms: now_ms,
+            action_id,
+            decision: "ALLOW".to_string(),
+            reason,
+            prev_hash: anchor.clone(),
+            entry_hash,
+        }];
+
+        let signing_key = match load_pcc_signing_key(config.signing_key_seed) {
+            Ok(k) => k,
+            Err(e) => {
+                return rollback_tx_snapshot(
+                    &snapshot,
+                    &created_paths,
+                    e,
+                    attempts_used,
+                    None,
+                    Some(RepairGateStage::ContractAndPropertyTest),
+                    topological_order,
+                );
+            }
+        };
+
+        let unsigned = ProofCarryingPatchBundle {
+            schema_version: hgb_compiler::PCC_SCHEMA_VERSION_V3.to_string(),
+            bundle_id: config.bundle_id.clone(),
+            created_at_ms: now_ms,
+            pre_merkle_root_blake3: String::new(),
+            post_merkle_root_blake3: String::new(),
+            file_deltas,
+            capability_delta: PccCapabilityDelta {
+                baseline_effects: baseline_union.into_iter().collect(),
+                post_effects: post_union.into_iter().collect(),
+                wit_interfaces: config.wit_interfaces.clone(),
+                privilege_escalated: false,
+            },
+            verification_level,
+            contract_reports,
+            persisted_replay_tokens: Vec::new(),
+            sarif_log,
+            sbom_attestations: Vec::new(),
+            audit_anchor_prev_hash: anchor,
+            audit_entries,
+            sandbox_audit_digest_blake3: None,
+            signer_pubkey_hex: String::new(),
+            ed25519_signature_hex: String::new(),
+        };
+
+        let sealed = match unsigned.sign_and_seal(&signing_key) {
+            Ok(b) => b,
+            Err(e) => {
+                return rollback_tx_snapshot(
+                    &snapshot,
+                    &created_paths,
+                    format!("PCC bundle signing failed: {e}"),
+                    attempts_used,
+                    None,
+                    Some(RepairGateStage::ContractAndPropertyTest),
+                    topological_order,
+                );
+            }
+        };
+
+        if let Err(e) =
+            ProofCarryingPatchVerifier::verify_bundle(&sealed, config.trusted_pubkeys_hex.as_deref())
+        {
+            return rollback_tx_snapshot(
+                &snapshot,
+                &created_paths,
+                format!("PCC self-verification failed: {e}"),
+                attempts_used,
+                None,
+                Some(RepairGateStage::ContractAndPropertyTest),
+                topological_order,
+            );
+        }
+
+        return MultiFileTransactionOutcome {
+            accepted: true,
+            rolled_back: false,
+            attempts_used,
+            failed_file: None,
+            failed_stage: None,
+            topological_order,
+            pcc_bundle: Some(sealed),
+            rollback_reason: None,
+        };
+    }
+
+    rollback_tx_snapshot(
+        &snapshot,
+        &created_paths,
+        "repair attempts exhausted".to_string(),
+        attempts_used,
+        None,
+        Some(RepairGateStage::CounterexampleGuidedRepair),
+        topological_order,
+    )
+}
+
+#[cfg(test)]
+mod multifile_tx_tests {
+    use super::*;
+    use hgb_core::multi_repo_workspace::RepoMemberSpec;
+    use std::collections::BTreeMap;
+    use tempfile::tempdir;
+
+    fn make_passing_report(spec: &ContractSpec) -> ContractCheckReport {
+        ContractCheckReport {
+            spec: spec.clone(),
+            level: VerificationLevel::PropertyTested { cases_run: 8 },
+            checks_passed: 8,
+            checks_failed: 0,
+            adversarial_rejections: 2,
+            details: vec!["ok".to_string()],
+            duration_ms: 1,
+        }
+    }
+
+    fn setup_two_repo_workspace() -> (tempfile::TempDir, MultiRepoWorkspace) {
+        let dir = tempdir().unwrap();
+        let repo_a = dir.path().join("repo_a");
+        let repo_b = dir.path().join("repo_b");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+        fs::write(repo_a.join("a.blood"), "fn a() -> i32 / pure { 1 }\n").unwrap();
+        fs::write(repo_b.join("b.blood"), "fn b() -> i32 / pure { 2 }\n").unwrap();
+        MultiRepoWorkspace::init_manifest(
+            dir.path(),
+            "tx-test",
+            vec![
+                RepoMemberSpec {
+                    id: "repo_a".to_string(),
+                    path: "repo_a".to_string(),
+                    role: "core".to_string(),
+                    tags: vec![],
+                },
+                RepoMemberSpec {
+                    id: "repo_b".to_string(),
+                    path: "repo_b".to_string(),
+                    role: "service".to_string(),
+                    tags: vec![],
+                },
+            ],
+        )
+        .unwrap();
+        let ws = MultiRepoWorkspace::load_from_root(dir.path()).unwrap();
+        (dir, ws)
+    }
+
+    fn pure_target(repo_id: &str, rel: &str, src: &str, deps: Vec<&str>) -> TransactionalFileTarget {
+        TransactionalFileTarget {
+            repo_id: repo_id.to_string(),
+            relative_path: rel.to_string(),
+            candidate_source: src.to_string(),
+            baseline_effects: vec![BloodEffect::Pure],
+            effect_manifest: BloodEffectManifest::pure_default(rel),
+            contract_spec: ContractSpec {
+                target: rel.to_string(),
+                requires: vec![],
+                ensures: vec![],
+                invariants: vec![],
+                allowed_effects: vec![BloodEffect::Pure],
+            },
+            depends_on: deps.into_iter().map(String::from).collect(),
+        }
+    }
+
+    #[test]
+    fn test_multifile_dag_three_files_mints_verified_pcc_bundle() {
+        let (dir, ws) = setup_two_repo_workspace();
+        let targets = vec![
+            pure_target("repo_b", "nested/c.blood", "fn c() -> i32 / pure { 30 }\n", vec!["repo_b::b.blood"]),
+            pure_target("repo_b", "b.blood", "fn b() -> i32 / pure { 20 }\n", vec!["repo_a::a.blood"]),
+            pure_target("repo_a", "a.blood", "fn a() -> i32 / pure { 10 }\n", vec![]),
+        ];
+        let cfg = MultiFileTransactionConfig {
+            bundle_id: "bundle-3-file".to_string(),
+            signing_key_seed: Some([7u8; 32]),
+            ..Default::default()
+        };
+
+        let outcome = run_multifile_transactional_repair_gate(
+            &ws,
+            &targets,
+            &cfg,
+            |_, _, _| Ok(()),
+            |_, _, spec| make_passing_report(spec),
+            |_, _, _, _| None,
+        );
+
+        assert!(outcome.accepted, "expected acceptance: {:?}", outcome.rollback_reason);
+        assert!(!outcome.rolled_back);
+        assert_eq!(outcome.attempts_used, 1);
+        assert_eq!(
+            outcome.topological_order,
+            vec!["repo_a::a.blood", "repo_b::b.blood", "repo_b::nested/c.blood"]
+        );
+        let bundle = outcome.pcc_bundle.expect("PCC bundle minted");
+        assert_eq!(bundle.schema_version, "hgb.pcc.v3");
+        assert_eq!(bundle.file_deltas.len(), 3);
+        let verified = ProofCarryingPatchVerifier::verify_bundle(&bundle, None).unwrap();
+        assert_eq!(verified.file_count, 3);
+        assert!(matches!(
+            verified.verification_level,
+            VerificationLevel::PropertyTested { cases_run: 8 }
+        ));
+        assert!(dir.path().join("repo_b/nested/c.blood").exists());
+    }
+
+    #[test]
+    fn test_multifile_dag_rejects_dependency_cycle_without_touching_disk() {
+        let (dir, ws) = setup_two_repo_workspace();
+        let targets = vec![
+            pure_target("repo_a", "a.blood", "fn a() -> i32 / pure { 99 }\n", vec!["repo_b::b.blood"]),
+            pure_target("repo_b", "b.blood", "fn b() -> i32 / pure { 99 }\n", vec!["repo_a::a.blood"]),
+        ];
+        let cfg = MultiFileTransactionConfig {
+            signing_key_seed: Some([9u8; 32]),
+            ..Default::default()
+        };
+
+        let outcome = run_multifile_transactional_repair_gate(
+            &ws,
+            &targets,
+            &cfg,
+            |_, _, _| Ok(()),
+            |_, _, spec| make_passing_report(spec),
+            |_, _, _, _| None,
+        );
+
+        assert!(!outcome.accepted);
+        assert!(!outcome.rolled_back);
+        assert!(outcome.rollback_reason.unwrap_or_default().contains("cycle"));
+        assert!(fs::read_to_string(dir.path().join("repo_a/a.blood")).unwrap().contains("{ 1 }"));
+    }
+
+    #[test]
+    fn test_multifile_dag_rolls_back_all_three_including_created_file_on_file2_failure() {
+        let (dir, ws) = setup_two_repo_workspace();
+        let targets = vec![
+            pure_target("repo_a", "a.blood", "fn a() -> i32 / pure { 100 }\n", vec![]),
+            pure_target("repo_b", "b.blood", "fn b() -> i32 / pure { 200 }\n", vec!["repo_a::a.blood"]),
+            pure_target("repo_b", "created.blood", "fn c() -> i32 / pure { 300 }\n", vec!["repo_b::b.blood"]),
+        ];
+        let cfg = MultiFileTransactionConfig {
+            max_attempts: 1,
+            signing_key_seed: Some([3u8; 32]),
+            ..Default::default()
+        };
+
+        let outcome = run_multifile_transactional_repair_gate(
+            &ws,
+            &targets,
+            &cfg,
+            |_, _, _| Ok(()),
+            |key, _, spec| {
+                if key == "repo_b::b.blood" {
+                    ContractCheckReport {
+                        spec: spec.clone(),
+                        level: VerificationLevel::Failed {
+                            counterexample: "x=-1".to_string(),
+                        },
+                        checks_passed: 0,
+                        checks_failed: 1,
+                        adversarial_rejections: 0,
+                        details: vec!["violated".to_string()],
+                        duration_ms: 1,
+                    }
+                } else {
+                    make_passing_report(spec)
+                }
+            },
+            |_, _, _, _| None,
+        );
+
+        assert!(!outcome.accepted);
+        assert!(outcome.rolled_back);
+        assert_eq!(outcome.failed_file.as_deref(), Some("repo_b::b.blood"));
+        assert_eq!(outcome.failed_stage, Some(RepairGateStage::ContractAndPropertyTest));
+        assert!(outcome.pcc_bundle.is_none());
+        // Zero partial residue on all 3 files (modified restored, created deleted).
+        assert_eq!(fs::read_to_string(dir.path().join("repo_a/a.blood")).unwrap(), "fn a() -> i32 / pure { 1 }\n");
+        assert_eq!(fs::read_to_string(dir.path().join("repo_b/b.blood")).unwrap(), "fn b() -> i32 / pure { 2 }\n");
+        assert!(!dir.path().join("repo_b/created.blood").exists());
+    }
+
+    #[test]
+    fn test_multifile_dag_kill_switch_blocks_before_touching_disk() {
+        let (dir, ws) = setup_two_repo_workspace();
+        let targets = vec![pure_target("repo_a", "a.blood", "fn a() -> i32 / pure { 999 }\n", vec![])];
+        let cfg = MultiFileTransactionConfig {
+            kill_switch_engaged: true,
+            signing_key_seed: Some([4u8; 32]),
+            ..Default::default()
+        };
+
+        let outcome = run_multifile_transactional_repair_gate(
+            &ws,
+            &targets,
+            &cfg,
+            |_, _, _| Ok(()),
+            |_, _, spec| make_passing_report(spec),
+            |_, _, _, _| Some(BTreeMap::new()),
+        );
+
+        assert!(!outcome.accepted);
+        assert_eq!(outcome.failed_stage, Some(RepairGateStage::KillSwitchBlocked));
+        assert_eq!(outcome.attempts_used, 0);
+        assert_eq!(fs::read_to_string(dir.path().join("repo_a/a.blood")).unwrap(), "fn a() -> i32 / pure { 1 }\n");
+    }
+
+    #[test]
+    fn test_multifile_dag_stage1_effect_escalation_zero_retries_and_rollback() {
+        let (dir, ws) = setup_two_repo_workspace();
+        let mut repair_called = false;
+        let targets = vec![
+            pure_target("repo_a", "a.blood", "fn a() -> i32 / pure { 10 }\n", vec![]),
+            pure_target("repo_b", "b.blood", "fn b() -> i32 / { FS } { 20 }\n", vec!["repo_a::a.blood"]),
+        ];
+        let cfg = MultiFileTransactionConfig {
+            max_attempts: 3,
+            signing_key_seed: Some([5u8; 32]),
+            ..Default::default()
+        };
+
+        let outcome = run_multifile_transactional_repair_gate(
+            &ws,
+            &targets,
+            &cfg,
+            |_, _, _| Ok(()),
+            |_, _, spec| make_passing_report(spec),
+            |_, _, _, _| {
+                repair_called = true;
+                None
+            },
+        );
+
+        assert!(!outcome.accepted);
+        assert!(outcome.rolled_back);
+        assert_eq!(outcome.attempts_used, 1);
+        assert!(!repair_called);
+        assert_eq!(outcome.failed_file.as_deref(), Some("repo_b::b.blood"));
+        assert_eq!(outcome.failed_stage, Some(RepairGateStage::EffectPolicy));
+        assert_eq!(fs::read_to_string(dir.path().join("repo_a/a.blood")).unwrap(), "fn a() -> i32 / pure { 1 }\n");
+        assert_eq!(fs::read_to_string(dir.path().join("repo_b/b.blood")).unwrap(), "fn b() -> i32 / pure { 2 }\n");
     }
 }

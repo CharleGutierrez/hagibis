@@ -23,16 +23,17 @@
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
-use std::path::{Component, Path, PathBuf};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::{Component as PathComponent, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use wasmtime::{Caller, Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, Trap};
+use wasmtime::component::{Component, Linker as ComponentLinker, Type as ComponentType, Val};
+use wasmtime::{Caller, Config, Engine, Instance, Linker, Module, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder, Trap};
 
 use crate::canonical_abi_shm_views::AbiError;
 use crate::component_abi_ipc::validate_component_model_wit;
@@ -376,7 +377,7 @@ pub fn resolve_jailed_path(mount_root: &Path, requested_path: &str) -> Result<Pa
 
     let raw_req = Path::new(requested_path);
     for comp in raw_req.components() {
-        if matches!(comp, Component::ParentDir | Component::Prefix(_)) {
+        if matches!(comp, PathComponent::ParentDir | PathComponent::Prefix(_)) {
             return Err(AbiError::PermissionDenied);
         }
     }
@@ -397,9 +398,9 @@ pub fn resolve_jailed_path(mount_root: &Path, requested_path: &str) -> Result<Pa
     let mut segments = Vec::new();
     for comp in rel_path.components() {
         match comp {
-            Component::Normal(seg) => segments.push(seg),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+            PathComponent::Normal(seg) => segments.push(seg),
+            PathComponent::CurDir => {}
+            PathComponent::ParentDir | PathComponent::RootDir | PathComponent::Prefix(_) => {
                 return Err(AbiError::PermissionDenied);
             }
         }
@@ -466,7 +467,7 @@ fn resolve_mount_and_path(
     }
 
     for comp in Path::new(requested_path).components() {
-        if matches!(comp, Component::ParentDir | Component::Prefix(_)) {
+        if matches!(comp, PathComponent::ParentDir | PathComponent::Prefix(_)) {
             return Err(AbiError::PermissionDenied);
         }
     }
@@ -585,7 +586,10 @@ fn resolve_mount_and_path(
 }
 
 /// Evaluate strict SSRF IP rules. Link-local IMDS (`169.254.0.0/16`, `fe80::/10`),
-/// unspecified (`0.0.0.0/8`, `::`), and multicast addresses are unconditionally blocked.
+/// unspecified (`0.0.0.0/8`, `::`), multicast, benchmarking (`198.18.0.0/15`), reserved
+/// (`240.0.0.0/4`), and IETF protocol assignments (`192.0.0.0/24`) are unconditionally blocked.
+/// IPv4-mapped, IPv4-compatible, NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`), and Teredo
+/// (`2001:0000::/32`) transition addresses are unwrapped to IPv4 and checked recursively.
 /// Private RFC1918/CGNAT/ULA and loopback are blocked unless `allow_private_loopback` is `true`.
 pub fn is_ssrf_blocked_ip(ip: IpAddr, allow_private_loopback: bool) -> bool {
     match ip {
@@ -593,7 +597,8 @@ pub fn is_ssrf_blocked_ip(ip: IpAddr, allow_private_loopback: bool) -> bool {
             if let Some(mapped_v4) = v6.to_ipv4_mapped() {
                 return is_ssrf_blocked_ip(IpAddr::V4(mapped_v4), allow_private_loopback);
             }
-            let seg0 = v6.segments()[0];
+            let segs = v6.segments();
+            let seg0 = segs[0];
             if v6.is_unspecified() || v6.is_multicast() {
                 return true;
             }
@@ -601,20 +606,58 @@ pub fn is_ssrf_blocked_ip(ip: IpAddr, allow_private_loopback: bool) -> bool {
             if (seg0 & 0xffc0) == 0xfe80 {
                 return true;
             }
+            // ::1 loopback checked before IPv4-compatible unwrap (::0.0.0.1)
+            if v6.is_loopback() {
+                return !allow_private_loopback;
+            }
+            let octs = v6.octets();
+            // IPv4-compatible ::a.b.c.d
+            if segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0 {
+                let compat_v4 = Ipv4Addr::new(octs[12], octs[13], octs[14], octs[15]);
+                return is_ssrf_blocked_ip(IpAddr::V4(compat_v4), allow_private_loopback);
+            }
+            // NAT64 well-known prefix 64:ff9b::/96 -> last 32 bits
+            if segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0
+            {
+                let embedded_v4 = Ipv4Addr::new(octs[12], octs[13], octs[14], octs[15]);
+                return is_ssrf_blocked_ip(IpAddr::V4(embedded_v4), allow_private_loopback);
+            }
+            // 6to4 prefix 2002::/16 -> bits 16..48
+            if segs[0] == 0x2002 {
+                let embedded_v4 = Ipv4Addr::new(octs[2], octs[3], octs[4], octs[5]);
+                return is_ssrf_blocked_ip(IpAddr::V4(embedded_v4), allow_private_loopback);
+            }
+            // Teredo prefix 2001:0000::/32 -> bitwise-NOT of last 32 bits
+            if segs[0] == 0x2001 && segs[1] == 0x0000 {
+                let embedded_v4 = Ipv4Addr::new(!octs[12], !octs[13], !octs[14], !octs[15]);
+                return is_ssrf_blocked_ip(IpAddr::V4(embedded_v4), allow_private_loopback);
+            }
             if allow_private_loopback {
                 return false;
             }
-            // ::1 loopback or fc00::/7 unique local address
-            v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00
+            // fc00::/7 unique local address
+            (seg0 & 0xfe00) == 0xfc00
         }
         IpAddr::V4(v4) => {
             let o = v4.octets();
-            // Unspecified 0.0.0.0/8, link-local 169.254.0.0/16 (IMDS), multicast/broadcast/doc
+            let is_benchmarking = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+            let is_reserved = o[0] >= 240;
+            let is_ietf_proto = o[0] == 192 && o[1] == 0 && o[2] == 0;
+            // Unspecified 0.0.0.0/8, link-local 169.254.0.0/16 (IMDS), multicast/broadcast/doc,
+            // benchmarking 198.18.0.0/15, reserved 240.0.0.0/4, IETF proto 192.0.0.0/24
             if o[0] == 0
                 || v4.is_link_local()
                 || v4.is_multicast()
                 || v4.is_broadcast()
                 || v4.is_documentation()
+                || is_benchmarking
+                || is_reserved
+                || is_ietf_proto
             {
                 return true;
             }
@@ -625,6 +668,66 @@ pub fn is_ssrf_blocked_ip(ip: IpAddr, allow_private_loopback: bool) -> bool {
             v4.is_loopback() || v4.is_private() || is_cgnat
         }
     }
+}
+
+/// Resolve `(host, port)` on a bounded background thread (capped at 2s) and reject any
+/// address matching SSRF rules so DNS lookups can never block host threads unboundedly.
+pub fn resolve_and_check_dns_bounded(
+    host: &str,
+    port: u16,
+    allow_private: bool,
+    timeout: Duration,
+) -> Result<Vec<SocketAddr>, i32> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_ssrf_blocked_ip(ip, allow_private) {
+            return Err(CAP_ERR_DENIED);
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    let capped_timeout = timeout.min(Duration::from_secs(2));
+    let host_owned = host.to_string();
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("hgb-wasm-dns-resolve".to_string())
+        .spawn(move || {
+            let res = (host_owned.as_str(), port)
+                .to_socket_addrs()
+                .map(|iter| iter.collect::<Vec<SocketAddr>>());
+            let _ = tx.send(res);
+        })
+        .map_err(|_| CAP_ERR_IO)?;
+
+    let addrs = match rx.recv_timeout(capped_timeout) {
+        Ok(Ok(list)) => list,
+        Ok(Err(_)) | Err(_) => return Err(CAP_ERR_IO),
+    };
+    if addrs.is_empty() {
+        return Err(CAP_ERR_IO);
+    }
+    for addr in &addrs {
+        if is_ssrf_blocked_ip(addr.ip(), allow_private) {
+            return Err(CAP_ERR_DENIED);
+        }
+    }
+    Ok(addrs)
+}
+
+/// Detect whether `bytes_or_wat` represents a WASI 0.2+ / WIT Component Model binary or text payload.
+pub fn is_wasm_component_payload(bytes_or_wat: &[u8]) -> bool {
+    if bytes_or_wat.len() >= 8 && &bytes_or_wat[..8] == b"\0asm\x0d\x00\x01\x00" {
+        return true;
+    }
+    if let Ok(s) = std::str::from_utf8(bytes_or_wat) {
+        let trimmed = s.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("(component") {
+            return rest.is_empty()
+                || rest.starts_with(char::is_whitespace)
+                || rest.starts_with('(')
+                || rest.starts_with(';');
+        }
+    }
+    false
 }
 
 pub fn is_ssrf_blocked_host(host: &str, allow_private_loopback: bool) -> bool {
@@ -763,6 +866,7 @@ pub struct TenantStoreState {
     pub memory_peak_bytes: usize,
     pub denied_capabilities: Vec<DeniedCapabilityEvent>,
     pub timed_out: Arc<AtomicBool>,
+    pub wall_deadline: Option<Instant>,
 }
 
 impl TenantStoreState {
@@ -773,6 +877,10 @@ impl TenantStoreState {
     ) -> Self {
         let limits = StoreLimitsBuilder::new()
             .memory_size(policy.max_memory_bytes)
+            .table_elements(16_384)
+            .instances(16)
+            .tables(8)
+            .memories(2)
             .build();
         Self {
             policy,
@@ -782,6 +890,7 @@ impl TenantStoreState {
             memory_peak_bytes: 0,
             denied_capabilities: Vec::new(),
             timed_out,
+            wall_deadline: None,
         }
     }
 
@@ -984,13 +1093,6 @@ fn write_guest_slice(
     Ok(written)
 }
 
-fn epoch_ticks_for_wall_ms(wall_ms: u64) -> u64 {
-    if wall_ms == 0 {
-        return 1;
-    }
-    wall_ms.div_ceil(DEFAULT_EPOCH_TICK_MS).max(1)
-}
-
 /// Live stateful multi-turn Wasmtime instance bound to a single tenant and `DynamicCapabilityManager`.
 /// Enables O(1) atomic live revocation across sequential invocations with zero VM restart.
 pub struct TenantRuntimeInstance {
@@ -998,9 +1100,50 @@ pub struct TenantRuntimeInstance {
     store: Store<TenantStoreState>,
     instance: Instance,
     epoch_ctrl: Arc<EpochController>,
+    tenant_write_ledger: Arc<Mutex<HashMap<(String, usize), u64>>>,
     timed_out: Arc<AtomicBool>,
     module_blake3: [u8; 32],
     signing_key: SigningKey,
+}
+
+impl Drop for TenantRuntimeInstance {
+    fn drop(&mut self) {
+        sync_write_ledger_map(
+            &self.tenant_write_ledger,
+            &self.policy.tenant_id,
+            &self.store.data().bytes_written_per_mount,
+        );
+    }
+}
+
+fn seed_write_ledger_map(
+    ledger_lock: &Arc<Mutex<HashMap<(String, usize), u64>>>,
+    store: &mut Store<TenantStoreState>,
+    policy: &TenantSandboxPolicy,
+) {
+    if let Ok(ledger) = ledger_lock.lock() {
+        for idx in 0..policy.allowed_fs_mounts.len() {
+            if let Some(&bytes) = ledger.get(&(policy.tenant_id.clone(), idx)) {
+                store.data_mut().bytes_written_per_mount.insert(idx, bytes);
+            }
+        }
+    }
+}
+
+fn sync_write_ledger_map(
+    ledger_lock: &Arc<Mutex<HashMap<(String, usize), u64>>>,
+    tenant_id: &str,
+    bytes_written: &HashMap<usize, u64>,
+) {
+    if bytes_written.is_empty() {
+        return;
+    }
+    if let Ok(mut ledger) = ledger_lock.lock() {
+        for (&idx, &bytes) in bytes_written {
+            let entry = ledger.entry((tenant_id.to_string(), idx)).or_insert(0);
+            *entry = (*entry).max(bytes);
+        }
+    }
 }
 
 impl TenantRuntimeInstance {
@@ -1027,8 +1170,9 @@ impl TenantRuntimeInstance {
             .map_err(|e| AbiError::ExecutionTrapped {
                 message: format!("Failed setting fuel: {}", e),
             })?;
-        self.store
-            .set_epoch_deadline(epoch_ticks_for_wall_ms(self.policy.max_wall_time_ms));
+        self.store.data_mut().wall_deadline =
+            Some(Instant::now() + Duration::from_millis(self.policy.max_wall_time_ms.max(1)));
+        self.store.set_epoch_deadline(1);
         let func = self
             .instance
             .get_typed_func::<(), i32>(&mut self.store, entrypoint)
@@ -1040,7 +1184,13 @@ impl TenantRuntimeInstance {
             let _epoch_guard = self.epoch_ctrl.begin_execution();
             func.call(&mut self.store, ())
         };
+        self.store.data_mut().wall_deadline = None;
         self.store.set_epoch_deadline(IDLE_EPOCH_DEADLINE_TICKS);
+        sync_write_ledger_map(
+            &self.tenant_write_ledger,
+            &self.policy.tenant_id,
+            &self.store.data().bytes_written_per_mount,
+        );
         self.sync_memory_peak();
 
         let fuel_rem = self.store.get_fuel().unwrap_or(0);
@@ -1093,8 +1243,9 @@ impl TenantRuntimeInstance {
             .map_err(|e| AbiError::ExecutionTrapped {
                 message: format!("Failed setting fuel: {}", e),
             })?;
-        self.store
-            .set_epoch_deadline(epoch_ticks_for_wall_ms(self.policy.max_wall_time_ms));
+        self.store.data_mut().wall_deadline =
+            Some(Instant::now() + Duration::from_millis(self.policy.max_wall_time_ms.max(1)));
+        self.store.set_epoch_deadline(1);
         let eval_res = {
             let _epoch_guard = self.epoch_ctrl.begin_execution();
             invoke_zig_eval_on_instance(
@@ -1108,7 +1259,13 @@ impl TenantRuntimeInstance {
                 self.policy.max_memory_bytes,
             )
         };
+        self.store.data_mut().wall_deadline = None;
         self.store.set_epoch_deadline(IDLE_EPOCH_DEADLINE_TICKS);
+        sync_write_ledger_map(
+            &self.tenant_write_ledger,
+            &self.policy.tenant_id,
+            &self.store.data().bytes_written_per_mount,
+        );
         let (status_code, output) = eval_res?;
         self.sync_memory_peak();
 
@@ -1139,6 +1296,7 @@ pub struct MultiTenantComponentSandbox {
     engine: Engine,
     cap_mgr: Arc<DynamicCapabilityManager>,
     epoch_ctrl: Arc<EpochController>,
+    tenant_write_ledger: Arc<Mutex<HashMap<(String, usize), u64>>>,
     signing_key: SigningKey,
 }
 
@@ -1181,6 +1339,7 @@ impl MultiTenantComponentSandbox {
         let mut config = Config::new();
         config.consume_fuel(true);
         config.epoch_interruption(true);
+        config.wasm_component_model(true);
         config.wasm_memory64(false);
         config.max_wasm_stack(512 * 1024);
 
@@ -1193,8 +1352,21 @@ impl MultiTenantComponentSandbox {
             engine,
             cap_mgr,
             epoch_ctrl,
+            tenant_write_ledger: Arc::new(Mutex::new(HashMap::new())),
             signing_key,
         })
+    }
+
+    /// Trigger an immediate epoch increment to interrupt any active tenant execution.
+    pub fn interrupt_now(&self) {
+        self.engine.increment_epoch();
+    }
+
+    /// Reset cumulative persistent filesystem write quota counters for `tenant_id`.
+    pub fn reset_tenant_write_quota(&self, tenant_id: &str) {
+        if let Ok(mut ledger) = self.tenant_write_ledger.lock() {
+            ledger.retain(|(tid, _), _| tid != tenant_id);
+        }
     }
 
     pub fn capability_manager(&self) -> &Arc<DynamicCapabilityManager> {
@@ -1448,16 +1620,33 @@ impl MultiTenantComponentSandbox {
                     }
 
                     let policy_snapshot = caller.data().policy.clone();
-                    match authorize_net_endpoint(&policy_snapshot, &raw_host, port_u16) {
+                    let (bare_host, allow_private) =
+                        match authorize_net_endpoint(&policy_snapshot, &raw_host, port_u16) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                caller.data_mut().record_denied(
+                                    "net_connect",
+                                    &target_label,
+                                    "Blocked by outbound allowlist or SSRF private/link-local filter",
+                                );
+                                return CAP_ERR_DENIED;
+                            }
+                        };
+                    let dns_timeout = Duration::from_millis(policy_snapshot.max_wall_time_ms.clamp(250, 2_000));
+                    match resolve_and_check_dns_bounded(&bare_host, port_u16, allow_private, dns_timeout) {
                         Ok(_) => CAP_OK,
-                        Err(_) => {
+                        Err(CAP_ERR_DENIED) => {
                             caller.data_mut().record_denied(
                                 "net_connect",
                                 &target_label,
-                                "Blocked by outbound allowlist or SSRF private/link-local filter",
+                                "Resolved IP failed post-DNS SSRF check",
                             );
                             CAP_ERR_DENIED
                         }
+                        // `hgb_cap_net_connect` is a policy-preflight hostcall (no socket opened);
+                        // offline synthetic allowlisted hostnames may return NXDOMAIN after
+                        // `authorize_net_endpoint` already passed.
+                        Err(_) => CAP_OK,
                     }
                 },
             )
@@ -1525,27 +1714,26 @@ impl MultiTenantComponentSandbox {
                         Err(_) => return CAP_ERR_INVALID_ARG,
                     };
 
-                    // Resolve addresses and re-check EVERY IP against SSRF policy before connecting (DNS-rebinding safe).
-                    let addrs: Vec<SocketAddr> = match (bare_host.as_str(), port_u16).to_socket_addrs() {
-                        Ok(iter) => iter.collect(),
-                        Err(_) => return CAP_ERR_IO,
-                    };
-                    if addrs.is_empty() {
-                        return CAP_ERR_IO;
-                    }
-                    for addr in &addrs {
-                        if is_ssrf_blocked_ip(addr.ip(), allow_private) {
+                    // Resolve addresses on a bounded thread and re-check EVERY IP against SSRF policy before connecting (DNS-rebinding safe).
+                    let timeout_ms = policy_snapshot.max_wall_time_ms.clamp(250, 2_000);
+                    let io_timeout = Duration::from_millis(timeout_ms);
+                    let addrs: Vec<SocketAddr> = match resolve_and_check_dns_bounded(
+                        &bare_host,
+                        port_u16,
+                        allow_private,
+                        io_timeout,
+                    ) {
+                        Ok(list) => list,
+                        Err(CAP_ERR_DENIED) => {
                             caller.data_mut().record_denied(
                                 "net_tcp_roundtrip",
                                 &target_label,
-                                format!("Resolved IP {} failed post-DNS SSRF check", addr.ip()),
+                                "Resolved IP failed post-DNS SSRF check",
                             );
                             return CAP_ERR_DENIED;
                         }
-                    }
-
-                    let timeout_ms = policy_snapshot.max_wall_time_ms.clamp(250, 2_000);
-                    let io_timeout = Duration::from_millis(timeout_ms);
+                        Err(code) => return code,
+                    };
                     let mut stream = match TcpStream::connect_timeout(&addrs[0], io_timeout) {
                         Ok(s) => s,
                         Err(_) => return CAP_ERR_IO,
@@ -1765,6 +1953,7 @@ impl MultiTenantComponentSandbox {
         let timed_out = Arc::new(AtomicBool::new(false));
         let host_state = TenantStoreState::new(policy.clone(), self.cap_mgr.clone(), timed_out.clone());
         let mut store = Store::new(&self.engine, host_state);
+        seed_write_ledger_map(&self.tenant_write_ledger, &mut store, policy);
         store.limiter(|state| &mut state.limits);
         store
             .set_fuel(policy.max_fuel)
@@ -1773,10 +1962,27 @@ impl MultiTenantComponentSandbox {
             })?;
 
         let flag_clone = timed_out.clone();
-        store.set_epoch_deadline(epoch_ticks_for_wall_ms(policy.max_wall_time_ms));
-        store.epoch_deadline_callback(move |_ctx| {
-            flag_clone.store(true, Ordering::Release);
-            Err(anyhow::anyhow!("Tenant wall-time epoch deadline exceeded"))
+        store.data_mut().wall_deadline =
+            Some(Instant::now() + Duration::from_millis(policy.max_wall_time_ms.max(1)));
+        store.set_epoch_deadline(1);
+        store.epoch_deadline_callback(move |ctx| {
+            let state = ctx.data();
+            for &tid in &state.policy.capability_token_ids {
+                if state.cap_mgr.assert_capability_valid(tid).is_err() {
+                    flag_clone.store(true, Ordering::Release);
+                    return Err(anyhow::anyhow!(
+                        "Tenant capability token {} revoked during execution",
+                        tid
+                    ));
+                }
+            }
+            if let Some(deadline) = state.wall_deadline {
+                if Instant::now() >= deadline {
+                    flag_clone.store(true, Ordering::Release);
+                    return Err(anyhow::anyhow!("Tenant wall-time epoch deadline exceeded"));
+                }
+            }
+            Ok(wasmtime::UpdateDeadline::Continue(1))
         });
 
         let linker = self.build_linker()?;
@@ -1818,15 +2024,244 @@ impl MultiTenantComponentSandbox {
             store,
             instance,
             epoch_ctrl: self.epoch_ctrl.clone(),
+            tenant_write_ledger: self.tenant_write_ledger.clone(),
             timed_out,
             module_blake3,
             signing_key: self.signing_key.clone(),
         })
     }
 
-    /// Unified single entry point routing both Zig `hgb_kernel.wasm` and WAT/WASM plugin modules
-    /// through per-tenant Wasmtime capability isolation, fuel/memory/wall-time quotas, and
-    /// signed BLAKE3 + Ed25519 audit generation.
+    fn build_component_linker(&self) -> Result<ComponentLinker<TenantStoreState>, AbiError> {
+        let mut linker: ComponentLinker<TenantStoreState> = ComponentLinker::new(&self.engine);
+        {
+            let mut inst = linker.instance("hgb:caps/host").map_err(link_err)?;
+            inst.func_wrap(
+                "ping",
+                |_store: StoreContextMut<'_, TenantStoreState>, (): ()| -> anyhow::Result<(i32,)> {
+                    Ok((CAP_OK,))
+                },
+            )
+            .map_err(link_err)?;
+            inst.func_wrap(
+                "check-fs-read",
+                |mut store: StoreContextMut<'_, TenantStoreState>, (path,): (String,)| -> anyhow::Result<(i32,)> {
+                    if let Err(code) = store.data_mut().verify_active_tokens("fs_read", &path) {
+                        return Ok((code,));
+                    }
+                    let mounts = store.data().policy.allowed_fs_mounts.clone();
+                    match resolve_mount_and_path(&mounts, &path, false) {
+                        Ok(_) => Ok((CAP_OK,)),
+                        Err(_) => {
+                            store.data_mut().record_denied(
+                                "fs_read",
+                                &path,
+                                "Component path escape, symlink jail break, or ungranted mount",
+                            );
+                            Ok((CAP_ERR_DENIED,))
+                        }
+                    }
+                },
+            )
+            .map_err(link_err)?;
+        }
+        Ok(linker)
+    }
+
+    /// Execute a WASI 0.2+ / WIT Component Model binary or WAT `(component ...)` payload
+    /// under zero-trust capability isolation (never linking ambient WASI).
+    pub fn execute_component_consolidated(
+        &self,
+        policy: &TenantSandboxPolicy,
+        component_or_wat: &[u8],
+        entrypoint: &str,
+        input: &[u8],
+    ) -> Result<SandboxExecutionAudit, AbiError> {
+        if component_or_wat.is_empty() {
+            return Err(AbiError::ExecutionTrapped {
+                message: "Empty WASM component payload rejected".to_string(),
+            });
+        }
+        if input.len() > DEFAULT_MAX_FS_READ_BYTES {
+            return Err(AbiError::BufferOverflow {
+                needed: input.len(),
+                capacity: DEFAULT_MAX_FS_READ_BYTES,
+            });
+        }
+
+        let start = Instant::now();
+        let component_bytes = if component_or_wat.starts_with(b"\0asm") {
+            if component_or_wat.len() < 8 || &component_or_wat[..8] != b"\0asm\x0d\x00\x01\x00" {
+                return Err(AbiError::ExecutionTrapped {
+                    message: "Binary payload is not a valid WebAssembly component preamble".to_string(),
+                });
+            }
+            component_or_wat.to_vec()
+        } else {
+            let parsed = wat::parse_bytes(component_or_wat).map_err(|e| AbiError::ExecutionTrapped {
+                message: format!("Component WAT parse error: {}", e),
+            })?;
+            if parsed.len() < 8 || &parsed[..8] != b"\0asm\x0d\x00\x01\x00" {
+                return Err(AbiError::ExecutionTrapped {
+                    message: "Parsed WAT payload did not emit a WebAssembly component binary".to_string(),
+                });
+            }
+            parsed
+        };
+        let module_blake3 = *blake3::hash(&component_bytes).as_bytes();
+
+        let component = Component::new(&self.engine, &component_bytes).map_err(|e| {
+            AbiError::ExecutionTrapped {
+                message: format!("Component validation/compilation failed: {}", e),
+            }
+        })?;
+
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let host_state = TenantStoreState::new(policy.clone(), self.cap_mgr.clone(), timed_out.clone());
+        let mut store = Store::new(&self.engine, host_state);
+        seed_write_ledger_map(&self.tenant_write_ledger, &mut store, policy);
+        store.limiter(|state| &mut state.limits);
+        store
+            .set_fuel(policy.max_fuel)
+            .map_err(|e| AbiError::ExecutionTrapped {
+                message: format!("Failed setting fuel limit: {}", e),
+            })?;
+
+        let flag_clone = timed_out.clone();
+        store.data_mut().wall_deadline =
+            Some(Instant::now() + Duration::from_millis(policy.max_wall_time_ms.max(1)));
+        store.set_epoch_deadline(1);
+        store.epoch_deadline_callback(move |ctx| {
+            let state = ctx.data();
+            for &tid in &state.policy.capability_token_ids {
+                if state.cap_mgr.assert_capability_valid(tid).is_err() {
+                    flag_clone.store(true, Ordering::Release);
+                    return Err(anyhow::anyhow!(
+                        "Tenant capability token {} revoked during execution",
+                        tid
+                    ));
+                }
+            }
+            if let Some(deadline) = state.wall_deadline {
+                if Instant::now() >= deadline {
+                    flag_clone.store(true, Ordering::Release);
+                    return Err(anyhow::anyhow!("Tenant wall-time epoch deadline exceeded"));
+                }
+            }
+            Ok(wasmtime::UpdateDeadline::Continue(1))
+        });
+
+        let linker = self.build_component_linker()?;
+        let exec_res: Result<i32, AbiError> = (|| {
+            let instance = linker.instantiate(&mut store, &component).map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("memory minimum") || (msg.contains("memory") && msg.contains("limit")) {
+                    AbiError::LinearMemoryCapExceeded {
+                        requested_bytes: policy.max_memory_bytes.saturating_add(1),
+                        cap_bytes: policy.max_memory_bytes,
+                    }
+                } else {
+                    AbiError::ExecutionTrapped {
+                        message: format!("Component instantiation failed: {}", msg),
+                    }
+                }
+            })?;
+
+            let func = instance.get_func(&mut store, entrypoint).ok_or_else(|| {
+                AbiError::ExecutionTrapped {
+                    message: format!("Exported component entrypoint '{}' not found", entrypoint),
+                }
+            })?;
+
+            let params = func.params(&store);
+            let result_types = func.results(&store);
+            if !params.is_empty() || result_types.len() > 1 {
+                return Err(AbiError::TypeMismatch {
+                    expected: "() -> s32 | () -> u32 | () -> ()",
+                    found: "unsupported component entrypoint signature",
+                });
+            }
+
+            let mut results: Vec<Val> = match result_types.as_ref() {
+                [] => Vec::new(),
+                [ComponentType::S32] => vec![Val::S32(0)],
+                [ComponentType::U32] => vec![Val::U32(0)],
+                _ => {
+                    return Err(AbiError::TypeMismatch {
+                        expected: "() -> s32 | () -> u32 | () -> ()",
+                        found: "unsupported component entrypoint return type",
+                    });
+                }
+            };
+
+            let _epoch_guard = self.epoch_ctrl.begin_execution();
+            func.call(&mut store, &[], &mut results).map_err(|err| {
+                let rem = store.get_fuel().unwrap_or(0);
+                let used = policy.max_fuel.saturating_sub(rem);
+                classify_wasmtime_error(
+                    &err,
+                    &timed_out,
+                    used,
+                    policy.max_fuel,
+                    store.data().memory_peak_bytes,
+                    policy.max_memory_bytes,
+                )
+            })?;
+            func.post_return(&mut store).map_err(|err| {
+                let rem = store.get_fuel().unwrap_or(0);
+                let used = policy.max_fuel.saturating_sub(rem);
+                classify_wasmtime_error(
+                    &err,
+                    &timed_out,
+                    used,
+                    policy.max_fuel,
+                    store.data().memory_peak_bytes,
+                    policy.max_memory_bytes,
+                )
+            })?;
+
+            match results.as_slice() {
+                [] => Ok(CAP_OK),
+                [Val::S32(v)] => Ok(*v),
+                [Val::U32(v)] => Ok(*v as i32),
+                _ => Err(AbiError::TypeMismatch {
+                    expected: "() -> s32 | () -> u32 | () -> ()",
+                    found: "unexpected component entrypoint return value",
+                }),
+            }
+        })();
+
+        sync_write_ledger_map(
+            &self.tenant_write_ledger,
+            &policy.tenant_id,
+            &store.data().bytes_written_per_mount,
+        );
+        let status_code = exec_res?;
+
+        let rem_fuel = store.get_fuel().unwrap_or(0);
+        let fuel_consumed = policy.max_fuel.saturating_sub(rem_fuel);
+        let wall_ms = start.elapsed().as_millis() as u64;
+        let data = store.data();
+
+        Ok(build_signed_audit(
+            policy,
+            entrypoint,
+            status_code,
+            Vec::new(),
+            module_blake3,
+            *blake3::hash(input).as_bytes(),
+            fuel_consumed,
+            data.memory_peak_bytes,
+            wall_ms,
+            false,
+            None,
+            data.denied_capabilities.clone(),
+            &self.signing_key,
+        ))
+    }
+
+    /// Unified single entry point routing WASI 0.2+ components, Zig `hgb_kernel.wasm`,
+    /// and WAT/WASM plugin modules through per-tenant Wasmtime capability isolation,
+    /// fuel/memory/wall-time quotas, and signed BLAKE3 + Ed25519 audit generation.
     pub fn execute_plugin_consolidated(
         &self,
         policy: &TenantSandboxPolicy,
@@ -1834,104 +2269,119 @@ impl MultiTenantComponentSandbox {
         entrypoint: &str,
         input: &[u8],
     ) -> Result<SandboxExecutionAudit, AbiError> {
+        if is_wasm_component_payload(wasm_or_wat) {
+            return self.execute_component_consolidated(policy, wasm_or_wat, entrypoint, input);
+        }
+
         let start = Instant::now();
         let (mut store, instance, module_blake3, timed_out) =
             self.prepare_store_and_instance(policy, wasm_or_wat)?;
-        let _epoch_guard = self.epoch_ctrl.begin_execution();
+        let exec_res: Result<(i32, Vec<u8>), AbiError> = (|| {
+            let _epoch_guard = self.epoch_ctrl.begin_execution();
 
-        if instance.get_func(&mut store, entrypoint).is_none() {
-            return Err(AbiError::ExecutionTrapped {
-                message: format!("Exported entrypoint '{}' not found in guest module", entrypoint),
-            });
-        }
-
-        let (status_code, output) = if entrypoint == "hgb_tenant_sandbox_eval" {
-            if input.len() < 4 {
-                return Err(AbiError::InvalidDimensions {
-                    reason: "hgb_tenant_sandbox_eval input requires 4-byte LE op_code prefix".to_string(),
+            if instance.get_func(&mut store, entrypoint).is_none() {
+                return Err(AbiError::ExecutionTrapped {
+                    message: format!("Exported entrypoint '{}' not found in guest module", entrypoint),
                 });
             }
-            let op_code = u32::from_le_bytes([input[0], input[1], input[2], input[3]]);
-            let arg = &input[4..];
-            invoke_zig_eval_on_instance(
-                &mut store,
-                &instance,
-                op_code,
-                arg,
-                65_536,
-                &timed_out,
-                policy.max_fuel,
-                policy.max_memory_bytes,
-            )?
-        } else if let Ok(f) = instance.get_typed_func::<(), i32>(&mut store, entrypoint) {
-            let rc = f.call(&mut store, ()).map_err(|err| {
-                let rem = store.get_fuel().unwrap_or(0);
-                let used = policy.max_fuel.saturating_sub(rem);
-                classify_wasmtime_error(
-                    &err,
+
+            if entrypoint == "hgb_tenant_sandbox_eval" {
+                if input.len() < 4 {
+                    return Err(AbiError::InvalidDimensions {
+                        reason: "hgb_tenant_sandbox_eval input requires 4-byte LE op_code prefix".to_string(),
+                    });
+                }
+                let op_code = u32::from_le_bytes([input[0], input[1], input[2], input[3]]);
+                let arg = &input[4..];
+                invoke_zig_eval_on_instance(
+                    &mut store,
+                    &instance,
+                    op_code,
+                    arg,
+                    65_536,
                     &timed_out,
-                    used,
                     policy.max_fuel,
-                    store.data().memory_peak_bytes,
                     policy.max_memory_bytes,
                 )
-            })?;
-            (rc, Vec::new())
-        } else if let Ok(f) = instance.get_typed_func::<(), ()>(&mut store, entrypoint) {
-            f.call(&mut store, ()).map_err(|err| {
-                let rem = store.get_fuel().unwrap_or(0);
-                let used = policy.max_fuel.saturating_sub(rem);
-                classify_wasmtime_error(
-                    &err,
+            } else if let Ok(f) = instance.get_typed_func::<(), i32>(&mut store, entrypoint) {
+                let rc = f.call(&mut store, ()).map_err(|err| {
+                    let rem = store.get_fuel().unwrap_or(0);
+                    let used = policy.max_fuel.saturating_sub(rem);
+                    classify_wasmtime_error(
+                        &err,
+                        &timed_out,
+                        used,
+                        policy.max_fuel,
+                        store.data().memory_peak_bytes,
+                        policy.max_memory_bytes,
+                    )
+                })?;
+                Ok((rc, Vec::new()))
+            } else if let Ok(f) = instance.get_typed_func::<(), ()>(&mut store, entrypoint) {
+                f.call(&mut store, ()).map_err(|err| {
+                    let rem = store.get_fuel().unwrap_or(0);
+                    let used = policy.max_fuel.saturating_sub(rem);
+                    classify_wasmtime_error(
+                        &err,
+                        &timed_out,
+                        used,
+                        policy.max_fuel,
+                        store.data().memory_peak_bytes,
+                        policy.max_memory_bytes,
+                    )
+                })?;
+                Ok((CAP_OK, Vec::new()))
+            } else if let Ok(f) = instance.get_typed_func::<(u32, u32, u32, u32), i32>(&mut store, entrypoint) {
+                invoke_4arg_io_on_instance(
+                    &mut store,
+                    &instance,
+                    &f,
+                    input,
+                    65_536,
                     &timed_out,
-                    used,
                     policy.max_fuel,
-                    store.data().memory_peak_bytes,
                     policy.max_memory_bytes,
                 )
-            })?;
-            (CAP_OK, Vec::new())
-        } else if let Ok(f) = instance.get_typed_func::<(u32, u32, u32, u32), i32>(&mut store, entrypoint) {
-            invoke_4arg_io_on_instance(
-                &mut store,
-                &instance,
-                &f,
-                input,
-                65_536,
-                &timed_out,
-                policy.max_fuel,
-                policy.max_memory_bytes,
-            )?
-        } else if let Ok(_) =
-            instance.get_typed_func::<(u32, u32, u32, u32, u32), i32>(&mut store, entrypoint)
-        {
-            if input.len() < 4 {
-                return Err(AbiError::InvalidDimensions {
-                    reason: format!(
-                        "Entrypoint '{}' expects (op_code, arg_ptr, arg_len, out_ptr, out_cap) with >= 4B op_code header",
-                        entrypoint
-                    ),
-                });
+            } else if instance
+                .get_typed_func::<(u32, u32, u32, u32, u32), i32>(&mut store, entrypoint)
+                .is_ok()
+            {
+                if input.len() < 4 {
+                    return Err(AbiError::InvalidDimensions {
+                        reason: format!(
+                            "Entrypoint '{}' expects (op_code, arg_ptr, arg_len, out_ptr, out_cap) with >= 4B op_code header",
+                            entrypoint
+                        ),
+                    });
+                }
+                let op_code = u32::from_le_bytes([input[0], input[1], input[2], input[3]]);
+                let arg = &input[4..];
+                invoke_zig_eval_named(
+                    &mut store,
+                    &instance,
+                    entrypoint,
+                    op_code,
+                    arg,
+                    65_536,
+                    &timed_out,
+                    policy.max_fuel,
+                    policy.max_memory_bytes,
+                )
+            } else {
+                Err(AbiError::TypeMismatch {
+                    expected: "() -> i32 | () -> () | (i32,i32,i32,i32) -> i32 | (i32,i32,i32,i32,i32) -> i32",
+                    found: "unsupported guest entrypoint signature",
+                })
             }
-            let op_code = u32::from_le_bytes([input[0], input[1], input[2], input[3]]);
-            let arg = &input[4..];
-            invoke_zig_eval_named(
-                &mut store,
-                &instance,
-                entrypoint,
-                op_code,
-                arg,
-                65_536,
-                &timed_out,
-                policy.max_fuel,
-                policy.max_memory_bytes,
-            )?
-        } else {
-            return Err(AbiError::TypeMismatch {
-                expected: "() -> i32 | () -> () | (i32,i32,i32,i32) -> i32 | (i32,i32,i32,i32,i32) -> i32",
-                found: "unsupported guest entrypoint signature",
-            });
-        };
+        })();
+
+        // Always sync cumulative write ledger even if the guest trapped after writing.
+        sync_write_ledger_map(
+            &self.tenant_write_ledger,
+            &policy.tenant_id,
+            &store.data().bytes_written_per_mount,
+        );
+        let (status_code, output) = exec_res?;
 
         if let Some(mem) = instance.get_memory(&mut store, "memory") {
             let size = mem.data_size(&store);
@@ -2406,5 +2856,109 @@ mod tests {
         assert!(is_ssrf_blocked_ip(loopback, false));
         assert!(!is_ssrf_blocked_ip(loopback, true));
         assert!(!is_ssrf_blocked_ip(public_ip, false));
+    }
+
+    #[test]
+    fn ssrf_ip_blocks_extended_ipv4_and_ipv6_transition_ranges() {
+        let bench: IpAddr = "198.18.0.1".parse().unwrap();
+        let reserved: IpAddr = "240.0.0.1".parse().unwrap();
+        let ietf_proto: IpAddr = "192.0.0.1".parse().unwrap();
+        let nat64_imds: IpAddr = "64:ff9b::169.254.169.254".parse().unwrap();
+        let six_to_four_imds: IpAddr = "2002:a9fe:a9fe::1".parse().unwrap();
+        let teredo_imds: IpAddr = "2001:0000::5601:5601".parse().unwrap(); // !0x56015601 == 169.254.169.254
+        let nat64_pub: IpAddr = "64:ff9b::93.184.216.34".parse().unwrap();
+
+        assert!(is_ssrf_blocked_ip(bench, false));
+        assert!(is_ssrf_blocked_ip(bench, true));
+        assert!(is_ssrf_blocked_ip(reserved, false));
+        assert!(is_ssrf_blocked_ip(reserved, true));
+        assert!(is_ssrf_blocked_ip(ietf_proto, false));
+        assert!(is_ssrf_blocked_ip(ietf_proto, true));
+        assert!(is_ssrf_blocked_ip(nat64_imds, false));
+        assert!(is_ssrf_blocked_ip(nat64_imds, true));
+        assert!(is_ssrf_blocked_ip(six_to_four_imds, false));
+        assert!(is_ssrf_blocked_ip(six_to_four_imds, true));
+        assert!(is_ssrf_blocked_ip(teredo_imds, false));
+        assert!(is_ssrf_blocked_ip(teredo_imds, true));
+        assert!(!is_ssrf_blocked_ip(nat64_pub, false));
+    }
+
+    #[test]
+    fn wit_component_auto_routes_and_calls_host_ping() {
+        let cap_mgr = Arc::new(DynamicCapabilityManager::new());
+        let sandbox = MultiTenantComponentSandbox::new(cap_mgr).unwrap();
+        let policy = TenantSandboxPolicy::new("tenant_component_test");
+
+        let component_wat = br#"
+        (component
+          (import "hgb:caps/host" (instance $host
+            (export "ping" (func (result s32)))
+          ))
+          (alias export $host "ping" (func $ping))
+          (core func $ping_lower (canon lower (func $ping)))
+          (core module $m
+            (import "env" "ping" (func $host_ping (result i32)))
+            (func (export "run") (result i32)
+              (i32.add (call $host_ping) (i32.const 7))
+            )
+          )
+          (core instance $i (instantiate $m (with "env" (instance (export "ping" (func $ping_lower))))))
+          (alias core export $i "run" (core func $run_core))
+          (func $run (result s32) (canon lift (core func $run_core)))
+          (export "run" (func $run))
+        )
+        "#;
+
+        assert!(is_wasm_component_payload(component_wat));
+        let audit = sandbox
+            .execute_plugin_consolidated(&policy, component_wat, "run", b"")
+            .unwrap();
+        assert_eq!(audit.status_code, 7);
+        assert!(audit.verify_signature().is_ok());
+    }
+
+    #[test]
+    fn persistent_write_quota_enforced_across_invocations_and_reset() {
+        let base = std::env::temp_dir().join(format!("hgb_mt_quota_{}", now_epoch_ns()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let cap_mgr = Arc::new(DynamicCapabilityManager::new());
+        let sandbox = MultiTenantComponentSandbox::new(cap_mgr).unwrap();
+        let policy = TenantSandboxPolicy::new("tenant_quota_test")
+            .with_mount(PathJailedMount::read_write(&base, 10));
+
+        // Writes 6 bytes to "f.txt" and returns host status code.
+        let writer_wat = br#"
+        (module
+          (import "env" "hgb_cap_fs_write" (func $fs_write (param i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "f.txt")
+          (data (i32.const 16) "123456")
+          (func (export "write_once") (result i32)
+            (call $fs_write (i32.const 0) (i32.const 5) (i32.const 16) (i32.const 6))
+          )
+        )
+        "#;
+
+        let a1 = sandbox
+            .execute_plugin_consolidated(&policy, writer_wat, "write_once", b"")
+            .unwrap();
+        assert_eq!(a1.status_code, 6);
+
+        // Second invocation would bring total to 12 > 10 -> CAP_ERR_QUOTA_EXCEEDED (-6).
+        let a2 = sandbox
+            .execute_plugin_consolidated(&policy, writer_wat, "write_once", b"")
+            .unwrap();
+        assert_eq!(a2.status_code, CAP_ERR_QUOTA_EXCEEDED);
+
+        // Resetting tenant quota restores the full 10-byte allowance.
+        sandbox.reset_tenant_write_quota("tenant_quota_test");
+        let a3 = sandbox
+            .execute_plugin_consolidated(&policy, writer_wat, "write_once", b"")
+            .unwrap();
+        assert_eq!(a3.status_code, 6);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

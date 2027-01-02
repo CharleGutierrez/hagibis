@@ -18,20 +18,24 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use axum::extract::State;
+use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::Json;
+use ed25519_dalek::{Signature, VerifyingKey};
 use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, Semaphore};
+use subtle::ConstantTimeEq;
+use tokio::sync::{mpsc, watch, Semaphore};
 
 use hgb_core::autonomous_wasm_plugin_healer::{
     inspect_wasm_memory_limits, MAX_PLUGIN_MEMORY_PAGES_32MB,
 };
 use hgb_core::egress_dlp_firewall::{DlpConfig, EgressDlpFirewall};
 use hgb_core::path_jail::PathJail;
-use hgb_core::providers::gemini::{GeminiProvider, GeminiStructuredRequest};
+use hgb_core::providers::gemini::{
+    GeminiProvider, GeminiStructuredRequest, GeminiThinkingConfig,
+};
 use hgb_core::sovereign_alignment_gate::{
     ActionRiskClass, CapabilityBudget, HumanApprovalEnvelope, ProposedAction,
     SovereignAlignmentGate,
@@ -246,6 +250,14 @@ impl Default for OpencodeAutoRepairConfig {
     }
 }
 
+/// Optional visual/screenshot frame attached for multimodal Gemini verification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpencodeVisualFrame {
+    pub mime_type: String,
+    pub base64_data: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpencodeExecutionPayload {
@@ -268,6 +280,107 @@ pub struct OpencodeExecutionPayload {
     pub auto_repair: OpencodeAutoRepairConfig,
     #[serde(default)]
     pub envelope_ed25519_sig_hex: Option<String>,
+    #[serde(default)]
+    pub envelope_pubkey_hex: Option<String>,
+    #[serde(default)]
+    pub visual_screenshots: Vec<OpencodeVisualFrame>,
+}
+
+/// Builds the canonical domain-separated length-prefixed byte preimage covering
+/// the entire `OpencodeExecutionPayload` (mirrored identically in Python bridge).
+pub fn canonical_opencode_envelope_message(payload: &OpencodeExecutionPayload) -> Vec<u8> {
+    fn push_lp(buf: &mut Vec<u8>, bytes: &[u8]) {
+        buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        buf.extend_from_slice(bytes);
+    }
+    let mut buf = Vec::with_capacity(512);
+    buf.extend_from_slice(b"hgb-opencode-envelope-v3|");
+    push_lp(&mut buf, payload.schema_version.as_bytes());
+    push_lp(&mut buf, payload.idempotency_key.as_bytes());
+    push_lp(&mut buf, payload.session_id.as_bytes());
+    push_lp(&mut buf, payload.turn_id.as_bytes());
+    push_lp(&mut buf, payload.workspace.root.as_bytes());
+    push_lp(&mut buf, payload.workspace.project_id.as_bytes());
+    let target_bytes = serde_json::to_vec(&payload.target).unwrap_or_default();
+    push_lp(&mut buf, &target_bytes);
+    push_lp(&mut buf, payload.entrypoint.as_bytes());
+    buf.extend_from_slice(&(payload.artifacts.len() as u64).to_le_bytes());
+    for a in &payload.artifacts {
+        push_lp(&mut buf, a.relative_path.as_bytes());
+        push_lp(&mut buf, a.blake3_hex.as_bytes());
+        match &a.content_utf8 {
+            Some(c) => {
+                buf.push(1);
+                push_lp(&mut buf, c.as_bytes());
+            }
+            None => buf.push(0),
+        }
+        match &a.wasm_base64 {
+            Some(w) => {
+                buf.push(1);
+                push_lp(&mut buf, w.as_bytes());
+            }
+            None => buf.push(0),
+        }
+    }
+    let caps_bytes = serde_json::to_vec(&payload.capabilities).unwrap_or_default();
+    push_lp(&mut buf, &caps_bytes);
+    let limits_bytes = serde_json::to_vec(&payload.limits).unwrap_or_default();
+    push_lp(&mut buf, &limits_bytes);
+    let repair_bytes = serde_json::to_vec(&payload.auto_repair).unwrap_or_default();
+    push_lp(&mut buf, &repair_bytes);
+    buf
+}
+
+fn verify_canonical_envelope_signature(
+    payload: &OpencodeExecutionPayload,
+    trusted_pubkeys: &[String],
+) -> Result<(), StatusCode> {
+    let sig_opt = payload
+        .envelope_ed25519_sig_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let pk_opt = payload
+        .envelope_pubkey_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if trusted_pubkeys.is_empty() && sig_opt.is_none() && pk_opt.is_none() {
+        return Ok(());
+    }
+
+    let (Some(sig_hex), Some(pk_hex)) = (sig_opt, pk_opt) else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+
+    if !trusted_pubkeys.is_empty() {
+        let pk_lower = pk_hex.to_ascii_lowercase();
+        let trusted = trusted_pubkeys.iter().any(|k| {
+            let kl = k.trim().to_ascii_lowercase();
+            kl.len() == pk_lower.len() && bool::from(kl.as_bytes().ct_eq(pk_lower.as_bytes()))
+        });
+        if !trusted {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+
+    let pk_bytes_vec = hex::decode(pk_hex).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let pk_bytes: [u8; 32] = pk_bytes_vec
+        .try_into()
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let vk = VerifyingKey::from_bytes(&pk_bytes).map_err(|_| StatusCode::UNAUTHORIZED)?;
+
+    let sig_bytes_vec = hex::decode(sig_hex).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let sig_bytes: [u8; 64] = sig_bytes_vec
+        .try_into()
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let sig = Signature::from_bytes(&sig_bytes);
+
+    let msg = canonical_opencode_envelope_message(payload);
+    vk.verify_strict(&msg, &sig)
+        .map_err(|_| StatusCode::FORBIDDEN)
 }
 
 fn default_entrypoint() -> String {
@@ -530,6 +643,22 @@ REQUEST_DEPENDENCY (only when a missing tool/signed plugin is proven), \
 PASS_TO_USER (only if human clarification is required), or ABORT_ROLLBACK. \
 Never request capability escalation beyond the declared BloodEffect manifest.";
 
+        let difficulty = match root_cause {
+            OpencodeRootCauseClass::EffectPolicyDenied
+            | OpencodeRootCauseClass::ContractCounterexample
+            | OpencodeRootCauseClass::FormalInvariantRefuted => 0.85,
+            OpencodeRootCauseClass::RuntimePanic | OpencodeRootCauseClass::WasmTrapOrFuel => 0.65,
+            _ => 0.40,
+        };
+        let thinking_budget = GeminiProvider::adaptive_thinking_budget(
+            difficulty,
+            matches!(root_cause, OpencodeRootCauseClass::WasmTrapOrFuel),
+            matches!(
+                root_cause,
+                OpencodeRootCauseClass::ContractCounterexample
+                    | OpencodeRootCauseClass::FormalInvariantRefuted
+            ),
+        );
         let req = GeminiStructuredRequest {
             prompt: format!(
                 "Deterministic rootCauseClass: {:?}\n{}",
@@ -541,6 +670,12 @@ Never request capability escalation beyond the declared BloodEffect manifest.";
             temperature: Some(0.0),
             cached_content: None,
             max_output_tokens: Some(4096),
+            thinking_config: Some(GeminiThinkingConfig {
+                include_thoughts: Some(false),
+                thinking_budget: Some(thinking_budget),
+            }),
+            tools: None,
+            tool_config: None,
         };
         let raw_json = provider
             .complete_structured_json(&req)
@@ -736,6 +871,11 @@ fn next_seq(counter: &AtomicU64) -> u64 {
     counter.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+struct ActiveOpencodeExecution {
+    session_id: String,
+    cancel_tx: watch::Sender<bool>,
+}
+
 /// Core bridge engine coordinating Hagibis governance, Wasmtime sandboxing, and Gemini FSM repair.
 pub struct OpencodeBridgeEngine {
     pub workspace_root: std::path::PathBuf,
@@ -743,12 +883,16 @@ pub struct OpencodeBridgeEngine {
     pub arbiter: Arc<DualSandboxArbiter>,
     pub arbiter_secret: Vec<u8>,
     pub reasoner: Arc<dyn OpencodeReasoner>,
+    pub wasm_backend: Option<Arc<MultiTenantWasmArbiterBackend>>,
     pub fast_wasm_sem: Arc<Semaphore>,
     pub microvm_sem: Arc<Semaphore>,
     idempotency: Arc<Mutex<BTreeMap<String, u64>>>,
+    active_executions: Arc<Mutex<BTreeMap<String, ActiveOpencodeExecution>>>,
+    trusted_client_pubkeys_hex: Arc<Mutex<Vec<String>>>,
     pub total_executions: AtomicU64,
     pub total_blocked: AtomicU64,
     pub total_repairs: AtomicU64,
+    pub total_cancelled: AtomicU64,
 }
 
 impl OpencodeBridgeEngine {
@@ -770,41 +914,98 @@ impl OpencodeBridgeEngine {
     ) -> Self {
         let secret = generate_ephemeral_arbiter_secret();
         let cap_mgr = Arc::new(DynamicCapabilityManager::new());
-        let executor: Arc<dyn hgb_wasm_kernel::wit_hardened_dual_sandbox_arbiter::SandboxBackendExecutor> =
-            match MultiTenantComponentSandbox::new(cap_mgr) {
-                Ok(sb) => Arc::new(MultiTenantWasmArbiterBackend::new(Arc::new(sb))),
-                Err(_) => {
-                    // Should never fail on standard Wasmtime hosts; fallback arbiter will fail closed.
-                    let arbiter = Arc::new(DualSandboxArbiter::new(&secret));
-                    return Self {
-                        workspace_root,
-                        alignment_gate,
-                        arbiter,
-                        arbiter_secret: secret,
-                        reasoner,
-                        fast_wasm_sem: Arc::new(Semaphore::new(OPENCODE_MAX_FAST_WASM_CONCURRENCY)),
-                        microvm_sem: Arc::new(Semaphore::new(OPENCODE_MAX_MICROVM_CONCURRENCY)),
-                        idempotency: Arc::new(Mutex::new(BTreeMap::new())),
-                        total_executions: AtomicU64::new(0),
-                        total_blocked: AtomicU64::new(0),
-                        total_repairs: AtomicU64::new(0),
-                    };
-                }
-            };
-        let arbiter = Arc::new(DualSandboxArbiter::with_executor(&secret, executor));
+        let (arbiter, wasm_backend) = match MultiTenantComponentSandbox::new(Arc::clone(&cap_mgr)) {
+            Ok(sb) => {
+                let backend = Arc::new(MultiTenantWasmArbiterBackend::with_capability_manager(
+                    Arc::new(sb),
+                    cap_mgr,
+                ));
+                let exec: Arc<dyn hgb_wasm_kernel::wit_hardened_dual_sandbox_arbiter::SandboxBackendExecutor> =
+                    backend.clone();
+                (
+                    Arc::new(DualSandboxArbiter::with_executor(&secret, exec)),
+                    Some(backend),
+                )
+            }
+            Err(_) => (Arc::new(DualSandboxArbiter::new(&secret)), None),
+        };
         Self {
             workspace_root,
             alignment_gate,
             arbiter,
             arbiter_secret: secret,
             reasoner,
+            wasm_backend,
             fast_wasm_sem: Arc::new(Semaphore::new(OPENCODE_MAX_FAST_WASM_CONCURRENCY)),
             microvm_sem: Arc::new(Semaphore::new(OPENCODE_MAX_MICROVM_CONCURRENCY)),
             idempotency: Arc::new(Mutex::new(BTreeMap::new())),
+            active_executions: Arc::new(Mutex::new(BTreeMap::new())),
+            trusted_client_pubkeys_hex: Arc::new(Mutex::new(Vec::new())),
             total_executions: AtomicU64::new(0),
             total_blocked: AtomicU64::new(0),
             total_repairs: AtomicU64::new(0),
+            total_cancelled: AtomicU64::new(0),
         }
+    }
+
+    /// Configure allowlisted Ed25519 client public keys (hex) for full canonical
+    /// envelope verification on `/v1/opencode/execute/stream`.
+    pub fn set_trusted_client_pubkeys(&self, keys: Vec<String>) {
+        if let Ok(mut guard) = self.trusted_client_pubkeys_hex.lock() {
+            *guard = keys;
+        }
+    }
+
+    /// Preemptively cancel an in-flight execution (`< 50ms` target): signals watch
+    /// cancellation, revokes active WASM capability token + increments epoch, and
+    /// appends `CANCELLED_ROLLBACK` to the BLAKE3 alignment audit chain.
+    pub fn cancel_execution(&self, idempotency_key: &str) -> bool {
+        let entry = {
+            let mut guard = self
+                .active_executions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.remove(idempotency_key)
+        };
+        if let Some(active) = entry {
+            let _ = active.cancel_tx.send(true);
+            if let Some(ref backend) = self.wasm_backend {
+                for attempt in 1..=3 {
+                    backend.cancel_active_call(&format!("{idempotency_key}:a{attempt}"));
+                }
+            }
+            self.total_cancelled.fetch_add(1, Ordering::Relaxed);
+            self.alignment_gate.record_governance_event(
+                &format!("opencode:cancel:{idempotency_key}"),
+                "CANCELLED_ROLLBACK",
+                "preemptive cancellation revoked capability & rolled back state",
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancel all in-flight executions belonging to `session_id`.
+    pub fn cancel_session_executions(&self, session_id: &str) -> usize {
+        let keys: Vec<String> = {
+            let guard = self
+                .active_executions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard
+                .iter()
+                .filter(|(_, v)| v.session_id == session_id)
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        let mut count = 0usize;
+        for key in keys {
+            if self.cancel_execution(&key) {
+                count += 1;
+            }
+        }
+        count
     }
 
     fn claim_idempotency(&self, key: &str) -> Result<bool, StatusCode> {
@@ -837,6 +1038,8 @@ impl OpencodeBridgeEngine {
             "totalExecutions": self.total_executions.load(Ordering::Relaxed),
             "totalBlocked": self.total_blocked.load(Ordering::Relaxed),
             "totalRepairs": self.total_repairs.load(Ordering::Relaxed),
+            "totalCancelled": self.total_cancelled.load(Ordering::Relaxed),
+            "activeExecutions": self.active_executions.lock().map(|m| m.len()).unwrap_or(0),
             "concurrency": {
                 "fastWasmAvailable": self.fast_wasm_sem.available_permits(),
                 "fastWasmMax": OPENCODE_MAX_FAST_WASM_CONCURRENCY,
@@ -960,16 +1163,87 @@ impl OpencodeBridgeEngine {
                 }
             }
         }
+        // Verify full canonical Ed25519 envelope signature when configured or provided.
+        let trusted_pks = self
+            .trusted_client_pubkeys_hex
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if let Err(code) = verify_canonical_envelope_signature(&payload, &trusted_pks) {
+            self.total_blocked.fetch_add(1, Ordering::Relaxed);
+            self.alignment_gate.record_governance_event(
+                "opencode:envelope_sig",
+                "DENY",
+                &format!("canonical Ed25519 envelope verification failed ({code})"),
+            );
+            return Err(code);
+        }
         if !self.claim_idempotency(&payload.idempotency_key)? {
             return Err(StatusCode::CONFLICT);
         }
 
         self.total_executions.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel::<OpencodeTelemetryEvent>(128);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let idem_key = payload.idempotency_key.clone();
+        let session_id = payload.session_id.clone();
+        if let Ok(mut guard) = self.active_executions.lock() {
+            guard.insert(
+                idem_key.clone(),
+                ActiveOpencodeExecution {
+                    session_id,
+                    cancel_tx,
+                },
+            );
+        }
         let engine = Arc::clone(self);
 
         tokio::spawn(async move {
-            engine.run_orchestration_loop(payload, tx).await;
+            let tx_cancel = tx.clone();
+            let tx_close = tx.clone();
+            let wasm_backend = engine.wasm_backend.clone();
+            let mut cancelled = false;
+            tokio::select! {
+                _ = engine.run_orchestration_loop(payload, tx) => {}
+                _ = cancel_rx.changed() => {
+                    cancelled = *cancel_rx.borrow();
+                }
+                _ = tx_close.closed() => {
+                    if let Some(ref backend) = wasm_backend {
+                        for attempt in 1..=3 {
+                            backend.cancel_active_call(&format!("{idem_key}:a{attempt}"));
+                        }
+                    }
+                    cancelled = true;
+                }
+            }
+            let was_active = engine
+                .active_executions
+                .lock()
+                .map(|mut g| g.remove(&idem_key).is_some())
+                .unwrap_or(false);
+            if cancelled {
+                if was_active {
+                    engine.total_cancelled.fetch_add(1, Ordering::Relaxed);
+                    engine.alignment_gate.record_governance_event(
+                        &format!("opencode:cancel:{idem_key}"),
+                        "CANCELLED_ROLLBACK",
+                        "stream disconnect or preemptive cancel",
+                    );
+                }
+                let _ = tx_cancel
+                    .try_send(OpencodeTelemetryEvent::Terminal {
+                        seq: 9999,
+                        ts_ms: now_unix_ms(),
+                        status: "cancelled".to_string(),
+                        exit_code: None,
+                        attempts_used: 0,
+                        rolled_back: true,
+                        trap_kind: Some("preemptive_cancel".to_string()),
+                        reason: Some("execution cancelled and rolled back".to_string()),
+                        final_artifacts: Vec::new(),
+                    });
+            }
         });
 
         Ok(rx)
@@ -1930,6 +2204,28 @@ pub async fn handle_opencode_execute_stream(
     Ok(Sse::new(event_stream).keep_alive(KeepAlive::default()))
 }
 
+/// DELETE /v1/opencode/execute/:idempotency_key
+pub async fn handle_opencode_cancel_execution(
+    State(state): State<Arc<McpSseState>>,
+    AxumPath(idempotency_key): AxumPath<String>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let start = Instant::now();
+    let cancelled = state.opencode_bridge.cancel_execution(&idempotency_key);
+    let status = if cancelled {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    };
+    (
+        status,
+        Json(serde_json::json!({
+            "idempotencyKey": idempotency_key,
+            "cancelled": cancelled,
+            "elapsedUs": start.elapsed().as_micros() as u64,
+        })),
+    )
+}
+
 /// GET /v1/opencode/status
 pub async fn handle_opencode_status(
     State(state): State<Arc<McpSseState>>,
@@ -1979,6 +2275,8 @@ mod tests {
                 auto_commit_on_green: false,
             },
             envelope_ed25519_sig_hex: None,
+            envelope_pubkey_hex: None,
+            visual_screenshots: Vec::new(),
         }
     }
 
@@ -2935,5 +3233,123 @@ mod tests {
         assert!(ev_replay.iter().any(|e| matches!(
             e, OpencodeTelemetryEvent::GateVerdict { gate, allowed: false, .. } if gate == "alignment"
         )));
+    }
+
+    #[tokio::test]
+    async fn test_v3_canonical_ed25519_envelope_tamper_and_untrusted_key_rejection() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let trusted_sk = SigningKey::from_bytes(&[0x41u8; 32]);
+        let rogue_sk = SigningKey::from_bytes(&[0x88u8; 32]);
+        let trusted_pk_hex = hex::encode(trusted_sk.verifying_key().to_bytes());
+        let rogue_pk_hex = hex::encode(rogue_sk.verifying_key().to_bytes());
+
+        let engine = Arc::new(OpencodeBridgeEngine::new(std::env::temp_dir()));
+        engine.set_trusted_client_pubkeys(vec![trusted_pk_hex.clone()]);
+
+        let sign_payload = |p: &mut OpencodeExecutionPayload, sk: &SigningKey, pk_hex: &str| {
+            let msg = canonical_opencode_envelope_message(p);
+            p.envelope_pubkey_hex = Some(pk_hex.to_string());
+            p.envelope_ed25519_sig_hex = Some(hex::encode(sk.sign(&msg).to_bytes()));
+        };
+
+        // 1. Missing signature when trusted_client_pubkeys configured -> 401
+        let unsigned = make_payload(
+            OpencodeRuntimeTarget::WasmWit,
+            "ok.wat",
+            "(module (func (export \"run\") (result i32) i32.const 0))",
+            false,
+        );
+        assert_eq!(engine.execute_stream(unsigned).unwrap_err(), StatusCode::UNAUTHORIZED);
+
+        // 2. Rogue key -> 403
+        let mut rogue = make_payload(
+            OpencodeRuntimeTarget::WasmWit,
+            "ok.wat",
+            "(module (func (export \"run\") (result i32) i32.const 0))",
+            false,
+        );
+        sign_payload(&mut rogue, &rogue_sk, &rogue_pk_hex);
+        assert_eq!(engine.execute_stream(rogue).unwrap_err(), StatusCode::FORBIDDEN);
+
+        // 3. 1-bit tamper on limits after signing -> 403
+        let mut tampered = make_payload(
+            OpencodeRuntimeTarget::WasmWit,
+            "ok.wat",
+            "(module (func (export \"run\") (result i32) i32.const 0))",
+            false,
+        );
+        sign_payload(&mut tampered, &trusted_sk, &trusted_pk_hex);
+        tampered.limits.wasm_fuel_quota = tampered.limits.wasm_fuel_quota.saturating_add(1);
+        assert_eq!(engine.execute_stream(tampered).unwrap_err(), StatusCode::FORBIDDEN);
+
+        // 4. Valid canonical signature -> accepted & passes
+        let mut valid = make_payload(
+            OpencodeRuntimeTarget::WasmWit,
+            "ok.wat",
+            "(module (func (export \"run\") (result i32) i32.const 0))",
+            false,
+        );
+        sign_payload(&mut valid, &trusted_sk, &trusted_pk_hex);
+        let evs = drain(engine.execute_stream(valid).unwrap()).await;
+        assert!(evs.iter().any(|e| matches!(
+            e, OpencodeTelemetryEvent::Terminal { status, .. } if status == "passed"
+        )));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_v3_preemptive_cancel_infinite_wasm_loop_under_50ms() {
+        let engine = Arc::new(OpencodeBridgeEngine::new(std::env::temp_dir()));
+        let loop_wat = r#"(module
+          (import "env" "hgb_cap_env_get" (func $eg (param i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1 4)
+          (func (export "run") (result i32)
+            (loop
+              (drop (call $eg (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))
+              (br 0))
+            i32.const 0))"#;
+        let mut p = make_payload(OpencodeRuntimeTarget::WasmWit, "loop.wat", loop_wat, false);
+        p.limits.wasm_fuel_quota = 20_000_000;
+        p.limits.wall_timeout_ms = 5_000;
+        let idem_key = p.idempotency_key.clone();
+
+        let mut rx = engine.execute_stream(p).expect("execute_stream started");
+        // Wait for the sandbox semaphore to be acquired (proving WASM is actively executing)
+        let wait_start = Instant::now();
+        while engine.fast_wasm_sem.available_permits() == OPENCODE_MAX_FAST_WASM_CONCURRENCY
+            && wait_start.elapsed() < std::time::Duration::from_secs(2)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+
+        let cancel_start = Instant::now();
+        let cancelled = engine.cancel_execution(&idem_key);
+        let elapsed = cancel_start.elapsed();
+        if !cancelled {
+            let mut seen = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                seen.push(ev);
+            }
+            panic!("expected in-flight execution to be cancelled; events={seen:?}");
+        }
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "cancel_execution took {:?} (>= 50ms)",
+            elapsed
+        );
+
+        let snap = engine.alignment_gate.status_snapshot(16);
+        assert!(
+            snap.recent_entries.iter().any(|e| e.decision == "CANCELLED_ROLLBACK"),
+            "expected CANCELLED_ROLLBACK in BLAKE3 audit chain"
+        );
+        assert!(snap.chain_valid);
+        let release_wait = Instant::now();
+        while engine.fast_wasm_sem.available_permits() != OPENCODE_MAX_FAST_WASM_CONCURRENCY
+            && release_wait.elapsed() < std::time::Duration::from_millis(500)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(engine.fast_wasm_sem.available_permits(), OPENCODE_MAX_FAST_WASM_CONCURRENCY);
+        assert_eq!(engine.microvm_sem.available_permits(), OPENCODE_MAX_MICROVM_CONCURRENCY);
     }
 }

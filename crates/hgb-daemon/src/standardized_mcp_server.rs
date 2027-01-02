@@ -7,20 +7,31 @@
 //! standalone stdio/JSON-RPC dispatch.
 
 use std::collections::HashMap;
+#[cfg(feature = "enterprise")]
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
+#[cfg(feature = "enterprise")]
 use std::time::Duration;
 
+#[cfg(feature = "enterprise")]
 use axum::extract::{Query, State};
+#[cfg(feature = "enterprise")]
 use axum::http::StatusCode;
+#[cfg(feature = "enterprise")]
 use axum::response::sse::{Event, KeepAlive, Sse};
+#[cfg(feature = "enterprise")]
 use axum::routing::{get, post};
+#[cfg(feature = "enterprise")]
 use axum::{Json, Router};
+#[cfg(feature = "enterprise")]
 use futures_util::stream::Stream;
+#[cfg(feature = "enterprise")]
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, Mutex as TokioMutex};
+#[cfg(feature = "enterprise")]
+use tokio::sync::mpsc;
+use tokio::sync::Mutex as TokioMutex;
 
 use hgb_autopoietic::state_transition_provenance::AutopoieticProvenanceEngine;
 use hgb_compiler::unslop_sanitizer::UnslopMode;
@@ -45,6 +56,7 @@ use hgb_wasm_kernel::multitenant_component_sandbox::{
     MultiTenantComponentSandbox, PathJailedMount, TenantSandboxPolicy, HGB_EVAL_OP_PING,
 };
 
+#[cfg(feature = "enterprise")]
 use crate::enterprise_control_plane::EnterpriseControlPlane;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -62,6 +74,7 @@ const DEFAULT_ZIG_WASM_KERNEL: &[u8] =
 
 #[derive(Clone)]
 pub enum McpRuntimeBackend {
+    #[cfg(feature = "enterprise")]
     Daemon(Arc<EnterpriseControlPlane>),
     Standalone(Arc<StandaloneMcpRuntime>),
 }
@@ -181,10 +194,12 @@ pub struct StandardizedMcpServer {
     workspace_root: PathBuf,
     runtime_dir: PathBuf,
     legacy_mcp: Arc<HagibisMcpServer>,
+    #[cfg(feature = "enterprise")]
     sse_sessions: Arc<TokioMutex<HashMap<String, mpsc::Sender<String>>>>,
 }
 
 impl StandardizedMcpServer {
+    #[cfg(feature = "enterprise")]
     pub fn with_control_plane(control_plane: Arc<EnterpriseControlPlane>) -> Self {
         let workspace_root = control_plane.workspace_root.clone();
         let runtime_dir = control_plane.runtime_dir.clone();
@@ -193,10 +208,12 @@ impl StandardizedMcpServer {
             HgbMcpProfile::Full,
         ));
         Self {
+            #[cfg(feature = "enterprise")]
             backend: McpRuntimeBackend::Daemon(control_plane),
             workspace_root,
             runtime_dir,
             legacy_mcp,
+            #[cfg(feature = "enterprise")]
             sse_sessions: Arc::new(TokioMutex::new(HashMap::new())),
         }
     }
@@ -211,6 +228,7 @@ impl StandardizedMcpServer {
             workspace_root: ws,
             runtime_dir,
             legacy_mcp,
+            #[cfg(feature = "enterprise")]
             sse_sessions: Arc::new(TokioMutex::new(HashMap::new())),
         }
     }
@@ -502,6 +520,7 @@ impl StandardizedMcpServer {
     async fn read_resource(&self, uri: &str) -> Result<Value, String> {
         match uri {
             "hagibis://mesh/nodes" => match &self.backend {
+                #[cfg(feature = "enterprise")]
                 McpRuntimeBackend::Daemon(cp) => {
                     let pkt = cp.collect_cockpit_packet().await;
                     let raft_status = match cp.cognitive_substrate.ensure_grpc_raft_node().await {
@@ -539,6 +558,7 @@ impl StandardizedMcpServer {
             "hagibis://npu/telemetry" => {
                 let advice = self.call_npu_route(&json!({})).await?;
                 match &self.backend {
+                    #[cfg(feature = "enterprise")]
                     McpRuntimeBackend::Daemon(cp) => {
                         let pkt = cp.collect_cockpit_packet().await;
                         Ok(json!({
@@ -553,6 +573,7 @@ impl StandardizedMcpServer {
             }
             "hagibis://lancedb/collections" => {
                 let (node, pipe) = match &self.backend {
+                    #[cfg(feature = "enterprise")]
                     McpRuntimeBackend::Daemon(cp) => (
                         cp.cognitive_substrate.ensure_grpc_raft_node().await?,
                         cp.cognitive_substrate.ensure_zeroslop_pipeline().await?,
@@ -577,6 +598,7 @@ impl StandardizedMcpServer {
             }
             "hagibis://autopoietic/ledger" => {
                 let engine = match &self.backend {
+                    #[cfg(feature = "enterprise")]
                     McpRuntimeBackend::Daemon(cp) => {
                         cp.cognitive_substrate.ensure_provenance_engine().await?
                     }
@@ -592,6 +614,7 @@ impl StandardizedMcpServer {
                 }))
             }
             "hagibis://governor/lookahead" => match &self.backend {
+                #[cfg(feature = "enterprise")]
                 McpRuntimeBackend::Daemon(cp) => {
                     let pkt = cp.collect_cockpit_packet().await;
                     Ok(json!({
@@ -608,6 +631,7 @@ impl StandardizedMcpServer {
                 })),
             },
             "hagibis://privacy/budget" => match &self.backend {
+                #[cfg(feature = "enterprise")]
                 McpRuntimeBackend::Daemon(cp) => {
                     let fp = cp.cognitive_substrate.federated_privacy.lock().await;
                     let (rem_eps, delta) = fp.accountant.remaining_budget();
@@ -629,6 +653,7 @@ impl StandardizedMcpServer {
             },
             "hagibis://office365/status" => {
                 let eng = match &self.backend {
+                    #[cfg(feature = "enterprise")]
                     McpRuntimeBackend::Daemon(cp) => cp.cognitive_substrate.ensure_office_bridge().await?,
                     McpRuntimeBackend::Standalone(rt) => rt.ensure_office_bridge().await?,
                 };
@@ -636,6 +661,7 @@ impl StandardizedMcpServer {
             }
             "hagibis://oss-office/catalog" => {
                 let eng = match &self.backend {
+                    #[cfg(feature = "enterprise")]
                     McpRuntimeBackend::Daemon(cp) => cp.cognitive_substrate.ensure_office_bridge().await?,
                     McpRuntimeBackend::Standalone(rt) => rt.ensure_office_bridge().await?,
                 };
@@ -708,6 +734,7 @@ impl StandardizedMcpServer {
 
     async fn call_orchestrator_dispatch(&self, args: &Value) -> Result<Value, String> {
         let scheduler = match &self.backend {
+            #[cfg(feature = "enterprise")]
             McpRuntimeBackend::Daemon(cp) => Arc::clone(&cp.cognitive_substrate.tiered_scheduler),
             McpRuntimeBackend::Standalone(rt) => Arc::clone(&rt.tiered_scheduler),
         };
@@ -751,6 +778,7 @@ impl StandardizedMcpServer {
     async fn call_npu_route(&self, args: &Value) -> Result<Value, String> {
         let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("all");
         let pgo_ref = match &self.backend {
+            #[cfg(feature = "enterprise")]
             McpRuntimeBackend::Daemon(cp) => &cp.cognitive_substrate.pgo_router,
             McpRuntimeBackend::Standalone(rt) => &rt.pgo_router,
         };
@@ -793,6 +821,7 @@ impl StandardizedMcpServer {
             .map(|x| x as f32);
 
         let node = match &self.backend {
+            #[cfg(feature = "enterprise")]
             McpRuntimeBackend::Daemon(cp) => cp.cognitive_substrate.ensure_grpc_raft_node().await?,
             McpRuntimeBackend::Standalone(rt) => rt.ensure_grpc_raft_node().await?,
         };
@@ -839,6 +868,7 @@ impl StandardizedMcpServer {
             .unwrap_or("ast_opt");
 
         let node = match &self.backend {
+            #[cfg(feature = "enterprise")]
             McpRuntimeBackend::Daemon(cp) => cp.cognitive_substrate.ensure_grpc_raft_node().await?,
             McpRuntimeBackend::Standalone(rt) => rt.ensure_grpc_raft_node().await?,
         };
@@ -878,6 +908,7 @@ impl StandardizedMcpServer {
             .unwrap_or(true);
 
         let (pipeline, engine) = match &self.backend {
+            #[cfg(feature = "enterprise")]
             McpRuntimeBackend::Daemon(cp) => (
                 cp.cognitive_substrate.ensure_zeroslop_pipeline().await?,
                 cp.cognitive_substrate.ensure_provenance_engine().await?,
@@ -947,6 +978,7 @@ impl StandardizedMcpServer {
 
     async fn call_provenance_rollback(&self, args: &Value) -> Result<Value, String> {
         let engine = match &self.backend {
+            #[cfg(feature = "enterprise")]
             McpRuntimeBackend::Daemon(cp) => cp.cognitive_substrate.ensure_provenance_engine().await?,
             McpRuntimeBackend::Standalone(rt) => rt.ensure_provenance_engine().await?,
         };
@@ -957,14 +989,21 @@ impl StandardizedMcpServer {
             .unwrap_or(false);
 
         if sim_reg {
-            let eval = crate::unified_cognitive_substrate::evaluate_provenance_circuit_rollback(
-                &engine,
-                950.0,
-                0.25,
-                1,
-                "mcp-target",
-            )?;
-            return serde_json::to_value(eval).map_err(|e| e.to_string());
+            #[cfg(feature = "enterprise")]
+            {
+                let eval = crate::unified_cognitive_substrate::evaluate_provenance_circuit_rollback(
+                    &engine,
+                    950.0,
+                    0.25,
+                    1,
+                    "mcp-target",
+                )?;
+                return serde_json::to_value(eval).map_err(|e| e.to_string());
+            }
+            #[cfg(not(feature = "enterprise"))]
+            {
+                return Err("Provenance circuit rollback simulation requires enterprise feature".to_string());
+            }
         }
 
         let res = match target_seq {
@@ -994,6 +1033,7 @@ impl StandardizedMcpServer {
         let input_text = args.get("input_text").and_then(|v| v.as_str()).unwrap_or("ping");
 
         let sandbox = match &self.backend {
+            #[cfg(feature = "enterprise")]
             McpRuntimeBackend::Daemon(cp) => cp.cognitive_substrate.ensure_wasm_sandbox().await?,
             McpRuntimeBackend::Standalone(rt) => rt.ensure_wasm_sandbox().await?,
         };
@@ -1059,6 +1099,7 @@ impl StandardizedMcpServer {
                     .and_then(OfficeApp::from_hint)
                     .unwrap_or(OfficeApp::Word);
                 let eng = match &self.backend {
+                    #[cfg(feature = "enterprise")]
                     McpRuntimeBackend::Daemon(cp) => cp.cognitive_substrate.ensure_office_bridge().await?,
                     McpRuntimeBackend::Standalone(rt) => rt.ensure_office_bridge().await?,
                 };
@@ -1110,6 +1151,7 @@ impl StandardizedMcpServer {
                 };
                 let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
                 let eng = match &self.backend {
+                    #[cfg(feature = "enterprise")]
                     McpRuntimeBackend::Daemon(cp) => cp.cognitive_substrate.ensure_office_bridge().await?,
                     McpRuntimeBackend::Standalone(rt) => rt.ensure_office_bridge().await?,
                 };
@@ -1155,6 +1197,7 @@ impl StandardizedMcpServer {
                     .unwrap_or(OssFormat::Markdown);
 
                 let eng = match &self.backend {
+                    #[cfg(feature = "enterprise")]
                     McpRuntimeBackend::Daemon(cp) => cp.cognitive_substrate.ensure_office_bridge().await?,
                     McpRuntimeBackend::Standalone(rt) => rt.ensure_office_bridge().await?,
                 };
@@ -1346,12 +1389,14 @@ impl StandardizedMcpServer {
     }
 }
 
+#[cfg(feature = "enterprise")]
 #[derive(Debug, Default, Deserialize)]
 struct SseMessageQuery {
     #[serde(rename = "sessionId")]
     session_id: Option<String>,
 }
 
+#[cfg(feature = "enterprise")]
 async fn handle_mcp_info(State(srv): State<StandardizedMcpServer>) -> (StatusCode, Json<Value>) {
     (
         StatusCode::OK,
@@ -1375,6 +1420,7 @@ async fn handle_mcp_info(State(srv): State<StandardizedMcpServer>) -> (StatusCod
     )
 }
 
+#[cfg(feature = "enterprise")]
 async fn handle_mcp_post(
     State(srv): State<StandardizedMcpServer>,
     Json(req): Json<Value>,
@@ -1385,6 +1431,7 @@ async fn handle_mcp_post(
     }
 }
 
+#[cfg(feature = "enterprise")]
 async fn handle_mcp_catalog(
     State(srv): State<StandardizedMcpServer>,
 ) -> (StatusCode, Json<Value>) {
@@ -1400,6 +1447,7 @@ async fn handle_mcp_catalog(
     )
 }
 
+#[cfg(feature = "enterprise")]
 async fn handle_mcp_sse(
     State(srv): State<StandardizedMcpServer>,
 ) -> Sse<impl Stream<Item = std::result::Result<Event, Infallible>>> {
@@ -1419,6 +1467,7 @@ async fn handle_mcp_sse(
     )
 }
 
+#[cfg(feature = "enterprise")]
 fn async_stream_channel(
     endpoint_uri: String,
     rx: mpsc::Receiver<String>,
@@ -1444,6 +1493,7 @@ fn async_stream_channel(
     )
 }
 
+#[cfg(feature = "enterprise")]
 async fn handle_mcp_sse_message(
     State(srv): State<StandardizedMcpServer>,
     Query(query): Query<SseMessageQuery>,
@@ -1462,6 +1512,7 @@ async fn handle_mcp_sse_message(
 }
 
 /// Mounts the standardized Model Context Protocol HTTP/SSE routes (`/mcp`, `/mcp/sse`, `/mcp/message`, `/mcp/tools`).
+#[cfg(feature = "enterprise")]
 pub fn create_standardized_mcp_router(control_plane: Arc<EnterpriseControlPlane>) -> Router {
     let srv = StandardizedMcpServer::with_control_plane(control_plane);
     Router::new()

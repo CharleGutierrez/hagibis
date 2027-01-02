@@ -32,9 +32,8 @@ use hgb_core::autonomous_wasm_plugin_healer::AutonomousWasmPluginHealer;
 use hgb_core::error::{HgbError, Result};
 use hgb_core::zig_wasm_agent_compiler::ZigWasmAgentCompiler;
 
-#[path = "autonomous_mcp_self_healing_loop.rs"]
-pub mod autonomous_mcp_self_healing_loop;
-pub use autonomous_mcp_self_healing_loop::{
+pub use crate::autonomous_mcp_self_healing_loop;
+pub use crate::autonomous_mcp_self_healing_loop::{
     AutonomousMcpSelfHealingLoop, AutoPatchBottleneckReport, AutoPatchBottleneckRequest,
     DiagnosticLanguage, ParsedDiagnostic, PgoHardwareTelemetry, PgoTunePassReport,
     PgoTunePassRequest, SelfHealingDiagnoseReport, SelfHealingDiagnoseRequest,

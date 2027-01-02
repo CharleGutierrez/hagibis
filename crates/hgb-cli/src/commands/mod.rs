@@ -8,6 +8,7 @@ pub(crate) mod mesh;
 pub(crate) mod ops;
 pub(crate) mod tool_onboard;
 pub(crate) mod v2_next_wave;
+pub(crate) mod v3_operator;
 
 use std::path::PathBuf;
 use colored::Colorize;

@@ -187,6 +187,155 @@ struct GeminiSystemInstruction {
     parts: Vec<ContentPart>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiThinkingConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_thoughts: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_budget: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiFunctionDeclaration {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiToolSpec {
+    pub function_declarations: Vec<GeminiFunctionDeclaration>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiFunctionCallingConfig {
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiToolConfig {
+    pub function_calling_config: GeminiFunctionCallingConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GeminiFunctionCall {
+    pub name: String,
+    pub args: serde_json::Value,
+}
+
+/// Verified, DLP-scrubbed prefix cache descriptor safe for upstream Gemini context caching.
+#[derive(Debug, Clone)]
+pub struct ScrubbedPrefixCacheKey {
+    pub cache_key_blake3: String,
+    pub scrubbed_prefix: String,
+    pub redacted_count: usize,
+}
+
+/// Maximum permitted size in bytes for a single buffered Gemini SSE line.
+pub const MAX_GEMINI_SSE_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Ensure appending `incoming_len` bytes to the SSE line buffer stays within the 2 MiB cap.
+pub fn check_sse_line_cap(current_len: usize, incoming_len: usize) -> Result<()> {
+    if current_len.saturating_add(incoming_len) > MAX_GEMINI_SSE_LINE_BYTES {
+        return Err(HgbError::Serialization(
+            "Gemini SSE stream line exceeded 2 MiB cap".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Extract `functionCall` parts from either a standard or Cloud Code Gemini JSON response.
+pub fn extract_function_calls_from_response(val: &serde_json::Value) -> Vec<GeminiFunctionCall> {
+    let candidates = val
+        .get("candidates")
+        .or_else(|| val.get("response").and_then(|r| r.get("candidates")))
+        .and_then(|c| c.as_array());
+    let Some(candidates) = candidates else {
+        return Vec::new();
+    };
+    let mut calls = Vec::new();
+    for cand in candidates {
+        let Some(parts) = cand
+            .get("content")
+            .and_then(|c| c.get("parts"))
+            .and_then(|p| p.as_array())
+        else {
+            continue;
+        };
+        for part in parts {
+            let Some(fc) = part.get("functionCall") else {
+                continue;
+            };
+            let Some(name) = fc.get("name").and_then(|n| n.as_str()) else {
+                continue;
+            };
+            let args = fc
+                .get("args")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            calls.push(GeminiFunctionCall {
+                name: name.to_string(),
+                args,
+            });
+        }
+    }
+    calls
+}
+
+/// Scrub `raw_prefix` through the Egress DLP Firewall before computing a deterministic cache key.
+/// Fails closed with `HgbError::Security` if the DLP firewall rejects the payload as oversized or
+/// reports a rule-compilation error.
+pub fn build_dlp_verified_prefix_cache(
+    dlp: &mut crate::egress_dlp_firewall::EgressDlpFirewall,
+    raw_prefix: &str,
+    model: &str,
+) -> Result<ScrubbedPrefixCacheKey> {
+    let res = dlp.scan_and_redact(raw_prefix);
+    if res.redacted_text.starts_with("<HGB_REDACTED_OVERSIZED")
+        || res.redacted_text.starts_with("<HGB_REDACTED_DLP_INIT_ERROR")
+    {
+        return Err(HgbError::Security(format!(
+            "Refusing to cache prefix: DLP failed closed ({})",
+            res.audit_summary
+        )));
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(res.redacted_text.len() as u64).to_le_bytes());
+    hasher.update(res.redacted_text.as_bytes());
+    hasher.update(&(model.len() as u64).to_le_bytes());
+    hasher.update(model.as_bytes());
+    let cache_key_blake3 = hasher.finalize().to_hex().to_string();
+
+    Ok(ScrubbedPrefixCacheKey {
+        cache_key_blake3,
+        scrubbed_prefix: res.redacted_text,
+        redacted_count: res.redacted_count,
+    })
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn format_http_error(status: reqwest::StatusCode, raw_err_text: &str) -> HgbError {
+    let mut dlp = crate::egress_dlp_firewall::EgressDlpFirewall::default();
+    let scrubbed = dlp.scan_and_redact(raw_err_text).redacted_text;
+    let truncated = truncate_utf8(&scrubbed, 1024);
+    HgbError::Network(format!("Gemini API returned HTTP {}: {}", status, truncated))
+}
+
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct GeminiGenerationConfig {
@@ -198,6 +347,8 @@ struct GeminiGenerationConfig {
     response_schema: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_output_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking_config: Option<GeminiThinkingConfig>,
 }
 
 #[derive(Serialize)]
@@ -209,6 +360,10 @@ struct StandardGeminiPayload {
     generation_config: Option<GeminiGenerationConfig>,
     #[serde(rename = "cachedContent", skip_serializing_if = "Option::is_none")]
     cached_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<GeminiToolSpec>>,
+    #[serde(rename = "toolConfig", skip_serializing_if = "Option::is_none")]
+    tool_config: Option<GeminiToolConfig>,
 }
 
 impl StandardGeminiPayload {
@@ -218,12 +373,14 @@ impl StandardGeminiPayload {
             system_instruction: None,
             generation_config: None,
             cached_content: None,
+            tools: None,
+            tool_config: None,
         }
     }
 }
 
 /// Request envelope for deterministic structured-JSON Gemini control-loop calls.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GeminiStructuredRequest {
     pub prompt: String,
     pub system_instruction: Option<String>,
@@ -232,6 +389,12 @@ pub struct GeminiStructuredRequest {
     pub temperature: Option<f32>,
     pub cached_content: Option<String>,
     pub max_output_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_config: Option<GeminiThinkingConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<GeminiToolSpec>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_config: Option<GeminiToolConfig>,
 }
 
 #[derive(Serialize)]
@@ -322,17 +485,100 @@ impl GeminiProvider {
         }
     }
 
+    /// Select an adaptive Gemini thinking token budget from task difficulty and solver signals.
+    pub fn adaptive_thinking_budget(
+        difficulty: f32,
+        stall_detected: bool,
+        formal_refuted: bool,
+    ) -> i32 {
+        if stall_detected || formal_refuted || difficulty >= 0.80 {
+            8192
+        } else if difficulty < 0.25 {
+            0
+        } else {
+            2048
+        }
+    }
+
+    /// Create an upstream Gemini `cachedContents` resource for a DLP-verified prefix when
+    /// using `ApiKey` auth. Returns `Ok(None)` for `OAuth`, which pins byte-identical `contents[0]`.
+    pub async fn create_cached_content(
+        &self,
+        scrubbed: &ScrubbedPrefixCacheKey,
+        ttl_secs: u32,
+    ) -> Result<Option<String>> {
+        let key = match &self.auth {
+            GeminiAuth::ApiKey(k) => k,
+            GeminiAuth::OAuth(_) => return Ok(None),
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let hv = HeaderValue::from_str(key).map_err(|e| {
+            HgbError::Authentication(format!("Invalid Gemini API key header: {e}"))
+        })?;
+        headers.insert("x-goog-api-key", hv);
+
+        let prefix_len = scrubbed.cache_key_blake3.len().min(16);
+        let payload = serde_json::json!({
+            "model": format!("models/{}", Self::sanitize_model(None)),
+            "displayName": format!("hgb-{}", &scrubbed.cache_key_blake3[..prefix_len]),
+            "contents": [{
+                "role": "user",
+                "parts": [{ "text": scrubbed.scrubbed_prefix }]
+            }],
+            "ttl": format!("{}s", ttl_secs)
+        });
+        let body_json = serde_json::to_string(&payload)
+            .map_err(|e| HgbError::Serialization(e.to_string()))?;
+
+        let response = self
+            .client
+            .post("https://generativelanguage.googleapis.com/v1beta/cachedContents")
+            .headers(headers)
+            .body(body_json)
+            .send()
+            .await
+            .map_err(|e| {
+                HgbError::Network(format!("Failed to connect to Gemini cache API: {e}"))
+            })?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let err_text = response.text().await.unwrap_or_default();
+            return Err(format_http_error(status, &err_text));
+        }
+
+        let resp_json: serde_json::Value = response.json().await.map_err(|e| {
+            HgbError::Serialization(format!("Failed to parse Gemini cachedContent response: {e}"))
+        })?;
+        let name = resp_json
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                HgbError::Serialization(
+                    "Gemini cachedContent response missing 'name' field".to_string(),
+                )
+            })?;
+        Ok(Some(name.to_string()))
+    }
+
     fn should_retry_with_fallback(err_msg: &str) -> bool {
-        err_msg.contains("404")
+        if err_msg.contains("HTTP 400")
+            || err_msg.contains("INVALID_ARGUMENT")
+            || err_msg.contains("HTTP 401")
+            || err_msg.contains("HTTP 403")
+        {
+            return false;
+        }
+        err_msg.contains("HTTP 404")
             || err_msg.contains("NOT_FOUND")
             || err_msg.contains("Requested entity was not found")
-            || err_msg.contains("503")
+            || err_msg.contains("HTTP 503")
             || err_msg.contains("MODEL_CAPACITY_EXHAUSTED")
             || err_msg.contains("capacity available")
-            || err_msg.contains("429")
+            || err_msg.contains("HTTP 429")
             || err_msg.contains("RESOURCE_EXHAUSTED")
-            || err_msg.contains("400")
-            || err_msg.contains("INVALID_ARGUMENT")
     }
 
     fn extract_response_text(resp_json: GeminiOuterResponse) -> Option<String> {
@@ -422,10 +668,7 @@ impl GeminiProvider {
         let status = response.status();
         if !status.is_success() {
             let err_text = response.text().await.unwrap_or_default();
-            return Err(HgbError::Network(format!(
-                "Gemini API returned HTTP {}: {}",
-                status, err_text
-            )));
+            return Err(format_http_error(status, &err_text));
         }
 
         let resp_json: GeminiOuterResponse = response
@@ -444,9 +687,20 @@ impl GeminiProvider {
     /// Supports both AI Studio API Key (`v1beta`, including `cachedContent`) and Google OAuth
     /// Cloud Code (`v1internal`, pinning `systemInstruction` instead of `cachedContent`).
     pub async fn complete_structured_json(&self, req: &GeminiStructuredRequest) -> Result<String> {
+        self.complete_multimodal_structured(req, &[]).await
+    }
+
+    /// Execute a multimodal schema-constrained JSON call combining inline images,
+    /// `responseSchema`, `thinkingConfig`, and optional function-calling `tools`/`toolConfig`
+    /// across both `ApiKey` and `OAuth` transports.
+    pub async fn complete_multimodal_structured(
+        &self,
+        req: &GeminiStructuredRequest,
+        images: &[crate::glance::ImagePayload],
+    ) -> Result<String> {
         let sanitized = Self::sanitize_model(req.model.as_deref());
         let primary = self.effective_model_for_auth(&sanitized);
-        match self.complete_structured_single(req, &primary).await {
+        match self.complete_structured_single(req, images, &primary).await {
             Ok(res) => Ok(res),
             Err(primary_err) => {
                 let err_msg = primary_err.to_string();
@@ -456,7 +710,7 @@ impl GeminiProvider {
                         if fallback == primary {
                             continue;
                         }
-                        match self.complete_structured_single(req, fallback).await {
+                        match self.complete_structured_single(req, images, fallback).await {
                             Ok(res) => return Ok(res),
                             Err(err) => last_err = err,
                         }
@@ -483,13 +737,24 @@ impl GeminiProvider {
     async fn complete_structured_single(
         &self,
         req: &GeminiStructuredRequest,
+        images: &[crate::glance::ImagePayload],
         model_name: &str,
     ) -> Result<String> {
+        let mut parts = Vec::with_capacity(images.len() + 1);
+        for img in images {
+            parts.push(ContentPart::InlineData {
+                inline_data: InlineDataPart {
+                    mime_type: img.mime_type.clone(),
+                    data: img.base64_data.clone(),
+                },
+            });
+        }
+        parts.push(ContentPart::Text {
+            text: req.prompt.clone(),
+        });
         let contents = vec![ContentMessage {
             role: "user".to_string(),
-            parts: vec![ContentPart::Text {
-                text: req.prompt.clone(),
-            }],
+            parts,
         }];
         let system_instruction = req.system_instruction.as_ref().map(|sys| GeminiSystemInstruction {
             parts: vec![ContentPart::Text { text: sys.clone() }],
@@ -499,6 +764,7 @@ impl GeminiProvider {
             response_mime_type: Some("application/json".to_string()),
             response_schema: Some(req.response_schema.clone()),
             max_output_tokens: req.max_output_tokens,
+            thinking_config: req.thinking_config.clone(),
         });
 
         let mut headers = HeaderMap::new();
@@ -519,6 +785,8 @@ impl GeminiProvider {
                     system_instruction,
                     generation_config,
                     cached_content: req.cached_content.clone(),
+                    tools: req.tools.clone(),
+                    tool_config: req.tool_config.clone(),
                 };
                 let body = serde_json::to_string(&payload)
                     .map_err(|e| HgbError::Serialization(e.to_string()))?;
@@ -542,6 +810,8 @@ impl GeminiProvider {
                         generation_config,
                         // Explicit cachedContents endpoint is unavailable on v1internal.
                         cached_content: None,
+                        tools: req.tools.clone(),
+                        tool_config: req.tool_config.clone(),
                     },
                 };
                 let body = serde_json::to_string(&payload)
@@ -562,10 +832,7 @@ impl GeminiProvider {
         let status = response.status();
         if !status.is_success() {
             let err_text = response.text().await.unwrap_or_default();
-            return Err(HgbError::Network(format!(
-                "Gemini API returned HTTP {}: {}",
-                status, err_text
-            )));
+            return Err(format_http_error(status, &err_text));
         }
 
         let resp_json: GeminiOuterResponse = response
@@ -743,10 +1010,7 @@ impl GeminiProvider {
         let status = response.status();
         if !status.is_success() {
             let err_text = response.text().await.unwrap_or_default();
-            return Err((
-                HgbError::Network(format!("Gemini API returned HTTP {}: {}", status, err_text)),
-                false,
-            ));
+            return Err((format_http_error(status, &err_text), false));
         }
 
         let mut line_buf = Vec::<u8>::new();
@@ -758,15 +1022,27 @@ impl GeminiProvider {
             .await
             .map_err(|e| (HgbError::Network(format!("Gemini stream read error: {e}")), emitted))?
         {
-            line_buf.extend_from_slice(&bytes);
-            while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
-                let raw: Vec<u8> = line_buf.drain(..=pos).collect();
-                if let Ok(line) = std::str::from_utf8(&raw) {
-                    if let Some(delta) = Self::parse_sse_gemini_chunk(line) {
-                        on_delta(&delta);
-                        full_text.push_str(&delta);
-                        emitted = true;
+            let mut remaining = bytes.as_ref();
+            while !remaining.is_empty() {
+                if let Some(pos) = remaining.iter().position(|&b| b == b'\n') {
+                    let (segment, rest) = remaining.split_at(pos + 1);
+                    check_sse_line_cap(line_buf.len(), segment.len())
+                        .map_err(|e| (e, emitted))?;
+                    line_buf.extend_from_slice(segment);
+                    if let Ok(line) = std::str::from_utf8(&line_buf) {
+                        if let Some(delta) = Self::parse_sse_gemini_chunk(line) {
+                            on_delta(&delta);
+                            full_text.push_str(&delta);
+                            emitted = true;
+                        }
                     }
+                    line_buf.clear();
+                    remaining = rest;
+                } else {
+                    check_sse_line_cap(line_buf.len(), remaining.len())
+                        .map_err(|e| (e, emitted))?;
+                    line_buf.extend_from_slice(remaining);
+                    break;
                 }
             }
         }
@@ -904,10 +1180,7 @@ impl GeminiProvider {
         let status = response.status();
         if !status.is_success() {
             let err_text = response.text().await.unwrap_or_default();
-            return Err(HgbError::Network(format!(
-                "Gemini API returned HTTP {}: {}",
-                status, err_text
-            )));
+            return Err(format_http_error(status, &err_text));
         }
 
         let resp_json: GeminiOuterResponse = response
@@ -1007,15 +1280,205 @@ mod tests {
                 response_mime_type: Some("application/json".to_string()),
                 response_schema: Some(serde_json::json!({"type": "OBJECT"})),
                 max_output_tokens: Some(1024),
+                thinking_config: None,
             }),
             cached_content: Some("cachedContents/abc123".to_string()),
+            tools: None,
+            tool_config: None,
         };
         let rich_val = serde_json::to_value(&rich).unwrap();
         assert_eq!(rich_val["systemInstruction"]["parts"][0]["text"], "strict json");
         assert_eq!(rich_val["generationConfig"]["responseMimeType"], "application/json");
         assert_eq!(rich_val["generationConfig"]["responseSchema"]["type"], "OBJECT");
         assert_eq!(rich_val["generationConfig"]["maxOutputTokens"], 1024);
+        assert!(rich_val["generationConfig"].get("thinkingConfig").is_none());
         assert_eq!(rich_val["cachedContent"], "cachedContents/abc123");
+        assert!(rich_val.get("tools").is_none());
+        assert!(rich_val.get("toolConfig").is_none());
+    }
+
+    #[test]
+    fn thinking_config_serializes_with_and_without_fields() {
+        let empty = GeminiThinkingConfig::default();
+        let empty_val = serde_json::to_value(&empty).unwrap();
+        assert_eq!(empty_val, serde_json::json!({}));
+
+        let full = GeminiThinkingConfig {
+            include_thoughts: Some(true),
+            thinking_budget: Some(2048),
+        };
+        let full_val = serde_json::to_value(&full).unwrap();
+        assert_eq!(full_val["includeThoughts"], true);
+        assert_eq!(full_val["thinkingBudget"], 2048);
+
+        let cfg = GeminiGenerationConfig {
+            thinking_config: Some(full),
+            ..Default::default()
+        };
+        let cfg_val = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(cfg_val["thinkingConfig"]["includeThoughts"], true);
+        assert_eq!(cfg_val["thinkingConfig"]["thinkingBudget"], 2048);
+    }
+
+    #[test]
+    fn tools_tool_config_serialize_and_function_calls_parse() {
+        let payload = StandardGeminiPayload {
+            contents: vec![ContentMessage {
+                role: "user".to_string(),
+                parts: vec![ContentPart::Text { text: "inspect".to_string() }],
+            }],
+            system_instruction: None,
+            generation_config: None,
+            cached_content: None,
+            tools: Some(vec![GeminiToolSpec {
+                function_declarations: vec![GeminiFunctionDeclaration {
+                    name: "read_span".to_string(),
+                    description: "Read bounded file span".to_string(),
+                    parameters: serde_json::json!({
+                        "type": "OBJECT",
+                        "properties": { "path": { "type": "STRING" } }
+                    }),
+                }],
+            }]),
+            tool_config: Some(GeminiToolConfig {
+                function_calling_config: GeminiFunctionCallingConfig {
+                    mode: "AUTO".to_string(),
+                },
+            }),
+        };
+        let val = serde_json::to_value(&payload).unwrap();
+        assert_eq!(
+            val["tools"][0]["functionDeclarations"][0]["name"],
+            "read_span"
+        );
+        assert_eq!(val["toolConfig"]["functionCallingConfig"]["mode"], "AUTO");
+
+        let std_resp = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "text": "calling tool" },
+                        { "functionCall": { "name": "read_span", "args": { "path": "src/lib.rs" } } }
+                    ]
+                }
+            }]
+        });
+        assert_eq!(
+            extract_function_calls_from_response(&std_resp),
+            vec![GeminiFunctionCall {
+                name: "read_span".to_string(),
+                args: serde_json::json!({ "path": "src/lib.rs" }),
+            }]
+        );
+
+        let cc_resp = serde_json::json!({
+            "response": {
+                "candidates": [{
+                    "content": {
+                        "parts": [
+                            { "functionCall": { "name": "noop" } }
+                        ]
+                    }
+                }]
+            }
+        });
+        assert_eq!(
+            extract_function_calls_from_response(&cc_resp),
+            vec![GeminiFunctionCall {
+                name: "noop".to_string(),
+                args: serde_json::json!({}),
+            }]
+        );
+    }
+
+    #[test]
+    fn adaptive_thinking_budget_covers_all_three_tiers() {
+        assert_eq!(GeminiProvider::adaptive_thinking_budget(0.10, false, false), 0);
+        assert_eq!(GeminiProvider::adaptive_thinking_budget(0.24, false, false), 0);
+        assert_eq!(GeminiProvider::adaptive_thinking_budget(0.25, false, false), 2048);
+        assert_eq!(GeminiProvider::adaptive_thinking_budget(0.50, false, false), 2048);
+        assert_eq!(GeminiProvider::adaptive_thinking_budget(0.79, false, false), 2048);
+        assert_eq!(GeminiProvider::adaptive_thinking_budget(0.80, false, false), 8192);
+        assert_eq!(GeminiProvider::adaptive_thinking_budget(0.10, true, false), 8192);
+        assert_eq!(GeminiProvider::adaptive_thinking_budget(0.10, false, true), 8192);
+    }
+
+    #[test]
+    fn dlp_verified_prefix_cache_scrubs_secrets_is_deterministic_and_fails_closed() {
+        let mut dlp_a = crate::egress_dlp_firewall::EgressDlpFirewall::default();
+        let mut dlp_b = crate::egress_dlp_firewall::EgressDlpFirewall::default();
+        let fake_secret = "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let raw = format!("system prefix with key={fake_secret}");
+
+        let key_a = build_dlp_verified_prefix_cache(&mut dlp_a, &raw, "gemini-2.5-flash").unwrap();
+        let key_b = build_dlp_verified_prefix_cache(&mut dlp_b, &raw, "gemini-2.5-flash").unwrap();
+        assert!(!key_a.scrubbed_prefix.contains(fake_secret));
+        assert!(key_a.redacted_count >= 1);
+        assert_eq!(key_a.cache_key_blake3, key_b.cache_key_blake3);
+
+        let key_other_model =
+            build_dlp_verified_prefix_cache(&mut dlp_a, &raw, "gemini-2.5-pro").unwrap();
+        assert_ne!(key_a.cache_key_blake3, key_other_model.cache_key_blake3);
+
+        let mut tiny_dlp = crate::egress_dlp_firewall::EgressDlpFirewall::new(
+            crate::egress_dlp_firewall::DlpConfig {
+                max_input_bytes: 8,
+                ..Default::default()
+            },
+        );
+        let err = build_dlp_verified_prefix_cache(
+            &mut tiny_dlp,
+            "this prefix exceeds 8 bytes",
+            "gemini-2.5-flash",
+        )
+        .unwrap_err();
+        assert!(matches!(err, HgbError::Security(_)));
+    }
+
+    #[test]
+    fn fallback_matrix_rejects_client_errors_and_retries_transient_errors() {
+        assert!(!GeminiProvider::should_retry_with_fallback(
+            "Gemini API returned HTTP 400 Bad Request: INVALID_ARGUMENT"
+        ));
+        assert!(!GeminiProvider::should_retry_with_fallback(
+            "INVALID_ARGUMENT: bad schema"
+        ));
+        assert!(!GeminiProvider::should_retry_with_fallback(
+            "Gemini API returned HTTP 401 Unauthorized"
+        ));
+        assert!(!GeminiProvider::should_retry_with_fallback(
+            "Gemini API returned HTTP 403 Forbidden"
+        ));
+        assert!(GeminiProvider::should_retry_with_fallback(
+            "Gemini API returned HTTP 404 Not Found"
+        ));
+        assert!(GeminiProvider::should_retry_with_fallback(
+            "Gemini API returned HTTP 429 Too Many Requests: RESOURCE_EXHAUSTED"
+        ));
+        assert!(GeminiProvider::should_retry_with_fallback(
+            "Gemini API returned HTTP 503 Service Unavailable: MODEL_CAPACITY_EXHAUSTED"
+        ));
+    }
+
+    #[test]
+    fn sse_line_cap_enforces_2_mib_limit() {
+        assert!(check_sse_line_cap(0, MAX_GEMINI_SSE_LINE_BYTES).is_ok());
+        assert!(check_sse_line_cap(1024, MAX_GEMINI_SSE_LINE_BYTES - 1024).is_ok());
+        let err = check_sse_line_cap(MAX_GEMINI_SSE_LINE_BYTES, 1).unwrap_err();
+        assert!(matches!(err, HgbError::Serialization(_)));
+        assert!(err.to_string().contains("2 MiB"));
+    }
+
+    #[test]
+    fn format_http_error_scrubs_secrets_and_truncates_to_1024_bytes() {
+        let fake_secret = "sk-ant-api03-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+        let long_body = format!("err={fake_secret} {}", "x".repeat(2048));
+        let err = format_http_error(reqwest::StatusCode::BAD_REQUEST, &long_body);
+        let msg = err.to_string();
+        assert!(msg.contains("HTTP 400"));
+        assert!(!msg.contains(fake_secret));
+        let (_, body) = msg.rsplit_once(": ").unwrap();
+        assert!(body.len() <= 1024);
     }
 
     #[test]

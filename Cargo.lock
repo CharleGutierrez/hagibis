@@ -1926,7 +1926,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hgb-autopoietic"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -1959,16 +1959,18 @@ dependencies = [
 
 [[package]]
 name = "hgb-cli"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bincode",
+ "blake3",
  "chrono",
  "clap",
  "clap_complete",
  "colored",
  "crossterm",
+ "ed25519-dalek",
  "hex",
  "hgb-autopoietic",
  "hgb-compiler",
@@ -1979,6 +1981,7 @@ dependencies = [
  "hgb-storage",
  "hgb-wasm-kernel",
  "hmac 0.12.1",
+ "libc",
  "notify",
  "ratatui",
  "regex",
@@ -1998,11 +2001,13 @@ dependencies = [
 
 [[package]]
 name = "hgb-compiler"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "blake3",
  "chrono",
+ "ed25519-dalek",
+ "hex",
  "hgb-core",
  "hgb-storage",
  "hgb-wasm-kernel",
@@ -2013,6 +2018,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "syn 2.0.119",
  "tempfile",
  "thiserror 2.0.20",
@@ -2025,7 +2031,7 @@ dependencies = [
 
 [[package]]
 name = "hgb-core"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2059,6 +2065,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "syn 2.0.119",
  "tempfile",
  "thiserror 2.0.20",
@@ -2075,7 +2082,7 @@ dependencies = [
 
 [[package]]
 name = "hgb-daemon"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2123,7 +2130,7 @@ dependencies = [
 
 [[package]]
 name = "hgb-mesh"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2156,7 +2163,7 @@ dependencies = [
 
 [[package]]
 name = "hgb-nextgen"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "arboard",
  "async-trait",
@@ -2168,6 +2175,7 @@ dependencies = [
  "colored",
  "cpal",
  "crossterm",
+ "ed25519-dalek",
  "flate2",
  "futures-util",
  "hex",
@@ -2187,6 +2195,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "syn 2.0.119",
  "tempfile",
  "thiserror 2.0.20",
@@ -2200,7 +2209,7 @@ dependencies = [
 
 [[package]]
 name = "hgb-npu-router"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2226,7 +2235,7 @@ dependencies = [
 
 [[package]]
 name = "hgb-office-bridge"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "axum",
  "blake3",
@@ -2250,7 +2259,7 @@ dependencies = [
 
 [[package]]
 name = "hgb-storage"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -2278,7 +2287,7 @@ dependencies = [
 
 [[package]]
 name = "hgb-wasm-kernel"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "blake3",

@@ -188,9 +188,12 @@ pub use genetic_patch_mutator::{
 // Strategic Upgrade 5: Autonomous "Self-Healing" Vibe Loops (Masterclass Chapter 8)
 pub mod self_healing_vibe_loop;
 pub use self_healing_vibe_loop::{
-    DiagnosticKind, FailureDiagnostic, HealCandidate, HealIterationAttempt, PatchSource,
-    SandboxMode, SelfHealingVibeConfig, SelfHealingVibeLoopReport, SelfHealingVibeRunner,
-    TestRunResult, VerifiedPatchReceipt, VibeLoopRecord, VibeLoopStats,
+    build_simple_unified_diff, canonical_tx_file_key, compute_topological_file_order,
+    compute_weakest_verification_level, run_multifile_transactional_repair_gate, DiagnosticKind,
+    FailureDiagnostic, HealCandidate, HealIterationAttempt, MultiFileTransactionConfig,
+    MultiFileTransactionOutcome, PatchSource, SandboxMode, SelfHealingVibeConfig,
+    SelfHealingVibeLoopReport, SelfHealingVibeRunner, TestRunResult, TransactionalFileTarget,
+    VerifiedPatchReceipt, VibeLoopRecord, VibeLoopStats,
 };
 
 // Recommendation 4: Interactive "Vibe Cockpit" & TUI Dashboard

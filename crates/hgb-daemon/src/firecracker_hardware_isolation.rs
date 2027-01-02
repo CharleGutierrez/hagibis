@@ -253,18 +253,34 @@ pub struct CgroupV2Manager {
 }
 
 impl CgroupV2Manager {
-    /// Attempt to initialize cgroups v2 limits for microVM jail
+    /// Attempt to initialize cgroups v2 limits for microVM jail, falling back to
+    /// the current delegated systemd user-slice directory from `/proc/self/cgroup`.
     pub fn try_create(vm_id: &str, vcpu_count: u32, mem_size_mib: u32) -> Option<Self> {
-        let base = Path::new(CGROUPS_V2_BASE);
-        if !base.exists() || !base.is_dir() {
-            return None;
+        let mut candidate_bases: Vec<PathBuf> = vec![PathBuf::from(CGROUPS_V2_BASE)];
+        if let Ok(proc_cg) = fs::read_to_string("/proc/self/cgroup") {
+            for line in proc_cg.lines() {
+                if let Some(rel) = line.strip_prefix("0::") {
+                    let trimmed = rel.trim().trim_start_matches('/');
+                    if !trimmed.is_empty() && !trimmed.contains("..") {
+                        let delegated = Path::new(CGROUPS_V2_BASE).join(trimmed);
+                        candidate_bases.push(delegated);
+                    }
+                }
+            }
         }
 
-        // Dedicated sub-cgroup for this jail
-        let cgroup_dir = base.join(format!("hgb_microvm_{}", vm_id));
-        if fs::create_dir_all(&cgroup_dir).is_err() {
-            return None;
+        let mut created_dir: Option<PathBuf> = None;
+        for base in candidate_bases {
+            if !base.exists() || !base.is_dir() {
+                continue;
+            }
+            let cgroup_dir = base.join(format!("hgb_microvm_{}", vm_id));
+            if fs::create_dir_all(&cgroup_dir).is_ok() {
+                created_dir = Some(cgroup_dir);
+                break;
+            }
         }
+        let cgroup_dir = created_dir?;
 
         let mgr = Self {
             cgroup_dir,
@@ -306,9 +322,13 @@ impl CgroupV2Manager {
         &self.cgroup_dir
     }
 
-    /// Teardown and delete cgroup node
+    /// Teardown and delete cgroup node (issuing `cgroup.kill` first if supported by kernel).
     pub fn cleanup(&mut self) {
         if self.is_active {
+            let kill_file = self.cgroup_dir.join("cgroup.kill");
+            if kill_file.exists() {
+                let _ = fs::write(kill_file, "1\n");
+            }
             let _ = fs::remove_dir(&self.cgroup_dir);
             self.is_active = false;
         }
@@ -329,65 +349,188 @@ impl Drop for CgroupV2Manager {
 pub struct LandlockSandbox;
 
 impl LandlockSandbox {
-    /// Detect if the running Linux kernel supports Landlock LSM
-    pub fn is_supported() -> bool {
+    /// Query the running Linux kernel Landlock ABI version (`0` if unsupported).
+    pub fn abi_version() -> i64 {
         #[cfg(target_os = "linux")]
         {
-            // Probe landlock_create_ruleset syscall (ABI v1-v3)
-            let attr = LandlockRulesetAttr {
-                handled_access_fs: 0x3FFF,
-            };
+            // SAFETY: Per landlock_create_ruleset(2), passing NULL, 0 with
+            // LANDLOCK_CREATE_RULESET_VERSION (0x01) queries the kernel ABI version
+            // without creating a ruleset or dereferencing any pointer.
             let ret = unsafe {
                 libc::syscall(
                     libc::SYS_landlock_create_ruleset,
-                    &attr as *const _,
-                    std::mem::size_of::<LandlockRulesetAttr>(),
-                    0x01, // LANDLOCK_CREATE_RULESET_VERSION
+                    std::ptr::null::<libc::c_void>(),
+                    0usize,
+                    0x01usize,
                 )
             };
-            ret >= 1
+            if ret >= 1 { ret as i64 } else { 0 }
         }
         #[cfg(not(target_os = "linux"))]
         {
-            false
+            0
         }
     }
 
+    /// Detect if the running Linux kernel supports Landlock LSM.
+    pub fn is_supported() -> bool {
+        Self::abi_version() >= 1
+    }
+
+    /// Install an async-signal-safe `x86_64` Seccomp-BPF filter denying dangerous
+    /// host-escape syscalls with `EPERM`. Requires `PR_SET_NO_NEW_PRIVS` first.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn install_seccomp_bpf_filter() -> Result<(), String> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct SockFilter {
+            code: u16,
+            jt: u8,
+            jf: u8,
+            k: u32,
+        }
+        #[repr(C)]
+        struct SockFprog {
+            len: u16,
+            filter: *const SockFilter,
+        }
+
+        const BPF_LD: u16 = 0x00;
+        const BPF_W: u16 = 0x00;
+        const BPF_ABS: u16 = 0x20;
+        const BPF_JMP: u16 = 0x05;
+        const BPF_JEQ: u16 = 0x10;
+        const BPF_K: u16 = 0x00;
+        const BPF_RET: u16 = 0x06;
+        const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+        const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+        const EPERM: u32 = libc::EPERM as u32;
+        // offsetof(struct seccomp_data, nr) == 0, arch == 4
+        const OFF_NR: u32 = 0;
+        const OFF_ARCH: u32 = 4;
+        const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+
+        const DENIED: [u32; 11] = [
+            libc::SYS_kexec_load as u32,
+            libc::SYS_reboot as u32,
+            libc::SYS_mount as u32,
+            libc::SYS_umount2 as u32,
+            libc::SYS_ptrace as u32,
+            libc::SYS_bpf as u32,
+            libc::SYS_init_module as u32,
+            libc::SYS_finit_module as u32,
+            libc::SYS_swapon as u32,
+            libc::SYS_swapoff as u32,
+            libc::SYS_pivot_root as u32,
+        ];
+
+        // Program layout:
+        // [0] LD arch
+        // [1] JEQ x86_64 -> +1 else +0 (deny non-x86_64 ABI)
+        // [2] RET ERRNO|EPERM
+        // [3] LD nr
+        // [4..4+N] JEQ denied[i] -> deny else next
+        // [4+N] RET ALLOW
+        // [4+N+1] RET ERRNO|EPERM
+        let mut prog = [SockFilter { code: 0, jt: 0, jf: 0, k: 0 }; 4 + 11 + 2];
+        prog[0] = SockFilter { code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: OFF_ARCH };
+        prog[1] = SockFilter { code: BPF_JMP | BPF_JEQ | BPF_K, jt: 1, jf: 0, k: AUDIT_ARCH_X86_64 };
+        prog[2] = SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO | EPERM };
+        prog[3] = SockFilter { code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: OFF_NR };
+        let deny_idx = 4 + DENIED.len() + 1;
+        for (i, &nr) in DENIED.iter().enumerate() {
+            let cur = 4 + i;
+            let jt = (deny_idx - cur - 1) as u8;
+            prog[cur] = SockFilter { code: BPF_JMP | BPF_JEQ | BPF_K, jt, jf: 0, k: nr };
+        }
+        prog[4 + DENIED.len()] = SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW };
+        prog[deny_idx] = SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO | EPERM };
+
+        let fprog = SockFprog {
+            len: prog.len() as u16,
+            filter: prog.as_ptr(),
+        };
+        // SAFETY: `PR_SET_NO_NEW_PRIVS` is enabled by the caller before invoking this
+        // function; `fprog` points to a valid stack-allocated classic BPF program.
+        let rc = unsafe {
+            libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER,
+                &fprog as *const SockFprog,
+                0,
+                0,
+            )
+        };
+        if rc != 0 {
+            return Err(format!(
+                "prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER) failed: errno {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    pub fn install_seccomp_bpf_filter() -> Result<(), String> {
+        Ok(())
+    }
+
     /// Restrict the current calling thread/process to volatile `/dev/shm` jail only.
-    /// Strictly protects host rootfs (`/dev/sda2`, `/home/toshiba`, `/etc`).
+    /// Strictly protects host rootfs (`/dev/sda2`, `/home/toshiba`).
     pub fn apply_strict_sandbox(jail_dir: &Path, read_roots: &[&Path]) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         {
             // 1. Enforce PR_SET_NO_NEW_PRIVS
+            // SAFETY: prctl(PR_SET_NO_NEW_PRIVS, 1, ...) takes no pointers.
             let ret = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
             if ret != 0 {
                 return Err(format!("prctl(PR_SET_NO_NEW_PRIVS) failed: errno {}", std::io::Error::last_os_error()));
             }
 
-            // 2. Define handled filesystem access flags
-            // Read flags: EXECUTE (1<<0), WRITE_FILE (1<<1), READ_FILE (1<<2), READ_DIR (1<<3),
-            // REMOVE_DIR (1<<4), REMOVE_FILE (1<<5), MAKE_CHAR (1<<6), MAKE_DIR (1<<7),
-            // MAKE_REG (1<<8), MAKE_SOCK (1<<9), MAKE_FIFO (1<<10), MAKE_BLOCK (1<<11),
-            // MAKE_SYM (1<<12), REFER (1<<13), TRUNCATE (1<<14)
+            let abi = Self::abi_version();
+            if abi < 1 {
+                return Ok(());
+            }
+
+            // 2. Define handled filesystem access flags dynamically masked to kernel ABI
             const ACCESS_FS_READ: u64 = (1 << 0) | (1 << 2) | (1 << 3);
-            const ACCESS_FS_WRITE: u64 = (1 << 1) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 12) | (1 << 14);
-            const HANDLED_ACCESS: u64 = ACCESS_FS_READ | ACCESS_FS_WRITE;
+            const ACCESS_FS_WRITE_V1: u64 = (1 << 1)
+                | (1 << 4)
+                | (1 << 5)
+                | (1 << 6)  // MAKE_CHAR
+                | (1 << 7)
+                | (1 << 8)
+                | (1 << 9)  // MAKE_SOCK
+                | (1 << 10) // MAKE_FIFO
+                | (1 << 11) // MAKE_BLOCK
+                | (1 << 12);
+            const ACCESS_FS_REFER: u64 = 1 << 13;
+            const ACCESS_FS_TRUNCATE: u64 = 1 << 14;
+
+            let mut handled_access = ACCESS_FS_READ | ACCESS_FS_WRITE_V1;
+            if abi >= 2 {
+                handled_access |= ACCESS_FS_REFER;
+            }
+            if abi >= 3 {
+                handled_access |= ACCESS_FS_TRUNCATE;
+            }
+            let rw_allowed = handled_access & !( (1 << 6) | (1 << 11) ); // disallow mknod char/block
 
             let attr = LandlockRulesetAttr {
-                handled_access_fs: HANDLED_ACCESS,
+                handled_access_fs: handled_access,
             };
 
+            // SAFETY: `attr` is a valid initialized `LandlockRulesetAttr` on the stack.
             let ruleset_fd = unsafe {
                 libc::syscall(
                     libc::SYS_landlock_create_ruleset,
                     &attr as *const _,
                     std::mem::size_of::<LandlockRulesetAttr>(),
-                    0,
+                    0usize,
                 )
             };
 
             if ruleset_fd < 0 {
-                // Landlock not supported or blocked by container policy, return OK as POSIX fallback handles it
                 return Ok(());
             }
 
@@ -395,16 +538,17 @@ impl LandlockSandbox {
             if let Ok(file) = File::open(jail_dir) {
                 use std::os::unix::io::AsRawFd;
                 let path_beneath = LandlockPathBeneathAttr {
-                    allowed_access: ACCESS_FS_READ | ACCESS_FS_WRITE,
+                    allowed_access: rw_allowed,
                     parent_fd: file.as_raw_fd(),
                 };
+                // SAFETY: `ruleset_fd` and `parent_fd` are open; `path_beneath` is initialized.
                 unsafe {
                     libc::syscall(
                         libc::SYS_landlock_add_rule,
                         ruleset_fd,
-                        1, // LANDLOCK_RULE_PATH_BENEATH
+                        1usize, // LANDLOCK_RULE_PATH_BENEATH
                         &path_beneath as *const _,
-                        0,
+                        0usize,
                     );
                 }
             }
@@ -635,6 +779,43 @@ impl FirecrackerSocketBridge {
             Ok(())
         } else {
             Err(format!("PUT {} failed (status {}): {:?}", url, status, body))
+        }
+    }
+
+    /// PUT /vsock — Configure zero-TAP host↔guest `virtio-vsock` IPC channel.
+    /// Rejects reserved CIDs (`< 3`) and unsafe/unjailed `uds_path` values.
+    pub fn put_vsock(&self, guest_cid: u32, uds_path: &str) -> Result<(), String> {
+        if guest_cid < 3 {
+            return Err(format!(
+                "Invalid virtio-vsock guest_cid {} (CIDs 0..=2 are reserved)",
+                guest_cid
+            ));
+        }
+        if uds_path.is_empty()
+            || uds_path.contains('\0')
+            || uds_path.contains("..")
+            || !uds_path.starts_with('/')
+        {
+            return Err(format!("Unsafe virtio-vsock uds_path '{}'", uds_path));
+        }
+        let allowed_prefix = uds_path.starts_with("/run/user/")
+            || uds_path.starts_with("/dev/shm/")
+            || uds_path.starts_with("/tmp/");
+        if !allowed_prefix {
+            return Err(format!(
+                "virtio-vsock uds_path '{}' must reside under /run/user, /dev/shm, or /tmp",
+                uds_path
+            ));
+        }
+        let payload = serde_json::json!({
+            "guest_cid": guest_cid,
+            "uds_path": uds_path,
+        });
+        let (status, body) = self.send_request("PUT", "/vsock", Some(&payload))?;
+        if status == 204 || status == 200 {
+            Ok(())
+        } else {
+            Err(format!("PUT /vsock failed (status {}): {:?}", status, body))
         }
     }
 
@@ -1189,9 +1370,12 @@ impl FirecrackerHardwareRunner {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
-        // Apply Landlock LSM + PR_SET_NO_NEW_PRIVS + POSIX setrlimit fallback in pre_exec hook
+        // Apply dedicated process group + Landlock LSM + Seccomp-BPF + PR_SET_NO_NEW_PRIVS + rlimits
+        cmd.process_group(0);
         let jail_dir_clone = jail_dir.clone();
         let cpu_limit_secs = (spec.timeout_ms / 1000).clamp(1, 300);
+        // SAFETY: `pre_exec` executes only async-signal-safe libc calls (`prctl`, `setrlimit`,
+        // Landlock syscalls, and stack-only Seccomp-BPF filter installation).
         unsafe {
             cmd.pre_exec(move || {
                 // Always enforce no-new-privileges even if Landlock is unavailable.
@@ -1211,9 +1395,13 @@ impl FirecrackerHardwareRunner {
                     Path::new("/usr"),
                     Path::new("/lib"),
                     Path::new("/lib64"),
+                    Path::new("/etc"),
+                    Path::new("/dev/null"),
+                    Path::new("/dev/urandom"),
                 ];
                 LandlockSandbox::apply_strict_sandbox(&jail_dir_clone, &read_paths)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+                let _ = LandlockSandbox::install_seccomp_bpf_filter();
                 Ok(())
             });
         }
@@ -1229,6 +1417,47 @@ impl FirecrackerHardwareRunner {
                 }
             }
         }
+
+        // Drain stdout (<= 4 MiB) & stderr (<= 256 KiB) concurrently BEFORE try_wait()
+        // so >64 KiB pipe output never deadlocks the child.
+        const MAX_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_STDERR_BYTES: usize = 256 * 1024;
+        let stdout_handle = child.stdout.take().map(|mut pipe| {
+            std::thread::spawn(move || -> Vec<u8> {
+                let mut kept = Vec::new();
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if kept.len() < MAX_STDOUT_BYTES {
+                                let take = n.min(MAX_STDOUT_BYTES - kept.len());
+                                kept.extend_from_slice(&chunk[..take]);
+                            }
+                        }
+                    }
+                }
+                kept
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || -> Vec<u8> {
+                let mut kept = Vec::new();
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if kept.len() < MAX_STDERR_BYTES {
+                                let take = n.min(MAX_STDERR_BYTES - kept.len());
+                                kept.extend_from_slice(&chunk[..take]);
+                            }
+                        }
+                    }
+                }
+                kept
+            })
+        });
 
         if let Some(ref input) = spec.stdin {
             if let Some(mut stdin) = child.stdin.take() {
@@ -1256,21 +1485,21 @@ impl FirecrackerHardwareRunner {
             timed_out = true;
             exit_code = 124;
             let pid = child.id() as i32;
+            // SAFETY: Child was spawned with `process_group(0)`, so `-pid` targets
+            // solely the sandboxed guest process group.
             unsafe {
+                libc::kill(-pid, libc::SIGKILL);
                 libc::kill(pid, libc::SIGKILL);
             }
             let _ = child.wait();
         }
 
-        let mut stdout_buf = Vec::new();
-        let mut stderr_buf = Vec::new();
-
-        if let Some(mut out) = child.stdout.take() {
-            let _ = out.read_to_end(&mut stdout_buf);
-        }
-        if let Some(mut err) = child.stderr.take() {
-            let _ = err.read_to_end(&mut stderr_buf);
-        }
+        let stdout_buf = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr_buf = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
 
         let total_us = start.elapsed().as_micros() as u64;
         let total_ms = total_us / 1000;

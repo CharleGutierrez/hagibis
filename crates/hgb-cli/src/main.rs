@@ -291,7 +291,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let dispatch_res: Result<(), Box<dyn std::error::Error>> = match command {
         Commands::Classic | Commands::Chat => unreachable!(),
         Commands::Cockpit { .. } => unreachable!(),
-        Commands::Doctor { json, fix, dry_run } => {
+        Commands::Doctor { json, fix, dry_run, v3 } => {
+            if v3 {
+                return commands::v3_operator::handle_v3_doctor(json).await;
+            }
             let doctor = hgb_core::HgbDoctor::new();
             let diag = doctor.run_diagnostics().await;
             let capabilities = hgb_core::execution_mode::probe_host_capabilities();
@@ -2490,9 +2493,17 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         }
-        Commands::Verify { target, invariant, heal, contracts, sarif, json } => {
+        Commands::Verify { target, invariant, heal, contracts, pcc, trusted_pubkey, sarif, json } => {
+            if let Some(pcc_path) = pcc {
+                return commands::v3_operator::handle_verify_pcc(
+                    &pcc_path,
+                    trusted_pubkey.as_deref(),
+                    sarif.as_deref(),
+                    json,
+                );
+            }
             if !contracts && sarif.is_some() {
-                return Err("--sarif requires --contracts".into());
+                return Err("--sarif requires --contracts or --pcc".into());
             }
             if contracts {
                 return blood_verify::execute_verify_contracts(json, sarif);
@@ -8117,6 +8128,12 @@ async fn test_calc() { assert!(calculate(5)); }".to_string()
         }
         Commands::Plugin { action } => {
             v2_next_wave::execute_plugin_subcommand(action)
+        }
+        Commands::Opencode { action } => {
+            commands::v3_operator::execute_opencode_subcommand(action).await
+        }
+        Commands::V3 { action } => {
+            commands::v3_operator::execute_v3_subcommand(action).await
         }
         Commands::Ide { .. } => unreachable!(),
     };

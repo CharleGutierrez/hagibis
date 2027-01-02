@@ -906,6 +906,26 @@ impl FirecrackerSocketBridge {
 
     /// Configure virtio-vsock device via `PUT /vsock`
     pub fn put_vsock(&self, vsock_id: &str, guest_cid: u32, uds_path: &str) -> Result<()> {
+        if guest_cid < 3 {
+            return Err(HgbError::InvalidParameter(format!(
+                "Invalid virtio-vsock guest_cid {guest_cid}: CIDs 0..=2 are reserved"
+            )));
+        }
+        if uds_path.is_empty() || uds_path.contains('\0') || uds_path.contains("..") {
+            return Err(HgbError::Security(format!(
+                "Rejected unsafe vsock uds_path '{uds_path}': must be non-empty and free of NUL or '..'"
+            )));
+        }
+        let uds = Path::new(uds_path);
+        let in_allowed_root = uds.is_absolute()
+            && (uds.starts_with("/run/user")
+                || uds.starts_with("/dev/shm")
+                || uds.starts_with("/tmp"));
+        if !in_allowed_root {
+            return Err(HgbError::Security(format!(
+                "Rejected vsock uds_path '{uds_path}': must reside under /run/user, /dev/shm, or /tmp"
+            )));
+        }
         let payload = serde_json::json!({
             "vsock_id": vsock_id,
             "guest_cid": guest_cid,
@@ -1552,6 +1572,9 @@ impl FirecrackerMicrovmPipeline {
         }
 
         for (k, v) in &spec.env_vars {
+            if k.starts_with("LD_") || matches!(k.as_str(), "BASH_ENV" | "ENV" | "SHELLOPTS") {
+                continue;
+            }
             cmd.env(k, v);
         }
 
@@ -1593,6 +1616,37 @@ impl FirecrackerMicrovmPipeline {
             HgbError::Execution(format!("Failed to spawn sandboxed runner '{}': {}", runner, e))
         })?;
 
+        // Spawn concurrent bounded pipe readers BEFORE waiting/writing stdin so >64 KiB output cannot deadlock.
+        const MAX_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_STDERR_BYTES: usize = 256 * 1024;
+        fn drain_capped<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let remaining = cap.saturating_sub(out.len());
+                        if remaining > 0 {
+                            let take = n.min(remaining);
+                            out.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            out
+        }
+        let stdout_handle = child
+            .stdout
+            .take()
+            .map(|r| std::thread::spawn(move || drain_capped(r, MAX_STDOUT_BYTES)));
+        let stderr_handle = child
+            .stderr
+            .take()
+            .map(|r| std::thread::spawn(move || drain_capped(r, MAX_STDERR_BYTES)));
+
         // Deliver stdin if specified
         if let Some(ref input) = spec.stdin {
             if let Some(mut stdin) = child.stdin.take() {
@@ -1633,16 +1687,13 @@ impl FirecrackerMicrovmPipeline {
             let _ = child.wait();
         }
 
-        // Capture stdout / stderr
-        let mut stdout_buf = Vec::new();
-        let mut stderr_buf = Vec::new();
-
-        if let Some(mut out) = child.stdout.take() {
-            let _ = out.read_to_end(&mut stdout_buf);
-        }
-        if let Some(mut err) = child.stderr.take() {
-            let _ = err.read_to_end(&mut stderr_buf);
-        }
+        // Join concurrent stdout / stderr drain threads
+        let stdout_buf = stdout_handle
+            .map(|h| h.join().unwrap_or_default())
+            .unwrap_or_default();
+        let stderr_buf = stderr_handle
+            .map(|h| h.join().unwrap_or_default())
+            .unwrap_or_default();
 
         let stdout = String::from_utf8_lossy(&stdout_buf).to_string();
         let mut stderr = String::from_utf8_lossy(&stderr_buf).to_string();
@@ -1962,5 +2013,63 @@ fn main() {
         let report = pipeline.execute(&spec).expect("execute snapshot resume");
         assert!(report.success);
         assert!(report.stdout.contains("SNAPSHOT_RESUME_OK") || report.stdout.contains("snapshot state restored"));
+    }
+
+    #[test]
+    fn test_put_vsock_validation() {
+        let bridge = FirecrackerSocketBridge::new("/tmp/hgb_nonexistent_fc.sock");
+        // Reserved CIDs 0, 1, 2 must be rejected before touching socket.
+        for cid in 0..=2 {
+            assert!(bridge.put_vsock("vsock0", cid, "/tmp/valid.vsock").is_err());
+        }
+        // Traversal, NUL, and disallowed roots must be rejected.
+        assert!(bridge.put_vsock("vsock0", 3, "/tmp/../etc/passwd").is_err());
+        assert!(bridge.put_vsock("vsock0", 3, "/tmp/bad\0.vsock").is_err());
+        assert!(bridge.put_vsock("vsock0", 3, "/etc/evil.vsock").is_err());
+        assert!(bridge.put_vsock("vsock0", 3, "/tmpfoo/sneaky.vsock").is_err());
+        assert!(bridge.put_vsock("vsock0", 3, "relative/vsock.sock").is_err());
+        assert!(bridge.put_vsock("vsock0", 3, "").is_err());
+        // Allowed paths pass validation and fail only at UnixStream::connect (Execution error).
+        for ok_path in [
+            "/tmp/hgb_test.vsock",
+            "/dev/shm/hgb_test.vsock",
+            "/run/user/1000/hgb_test.vsock",
+        ] {
+            let err = bridge.put_vsock("vsock0", 3, ok_path).unwrap_err();
+            assert!(
+                matches!(err, HgbError::Execution(_)),
+                "expected socket connect error for '{ok_path}', got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_landlock_env_scrub_and_large_pipe_drain() {
+        let mut pipeline = FirecrackerMicrovmPipeline::default();
+        pipeline.set_force_fallback(true);
+        // Emit > 128 KiB to stdout and > 64 KiB to stderr while checking dangerous env vars are stripped.
+        let spec = CodeExecutionSpec::python(
+            r#"import os, sys
+for k in ("LD_PRELOAD", "LD_LIBRARY_PATH", "BASH_ENV", "ENV", "SHELLOPTS"):
+    assert k not in os.environ, f"env var leaked: {k}"
+assert os.environ.get("HGB_SAFE_VAR") == "ok"
+sys.stdout.write("A" * 131072)
+sys.stderr.write("B" * 80000)
+"#,
+        )
+        .with_env("LD_PRELOAD", "/tmp/evil.so")
+        .with_env("LD_LIBRARY_PATH", "/tmp/evil")
+        .with_env("BASH_ENV", "/tmp/evil.sh")
+        .with_env("ENV", "/tmp/evil.sh")
+        .with_env("SHELLOPTS", "xtrace")
+        .with_env("HGB_SAFE_VAR", "ok")
+        .with_timeout_ms(5000)
+        .with_isolation(IsolationBackend::LandlockRamCow);
+
+        let report = pipeline.execute(&spec).expect("execute large pipe output");
+        assert!(report.success, "stderr: {}", report.stderr);
+        assert_eq!(report.stdout.len(), 131072);
+        assert_eq!(report.stderr.len(), 80000);
+        assert!(!report.timed_out);
     }
 }

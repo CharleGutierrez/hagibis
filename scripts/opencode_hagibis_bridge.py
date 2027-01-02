@@ -635,8 +635,75 @@ def _run_extreme_tests() -> int:
     bad_gen[0] = AuditEntry(e0.seq, e0.timestamp_ms, e0.action_id, e0.decision, e0.reason, "1" * 64, e0.entry_hash)
     assert not verify_audit_chain(bad_gen, prev, hash_fn=test_hash)           # wrong genesis
 
-    print("opencode_hagibis_bridge.py extreme-test OK (5/5 stress suites passed)")
+    # 6. Canonical v3 Ed25519 envelope preimage sensitivity across all protected fields
+    sample_env = {
+        "schemaVersion": "hgb.opencode.v1",
+        "idempotencyKey": "idem-canon-1",
+        "sessionId": "sess-1",
+        "turnId": "turn-1",
+        "workspace": {"root": "/tmp/ws", "projectId": "0123456789abcdef"},
+        "target": "wasm_wit",
+        "entrypoint": "run",
+        "artifacts": [
+            {
+                "relativePath": "main.wat",
+                "blake3Hex": "a" * 64,
+                "contentUtf8": "(module)",
+                "wasmBase64": None,
+            }
+        ],
+        "capabilities": {"allowedEffects": ["Pure"]},
+        "limits": {"maxFuel": 5_000_000},
+        "autoRepair": {"enabled": True, "maxAttempts": 3},
+    }
+    base_msg = canonical_opencode_envelope_message(sample_env)
+    assert base_msg.startswith(b"hgb-opencode-envelope-v3|")
+    for field, mutated in (
+        ("entrypoint", "evil_entry"),
+        ("limits", {"maxFuel": 5_000_001}),
+        ("capabilities", {"allowedEffects": ["FS"]}),
+        ("autoRepair", {"enabled": True, "maxAttempts": 99}),
+    ):
+        alt = dict(sample_env)
+        alt[field] = mutated
+        assert canonical_opencode_envelope_message(alt) != base_msg, f"Unbound field {field}"
+
+    print("opencode_hagibis_bridge.py extreme-test OK (6/6 stress suites passed)")
     return 0
+
+
+def canonical_opencode_envelope_message(payload: dict[str, Any]) -> bytes:
+    """Mirror Rust `canonical_opencode_envelope_message` for full payload Ed25519 signing."""
+    def _lp(b: bytes) -> bytes:
+        return len(b).to_bytes(8, "little") + b
+
+    def _opt_lp(s: Optional[str]) -> bytes:
+        if s is None:
+            return b"\x00"
+        return b"\x01" + _lp(s.encode("utf-8"))
+
+    ws = payload.get("workspace") or {}
+    parts = [
+        b"hgb-opencode-envelope-v3|",
+        _lp(str(payload.get("schemaVersion", "")).encode("utf-8")),
+        _lp(str(payload.get("idempotencyKey", "")).encode("utf-8")),
+        _lp(str(payload.get("sessionId", "")).encode("utf-8")),
+        _lp(str(payload.get("turnId", "")).encode("utf-8")),
+        _lp(str(ws.get("root", "")).encode("utf-8")),
+        _lp(str(ws.get("projectId", "")).encode("utf-8")),
+        _lp(json.dumps(payload.get("target"), separators=(",", ":")).encode("utf-8")),
+        _lp(str(payload.get("entrypoint", "")).encode("utf-8")),
+    ]
+    artifacts = payload.get("artifacts") or []
+    parts.append(len(artifacts).to_bytes(8, "little"))
+    for a in artifacts:
+        parts.append(_lp(str(a.get("relativePath", "")).encode("utf-8")))
+        parts.append(_lp(str(a.get("blake3Hex", "")).encode("utf-8")))
+        parts.append(_opt_lp(a.get("contentUtf8")))
+        parts.append(_opt_lp(a.get("wasmBase64")))
+    for key in ("capabilities", "limits", "autoRepair"):
+        parts.append(_lp(json.dumps(payload.get(key), separators=(",", ":")).encode("utf-8")))
+    return b"".join(parts)
 
 
 def main() -> int:

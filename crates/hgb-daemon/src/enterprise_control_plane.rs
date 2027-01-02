@@ -13,7 +13,6 @@
 //! 3. **eBPF / AF_XDP Mesh & Mojo Neural Compaction Telemetry** (`/api/v1/mesh/*`, `/api/v1/mojo/*`)
 
 use std::collections::{HashMap, VecDeque};
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
@@ -1947,14 +1946,18 @@ pub fn create_enterprise_control_plane_router(enterprise: Arc<EnterpriseControlP
         .route("/api/v1/pgo-bolt/trigger", post(handle_pgo_bolt_trigger))
         .route("/api/v1/cockpit/snapshot", get(handle_cockpit_snapshot))
         .route("/api/v1/cockpit/control", post(handle_cockpit_control_bridge))
-        .route("/api/v1/security/status", get(handle_security_status))
-        .route("/api/v1/security/evaluate-anomaly", post(handle_security_evaluate_anomaly))
-        .route("/api/v1/security/audit", post(handle_security_appsec_audit))
-        .route("/api/v1/security/operator-unlock", post(handle_security_operator_unlock))
-        .route("/api/v1/alerts", post(handle_security_external_alert))
-        .route("/api/v1/ebpf/status", get(handle_ebpf_status))
-        .route("/api/v1/ebpf/policy", post(handle_ebpf_policy_update))
         .route("/api/v1/hardware/complete", get(handle_hardware_complete_status))
+        .merge(
+            Router::new()
+                .route("/api/v1/security/status", get(handle_security_status))
+                .route("/api/v1/security/evaluate-anomaly", post(handle_security_evaluate_anomaly))
+                .route("/api/v1/security/audit", post(handle_security_appsec_audit))
+                .route("/api/v1/security/operator-unlock", post(handle_security_operator_unlock))
+                .route("/api/v1/alerts", post(handle_security_external_alert))
+                .route("/api/v1/ebpf/status", get(handle_ebpf_status))
+                .route("/api/v1/ebpf/policy", post(handle_ebpf_policy_update))
+                .route_layer(axum::middleware::from_fn(require_enterprise_security_auth)),
+        )
         .with_state(enterprise)
         .merge(Arc::clone(&enterprise_for_routes.telemetry_hub).pwa_cockpit_wasm_base_routes())
         .merge(crate::cockpit_wasm_host::create_cockpit_wasm_router(
@@ -1966,6 +1969,33 @@ pub fn create_enterprise_control_plane_router(enterprise: Arc<EnterpriseControlP
         .merge(crate::unified_cognitive_substrate::unified_cognitive_routes(
             Arc::clone(&enterprise_for_routes),
         ))
+        .layer(axum::middleware::from_fn(enforce_enterprise_loopback))
+}
+
+async fn enforce_enterprise_loopback(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> std::result::Result<axum::response::Response, StatusCode> {
+    crate::control_plane_auth::enforce_loopback_headers(req.headers())?;
+    Ok(next.run(req).await)
+}
+
+async fn require_enterprise_security_auth(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> std::result::Result<axum::response::Response, StatusCode> {
+    crate::control_plane_auth::enforce_loopback_headers(req.headers())?;
+    let expected = crate::mcp_sse_server::get_or_create_auth_token()
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let provided = crate::control_plane_auth::extract_bearer_or_ws_token(
+        req.headers(),
+        req.uri().query(),
+    )
+    .ok_or(StatusCode::UNAUTHORIZED)?;
+    if !crate::control_plane_auth::constant_time_token_eq(&provided, &expected) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(next.run(req).await)
 }
 
 /// Spawns a dedicated standalone HTTP server for the Enterprise Control Plane.

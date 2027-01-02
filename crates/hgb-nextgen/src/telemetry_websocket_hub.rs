@@ -2023,7 +2023,16 @@ impl TelemetryWebSocketHub {
                 .or(query_token);
 
             let authorized = match token_opt {
-                Some(ref expected) => provided == Some(expected.as_str()),
+                Some(ref expected) => match provided {
+                    Some(p) if !p.is_empty() && !expected.is_empty() => {
+                        use sha2::{Digest, Sha256};
+                        use subtle::ConstantTimeEq;
+                        let pd = Sha256::digest(p.as_bytes());
+                        let ed = Sha256::digest(expected.as_bytes());
+                        bool::from(pd.as_slice().ct_eq(ed.as_slice()))
+                    }
+                    _ => false,
+                },
                 None => false,
             };
 

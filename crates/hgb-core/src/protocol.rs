@@ -1699,6 +1699,20 @@ pub enum HgbRequest {
     HardwareCompleteTelemetry,
     /// Inspect `/proc/self/maps` for stale deleted Mojo shared libraries
     DeletedMojoMapsCheck,
+    // --- Hagibis v3.0 Streaming & Cancellation Protocol ---
+    /// Stream LLM tokens/thoughts/output chunks over UDS with explicit request ID
+    StreamPromptV3 {
+        request_id: String,
+        prompt: String,
+        model: Option<String>,
+        provider: Option<String>,
+        thinking_budget: Option<i32>,
+    },
+    /// Cancel an in-flight daemon request by ID
+    CancelRequestV3 {
+        target_request_id: String,
+        reason: Option<String>,
+    },
 }
 
 impl HgbRequest {
@@ -2469,6 +2483,38 @@ pub enum HgbResponse {
         pid: u32,
         deleted_mappings: Vec<String>,
     },
+    // --- Hagibis v3.0 Streaming & Cancellation Protocol ---
+    /// Individual multiplexed stream frame for an active `StreamPromptV3` request
+    StreamChunkV3 {
+        request_id: String,
+        seq: u64,
+        channel: StreamChannelV3,
+        payload: String,
+    },
+    /// Terminal frame concluding a `StreamPromptV3` stream
+    StreamEndV3 {
+        request_id: String,
+        tokens_used: usize,
+        duration_ms: u64,
+        cancelled: bool,
+        audit_head_blake3: Option<String>,
+    },
+    /// Acknowledgement for `CancelRequestV3`
+    CancelAckV3 {
+        target_request_id: String,
+        cancelled: bool,
+        elapsed_us: u64,
+    },
+}
+
+/// Logical channel multiplexing streaming v3 responses over UDS
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamChannelV3 {
+    Token,
+    Thought,
+    Stdout,
+    Stderr,
+    Telemetry,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

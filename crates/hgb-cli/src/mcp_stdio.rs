@@ -30,7 +30,7 @@ fn resolve_daemon_mcp_endpoint() -> Option<(String, String, String)> {
                 .ok()
                 .map(|b| format!("{}/mcp", b.trim_end_matches('/')))
         })
-        .unwrap_or_else(|| "http://127.0.0.1:8085/mcp".to_string());
+        .unwrap_or_else(|| "http://127.0.0.1:8083/mcp".to_string());
 
     let stripped = raw_url
         .strip_prefix("http://")
@@ -56,10 +56,16 @@ async fn try_forward_http_mcp(
             .map_err(|_| "connect timeout".to_string())?;
     let mut stream = connect_res.map_err(|e| e.to_string())?;
 
+    let auth_header = hgb_daemon::mcp_sse_server::get_or_create_auth_token()
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| format!("Authorization: Bearer {}\r\n", t.trim()))
+        .unwrap_or_default();
     let req = format!(
-        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST {} HTTP/1.1\r\nHost: {}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         path,
         host_port,
+        auth_header,
         payload.len(),
         payload
     );

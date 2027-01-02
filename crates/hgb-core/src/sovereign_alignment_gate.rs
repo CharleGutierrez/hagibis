@@ -22,6 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 
 use crate::error::{HgbError, Result};
 use crate::path_jail::PathJail;
@@ -201,11 +202,14 @@ struct GateInner {
     compute_used_ms: u64,
     seen_nonces_set: HashSet<String>,
     seen_nonces_queue: VecDeque<String>,
+    head_anchor_prev_hash: String,
+    head_anchor_seq: u64,
     audit_log: Vec<AlignmentAuditEntry>,
 }
 
 const MAX_REPLAY_NONCES: usize = 4096;
 const MAX_AUDIT_LOG_ENTRIES: usize = 2048;
+const GENESIS_PREV_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Non-bypassable cryptographic alignment & capability gate.
 pub struct SovereignAlignmentGate {
@@ -232,6 +236,8 @@ impl SovereignAlignmentGate {
                 compute_used_ms: 0,
                 seen_nonces_set: HashSet::new(),
                 seen_nonces_queue: VecDeque::new(),
+                head_anchor_prev_hash: "0".repeat(64),
+                head_anchor_seq: 1,
                 audit_log: Vec::new(),
             }),
         }
@@ -398,15 +404,21 @@ impl SovereignAlignmentGate {
 
     fn append_audit_locked(g: &mut GateInner, action_id: &str, decision: &str, reason: &str) {
         if g.audit_log.len() >= MAX_AUDIT_LOG_ENTRIES {
-            // Preserve chain continuity by dropping oldest entry while keeping next prev_hash linked.
-            g.audit_log.remove(0);
+            // Preserve chain continuity by advancing the wraparound head anchor to the evicted entry.
+            let evicted = g.audit_log.remove(0);
+            g.head_anchor_prev_hash = evicted.entry_hash;
+            g.head_anchor_seq = evicted.seq.saturating_add(1);
         }
         let prev_hash = g
             .audit_log
             .last()
             .map(|e| e.entry_hash.clone())
-            .unwrap_or_else(|| "0".repeat(64));
-        let seq = g.audit_log.last().map(|e| e.seq + 1).unwrap_or(1);
+            .unwrap_or_else(|| g.head_anchor_prev_hash.clone());
+        let seq = g
+            .audit_log
+            .last()
+            .map(|e| e.seq + 1)
+            .unwrap_or(g.head_anchor_seq);
         let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         let entry_hash = AlignmentAuditEntry::compute_hash(seq, ts, action_id, decision, reason, &prev_hash);
         g.audit_log.push(AlignmentAuditEntry {
@@ -420,9 +432,20 @@ impl SovereignAlignmentGate {
         });
     }
 
+    pub fn head_anchor_prev_hash(&self) -> String {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.head_anchor_prev_hash.clone()
+    }
+
     pub fn verify_audit_chain(&self) -> bool {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        verify_entries_chain(&g.audit_log)
+        if let Some(first) = g.audit_log.first() {
+            if first.seq != g.head_anchor_seq {
+                return false;
+            }
+            return verify_entries_chain_from_anchor(&g.audit_log, &g.head_anchor_prev_hash);
+        }
+        true
     }
 
     pub fn status_snapshot(&self, max_recent: usize) -> AlignmentStatusSnapshot {
@@ -432,6 +455,14 @@ impl SovereignAlignmentGate {
             .last()
             .map(|e| e.entry_hash.clone())
             .unwrap_or_else(|| "0".repeat(64));
+        let chain_valid = g
+            .audit_log
+            .first()
+            .map(|first| {
+                first.seq == g.head_anchor_seq
+                    && verify_entries_chain_from_anchor(&g.audit_log, &g.head_anchor_prev_hash)
+            })
+            .unwrap_or(true);
         let start = g.audit_log.len().saturating_sub(max_recent.max(1));
         AlignmentStatusSnapshot {
             kill_switch_engaged: self.kill_switch.load(Ordering::SeqCst),
@@ -440,7 +471,7 @@ impl SovereignAlignmentGate {
             compute_used_ms: g.compute_used_ms,
             max_compute_ms: self.budget.max_compute_ms,
             audit_entries: g.audit_log.len(),
-            chain_valid: verify_entries_chain(&g.audit_log),
+            chain_valid,
             latest_audit_hash: latest,
             recent_entries: g.audit_log[start..].to_vec(),
         }
@@ -448,6 +479,12 @@ impl SovereignAlignmentGate {
 }
 
 pub fn verify_entries_chain(entries: &[AlignmentAuditEntry]) -> bool {
+    let Some(first) = entries.first() else {
+        return true;
+    };
+    if first.seq == 1 && !bool::from(first.prev_hash.as_bytes().ct_eq(GENESIS_PREV_HASH.as_bytes())) {
+        return false;
+    }
     for (i, e) in entries.iter().enumerate() {
         let expected = AlignmentAuditEntry::compute_hash(
             e.seq,
@@ -457,14 +494,38 @@ pub fn verify_entries_chain(entries: &[AlignmentAuditEntry]) -> bool {
             &e.reason,
             &e.prev_hash,
         );
-        if e.entry_hash != expected {
+        if !bool::from(e.entry_hash.as_bytes().ct_eq(expected.as_bytes())) {
             return false;
         }
-        if i > 0 && e.prev_hash != entries[i - 1].entry_hash {
-            return false;
+        if i > 0 {
+            if entries[i - 1].seq.checked_add(1) != Some(e.seq) {
+                return false;
+            }
+            if !bool::from(e.prev_hash.as_bytes().ct_eq(entries[i - 1].entry_hash.as_bytes())) {
+                return false;
+            }
         }
     }
     true
+}
+
+/// Verifies an audit chain segment against an expected predecessor BLAKE3 anchor in constant time.
+pub fn verify_entries_chain_from_anchor(
+    entries: &[AlignmentAuditEntry],
+    expected_anchor_prev_hash: &str,
+) -> bool {
+    let Some(first) = entries.first() else {
+        return true;
+    };
+    if !bool::from(
+        first
+            .prev_hash
+            .as_bytes()
+            .ct_eq(expected_anchor_prev_hash.as_bytes()),
+    ) {
+        return false;
+    }
+    verify_entries_chain(entries)
 }
 
 /// Model-agnostic capability advertisement for future AGI-class foundation models.
@@ -629,6 +690,45 @@ mod tests {
         assert!(verify_entries_chain(&entries));
         entries[0].decision = "TAMPERED".into();
         assert!(!verify_entries_chain(&entries));
+    }
+
+    #[test]
+    fn test_audit_chain_wraparound_anchor_and_truncation() {
+        let key = test_key(5);
+        let gate = base_gate(hex::encode(key.verifying_key().to_bytes()));
+        let total = MAX_AUDIT_LOG_ENTRIES + 100;
+        for i in 0..total {
+            gate.record_governance_event(&format!("ev_{i}"), "NOTE", "wraparound test");
+        }
+        let anchor = gate.head_anchor_prev_hash();
+        assert_ne!(anchor, GENESIS_PREV_HASH);
+        assert!(gate.verify_audit_chain());
+
+        let snap = gate.status_snapshot(MAX_AUDIT_LOG_ENTRIES);
+        assert_eq!(snap.audit_entries, MAX_AUDIT_LOG_ENTRIES);
+        assert!(snap.chain_valid);
+        let entries = snap.recent_entries;
+        assert_eq!(entries[0].seq, 101);
+        assert!(verify_entries_chain(&entries));
+        assert!(verify_entries_chain_from_anchor(&entries, &anchor));
+
+        // Wrong anchor rejected
+        assert!(!verify_entries_chain_from_anchor(&entries, GENESIS_PREV_HASH));
+        // Head truncation rejected against live anchor
+        assert!(!verify_entries_chain_from_anchor(&entries[1..], &anchor));
+        // Tail slice still validates standalone (without anchor)
+        assert!(verify_entries_chain(&entries[1..]));
+        // Genesis entry with non-zero prev_hash rejected even with valid recomputed hash
+        let bad_genesis = AlignmentAuditEntry {
+            seq: 1,
+            timestamp_ms: 1,
+            action_id: "a".into(),
+            decision: "ALLOW".into(),
+            reason: "r".into(),
+            prev_hash: "f".repeat(64),
+            entry_hash: AlignmentAuditEntry::compute_hash(1, 1, "a", "ALLOW", "r", &"f".repeat(64)),
+        };
+        assert!(!verify_entries_chain(&[bad_genesis]));
     }
 
     struct DummyLocalProvider;

@@ -1049,12 +1049,27 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // 3. EnterpriseControlPlane (:8085) security routes
+        // 3. EnterpriseControlPlane (:8085) security routes (require loopback + Bearer auth)
         let enterprise = Arc::new(
             EnterpriseControlPlane::new(tmp.path(), tmp.path().join("rt"), None)
                 .expect("init EnterpriseControlPlane"),
         );
         let router = crate::enterprise_control_plane::create_enterprise_control_plane_router(enterprise);
+        let ent_token = crate::mcp_sse_server::get_or_create_auth_token().expect("auth token");
+
+        let unauth_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/security/status")
+                    .header("host", "127.0.0.1:8085")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
 
         let st_resp = router
             .clone()
@@ -1062,6 +1077,8 @@ mod tests {
                 Request::builder()
                     .method("GET")
                     .uri("/api/v1/security/status")
+                    .header("host", "127.0.0.1:8085")
+                    .header("authorization", format!("Bearer {}", ent_token))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1075,6 +1092,8 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/api/v1/security/audit")
+                    .header("host", "127.0.0.1:8085")
+                    .header("authorization", format!("Bearer {}", ent_token))
                     .header("content-type", "application/json")
                     .body(Body::from(
                         r#"{"file_path":"bad.rs","content":"const K: &str = \"AKIAIOSFODNN7EXAMPLE\";"}"#,
@@ -1090,6 +1109,8 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/api/v1/security/evaluate-anomaly")
+                    .header("host", "127.0.0.1:8085")
+                    .header("authorization", format!("Bearer {}", ent_token))
                     .header("content-type", "application/json")
                     .body(Body::from(
                         r#"{"skill_id":"http-dos-probe","error_rate":0.95,"mem_growth_mb_s":64.0,"syscall_anomaly_score":0.9,"loop_cycle_score":0.8,"trigger_healer":false}"#,

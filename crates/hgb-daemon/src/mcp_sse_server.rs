@@ -20,13 +20,11 @@ use tokio::sync::mpsc::{self, Sender};
 use tokio::sync::RwLock;
 
 use axum::extract::{Query, Request, State};
-use axum::http::header::{AUTHORIZATION, HOST, ORIGIN};
-use axum::http::StatusCode;
-use subtle::ConstantTimeEq;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
@@ -47,25 +45,10 @@ pub fn auth_token_path() -> PathBuf {
     }
 }
 
-/// Generate a 256-bit cryptographically secure hex token (32 bytes = 64 hex characters)
+/// Generate a 256-bit cryptographically secure hex token (32 bytes = 64 hex characters).
+/// Fails closed to an empty string if OS entropy is unavailable (which auth rejects).
 pub fn generate_256bit_hex_token() -> String {
-    let mut bytes = [0u8; 32];
-    let mut filled = false;
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        if f.read_exact(&mut bytes).is_ok() {
-            filled = true;
-        }
-    }
-    if !filled {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let h = blake3::hash(&now.to_le_bytes());
-        bytes.copy_from_slice(h.as_bytes());
-    }
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+    crate::control_plane_auth::generate_csprng_hex_token().unwrap_or_default()
 }
 
 /// Load existing 256-bit hex token or generate and save with 0600 permissions
@@ -81,48 +64,9 @@ pub fn get_or_create_auth_token() -> std::io::Result<String> {
     get_or_create_auth_token_at(&path)
 }
 
-/// Explicit-path token loader/creator (thread-safe and deterministic for testing)
+/// Explicit-path token loader/creator (atomic `0600` + `O_NOFOLLOW` + CSPRNG).
 pub fn get_or_create_auth_token_at(path: &Path) -> std::io::Result<String> {
-    if path.exists() {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            let trimmed = content.trim().to_string();
-            if !trimmed.is_empty() {
-                return Ok(trimmed);
-            }
-        }
-    }
-
-    let token = generate_256bit_hex_token();
-
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        use std::os::unix::fs::PermissionsExt;
-
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(token.as_bytes())?;
-
-        let mut perms = std::fs::metadata(path)?.permissions();
-        perms.set_mode(0o600);
-        let _ = std::fs::set_permissions(path, perms);
-    }
-
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, &token)?;
-    }
-
-    Ok(token)
+    crate::control_plane_auth::load_or_create_csprng_token_0600(path)
 }
 
 /// Query parameters for POST /message
@@ -158,6 +102,7 @@ pub struct McpSseState {
     pub semantic_cache: Arc<hgb_storage::semantic_response_cache::SemanticResponseCache>,
     pub ipc_governor: Arc<crate::dynatune_ipc_governor::DynatuneIpcGovernor>,
     pub tenant_manager: Arc<hgb_core::multitenant_wasm_sandbox::TenantSessionManager>,
+    #[cfg(feature = "swarm-p2p")]
     pub swarm_orchestrator: Arc<std::sync::RwLock<Option<Arc<crate::distributed_swarm_orchestrator::DistributedSwarmOrchestrator>>>>,
     pub unified_hardware_loop: Arc<crate::unified_neural_hardware_loop::UnifiedNeuralHardwareLoop>,
     pub vector_memory_mesh: Arc<hgb_storage::vector_mcp_memory_mesh::VectorMcpMemoryMesh>,
@@ -206,6 +151,7 @@ impl McpSseState {
             tenant_manager: Arc::new(hgb_core::multitenant_wasm_sandbox::TenantSessionManager::new().unwrap_or_else(|_| {
                 hgb_core::multitenant_wasm_sandbox::TenantSessionManager::with_base_root(ws.join(".hgb").join("tenants")).expect("tenant manager")
             })),
+            #[cfg(feature = "swarm-p2p")]
             swarm_orchestrator: Arc::new(std::sync::RwLock::new(None)),
             unified_hardware_loop: crate::unified_neural_hardware_loop::UnifiedNeuralHardwareLoop::new(),
             vector_memory_mesh,
@@ -223,25 +169,35 @@ impl McpSseState {
         *guard = Some(reg);
     }
 
-    /// Emit an SSE event to a specific session with backpressure protection
+    /// Emit an SSE event to a specific session with backpressure protection & closed-session pruning.
     pub async fn emit_to_session(&self, session_id: &str, event: Event) -> bool {
-        let sessions = self.sessions.read().await;
-        if let Some(tx) = sessions.get(session_id) {
-            match tx.try_send(event) {
-                Ok(_) => {
-                    self.total_streamed_events.fetch_add(1, Ordering::Relaxed);
-                    return true;
+        let mut closed = false;
+        let sent = {
+            let sessions = self.sessions.read().await;
+            if let Some(tx) = sessions.get(session_id) {
+                match tx.try_send(event) {
+                    Ok(_) => {
+                        self.total_streamed_events.fetch_add(1, Ordering::Relaxed);
+                        true
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        tracing::warn!("SSE session {} channel full, dropping event due to slow consumer backpressure", session_id);
+                        false
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        closed = true;
+                        false
+                    }
                 }
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    tracing::warn!("SSE session {} channel full, dropping event due to slow consumer backpressure", session_id);
-                    return false;
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    return false;
-                }
+            } else {
+                false
             }
+        };
+        if closed {
+            let mut sessions = self.sessions.write().await;
+            sessions.remove(session_id);
         }
-        false
+        sent
     }
 }
 
@@ -270,12 +226,22 @@ impl McpSseServer {
     /// Construct Axum router for MCP SSE, Opencode Bridge & alerts with constant-time Bearer + loopback auth.
     pub fn create_router(state: Arc<McpSseState>) -> Router {
         let protected_routes = Router::new()
-            .route("/sse", get(handle_sse_connect))
-            .route("/message", post(handle_client_message))
+            .route("/sse", get(handle_sse_connect).post(handle_client_message_http))
+            .route(
+                "/mcp",
+                get(handle_sse_connect)
+                    .post(handle_client_message_http)
+                    .delete(handle_mcp_session_delete),
+            )
+            .route("/message", post(handle_client_message_http).get(handle_sse_connect))
             .route("/api/v1/alerts", post(handle_security_alert))
             .route(
                 "/v1/opencode/execute/stream",
                 post(crate::opencode_bridge::handle_opencode_execute_stream),
+            )
+            .route(
+                "/v1/opencode/execute/:idempotency_key",
+                delete(crate::opencode_bridge::handle_opencode_cancel_execution),
             )
             .route(
                 "/v1/opencode/status",
@@ -338,39 +304,7 @@ impl McpSseServer {
 /// Validate that an HTTP `Host` or `Origin` header references strictly loopback (`127.0.0.1`, `localhost`, `[::1]`)
 /// with an optional valid port (`1..=65535`) and no trailing hostname/authority garbage.
 pub fn is_loopback_header_value(raw: &str) -> bool {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    if trimmed.is_empty() || trimmed == "null" || trimmed.contains('\\') {
-        return false;
-    }
-    let without_scheme = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .or_else(|| trimmed.strip_prefix("ws://"))
-        .or_else(|| trimmed.strip_prefix("wss://"))
-        .unwrap_or(&trimmed);
-    let authority = without_scheme.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return false;
-    }
-    let rest = if let Some(after_v6) = authority.strip_prefix("[::1]") {
-        after_v6
-    } else if let Some(after_v4) = authority.strip_prefix("127.0.0.1") {
-        after_v4
-    } else if let Some(after_lh) = authority.strip_prefix("localhost") {
-        after_lh
-    } else {
-        return false;
-    };
-    if rest.is_empty() {
-        return true;
-    }
-    let Some(port_str) = rest.strip_prefix(':') else {
-        return false;
-    };
-    if port_str.is_empty() || port_str.len() > 5 || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    matches!(port_str.parse::<u16>(), Ok(1..=65535))
+    crate::control_plane_auth::is_strict_loopback_authority(raw)
 }
 
 /// Axum middleware enforcing loopback Host/Origin (anti-DNS-rebinding/CSRF) and
@@ -380,34 +314,40 @@ pub async fn require_bearer_auth(
     req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    if let Some(host_val) = req.headers().get(HOST) {
-        let ok = host_val.to_str().map(is_loopback_header_value).unwrap_or(false);
-        if !ok {
-            return Err(StatusCode::FORBIDDEN);
-        }
-    }
-    if let Some(origin_val) = req.headers().get(ORIGIN) {
-        let ok = origin_val.to_str().map(is_loopback_header_value).unwrap_or(false);
-        if !ok {
-            return Err(StatusCode::FORBIDDEN);
-        }
-    }
+    crate::control_plane_auth::enforce_loopback_headers(req.headers())?;
     if state.auth_token.is_empty() {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    if let Some(auth_val) = req.headers().get(AUTHORIZATION) {
-        if let Ok(auth_str) = auth_val.to_str() {
-            if let Some(token) = auth_str.strip_prefix("Bearer ") {
-                use sha2::{Digest, Sha256};
-                let provided_digest = Sha256::digest(token.trim().as_bytes());
-                let expected_digest = Sha256::digest(state.auth_token.as_bytes());
-                if bool::from(provided_digest.as_slice().ct_eq(expected_digest.as_slice())) {
-                    return Ok(next.run(req).await);
-                }
-            }
+    if let Some(token) = crate::control_plane_auth::extract_bearer_or_ws_token(req.headers(), None) {
+        if crate::control_plane_auth::constant_time_token_eq(&token, &state.auth_token) {
+            return Ok(next.run(req).await);
         }
     }
     Err(StatusCode::UNAUTHORIZED)
+}
+
+/// RAII guard that immediately evicts an SSE session from `McpSseState::sessions`
+/// when the client stream is dropped (preventing unbounded session map leaks).
+struct SseSessionDropGuard {
+    sessions: Arc<RwLock<HashMap<String, Sender<Event>>>>,
+    session_id: String,
+}
+
+impl Drop for SseSessionDropGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.sessions.try_write() {
+            guard.remove(&self.session_id);
+        } else {
+            let sessions = Arc::clone(&self.sessions);
+            let id = self.session_id.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let mut guard = sessions.write().await;
+                    guard.remove(&id);
+                });
+            }
+        }
+    }
 }
 
 /// GET /sse - Establishes Server-Sent Events connection
@@ -431,22 +371,85 @@ async fn handle_sse_connect(
         sessions.insert(session_id.clone(), tx);
     }
 
-    // Cleanup session on disconnect stream drop
-    let sessions_map = Arc::clone(&state.sessions);
-    let s_id = session_id.clone();
+    // RAII guard ensures immediate eviction on disconnect/stream drop.
+    let drop_guard = SseSessionDropGuard {
+        sessions: Arc::clone(&state.sessions),
+        session_id,
+    };
 
-    let stream = stream::unfold((rx, sessions_map, s_id), |(mut rx, sessions, id)| async move {
-        match rx.recv().await {
-            Some(event) => Some((Ok(event), (rx, sessions, id))),
-            None => {
-                let mut sess = sessions.write().await;
-                sess.remove(&id);
-                None
-            }
-        }
+    let stream = stream::unfold((rx, drop_guard), |(mut rx, guard)| async move {
+        rx.recv().await.map(|event| (Ok(event), (rx, guard)))
     });
 
     Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+/// DELETE /mcp - Terminates an MCP Streamable HTTP session and cancels its active executions.
+async fn handle_mcp_session_delete(
+    State(state): State<Arc<McpSseState>>,
+    headers: HeaderMap,
+    Query(query): Query<MessageQuery>,
+) -> StatusCode {
+    let session_id = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(query.session_id)
+        .unwrap_or_default();
+    if session_id.is_empty() {
+        return StatusCode::BAD_REQUEST;
+    }
+    let removed = {
+        let mut sessions = state.sessions.write().await;
+        sessions.remove(&session_id).is_some()
+    };
+    let cancelled = state.opencode_bridge.cancel_session_executions(&session_id);
+    if removed || cancelled > 0 {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+/// HTTP wrapper adding MCP `2025-03-26` `Mcp-Session-Id` header handling on top of `handle_client_message`.
+async fn handle_client_message_http(
+    State(state): State<Arc<McpSseState>>,
+    headers: HeaderMap,
+    Query(mut query): Query<MessageQuery>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let header_sid = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if query.session_id.is_none() {
+        query.session_id = header_sid.clone();
+    }
+    let is_init = body.get("method").and_then(|m| m.as_str()) == Some("initialize");
+    let assigned_sid = if is_init {
+        Some(
+            query
+                .session_id
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        )
+    } else {
+        header_sid
+    };
+
+    let (status, json_body) = handle_client_message(State(state), Query(query), Json(body)).await;
+    let mut resp = (status, json_body).into_response();
+    if let Some(sid) = assigned_sid {
+        if let Ok(hv) = HeaderValue::from_str(&sid) {
+            resp.headers_mut().insert("mcp-session-id", hv);
+        }
+    }
+    resp
 }
 
 /// POST /message?sessionId=<uuid> - Receives JSON-RPC 2.0 requests from MCP clients
@@ -486,8 +489,24 @@ pub async fn handle_client_message(
         }
 
         "notifications/initialized" => {
-            // Client acknowledgement
-            (StatusCode::OK, Json(serde_json::json!({"status": "acknowledged"})))
+            // MCP 2025-03-26 notification acknowledgement
+            (StatusCode::ACCEPTED, Json(serde_json::json!({})))
+        }
+
+        "notifications/cancelled" => {
+            let target_id = params
+                .get("requestId")
+                .or_else(|| params.get("idempotencyKey"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut cancelled = false;
+            if let Some(tid) = target_id {
+                cancelled = state.opencode_bridge.cancel_execution(tid);
+            } else if !session_id.is_empty() {
+                cancelled = state.opencode_bridge.cancel_session_executions(&session_id) > 0;
+            }
+            (StatusCode::ACCEPTED, Json(serde_json::json!({ "cancelled": cancelled })))
         }
 
         "ping" => {
@@ -507,6 +526,7 @@ pub async fn handle_client_message(
             // Dynamically inject dynamic registry tools & prompt-driven tool creation interface
             if let Some(arr) = tools_val.as_array_mut() {
                 arr.push(crate::multitenant_mcp_tool::MultitenantMcpTool::tool_definition());
+                #[cfg(feature = "swarm-p2p")]
                 for swarm_tool in crate::distributed_swarm_orchestrator::SwarmMcpTools::tool_definitions() {
                     arr.push(swarm_tool);
                 }
@@ -625,6 +645,7 @@ pub async fn handle_client_message(
             }
 
             // Intercept Distributed Swarm MicroVM tool calls
+            #[cfg(feature = "swarm-p2p")]
             if tool_name == crate::distributed_swarm_orchestrator::SWARM_DISPATCH_TOOL_NAME {
                 let orch_opt = state.swarm_orchestrator.read().unwrap().clone();
                 let orch = match orch_opt {
@@ -826,13 +847,54 @@ pub async fn handle_client_message(
                 return (StatusCode::OK, Json(resp));
             }
 
-            // Intercept Vector MCP Memory Mesh tools
+            // Intercept Vector MCP Memory Mesh tools (confined strictly via PathJail)
             if tool_name == "index_codebase_memory" || tool_name == "hgb_index_codebase_memory" {
                 let target_dir_str = arguments.get("target_dir").and_then(|v| v.as_str()).unwrap_or(".");
-                let target_path = if Path::new(target_dir_str).is_absolute() {
-                    PathBuf::from(target_dir_str)
+                let jail = match hgb_core::path_jail::PathJail::new(&state.workspace_root) {
+                    Ok(j) => j,
+                    Err(e) => {
+                        let resp = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": format!("PathJail init failed: {}", e) }],
+                                "isError": true
+                            }
+                        });
+                        return (StatusCode::OK, Json(resp));
+                    }
+                };
+                let rel_candidate = if Path::new(target_dir_str).is_absolute() {
+                    match Path::new(target_dir_str).strip_prefix(jail.root()) {
+                        Ok(rel) => rel.to_string_lossy().to_string(),
+                        Err(_) => {
+                            let resp = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": format!("PathJail blocked target_dir outside workspace root: {}", target_dir_str) }],
+                                    "isError": true
+                                }
+                            });
+                            return (StatusCode::OK, Json(resp));
+                        }
+                    }
                 } else {
-                    state.workspace_root.join(target_dir_str)
+                    target_dir_str.to_string()
+                };
+                let target_path = match jail.check_boundary(&rel_candidate) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let resp = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": format!("PathJail blocked target_dir: {}", e) }],
+                                "isError": true
+                            }
+                        });
+                        return (StatusCode::OK, Json(resp));
+                    }
                 };
 
                 let extensions = arguments.get("file_extensions")
@@ -840,7 +902,11 @@ pub async fn handle_client_message(
                     .map(|arr| arr.iter().filter_map(|e| e.as_str().map(|s| s.to_string())).collect())
                     .unwrap_or_else(|| hgb_storage::vector_mcp_memory_mesh::IndexOptions::default().extensions);
 
-                let max_files = arguments.get("max_files").and_then(|v| v.as_u64()).unwrap_or(500) as usize;
+                let max_files = arguments
+                    .get("max_files")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(500)
+                    .clamp(1, 2000) as usize;
                 let force_reindex = arguments.get("force_reindex").and_then(|v| v.as_bool()).unwrap_or(false);
                 let namespace = arguments.get("namespace").and_then(|v| v.as_str()).unwrap_or("codebase").to_string();
 
@@ -1156,6 +1222,11 @@ pub async fn handle_client_message(
             let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<(u32, String)>();
             let state_clone = Arc::clone(&state);
             let s_id = session_id.clone();
+            let progress_token = params
+                .get("_meta")
+                .and_then(|m| m.get("progressToken"))
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!(1));
 
             // Background task to pump granular progress notifications over SSE stream
             let progress_pump = tokio::spawn(async move {
@@ -1166,7 +1237,7 @@ pub async fn handle_client_message(
                                 "jsonrpc": "2.0",
                                 "method": "notifications/progress",
                                 "params": {
-                                    "progressToken": 1,
+                                    "progressToken": progress_token,
                                     "progress": pct,
                                     "total": 100,
                                     "message": msg
@@ -1543,7 +1614,89 @@ mod tests {
         assert!(!is_loopback_header_value("http://[::1]evil.com"));
         assert!(!is_loopback_header_value("http://127.0.0.1:99999"));
 
+        // 10. MCP Streamable HTTP compatibility: POST /sse and POST /mcp accept JSON-RPC (no 405)
+        for path in ["/sse", "/mcp", "/message"] {
+            let init_req = Request::builder()
+                .uri(path)
+                .method("POST")
+                .header("Content-Type", "application/json")
+                .header("Host", "127.0.0.1:8083")
+                .header("Authorization", format!("Bearer {}", token))
+                .body(Body::from(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"opencode","version":"2.0"}}}"#,
+                ))
+                .unwrap();
+            let resp = app.clone().oneshot(init_req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "POST {path} must return 200 (not 405)");
+            assert!(
+                resp.headers().get("mcp-session-id").is_some(),
+                "POST {path} initialize must emit Mcp-Session-Id header"
+            );
+        }
+
+        // 11. MCP 2025-03-26 notifications return 202 Accepted
+        let notif_req = Request::builder()
+            .uri("/mcp")
+            .method("POST")
+            .header("Content-Type", "application/json")
+            .header("Host", "127.0.0.1:8083")
+            .header("Authorization", format!("Bearer {}", token))
+            .body(Body::from(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#))
+            .unwrap();
+        let resp = app.clone().oneshot(notif_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+        // 12. DELETE /mcp terminates an active session
+        {
+            let (tx, _rx) = mpsc::channel::<Event>(4);
+            state.sessions.write().await.insert("sess-del-1".to_string(), tx);
+        }
+        let del_req = Request::builder()
+            .uri("/mcp")
+            .method("DELETE")
+            .header("Host", "127.0.0.1:8083")
+            .header("Authorization", format!("Bearer {}", token))
+            .header("Mcp-Session-Id", "sess-del-1")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(del_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert!(!state.sessions.read().await.contains_key("sess-del-1"));
+
+        // 13. PathJail blocks index_codebase_memory traversal outside workspace
+        let escape_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "index_codebase_memory",
+                "arguments": { "target_dir": "/etc" }
+            }
+        });
+        let escape_resp = handle_client_message(
+            State(state.clone()),
+            Query(MessageQuery { session_id: None, profile: None }),
+            Json(escape_req),
+        )
+        .await;
+        assert_eq!(escape_resp.1 .0["result"]["isError"], true);
+
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_sse_session_drop_guard_evicts_immediately() {
+        let state = Arc::new(McpSseState::with_auth_token(".", 8083, "tok_drop"));
+        let (tx, _rx) = mpsc::channel::<Event>(4);
+        state.sessions.write().await.insert("sess-raii".to_string(), tx);
+        assert!(state.sessions.read().await.contains_key("sess-raii"));
+        {
+            let _guard = SseSessionDropGuard {
+                sessions: Arc::clone(&state.sessions),
+                session_id: "sess-raii".to_string(),
+            };
+        }
+        assert!(!state.sessions.read().await.contains_key("sess-raii"));
     }
 
     #[tokio::test]

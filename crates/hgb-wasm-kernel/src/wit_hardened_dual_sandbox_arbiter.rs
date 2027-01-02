@@ -11,11 +11,12 @@
 //! - `shm-ipc-channel`: Zero-copy shared memory ring buffer IPC with CRC32 integrity framing
 //! - `security-audit-sink`: Cryptographic SHA-256 hash-chained audit ledger verification
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,7 @@ use crate::blood_effects::{
     authorize_blood_wasm_module, BloodEffect, BloodEffectManifest, BloodEffectPolicyDecision,
     BloodEffectRiskTier, BloodWasmCapabilityGrant,
 };
+use crate::dynamic_capability_manager::DynamicCapabilityManager;
 use crate::multitenant_component_sandbox::{
     is_ssrf_blocked_host, AllowedNetEndpoint, MultiTenantComponentSandbox, PathJailedMount,
     TenantSandboxPolicy,
@@ -599,14 +601,86 @@ pub trait SandboxBackendExecutor: Send + Sync {
     ) -> Result<ToolExecutionVerdict, String>;
 }
 
+static NEXT_ARBITER_CAP_TOKEN_ID: AtomicU64 = AtomicU64::new(1);
+
+struct ActiveCallGuard<'a> {
+    backend: &'a MultiTenantWasmArbiterBackend,
+    call_id: String,
+    token_id: Option<u64>,
+}
+
+impl Drop for ActiveCallGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut calls) = self.backend.active_calls.lock() {
+            calls.remove(&self.call_id);
+        }
+        let removed_tid = self
+            .backend
+            .active_tokens
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&self.call_id))
+            .or(self.token_id);
+        if let (Some(tid), Some(ref mgr)) = (removed_tid, &self.backend.cap_mgr) {
+            let _ = mgr.revoke_capability(tid, format!("call {} completed", self.call_id));
+        }
+    }
+}
+
 /// Production `SandboxBackendExecutor` backed by Wasmtime 18.0 `MultiTenantComponentSandbox`.
 pub struct MultiTenantWasmArbiterBackend {
     sandbox: Arc<MultiTenantComponentSandbox>,
+    cap_mgr: Option<Arc<DynamicCapabilityManager>>,
+    active_tokens: Mutex<HashMap<String, u64>>,
+    active_calls: Mutex<HashSet<String>>,
 }
 
 impl MultiTenantWasmArbiterBackend {
     pub fn new(sandbox: Arc<MultiTenantComponentSandbox>) -> Self {
-        Self { sandbox }
+        Self {
+            sandbox,
+            cap_mgr: None,
+            active_tokens: Mutex::new(HashMap::new()),
+            active_calls: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Construct a backend wired to a live `DynamicCapabilityManager` for per-call token
+    /// minting, zero-restart revocation, and immediate cancellation.
+    pub fn with_capability_manager(
+        sandbox: Arc<MultiTenantComponentSandbox>,
+        cap_mgr: Arc<DynamicCapabilityManager>,
+    ) -> Self {
+        Self {
+            sandbox,
+            cap_mgr: Some(cap_mgr),
+            active_tokens: Mutex::new(HashMap::new()),
+            active_calls: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Cancel an active call in O(1) by revoking its live capability token (if attached)
+    /// and immediately triggering an epoch interruption on the Wasmtime engine.
+    pub fn cancel_active_call(&self, call_id: &str) -> bool {
+        let removed_token = self
+            .active_tokens
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(call_id));
+        let removed_call = self
+            .active_calls
+            .lock()
+            .map(|mut set| set.remove(call_id))
+            .unwrap_or(false);
+
+        let found = removed_token.is_some() || removed_call;
+        if let (Some(tid), Some(ref mgr)) = (removed_token, &self.cap_mgr) {
+            let _ = mgr.revoke_capability(tid, format!("cancelled active call {}", call_id));
+        }
+        if found {
+            self.sandbox.interrupt_now();
+        }
+        found
     }
 
     /// Translate a verified `CapabilityToken` into a strict least-privilege `TenantSandboxPolicy`.
@@ -623,6 +697,9 @@ impl MultiTenantWasmArbiterBackend {
 
         for root in &envelope.token.read_roots {
             policy = policy.with_mount(PathJailedMount::read_only(root));
+        }
+        for root in &envelope.token.write_roots {
+            policy = policy.with_mount(PathJailedMount::read_write(root, 4 * 1024 * 1024));
         }
 
         if envelope.token.network.allow_egress {
@@ -646,7 +723,28 @@ impl SandboxBackendExecutor for MultiTenantWasmArbiterBackend {
         wasm_or_wat: &[u8],
         entrypoint: &str,
     ) -> Result<ToolExecutionVerdict, String> {
-        let policy = self.policy_from_token(envelope);
+        let mut policy = self.policy_from_token(envelope);
+        let minted_tid = if self.cap_mgr.is_some() {
+            let tid = NEXT_ARBITER_CAP_TOKEN_ID.fetch_add(1, Ordering::Relaxed);
+            policy = policy
+                .with_token_id(tid)
+                .with_require_capability_tokens(true);
+            if let Ok(mut map) = self.active_tokens.lock() {
+                map.insert(envelope.call_id.clone(), tid);
+            }
+            Some(tid)
+        } else {
+            None
+        };
+        if let Ok(mut calls) = self.active_calls.lock() {
+            calls.insert(envelope.call_id.clone());
+        }
+        let _active_guard = ActiveCallGuard {
+            backend: self,
+            call_id: envelope.call_id.clone(),
+            token_id: minted_tid,
+        };
+
         let start = Instant::now();
         match self.sandbox.execute_plugin_consolidated(
             &policy,
@@ -892,6 +990,10 @@ impl DualSandboxArbiter {
             0.1,
         );
 
+        if let Some(ref exec) = self.executor {
+            return exec.execute_heavy_microvm(envelope);
+        }
+
         let elapsed_ns = start.elapsed().as_nanos() as u64;
 
         Ok(ToolExecutionVerdict {
@@ -945,6 +1047,41 @@ impl DualSandboxArbiter {
         let tier = self.route_workload(envelope);
 
         // 3. Dispatch execution
+        if tier == ExecutionTier::HeavyMicrovm {
+            if let Some(ref exec) = self.executor {
+                return match exec.execute_heavy_microvm(envelope) {
+                    Ok(verdict) => {
+                        let tag = if verdict.success {
+                            "SUCCESS_heavy-microvm"
+                        } else {
+                            "FAILED_heavy-microvm"
+                        };
+                        let risk = if verdict.success { 0.0 } else { 0.6 };
+                        let _ = self.audit_sink.record(&envelope.agent_id, "execute_sandboxed", tag, risk);
+                        verdict
+                    }
+                    Err(err) => {
+                        let _ = self.audit_sink.record(
+                            &envelope.agent_id,
+                            "execute_sandboxed",
+                            "BACKEND_ERROR",
+                            0.8,
+                        );
+                        ToolExecutionVerdict {
+                            call_id: envelope.call_id.clone(),
+                            success: false,
+                            output_payload_json: serde_json::json!({ "error": err }).to_string(),
+                            exit_code: -1,
+                            execution_time_ns: start.elapsed().as_nanos() as u64,
+                            fuel_consumed: 0,
+                            tier_used: ExecutionTier::HeavyMicrovm,
+                            violation: None,
+                        }
+                    }
+                };
+            }
+        }
+
         let elapsed_ns = start.elapsed().as_nanos() as u64;
 
         let verdict = ToolExecutionVerdict {
@@ -1274,11 +1411,89 @@ pub struct AuditEvent {
     pub entry_digest: String,
 }
 
+enum AuditWriteCmd {
+    Line(String),
+    Flush(mpsc::Sender<()>),
+    Shutdown,
+}
+
+fn spawn_audit_writer(
+    log_path: PathBuf,
+) -> (mpsc::SyncSender<AuditWriteCmd>, Option<thread::JoinHandle<()>>) {
+    let (tx, rx) = mpsc::sync_channel::<AuditWriteCmd>(1024);
+    let handle = thread::Builder::new()
+        .name("hgb-audit-jsonl-writer".to_string())
+        .spawn(move || {
+            let mut file_opt: Option<std::fs::File> = None;
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    AuditWriteCmd::Line(line) => {
+                        if file_opt.is_none() {
+                            if let Some(parent) = log_path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            file_opt = std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&log_path)
+                                .ok();
+                        }
+                        if let Some(ref mut file) = file_opt {
+                            if writeln!(file, "{}", line).is_err() {
+                                file_opt = None;
+                            }
+                        }
+                    }
+                    AuditWriteCmd::Flush(ack) => {
+                        if let Some(ref mut file) = file_opt {
+                            let _ = file.flush();
+                        }
+                        let _ = ack.send(());
+                    }
+                    AuditWriteCmd::Shutdown => {
+                        if let Some(ref mut file) = file_opt {
+                            let _ = file.flush();
+                        }
+                        break;
+                    }
+                }
+            }
+        })
+        .ok();
+    (tx, handle)
+}
+
+fn compute_audit_entry_digest(
+    prev_entry_digest: &str,
+    sequence_number: u64,
+    event_timestamp_ns: u64,
+    agent_id: &str,
+    action: &str,
+    decision: &str,
+    risk_score: f32,
+) -> String {
+    fn update_lp_str(h: &mut Sha256, s: &str) {
+        h.update(&(s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    }
+    let mut hasher = Sha256::new();
+    update_lp_str(&mut hasher, prev_entry_digest);
+    hasher.update(&sequence_number.to_le_bytes());
+    hasher.update(&event_timestamp_ns.to_le_bytes());
+    update_lp_str(&mut hasher, agent_id);
+    update_lp_str(&mut hasher, action);
+    update_lp_str(&mut hasher, decision);
+    hasher.update(&risk_score.to_bits().to_le_bytes());
+    hex_encode(&hasher.finalize())
+}
+
 /// Cryptographically verifiable immutable audit ledger sink
 pub struct SecurityAuditSink {
     ledger: RwLock<Vec<AuditEvent>>,
     seq: AtomicU64,
     durable_log_path: RwLock<Option<PathBuf>>,
+    writer_tx: RwLock<Option<mpsc::SyncSender<AuditWriteCmd>>>,
+    writer_handle: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl SecurityAuditSink {
@@ -1287,77 +1502,110 @@ impl SecurityAuditSink {
             ledger: RwLock::new(Vec::new()),
             seq: AtomicU64::new(1),
             durable_log_path: RwLock::new(None),
+            writer_tx: RwLock::new(None),
+            writer_handle: Mutex::new(None),
         }
     }
 
-    /// Construct an audit sink that mirrors every recorded event to a durable JSONL file.
+    /// Construct an audit sink that mirrors every recorded event to a durable JSONL file
+    /// via a bounded non-blocking background writer thread.
     pub fn with_jsonl_path(path: PathBuf) -> Self {
+        let (tx, handle) = spawn_audit_writer(path.clone());
         Self {
             ledger: RwLock::new(Vec::new()),
             seq: AtomicU64::new(1),
             durable_log_path: RwLock::new(Some(path)),
+            writer_tx: RwLock::new(Some(tx)),
+            writer_handle: Mutex::new(handle),
         }
     }
 
     /// Attach or replace the durable JSONL append path at runtime.
     pub fn set_durable_log_path(&self, path: PathBuf) {
+        self.shutdown_writer();
+        let (tx, handle) = spawn_audit_writer(path.clone());
         if let Ok(mut guard) = self.durable_log_path.write() {
             *guard = Some(path);
         }
+        if let Ok(mut tx_guard) = self.writer_tx.write() {
+            *tx_guard = Some(tx);
+        }
+        if let Ok(mut h_guard) = self.writer_handle.lock() {
+            *h_guard = handle;
+        }
     }
 
-    /// Record an audit event binding to the previous event digest
-    pub fn record(&self, agent_id: &str, action: &str, decision: &str, risk_score: f32) -> Result<AuditEvent, String> {
-        let mut lock = self.ledger.write().map_err(|e| e.to_string())?;
-        let seq = self.seq.fetch_add(1, Ordering::SeqCst);
-        let now_ns = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
-
-        let prev_digest = lock.last().map(|e| e.entry_digest.clone()).unwrap_or_else(|| "GENESIS_HGB_DUAL_SANDBOX".to_string());
-
-        let mut hasher = Sha256::new();
-        hasher.update(prev_digest.as_bytes());
-        hasher.update(&seq.to_le_bytes());
-        hasher.update(&now_ns.to_le_bytes());
-        hasher.update(agent_id.as_bytes());
-        hasher.update(action.as_bytes());
-        hasher.update(decision.as_bytes());
-        let digest_bytes = hasher.finalize();
-
-        let mut entry_digest = String::with_capacity(64);
-        for b in digest_bytes {
-            entry_digest.push_str(&format!("{:02x}", b));
+    fn shutdown_writer(&self) {
+        let old_tx = self.writer_tx.write().ok().and_then(|mut g| g.take());
+        if let Some(sender) = old_tx {
+            let _ = sender.send(AuditWriteCmd::Shutdown);
         }
+        if let Ok(mut h_guard) = self.writer_handle.lock() {
+            if let Some(h) = h_guard.take() {
+                let _ = h.join();
+            }
+        }
+    }
 
-        let event = AuditEvent {
-            event_id: format!("audit_{}_{}", seq, now_ns),
-            sequence_number: seq,
-            event_timestamp_ns: now_ns,
-            agent_id: agent_id.to_string(),
-            action: action.to_string(),
-            decision: decision.to_string(),
-            risk_score,
-            prev_entry_digest: prev_digest,
-            entry_digest,
+    /// Flush all queued durable JSONL audit writes to disk.
+    pub fn flush(&self) {
+        let tx = self.writer_tx.read().ok().and_then(|g| g.clone());
+        if let Some(sender) = tx {
+            let (ack_tx, ack_rx) = mpsc::channel();
+            if sender.send(AuditWriteCmd::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv();
+            }
+        }
+    }
+
+    /// Record an audit event binding to the previous event digest (disk I/O offloaded outside lock).
+    pub fn record(&self, agent_id: &str, action: &str, decision: &str, risk_score: f32) -> Result<AuditEvent, String> {
+        let (event, writer_tx) = {
+            let mut lock = self.ledger.write().map_err(|e| e.to_string())?;
+            let seq = self.seq.fetch_add(1, Ordering::SeqCst);
+            let now_ns = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+
+            let prev_digest = lock
+                .last()
+                .map(|e| e.entry_digest.clone())
+                .unwrap_or_else(|| "GENESIS_HGB_DUAL_SANDBOX".to_string());
+
+            let entry_digest = compute_audit_entry_digest(
+                &prev_digest,
+                seq,
+                now_ns,
+                agent_id,
+                action,
+                decision,
+                risk_score,
+            );
+
+            let event = AuditEvent {
+                event_id: format!("audit_{}_{}", seq, now_ns),
+                sequence_number: seq,
+                event_timestamp_ns: now_ns,
+                agent_id: agent_id.to_string(),
+                action: action.to_string(),
+                decision: decision.to_string(),
+                risk_score,
+                prev_entry_digest: prev_digest,
+                entry_digest,
+            };
+
+            lock.push(event.clone());
+            let tx = self.writer_tx.read().ok().and_then(|g| g.clone());
+            (event, tx)
         };
 
-        if let Ok(path_guard) = self.durable_log_path.read() {
-            if let Some(ref log_path) = *path_guard {
-                if let Some(parent) = log_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if let Ok(line) = serde_json::to_string(&event) {
-                    if let Ok(mut file) = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(log_path)
-                    {
-                        let _ = writeln!(file, "{}", line);
-                    }
-                }
+        if let Some(sender) = writer_tx {
+            if let Ok(line) = serde_json::to_string(&event) {
+                let _ = sender.try_send(AuditWriteCmd::Line(line));
             }
         }
 
-        lock.push(event.clone());
         Ok(event)
     }
 
@@ -1373,14 +1621,15 @@ impl SecurityAuditSink {
                 return Err(format!("Broken ledger link at sequence {}", event.sequence_number));
             }
 
-            let mut hasher = Sha256::new();
-            hasher.update(event.prev_entry_digest.as_bytes());
-            hasher.update(&event.sequence_number.to_le_bytes());
-            hasher.update(&event.event_timestamp_ns.to_le_bytes());
-            hasher.update(event.agent_id.as_bytes());
-            hasher.update(event.action.as_bytes());
-            hasher.update(event.decision.as_bytes());
-            let expected_digest = format!("{:x}", hasher.finalize());
+            let expected_digest = compute_audit_entry_digest(
+                &event.prev_entry_digest,
+                event.sequence_number,
+                event.event_timestamp_ns,
+                &event.agent_id,
+                &event.action,
+                &event.decision,
+                event.risk_score,
+            );
 
             if event.entry_digest != expected_digest {
                 return Err(format!("Tampered entry digest at sequence {}", event.sequence_number));
@@ -1395,6 +1644,12 @@ impl SecurityAuditSink {
     /// Retrieve all recorded audit events
     pub fn events(&self) -> Vec<AuditEvent> {
         self.ledger.read().map(|l| l.clone()).unwrap_or_default()
+    }
+}
+
+impl Drop for SecurityAuditSink {
+    fn drop(&mut self) {
+        self.shutdown_writer();
     }
 }
 
@@ -1610,6 +1865,7 @@ mod tests {
         let sink = SecurityAuditSink::with_jsonl_path(log_path.clone());
         sink.record("agent_a", "op_1", "ALLOW", 0.0).unwrap();
         sink.record("agent_a", "op_2", "DENY", 0.9).unwrap();
+        sink.flush();
 
         let content = std::fs::read_to_string(&log_path).expect("read jsonl");
         let parsed: Vec<AuditEvent> = content
@@ -1729,5 +1985,98 @@ mod tests {
         let mut tail = events.clone();
         tail[2].entry_digest = "f".repeat(64);
         assert!(sink.verify_ledger_chain(&tail).is_err(), "tail tamper must fail");
+    }
+
+    #[test]
+    fn test_cancel_active_call_interrupts_infinite_loop_within_50ms() {
+        let secret = b"hgb-cancel-test-secret";
+        let cap_mgr = Arc::new(DynamicCapabilityManager::new());
+        let sandbox = Arc::new(MultiTenantComponentSandbox::new(cap_mgr.clone()).unwrap());
+        let backend = Arc::new(MultiTenantWasmArbiterBackend::with_capability_manager(
+            sandbox,
+            cap_mgr,
+        ));
+        let arbiter = DualSandboxArbiter::with_executor(secret, backend.clone());
+
+        let mut env = signed_envelope(secret, vec![], vec![], false, vec![], false);
+        env.call_id = "call_infinite_cancel".to_string();
+        env.token.compute.instruction_fuel_quota = 20_000_000;
+        env.token.compute.timeout_sla_microseconds = 5_000_000;
+        env.token.sign(secret);
+
+        let loop_wat = br#"(module
+          (import "env" "hgb_cap_env_get" (func $eg (param i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (func (export "run") (result i32)
+            (loop
+              (drop (call $eg (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))
+              (br 0))
+            i32.const 0))"#;
+        let call_id = env.call_id.clone();
+
+        let worker = thread::spawn(move || arbiter.execute_wasm_sandboxed(&env, loop_wat, "run"));
+
+        let wait_start = Instant::now();
+        let mut cancel_instant = Instant::now();
+        let mut cancelled = false;
+        while wait_start.elapsed() < std::time::Duration::from_secs(2) {
+            let attempt = Instant::now();
+            if backend.cancel_active_call(&call_id) {
+                cancel_instant = attempt;
+                cancelled = true;
+                break;
+            }
+            thread::yield_now();
+        }
+        assert!(cancelled, "expected active call to be registered and cancelled");
+
+        let verdict = worker.join().unwrap();
+        let trap_latency = cancel_instant.elapsed();
+
+        assert!(!verdict.success);
+        assert!(verdict.violation.is_some());
+        assert!(
+            trap_latency < std::time::Duration::from_millis(50),
+            "expected <50ms cancellation latency, got {:?}",
+            trap_latency
+        );
+        assert!(backend.active_tokens.lock().unwrap().is_empty());
+        assert!(backend.active_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_audit_sink_nonblocking_flush_and_risk_score_sensitivity() {
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let log_path = std::env::temp_dir().join(format!("hgb_audit_sink_{}.jsonl", now_ns));
+        let _ = std::fs::remove_file(&log_path);
+
+        let sink = SecurityAuditSink::with_jsonl_path(log_path.clone());
+        sink.record("agent_a", "op1", "ALLOW", 0.1).unwrap();
+        sink.record("agent_a", "op2", "DENY", 0.9).unwrap();
+        sink.flush();
+
+        let events = sink.events();
+        assert_eq!(events.len(), 2);
+        assert!(sink.verify_ledger_chain(&events).unwrap());
+
+        // Risk score must be bound into the digest.
+        let mut tampered_risk = events.clone();
+        tampered_risk[0].risk_score = 0.2;
+        assert!(
+            sink.verify_ledger_chain(&tampered_risk).is_err(),
+            "tampering risk_score must break chain verification"
+        );
+
+        // Background writer must have flushed both JSONL lines.
+        let contents = std::fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let parsed: AuditEvent = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(parsed, events[1]);
+
+        let _ = std::fs::remove_file(&log_path);
     }
 }

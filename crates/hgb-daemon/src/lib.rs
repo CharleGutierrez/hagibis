@@ -1,18 +1,26 @@
+pub mod control_plane_auth;
 pub mod server;
+#[cfg(feature = "swarm-p2p")]
 pub mod swarm_orchestrator;
 pub mod ambient_service;
+#[cfg(feature = "enterprise")]
 pub mod cockpit_wasm_host;
 pub mod standardized_mcp_server;
+#[cfg(feature = "enterprise")]
 pub mod unified_cognitive_substrate;
+#[cfg(feature = "enterprise")]
 pub mod enterprise_control_plane;
+#[cfg(feature = "enterprise")]
 pub mod office365_bridge_routes;
+#[cfg(feature = "enterprise")]
 pub use cockpit_wasm_host::{
     build_cockpit_wasm_snapshot, create_cockpit_wasm_router, execute_cockpit_wasm_render,
     COCKPIT_WASM_BYTES, COCKPIT_WASM_HOST_HTML,
 };
-pub use standardized_mcp_server::{
-    create_standardized_mcp_router, StandardizedMcpServer, MCP_PROTOCOL_VERSION,
-};
+pub use standardized_mcp_server::{StandardizedMcpServer, MCP_PROTOCOL_VERSION};
+#[cfg(feature = "enterprise")]
+pub use standardized_mcp_server::create_standardized_mcp_router;
+#[cfg(feature = "enterprise")]
 pub use enterprise_control_plane::{
     create_enterprise_control_plane_router, spawn_enterprise_control_plane_server,
     EnterpriseControlPlane, DEFAULT_ENTERPRISE_CONTROL_PORT,
@@ -23,7 +31,9 @@ pub mod remote_bot;
 pub mod mcp_sse_server;
 pub mod event_driven_pipeline_engine;
 pub mod firecracker_hardware_isolation;
+#[cfg(feature = "experimental-autonomic")]
 pub mod autonomous_loop_coordinator;
+#[cfg(feature = "experimental-autonomic")]
 pub use autonomous_loop_coordinator::{
     AutonomousLease, AutonomousLoopCoordinator, LoopCoordinatorError, LoopSubsystem,
 };
@@ -461,7 +471,9 @@ pub use dynamic_tool_hotswap::{
 };
 
 // Upgrade 1: Resident Daemon Shared-Memory Heartbeat Watchdog
+#[cfg(feature = "experimental-autonomic")]
 pub mod heartbeat_watchdog;
+#[cfg(feature = "experimental-autonomic")]
 pub use heartbeat_watchdog::{
     check_daemon_health, check_daemon_health_at, resolve_heartbeat_path, DaemonLivenessStatus,
     HeartbeatHeader, HeartbeatStatusSnapshot, HeartbeatWatchdog, DEFAULT_HEARTBEAT_PATH,
@@ -518,7 +530,9 @@ pub use microvm_work_stealing_queue::{
 };
 
 // Pillar II: Hardware-Software Co-Design & Dynamic Workload Shedding
+#[cfg(feature = "experimental-autonomic")]
 pub mod workload_shedder;
+#[cfg(feature = "experimental-autonomic")]
 pub use workload_shedder::{
     DynamicWorkloadShedder, HeavyWorkloadKind, BackgroundJobKind, BackgroundJobState,
     ShedderState, HardwareTelemetrySnapshot, WorkloadShedderStatus, ShedderEvaluationReport,
@@ -568,7 +582,9 @@ pub use hardware_telemetry_bridge::{
 };
 
 // Pillar 1: Close the Loop Between Dynatune, Kernel-Optimizer, and Hagibis Daemon
+#[cfg(feature = "experimental-autonomic")]
 pub mod hardware_aware_ai_controller;
+#[cfg(feature = "experimental-autonomic")]
 pub use hardware_aware_ai_controller::{
     HardwareAwareAiController, GenerationPacer, WorkloadThrottler,
     HardwareTelemetry, PacingEvaluation, GovernorMode as HwGovernorMode,
@@ -591,7 +607,9 @@ pub use multitenant_mcp_tool::{
 };
 
 // Pillar 4: Native Desktop Cockpit Launcher & Visual Monitor
+#[cfg(feature = "experimental-autonomic")]
 pub mod desktop_cockpit_launcher;
+#[cfg(feature = "experimental-autonomic")]
 pub use desktop_cockpit_launcher::{
     build_desktop_cockpit_router, CockpitUnifiedMetrics, CpuGovernorTelemetry,
     DesktopCockpitLauncher, ExecutionRuntimeMetrics, MasterclassBookmark,
@@ -600,7 +618,9 @@ pub use desktop_cockpit_launcher::{
 };
 
 // Pillar 1: Distributed "Swarm" MicroVMs via Firecracker & WASM
+#[cfg(feature = "swarm-p2p")]
 pub mod distributed_swarm_orchestrator;
+#[cfg(feature = "swarm-p2p")]
 pub use distributed_swarm_orchestrator::{
     DistributedSwarmOrchestrator, NodeHealthState, NodeLocation,
     SwarmClusterTelemetry, SwarmDispatchResult, SwarmDispatchTask,
@@ -609,7 +629,9 @@ pub use distributed_swarm_orchestrator::{
 };
 
 // Pillar 3: Advanced Closed-Loop Autonomous Reflection Runner
+#[cfg(feature = "enterprise")]
 pub mod closed_loop_self_healing_runner;
+#[cfg(feature = "enterprise")]
 pub use closed_loop_self_healing_runner::{
     AutonomousSelfHealRequest, AutonomousSelfHealResponse, ClosedLoopSelfHealingRunner,
     AUTONOMOUS_SELF_HEAL_TOOL_NAME,
@@ -631,7 +653,9 @@ pub use unified_neural_hardware_loop::{
 };
 
 // Power-Up 4: Hardware-Aware Dynamic Acceleration (dynatune & kernel-optimizer)
+#[cfg(feature = "experimental-autonomic")]
 pub mod hardware_dynamic_ffi_bridge;
+#[cfg(feature = "experimental-autonomic")]
 pub use hardware_dynamic_ffi_bridge::{
     AccelerationWorkload, BatteryTelemetry, HardwareAccelerationGuard,
     HardwareBridgeConfig, HardwareBridgeTelemetrySnapshot, HardwareDynamicFfiBridge,
@@ -659,7 +683,9 @@ pub use autonomous_mcp_self_healing_loop::{
 };
 
 // Architectural Power-Up I: Close the Loop with Native Linux Kernel Integration (`dynatune` & `kernel-optimizer`)
+#[cfg(feature = "experimental-autonomic")]
 pub mod kernel_dynatune_ipc_loop;
+#[cfg(feature = "experimental-autonomic")]
 pub use kernel_dynatune_ipc_loop::{
     BatterySnapshot, BurstWorkload, CpuTuningState, DynatuneKernelPaths,
     KernelDynatuneConfig, KernelDynatuneLoop, KernelIpcCommand, KernelIpcResponse,
@@ -676,14 +702,18 @@ pub use firecracker_microvm_runner::{
 };
 
 // Strategic Upgrade: Distributed MicroVM Hot-Plugging (Dynamic WASM Injection)
+#[cfg(feature = "swarm-p2p")]
 pub mod microvm_hotplug_manager;
+#[cfg(feature = "swarm-p2p")]
 pub use microvm_hotplug_manager::{
     HotPlugConfig, HotPlugExecutionReport, HotPlugReport, HotPluggedModuleEntry,
     MicroVmHotPlugManager,
 };
 
 // Strategic Upgrade: Real-Time Autonomous Self-Healing Control Loops (Dynatune & OTel Governor)
+#[cfg(feature = "experimental-autonomic")]
 pub mod autonomous_hardware_healer_loop;
+#[cfg(feature = "experimental-autonomic")]
 pub use autonomous_hardware_healer_loop::{
     AutonomousHardwareHealerLoop, AutonomousHealDecision, AutonomicHardwareTelemetrySnapshot,
     HealerHealthState, ThreadSheddingReport, WorkloadMigrationReport,
@@ -692,7 +722,9 @@ pub use autonomous_hardware_healer_loop::{
 };
 
 // Strategic Power-Up: Distributed MicroVM Mesh via Raft Consensus
+#[cfg(feature = "swarm-p2p")]
 pub mod distributed_microvm_mesh;
+#[cfg(feature = "swarm-p2p")]
 pub use distributed_microvm_mesh::{
     ClusterNodeDescriptor, DistributedMicrovmMesh, MeshExecutionReport,
     MeshIsolationKind, MeshTaskSpec, MeshWorkloadKind,
@@ -700,7 +732,9 @@ pub use distributed_microvm_mesh::{
 };
 
 // Strategic Power-Up: Active Reinforcement Learning & Self-Compilation Loop (PGO)
+#[cfg(feature = "experimental-autonomic")]
 pub mod reinforcement_learning_pgo_loop;
+#[cfg(feature = "experimental-autonomic")]
 pub use reinforcement_learning_pgo_loop::{
     LocalRewardLedger, LocalRewardModel, OptimizationActionCategory,
     OptimizationEpisode, PgoRecompilationReport, ReinforcementLearningPgoLoop,
@@ -708,7 +742,9 @@ pub use reinforcement_learning_pgo_loop::{
 };
 
 // Strategic Upgrade 1: Autonomous Self-Compilation & PGO Hot-Swap Daemon
+#[cfg(feature = "experimental-autonomic")]
 pub mod autonomous_pgo_hotswap_daemon;
+#[cfg(feature = "experimental-autonomic")]
 pub use autonomous_pgo_hotswap_daemon::{
     AutonomousPgoHotswapDaemon, PgoHotswapReport, SubsystemHotspotMetric,
     WorkloadHotspotProfiler, ZeroDowntimeBinarySwapper,
@@ -717,7 +753,9 @@ pub use autonomous_pgo_hotswap_daemon::{
 };
 
 // Strategic Upgrade 2: Distributed MicroVM Swarm Intelligence (Firecracker + Wasm Mesh)
+#[cfg(feature = "swarm-p2p")]
 pub mod distributed_swarm_intelligence;
+#[cfg(feature = "swarm-p2p")]
 pub use distributed_swarm_intelligence::{
     DistributedSwarmCoordinator, EphemeralWasmMicrokernelCompiler,
     SwarmExecutionClusterReport, SwarmPodDescriptor, SwarmPodExecutionKind,
@@ -726,14 +764,18 @@ pub use distributed_swarm_intelligence::{
 };
 
 // Strategic Power-Up 1: Distributed Swarm MicroVM & Wasm Execution Fabric
+#[cfg(feature = "swarm-p2p")]
 pub mod distributed_swarm_fabric;
+#[cfg(feature = "swarm-p2p")]
 pub use distributed_swarm_fabric::{
     DistributedSwarmFabric, MeshPeerNode, NodeLoadMetrics, NodeMeshCapabilities,
     OffloadExecutionReport, OffloadTaskKind, OffloadTaskSpec, HEARTBEAT_TIMEOUT_MS,
 };
 
 // Strategic Power-Up 3: Natural Language Dynatune Agent
+#[cfg(feature = "experimental-autonomic")]
 pub mod natural_language_dynatune_agent;
+#[cfg(feature = "experimental-autonomic")]
 pub use natural_language_dynatune_agent::{
     DynatuneExecutionReport, DynatuneOptimizationIntent, KernelTuningActionPlan,
     NaturalLanguageDynatuneAgent,
@@ -746,7 +788,9 @@ pub use zero_copy_shm_server::{
 };
 
 // Strategic Power-Up Directive 4: Self-Hosting Autonomic PGO Rewriter & Hot-Swap Daemon
+#[cfg(feature = "experimental-autonomic")]
 pub mod self_healing_pgo_rewriter;
+#[cfg(feature = "experimental-autonomic")]
 pub use self_healing_pgo_rewriter::{
     PgoRecompileExecutionReport, PgoRecompileReason, SelfHealingPgoRewriter,
     DEFAULT_PGO_HOTSPOT_INVOCATIONS_THRESHOLD, DEFAULT_PGO_MIN_COOLDOWN_MS,
@@ -754,47 +798,61 @@ pub use self_healing_pgo_rewriter::{
 };
 
 // Strategic Power-Up Pillar 1: Distributed Raft Agent Mesh Service
+#[cfg(feature = "swarm-p2p")]
 pub mod distributed_raft_agent_service;
+#[cfg(feature = "swarm-p2p")]
 pub use distributed_raft_agent_service::{
     DistributedRaftAgentService, DistributedRaftServiceConfig,
 };
 
 // Strategic Power-Up Pillar 3: Intent-Driven Autonomous Self-Evolving Code Loops
+#[cfg(feature = "experimental-autonomic")]
 pub mod autonomous_evolutionary_loop;
+#[cfg(feature = "experimental-autonomic")]
 pub use autonomous_evolutionary_loop::{
     AutonomousEvolutionaryLoop, EvolutionaryCycleReceipt, EvolutionaryCycleStatus,
     EvolutionaryTriggerKind,
 };
 
 // Strategic Power-Up Directive 3: Native Agentic Self-Compilation & Hot-Patching
+#[cfg(feature = "experimental-autonomic")]
 pub mod agentic_self_compiler;
+#[cfg(feature = "experimental-autonomic")]
 pub use agentic_self_compiler::{
     AgenticSelfCompiler, DynamicSkillDescriptor, NovelTaskSpecification,
     SelfCompilationReceipt, SkillSourceLanguage,
 };
 
 // Pillar 2: Native eBPF Kernel Observability & Autonomic Self-Healing Daemon Service
+#[cfg(feature = "experimental-autonomic")]
 pub mod ebpf_autonomic_healer;
+#[cfg(feature = "experimental-autonomic")]
 pub use ebpf_autonomic_healer::{
     AutonomicInterventionEvent, EbpfAutonomicHealer,
 };
 
 // Pillar 3: Distributed Swarm Federation over WebRTC / libp2p
+#[cfg(feature = "swarm-p2p")]
 pub mod webrtc_libp2p_swarm_federation;
+#[cfg(feature = "swarm-p2p")]
 pub use webrtc_libp2p_swarm_federation::{
     SwarmConsensusResult, SwarmNodeDescriptor, SwarmSubtask, SwarmWorkerResult,
     WebRtcLibp2pSwarmFederation, WebRtcSignalMessage, WorkerExecutionTarget,
 };
 
 // Power Upgrade 1: Distributed microVM Swarming (libp2p + Firecracker)
+#[cfg(feature = "swarm-p2p")]
 pub mod distributed_microvm_swarming;
+#[cfg(feature = "swarm-p2p")]
 pub use distributed_microvm_swarming::{
     DistributedMicrovmSwarming, MicrovmSwarmNode, SwarmOffloadRequest,
     SwarmOffloadResponse, SwarmWorkloadCategory, SWARM_GOSSIPSUB_TOPIC,
 };
 
 // Power Upgrade 4: Autonomous "Self-Evolving" Skill Generation Loop
+#[cfg(feature = "experimental-autonomic")]
 pub mod self_evolving_skill_generator;
+#[cfg(feature = "experimental-autonomic")]
 pub use self_evolving_skill_generator::{
     MetaSkillGenerationReceipt, NovelSkillRequest, SelfEvolvingSkillGenerator,
 };
@@ -806,28 +864,36 @@ pub use zero_overhead_wasm_reloader::{
 };
 
 // Strategic Superpower 4: Native Multi-Agent Swarm Orchestration via MCP
+#[cfg(feature = "swarm-p2p")]
 pub mod decentralized_mcp_swarm_protocol;
+#[cfg(feature = "swarm-p2p")]
 pub use decentralized_mcp_swarm_protocol::{
     ConsensusStatus, CrossAgentArtifactHandoff, DecentralizedMcpSwarmProtocol, McpDaemonNode,
     McpSwarmRole, SwarmConsensusTicket, SwarmTaskBid, SwarmTaskProposal, TaskLeaseTicket,
 };
 
 // Strategic Enhancement Pillar 1: Distributed MicroVM Mesh (Federated Firecracker)
+#[cfg(feature = "swarm-p2p")]
 pub mod federated_microvm_mesh;
+#[cfg(feature = "swarm-p2p")]
 pub use federated_microvm_mesh::{
     FederatedMicrovmMeshCoordinator, FederatedMicrovmResult, FederatedMicrovmTask,
     FederatedPeerNode, FederatedResourceScorer,
 };
 
 // Strategic Enhancement Pillar 2: Autonomous "Self-Evolving" Compiler Loop
+#[cfg(feature = "experimental-autonomic")]
 pub mod autonomous_self_evolving_compiler_loop;
+#[cfg(feature = "experimental-autonomic")]
 pub use autonomous_self_evolving_compiler_loop::{
     AutonomousSelfEvolvingCompilerLoop, HotspotThresholds, SelfEvolvingOptimizationReceipt,
     SourceTransformationKind, ToolHotspotRecord,
 };
 
 // Strategic Power Pillar 1: Native Dynatune & Kernel Optimizer High-Frequency IPC Governor
+#[cfg(feature = "experimental-autonomic")]
 pub mod kernel_dynatune_ipc_governor;
+#[cfg(feature = "experimental-autonomic")]
 pub use kernel_dynatune_ipc_governor::{
     ActiveWorkloadRecord, GovernorStatusSnapshot, KernelDynatuneIpcGovernor,
     DEFAULT_TELEMETRY_RING_CAPACITY,
@@ -849,13 +915,17 @@ pub use wasm_edge_hotloader::{
 };
 
 // Strategic Power Pillar 5: Autonomous Self-Healing & Code Synthesis Pipeline
+#[cfg(feature = "experimental-autonomic")]
 pub mod autonomous_stacktrace_self_healer;
+#[cfg(feature = "experimental-autonomic")]
 pub use autonomous_stacktrace_self_healer::{
     AutonomousStacktraceSelfHealer, HistoricalFixRecord, InterceptedDiagnostic,
     MicrovmSandboxVerification, SelfHealingIncidentReceipt, SynthesizedPatchCandidate,
 };
 
+#[cfg(feature = "experimental-autonomic")]
 pub mod autonomous_cicd_self_healing_daemon;
+#[cfg(feature = "experimental-autonomic")]
 pub use autonomous_cicd_self_healing_daemon::{
     AstFailureSite, AstPatchSynthesizer, AutonomousCicdSelfHealingDaemon,
     CompilerErrorCode, DaemonConfig as CicdDaemonConfig, DiagnosticParser, DiagnosticSeverity,
@@ -865,20 +935,26 @@ pub use autonomous_cicd_self_healing_daemon::{
 };
 
 // Pillar I: Distributed Cluster Mesh & Multi-Node Synchronization Coordinator
+#[cfg(feature = "swarm-p2p")]
 pub mod distributed_cluster_mesh;
+#[cfg(feature = "swarm-p2p")]
 pub use distributed_cluster_mesh::{
     ClusterMeshConfig, DistributedClusterMeshCoordinator,
 };
 
 // Pillar III: Autonomous Self-Evolving Code Mutation Engine (Vibe Coding Loop)
+#[cfg(feature = "experimental-autonomic")]
 pub mod autonomous_code_mutation_engine;
+#[cfg(feature = "experimental-autonomic")]
 pub use autonomous_code_mutation_engine::{
     AnomalyKind, AutonomousCodeMutationEngine, MutationVerificationReport,
     SynthesizedMutationPatch, TelemetryAnomalyEvent,
 };
 
 // Pillar IV: Universal Model Context Protocol (MCP) Native Gateway & Ephemeral Sandbox
+#[cfg(feature = "swarm-p2p")]
 pub mod universal_mcp_gateway;
+#[cfg(feature = "swarm-p2p")]
 pub use universal_mcp_gateway::{
     ActiveToolSession, DynamicToolManifest, McpGatewayRpcRequest, McpGatewayRpcResponse,
     McpToolSandboxType, UniversalMcpGateway,
@@ -886,7 +962,9 @@ pub use universal_mcp_gateway::{
 
 // Four Pillars: Autonomous Agent Ecosystem Enhancements
 // Pillar 1: Distributed Swarm MicroVM Coordinator
+#[cfg(feature = "swarm-p2p")]
 pub mod distributed_microvm_swarm_coordinator;
+#[cfg(feature = "swarm-p2p")]
 pub use distributed_microvm_swarm_coordinator::{
     DistributedMicrovmSwarmCoordinator, GpuTelemetry, KvmTelemetry, NodeId, NodeStatus,
     NodeTelemetry, SwarmCoordinatorConfig, SwarmCoordinatorError,
@@ -896,7 +974,9 @@ pub use distributed_microvm_swarm_coordinator::{
 
 
 // Pillar 3: Real-Time eBPF Autonomous Sentinel
+#[cfg(feature = "enterprise")]
 pub mod ebpf_autonomous_sentinel;
+#[cfg(feature = "enterprise")]
 pub use ebpf_autonomous_sentinel::{
     EbpfAutonomousSentinel, MicroVmRuntimeController, ProductionMicroVmController,
     ProductionWasmSandboxController, ProgressWatchdog, SandboxRuntimeController,
@@ -904,14 +984,18 @@ pub use ebpf_autonomous_sentinel::{
 };
 
 // Pillar 4: Turnkey Cloudflare Workers & WASI Edge Deployment
+#[cfg(feature = "swarm-p2p")]
 pub mod wasi_cloudflare_edge_deployer;
+#[cfg(feature = "swarm-p2p")]
 pub use wasi_cloudflare_edge_deployer::{
     EdgeD1Binding, EdgeDeploymentManifest, EdgeDeploymentStatus, EdgeKvBinding,
     EdgeRoutesManifest, WasiCloudflareEdgeDeployer,
 };
 
 // Upgrade 1: Epoll / Eventfd Circuit Breaker & Autonomous Self-Healing Pipeline
+#[cfg(feature = "enterprise")]
 pub mod epoll_circuit_breaker_self_healer;
+#[cfg(feature = "enterprise")]
 pub use epoll_circuit_breaker_self_healer::{
     AutonomousRepairPromptGenerator, CandidatePatch as EpollCandidatePatch, CircuitBreakerConfig, CircuitBreakerMetrics,
     CircuitBreakerPhase, CircuitBreakerState, CrashDiagnostic, CrashDiagnosticParser,
@@ -920,7 +1004,9 @@ pub use epoll_circuit_breaker_self_healer::{
 };
 
 // Upgrade 4: P2P Swarm Coordination over Model Context Protocol (MCP)
+#[cfg(feature = "swarm-p2p")]
 pub mod p2p_swarm_mcp_mesh;
+#[cfg(feature = "swarm-p2p")]
 pub use p2p_swarm_mcp_mesh::{
     sign_mesh_payload, verify_mesh_payload, DhtNodeKey, FederatedMeshDirectory,
     FederatedToolManifest, MdnsDiscoveryBeacon, MeshChannelType, MeshNodeRole,
@@ -930,7 +1016,9 @@ pub use p2p_swarm_mcp_mesh::{
 };
 
 // Upgrade 3: Hardware-Aware Dynamic Execution & Compilation Engine (dynatune synergy)
+#[cfg(feature = "experimental-autonomic")]
 pub mod hardware_aware_dynamic_compiler;
+#[cfg(feature = "experimental-autonomic")]
 pub use hardware_aware_dynamic_compiler::{
     AutomatedPgoBoltEngine, GovernorEppWatchdogController, GovernorWatchdogRecord,
     HardwareAwareDynamicCompiler, MicrovmCgroupThrottler, WasmFuelExecutionResult,
@@ -938,28 +1026,36 @@ pub use hardware_aware_dynamic_compiler::{
 };
 
 // Phase 1: Deep Integration with dynatune (System-Aware Execution)
+#[cfg(feature = "experimental-autonomic")]
 pub mod native_dynatune_engine;
+#[cfg(feature = "experimental-autonomic")]
 pub use native_dynatune_engine::{
     DynatuneAuditEvent, DynatuneSystemSnapshot, NativeDynatuneCoordinator,
     ThreadAllocationDecision, WorkloadType,
 };
 
 // Phase 3: Autonomous Self-Healing & Vector Feedback Loops
+#[cfg(feature = "experimental-autonomic")]
 pub mod autonomous_vector_feedback_healer;
+#[cfg(feature = "experimental-autonomic")]
 pub use autonomous_vector_feedback_healer::{
     AutonomousHealingReceipt, AutonomousVectorFeedbackHealer,
     TaskFailureDiagnostic, VerifiedResolutionRecord, FAILURE_EMBEDDING_DIM,
 };
 
 // Phase 4: Edge-to-Core Unified Control Plane
+#[cfg(feature = "swarm-p2p")]
 pub mod edge_tunnel_control_plane;
+#[cfg(feature = "swarm-p2p")]
 pub use edge_tunnel_control_plane::{
     EdgeHandshakeMessage, EdgeNodeCapabilities, EdgeOffloadResult, EdgeOffloadTask,
     EdgeTunnelControlPlane, EdgeTunnelCrypto, EdgeTunnelStatus,
 };
 
 // Pillar III: Production-Hardened Edge-to-Core QUIC/HTTP3 Bridge
+#[cfg(feature = "swarm-p2p")]
 pub mod edge_quic_tunnel;
+#[cfg(feature = "swarm-p2p")]
 pub use edge_quic_tunnel::{
     build_edge_quic_router, quic_frame_flags, simd_cosine_distance_unrolled,
     simd_dot_product_unrolled, ClockSyncProbe, DualAuthHandshake, EdgeQuicTunnelLayer,
@@ -971,7 +1067,9 @@ pub use edge_quic_tunnel::{
 };
 
 // Pillar 3: Autonomous Chaos-Loop Self-Hardening
+#[cfg(feature = "experimental-autonomic")]
 pub mod autonomous_chaos_heartbeat_sentry;
+#[cfg(feature = "experimental-autonomic")]
 pub use autonomous_chaos_heartbeat_sentry::{
     sha256_digest_hex, AutonomousChaosHeartbeatSentry, CacheWalEntry, ChaosFaultKind,
     ChaosFaultMode, ChaosHeartbeatConfig, ChaosResilienceReceipt, ChaosResilienceReport,
@@ -980,7 +1078,9 @@ pub use autonomous_chaos_heartbeat_sentry::{
 };
 
 // Pillar 3: Closed-Loop Telemetry Actuator & Autopoietic Self-Healing Engine
+#[cfg(feature = "enterprise")]
 pub mod pillar3_telemetry_actuator;
+#[cfg(feature = "enterprise")]
 pub use pillar3_telemetry_actuator::{
     AnomalyBreachKind, ClosedLoopTelemetryActuator, MicrovmDynamicResourceController,
     OtelDynatuneTelemetryPayload, RemediationActuation, TelemetryActuationReport,
@@ -1014,7 +1114,9 @@ pub use pillar3_telemetry_actuator::{
 
 
 // Pillar 2: Close the Autonomous Self-Healing Loop with PGO/BOLT Feedback
+#[cfg(feature = "experimental-autonomic")]
 pub mod pgo_bolt_closed_loop_healer;
+#[cfg(feature = "experimental-autonomic")]
 pub use pgo_bolt_closed_loop_healer::{
     BoltLayoutConfig, ClosedLoopHealingDecision, ConnectionGuard,
     DynamicBinaryHotRelinker, ElfBinaryInspector, ElfHeaderMetadata,
@@ -1030,7 +1132,9 @@ pub use pgo_bolt_closed_loop_healer::{
 };
 
 // Strategic Upgrade: Ambient Chaos Self-Healer Daemon (Pillar 4)
+#[cfg(feature = "experimental-autonomic")]
 pub mod ambient_chaos_self_healer;
+#[cfg(feature = "experimental-autonomic")]
 pub use ambient_chaos_self_healer::{
     AmbientChaosConfig, AmbientChaosDaemon, ChaosProfile, ChaosRemediationReceipt,
     CorruptedWasmComponentFault, DaemonHealthStatus, DroppedMeshPacketFault,
@@ -1039,7 +1143,9 @@ pub use ambient_chaos_self_healer::{
 };
 
 // Strategic Upgrade: Enhanced Continuous Chaos & Automated Inoculation Daemon (Pillar 5)
+#[cfg(feature = "experimental-autonomic")]
 pub mod continuous_chaos_inoculation_daemon;
+#[cfg(feature = "experimental-autonomic")]
 pub use continuous_chaos_inoculation_daemon::{
     AstHealingReceipt, AutonomousAstHealer, ChaosDaemonError, ChaosFaultKind as InoculationFaultKind,
     ChaosMode, ChaosScheduleConfig, ContinuousChaosInoculationDaemon, HealerAction, InoculationReceipt,
@@ -1050,7 +1156,9 @@ pub use continuous_chaos_inoculation_daemon::{
 };
 
 // Strategic Upgrade: Continuous PGO/BOLT Feedback Loop Daemon (Pillar 5)
+#[cfg(feature = "experimental-autonomic")]
 pub mod continuous_pgo_bolt_feedback_daemon;
+#[cfg(feature = "experimental-autonomic")]
 pub use continuous_pgo_bolt_feedback_daemon::{
     AdaptiveProfilingScheduler, AdaptiveSchedulerConfig, BinarySwapReceipt,
     BoltOptimizationOptions, ContinuousPgoBoltFeedbackDaemon,
@@ -1072,7 +1180,9 @@ pub use predictive_microvm_warm_pool::{
 };
 
 // Enhancement #5: Native Hardware-Aware Power Platform & Oracle APEX Real-Time OTel Sinks
+#[cfg(feature = "enterprise")]
 pub mod enterprise_otel_sink_bridge;
+#[cfg(feature = "enterprise")]
 pub use enterprise_otel_sink_bridge::{
     build_adaptive_card_v1_5, build_power_automate_envelope, compute_dynamic_cadence,
     ApexBatchDispatchReport, DynamicCadencePolicy, EnterpriseOtelSinkConfig,
@@ -1083,7 +1193,9 @@ pub use enterprise_otel_sink_bridge::{
 };
 
 // Purple Team Cyber-Resilience Controller & Telemetry Bridge
+#[cfg(feature = "enterprise")]
 pub mod purple_team_security;
+#[cfg(feature = "enterprise")]
 pub use purple_team_security::{
     spawn_background_security_monitor, AppSecAuditHttpRequest, ExternalSecurityAlertRequest,
     PurpleTeamSecurityController, PurpleTeamSecurityStatus, SecurityAnomalyEvaluationReceipt,

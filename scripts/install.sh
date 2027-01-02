@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Reproducible Hagibis v2.1 installer for Linux (laptop-safe 768M/1280M cgroup defaults).
+# Reproducible Hagibis v3.0 installer for Linux (laptop-safe 512M/1024M microkernel cgroup defaults).
 TARGET_HOME="${HOME}"
 SKIP_BUILD=0
 DRY_RUN=0
@@ -34,7 +34,7 @@ HGB_DIR="${TARGET_HOME}/.hgb"
 echo "[install] target_home=${TARGET_HOME} skip_build=${SKIP_BUILD} dry_run=${DRY_RUN}"
 if [[ "${DRY_RUN}" -eq 1 ]]; then
   echo "[dry-run] would create ${BIN_DIR}, ${UNIT_DIR}, ${HGB_DIR} (0700)"
-  echo "[dry-run] would install hgbd.service with MemoryHigh=768M / MemoryMax=1280M"
+  echo "[dry-run] would install hgbd.service with MemoryHigh=512M / MemoryMax=1024M"
   exit 0
 fi
 
@@ -65,8 +65,8 @@ Type=simple
 ExecStart=${BIN_DIR}/hgbd --ambient
 Restart=always
 RestartSec=10s
-MemoryHigh=768M
-MemoryMax=1280M
+MemoryHigh=512M
+MemoryMax=1024M
 CPUQuota=100%
 Nice=15
 StandardOutput=journal
@@ -77,5 +77,5 @@ Environment=RUST_LOG=info
 WantedBy=default.target
 EOF
 
-echo "[install] wrote ${UNIT_DIR}/hgbd.service (MemoryHigh=768M / MemoryMax=1280M)"
+echo "[install] wrote ${UNIT_DIR}/hgbd.service (MemoryHigh=512M / MemoryMax=1024M)"
 echo "[install] complete."

@@ -41,6 +41,7 @@ futures-util = { workspace = true }
 uuid = { workspace = true }
 base64 = { workspace = true }
 blake3 = { workspace = true }
+ed25519-dalek = { workspace = true }
 subtle = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }
@@ -57,4 +58,35 @@ tracing-subscriber = { workspace = true }
 [dev-dependencies]
 tokio-tungstenite = { workspace = true }
 tempfile = { workspace = true }
-ed25519-dalek = { workspace = true }
+
+[features]
+default = ["core-microkernel"]
+core-microkernel = []
+enterprise = []
+swarm-p2p = []
+experimental-autonomic = []
+full = ["core-microkernel", "enterprise", "swarm-p2p", "experimental-autonomic"]
+
+[[test]]
+name = "test_enterprise_control_plane"
+required-features = ["enterprise"]
+
+[[test]]
+name = "office365_daemon_e2e_test"
+required-features = ["enterprise"]
+
+[[test]]
+name = "cockpit_wasm_and_mcp_test"
+required-features = ["enterprise"]
+
+[[test]]
+name = "enterprise_otel_sinks_test"
+required-features = ["enterprise"]
+
+[[test]]
+name = "pq_zk_hotswap_gate_test"
+required-features = ["enterprise"]
+
+[[test]]
+name = "test_swarm_orchestrator"
+required-features = ["swarm-p2p"]
